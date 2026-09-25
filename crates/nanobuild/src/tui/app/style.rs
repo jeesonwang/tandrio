@@ -12,6 +12,7 @@ pub(super) fn highlight_selected_line(mut line: Line<'static>, width: usize) -> 
     line.patch_style(Style::default().bg(rgb(SELECT_BG)))
 }
 
+#[cfg(test)]
 pub(super) fn reset_bg() -> Color {
     match BG_RESET {
         None => Color::Reset,

@@ -114,6 +114,8 @@ impl Palette {
     }
 }
 
+pub const TODO_IN_PROGRESS: (u8, u8, u8) = (0xA7, 0x8B, 0xFA);
+
 pub const OSCURA: Palette = Palette {
     background: (0x03, 0x03, 0x04),
     user_bg: (0x2A, 0x2F, 0x38),
@@ -145,7 +147,7 @@ pub const OSCURA: Palette = Palette {
     permission_hover: (0x2A, 0x24, 0x38),
     input_border: (0x3A, 0x3A, 0x3A),
     input_focus: (0x5B, 0x4D, 0x82),
-    todo_in_progress: (0xA7, 0x8B, 0xFA),
+    todo_in_progress: TODO_IN_PROGRESS,
 };
 
 pub const BACKGROUND: (u8, u8, u8) = OSCURA.background;
@@ -179,7 +181,6 @@ pub const SELECT_BG: (u8, u8, u8) = OSCURA.select_bg;
 pub const PERMISSION_HOVER: (u8, u8, u8) = OSCURA.permission_hover;
 pub const INPUT_BORDER: (u8, u8, u8) = OSCURA.input_border;
 pub const INPUT_FOCUS: (u8, u8, u8) = OSCURA.input_focus;
-pub const TODO_IN_PROGRESS: (u8, u8, u8) = OSCURA.todo_in_progress;
 
 pub fn palette(theme: crate::config::ThemePreference) -> Palette {
     match theme {
@@ -201,9 +202,9 @@ pub fn theme_paint(theme: crate::config::ThemePreference) -> ThemePaint {
     match theme {
         crate::config::ThemePreference::Oscura => ThemePaint {
             palette: colors,
-            screen_bg: Some(colors.background),
+            screen_bg: BG_RESET,
             body_fg: Some(colors.fg),
-            blend_bg: colors.accent_blend_bg,
+            blend_bg: ACCENT_BLEND_BG,
             cursor_blends: true,
         },
         crate::config::ThemePreference::Terminal => ThemePaint {
