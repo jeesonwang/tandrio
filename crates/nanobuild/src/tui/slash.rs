@@ -349,6 +349,7 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
         ("→", "insert highlighted @ mention"),
         ("↑/↓", "move overlay or cursor"),
         ("PageUp/PageDown", "page overlay or transcript"),
+        ("Ctrl+V / Alt+V", "paste a clipboard image"),
         (
             "Ctrl+C",
             "stop a running turn; put the queue back in the input",
@@ -809,6 +810,24 @@ mod tests {
         assert!(!rows.iter().any(|row| row.label == "/mcp"));
         assert!(!rows.iter().any(|row| row.label == "/skill"));
         assert!(!rows.iter().any(|row| row.label == "/quit"));
+    }
+
+    #[test]
+    fn help_lists_clipboard_image_paste() {
+        let (_session, keyboard, _commands) = help_modal_sections("sess-1");
+        let paste = keyboard
+            .iter()
+            .position(|row| row.label == "Ctrl+V / Alt+V")
+            .expect("clipboard image paste help row");
+        assert_eq!(keyboard[paste].detail, "paste a clipboard image");
+        let ctrl_c = keyboard
+            .iter()
+            .position(|row| row.label == "Ctrl+C")
+            .expect("Ctrl+C help row");
+        assert!(
+            paste < ctrl_c,
+            "paste row must precede Ctrl+C: paste={paste} ctrl_c={ctrl_c}"
+        );
     }
 
     #[test]

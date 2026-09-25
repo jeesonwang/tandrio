@@ -4711,6 +4711,7 @@ mod tests {
             ConversationItem::ToolResult(protocol::ToolResultItem {
                 tool_call_id: "c1".into(),
                 content: "hits".into(),
+                images: Vec::new(),
                 ok: Some(true),
                 display: Some(serde_json::to_value(&display).unwrap()),
                 outcome: Some(InvocationOutcome::Succeeded),
@@ -4777,6 +4778,7 @@ mod tests {
             ConversationItem::ToolResult(protocol::ToolResultItem {
                 tool_call_id: "c1".into(),
                 content: "ok".into(),
+                images: Vec::new(),
                 ok: Some(true),
                 display: Some(dirty),
                 outcome: Some(InvocationOutcome::Succeeded),
@@ -5100,6 +5102,7 @@ mod tests {
             ConversationItem::ToolResult(protocol::ToolResultItem {
                 tool_call_id: "c1".into(),
                 content: "FULL_CONTENT should stay for the model".into(),
+                images: Vec::new(),
                 ok: Some(true),
                 display: Some(serde_json::to_value(&display).unwrap()),
                 outcome: Some(InvocationOutcome::Succeeded),

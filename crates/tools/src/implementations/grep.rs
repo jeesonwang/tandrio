@@ -797,6 +797,7 @@ mod tests {
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let result = grep
             .run(
@@ -843,6 +844,7 @@ mod tests {
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let result = GrepTool
             .run(
@@ -924,6 +926,7 @@ mod tests {
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let swap_target = target.clone();
         crate::anchored::fault::set_before_open_for(target.clone(), move || {
@@ -965,6 +968,7 @@ mod tests {
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let result = GrepTool
             .run(
@@ -1006,6 +1010,7 @@ mod tests {
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
 
         let result = GrepTool
@@ -1049,6 +1054,7 @@ mod tests {
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
 
         let result = GrepTool
@@ -1110,6 +1116,7 @@ mod tests {
             read_phase: ReadGuardPhase::Execute(set),
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let walked = GrepTool
             .run(

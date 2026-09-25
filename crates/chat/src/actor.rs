@@ -549,6 +549,9 @@ async fn repair_and_build(
     ledger.invalidate_if_generation_changed(extension_generation(&extension_context));
     let mut request = protocol::ConversationRequest::new(provider_scope, request_items, tools);
     if let Some(path) = persistence.session_path() {
+        if let Some(file_name) = path.file_name().and_then(|name| name.to_str()) {
+            request.image_root = Some(path.with_file_name(format!("{file_name}.images")));
+        }
         if let Some(key) = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -994,5 +997,53 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn file_session_sets_image_root_and_injected_writer_leaves_it_unset() {
+        let fresh = protocol::ConversationRequest::new(
+            protocol::ProviderScope::new(protocol::ApiBackend::ChatCompletions, "test", "m"),
+            vec![],
+            vec![],
+        );
+        assert_eq!(fresh.image_root, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let built = chat
+            .build_request(
+                vec![],
+                protocol::ProviderScope::new(protocol::ApiBackend::ChatCompletions, "test", "m"),
+            )
+            .await
+            .unwrap()
+            .request;
+        let file_name = path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(
+            built.image_root,
+            Some(path.with_file_name(format!("{file_name}.images")))
+        );
+
+        let injected_path = dir.path().join("injected.jsonl");
+        let injected = ChatStateHandle::spawn_with_writer(
+            injected_path.clone(),
+            tokio::io::sink(),
+            "sys".into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(injected.path(), injected_path);
+        let built = injected
+            .build_request(
+                vec![],
+                protocol::ProviderScope::new(protocol::ApiBackend::ChatCompletions, "test", "m"),
+            )
+            .await
+            .unwrap()
+            .request;
+        assert_eq!(built.image_root, None);
     }
 }

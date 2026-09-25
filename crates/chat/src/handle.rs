@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use protocol::{
     AssistantItem, ConversationItem, ProviderScope, TokenUsage, ToolResultItem, ToolSpec,
@@ -7,6 +8,7 @@ use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::commands::ChatCommand;
+use crate::images::SessionImageStore;
 use crate::persist;
 use crate::usage::{self, TokenLedger};
 use crate::{actor, ChatError, ChatResult};
@@ -87,6 +89,8 @@ impl Drop for ChatRewindGuard {
 pub struct ChatStateHandle {
     cmd_tx: mpsc::UnboundedSender<ChatCommand>,
     path: PathBuf,
+    persistent_path: Option<PathBuf>,
+    image_slot: Arc<Mutex<Option<Arc<SessionImageStore>>>>,
 }
 
 impl ChatStateHandle {
@@ -114,7 +118,8 @@ impl ChatStateHandle {
             format: persist::PersistenceFormat::SchemaV2,
         };
         Ok(Self::start(
-            path,
+            path.clone(),
+            Some(path),
             persistence,
             items,
             TokenLedger::default(),
@@ -158,7 +163,8 @@ impl ChatStateHandle {
             format,
         };
         Ok(Self::start(
-            path,
+            path.clone(),
+            Some(path),
             persistence,
             items,
             ledger,
@@ -179,6 +185,7 @@ impl ChatStateHandle {
         persist::write_item(&mut writer, &system).await?;
         Ok(Self::start(
             path,
+            None,
             actor::ChatPersistence::Injected(Box::new(writer)),
             vec![system],
             TokenLedger::default(),
@@ -188,6 +195,7 @@ impl ChatStateHandle {
 
     fn start(
         path: PathBuf,
+        persistent_path: Option<PathBuf>,
         persistence: actor::ChatPersistence,
         items: Vec<ConversationItem>,
         ledger: TokenLedger,
@@ -201,7 +209,12 @@ impl ChatStateHandle {
             next_prompt_index,
             cmd_rx,
         ));
-        Self { cmd_tx, path }
+        Self {
+            cmd_tx,
+            path,
+            persistent_path,
+            image_slot: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub async fn push_user_message(&self, text: String) -> ChatResult<()> {
@@ -391,6 +404,31 @@ impl ChatStateHandle {
 
     pub fn path(&self) -> PathBuf {
         self.path.clone()
+    }
+
+    /// File-backed session path. `None` for an injected writer, even when [`Self::path`] is set.
+    pub fn persistent_path(&self) -> Option<PathBuf> {
+        self.persistent_path.clone()
+    }
+
+    /// Lazily opens one store shared by cloned handles. A failed open is not cached.
+    pub fn image_store(&self) -> Option<Arc<SessionImageStore>> {
+        let path = self.persistent_path.as_ref()?;
+        let mut slot = self
+            .image_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(store) = slot.as_ref() {
+            return Some(Arc::clone(store));
+        }
+        match SessionImageStore::open(path) {
+            Ok(store) => {
+                let store = Arc::new(store);
+                *slot = Some(Arc::clone(&store));
+                Some(store)
+            }
+            Err(_) => None,
+        }
     }
 
     async fn push(&self, item: ConversationItem) -> ChatResult<()> {
@@ -703,6 +741,7 @@ mod tests {
             ok: None,
             tool_call_id: "c".into(),
             content: "x".repeat(400),
+            images: Vec::new(),
             display: None,
             outcome: None,
         })
@@ -791,6 +830,7 @@ mod tests {
             ok: None,
             tool_call_id: "c".into(),
             content: "x".repeat(400),
+            images: Vec::new(),
             display: None,
             outcome: None,
         })
@@ -1220,5 +1260,116 @@ mod tests {
             "atomic batch must not write any bytes to an injected writer"
         );
         assert_eq!(chat.items().await.unwrap(), before_items);
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        const PNG: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xE0, 0x51, 0xB2, 0x00, 0x00, 0x00, 0xA4, 0x00, 0x67, 0x98, 0xD0, 0xE0,
+            0x98, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        PNG.to_vec()
+    }
+
+    #[tokio::test]
+    async fn cloned_handles_share_image_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(chat.path(), path);
+        assert_eq!(chat.persistent_path(), Some(path.clone()));
+
+        let cloned = chat.clone();
+        let left = chat.image_store().expect("file-backed store");
+        let right = cloned.image_store().expect("cloned store");
+        assert!(std::sync::Arc::ptr_eq(&left, &right));
+
+        let fitted = protocol::fit_image(&tiny_png()).unwrap();
+        let image_dir = crate::image_dir_for(&path);
+        let existing = image_dir.join("existing.bin");
+        let file = std::fs::File::create(&existing).unwrap();
+        let room = 256 * 1024 * 1024 - fitted.bytes.len() as u64;
+        file.set_len(room).unwrap();
+        drop(file);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let left_store = &left;
+            let right_store = &right;
+            let fitted = &fitted;
+            let left_result = scope.spawn(|| left_store.store(fitted));
+            let right_result = scope.spawn(|| right_store.store(fitted));
+            (left_result.join().unwrap(), right_result.join().unwrap())
+        });
+        let mut stored = 0;
+        let mut rejected = 0;
+        for result in [&first, &second] {
+            match result {
+                Ok(_) => stored += 1,
+                Err(message) if *message == "image storage full" => rejected += 1,
+                Err(message) => panic!("unexpected store error: {message}"),
+            }
+        }
+        assert_eq!(stored, 1, "{first:?} {second:?}");
+        assert_eq!(rejected, 1, "{first:?} {second:?}");
+    }
+
+    #[tokio::test]
+    async fn injected_writer_has_no_image_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("injected.jsonl");
+        let chat =
+            ChatStateHandle::spawn_with_writer(path.clone(), tokio::io::sink(), "sys".into())
+                .await
+                .unwrap();
+        assert_eq!(chat.path(), path);
+        assert!(chat.persistent_path().is_none());
+        assert!(chat.image_store().is_none());
+        let image_dir = crate::image_dir_for(&path);
+        std::fs::create_dir(&image_dir).unwrap();
+        assert!(chat.image_store().is_none());
+        let names: Vec<_> = std::fs::read_dir(&image_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn load_returns_persistent_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        drop(chat);
+        let loaded = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        assert_eq!(loaded.path(), path);
+        assert_eq!(loaded.persistent_path(), Some(path));
+        assert!(loaded.image_store().is_some());
+    }
+
+    #[tokio::test]
+    async fn image_store_open_failure_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let image_dir = crate::image_dir_for(&path);
+        std::fs::write(&image_dir, b"blocked").unwrap();
+        assert!(chat.image_store().is_none());
+        std::fs::remove_file(&image_dir).unwrap();
+        let opened = chat
+            .image_store()
+            .expect("open retries after a failed attempt");
+        let again = chat.image_store().expect("successful open stays cached");
+        assert!(std::sync::Arc::ptr_eq(&opened, &again));
+        assert!(image_dir.is_dir());
     }
 }

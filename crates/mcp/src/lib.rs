@@ -8,7 +8,7 @@ mod output;
 mod runtime;
 mod stdio;
 
-pub use adapter::McpToolAdapter;
+pub use adapter::{prepare_image_blocks, McpToolAdapter};
 pub use catalog::normalize_input_schema;
 pub use client::McpClient;
 pub use config::{
@@ -17,7 +17,7 @@ pub use config::{
     MIN_TIMEOUT_SEC,
 };
 pub use names::qualified_name;
-pub use output::render_result;
+pub use output::{render_result, render_result_with_images, PreparedImageBlock};
 pub use runtime::{
     redact_status_error, McpRuntime, McpRuntimeSnapshot, McpServerInfo, McpServerStatus,
 };

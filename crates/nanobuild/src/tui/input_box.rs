@@ -1,5 +1,8 @@
 use std::collections::VecDeque;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
+use protocol::{ImageRef, ImageSpan};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -17,11 +20,18 @@ const HISTORY_CAP: usize = 256;
 const UNDO_CAP: usize = 100;
 
 #[derive(Clone)]
+struct PendingCont {
+    text: String,
+    image_spans: Vec<ImageSpan>,
+}
+
+#[derive(Clone)]
 struct UndoEntry {
     buffer: String,
     cursor: usize,
-    pending_cont: Option<String>,
+    pending_cont: Option<PendingCont>,
     elements: Vec<InputElement>,
+    image_spans: Vec<ImageSpan>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,12 +89,13 @@ pub struct InputBox {
     history: VecDeque<String>,
     hist_idx: Option<usize>,
     slash_idx: usize,
-    pending_cont: Option<String>,
+    pending_cont: Option<PendingCont>,
     slash_dismissed: bool,
     mention_idx: usize,
     mention_dismissed: bool,
     elements: Vec<InputElement>,
-    hist_draft: Option<String>,
+    image_spans: Vec<ImageSpan>,
+    hist_draft: Option<(String, Vec<InputElement>, Vec<ImageSpan>)>,
     preferred_col: Option<usize>,
     undo: UndoState,
     skill_slash: Vec<SkillSlashEntry>,
@@ -107,11 +118,11 @@ impl InputBox {
             self.buffer.insert(at, ch);
             // Shift later chips first while this one still has end == at, so T1's
             // helper does not grow it; then extend the current FileRef.
-            shift_elements_insert(&mut self.elements, at, n);
+            self.shift_insert(at, n);
             self.elements[idx].end += n;
         } else {
             self.buffer.insert(at, ch);
-            shift_elements_insert(&mut self.elements, at, n);
+            self.shift_insert(at, n);
         }
         self.cursor += n;
         self.undo.last_insert_ws = ch.is_whitespace();
@@ -140,11 +151,11 @@ impl InputBox {
             self.buffer.insert_str(at, &filtered);
             // Shift later chips first while this one still has end == at, so T1's
             // helper does not grow it; then extend the current FileRef.
-            shift_elements_insert(&mut self.elements, at, n);
+            self.shift_insert(at, n);
             self.elements[idx].end += n;
         } else {
             self.buffer.insert_str(at, &filtered);
-            shift_elements_insert(&mut self.elements, at, n);
+            self.shift_insert(at, n);
         }
         self.cursor += n;
         if let Some(last) = filtered.chars().last() {
@@ -161,7 +172,7 @@ impl InputBox {
         if let Some((start, end)) = self.element_range_for_delete(false) {
             self.pre_mutate(MutationKind::Delete);
             self.buffer.replace_range(start..end, "");
-            shift_elements_delete(&mut self.elements, start, end);
+            self.shift_delete(start, end);
             self.cursor = start;
             self.post_mutate();
             return;
@@ -174,7 +185,7 @@ impl InputBox {
             .unwrap_or(0);
         let start = self.cursor - prev;
         self.buffer.replace_range(start..self.cursor, "");
-        shift_elements_delete(&mut self.elements, start, self.cursor);
+        self.shift_delete(start, self.cursor);
         self.cursor = start;
         self.post_mutate();
     }
@@ -187,7 +198,7 @@ impl InputBox {
         if let Some((start, end)) = self.element_range_for_delete(true) {
             self.pre_mutate(MutationKind::Delete);
             self.buffer.replace_range(start..end, "");
-            shift_elements_delete(&mut self.elements, start, end);
+            self.shift_delete(start, end);
             self.cursor = start;
             self.post_mutate();
             return;
@@ -200,7 +211,7 @@ impl InputBox {
             .unwrap_or(0);
         let end = self.cursor + next;
         self.buffer.replace_range(self.cursor..end, "");
-        shift_elements_delete(&mut self.elements, self.cursor, end);
+        self.shift_delete(self.cursor, end);
         self.post_mutate();
     }
 
@@ -261,7 +272,7 @@ impl InputBox {
         let (start, end) = expand_range_to_elements(&self.elements, start, self.cursor);
         self.pre_mutate(MutationKind::Kill);
         self.buffer.replace_range(start..end, "");
-        shift_elements_delete(&mut self.elements, start, end);
+        self.shift_delete(start, end);
         self.cursor = start;
         self.post_mutate();
     }
@@ -274,7 +285,7 @@ impl InputBox {
         let (start, end) = expand_range_to_elements(&self.elements, self.cursor, end);
         self.pre_mutate(MutationKind::Kill);
         self.buffer.replace_range(start..end, "");
-        shift_elements_delete(&mut self.elements, start, end);
+        self.shift_delete(start, end);
         self.cursor = start;
         self.post_mutate();
     }
@@ -305,7 +316,7 @@ impl InputBox {
         let (start, end) = expand_range_to_elements(&self.elements, start, self.cursor);
         self.pre_mutate(MutationKind::Kill);
         self.buffer.replace_range(start..end, "");
-        shift_elements_delete(&mut self.elements, start, end);
+        self.shift_delete(start, end);
         self.cursor = start;
         self.post_mutate();
     }
@@ -324,7 +335,7 @@ impl InputBox {
         let (start, end) = expand_range_to_elements(&self.elements, self.cursor, end);
         self.pre_mutate(MutationKind::Kill);
         self.buffer.replace_range(start..end, "");
-        shift_elements_delete(&mut self.elements, start, end);
+        self.shift_delete(start, end);
         self.cursor = start;
         self.post_mutate();
     }
@@ -425,6 +436,7 @@ impl InputBox {
         self.pre_mutate(MutationKind::Replace);
         self.buffer = format!("{} ", entry.command.trim_end());
         self.elements.clear();
+        self.image_spans.clear();
         self.cursor = self.buffer.len();
         self.slash_idx = 0;
         self.slash_dismissed = false;
@@ -453,18 +465,22 @@ impl InputBox {
         self.slash_idx = index.min(n - 1);
     }
 
-    pub fn history(&mut self, delta: i32) {
+    pub fn history(&mut self, delta: i32) -> bool {
         if self.overlay_open() || self.mention_open() || self.history.is_empty() || delta == 0 {
-            return;
+            return false;
         }
         let len = self.history.len();
         match self.hist_idx {
             None => {
                 if delta > 0 {
-                    return;
+                    return false;
                 }
                 self.push_history_checkpoint();
-                self.hist_draft = Some(self.buffer.clone());
+                self.hist_draft = Some((
+                    self.buffer.clone(),
+                    self.elements.clone(),
+                    self.image_spans.clone(),
+                ));
                 let back = (-delta) as usize;
                 self.hist_idx = Some(len.saturating_sub(back).min(len - 1));
             }
@@ -473,42 +489,103 @@ impl InputBox {
                 if next >= len as i32 {
                     self.push_history_checkpoint();
                     self.hist_idx = None;
-                    self.buffer = self.hist_draft.take().unwrap_or_default();
-                    self.elements.clear();
+                    match self.hist_draft.take() {
+                        Some((text, elements, spans)) => {
+                            self.buffer = text;
+                            self.elements = elements;
+                            self.image_spans = spans;
+                        }
+                        None => {
+                            self.buffer.clear();
+                            self.elements.clear();
+                            self.image_spans.clear();
+                        }
+                    }
                     self.cursor = self.buffer.len();
                     self.slash_dismissed = true;
                     self.mention_dismissed = true;
                     self.undo.last_cursor = self.cursor;
-                    return;
+                    return true;
                 }
                 if idx == 0 && delta < 0 {
-                    return;
+                    return false;
                 }
                 self.push_history_checkpoint();
                 self.hist_idx = Some(next.max(0) as usize);
             }
         }
-        if let Some(idx) = self.hist_idx {
-            if let Some(line) = self.history.get(idx) {
-                self.buffer = line.clone();
-                self.elements.clear();
-                self.cursor = self.buffer.len();
-                self.slash_dismissed = true;
-                self.mention_dismissed = true;
-                self.undo.last_cursor = self.cursor;
-            }
-        }
+        let Some(idx) = self.hist_idx else {
+            return false;
+        };
+        let Some(line) = self.history.get(idx) else {
+            return false;
+        };
+        self.buffer = line.clone();
+        self.elements.clear();
+        self.image_spans.clear();
+        self.cursor = self.buffer.len();
+        self.slash_dismissed = true;
+        self.mention_dismissed = true;
+        self.undo.last_cursor = self.cursor;
+        true
     }
 
     pub fn submit(&mut self) -> Option<String> {
+        self.take_submission().map(|submission| submission.text)
+    }
+
+    pub fn image_spans(&self) -> &[ImageSpan] {
+        &self.image_spans
+    }
+
+    pub(crate) fn image_ranges(&self) -> Vec<(usize, usize)> {
+        self.image_spans
+            .iter()
+            .map(|span| (span.start, span.end))
+            .collect()
+    }
+
+    pub fn insert_image(&mut self, label: &str, image: ImageRef) -> bool {
+        let label = sanitize_image_label(label);
+        let placeholder = unique_image_placeholder(&label, &self.image_spans);
+        self.pre_mutate(MutationKind::Replace);
+        let at = self.cursor;
+        let n = placeholder.len();
+        self.buffer.insert_str(at, &placeholder);
+        self.shift_insert(at, n);
+        let id = uuid::Uuid::now_v7().to_string();
+        let end = at + n;
+        self.elements.push(InputElement {
+            kind: InputElementKind::Image { id: id.clone() },
+            start: at,
+            end,
+        });
+        self.elements.sort_by_key(|element| element.start);
+        self.image_spans.push(ImageSpan {
+            id,
+            start: at,
+            end,
+            placeholder,
+            image,
+        });
+        self.image_spans.sort_by_key(|span| span.start);
+        self.cursor = end;
+        self.post_mutate();
+        true
+    }
+
+    pub fn take_submission(&mut self) -> Option<crate::ui::Submission> {
         let raw = std::mem::take(&mut self.buffer);
+        let spans = std::mem::take(&mut self.image_spans);
         self.elements.clear();
         self.cursor = 0;
         self.hist_idx = None;
         self.hist_draft = None;
         self.undo = UndoState::default();
 
-        let line = if !self.slash_dismissed && !self.slash_hits_for(&raw).is_empty() {
+        let replace_slash =
+            spans.is_empty() && !self.slash_dismissed && !self.slash_hits_for(&raw).is_empty();
+        let line = if replace_slash {
             match self.entry_for(&raw) {
                 Some(entry) => entry.command,
                 None => raw,
@@ -522,21 +599,43 @@ impl InputBox {
         self.mention_dismissed = false;
 
         if let Some(part) = split_continuation(&line) {
-            self.pending_cont = Some(match self.pending_cont.take() {
-                Some(buf) => format!("{buf}\n{part}"),
-                None => part,
-            });
+            self.push_pending(part, spans);
             return None;
         }
 
-        let text = match self.pending_cont.take() {
-            Some(buf) => format!("{buf}\n{line}"),
-            None => line,
-        };
-        if !text.is_empty() {
-            self.remember(text.clone());
+        let (text, spans) = self.join_pending(line, spans);
+        let command_text = command_text_for(&text, &spans);
+        if let Some(recorded) = text_without_image_spans(&text, &spans) {
+            self.remember(recorded);
         }
-        Some(text)
+        Some(crate::ui::Submission {
+            text,
+            image_spans: spans,
+            command_text,
+        })
+    }
+
+    pub fn restore_draft(&mut self, text: &str, spans: &[ImageSpan]) {
+        self.pre_mutate(MutationKind::Replace);
+        self.buffer = text.to_string();
+        self.image_spans = spans.to_vec();
+        self.elements = spans
+            .iter()
+            .map(|span| InputElement {
+                kind: InputElementKind::Image {
+                    id: span.id.clone(),
+                },
+                start: span.start,
+                end: span.end,
+            })
+            .collect();
+        self.cursor = self.buffer.len();
+        self.slash_idx = 0;
+        self.slash_dismissed = true;
+        self.mention_idx = 0;
+        self.mention_dismissed = true;
+        self.pending_cont = None;
+        self.undo.last_cursor = self.cursor;
     }
 
     pub fn dismiss_slash(&mut self) {
@@ -573,9 +672,9 @@ impl InputBox {
         let range = mention_token_range_suffix(&self.buffer[start..end]).to_string();
         let replacement = format!("@{path}{range}");
         self.pre_mutate(MutationKind::Replace);
-        shift_elements_delete(&mut self.elements, start, end);
+        self.shift_delete(start, end);
         self.buffer.replace_range(start..end, &replacement);
-        shift_elements_insert(&mut self.elements, start, replacement.len());
+        self.shift_insert(start, replacement.len());
         let chip_end = start + replacement.len();
         self.elements.push(InputElement {
             kind: InputElementKind::FileRef,
@@ -585,7 +684,7 @@ impl InputBox {
         self.elements.sort_by_key(|e| e.start);
         // Trailing space is plain text, matching Grok Tab/Enter accept.
         self.buffer.insert(chip_end, ' ');
-        shift_elements_insert(&mut self.elements, chip_end, 1);
+        self.shift_insert(chip_end, 1);
         self.cursor = chip_end + 1;
         self.mention_idx = 0;
         self.mention_dismissed = true;
@@ -625,6 +724,7 @@ impl InputBox {
             .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
             .collect();
         self.elements.clear();
+        self.image_spans.clear();
         self.cursor = self.buffer.len();
         self.slash_idx = 0;
         self.slash_dismissed = true;
@@ -647,6 +747,7 @@ impl InputBox {
         self.pre_mutate(MutationKind::Replace);
         self.buffer.clear();
         self.elements.clear();
+        self.image_spans.clear();
         self.cursor = 0;
         self.hist_idx = None;
         self.hist_draft = None;
@@ -700,6 +801,25 @@ impl InputBox {
 
     pub fn is_empty(&self) -> bool {
         self.buffer.is_empty() && self.pending_cont.is_none()
+    }
+
+    pub(crate) fn has_pending_continuation(&self) -> bool {
+        self.pending_cont.is_some()
+    }
+
+    /// Includes a parked continuation so a composer replace does not drop its images.
+    pub(crate) fn materialized_draft(&self) -> (String, Vec<ImageSpan>) {
+        match &self.pending_cont {
+            Some(prev) if self.buffer.is_empty() && self.image_spans.is_empty() => {
+                (prev.text.clone(), prev.image_spans.clone())
+            }
+            Some(prev) => {
+                let joined =
+                    join_pending_line(prev.clone(), self.buffer.clone(), self.image_spans.clone());
+                (joined.text, joined.image_spans)
+            }
+            None => (self.buffer.clone(), self.image_spans.clone()),
+        }
     }
 
     #[cfg(test)]
@@ -781,6 +901,7 @@ impl InputBox {
             cursor: self.cursor,
             pending_cont: self.pending_cont.clone(),
             elements: self.elements.clone(),
+            image_spans: self.image_spans.clone(),
         }
     }
 
@@ -789,6 +910,7 @@ impl InputBox {
         self.cursor = entry.cursor;
         self.pending_cont = entry.pending_cont;
         self.elements = entry.elements;
+        self.image_spans = entry.image_spans;
         self.undo.last_kind = None;
         self.undo.last_cursor = self.cursor;
         self.edit_live();
@@ -869,6 +991,41 @@ impl InputBox {
             };
             hit.then_some((e.start, e.end))
         })
+    }
+
+    fn shift_insert(&mut self, at: usize, len: usize) {
+        shift_elements_insert(&mut self.elements, at, len);
+        shift_image_spans_insert(&mut self.image_spans, at, len);
+    }
+
+    fn shift_delete(&mut self, start: usize, end: usize) {
+        shift_elements_delete(&mut self.elements, start, end);
+        shift_image_spans_delete(&mut self.image_spans, start, end);
+    }
+
+    fn push_pending(&mut self, part: String, spans: Vec<ImageSpan>) {
+        match self.pending_cont.take() {
+            Some(prev) => {
+                let joined = join_pending_line(prev, part, spans);
+                self.pending_cont = Some(joined);
+            }
+            None => {
+                self.pending_cont = Some(PendingCont {
+                    text: part,
+                    image_spans: spans,
+                });
+            }
+        }
+    }
+
+    fn join_pending(&mut self, line: String, spans: Vec<ImageSpan>) -> (String, Vec<ImageSpan>) {
+        match self.pending_cont.take() {
+            Some(prev) => {
+                let joined = join_pending_line(prev, line, spans);
+                (joined.text, joined.image_spans)
+            }
+            None => (line, spans),
+        }
     }
 }
 
@@ -996,9 +1153,396 @@ pub(crate) fn edit_window(text: &str, cursor: usize, width: usize) -> (String, u
     (shown, col)
 }
 
+fn sanitize_image_label(label: &str) -> String {
+    label
+        .chars()
+        .map(|ch| {
+            if ch == ']' || ch == '\n' || ch == '\r' {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+fn image_placeholder(label: &str, index: usize) -> String {
+    if index <= 1 {
+        format!("[Image: {label}]")
+    } else {
+        format!("[Image: {label} #{index}]")
+    }
+}
+
+fn unique_image_placeholder(label: &str, spans: &[ImageSpan]) -> String {
+    let mut index = 1usize;
+    loop {
+        let placeholder = image_placeholder(label, index);
+        let taken = spans.iter().any(|span| span.placeholder == placeholder);
+        if !taken {
+            return placeholder;
+        }
+        index = index.saturating_add(1);
+    }
+}
+
+fn shift_image_spans_insert(spans: &mut [ImageSpan], at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    for span in spans {
+        if span.start >= at {
+            span.start += len;
+            span.end += len;
+        } else if span.end > at {
+            span.end += len;
+        }
+    }
+}
+
+fn shift_image_spans_delete(spans: &mut Vec<ImageSpan>, start: usize, end: usize) {
+    if end <= start {
+        return;
+    }
+    let len = end - start;
+    spans.retain_mut(|span| {
+        if span.end <= start {
+            true
+        } else if span.start >= end {
+            span.start -= len;
+            span.end -= len;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+fn join_pending_line(
+    mut prev: PendingCont,
+    line: String,
+    mut spans: Vec<ImageSpan>,
+) -> PendingCont {
+    let prefix = prev.text.len().saturating_add(1);
+    if protocol::try_shift_image_spans(&mut spans, prefix).is_ok() {
+        prev.image_spans.append(&mut spans);
+    }
+    prev.text.push('\n');
+    prev.text.push_str(&line);
+    prev
+}
+
+fn command_text_for(text: &str, spans: &[ImageSpan]) -> String {
+    let mut out = text.to_string();
+    for span in spans.iter().rev() {
+        if span.start > span.end || span.end > out.len() {
+            continue;
+        }
+        if !out.is_char_boundary(span.start) || !out.is_char_boundary(span.end) {
+            continue;
+        }
+        out.replace_range(span.start..span.end, "");
+        collapse_meeting_whitespace(&mut out, span.start);
+    }
+    out.trim().to_string()
+}
+
+fn collapse_meeting_whitespace(text: &mut String, at: usize) {
+    let at = at.min(text.len());
+    if !text.is_char_boundary(at) {
+        return;
+    }
+    let mut left = at;
+    while left > 0 {
+        let ch = match text[..left].chars().next_back() {
+            Some(ch) => ch,
+            None => break,
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        left -= ch.len_utf8();
+    }
+    let mut right = at;
+    while right < text.len() {
+        let ch = match text[right..].chars().next() {
+            Some(ch) => ch,
+            None => break,
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        right += ch.len_utf8();
+    }
+    if left < at && right > at {
+        text.replace_range(left..right, " ");
+    }
+}
+
+fn text_without_image_spans(text: &str, spans: &[ImageSpan]) -> Option<String> {
+    let mut out = text.to_string();
+    for span in spans.iter().rev() {
+        if span.start > span.end || span.end > out.len() {
+            continue;
+        }
+        if !out.is_char_boundary(span.start) || !out.is_char_boundary(span.end) {
+            continue;
+        }
+        out.replace_range(span.start..span.end, "");
+    }
+    if out.trim().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+pub(crate) fn image_paths_from_paste(
+    paste: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Option<Vec<PathBuf>> {
+    let segments = split_paste_segments(paste)?;
+    let mut paths = Vec::with_capacity(segments.len());
+    for segment in &segments {
+        let path = resolve_pasted_segment(segment, cwd, home)?;
+        if !sniff_image_leaf(&path) {
+            return None;
+        }
+        paths.push(path);
+    }
+    Some(paths)
+}
+
+fn split_paste_segments(paste: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut rest = paste;
+    loop {
+        rest = trim_start_whitespace(rest);
+        if rest.is_empty() {
+            break;
+        }
+        let (segment, next) = take_paste_segment(rest)?;
+        if segment.is_empty() {
+            return None;
+        }
+        segments.push(segment);
+        rest = next;
+    }
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments)
+    }
+}
+
+fn trim_start_whitespace(text: &str) -> &str {
+    let mut start = 0usize;
+    for ch in text.chars() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        start += ch.len_utf8();
+    }
+    &text[start..]
+}
+
+fn take_paste_segment(input: &str) -> Option<(String, &str)> {
+    let first = input.chars().next()?;
+    if first == '"' || first == '\'' {
+        return take_quoted_segment(input, first);
+    }
+    let mut end = 0usize;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            break;
+        }
+        if ch == '"' || ch == '\'' {
+            return None;
+        }
+        end += ch.len_utf8();
+    }
+    Some((input[..end].to_string(), &input[end..]))
+}
+
+fn take_quoted_segment(input: &str, quote: char) -> Option<(String, &str)> {
+    let mut buf = String::new();
+    let mut consumed = quote.len_utf8();
+    let mut closed = false;
+    for ch in input[quote.len_utf8()..].chars() {
+        consumed += ch.len_utf8();
+        if ch == quote {
+            closed = true;
+            break;
+        }
+        if ch == '"' || ch == '\'' {
+            return None;
+        }
+        buf.push(ch);
+    }
+    if !closed {
+        return None;
+    }
+    let next = &input[consumed..];
+    match next.chars().next() {
+        Some(ch) if !ch.is_whitespace() => None,
+        _ => Some((buf, next)),
+    }
+}
+
+fn resolve_pasted_segment(segment: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = file_url_to_path(segment) {
+        return Some(path);
+    }
+    let expanded = expand_tilde(segment, home)?;
+    if expanded.is_absolute() {
+        Some(expanded)
+    } else {
+        Some(cwd.join(expanded))
+    }
+}
+
+fn file_url_to_path(segment: &str) -> Option<PathBuf> {
+    if !segment.starts_with("file:") {
+        return None;
+    }
+    let parsed = url::Url::parse(segment).ok()?;
+    if parsed.scheme() != "file" {
+        return None;
+    }
+    match parsed.host_str() {
+        None => {}
+        Some(host) if host.eq_ignore_ascii_case("localhost") => {}
+        Some(_) => return None,
+    }
+    parsed.to_file_path().ok()
+}
+
+fn expand_tilde(path: &str, home: Option<&Path>) -> Option<PathBuf> {
+    if path == "~" {
+        return home.map(Path::to_path_buf);
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        let dir = home?;
+        return Some(dir.join(rest));
+    }
+    Some(PathBuf::from(path))
+}
+
+fn sniff_image_leaf(path: &Path) -> bool {
+    let mut file = match open_leaf_nofollow(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let mut buf = [0u8; 12];
+    let read = match file.read(&mut buf) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    image_magic(&buf[..read])
+}
+
+fn image_magic(input: &[u8]) -> bool {
+    if input.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return true;
+    }
+    if input.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return true;
+    }
+    if input.starts_with(b"GIF87a") || input.starts_with(b"GIF89a") {
+        return true;
+    }
+    input.len() >= 12 && input.starts_with(b"RIFF") && &input[8..12] == b"WEBP"
+}
+
+fn open_leaf_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nofollow_flags() | nonblock_flag())
+            .open(path)?;
+        let opened = file.metadata()?;
+        if !opened.file_type().is_file() {
+            drop(file);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        // A FIFO open can block; drop O_NONBLOCK only after fstat says regular.
+        clear_nonblock(file.as_raw_fd())?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "nofollow open is unsupported",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn nofollow_flags() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        0x20000 | 0x80000
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0x100 | 0x01000000
+    }
+}
+
+#[cfg(unix)]
+fn nonblock_flag() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        0x800
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0x4
+    }
+}
+
+#[cfg(unix)]
+fn clear_nonblock(fd: i32) -> std::io::Result<()> {
+    let flags = unsafe { fcntl(fd, 3, 0) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let cleared = flags & !nonblock_flag();
+    if cleared != flags {
+        let rc = unsafe { fcntl(fd, 4, cleared) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::{parse_input, ParsedInput, SlashCommand};
+    use crate::ui::SessionView;
 
     #[test]
     fn tab_resume_completes_with_trailing_space_and_closes_overlay() {
@@ -1810,5 +2354,324 @@ mod tests {
                 ("@a.rs:".len(), "@a.rs:".len() + "@b.rs".len())
             ]
         );
+    }
+
+    fn image_ref(path: &str) -> protocol::ImageRef {
+        protocol::ImageRef::path(path)
+    }
+
+    #[test]
+    fn insert_image_chip_is_not_a_typed_placeholder() {
+        let mut box_ = InputBox::default();
+        assert!(box_.insert_image("a].png\nb", image_ref("/tmp/a.png")));
+        assert_eq!(box_.buffer(), "[Image: a_.png_b]");
+        assert_eq!(box_.image_spans().len(), 1);
+        assert!(matches!(
+            &box_.elements[0].kind,
+            InputElementKind::Image { id } if id == &box_.image_spans()[0].id
+        ));
+        let span = &box_.image_spans()[0];
+        assert_eq!(
+            &box_.buffer()[span.start..span.end],
+            span.placeholder.as_str()
+        );
+        assert_eq!(span.image, image_ref("/tmp/a.png"));
+
+        assert!(box_.insert_image("a].png\nb", image_ref("/tmp/b.png")));
+        assert!(box_.buffer().contains("[Image: a_.png_b #2]"));
+        assert!(box_.insert_image("a].png\nb", image_ref("/tmp/c.png")));
+        assert!(box_.buffer().contains("[Image: a_.png_b #3]"));
+        assert_eq!(box_.image_spans().len(), 3);
+        assert!(box_.undo());
+        assert!(box_.undo());
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "");
+        assert!(box_.image_spans().is_empty());
+
+        assert!(box_.insert_image("a.png", image_ref("/tmp/a.png")));
+        box_.move_home();
+        box_.insert('x');
+        assert_eq!(box_.buffer(), "x[Image: a.png]");
+        assert_eq!(box_.image_spans()[0].start, 1);
+        box_.move_end();
+        box_.backspace();
+        assert_eq!(box_.buffer(), "x");
+        assert!(box_.image_spans().is_empty());
+        assert!(box_.elements.is_empty());
+
+        let mut typed = InputBox::default();
+        typed.insert_str("[Image: a.png]");
+        assert!(typed.image_spans().is_empty());
+        assert!(typed
+            .elements
+            .iter()
+            .all(|element| !matches!(element.kind, InputElementKind::Image { .. })));
+
+        let mut skills = InputBox::default();
+        skills.insert_str("/skills review ");
+        assert!(skills.insert_image("a.png", image_ref("/tmp/a.png")));
+        let submitted = skills.take_submission().expect("submission");
+        assert_eq!(submitted.command_text, "/skills review");
+        assert!(submitted.text.contains("[Image: a.png]"));
+        assert_eq!(submitted.image_spans.len(), 1);
+
+        let mut compact = InputBox::default();
+        compact.insert_str("/compact ");
+        assert!(compact.insert_image("a.png", image_ref("/tmp/a.png")));
+        let submitted = compact.take_submission().expect("submission");
+        assert!(matches!(
+            parse_input(&submitted.command_text),
+            ParsedInput::Slash(SlashCommand::Compact { .. })
+        ));
+        assert!(submitted.text.contains("[Image: a.png]"));
+
+        let mut spaced = InputBox::default();
+        spaced.insert_str("a  b ");
+        assert!(spaced.insert_image("a.png", image_ref("/tmp/a.png")));
+        spaced.insert_str("  c\nkeep  me");
+        let submitted = spaced.take_submission().expect("submission");
+        assert_eq!(submitted.command_text, "a  b c\nkeep  me");
+
+        let mut only = InputBox::default();
+        assert!(only.insert_image("a.png", image_ref("/tmp/a.png")));
+        let before = only.history_len();
+        let submitted = only.take_submission().expect("chip only");
+        assert_eq!(submitted.command_text, "");
+        assert_eq!(submitted.text, "[Image: a.png]");
+        assert_eq!(only.history_len(), before);
+
+        let mut slash = InputBox::default();
+        for ch in "/comp".chars() {
+            slash.insert(ch);
+        }
+        assert!(slash.overlay_open());
+        assert!(slash.insert_image("a.png", image_ref("/tmp/a.png")));
+        let submitted = slash.take_submission().expect("submission");
+        assert_ne!(submitted.text, "/compact");
+        assert!(submitted.text.contains("[Image: a.png]"));
+
+        let mut continued = InputBox::default();
+        for ch in "foo\\".chars() {
+            continued.insert(ch);
+        }
+        assert!(continued.take_submission().is_none());
+        assert!(continued.insert_image("a.png", image_ref("/tmp/a.png")));
+        let submitted = continued.take_submission().expect("joined");
+        assert_eq!(submitted.text, "foo\n[Image: a.png]");
+        assert_eq!(submitted.image_spans[0].start, "foo\n".len());
+        assert_eq!(
+            &submitted.text[submitted.image_spans[0].start..submitted.image_spans[0].end],
+            "[Image: a.png]"
+        );
+
+        let mut painted = InputBox::default();
+        assert!(painted.insert_image("a.png", image_ref("/tmp/a.png")));
+        let ranges: Vec<(usize, usize)> = painted
+            .image_spans()
+            .iter()
+            .map(|span| (span.start, span.end))
+            .collect();
+        let layout = super::super::app::layout_input(
+            painted.buffer(),
+            painted.cursor(),
+            40,
+            2,
+            "",
+            &[],
+            None,
+            &ranges,
+        );
+        let chip = layout.lines[0]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("[Image:"))
+            .expect("image chip span");
+        assert_eq!(
+            chip.style.fg,
+            Some(ratatui::style::Color::Rgb(
+                super::super::FG.0,
+                super::super::FG.1,
+                super::super::FG.2
+            ))
+        );
+        assert_eq!(chip.style.bg, None);
+        assert!(layout
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .all(|span| {
+                span.style.fg
+                    != Some(ratatui::style::Color::Rgb(
+                        super::super::TOOL_PATH.0,
+                        super::super::TOOL_PATH.1,
+                        super::super::TOOL_PATH.2,
+                    ))
+            }));
+
+        let mut view = super::super::TuiView::headless_for_test(80, 24);
+        view.set_queue(&crate::ui::PromptQueueView {
+            running_prompt_id: Some("running".into()),
+            queued: vec![shell::QueuedPromptView {
+                prompt_id: "q1".into(),
+                preview: "later".into(),
+                text: "later".into(),
+                image_spans: Vec::new(),
+                kind: shell::QueuedKind::Prompt,
+                inject: false,
+                leased: false,
+            }],
+            unconfirmed: Vec::new(),
+        });
+        assert!(view.input.insert_image("a.png", image_ref("/tmp/a.png")));
+        let event = view.handle_crossterm(crossterm::event::Event::Key(
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Enter,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        ));
+        assert!(
+            matches!(event, Some(crate::ui::InputEvent::ComposerSubmit(ref submission)) if submission.command_text.is_empty() && !submission.image_spans.is_empty()),
+            "chip-only enter must submit the chip, not the queue head: {event:?}"
+        );
+        assert!(view.input.insert_image("b.png", image_ref("/tmp/b.png")));
+        let draft = view.input_draft();
+        assert_eq!(draft.image_spans.len(), 1);
+        view.clear_input();
+        assert!(view.input.image_spans().is_empty());
+        view.set_input_draft(&draft);
+        assert_eq!(view.input.buffer(), draft.text);
+        assert_eq!(view.input.image_spans(), draft.image_spans.as_slice());
+    }
+
+    #[test]
+    fn history_ignores_whitespace_left_by_an_image_chip() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("older");
+        assert_eq!(box_.submit().as_deref(), Some("older"));
+        assert_eq!(box_.history_len(), 1);
+        box_.insert_str(" ");
+        assert!(box_.insert_image("a.png", image_ref("/tmp/a.png")));
+        box_.insert_str(" ");
+        let _ = box_.take_submission().expect("image submission");
+        assert_eq!(box_.history_len(), 1);
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "older");
+    }
+
+    #[test]
+    fn history_up_strips_image_placeholders_and_down_restores_spans() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("older");
+        assert_eq!(box_.submit().as_deref(), Some("older"));
+        box_.insert_str("look ");
+        assert!(box_.insert_image("a.png", image_ref("/tmp/a.png")));
+        let _ = box_.take_submission().expect("submission");
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "look ");
+        assert!(box_.image_spans().is_empty());
+        assert!(box_.elements.is_empty());
+        box_.history(1);
+        assert_eq!(box_.buffer(), "");
+
+        box_.insert_str("draft ");
+        assert!(box_.insert_image("b.png", image_ref("/tmp/b.png")));
+        let draft = box_.buffer().to_string();
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "look ");
+        assert!(box_.image_spans().is_empty());
+        box_.history(1);
+        assert_eq!(box_.buffer(), draft);
+        assert_eq!(box_.image_spans().len(), 1);
+        assert_eq!(box_.image_spans()[0].placeholder, "[Image: b.png]");
+        let span = box_.image_spans()[0].clone();
+        assert_eq!(
+            &box_.buffer()[span.start..span.end],
+            span.placeholder.as_str()
+        );
+        assert!(matches!(&box_.elements[0].kind, InputElementKind::Image { id } if id == &span.id));
+    }
+
+    #[test]
+    fn image_paths_from_paste_accepts_quoted_file_urls_and_rejects_bad_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        std::fs::write(cwd.join("pic.png"), png).unwrap();
+        let spaced = cwd.join("my shot.png");
+        std::fs::write(&spaced, png).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("tilde.png"), png).unwrap();
+
+        let relative = image_paths_from_paste("pic.png", cwd, Some(home.path())).unwrap();
+        assert_eq!(relative, vec![cwd.join("pic.png")]);
+
+        let quoted = format!("\"{}\"", spaced.display());
+        assert_eq!(
+            image_paths_from_paste(&quoted, cwd, Some(home.path())).unwrap(),
+            vec![spaced.clone()]
+        );
+
+        let encoded = spaced.display().to_string().replace(' ', "%20");
+        let file_url = format!("file://{encoded}");
+        assert_eq!(
+            image_paths_from_paste(&file_url, cwd, None).unwrap(),
+            vec![spaced.clone()]
+        );
+        let localhost = format!("file://localhost{encoded}");
+        assert_eq!(
+            image_paths_from_paste(&localhost, cwd, None).unwrap(),
+            vec![spaced.clone()]
+        );
+
+        assert!(image_paths_from_paste("see pic.png please", cwd, None).is_none());
+        assert!(image_paths_from_paste("\"pic.png", cwd, None).is_none());
+        assert!(
+            image_paths_from_paste(&format!("file://example.com{encoded}"), cwd, None).is_none()
+        );
+        assert_eq!(
+            image_paths_from_paste("~/tilde.png", cwd, Some(home.path())).unwrap(),
+            vec![home.path().join("tilde.png")]
+        );
+        assert!(image_paths_from_paste("~/tilde.png", cwd, None).is_none());
+
+        let mut view = super::super::TuiView::headless_for_test(80, 24);
+        view.set_header(None, cwd);
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Paste("pic.png".into()))
+            .is_none());
+        assert_eq!(view.input.buffer(), "[Image: pic.png]");
+        assert_eq!(view.input.image_spans().len(), 1);
+        assert!(view
+            .handle_crossterm(crossterm::event::Event::Paste("see pic.png please".into()))
+            .is_none());
+        assert!(view.input.buffer().contains("see pic.png please"));
+        assert_eq!(view.input.image_spans().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paste_fifo_is_not_an_image_within_two_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("paste.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let pasted = fifo.to_str().unwrap().to_string();
+        let cwd = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let found = image_paths_from_paste(&pasted, &cwd, None);
+            let _ = tx.send(found);
+        });
+        let found = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(found) => found,
+            Err(_) => {
+                eprintln!("fifo paste sniff blocked for 2 seconds");
+                std::process::exit(1);
+            }
+        };
+        assert!(found.is_none());
     }
 }

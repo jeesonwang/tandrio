@@ -1,16 +1,37 @@
-use protocol::InvocationOutcome;
-use rmcp::model::{CallToolResult, ContentBlock, ResourceContents};
+use protocol::{ImageRef, InvocationOutcome};
+use rmcp::model::{CallToolResult, ContentBlock, ImageContent, ResourceContents};
 use tools::ToolRunResult;
 
 use crate::{MAX_PROMPT_TEXT_BYTES, MAX_SUMMARY_BYTES};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedImageBlock {
+    Stored {
+        index: usize,
+        image: ImageRef,
+        mime: &'static str,
+    },
+    Omitted {
+        index: usize,
+        declared_mime: String,
+    },
+}
+
 const TRUNCATION_NOTICE: &str = "\n[truncated]";
 
 pub fn render_result(result: CallToolResult) -> ToolRunResult {
+    render_result_with_images(result, Vec::new())
+}
+
+pub fn render_result_with_images(
+    result: CallToolResult,
+    blocks: Vec<PreparedImageBlock>,
+) -> ToolRunResult {
     let is_error = result.is_error.unwrap_or(false);
     let mut parts = Vec::new();
-    for block in &result.content {
-        if let Some(part) = render_block(block) {
+    let mut images = Vec::new();
+    for (index, block) in result.content.iter().enumerate() {
+        if let Some(part) = render_block(block, index, &blocks, &mut images) {
             parts.push(part);
         }
     }
@@ -37,17 +58,23 @@ pub fn render_result(result: CallToolResult) -> ToolRunResult {
     } else {
         truncate_utf8(&prompt_text, MAX_SUMMARY_BYTES)
     };
-    if is_error {
+    let run = if is_error {
         ToolRunResult::from_outcome(InvocationOutcome::Failed, prompt_text, summary)
     } else {
         ToolRunResult::from_outcome(InvocationOutcome::Succeeded, prompt_text, summary)
-    }
+    };
+    run.with_images(images)
 }
 
-fn render_block(block: &ContentBlock) -> Option<String> {
+fn render_block(
+    block: &ContentBlock,
+    index: usize,
+    prepared: &[PreparedImageBlock],
+    images: &mut Vec<ImageRef>,
+) -> Option<String> {
     match block {
         ContentBlock::Text(text) => Some(text.text.clone()),
-        ContentBlock::Image(image) => Some(format!("[omitted image {}]", image.mime_type)),
+        ContentBlock::Image(image) => Some(render_image(image, index, prepared, images)),
         ContentBlock::Audio(audio) => Some(format!("[omitted audio {}]", audio.mime_type)),
         ContentBlock::ResourceLink(link) => Some(format!("[resource_link {}]", link.uri)),
         ContentBlock::Resource(resource) => match &resource.resource {
@@ -59,6 +86,39 @@ fn render_block(block: &ContentBlock) -> Option<String> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+fn render_image(
+    image: &ImageContent,
+    index: usize,
+    prepared: &[PreparedImageBlock],
+    images: &mut Vec<ImageRef>,
+) -> String {
+    match find_prepared(prepared, index) {
+        Some(PreparedImageBlock::Stored {
+            image: stored,
+            mime,
+            ..
+        }) => {
+            images.push(stored.clone());
+            format!("[image {mime}]")
+        }
+        Some(PreparedImageBlock::Omitted { declared_mime, .. }) => {
+            format!("[omitted image {declared_mime}]")
+        }
+        None => format!("[omitted image {}]", image.mime_type),
+    }
+}
+
+fn find_prepared(prepared: &[PreparedImageBlock], index: usize) -> Option<&PreparedImageBlock> {
+    prepared.iter().find(|block| prepared_index(block) == index)
+}
+
+fn prepared_index(block: &PreparedImageBlock) -> usize {
+    match block {
+        PreparedImageBlock::Stored { index, .. } => *index,
+        PreparedImageBlock::Omitted { index, .. } => *index,
     }
 }
 

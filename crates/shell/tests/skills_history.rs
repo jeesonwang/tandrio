@@ -148,6 +148,7 @@ async fn call_load_skill(ctx: &TurnCtx, call_id: &str, args: &str) {
         .push_tool_result(ToolResultItem {
             tool_call_id: call_id.into(),
             content: result.prompt_text,
+            images: Vec::new(),
             ok: Some(result.ok),
             display: result
                 .display
@@ -238,6 +239,7 @@ async fn prompt_and_wait(
         text: text.into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(8), rx)
         .await
@@ -506,6 +508,7 @@ async fn skill_invocation_outcome_display_round_trip_and_provider_omits_ui() {
     chat.push_tool_result(ToolResultItem {
         tool_call_id: "c1".into(),
         content: "FULL_CONTENT loaded skill body".into(),
+        images: Vec::new(),
         ok: Some(true),
         display: Some(skill_display()),
         outcome: Some(InvocationOutcome::Succeeded),

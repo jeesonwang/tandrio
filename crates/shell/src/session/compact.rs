@@ -261,8 +261,13 @@ async fn compact_full_replace(
         }
         let request_items =
             compact_stage_items(current, &history, &prompt, context_window, tool_tokens);
-        let request =
+        let mut request =
             compact_summarizer_request(&ctx.provider_scope, request_items, tool_defs.clone());
+        if let Some(path) = ctx.chat.persistent_path() {
+            if let Some(file_name) = path.file_name().and_then(|name| name.to_str()) {
+                request.image_root = Some(path.with_file_name(format!("{file_name}.images")));
+            }
+        }
         if estimate_request_token_budget(&request).input_tokens() > context_window {
             last_failure_was_overflow = true;
             stage = current.next();
@@ -919,6 +924,79 @@ mod tests {
         )));
     }
 
+    #[tokio::test]
+    async fn compaction_request_carries_session_image_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, probe) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        seed_user_turns(&chat, 1, "a1").await;
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+        let file_name = path.file_name().unwrap().to_str().unwrap();
+        let expected = path.with_file_name(format!("{file_name}.images"));
+        let compact: Vec<_> = probe
+            .captured_requests()
+            .into_iter()
+            .filter(|request| request.tool_choice == protocol::ToolChoice::None)
+            .collect();
+        assert!(!compact.is_empty());
+        for request in &compact {
+            assert_eq!(request.image_root, Some(expected.clone()));
+        }
+
+        let injected_path = dir.path().join("injected.jsonl");
+        let injected =
+            ChatStateHandle::spawn_with_writer(injected_path, tokio::io::sink(), "sys".into())
+                .await
+                .unwrap();
+        let (sampler, probe) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            injected.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        seed_user_turns(&injected, 1, "a1").await;
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        let _ = timeout(Duration::from_secs(2), rx).await;
+        let compact: Vec<_> = probe
+            .captured_requests()
+            .into_iter()
+            .filter(|request| request.tool_choice == protocol::ToolChoice::None)
+            .collect();
+        assert!(
+            !compact.is_empty(),
+            "injected writer must still submit a compaction request"
+        );
+        for request in &compact {
+            assert_eq!(request.image_root, None);
+        }
+    }
+
     #[test]
     fn summarizer_prompt_contains_five_sections_and_optional_focus() {
         let base = build_summarizer_prompt(None);
@@ -1189,6 +1267,7 @@ mod tests {
             text: "go".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),

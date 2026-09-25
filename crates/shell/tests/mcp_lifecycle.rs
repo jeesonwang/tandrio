@@ -143,6 +143,7 @@ async fn immediate_prompt_waits_for_initialize_instead_of_sampling() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(
@@ -192,6 +193,7 @@ async fn cancel_hanging_initialize_without_prompt() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     let outcome = timeout(Duration::from_secs(5), rx)
         .await
@@ -219,6 +221,7 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(
@@ -236,6 +239,7 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
         text: "queued".into(),
         route: FollowUpRoute::Queue,
         respond_to: queued_tx,
+        image_spans: Vec::new(),
     });
     let (ack_tx, ack_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
@@ -279,6 +283,7 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     let outcome = timeout(Duration::from_secs(5), rx)
         .await
@@ -310,6 +315,7 @@ async fn cancel_hanging_list_changed_refresh() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(
@@ -345,6 +351,7 @@ async fn cancel_hanging_list_changed_refresh() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(
@@ -383,6 +390,7 @@ async fn notify_during_refresh_does_not_block_sampling() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(
@@ -435,6 +443,7 @@ async fn next_prompt_after_idle_dirty_refreshes_generation() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(
@@ -498,6 +507,7 @@ async fn failed_refresh_removes_that_server_and_keeps_others() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(
@@ -722,6 +732,7 @@ async fn prompt_during_reconnect_waits_for_extensions() {
         text: "hi".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     recv_until(&mut spawned.events, |event| {
         matches!(

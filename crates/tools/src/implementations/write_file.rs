@@ -115,6 +115,7 @@ mod tests {
                 dir.path().to_path_buf(),
             )),
             snapshot: None,
+            image_store: None,
         };
         let result = WriteFileTool
             .run(

@@ -45,7 +45,8 @@ mod session_ops;
 pub(crate) use crate::ui::UiOperation;
 #[allow(unused_imports)]
 pub use crate::ui::{
-    InputEvent, McpsOverlayRow, PromptQueueView, RewindPick, SessionPickerEntry, SkillsOverlayItem,
+    ComposerDraft, InputEvent, McpsOverlayRow, PromptQueueView, RewindPick, SessionPickerEntry,
+    SkillsOverlayItem, Submission,
 };
 pub use shell::{QueuedKind, QueuedPromptView};
 
@@ -71,9 +72,10 @@ pub(crate) use runtime::{AfterCancel, CancelWait, SessionRuntime, StatusSnapshot
 #[allow(unused_imports)]
 pub(crate) use session_ops::{
     advance_cancelling_to_creating, apply_replaced_session_to_view, apply_restore_rows,
-    host_session_factory, install_prepared_session, reject_compact_message, session_busy,
-    start_session_replace, PreparedSession, ReplaceBusy, SessionCreateFuture, SessionFactory,
-    SessionReplacePhase, SessionReplaceRequest, UninstalledHandleGuard,
+    bind_view_session_images, host_session_factory, install_prepared_session,
+    reject_compact_message, session_busy, start_session_replace, PreparedSession, ReplaceBusy,
+    SessionCreateFuture, SessionFactory, SessionReplacePhase, SessionReplaceRequest,
+    UninstalledHandleGuard,
 };
 pub use session_ops::{handle_clear, handle_exit};
 
@@ -720,6 +722,7 @@ mod tests {
             "review".into(),
             String::new(),
             "/skills review".into(),
+            Vec::new(),
         );
         assert!(
             view.overlay_open(OverlayKind::Skills),
@@ -746,6 +749,7 @@ mod tests {
             "review".into(),
             String::new(),
             "/skills review".into(),
+            Vec::new(),
         );
         assert!(
             !view.overlay_open(OverlayKind::Skills),
@@ -900,6 +904,7 @@ mod tests {
             "review".into(),
             String::new(),
             "/skills review".into(),
+            Vec::new(),
         );
         assert!(
             view.overlay_open(crate::ui::OverlayKind::Skills),

@@ -17,13 +17,15 @@ use crate::session_ui::{
 };
 use crate::settings_menu::SettingId;
 use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind, ToastKind};
-use crate::ui::{OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh};
+use crate::ui::{
+    ComposerDraft, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
+};
 use agent::AgentDefinition;
 use chat::ChatStateHandle;
 use mcp::{McpServerInfo, McpServerStatus};
 use protocol::{
-    ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ProviderScope, SessionMetaItem,
-    ToolCall,
+    ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ImageRef, ImageSpan,
+    ProviderScope, SessionMetaItem, ToolCall,
 };
 use sampler::derive_provider_scope;
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
@@ -105,6 +107,7 @@ struct RecordingView {
     turn_ended: Arc<AtomicUsize>,
     turn_begun: Arc<AtomicUsize>,
     input_text: Arc<Mutex<Option<String>>>,
+    input_spans: Vec<ImageSpan>,
     input_sets: Arc<AtomicUsize>,
     systems: Arc<Mutex<Vec<String>>>,
     delete_overlay: Arc<Mutex<Option<()>>>,
@@ -129,6 +132,7 @@ impl RecordingView {
             turn_ended: Arc::new(AtomicUsize::new(0)),
             turn_begun: Arc::new(AtomicUsize::new(0)),
             input_text: Arc::new(Mutex::new(None)),
+            input_spans: Vec::new(),
             input_sets: Arc::new(AtomicUsize::new(0)),
             systems: Arc::new(Mutex::new(Vec::new())),
             delete_overlay: Arc::new(Mutex::new(None)),
@@ -223,6 +227,7 @@ impl SessionView for RecordingView {
     }
     fn clear_input(&mut self) {
         *self.input_text.lock().expect("input_text") = Some(String::new());
+        self.input_spans.clear();
         self.inner.clear_input();
     }
     fn input_text(&self) -> String {
@@ -235,7 +240,20 @@ impl SessionView for RecordingView {
     fn set_input(&mut self, text: &str) {
         self.input_sets.fetch_add(1, Ordering::SeqCst);
         *self.input_text.lock().expect("input_text") = Some(text.to_string());
+        self.input_spans.clear();
         self.inner.set_input(text);
+    }
+    fn input_draft(&self) -> ComposerDraft {
+        ComposerDraft {
+            text: self.input_text(),
+            image_spans: self.input_spans.clone(),
+        }
+    }
+    fn set_input_draft(&mut self, draft: &ComposerDraft) {
+        self.input_sets.fetch_add(1, Ordering::SeqCst);
+        *self.input_text.lock().expect("input_text") = Some(draft.text.clone());
+        self.input_spans = draft.image_spans.clone();
+        self.inner.set_input_draft(draft);
     }
     fn take_input(&mut self) -> Option<String> {
         Some(
@@ -440,11 +458,29 @@ fn runtime_with_mailbox() -> (SessionRuntime, mpsc::UnboundedReceiver<SessionCom
     (rt, cmd_rx)
 }
 
+fn image_span(id: &str, start: usize, end: usize, placeholder: &str) -> ImageSpan {
+    ImageSpan {
+        id: id.into(),
+        start,
+        end,
+        placeholder: placeholder.into(),
+        image: ImageRef::path(format!("/tmp/{id}.png")),
+    }
+}
+
+fn set_recorded_draft(view: &mut RecordingView, text: &str, spans: Vec<ImageSpan>) {
+    view.set_input_draft(&ComposerDraft {
+        text: text.into(),
+        image_spans: spans,
+    });
+}
+
 fn wait_item(id: &str, text: &str) -> QueuedPromptView {
     QueuedPromptView {
         prompt_id: id.into(),
         preview: text.into(),
         text: text.into(),
+        image_spans: Vec::new(),
         kind: QueuedKind::Prompt,
         inject: false,
         leased: false,
@@ -594,6 +630,7 @@ fn spawn_latched_handle_at(
                                 kind: QueuedKind::Prompt,
                                 inject: false,
                                 leased: false,
+                                image_spans: Vec::new(),
                             }],
                         });
                     }
@@ -1400,6 +1437,7 @@ fn queued_turn_clock_starts_on_prompt_started_not_turn_ended() {
         kind: QueuedKind::Prompt,
         inject: false,
         leased: false,
+        image_spans: Vec::new(),
     });
     rt.apply_prompt_lifecycle(
         &SessionEvent::TurnEnded {
@@ -1441,6 +1479,7 @@ async fn queue_edit_steer_keeps_drain_fallback_for_stale_target() {
         InputEvent::QueueEdit {
             prompt_id: "next".into(),
             text: "edited".into(),
+            image_spans: Vec::new(),
             then: crate::ui::QueueEditThen::Steer,
         },
         &mut RecordingView::new(),
@@ -1460,7 +1499,10 @@ fn ctrl_c(editing: bool, id: Option<&str>, stash: Option<&str>) -> InputEvent {
     InputEvent::CtrlC {
         queue_edit_aborted: editing,
         editing_prompt_id: id.map(str::to_string),
-        edit_stash: stash.map(str::to_string),
+        edit_stash: stash.map(|text| ComposerDraft {
+            text: text.to_string(),
+            image_spans: Vec::new(),
+        }),
     }
 }
 
@@ -1503,10 +1545,12 @@ async fn ctrl_c_restores_queue_text_without_submit() {
             shell::RestoredQueueItem {
                 prompt_id: "A".into(),
                 text: "a".into(),
+                image_spans: Vec::new(),
             },
             shell::RestoredQueueItem {
                 prompt_id: "B".into(),
                 text: "b".into(),
+                image_spans: Vec::new(),
             },
         ],
     );
@@ -1539,10 +1583,12 @@ async fn ctrl_c_restore_keeps_unsaved_edit_then_stash() {
             shell::RestoredQueueItem {
                 prompt_id: "A".into(),
                 text: "saved-a".into(),
+                image_spans: Vec::new(),
             },
             shell::RestoredQueueItem {
                 prompt_id: "B".into(),
                 text: "b".into(),
+                image_spans: Vec::new(),
             },
         ],
     );
@@ -1585,6 +1631,7 @@ async fn idle_ctrl_c_restores_queue_without_ack() {
         vec![shell::RestoredQueueItem {
             prompt_id: "A".into(),
             text: "a".into(),
+            image_spans: Vec::new(),
         }],
     );
     assert_eq!(view.input_text(), "a\nD");
@@ -1673,6 +1720,7 @@ async fn ctrl_c_restore_includes_row_not_yet_in_ui() {
         vec![shell::RestoredQueueItem {
             prompt_id: "A".into(),
             text: "hidden-full".into(),
+            image_spans: Vec::new(),
         }],
     );
     assert_eq!(view.input_text(), "hidden-full\nD");
@@ -1693,6 +1741,7 @@ async fn ctrl_c_restore_omits_row_steered_before_drop() {
         vec![shell::RestoredQueueItem {
             prompt_id: "A".into(),
             text: "a".into(),
+            image_spans: Vec::new(),
         }],
     );
     assert_eq!(view.input_text(), "a\nD");
@@ -1716,14 +1765,213 @@ async fn ctrl_c_restore_typing_while_waiting_does_not_overwrite() {
             shell::RestoredQueueItem {
                 prompt_id: "A".into(),
                 text: "saved-a".into(),
+                image_spans: Vec::new(),
             },
             shell::RestoredQueueItem {
                 prompt_id: "B".into(),
                 text: "B".into(),
+                image_spans: Vec::new(),
             },
         ],
     );
     assert_eq!(view.input_text(), "A3\nB\nD");
+}
+
+fn restored_row(id: &str, text: &str, spans: Vec<ImageSpan>) -> shell::RestoredQueueItem {
+    shell::RestoredQueueItem {
+        prompt_id: id.into(),
+        text: text.into(),
+        image_spans: spans,
+    }
+}
+
+#[tokio::test]
+async fn ctrl_c_restore_shifts_image_spans_per_segment() {
+    let (mut rt, _cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("C".into());
+    rt.queue.queued = vec![wait_item("A", "first"), wait_item("B", "second")];
+    let first = image_span("first", 0, "first".len(), "first");
+    let second = image_span("second", 0, "second".len(), "second");
+    let draft = image_span("draft", 0, "draft".len(), "draft");
+    let mut view = RecordingView::new();
+    set_recorded_draft(&mut view, "draft", vec![draft.clone()]);
+    rt.dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
+    apply_restore_rows_from_wait(
+        &mut rt.cancel_wait,
+        &mut view,
+        vec![
+            restored_row("A", "first", vec![first.clone()]),
+            restored_row("B", "second", vec![second.clone()]),
+        ],
+    );
+    let restored = view.input_draft();
+    assert_eq!(restored.text, "first\nsecond\ndraft");
+    let mut shifted_second = second;
+    shifted_second.start = "first\n".len();
+    shifted_second.end = shifted_second.start + "second".len();
+    let mut shifted_draft = draft;
+    shifted_draft.start = "first\nsecond\n".len();
+    shifted_draft.end = shifted_draft.start + "draft".len();
+    assert_eq!(
+        restored.image_spans,
+        vec![first, shifted_second, shifted_draft]
+    );
+}
+
+#[tokio::test]
+async fn ctrl_c_restore_shifts_trimmed_leading_bytes() {
+    let (mut rt, _cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("C".into());
+    let first = image_span("first", 1, 1 + "first".len(), "first");
+    let draft = image_span("draft", 0, "draft".len(), "draft");
+    let mut view = RecordingView::new();
+    set_recorded_draft(&mut view, "draft", vec![draft.clone()]);
+    rt.dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
+    apply_restore_rows_from_wait(
+        &mut rt.cancel_wait,
+        &mut view,
+        vec![restored_row("A", " first", vec![first.clone()])],
+    );
+    let restored = view.input_draft();
+    assert_eq!(restored.text, "first\ndraft");
+    let mut shifted_first = first;
+    shifted_first.start = 0;
+    shifted_first.end = "first".len();
+    let mut shifted_draft = draft;
+    shifted_draft.start = "first\n".len();
+    shifted_draft.end = shifted_draft.start + "draft".len();
+    assert_eq!(restored.image_spans, vec![shifted_first, shifted_draft]);
+}
+
+#[tokio::test]
+async fn ctrl_c_restore_edited_row_uses_composer_spans() {
+    let (mut rt, _cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("C".into());
+    let composer = image_span("composer", 0, "A2".len(), "A2");
+    let stored = image_span("stored", 0, "saved-a".len(), "saved-a");
+    let queued = image_span("queued", 0, "b".len(), "b");
+    let stashed = image_span("stashed", 0, "D".len(), "D");
+    let mut view = RecordingView::new();
+    set_recorded_draft(&mut view, "A2", vec![composer.clone()]);
+    rt.dispatch_input(
+        InputEvent::CtrlC {
+            queue_edit_aborted: true,
+            editing_prompt_id: Some("A".into()),
+            edit_stash: Some(ComposerDraft {
+                text: "D".into(),
+                image_spans: vec![stashed.clone()],
+            }),
+        },
+        &mut view,
+    )
+    .await;
+    apply_restore_rows_from_wait(
+        &mut rt.cancel_wait,
+        &mut view,
+        vec![
+            restored_row("A", "saved-a", vec![stored]),
+            restored_row("B", "b", vec![queued.clone()]),
+        ],
+    );
+    let restored = view.input_draft();
+    assert_eq!(restored.text, "A2\nb\nD");
+    let mut shifted_queued = queued;
+    shifted_queued.start = "A2\n".len();
+    shifted_queued.end = shifted_queued.start + 1;
+    let mut shifted_stash = stashed;
+    shifted_stash.start = "A2\nb\n".len();
+    shifted_stash.end = shifted_stash.start + 1;
+    assert_eq!(
+        restored.image_spans,
+        vec![composer, shifted_queued, shifted_stash]
+    );
+    assert!(restored.image_spans.iter().all(|span| span.id != "stored"));
+}
+
+#[tokio::test]
+async fn ctrl_c_restore_stale_composer_keeps_current_spans() {
+    let (mut rt, _cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("C".into());
+    let snapshot = image_span("snapshot", 0, "A2".len(), "A2");
+    let current = image_span("current", 0, "A3".len(), "A3");
+    let stored = image_span("stored", 0, "saved-a".len(), "saved-a");
+    let queued = image_span("queued", 0, "B".len(), "B");
+    let stashed = image_span("stashed", 0, "D".len(), "D");
+    let mut view = RecordingView::new();
+    set_recorded_draft(&mut view, "A2", vec![snapshot]);
+    rt.dispatch_input(
+        InputEvent::CtrlC {
+            queue_edit_aborted: true,
+            editing_prompt_id: Some("A".into()),
+            edit_stash: Some(ComposerDraft {
+                text: "D".into(),
+                image_spans: vec![stashed.clone()],
+            }),
+        },
+        &mut view,
+    )
+    .await;
+    set_recorded_draft(&mut view, "A3", vec![current.clone()]);
+    apply_restore_rows_from_wait(
+        &mut rt.cancel_wait,
+        &mut view,
+        vec![
+            restored_row("A", "saved-a", vec![stored]),
+            restored_row("B", "B", vec![queued.clone()]),
+        ],
+    );
+    let restored = view.input_draft();
+    assert_eq!(restored.text, "A3\nB\nD");
+    let mut shifted_queued = queued;
+    shifted_queued.start = "A3\n".len();
+    shifted_queued.end = shifted_queued.start + 1;
+    let mut shifted_stash = stashed;
+    shifted_stash.start = "A3\nB\n".len();
+    shifted_stash.end = shifted_stash.start + 1;
+    assert_eq!(
+        restored.image_spans,
+        vec![current, shifted_queued, shifted_stash]
+    );
+    assert!(restored.image_spans.iter().all(|span| span.id != "stored"));
+    assert!(restored
+        .image_spans
+        .iter()
+        .all(|span| span.id != "snapshot"));
+}
+
+#[tokio::test]
+async fn ctrl_c_restore_invalid_span_restores_nothing() {
+    let (mut rt, _cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("C".into());
+    let draft = image_span("draft", 0, "draft".len(), "draft");
+    let bad = image_span("bad", 0, "first".len(), "nope!");
+    let mut view = RecordingView::new();
+    set_recorded_draft(&mut view, "draft", vec![draft.clone()]);
+    rt.dispatch_input(ctrl_c(false, None, None), &mut view)
+        .await;
+    apply_restore_rows_from_wait(
+        &mut rt.cancel_wait,
+        &mut view,
+        vec![
+            restored_row("A", "first", vec![bad]),
+            restored_row(
+                "B",
+                "second",
+                vec![image_span("second", 0, "second".len(), "second")],
+            ),
+        ],
+    );
+    let restored = view.input_draft();
+    assert_eq!(restored.text, "draft");
+    assert_eq!(restored.image_spans, vec![draft]);
+    assert!(view
+        .systems
+        .lock()
+        .expect("systems")
+        .iter()
+        .any(|text| text == "image attachment state invalid"));
 }
 
 #[tokio::test]
@@ -1750,10 +1998,12 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                             shell::RestoredQueueItem {
                                 prompt_id: "A".into(),
                                 text: "a".into(),
+                                image_spans: Vec::new(),
                             },
                             shell::RestoredQueueItem {
                                 prompt_id: "B".into(),
                                 text: "b".into(),
+                                image_spans: Vec::new(),
                             },
                         ]);
                     });
@@ -1888,6 +2138,7 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
                         let _ = respond_to.send(vec![shell::RestoredQueueItem {
                             prompt_id: "A".into(),
                             text: "a".into(),
+                            image_spans: Vec::new(),
                         }]);
                     });
                 }
@@ -2033,8 +2284,13 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
                                 shell::RestoredQueueItem {
                                     prompt_id: "A".into(),
                                     text: "a".into(),
+                                    image_spans: Vec::new(),
                                 },
-                                shell::RestoredQueueItem { prompt_id, text },
+                                shell::RestoredQueueItem {
+                                    prompt_id,
+                                    text,
+                                    image_spans: Vec::new(),
+                                },
                             ]);
                         });
                     } else {
@@ -2232,6 +2488,7 @@ async fn second_ctrl_c_before_ack_exits() {
         vec![shell::RestoredQueueItem {
             prompt_id: "A".into(),
             text: "a".into(),
+            image_spans: Vec::new(),
         }],
     );
     assert_eq!(view.input_text(), "D");
@@ -2329,6 +2586,7 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
                 kind: QueuedKind::Prompt,
                 inject: false,
                 leased: false,
+                image_spans: Vec::new(),
             },
             QueuedPromptView {
                 prompt_id: "C".into(),
@@ -2337,6 +2595,7 @@ fn authoritative_queue_state_recovers_after_ctrl_c() {
                 kind: QueuedKind::Prompt,
                 inject: false,
                 leased: false,
+                image_spans: Vec::new(),
             },
         ],
     });
@@ -3024,6 +3283,7 @@ async fn clear_creation_failure_keeps_old_session_alive() {
         text: "hello".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     let outcome = timeout(Duration::from_secs(2), rx)
         .await
@@ -4448,6 +4708,85 @@ async fn successful_rewind_restores_prompt_in_view() {
     })
     .await
     .expect("successful rewind should restore the prompt");
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after /exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rewind_had_images_restores_text_only_notice() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let mut report = successful_rewind_report();
+    report.prompt_text = Some("[Image: a.png] look".into());
+    report.had_images = true;
+    let (ui, input_tx, latch, input_text, systems) =
+        start_recording_rewind_ui(open_rx, report).await;
+
+    confirm_rewind(&input_tx, &latch).await;
+    let _ = open_tx.send(());
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let text = input_text.lock().expect("input_text").clone();
+            let lines = systems.lock().expect("systems").clone();
+            if text.as_deref() == Some("[Image: a.png] look")
+                && lines
+                    .iter()
+                    .any(|line| line == "rewind restored text only; reattach images")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("image rewind should restore plain text and the reattach notice");
+    let lines = systems.lock().expect("systems").clone();
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.as_str() == "rewind restored text only; reattach images")
+            .count(),
+        1
+    );
+
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish after /exit")
+        .expect("ui task");
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn rewind_had_images_text_only_omits_notice() {
+    let (open_tx, open_rx) = oneshot::channel::<()>();
+    let (ui, input_tx, latch, input_text, systems) =
+        start_recording_rewind_ui(open_rx, successful_rewind_report()).await;
+
+    confirm_rewind(&input_tx, &latch).await;
+    let _ = open_tx.send(());
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if input_text.lock().expect("input_text").as_deref() == Some("line one\nline two") {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("text rewind should restore the prompt");
+    assert!(
+        !systems
+            .lock()
+            .expect("systems")
+            .iter()
+            .any(|line| line == "rewind restored text only; reattach images"),
+        "text-only rewind must not ask to reattach images"
+    );
 
     input_tx.send(InputEvent::Line("/exit".into())).unwrap();
     let code = timeout(Duration::from_secs(2), ui)
@@ -6809,6 +7148,221 @@ fn settings_catalog_error_inserts_new_model_so_cycle_advances() {
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("model = \"grok-4\""));
+}
+
+fn user_image_paths(items: &[ConversationItem]) -> Vec<Vec<String>> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::User(user) => Some(
+                user.images
+                    .iter()
+                    .map(|image| match image {
+                        protocol::ImageRef::Path { path } => path.clone(),
+                        protocol::ImageRef::Url { url } => url.clone(),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn wait_user_images(handle: &SessionHandle) -> Vec<Vec<String>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let items = handle.items().await.unwrap_or_default();
+        let images = user_image_paths(&items);
+        if images.iter().any(|row| !row.is_empty()) {
+            return images;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("timed out waiting for user images: {items:?}");
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn spawn_image_session(
+    dir: &std::path::Path,
+    scripts: Vec<ScriptedResponse>,
+) -> SessionHandle {
+    let cwd = dir.to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(scripts);
+    AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    )
+}
+
+fn runtime_with_handle(handle: SessionHandle) -> SessionRuntime {
+    let mut rt = test_runtime();
+    rt.handle = handle;
+    rt
+}
+
+fn enter_key() -> crossterm::event::Event {
+    crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::NONE,
+    ))
+}
+
+fn ctrl_enter_key() -> crossterm::event::Event {
+    crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Enter,
+        crossterm::event::KeyModifiers::CONTROL,
+    ))
+}
+
+#[tokio::test]
+async fn session_ui_chip_only_prompt_attaches_user_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = spawn_image_session(dir.path(), vec![completed_text("ok")]).await;
+    let mut rt = runtime_with_handle(handle);
+    let mut view = crate::tui::TuiView::headless_for_test(80, 24);
+    assert!(view
+        .input
+        .insert_image("a.png", protocol::ImageRef::path("/tmp/a.png")));
+    let event = view.handle_crossterm(enter_key()).expect("chip submit");
+    rt.dispatch_input(event, &mut view).await;
+    let images = wait_user_images(&rt.handle).await;
+    assert_eq!(images, vec![vec!["/tmp/a.png".to_string()]]);
+}
+
+#[tokio::test]
+async fn session_ui_chip_steer_attaches_user_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let handle = spawn_image_session(
+        dir.path(),
+        vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("ok", vec![]),
+                }],
+            },
+            completed_text("after"),
+        ],
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let mut rt = runtime_with_handle(handle);
+    let mut view = crate::tui::TuiView::headless_for_test(80, 24);
+    rt.dispatch_input(InputEvent::Line("hold".into()), &mut view)
+        .await;
+    let key = timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::PromptQueueState {
+                    running_key: Some(key),
+                    ..
+                }) => return key,
+                Some(_) => {}
+                None => panic!("event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("running key");
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("sampler started");
+    rt.running_key = Some(key);
+    assert!(view
+        .input
+        .insert_image("shot.png", protocol::ImageRef::path("/tmp/shot.png")));
+    let event = view.handle_crossterm(ctrl_enter_key()).expect("steer");
+    assert!(matches!(event, InputEvent::SteerSubmit));
+    rt.dispatch_input(event, &mut view).await;
+    release.notify_one();
+    let images = wait_user_images(&rt.handle).await;
+    assert!(
+        images
+            .iter()
+            .any(|row| row == &vec!["/tmp/shot.png".to_string()]),
+        "{images:?}"
+    );
+}
+
+#[tokio::test]
+async fn session_ui_chip_skill_attaches_user_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join(".nanobuild/skills/review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "Review the diff.\n").unwrap();
+    let handle = spawn_image_session(dir.path(), vec![completed_text("ok")]).await;
+    let mut rt = runtime_with_handle(handle);
+    rt.skills_cache = rt.handle.skills_status();
+    assert!(
+        rt.skills_cache.iter().any(|skill| skill.name == "review"),
+        "review skill must be discovered: {:?}",
+        rt.skills_cache
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect::<Vec<_>>()
+    );
+    let mut view = crate::tui::TuiView::headless_for_test(80, 24);
+    view.input.insert_str("/skills review ");
+    assert!(view
+        .input
+        .insert_image("a.png", protocol::ImageRef::path("/tmp/a.png")));
+    let event = view.handle_crossterm(enter_key()).expect("skill submit");
+    rt.dispatch_input(event, &mut view).await;
+    let images = wait_user_images(&rt.handle).await;
+    assert_eq!(images, vec![vec!["/tmp/a.png".to_string()]]);
+}
+
+#[tokio::test]
+async fn session_ui_chip_compact_is_a_prompt() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    let text = "/compact [Image: a.png]";
+    let placeholder = "[Image: a.png]";
+    let start = text.find(placeholder).unwrap();
+    let mut view = RecordingView::new();
+    rt.dispatch_input(
+        InputEvent::ComposerSubmit(crate::ui::Submission {
+            text: text.into(),
+            image_spans: vec![protocol::ImageSpan {
+                id: "img-1".into(),
+                start,
+                end: start + placeholder.len(),
+                placeholder: placeholder.into(),
+                image: protocol::ImageRef::path("/tmp/a.png"),
+            }],
+            command_text: "/compact".into(),
+        }),
+        &mut view,
+    )
+    .await;
+    match cmd_rx.try_recv() {
+        Ok(SessionCommand::Prompt {
+            text: got,
+            image_spans,
+            ..
+        }) => {
+            assert_eq!(got, text);
+            assert_eq!(image_spans.len(), 1);
+            assert!(matches!(
+                &image_spans[0].image,
+                protocol::ImageRef::Path { path } if path == "/tmp/a.png"
+            ));
+        }
+        Ok(SessionCommand::Compact { .. }) => panic!("compact must not run with an image chip"),
+        Ok(_) => panic!("expected Prompt, not another command"),
+        Err(_) => panic!("expected Prompt"),
+    }
 }
 
 #[test]

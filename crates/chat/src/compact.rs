@@ -1600,7 +1600,7 @@ mod tests {
         let continuation =
             ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}did work"));
         let extra = ConversationItem::system_reminder("AGENTS.md body");
-        let kept = vec![
+        let kept = [
             sys.clone(),
             env.clone(),
             meta.clone(),

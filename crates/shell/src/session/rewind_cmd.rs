@@ -36,8 +36,8 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
             "rewind target is not present in the remaining conversation; it may have been compacted",
         );
     };
-    let prompt_text = match &items[cut] {
-        ConversationItem::User(user) => user.content.clone(),
+    let (prompt_text, had_images) = match &items[cut] {
+        ConversationItem::User(user) => (user.content.clone(), !user.images.is_empty()),
         _ => unreachable!("rewind target must point at a user item"),
     };
     let new_items = items[..cut].to_vec();
@@ -81,6 +81,7 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
     report.recovered_transaction |= recovered_transaction;
     if report.message == "rewound" {
         report.prompt_text = Some(prompt_text);
+        report.had_images = had_images;
     }
     report
 }

@@ -75,6 +75,10 @@ pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 5] {
 }
 
 /// Unlink a session JSONL and its sidecars. Missing files are ignored.
+///
+/// Other sidecars are removed first. The image path is then unlinked if it is
+/// a symlink (without following it), removed if it is a directory, or ignored
+/// if it is already absent.
 pub async fn remove_session_artifacts(session_path: &Path) -> io::Result<()> {
     for path in session_artifact_paths(session_path) {
         match tokio::fs::remove_file(&path).await {
@@ -83,7 +87,20 @@ pub async fn remove_session_artifacts(session_path: &Path) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    remove_image_dir(&crate::images::image_dir_for(session_path)).await
+}
+
+async fn remove_image_dir(path: &Path) -> io::Result<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.file_type().is_symlink() => tokio::fs::remove_file(path).await,
+        Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(path).await,
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "image storage is not a directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Create/truncate a session artifact at `0600` (Unix). Windows: platform ACL.
@@ -976,10 +993,14 @@ mod tests {
         std::fs::write(crate::rewind::rewind_points_path(&path), "[]").unwrap();
         std::fs::write(crate::rewind_txn::rewind_txn_path(&path), "{}").unwrap();
         std::fs::write(rewind_history_path(&path), "{\"schema_version\":2}\n").unwrap();
+        let images = crate::images::image_dir_for(&path);
+        std::fs::create_dir(&images).unwrap();
+        std::fs::write(images.join("a.png"), b"png").unwrap();
         remove_session_artifacts(&path).await.unwrap();
         for leftover in session_artifact_paths(&path) {
             assert!(!leftover.exists(), "{}", leftover.display());
         }
+        assert!(!images.exists());
         remove_session_artifacts(&path).await.unwrap();
     }
 

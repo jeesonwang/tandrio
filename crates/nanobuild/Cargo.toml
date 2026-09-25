@@ -38,6 +38,14 @@ url = "2"
 uuid = { workspace = true }
 vte = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+arboard = "=3.5.0"
+image = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "=3.5.0", features = ["wayland-data-control"] }
+image = { workspace = true }
+
 [dev-dependencies]
 clap = { workspace = true }
 agent = { path = "../agent" }

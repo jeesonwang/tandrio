@@ -77,6 +77,7 @@ fn extension_fields_roundtrip_through_jsonl() {
     let tool = ConversationItem::ToolResult(ToolResultItem {
         tool_call_id: "c1".into(),
         content: "search ok".into(),
+        images: Vec::new(),
         ok: Some(true),
         display: Some(display.clone()),
         outcome: Some(InvocationOutcome::Succeeded),
@@ -144,6 +145,7 @@ fn provider_encoders_do_not_leak_extension_fields() {
             ConversationItem::ToolResult(ToolResultItem {
                 tool_call_id: "c1".into(),
                 content: "found docs".into(),
+                images: Vec::new(),
                 ok: Some(true),
                 display: Some(serde_json::json!({
                     "type": "mcp",

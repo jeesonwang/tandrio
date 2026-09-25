@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
-use protocol::InvocationOutcome;
+use protocol::{FittedImage, ImageRef, InvocationOutcome};
 
 use crate::presentation::ToolDisplayData;
 use crate::rules::{ReadGuardPhase, ReadPathGuard, WritePathGuard};
@@ -46,6 +46,10 @@ impl MutationIntent {
     }
 }
 
+pub trait ImageStore: Send + Sync {
+    fn store_fitted(&self, fitted: &FittedImage) -> Result<std::path::PathBuf, String>;
+}
+
 pub fn mutation_intent_for(
     _cwd: &Path,
     name: &str,
@@ -77,6 +81,7 @@ pub struct ToolContext {
     pub read_phase: ReadGuardPhase,
     pub write_guard: Option<WritePathGuard>,
     pub snapshot: Option<Arc<dyn SnapshotObserver>>,
+    pub image_store: Option<Arc<dyn ImageStore>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -101,6 +106,7 @@ impl ToolContext {
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,
+            image_store: None,
         }
     }
 
@@ -129,6 +135,11 @@ impl ToolContext {
 
     pub fn with_snapshot(mut self, snapshot: Option<Arc<dyn SnapshotObserver>>) -> Self {
         self.snapshot = snapshot;
+        self
+    }
+
+    pub fn with_image_store(mut self, image_store: Arc<dyn ImageStore>) -> Self {
+        self.image_store = Some(image_store);
         self
     }
 
@@ -187,6 +198,7 @@ pub struct ToolRunResult {
     /// List captured under the same lock as `prompt_text`. Later calls must
     /// not change this snapshot.
     pub todo_list: Option<crate::implementations::todo::TodoListSnapshot>,
+    pub images: Vec<ImageRef>,
 }
 
 impl ToolRunResult {
@@ -202,6 +214,7 @@ impl ToolRunResult {
                 InvocationOutcome::Failed
             },
             todo_list: None,
+            images: Vec::new(),
         }
     }
 
@@ -225,11 +238,17 @@ impl ToolRunResult {
             display: None,
             outcome,
             todo_list: None,
+            images: Vec::new(),
         }
     }
 
     pub fn with_display(mut self, display: ToolDisplayData) -> Self {
         self.display = Some(display);
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<ImageRef>) -> Self {
+        self.images = images;
         self
     }
 }

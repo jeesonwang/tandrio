@@ -364,6 +364,7 @@ mod tests {
                 dir.path().to_path_buf(),
             )),
             snapshot: None,
+            image_store: None,
         };
         let result = SearchReplaceTool
             .run(
@@ -419,6 +420,7 @@ mod tests {
                 cwd.path().to_path_buf(),
             )),
             snapshot: None,
+            image_store: None,
         };
         let swap_target = target.clone();
         let swap_sentinel = sentinel.clone();

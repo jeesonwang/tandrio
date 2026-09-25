@@ -370,6 +370,7 @@ async fn reload_busy_while_turn_running() {
         text: "hang".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(5), async {
         loop {
@@ -458,6 +459,7 @@ async fn set_skill_enabled_busy_during_turn() {
         text: "hang".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     timeout(Duration::from_secs(5), async {
         loop {

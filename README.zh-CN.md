@@ -71,6 +71,8 @@ nanobuild --resume <id>
 
 交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；模糊匹配，参数有幽灵字；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact [焦点]`、`/rewind`、`/mcps`、`/skills`、`/copy`、`/status`、`/model`、`/rename`、`/queue`、`/steer`、`/settings`、`/exit`；`/mcp` 是隐藏别名）。`/clear` 保留为 `/new` 的兼容别名。`/quit` 是 `/exit` 的隐藏别名。`/help`（空输入时 `?`，或 Ctrl+.）打开居中浮窗（可搜索、按组折叠），不再把目录 dump 进 transcript。`/always-approve` 和 `/accept-edits` 再跑一次即关闭。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。`@` 提及工作区文件，提交时把内容交给模型；超限或二进制会跳过并以 toast 提示。turn 中有文字时 Enter 入队，或在 `/steer` 开启时注入，且不立刻画用户气泡；`/steer` 写配置；有文字时 Ctrl+Enter / Ctrl+O 注入；turn 进行中空 Enter / Ctrl+Enter / Ctrl+O 立即 send now 队首。`/queue` 或空输入 ↑ 查看（`e` 编辑、`d` 删、`j`/`k` 重排、Enter send now）。Ctrl-C 取消当前 turn 并丢队列；Send now 只取消当前 turn。Ctrl-R 打开 resume 列表。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `w` Always / `n` 或 Esc 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、PageUp/PageDown、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。`/resume` 按最后一次 `/rename` 的标题（否则第一句用户话）和相对 mtime 用近全屏浮窗列出其它会话（可搜索，可用 ←/→ 展开详情）；打字过滤，`d` 再 `y` 删除列表中的会话（不是当前会话）。`/copy`（或 `/copy last`）打开助手回复卡片（新到旧），复制选中条的完整 content。`/status` 打开只读会话卡（model、permission、tokens、session id、cwd、endpoint host）。`/model` 列出 `config.toml` 的 `[[models]]`（打开时重读；名单来自该文件，不是 `{base_url}/models`），仅切换当前会话、不写回配置；`/model <id>` 在 id 在名单中或等于当前模型时不打开卡直接切换。`/settings` 打开居中的偏好浮窗。权限模式只改本会话。Follow-up、启动用的 `model`、自动压缩阈值、Run 和 Edit 卡片、主题写回 `config.toml`。`/rename [title | --reset]` 设定 resume 列表标题（取最后一次 `/rename`，否则第一句用户话）；无参数打开输入卡。回放时 User/Assistant 在存在 `created_at` 时显示本地钟点（旧会话可能没有）。顶栏在收到用量后显示 used / window token；该数值在自动压缩阈值变为警告色，接近窗口耗尽变为错误色。footer 会随叠层补上操作 hint。
 
+Ctrl+V / Alt+V 粘贴剪贴板中的图片。若一次粘贴的内容只是图片路径，这些文件会作为附件加入。`read_file` 与 MCP 的图片块发送的是适配后的快照。在 Chat Completions 上，工具图片被放进随后的一条用户消息，这条消息是不受信任的工具输出。粘贴的工作区路径如果后来消失，下一次请求会失败，直到该文件被恢复，或用 `/rewind` 移除包含该引用的回合。对含图片的回合执行 `/rewind` 时只把文字放回输入框，图片需要重新附加。以上并不保证对每个模型或每个端点都成立。
+
 ## 配置
 
 一般配置优先级：**命令行旗标 > `NANOBUILD_*` 环境变量 > `~/.nanobuild/config.toml` > 内置默认值**。对于 `context_window` 和 `max_completion_tokens`，若用户未在前三层显式配置，nanobuild 会先从 `{base_url}/models` 自动发现，未发现时再使用内置默认值。
@@ -254,7 +256,7 @@ action = "allow"
 
 状态：`disabled`、`connecting`、`ready`、`failed`、`auth required`、`stopped`。Connecting 时 Ctrl-C 仍可取消。会话启动总预算 30 秒、并发最多 4；关闭等待 2 秒。`/rewind` 不能撤销远端 MCP 副作用。状态、错误、Debug 和 JSONL 都不包含 URL query、头值、环境变量值、bearer token 和配置指纹。
 
-本版本没有：MCP resources/prompts/sampling、MCP Apps、图像/音频原生转发、跨会话连接池，也不能用斜杠命令回写 MCP 配置。
+本版本没有：MCP resources/prompts/sampling、MCP Apps、音频原生转发、跨会话连接池，也不能用斜杠命令回写 MCP 配置。
 
 联合自动化验证（2026-09-09）：`cargo test -p shell --test extensions_e2e` 与 `cargo test -p nanobuild extensions_e2e_tests`，仅打 loopback `mcp_fixture_server` / `fixture_fault` 和脚本化的 Chat Completions / Responses / Messages。未连接真实 MCP 登录或付费模型。该次运行**没有**手动驱动交互 TUI 的 `/mcps` reconnect、`/skills review`、Ctrl-C、clear/resume 和窄终端布局。
 

@@ -206,6 +206,7 @@ fn reasoning_signature_replays_as_thinking_block() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
@@ -237,6 +238,7 @@ fn foreign_backend_reasoning_is_skipped_not_leaked() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
@@ -264,6 +266,7 @@ fn foreign_backend_tool_summary_is_skipped_not_leaked() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
@@ -290,6 +293,7 @@ fn text_only_reasoning_is_skipped() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
@@ -326,6 +330,7 @@ fn reasoning_merges_into_assistant_before_tool_results() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
@@ -361,7 +366,7 @@ fn user_images_encode_as_content_parts() {
     let req = ConversationRequest {
         items: vec![ConversationItem::User(UserItem {
             content: "look".into(),
-            images: vec!["https://x/i.png".into()],
+            images: vec![ImageRef::remote("https://x/i.png").unwrap()],
             prompt_index: None,
             skill_invocation: None,
             created_at: None,
@@ -371,6 +376,7 @@ fn user_images_encode_as_content_parts() {
         model: "claude-test".into(),
         provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_messages(&req).unwrap();
@@ -379,8 +385,193 @@ fn user_images_encode_as_content_parts() {
         content[0],
         serde_json::json!({"type": "text", "text": "look"})
     );
-    assert_eq!(content[1]["type"], "image");
-    assert_eq!(content[1]["source"]["url"], "https://x/i.png");
+    assert_eq!(content[1]["type"], "text");
+    assert_eq!(content[1]["text"], "[attached image 1]");
+    assert_eq!(content[2]["type"], "image");
+    assert_eq!(content[2]["source"]["type"], "url");
+    assert_eq!(content[2]["source"]["url"], "https://x/i.png");
+}
+
+fn user_item(content: &str, images: Vec<ImageRef>) -> ConversationItem {
+    ConversationItem::User(UserItem {
+        content: content.into(),
+        images,
+        prompt_index: None,
+        skill_invocation: None,
+        created_at: None,
+        interjection: false,
+    })
+}
+
+fn tool_item(id: &str, content: &str, images: Vec<ImageRef>) -> ConversationItem {
+    ConversationItem::ToolResult(ToolResultItem {
+        tool_call_id: id.into(),
+        content: content.into(),
+        images,
+        ok: None,
+        display: None,
+        outcome: None,
+    })
+}
+
+fn data_url(mime: &str, payload: &str) -> ImageRef {
+    ImageRef::Url {
+        url: format!("data:{mime};base64,{payload}"),
+    }
+}
+
+#[test]
+fn messages_tool_image_is_base64_source() {
+    let req = make_req(
+        "claude-test",
+        vec![
+            user_item("look", vec![ImageRef::remote("https://x/i.png").unwrap()]),
+            tool_item("call_1", "note", vec![data_url("image/png", "aaaa")]),
+            tool_item("call_2", "plain", vec![]),
+        ],
+        vec![],
+    );
+    let body = encode_messages(&req).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let user = messages[0]["content"].as_array().unwrap();
+    assert_eq!(user[0], serde_json::json!({"type": "text", "text": "look"}));
+    assert_eq!(
+        user[1],
+        serde_json::json!({"type": "text", "text": "[attached image 1]"})
+    );
+    assert_eq!(user[2]["type"], "image");
+    assert_eq!(user[2]["source"]["type"], "url");
+    assert_eq!(user[2]["source"]["url"], "https://x/i.png");
+
+    assert_eq!(messages[1]["role"], "user");
+    let tools = messages[1]["content"].as_array().unwrap();
+    assert_eq!(tools[0]["type"], "tool_result");
+    assert_eq!(tools[0]["tool_use_id"], "call_1");
+    let parts = tools[0]["content"].as_array().unwrap();
+    assert_eq!(
+        parts[0],
+        serde_json::json!({"type": "text", "text": "note"})
+    );
+    assert_eq!(
+        parts[1],
+        serde_json::json!({"type": "text", "text": "[tool image 1 from call ID call_1]"})
+    );
+    assert_eq!(parts[2]["type"], "image");
+    assert_eq!(parts[2]["source"]["type"], "base64");
+    assert_eq!(parts[2]["source"]["media_type"], "image/png");
+    assert_eq!(parts[2]["source"]["data"], "aaaa");
+    assert!(parts[2]["source"].get("url").is_none());
+    assert_eq!(tools[1]["tool_use_id"], "call_2");
+    assert_eq!(tools[1]["content"], "plain");
+
+    let numbered = make_req(
+        "claude-test",
+        vec![tool_item(
+            "call_9",
+            "note",
+            vec![
+                data_url("image/png", "aaaa"),
+                data_url("image/jpeg", "bbbb"),
+                data_url("image/gif", "cccc"),
+                data_url("image/webp", "dddd"),
+            ],
+        )],
+        vec![],
+    );
+    let numbered = encode_messages(&numbered).unwrap();
+    let parts = numbered["messages"][0]["content"][0]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parts[0]["text"], "note");
+    assert_eq!(parts[1]["text"], "[tool image 1 from call ID call_9]");
+    assert_eq!(parts[2]["source"]["media_type"], "image/png");
+    assert_eq!(parts[3]["text"], "[tool image 2 from call ID call_9]");
+    assert_eq!(parts[4]["source"]["media_type"], "image/jpeg");
+    assert_eq!(parts[4]["source"]["data"], "bbbb");
+    assert_eq!(parts[5]["text"], "[tool image 3 from call ID call_9]");
+    assert_eq!(parts[6]["source"]["media_type"], "image/gif");
+    assert_eq!(parts[7]["text"], "[tool image 4 from call ID call_9]");
+    assert_eq!(parts[8]["source"]["media_type"], "image/webp");
+    assert_eq!(parts[8]["source"]["data"], "dddd");
+
+    let restarted = make_req(
+        "claude-test",
+        vec![
+            tool_item("c1", "a", vec![data_url("image/png", "aaaa")]),
+            tool_item("c2", "b", vec![ImageRef::remote("http://x/j.png").unwrap()]),
+        ],
+        vec![],
+    );
+    let restarted = encode_messages(&restarted).unwrap();
+    let tools = restarted["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(
+        tools[1]["content"][1]["text"],
+        "[tool image 1 from call ID c2]"
+    );
+    assert_eq!(tools[1]["content"][2]["source"]["type"], "url");
+    assert_eq!(tools[1]["content"][2]["source"]["url"], "http://x/j.png");
+
+    let empty_user = make_req(
+        "claude-test",
+        vec![user_item(
+            "",
+            vec![ImageRef::remote("http://x/j.png").unwrap()],
+        )],
+        vec![],
+    );
+    let empty_user = encode_messages(&empty_user).unwrap();
+    let parts = empty_user["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["text"], "[attached image 1]");
+    assert!(parts.iter().all(|part| part["text"] != ""));
+    assert_eq!(parts[1]["source"]["type"], "url");
+    assert_eq!(parts[1]["source"]["url"], "http://x/j.png");
+
+    let empty_tool_text = make_req(
+        "claude-test",
+        vec![tool_item("", "", vec![data_url("image/png", "aaaa")])],
+        vec![],
+    );
+    let empty_tool_text = encode_messages(&empty_tool_text).unwrap();
+    let parts = empty_tool_text["messages"][0]["content"][0]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parts[0], serde_json::json!({"type": "text", "text": ""}));
+
+    let path = "/tmp/secret-message.png";
+    let path_req = make_req(
+        "claude-test",
+        vec![user_item("look", vec![ImageRef::path(path)])],
+        vec![],
+    );
+    let err = encode_messages(&path_req).unwrap_err();
+    assert_eq!(err.to_string(), "unsupported image URL");
+    assert!(!err.to_string().contains(path));
+
+    let tool_path = make_req(
+        "claude-test",
+        vec![tool_item("call_1", "note", vec![ImageRef::path(path)])],
+        vec![],
+    );
+    let err = encode_messages(&tool_path).unwrap_err();
+    assert_eq!(err.to_string(), "unsupported image URL");
+    assert!(!err.to_string().contains(path));
+
+    for url in [
+        "file:///tmp/secret-message.png",
+        "data:image/jpg;base64,aaaa",
+        "data:image/bmp;base64,aaaa",
+        "ftp://x/i.png",
+    ] {
+        let req = make_req(
+            "claude-test",
+            vec![user_item("look", vec![ImageRef::Url { url: url.into() }])],
+            vec![],
+        );
+        let err = encode_messages(&req).unwrap_err();
+        assert_eq!(err.to_string(), "unsupported image URL");
+        assert!(!err.to_string().contains(url));
+    }
 }
 
 fn tool_spec() -> ToolSpec {

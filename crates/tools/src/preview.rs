@@ -281,6 +281,7 @@ mod permission_preview_tests {
             read_phase: crate::ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,
+            image_store: None,
         }
     }
 

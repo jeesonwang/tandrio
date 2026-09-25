@@ -125,6 +125,7 @@ fn reasoning_and_backend_tool_items_persist_raw_and_sanitize_only_wire_copy() {
         model: "gpt-test".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_responses(&req).unwrap();
@@ -174,6 +175,7 @@ fn same_backend_different_provider_or_model_is_not_replayed() {
         model: "model-b".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "model-b"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_responses(&req).unwrap();
@@ -203,6 +205,7 @@ fn empty_id_only_reasoning_is_skipped() {
         model: "gpt-test".into(),
         provider_scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
         prompt_cache_key: None,
+        image_root: None,
         tool_choice: ToolChoice::Auto,
     };
     let body = encode_responses(&req).unwrap();
@@ -253,4 +256,133 @@ fn tool_choice_omitted_for_auto_or_empty_tools() {
     empty_tools.tool_choice = ToolChoice::None;
     let body = encode_responses(&empty_tools).unwrap();
     assert!(body.get("tool_choice").is_none());
+}
+
+fn user_item(content: &str, images: Vec<ImageRef>) -> ConversationItem {
+    ConversationItem::User(UserItem {
+        content: content.into(),
+        images,
+        prompt_index: None,
+        skill_invocation: None,
+        created_at: None,
+        interjection: false,
+    })
+}
+
+fn tool_item(id: &str, content: &str, images: Vec<ImageRef>) -> ConversationItem {
+    ConversationItem::ToolResult(ToolResultItem {
+        tool_call_id: id.into(),
+        content: content.into(),
+        images,
+        ok: None,
+        display: None,
+        outcome: None,
+    })
+}
+
+fn responses_req(items: Vec<ConversationItem>) -> ConversationRequest {
+    ConversationRequest::new(
+        scope(ApiBackend::Responses, "test", "grok-4"),
+        items,
+        vec![],
+    )
+}
+
+#[test]
+fn responses_tool_image_is_input_image() {
+    let req = responses_req(vec![
+        user_item("look", vec![ImageRef::remote("https://x/i.png").unwrap()]),
+        tool_item(
+            "call_1",
+            "note",
+            vec![ImageRef::Url {
+                url: "data:image/png;base64,aaaa".into(),
+            }],
+        ),
+        tool_item("call_2", "plain", vec![]),
+    ]);
+    let body = encode_responses(&req).unwrap();
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(
+        input[0]["content"],
+        serde_json::json!([
+            {"type": "input_text", "text": "look"},
+            {"type": "input_text", "text": "[attached image 1]"},
+            {"type": "input_image", "image_url": "https://x/i.png", "detail": "auto"}
+        ])
+    );
+    assert_eq!(input[1]["type"], "function_call_output");
+    assert_eq!(input[1]["call_id"], "call_1");
+    assert_eq!(
+        input[1]["output"],
+        serde_json::json!([
+            {"type": "input_text", "text": "note"},
+            {"type": "input_text", "text": "[tool image 1 from call ID call_1]"},
+            {"type": "input_image", "image_url": "data:image/png;base64,aaaa", "detail": "auto"}
+        ])
+    );
+    assert_eq!(input[2]["type"], "function_call_output");
+    assert_eq!(input[2]["output"], "plain");
+
+    let empty_user = responses_req(vec![user_item(
+        "",
+        vec![ImageRef::remote("http://x/j.png").unwrap()],
+    )]);
+    let empty_user = encode_responses(&empty_user).unwrap();
+    assert_eq!(
+        empty_user["input"][0]["content"],
+        serde_json::json!([
+            {"type": "input_text", "text": "[attached image 1]"},
+            {"type": "input_image", "image_url": "http://x/j.png", "detail": "auto"}
+        ])
+    );
+
+    let empty_tool_text = responses_req(vec![tool_item(
+        "call_1",
+        "",
+        vec![ImageRef::Url {
+            url: "data:image/jpeg;base64,bbbb".into(),
+        }],
+    )]);
+    let empty_tool_text = encode_responses(&empty_tool_text).unwrap();
+    assert_eq!(
+        empty_tool_text["input"][0]["output"][0],
+        serde_json::json!({"type": "input_text", "text": ""})
+    );
+    assert_eq!(
+        empty_tool_text["input"][0]["output"][2]["image_url"],
+        "data:image/jpeg;base64,bbbb"
+    );
+
+    let two = responses_req(vec![tool_item(
+        "call_1",
+        "note",
+        vec![
+            ImageRef::remote("https://x/i.png").unwrap(),
+            ImageRef::remote("https://x/j.png").unwrap(),
+        ],
+    )]);
+    let two = encode_responses(&two).unwrap();
+    let output = two["input"][0]["output"].as_array().unwrap();
+    assert_eq!(output[1]["text"], "[tool image 1 from call ID call_1]");
+    assert_eq!(output[3]["text"], "[tool image 2 from call ID call_1]");
+
+    let path = "/tmp/secret-response.png";
+    let err = encode_responses(&responses_req(vec![user_item(
+        "look",
+        vec![ImageRef::path(path)],
+    )]))
+    .unwrap_err();
+    assert_eq!(err.to_string(), "unsupported image URL");
+    assert!(!err.to_string().contains(path));
+    let err = encode_responses(&responses_req(vec![tool_item(
+        "call_1",
+        "note",
+        vec![ImageRef::Url {
+            url: "file:///tmp/secret-response.png".into(),
+        }],
+    )]))
+    .unwrap_err();
+    assert_eq!(err.to_string(), "unsupported image URL");
+    assert!(!err.to_string().contains("secret-response"));
 }

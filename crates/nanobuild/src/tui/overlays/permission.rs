@@ -113,6 +113,7 @@ pub(crate) fn context_visible(view: &TuiView) -> bool {
         "",
         &view.input.file_ref_ranges(),
         view.input.slash_paint_range(),
+        &view.input.image_ranges(),
     );
     let body = body_rows(state, width.saturating_sub(3));
     let screen = allocate_screen(LayoutRequest {

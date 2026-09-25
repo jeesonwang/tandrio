@@ -41,7 +41,7 @@ use super::file_mentions::{
     filter_mention_files, list_mention_files, mention_chip_parts, rank_mention_files,
     MentionChipPart, MentionHit,
 };
-use super::input_box::{input_cursor_stops, input_grapheme_width};
+use super::input_box::{image_paths_from_paste, input_cursor_stops, input_grapheme_width};
 use super::modal_list::toggle_fold;
 use super::overlays::{
     copy as copy_overlay, delete as delete_overlay, help as help_overlay, mcps as mcps_overlay,
@@ -72,8 +72,8 @@ use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, R
 use crate::config::{FollowUpBehavior, RunEditCards, ThemePreference};
 use crate::extensions_ui::truncate_ellipsis;
 use crate::ui::{
-    InputEvent, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
-    PromptQueueView, QueueEditThen, UiOperation,
+    ComposerDraft, InputEvent, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen,
+    OverlayRefresh, PromptQueueView, QueueEditThen, Submission, UiOperation,
 };
 use shell::{QueuedPromptView, SessionEvent};
 
@@ -126,7 +126,7 @@ pub struct QueueEditSession {
     pub prompt_id: String,
     #[allow(dead_code)]
     pub original: String,
-    pub stash: Option<String>,
+    pub stash: Option<ComposerDraft>,
 }
 
 struct PendingEsc {
@@ -245,6 +245,12 @@ pub struct TuiView {
     copy_tx: tokio::sync::mpsc::UnboundedSender<CopyResult>,
     copy_rx: tokio::sync::mpsc::UnboundedReceiver<CopyResult>,
     copy_in_flight: usize,
+    paste_tx: tokio::sync::mpsc::UnboundedSender<clipboard::ImagePasteResult>,
+    paste_rx: tokio::sync::mpsc::UnboundedReceiver<clipboard::ImagePasteResult>,
+    paste_in_flight: usize,
+    paste_session_id: String,
+    composer_generation: u64,
+    image_store: Option<Arc<chat::SessionImageStore>>,
     text_selection: Option<TextSelectionState>,
     pub(crate) permission_text_selection: Option<permission_overlay::PermissionTextSelectionState>,
     pointer_dragged: bool,
@@ -299,6 +305,7 @@ impl TuiView {
 
     fn new(terminal: TuiTerminal, entered: bool, width: u16, height: u16) -> Self {
         let (copy_tx, copy_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (paste_tx, paste_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             terminal,
             entered,
@@ -368,6 +375,12 @@ impl TuiView {
             copy_tx,
             copy_rx,
             copy_in_flight: 0,
+            paste_tx,
+            paste_rx,
+            paste_in_flight: 0,
+            paste_session_id: String::new(),
+            composer_generation: 0,
+            image_store: None,
             text_selection: None,
             permission_text_selection: None,
             pointer_dragged: false,
@@ -381,6 +394,49 @@ impl TuiView {
     #[cfg(test)]
     fn set_clipboard(&mut self, clipboard: Arc<dyn Clipboard>) {
         self.clipboard = clipboard;
+    }
+
+    pub(crate) fn install_session_image_store(
+        &mut self,
+        session_id: &str,
+        store: Option<Arc<chat::SessionImageStore>>,
+    ) {
+        if session_id != self.paste_session_id {
+            self.paste_session_id = session_id.to_string();
+            self.note_composer_replaced();
+        }
+        self.image_store = store;
+    }
+
+    fn note_composer_replaced(&mut self) {
+        self.composer_generation = self.composer_generation.wrapping_add(1);
+    }
+
+    fn begin_clipboard_image_paste(&mut self) {
+        self.cancel_esc_arm();
+        self.input.dismiss_slash();
+        self.input.dismiss_mention();
+        let store = match self.image_store.as_ref() {
+            Some(store) => Arc::clone(store),
+            None => {
+                self.toast(
+                    "image storage unavailable",
+                    Duration::from_secs(2),
+                    ToastKind::Danger,
+                );
+                return;
+            }
+        };
+        let session_id = self.paste_session_id.clone();
+        let generation = self.composer_generation;
+        self.paste_in_flight = self.paste_in_flight.saturating_add(1);
+        clipboard::spawn_image_paste(
+            Arc::clone(&self.clipboard),
+            store,
+            session_id,
+            generation,
+            self.paste_tx.clone(),
+        );
     }
 
     pub fn handle_crossterm(&mut self, event: Event) -> Option<InputEvent> {
@@ -515,7 +571,23 @@ impl TuiView {
             Event::Paste(text) => {
                 self.cancel_esc_arm();
                 self.focus = Focus::Input;
-                self.input.insert_str(&text);
+                let home = dirs::home_dir();
+                if let Some(paths) = image_paths_from_paste(&text, &self.cwd, home.as_deref()) {
+                    for path in &paths {
+                        let label = match path.file_name() {
+                            Some(name) => name.to_string_lossy().into_owned(),
+                            None => "image".to_string(),
+                        };
+                        let _ = self.input.insert_image(
+                            &label,
+                            protocol::ImageRef::path(path.display().to_string()),
+                        );
+                    }
+                    self.input.dismiss_slash();
+                    self.input.dismiss_mention();
+                } else {
+                    self.input.insert_str(&text);
+                }
                 self.sync_mention_list();
                 self.sync_queue_card_slot();
                 None
@@ -826,6 +898,7 @@ impl TuiView {
                 return EscPolicy::Handled(match pending.arm {
                     EscArm::Clear => {
                         self.input.clear();
+                        self.note_composer_replaced();
                         self.toast = None;
                         None
                     }
@@ -990,9 +1063,15 @@ impl TuiView {
                         == Some(id.as_str())
                     {
                         None
-                    } else {
-                        self.begin_queue_edit(id.clone());
+                    } else if self.begin_queue_edit(id.clone()) {
                         Some(InputEvent::QueueBeginEdit(id))
+                    } else if queue_was_focused {
+                        if let Some(pane) = self.overlays.queue.as_mut() {
+                            pane.focused = true;
+                        }
+                        None
+                    } else {
+                        None
                     }
                 }
                 Some(InputEvent::QueueSendNow(id)) => {
@@ -1086,14 +1165,7 @@ impl TuiView {
                 );
                 None
             }
-            KeyCode::Enter => {
-                let event = self.input.submit().map(InputEvent::Line);
-                if matches!(&event, Some(InputEvent::Line(line)) if is_new_command(line)) {
-                    self.restore_queue_edit_stash();
-                    self.editing_queue = None;
-                }
-                event
-            }
+            KeyCode::Enter => self.composer_submit_event(),
             _ => self.handle_key(key),
         }
     }
@@ -1699,6 +1771,7 @@ impl TuiView {
             &ghost,
             &self.input.file_ref_ranges(),
             self.input.slash_paint_range(),
+            &self.input.image_ranges(),
         );
         let status_line = self
             .turn_status
@@ -1866,6 +1939,7 @@ impl TuiView {
             &ghost,
             &self.input.file_ref_ranges(),
             self.input.slash_paint_range(),
+            &self.input.image_ranges(),
         );
         let follow = self.follow;
         let scroll = self.scroll;
@@ -3044,6 +3118,10 @@ impl TuiView {
         if self.apply_readline_key(&key) {
             return None;
         }
+        if image_paste_key(&key) {
+            self.begin_clipboard_image_paste();
+            return None;
+        }
         if ctrl_char(&key, 'o') {
             return self.steer_submit_from_composer();
         }
@@ -3136,9 +3214,13 @@ impl TuiView {
             };
             return self.finish_queue_edit(then);
         }
-        if self.input.buffer().trim().is_empty() {
+        if self.input.buffer().trim().is_empty() && self.input.image_spans().is_empty() {
+            if self.input.has_pending_continuation() {
+                return None;
+            }
             let head = self.running_queue_head();
-            let _ = self.input.submit();
+            let _ = self.input.take_submission();
+            self.note_composer_replaced();
             return head.map(InputEvent::QueueSendNow);
         }
         Some(InputEvent::SteerSubmit)
@@ -3177,13 +3259,19 @@ impl TuiView {
             KeyCode::Char('p' | 'P') if ctrl => self.input_move_vertical(-1),
             KeyCode::Char('n' | 'N') if ctrl => self.input_move_vertical(1),
             KeyCode::Char('Z') if ctrl || super_ => {
-                let _ = self.input.redo();
+                if self.input.redo() {
+                    self.note_composer_replaced();
+                }
             }
             KeyCode::Char('z') if (ctrl || super_) && mods.contains(KeyModifiers::SHIFT) => {
-                let _ = self.input.redo();
+                if self.input.redo() {
+                    self.note_composer_replaced();
+                }
             }
             KeyCode::Char('z') if ctrl || super_ => {
-                let _ = self.input.undo();
+                if self.input.undo() {
+                    self.note_composer_replaced();
+                }
             }
             _ => return false,
         }
@@ -3197,8 +3285,8 @@ impl TuiView {
             self.move_mention_selection(delta);
         } else {
             let width = self.content_cols().saturating_sub(4).max(1);
-            if !self.input.move_visual_vertical(delta, width) {
-                self.input.history(delta);
+            if !self.input.move_visual_vertical(delta, width) && self.input.history(delta) {
+                self.note_composer_replaced();
             }
         }
     }
@@ -3371,6 +3459,29 @@ impl TuiView {
         );
     }
 
+    fn drain_paste_results(&mut self) {
+        while let Ok(result) = self.paste_rx.try_recv() {
+            self.paste_in_flight = self.paste_in_flight.saturating_sub(1);
+            if result.session_id != self.paste_session_id
+                || result.generation != self.composer_generation
+            {
+                continue;
+            }
+            match result.outcome {
+                Ok(path) => {
+                    let _ = self.input.insert_image(
+                        "clipboard",
+                        protocol::ImageRef::path(path.display().to_string()),
+                    );
+                    self.dirty = true;
+                }
+                Err(message) => {
+                    self.toast(&message, Duration::from_secs(2), ToastKind::Danger);
+                }
+            }
+        }
+    }
+
     fn drain_copy_results(&mut self) {
         while let Ok(result) = self.copy_rx.try_recv() {
             self.copy_in_flight = self.copy_in_flight.saturating_sub(1);
@@ -3396,6 +3507,11 @@ impl TuiView {
                         ToastKind::Danger,
                     );
                 }
+                Err(
+                    ClipboardError::NoImage
+                    | ClipboardError::Unsupported
+                    | ClipboardError::TooLarge,
+                ) => {}
             }
         }
     }
@@ -3604,25 +3720,37 @@ impl TuiView {
         }
     }
 
-    fn begin_queue_edit(&mut self, prompt_id: String) {
+    fn begin_queue_edit(&mut self, prompt_id: String) -> bool {
         let Some(row) = self.queued.iter().find(|row| row.prompt_id == prompt_id) else {
-            return;
+            return false;
         };
-        let text = row.text.clone();
+        if protocol::validate_image_spans(&row.text, &row.image_spans).is_err() {
+            self.toast(
+                "image attachment state invalid",
+                Duration::from_secs(2),
+                ToastKind::Danger,
+            );
+            return false;
+        }
         let original = row.text.clone();
+        let draft = ComposerDraft {
+            text: row.text.clone(),
+            image_spans: row.image_spans.clone(),
+        };
         let stash = if let Some(session) = self.editing_queue.as_ref() {
             session.stash.clone()
-        } else if self.input.buffer().is_empty() {
+        } else if self.input.is_empty() {
             None
         } else {
-            Some(self.input.buffer().to_string())
+            Some(self.input_draft())
         };
-        self.set_input(&text);
+        self.set_input_draft(&draft);
         self.editing_queue = Some(QueueEditSession {
             prompt_id,
             original,
             stash,
         });
+        true
     }
 
     fn restore_queue_edit_stash(&mut self) {
@@ -3634,22 +3762,31 @@ impl TuiView {
             return;
         };
         match stash {
-            Some(text) => self.set_input(&text),
+            Some(draft) => self.set_input_draft(&draft),
             None => self.clear_input(),
         }
         self.cancel_esc_arm();
     }
 
     fn finish_queue_edit(&mut self, then: QueueEditThen) -> Option<InputEvent> {
-        let text = self.input.buffer().to_string();
-        if text.trim().is_empty() {
+        let draft = self.input_draft();
+        if draft.text.trim().is_empty() {
+            return None;
+        }
+        if protocol::validate_image_spans(&draft.text, &draft.image_spans).is_err() {
+            self.toast(
+                "image attachment state invalid",
+                Duration::from_secs(2),
+                ToastKind::Danger,
+            );
             return None;
         }
         self.restore_queue_edit_stash();
         let session = self.editing_queue.take()?;
         Some(InputEvent::QueueEdit {
             prompt_id: session.prompt_id,
-            text,
+            text: draft.text,
+            image_spans: draft.image_spans,
             then,
         })
     }
@@ -3665,6 +3802,10 @@ impl TuiView {
         if self.editing_queue.is_some() && !self.slash_card_open() && !self.mention_card_open() {
             return self.finish_queue_edit(QueueEditThen::None);
         }
+        self.composer_submit_event()
+    }
+
+    fn composer_submit_event(&mut self) -> Option<InputEvent> {
         let head =
             if self.editing_queue.is_none() && !self.slash_card_open() && !self.mention_card_open()
             {
@@ -3672,15 +3813,21 @@ impl TuiView {
             } else {
                 None
             };
-        let line = self.input.submit()?;
-        if line.trim().is_empty() {
+        let submission = self.input.take_submission();
+        self.note_composer_replaced();
+        let submission = submission?;
+        if submission.text.trim().is_empty() && submission.image_spans.is_empty() {
             return head.map(InputEvent::QueueSendNow);
         }
-        if is_new_command(&line) {
+        if is_new_command(&submission.text) {
             self.restore_queue_edit_stash();
             self.editing_queue = None;
         }
-        Some(InputEvent::Line(line))
+        if submission.image_spans.is_empty() {
+            Some(InputEvent::Line(submission.text))
+        } else {
+            Some(InputEvent::ComposerSubmit(submission))
+        }
     }
 }
 
@@ -3977,10 +4124,12 @@ impl SessionView for TuiView {
             || self.turn_status.animation_active()
             || self.toast.is_some()
             || self.copy_in_flight > 0
+            || self.paste_in_flight > 0
     }
 
     fn tick(&mut self, now: Instant) {
         self.drain_copy_results();
+        self.drain_paste_results();
         if self.toast.as_ref().is_some_and(|toast| now >= toast.until) {
             self.toast = None;
             self.dirty = true;
@@ -4008,6 +4157,7 @@ impl SessionView for TuiView {
     fn clear_input(&mut self) {
         self.cancel_esc_arm();
         self.input.clear();
+        self.note_composer_replaced();
         self.sync_mention_list();
         self.dirty = true;
     }
@@ -4015,6 +4165,7 @@ impl SessionView for TuiView {
     fn set_input(&mut self, text: &str) {
         self.cancel_esc_arm();
         self.input.set_text(text);
+        self.note_composer_replaced();
         self.focus = Focus::Input;
         self.sync_mention_list();
         self.dirty = true;
@@ -4022,10 +4173,43 @@ impl SessionView for TuiView {
 
     fn take_input(&mut self) -> Option<String> {
         self.cancel_esc_arm();
+        if !self.input.image_spans().is_empty() {
+            return None;
+        }
         let text = self.input.submit();
+        self.note_composer_replaced();
         self.sync_mention_list();
         self.dirty = true;
         text
+    }
+
+    fn input_draft(&self) -> ComposerDraft {
+        let (text, image_spans) = self.input.materialized_draft();
+        ComposerDraft { text, image_spans }
+    }
+
+    fn set_input_draft(&mut self, draft: &ComposerDraft) {
+        self.cancel_esc_arm();
+        self.input.restore_draft(&draft.text, &draft.image_spans);
+        self.note_composer_replaced();
+        self.focus = Focus::Input;
+        self.sync_mention_list();
+        self.dirty = true;
+    }
+
+    fn take_input_submission(&mut self) -> Option<Submission> {
+        self.cancel_esc_arm();
+        let composer_was_empty =
+            self.input.buffer().is_empty() && self.input.image_spans().is_empty();
+        let had_parked = self.input.has_pending_continuation();
+        let submission = self.input.take_submission();
+        let empty_noop = submission.is_none() && composer_was_empty && !had_parked;
+        if !empty_noop {
+            self.note_composer_replaced();
+            self.sync_mention_list();
+            self.dirty = true;
+        }
+        submission
     }
 
     fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
@@ -4034,6 +4218,14 @@ impl SessionView for TuiView {
         }
         self.turn_status.set_ui_operation(operation, Instant::now());
         self.dirty = true;
+    }
+
+    fn set_session_image_store(
+        &mut self,
+        session_id: &str,
+        store: Option<Arc<chat::SessionImageStore>>,
+    ) {
+        self.install_session_image_store(session_id, store);
     }
 
     fn set_session_replace_pending(&mut self, pending: bool) {
@@ -4353,14 +4545,25 @@ enum InputPaint {
     Plain,
     Mention(MentionChipPart),
     Slash,
+    Image,
+}
+
+fn image_range_at(ranges: &[(usize, usize)], index: usize) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, end)| index >= start && index < end)
 }
 
 fn input_paint_at(
     buffer: &str,
     chips: &[(usize, usize)],
     slash_cmd: Option<(usize, usize)>,
+    image_ranges: &[(usize, usize)],
     index: usize,
 ) -> InputPaint {
+    if image_range_at(image_ranges, index) {
+        return InputPaint::Image;
+    }
     if let Some(part) = mention_part_at(buffer, chips, index) {
         return InputPaint::Mention(part);
     }
@@ -4375,9 +4578,11 @@ fn input_paint_style(paint: InputPaint) -> Style {
         InputPaint::Plain => Style::default(),
         InputPaint::Mention(part) => mention_span_style(Some(part)),
         InputPaint::Slash => Style::default().fg(rgb(BRANCH)),
+        InputPaint::Image => Style::default().fg(rgb(FG)),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_input(
     buffer: &str,
     cursor: usize,
@@ -4386,6 +4591,7 @@ pub(crate) fn layout_input(
     ghost: &str,
     file_refs: &[(usize, usize)],
     slash_cmd: Option<(usize, usize)>,
+    image_ranges: &[(usize, usize)],
 ) -> InputLayout {
     let inner_width = inner_width.max(1);
     let max_rows = max_rows.max(1);
@@ -4420,7 +4626,7 @@ pub(crate) fn layout_input(
         push_input_span(
             &mut rows[row],
             text,
-            input_paint_at(buffer, chips, slash_cmd, index),
+            input_paint_at(buffer, chips, slash_cmd, image_ranges, index),
         );
     }
     let (_, cursor_row, col) = stops
@@ -4496,6 +4702,15 @@ fn push_input_span(
 fn is_new_command(line: &str) -> bool {
     let line = line.trim();
     line == "/new" || line.starts_with("/new ")
+}
+
+fn image_paste_key(key: &KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if !ctrl && !alt {
+        return false;
+    }
+    matches!(key.code, KeyCode::Char('v' | 'V'))
 }
 
 fn ctrl_char(key: &KeyEvent, expected: char) -> bool {
@@ -5268,7 +5483,9 @@ fn install_panic_hook() {
 
 #[cfg(test)]
 mod tests {
-    use super::super::clipboard::{Clipboard, MemoryClipboard, SlowClipboard};
+    use super::super::clipboard::{
+        Clipboard, FakeImageClipboard, GatedImageClipboard, MemoryClipboard, SlowClipboard,
+    };
     use super::super::modal_window::MODAL_CHEVRON;
     use super::super::text_selection::SelectionJoiner;
     use super::*;
@@ -7977,7 +8194,7 @@ mod tests {
         rows: usize,
         refs: &[(usize, usize)],
     ) -> InputLayout {
-        layout_input(buf, buf.len(), inner, rows, "", refs, None)
+        layout_input(buf, buf.len(), inner, rows, "", refs, None, &[])
     }
 
     fn line_text(line: &Line<'_>) -> String {
@@ -8122,6 +8339,7 @@ mod tests {
             "",
             &[],
             box_.slash_paint_range(),
+            &[],
         );
         let line = &layout.lines[0];
         assert_fg_only(span_containing(line, "/resume"), BRANCH);
@@ -8141,12 +8359,21 @@ mod tests {
         box_.complete_mention("src/main.rs");
         let buf = box_.buffer().to_string();
         let refs = box_.file_ref_ranges();
-        let layout = layout_input(&buf, buf.len(), 40, 1, "", &refs, None);
+        let layout = layout_input(&buf, buf.len(), 40, 1, "", &refs, None, &[]);
         assert_fg_only(span_containing(&layout.lines[0], "src/main.rs"), TOOL_PATH);
         box_.clear();
         box_.insert_str("@对吧");
         let buf = box_.buffer().to_string();
-        let layout = layout_input(&buf, buf.len(), 40, 1, "", &box_.file_ref_ranges(), None);
+        let layout = layout_input(
+            &buf,
+            buf.len(),
+            40,
+            1,
+            "",
+            &box_.file_ref_ranges(),
+            None,
+            &[],
+        );
         assert!(
             layout
                 .lines
@@ -9704,6 +9931,7 @@ mod tests {
             kind: QueuedKind::Prompt,
             inject: false,
             leased: false,
+            image_spans: Vec::new(),
         };
         v.set_queue(&PromptQueueView {
             unconfirmed: Vec::new(),
@@ -9718,6 +9946,7 @@ mod tests {
             prompt_id: id.into(),
             preview: text.into(),
             text: text.into(),
+            image_spans: Vec::new(),
             kind: QueuedKind::Prompt,
             inject: false,
             leased: false,
@@ -10016,6 +10245,111 @@ mod tests {
     }
 
     #[test]
+    fn parked_image_continuation_survives_queue_edit_and_ctrl_c_draft() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v
+            .input
+            .insert_image("shot.png", protocol::ImageRef::path("/tmp/shot.png")));
+        v.handle_crossterm(key('\\'));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert_eq!(v.input.buffer(), "");
+        let draft = v.input_draft();
+        assert!(
+            draft.text.contains("[Image: shot.png]"),
+            "Ctrl+C draft must include the parked continuation: {}",
+            draft.text
+        );
+        assert_eq!(draft.image_spans.len(), 1);
+        assert_eq!(
+            draft.image_spans[0].image,
+            protocol::ImageRef::path("/tmp/shot.png")
+        );
+
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        assert!(matches!(
+            v.handle_crossterm(key('e')),
+            Some(InputEvent::QueueBeginEdit(ref id)) if id == "a"
+        ));
+        assert_eq!(v.input.buffer(), "alpha");
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(InputEvent::CtrlC {
+                edit_stash: Some(stash),
+                ..
+            }) if stash.text.contains("[Image: shot.png]") && stash.image_spans.len() == 1
+        ));
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v
+            .input
+            .insert_image("shot.png", protocol::ImageRef::path("/tmp/shot.png")));
+        v.handle_crossterm(key('\\'));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        assert!(v.handle_crossterm(key('e')).is_some());
+        assert!(matches!(
+            v.handle_crossterm(key_code(KeyCode::Esc)),
+            Some(InputEvent::QueueAbortEdit { drain: true })
+        ));
+        assert!(
+            v.input.buffer().contains("[Image: shot.png]"),
+            "cancelling the edit must restore the parked image: {}",
+            v.input.buffer()
+        );
+        assert_eq!(v.input.image_spans().len(), 1);
+        match v.handle_crossterm(key_enter()) {
+            Some(InputEvent::ComposerSubmit(submission)) => {
+                assert_eq!(submission.image_spans.len(), 1);
+                assert_eq!(
+                    submission.image_spans[0].image,
+                    protocol::ImageRef::path("/tmp/shot.png")
+                );
+            }
+            other => panic!("restored continuation must still submit: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn empty_ctrl_enter_keeps_parked_image_continuation() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v
+            .input
+            .insert_image("shot.png", protocol::ImageRef::path("/tmp/shot.png")));
+        v.handle_crossterm(key('\\'));
+        assert!(
+            v.handle_crossterm(key_enter()).is_none(),
+            "backslash Enter parks the continuation"
+        );
+        assert_eq!(v.input.buffer(), "");
+        let event = v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(
+            event.is_none(),
+            "empty Ctrl+Enter must keep the parked continuation, not send the queue head: {event:?}"
+        );
+        let submitted = v.handle_crossterm(key_enter());
+        match submitted {
+            Some(InputEvent::ComposerSubmit(submission)) => {
+                assert!(
+                    submission.text.contains("[Image: shot.png]"),
+                    "{}",
+                    submission.text
+                );
+                assert_eq!(submission.image_spans.len(), 1);
+                assert_eq!(
+                    submission.image_spans[0].image,
+                    protocol::ImageRef::path("/tmp/shot.png")
+                );
+            }
+            other => panic!("plain Enter should submit the parked image continuation: {other:?}"),
+        }
+    }
+
+    #[test]
     fn empty_ctrl_o_send_now_whitespace_sends_head() {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
@@ -10259,6 +10593,168 @@ mod tests {
     }
 
     #[test]
+    fn queue_edit_image_span_invalid_leaves_row_and_composer() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let bad = protocol::ImageSpan {
+            id: "bad".into(),
+            start: 0,
+            end: "alpha".len(),
+            placeholder: "[Image: missing]".into(),
+            image: protocol::ImageRef::path("/tmp/a.png"),
+        };
+        v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
+            running_prompt_id: Some("running".into()),
+            queued: vec![QueuedPromptView {
+                prompt_id: "a".into(),
+                preview: "alpha".into(),
+                text: "alpha".into(),
+                image_spans: vec![bad],
+                kind: QueuedKind::Prompt,
+                inject: false,
+                leased: false,
+            }],
+        });
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        v.set_input("old draft");
+        let event = v.handle_crossterm(key('e'));
+        assert!(
+            event.is_none(),
+            "invalid spans must not begin edit: {event:?}"
+        );
+        assert_eq!(v.input.buffer(), "old draft");
+        assert!(v.input.image_spans().is_empty());
+        assert!(v.editing_queue.is_none());
+        assert_eq!(v.queued.len(), 1);
+        assert!(
+            v.overlays.queue.as_ref().is_some_and(|pane| pane.focused),
+            "rejected edit must leave the queue row focused"
+        );
+        v.tick(Instant::now());
+        assert!(
+            buffer_has(&v, "image attachment state invalid"),
+            "{}",
+            v.test_backend()
+        );
+    }
+
+    #[test]
+    fn queue_edit_image_span_loads_chip_from_row() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let placeholder = "[Image: a.png]";
+        let text = format!("{placeholder} look");
+        let span = protocol::ImageSpan {
+            id: "img".into(),
+            start: 0,
+            end: placeholder.len(),
+            placeholder: placeholder.into(),
+            image: protocol::ImageRef::path("/tmp/a.png"),
+        };
+        v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
+            running_prompt_id: Some("running".into()),
+            queued: vec![QueuedPromptView {
+                prompt_id: "a".into(),
+                preview: text.clone(),
+                text: text.clone(),
+                image_spans: vec![span.clone()],
+                kind: QueuedKind::Prompt,
+                inject: false,
+                leased: false,
+            }],
+        });
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        let event = v.handle_crossterm(key('e'));
+        assert!(matches!(
+            event,
+            Some(InputEvent::QueueBeginEdit(ref id)) if id == "a"
+        ));
+        assert_eq!(v.input.buffer(), text);
+        assert_eq!(v.input.image_spans(), &[span]);
+    }
+
+    fn queue_row_with_span(text: &str, span: protocol::ImageSpan) -> QueuedPromptView {
+        QueuedPromptView {
+            prompt_id: "a".into(),
+            preview: text.into(),
+            text: text.into(),
+            image_spans: vec![span],
+            kind: QueuedKind::Prompt,
+            inject: false,
+            leased: false,
+        }
+    }
+
+    fn open_row_for_edit(v: &mut TuiView, row: QueuedPromptView) {
+        v.set_queue(&PromptQueueView {
+            unconfirmed: Vec::new(),
+            running_prompt_id: Some("running".into()),
+            queued: vec![row],
+        });
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+    }
+
+    #[test]
+    fn queue_edit_image_span_save_keeps_loaded_chip() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let placeholder = "[Image: a.png]";
+        let text = format!("{placeholder} look");
+        let span = protocol::ImageSpan {
+            id: "img".into(),
+            start: 0,
+            end: placeholder.len(),
+            placeholder: placeholder.into(),
+            image: protocol::ImageRef::path("/tmp/a.png"),
+        };
+        open_row_for_edit(&mut v, queue_row_with_span(&text, span.clone()));
+        assert!(v.handle_crossterm(key('e')).is_some());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::QueueEdit {
+                prompt_id,
+                text: saved,
+                image_spans,
+                then: QueueEditThen::None,
+            }) if prompt_id == "a" && saved == text && image_spans == vec![span]
+        ));
+    }
+
+    #[test]
+    fn queue_edit_image_span_delete_chip_saves_empty() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        let placeholder = "[Image: a.png]";
+        let text = format!("{placeholder} look");
+        let span = protocol::ImageSpan {
+            id: "img".into(),
+            start: 0,
+            end: placeholder.len(),
+            placeholder: placeholder.into(),
+            image: protocol::ImageRef::path("/tmp/a.png"),
+        };
+        open_row_for_edit(&mut v, queue_row_with_span(&text, span));
+        assert!(v.handle_crossterm(key('e')).is_some());
+        let tail = " look";
+        for _ in 0..tail.len() {
+            assert!(v.handle_crossterm(key_code(KeyCode::Left)).is_none());
+        }
+        assert!(v.handle_crossterm(key_code(KeyCode::Backspace)).is_none());
+        assert_eq!(v.input.buffer(), tail);
+        assert!(v.input.image_spans().is_empty());
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::QueueEdit {
+                prompt_id,
+                text: saved,
+                image_spans,
+                then: QueueEditThen::None,
+            }) if prompt_id == "a" && saved == tail && image_spans.is_empty()
+        ));
+    }
+
+    #[test]
     fn queue_pane_enter_emits_send_now() {
         let mut v = TuiView::headless_for_test(80, 24);
         seed_two_queued(&mut v);
@@ -10285,8 +10781,8 @@ mod tests {
         v.set_input("edited-a");
         assert!(matches!(
             v.handle_crossterm(key_enter()),
-            Some(InputEvent::QueueEdit { prompt_id, text, then: QueueEditThen::None })
-                if prompt_id == "a" && text == "edited-a"
+            Some(InputEvent::QueueEdit { prompt_id, text, image_spans, then: QueueEditThen::None })
+                if prompt_id == "a" && text == "edited-a" && image_spans.is_empty()
         ));
         assert_eq!(v.input.buffer(), "old draft");
         assert!(v.editing_queue.is_none());
@@ -10433,8 +10929,9 @@ mod tests {
             Some(InputEvent::QueueEdit {
                 ref prompt_id,
                 ref text,
+                ref image_spans,
                 then: QueueEditThen::SendNow
-            }) if prompt_id == "a" && text == "edited-a"
+            }) if prompt_id == "a" && text == "edited-a" && image_spans.is_empty()
         ));
     }
 
@@ -10791,7 +11288,7 @@ mod tests {
                 queue_edit_aborted: true,
                 editing_prompt_id: Some(id),
                 edit_stash: Some(stash),
-            }) if id == "a" && stash == "old draft"
+            }) if id == "a" && stash.text == "old draft" && stash.image_spans.is_empty()
         ));
         assert_eq!(v.input.buffer(), "half-edited");
         assert!(v.editing_queue.is_none());
@@ -11978,7 +12475,16 @@ mod tests {
 
     #[test]
     fn input_layout_wraps_multiline_text_and_keeps_cursor_visible() {
-        let layout = layout_input("abcd\n你efgh", "abcd\n你efgh".len(), 6, 2, "", &[], None);
+        let layout = layout_input(
+            "abcd\n你efgh",
+            "abcd\n你efgh".len(),
+            6,
+            2,
+            "",
+            &[],
+            None,
+            &[],
+        );
         let lines: Vec<String> = layout
             .lines
             .iter()
@@ -20203,7 +20709,7 @@ Untracked files:
     #[test]
     fn emoji_cursor_and_wrap_share_grapheme_widths() {
         for value in ["👩‍💻", "e\u{301}", "🇨🇳", "👍🏽", "中👩‍💻文"] {
-            let layout = layout_input(value, value.len(), 40, 6, "", &[], None);
+            let layout = layout_input(value, value.len(), 40, 6, "", &[], None, &[]);
             assert_eq!(
                 layout.cursor_col as usize,
                 layout.lines[0].width(),
@@ -20219,7 +20725,7 @@ Untracked files:
             assert_eq!(input.cursor(), value.len());
         }
         let value = "👩‍💻👩‍💻";
-        let layout = layout_input(value, value.len(), 6, 6, "", &[], None);
+        let layout = layout_input(value, value.len(), 6, 6, "", &[], None, &[]);
         assert_eq!(layout.lines.len(), 2, "full row reserves next-row caret");
         assert_eq!(layout.cursor_col, 2);
         assert_eq!(layout.cursor_row, 1);
@@ -21235,5 +21741,372 @@ Untracked files:
             v.modal_pointer_capture,
             "a click inside both the todo band and the help popup must reach handle_modal_click"
         );
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 224, 81,
+            178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ]
+    }
+
+    fn ctrl_v_key() -> Event {
+        Event::Key(KeyEvent::new(
+            KeyCode::Char('V'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ))
+    }
+
+    async fn view_with_image_store() -> (TuiView, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .expect("chat");
+        let store = chat.image_store().expect("shared image store");
+        let mut view = TuiView::headless_for_test(80, 24);
+        view.install_session_image_store("sess-clip", Some(store));
+        (view, dir)
+    }
+
+    async fn tick_until_paste_settled(v: &mut TuiView) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            v.tick(Instant::now());
+            if v.paste_in_flight == 0 {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for clipboard paste\n{}",
+                    v.test_backend()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_until_clipboard_started(clipboard: &GatedImageClipboard) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !clipboard.started() {
+            if Instant::now() >= deadline {
+                panic!("clipboard read did not start");
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ctrl_v_inserts_clipboard_image_chip() {
+        let (mut v, _dir) = view_with_image_store().await;
+        let clipboard = FakeImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.input.insert('/');
+        assert!(v.input.overlay_open());
+
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+
+        assert_eq!(v.input.buffer(), "/[Image: clipboard]");
+        assert_eq!(v.input.image_spans().len(), 1);
+        assert!(!v.input.overlay_open());
+        assert!(v.toast.is_none());
+        match &v.input.image_spans()[0].image {
+            protocol::ImageRef::Path { path } => {
+                let stored = std::fs::read(path).expect("stored clipboard image");
+                assert!(stored.starts_with(&[0x89, b'P', b'N', b'G']));
+            }
+            protocol::ImageRef::Url { url } => panic!("clipboard chip must be a path, got {url}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ctrl_v_no_image_keeps_text_and_toasts() {
+        let (mut v, _dir) = view_with_image_store().await;
+        v.set_input("stay");
+        v.set_clipboard(FakeImageClipboard::none());
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+
+        assert_eq!(v.input.buffer(), "stay");
+        assert!(v.input.image_spans().is_empty());
+        assert!(
+            buffer_has(&v, "clipboard has no image"),
+            "missing toast\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[tokio::test]
+    async fn modal_swallows_clipboard_image_paste() {
+        let (mut v, _dir) = view_with_image_store().await;
+        v.set_clipboard(FakeImageClipboard::png(tiny_png()));
+        v.input.insert_str("keep");
+        assert_eq!(
+            v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+                session_id: "s".into(),
+            })),
+            OverlayAck::Hosted
+        );
+
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+
+        assert_eq!(v.input.buffer(), "keep");
+        assert!(v.input.image_spans().is_empty());
+        assert!(v.toast.is_none());
+        assert!(v.overlay_open(OverlayKind::Help));
+        assert_eq!(v.paste_in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn oversize_file_list_fails_without_unbounded_decode() {
+        let (mut v, dir) = view_with_image_store().await;
+        let path = dir.path().join("huge.png");
+        std::fs::write(&path, &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+            .expect("png magic");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("reopen huge file");
+        file.set_len((protocol::MAX_RAW_IMAGE_BYTES as u64).saturating_add(1))
+            .expect("set oversize length");
+        drop(file);
+        v.set_input("keep");
+        v.set_clipboard(FakeImageClipboard::file(path));
+
+        let started = Instant::now();
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "oversize file must fail from the raw cap, not a full decode"
+        );
+        assert_eq!(v.input.buffer(), "keep");
+        assert!(v.input.image_spans().is_empty());
+        assert!(
+            buffer_has(&v, "image is too large"),
+            "missing cap toast\n{}",
+            v.test_backend()
+        );
+        assert!(
+            !buffer_has(&v, "invalid image data"),
+            "oversize file was decoded\n{}",
+            v.test_backend()
+        );
+    }
+
+    #[tokio::test]
+    async fn clipboard_and_tool_share_session_image_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .expect("chat");
+        let (sampler, _probe) = sampler::scripted_handle(Vec::new());
+        let handle = shell::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+            sampler,
+            chat,
+            Arc::new(tools::AtomicPermission::deny_by_default()),
+            shell::SessionWiring::new(protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "test",
+                "grok-4",
+            )),
+        );
+        let tool_store = handle.image_store().expect("tool store");
+        let again = handle.image_store().expect("cached store");
+        assert!(Arc::ptr_eq(&tool_store, &again));
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        crate::session_ui::bind_view_session_images(&mut v, &handle);
+        let bound = v.image_store.clone().expect("view store");
+        assert!(
+            Arc::ptr_eq(&tool_store, &bound),
+            "clipboard paste must use SessionHandle's shared store"
+        );
+
+        v.set_clipboard(FakeImageClipboard::png(tiny_png()));
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.image_spans().len(), 1);
+
+        let fitted = protocol::fit_image(&tiny_png()).expect("tiny png");
+        let tool_path =
+            tools::ImageStore::store_fitted(tool_store.as_ref(), &fitted).expect("tool write");
+        assert_eq!(
+            tool_path.parent().map(|path| path.to_path_buf()),
+            Some(chat::image_dir_for(&handle.session_path()))
+        );
+
+        let filler = tool_path.parent().expect("image dir").join("filler.bin");
+        let file = std::fs::File::create(&filler).expect("filler");
+        file.set_len(256 * 1024 * 1024).expect("fill quota");
+        drop(file);
+
+        v.set_clipboard(FakeImageClipboard::png(tiny_png()));
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.image_spans().len(), 1);
+        assert!(
+            buffer_has(&v, "image storage full"),
+            "paste must observe the shared quota\n{}",
+            v.test_backend()
+        );
+        let tool_error = tool_store.store(&fitted).expect_err("quota");
+        assert_eq!(tool_error, "image storage full");
+    }
+
+    #[tokio::test]
+    async fn stale_generation_discards_clipboard_paste() {
+        let (mut v, _dir) = view_with_image_store().await;
+        let clipboard = GatedImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        wait_until_clipboard_started(&clipboard).await;
+        v.set_input("next target");
+        clipboard.release();
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.buffer(), "next target");
+        assert!(v.input.image_spans().is_empty());
+        assert!(v.toast.is_none());
+
+        let clipboard = GatedImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        v.set_input("session target");
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        wait_until_clipboard_started(&clipboard).await;
+        let store = v.image_store.clone();
+        v.install_session_image_store("other-session", store);
+        clipboard.release();
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.buffer(), "session target");
+        assert!(v.input.image_spans().is_empty());
+        assert!(v.toast.is_none());
+    }
+
+    #[tokio::test]
+    async fn ctrl_enter_continuation_discards_late_clipboard_paste() {
+        use crate::ui::SessionView;
+
+        let (mut v, _dir) = view_with_image_store().await;
+        let clipboard = GatedImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        wait_until_clipboard_started(&clipboard).await;
+        for ch in "note\\".chars() {
+            v.handle_crossterm(key(ch));
+        }
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL)),
+            Some(InputEvent::SteerSubmit)
+        ));
+        assert!(v.take_input_submission().is_none());
+        clipboard.release();
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.buffer(), "");
+        assert!(
+            v.input.image_spans().is_empty(),
+            "a paste started before Ctrl+Enter must not land in the continuation draft"
+        );
+        assert!(v.toast.is_none());
+        match v.handle_crossterm(key_enter()) {
+            Some(InputEvent::Line(text)) => {
+                assert!(text.contains("note"), "{text}");
+                assert!(!text.contains("[Image:"), "{text}");
+            }
+            other => panic!("parked continuation should submit on plain Enter: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn replaced_composer_discards_inflight_clipboard_paste() {
+        let (mut v, _dir) = view_with_image_store().await;
+        v.input.insert_str("draft");
+        let clipboard = GatedImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        wait_until_clipboard_started(&clipboard).await;
+        assert!(v
+            .handle_crossterm(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE
+            )))
+            .is_some());
+        clipboard.release();
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.buffer(), "");
+        assert!(v.input.image_spans().is_empty());
+        assert!(v.toast.is_none());
+
+        v.input.remember("older".into());
+        let clipboard = GatedImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        wait_until_clipboard_started(&clipboard).await;
+        assert!(v
+            .handle_crossterm(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)))
+            .is_none());
+        clipboard.release();
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.buffer(), "older");
+        assert!(v.input.image_spans().is_empty());
+        assert!(v.toast.is_none());
+    }
+
+    #[tokio::test]
+    async fn clipboard_read_timeout_does_not_store() {
+        let (mut v, dir) = view_with_image_store().await;
+        let clipboard = GatedImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        struct ReleaseGate<'a>(&'a GatedImageClipboard);
+        impl Drop for ReleaseGate<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _guard = ReleaseGate(clipboard.as_ref());
+
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        tick_until_paste_settled(&mut v).await;
+
+        assert!(v.input.image_spans().is_empty());
+        assert!(
+            buffer_has(&v, "clipboard timeout"),
+            "timed-out read must toast\n{}",
+            v.test_backend()
+        );
+        assert!(
+            image_dir_entries(dir.path()).is_empty(),
+            "timeout must not store"
+        );
+        clipboard.release();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        v.tick(Instant::now());
+        assert!(v.input.image_spans().is_empty());
+        assert!(
+            image_dir_entries(dir.path()).is_empty(),
+            "a late read must not store after timeout"
+        );
+    }
+
+    fn image_dir_entries(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+        let image_dir = chat::image_dir_for(&dir.join("session.jsonl"));
+        let mut names = Vec::new();
+        let entries = match std::fs::read_dir(&image_dir) {
+            Ok(entries) => entries,
+            Err(_) => return names,
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            names.push(entry.file_name());
+        }
+        names
     }
 }

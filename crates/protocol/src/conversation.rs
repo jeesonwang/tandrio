@@ -1,7 +1,9 @@
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::image::ImageRef;
 use crate::ApiBackend;
 
 pub mod chat_completions;
@@ -71,7 +73,7 @@ fn is_false(value: &bool) -> bool {
 pub struct UserItem {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<String>,
+    pub images: Vec<ImageRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_index: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +97,8 @@ pub struct AssistantItem {
 pub struct ToolResultItem {
     pub tool_call_id: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
     /// None denotes a legacy result whose execution status was not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
@@ -315,6 +319,9 @@ pub struct ConversationRequest {
     /// Live turns keep Auto (omitted on the wire). Compact sets None with tools attached.
     #[serde(default, skip_serializing, skip_deserializing)]
     pub tool_choice: ToolChoice,
+    /// Directory of on-disk image bytes for this session. Not part of the provider body.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub image_root: Option<PathBuf>,
 }
 
 impl ConversationRequest {
@@ -334,6 +341,7 @@ impl ConversationRequest {
             provider_scope,
             prompt_cache_key: None,
             tool_choice: ToolChoice::Auto,
+            image_root: None,
         }
     }
 
@@ -417,6 +425,7 @@ pub enum ProviderStateError {
         bytes: usize,
         limit: usize,
     },
+    UnsupportedImageUrl,
 }
 
 impl fmt::Display for ProviderStateError {
@@ -447,7 +456,28 @@ impl fmt::Display for ProviderStateError {
                     "provider state in response too large: {bytes} bytes exceeds {limit}"
                 )
             }
+            Self::UnsupportedImageUrl => write!(f, "unsupported image URL"),
         }
+    }
+}
+
+pub(crate) fn prepared_image(
+    image: &ImageRef,
+) -> Result<crate::image::PreparedImageUrl<'_>, ProviderStateError> {
+    let ImageRef::Url { url } = image else {
+        return Err(ProviderStateError::UnsupportedImageUrl);
+    };
+    crate::image::prepared_image_url(url).map_err(|_| ProviderStateError::UnsupportedImageUrl)
+}
+
+pub(crate) fn require_image_url(image: &ImageRef) -> Result<&str, ProviderStateError> {
+    match image {
+        ImageRef::Url { url } => {
+            crate::image::prepared_image_url(url)
+                .map_err(|_| ProviderStateError::UnsupportedImageUrl)?;
+            Ok(url)
+        }
+        ImageRef::Path { .. } => Err(ProviderStateError::UnsupportedImageUrl),
     }
 }
 
@@ -571,6 +601,7 @@ impl ConversationItem {
             ok: None,
             tool_call_id: tool_call_id.into(),
             content: content.into(),
+            images: Vec::new(),
             display: None,
             outcome: None,
         })
@@ -734,6 +765,7 @@ mod tests {
                 ok: None,
                 tool_call_id: "c1".into(),
                 content: "fn main() {}".into(),
+                images: Vec::new(),
                 display: None,
                 outcome: None,
             }),
@@ -968,7 +1000,10 @@ mod tests {
         match with_image {
             ConversationItem::User(u) => {
                 assert_eq!(u.content, "look");
-                assert_eq!(u.images, vec!["https://x/i.png".to_string()]);
+                assert_eq!(
+                    u.images,
+                    vec![crate::image::ImageRef::remote("https://x/i.png").unwrap()]
+                );
             }
             other => panic!("{other:?}"),
         }

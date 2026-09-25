@@ -1,4 +1,5 @@
-use std::io::{BufRead, BufReader};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Cursor, Read};
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -74,67 +75,190 @@ impl Tool for ReadFileTool {
         let file = match ctx.open_guarded(&path) {
             Ok(file) => file,
             Err(err) => {
-                return ToolRunResult::new(
-                    false,
-                    format!("failed to read {}: {err}", path.display()),
-                    "read_file failed",
-                );
+                return failed_read(&path, err);
             }
         };
-
-        let lines = match BufReader::new(file).lines().collect::<Result<Vec<_>, _>>() {
-            Ok(lines) => lines,
-            Err(err) => {
-                return ToolRunResult::new(
-                    false,
-                    format!("failed to read {}: {err}", path.display()),
-                    "read_file failed",
-                );
+        let approved = match read_approved_file(file) {
+            Ok(approved) => approved,
+            Err(err) => return failed_read(&path, err),
+        };
+        match approved {
+            ApprovedFile::Image(bytes) => image_read_result(ctx, &args.target_file, &bytes),
+            ApprovedFile::Text { prefix, file } => {
+                text_read_result(ctx, &args, &path, prefix, file)
             }
-        };
-
-        let total = lines.len() as i64;
-        let start = match args.offset {
-            None | Some(0) | Some(1) => 0usize,
-            Some(n) if n > 0 => (n as usize).saturating_sub(1),
-            Some(n) => {
-                let from_end = n.unsigned_abs() as usize;
-                total.saturating_sub(from_end as i64).max(0) as usize
-            }
-        };
-        let limit = args.limit.unwrap_or(1000);
-        let end = start.saturating_add(limit).min(lines.len());
-        let start = start.min(end);
-        let prompt_text = lines[start..end]
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{}|{line}", start + i + 1))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let range = if start < end {
-            format!("{}-{end}", start + 1)
-        } else {
-            "0".to_string()
-        };
-        let raw_content = lines[start..end].join("\n");
-        let truncated = raw_content.len() > MAX_DISPLAY_BYTES;
-        let content = clamp_display_text(&raw_content, MAX_DISPLAY_BYTES);
-        let start_line = if start < end { start + 1 } else { 0 };
-        let display_path = workspace_display_path(&ctx.cwd, &args.target_file);
-
-        ToolRunResult::new(
-            true,
-            prompt_text,
-            format!("{display_path} ({range} of {total})"),
-        )
-        .with_display(ToolDisplayData::Read(ReadDisplay {
-            path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
-            start_line,
-            total_lines: total as usize,
-            content,
-            truncated,
-        }))
+        }
     }
+}
+
+fn failed_read(path: &std::path::Path, err: std::io::Error) -> ToolRunResult {
+    ToolRunResult::new(
+        false,
+        format!("failed to read {}: {err}", path.display()),
+        "read_file failed",
+    )
+}
+
+fn text_read_result(
+    ctx: &ToolContext,
+    args: &ReadFileArgs,
+    path: &std::path::Path,
+    prefix: Vec<u8>,
+    file: File,
+) -> ToolRunResult {
+    let lines = match BufReader::new(Cursor::new(prefix).chain(file))
+        .lines()
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(lines) => lines,
+        Err(err) => return failed_read(path, err),
+    };
+
+    let total = lines.len() as i64;
+    let start = match args.offset {
+        None | Some(0) | Some(1) => 0usize,
+        Some(n) if n > 0 => (n as usize).saturating_sub(1),
+        Some(n) => {
+            let from_end = n.unsigned_abs() as usize;
+            total.saturating_sub(from_end as i64).max(0) as usize
+        }
+    };
+    let limit = args.limit.unwrap_or(1000);
+    let end = start.saturating_add(limit).min(lines.len());
+    let start = start.min(end);
+    let prompt_text = lines[start..end]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{}|{line}", start + i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let range = if start < end {
+        format!("{}-{end}", start + 1)
+    } else {
+        "0".to_string()
+    };
+    let raw_content = lines[start..end].join("\n");
+    let truncated = raw_content.len() > MAX_DISPLAY_BYTES;
+    let content = clamp_display_text(&raw_content, MAX_DISPLAY_BYTES);
+    let start_line = if start < end { start + 1 } else { 0 };
+    let display_path = workspace_display_path(&ctx.cwd, &args.target_file);
+
+    ToolRunResult::new(
+        true,
+        prompt_text,
+        format!("{display_path} ({range} of {total})"),
+    )
+    .with_display(ToolDisplayData::Read(ReadDisplay {
+        path: clamp_display_text(&display_path, MAX_DISPLAY_BYTES),
+        start_line,
+        total_lines: total as usize,
+        content,
+        truncated,
+    }))
+}
+
+fn image_read_result(ctx: &ToolContext, raw_path: &str, bytes: &[u8]) -> ToolRunResult {
+    let fitted = match protocol::fit_image(bytes) {
+        Ok(fitted) => fitted,
+        Err(message) => return ToolRunResult::new(false, message, "read_file failed"),
+    };
+    let display_path = workspace_display_path(&ctx.cwd, raw_path);
+    let prompt_text = format!(
+        "{} {}x{}\n{display_path}",
+        fitted.mime, fitted.decoded_width, fitted.decoded_height
+    );
+    let summary = format!("{display_path} (image)");
+    match ctx.image_store.as_ref() {
+        None => {
+            let omitted = format!("{prompt_text}\n[omitted image: image storage unavailable]");
+            image_success(omitted, summary, &display_path, Vec::new())
+        }
+        Some(store) => match store.store_fitted(&fitted) {
+            Ok(stored) => {
+                let images = vec![protocol::ImageRef::path(
+                    stored.to_string_lossy().into_owned(),
+                )];
+                image_success(prompt_text, summary, &display_path, images)
+            }
+            Err(message) => ToolRunResult::new(false, message, "read_file failed"),
+        },
+    }
+}
+
+fn image_success(
+    prompt_text: String,
+    summary: String,
+    display_path: &str,
+    images: Vec<protocol::ImageRef>,
+) -> ToolRunResult {
+    let content = prompt_text.clone();
+    ToolRunResult::new(true, prompt_text, summary)
+        .with_display(ToolDisplayData::Read(ReadDisplay {
+            path: clamp_display_text(display_path, MAX_DISPLAY_BYTES),
+            start_line: 0,
+            total_lines: 0,
+            content,
+            truncated: false,
+        }))
+        .with_images(images)
+}
+
+const IMAGE_MAGIC_LEN: usize = 12;
+
+pub(crate) enum ApprovedFile {
+    Image(Vec<u8>),
+    Text { prefix: Vec<u8>, file: File },
+}
+
+/// Sniff `file` and keep reading that same handle. The prefix already consumed
+/// stays in the result, so a FIFO does not need `seek`.
+pub(crate) fn read_approved_file(mut file: File) -> std::io::Result<ApprovedFile> {
+    let mut magic = [0u8; IMAGE_MAGIC_LEN];
+    let read_len = read_prefix(&mut file, &mut magic)?;
+    let prefix = magic[..read_len].to_vec();
+    if image_magic(&prefix) {
+        let rest_cap = (protocol::MAX_RAW_IMAGE_BYTES + 1).saturating_sub(prefix.len());
+        let mut bytes = prefix;
+        bytes.extend(read_limited(&mut file, rest_cap)?);
+        return Ok(ApprovedFile::Image(bytes));
+    }
+    Ok(ApprovedFile::Text { prefix, file })
+}
+
+fn read_prefix(file: &mut File, magic: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < magic.len() {
+        match file.read(&mut magic[filled..]) {
+            Ok(0) => return Ok(filled),
+            Ok(count) => filled += count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+fn read_limited(file: &mut File, max_len: usize) -> std::io::Result<Vec<u8>> {
+    let mut limited = file.take(max_len as u64);
+    let mut bytes = Vec::new();
+    limited.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn image_magic(input: &[u8]) -> bool {
+    if input.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return true;
+    }
+    if input.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return true;
+    }
+    if input.starts_with(b"GIF87a") || input.starts_with(b"GIF89a") {
+        return true;
+    }
+    if input.len() >= IMAGE_MAGIC_LEN && input.starts_with(b"RIFF") && &input[8..12] == b"WEBP" {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -203,6 +327,7 @@ mod tests {
                 dir.path().to_path_buf(),
             )),
             snapshot: None,
+            image_store: None,
         };
         let read = ReadFileTool
             .run(
@@ -217,6 +342,7 @@ mod tests {
         assert!(!read.ok);
         assert!(read.prompt_text.starts_with("permission denied"));
         assert!(!read.prompt_text.contains("SECRET"));
+        assert!(read.images.is_empty());
         let replaced = SearchReplaceTool
             .run(
                 &ctx,
@@ -266,6 +392,7 @@ mod tests {
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let preview_read = ReadFileTool
             .run(
@@ -359,6 +486,7 @@ mod tests {
             )),
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let allowed = ReadFileTool
             .run(
@@ -386,6 +514,7 @@ mod tests {
             )),
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let blocked = ReadFileTool
             .run(
@@ -448,6 +577,7 @@ mod tests {
             read_phase: ReadGuardPhase::Execute(set),
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let result = GrepTool
             .run(
@@ -502,6 +632,7 @@ mod tests {
                 cwd.path().to_path_buf(),
             )),
             snapshot: None,
+            image_store: None,
         };
         let result = ReadFileTool
             .run(
@@ -543,6 +674,7 @@ mod tests {
                 cwd.path().to_path_buf(),
             )),
             snapshot: None,
+            image_store: None,
         };
         let swap_target = target.clone();
         let env_path = cwd.path().join(".env");
@@ -589,6 +721,7 @@ mod tests {
                 cwd.path().to_path_buf(),
             )),
             snapshot: None,
+            image_store: None,
         };
         let result = ReadFileTool
             .run(
@@ -670,5 +803,269 @@ mod tests {
         assert_eq!(display.start_line, 3);
         assert_eq!(display.total_lines, 3);
         assert!(display.content.is_empty());
+    }
+
+    use std::sync::Arc;
+
+    use protocol::ImageRef;
+
+    use crate::tool::ImageStore;
+
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xE0,
+        0x51, 0xB2, 0x00, 0x00, 0x00, 0xA4, 0x00, 0x67, 0x98, 0xD0, 0xE0, 0x98, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    struct SnapshotStore {
+        dir: std::path::PathBuf,
+    }
+
+    impl crate::tool::ImageStore for SnapshotStore {
+        fn store_fitted(
+            &self,
+            fitted: &protocol::FittedImage,
+        ) -> Result<std::path::PathBuf, String> {
+            std::fs::create_dir_all(&self.dir).map_err(|err| err.to_string())?;
+            let path = self.dir.join("snap.png");
+            std::fs::write(&path, &fitted.bytes).map_err(|err| err.to_string())?;
+            Ok(path)
+        }
+    }
+
+    fn ctx_with_store(cwd: &std::path::Path, store_dir: std::path::PathBuf) -> ToolContext {
+        ToolContext::new(cwd.to_path_buf(), CancellationToken::new())
+            .with_image_store(Arc::new(SnapshotStore { dir: store_dir }))
+    }
+
+    #[tokio::test]
+    async fn read_file_png_returns_snapshot_not_workspace_path() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("ws");
+        std::fs::create_dir(&cwd).unwrap();
+        let workspace_file = cwd.join("pic.png");
+        std::fs::write(&workspace_file, TINY_PNG).unwrap();
+        let ctx = ctx_with_store(&cwd, root.path().join("session.jsonl.images"));
+        let result = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: "pic.png".into(),
+                    offset: Some(2),
+                    limit: Some(1),
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.prompt_text);
+        assert_eq!(result.prompt_text, "image/png 1x1\npic.png");
+        assert_eq!(result.summary, "pic.png (image)");
+        assert_eq!(result.images.len(), 1);
+        let ImageRef::Path { path } = &result.images[0] else {
+            panic!("expected path image ref, got {:?}", result.images);
+        };
+        let stored = std::path::Path::new(path);
+        let parent = stored.parent().expect("snapshot parent");
+        let parent_name = parent.file_name().and_then(|name| name.to_str()).unwrap();
+        assert!(parent_name.ends_with(".images"), "{parent_name}");
+        assert_ne!(parent, cwd.as_path());
+        assert_ne!(stored, workspace_file.as_path());
+        assert_eq!(std::fs::read(stored).unwrap(), TINY_PNG);
+        let ToolDisplayData::Read(display) = result.display.expect("read display") else {
+            panic!("expected read display");
+        };
+        assert_eq!(display.content, result.prompt_text);
+    }
+
+    #[tokio::test]
+    async fn read_file_wide_png_reports_decoded_size() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("ws");
+        std::fs::create_dir(&cwd).unwrap();
+        let png = wide_png(3000, 10);
+        std::fs::write(cwd.join("wide.png"), &png).unwrap();
+        let ctx = ctx_with_store(&cwd, root.path().join("session.jsonl.images"));
+        let result = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: "wide.png".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.prompt_text);
+        assert_eq!(result.prompt_text.lines().next(), Some("image/png 3000x10"));
+        let ImageRef::Path { path } = &result.images[0] else {
+            panic!("expected path image ref, got {:?}", result.images);
+        };
+        let stored = std::fs::read(path).unwrap();
+        let (width, height) = png_ihdr_size(&stored);
+        assert!(
+            width <= 2048 && height <= 2048 && width < 3000,
+            "stored snapshot must be scaled, got {width}x{height}"
+        );
+    }
+
+    fn wide_png(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb([12, 34, 56]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode wide png");
+        bytes
+    }
+
+    fn png_ihdr_size(bytes: &[u8]) -> (u32, u32) {
+        assert!(bytes.len() >= 24, "stored image is not a png header");
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        (width, height)
+    }
+
+    #[tokio::test]
+    async fn read_file_omit_line_when_store_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pic.png"), TINY_PNG).unwrap();
+        let result = ReadFileTool
+            .run(
+                &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
+                ReadFileArgs {
+                    target_file: "pic.png".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.prompt_text);
+        assert!(result.images.is_empty());
+        assert_eq!(
+            result.prompt_text,
+            "image/png 1x1\npic.png\n[omitted image: image storage unavailable]"
+        );
+        let ToolDisplayData::Read(display) = result.display.expect("read display") else {
+            panic!("expected read display");
+        };
+        assert_eq!(display.content, result.prompt_text);
+    }
+
+    #[tokio::test]
+    async fn read_file_too_large_png_returns_exact_error() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("ws");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut bytes = vec![0u8; protocol::MAX_RAW_IMAGE_BYTES + 1];
+        bytes[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        std::fs::write(cwd.join("pic.png"), &bytes).unwrap();
+        let ctx = ctx_with_store(&cwd, root.path().join("session.jsonl.images"));
+        let result = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: "pic.png".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!result.ok);
+        assert_eq!(result.prompt_text, "image is too large");
+        assert!(result.images.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_file_invalid_image_data_returns_exact_error() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("ws");
+        std::fs::create_dir(&cwd).unwrap();
+        let mut bytes = vec![0u8; 32];
+        bytes[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        std::fs::write(cwd.join("pic.png"), &bytes).unwrap();
+        let ctx = ctx_with_store(&cwd, root.path().join("session.jsonl.images"));
+        let result = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: "pic.png".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(!result.ok);
+        assert_eq!(result.prompt_text, "invalid image data");
+        assert!(result.images.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_file_text_over_32_mib_negative_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = std::fs::File::create(dir.path().join("big.txt")).unwrap();
+        let chunk = vec![b'a'; 1024 * 1024];
+        for _ in 0..33 {
+            std::io::Write::write_all(&mut file, &chunk).unwrap();
+        }
+        std::io::Write::write_all(&mut file, b"\nTAIL_MARKER\n").unwrap();
+        drop(file);
+        let result = ReadFileTool
+            .run(
+                &ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
+                ReadFileArgs {
+                    target_file: "big.txt".into(),
+                    offset: Some(-1),
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.summary);
+        assert!(result.images.is_empty());
+        assert_eq!(result.prompt_text, "2|TAIL_MARKER");
+        assert_eq!(result.summary, "big.txt (2-2 of 2)");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_file_symlink_swap_keeps_original_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let decoy = dir.path().join("decoy");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&decoy).unwrap();
+        std::fs::write(real.join("pic.png"), TINY_PNG).unwrap();
+        std::fs::write(decoy.join("pic.png"), b"swapped-not-original").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        let path = crate::paths::resolve_path(&ctx.cwd, "link/pic.png");
+        let file = ctx.open_guarded(&path).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&decoy, &link).unwrap();
+
+        let approved = read_approved_file(file).unwrap();
+        let ApprovedFile::Image(bytes) = approved else {
+            panic!("approved handle should still be the original image");
+        };
+        assert_eq!(bytes, TINY_PNG);
+
+        let fitted = protocol::fit_image(&bytes).unwrap();
+        let store = SnapshotStore {
+            dir: dir.path().join("session.jsonl.images"),
+        };
+        let stored = store.store_fitted(&fitted).unwrap();
+        assert_eq!(std::fs::read(&stored).unwrap(), TINY_PNG);
+        assert_ne!(std::fs::read(decoy.join("pic.png")).unwrap(), TINY_PNG);
+        let parent_name = stored
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .unwrap();
+        assert!(parent_name.ends_with(".images"), "{parent_name}");
     }
 }

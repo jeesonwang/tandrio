@@ -542,6 +542,7 @@ mod tests {
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
         let listed = ListDirTool
             .run(
@@ -588,6 +589,7 @@ mod tests {
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
             snapshot: None,
+            image_store: None,
         };
 
         let listed = ListDirTool

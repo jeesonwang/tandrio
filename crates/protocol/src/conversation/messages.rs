@@ -1,8 +1,8 @@
 use serde_json::{json, Value};
 
 use super::{
-    sanitize_tool_arguments, wrap_system_reminder, ConversationItem, ConversationRequest,
-    ProviderStateError, ToolChoice,
+    prepared_image, sanitize_tool_arguments, wrap_system_reminder, ConversationItem,
+    ConversationRequest, ProviderStateError, ToolChoice, ToolResultItem, UserItem,
 };
 use crate::ApiBackend;
 
@@ -47,19 +47,10 @@ pub fn encode_messages_with_options(
             ConversationItem::User(u) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
                 flush_tools(&mut pending_tool_results, &mut messages);
-                let content = if u.images.is_empty() {
-                    json!(u.content)
-                } else {
-                    let mut parts = vec![json!({"type": "text", "text": u.content})];
-                    for url in &u.images {
-                        parts.push(json!({
-                            "type": "image",
-                            "source": {"type": "url", "url": url},
-                        }));
-                    }
-                    json!(parts)
-                };
-                messages.push(json!({"role": "user", "content": content}));
+                messages.push(json!({
+                    "role": "user",
+                    "content": messages_user_content(u)?,
+                }));
             }
             ConversationItem::SystemReminder(s) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
@@ -91,11 +82,7 @@ pub fn encode_messages_with_options(
             }
             ConversationItem::ToolResult(t) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
-                pending_tool_results.push(json!({
-                    "type": "tool_result",
-                    "tool_use_id": t.tool_call_id,
-                    "content": t.content,
-                }));
+                pending_tool_results.push(messages_tool_result(t)?);
             }
             ConversationItem::Reasoning(r) => {
                 flush_tools(&mut pending_tool_results, &mut messages);
@@ -147,6 +134,64 @@ pub fn encode_messages_with_options(
     }
     apply_cache_control(&mut body);
     Ok(body)
+}
+
+fn messages_user_content(user: &UserItem) -> Result<Value, ProviderStateError> {
+    if user.images.is_empty() {
+        return Ok(json!(user.content));
+    }
+    let mut parts = Vec::new();
+    if !user.content.is_empty() {
+        parts.push(json!({"type": "text", "text": user.content}));
+    }
+    for (index, image) in user.images.iter().enumerate() {
+        parts.push(json!({
+            "type": "text",
+            "text": crate::attached_image_label(index + 1),
+        }));
+        parts.push(messages_image_block(image)?);
+    }
+    Ok(json!(parts))
+}
+
+fn messages_tool_result(tool: &ToolResultItem) -> Result<Value, ProviderStateError> {
+    if tool.images.is_empty() {
+        return Ok(json!({
+            "type": "tool_result",
+            "tool_use_id": tool.tool_call_id,
+            "content": tool.content,
+        }));
+    }
+    let mut content = vec![json!({"type": "text", "text": tool.content})];
+    for (index, image) in tool.images.iter().enumerate() {
+        content.push(json!({
+            "type": "text",
+            "text": crate::tool_image_label(index + 1, &tool.tool_call_id),
+        }));
+        content.push(messages_image_block(image)?);
+    }
+    Ok(json!({
+        "type": "tool_result",
+        "tool_use_id": tool.tool_call_id,
+        "content": content,
+    }))
+}
+
+fn messages_image_block(image: &crate::ImageRef) -> Result<Value, ProviderStateError> {
+    Ok(match prepared_image(image)? {
+        crate::image::PreparedImageUrl::Remote(url) => json!({
+            "type": "image",
+            "source": {"type": "url", "url": url},
+        }),
+        crate::image::PreparedImageUrl::Data { media_type, data } => json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": data,
+            },
+        }),
+    })
 }
 
 fn ephemeral_cache_control() -> Value {

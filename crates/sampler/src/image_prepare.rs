@@ -1,0 +1,811 @@
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use base64::Engine as _;
+use protocol::{ConversationItem, ConversationRequest, FittedImage, ImageRef, MAX_RAW_IMAGE_BYTES};
+
+const MAX_IMAGE_PARTS: usize = 20;
+const MAX_FITTED_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IMAGE_REQUEST_JSON_BYTES: usize = 24 * 1024 * 1024;
+const IMAGE_REQUEST_TOO_LARGE: &str = "image request is too large";
+
+pub(crate) fn prepare_images(request: &ConversationRequest) -> Result<ConversationRequest, String> {
+    let mut prepared = request.clone();
+    let root = request.image_root.as_deref();
+    let mut parts = 0usize;
+    let mut fitted_bytes = 0usize;
+    for item in &mut prepared.items {
+        let images: &mut Vec<ImageRef> = match item {
+            ConversationItem::User(user) => &mut user.images,
+            ConversationItem::ToolResult(tool) => &mut tool.images,
+            _ => continue,
+        };
+        for image in images.iter_mut() {
+            if parts >= MAX_IMAGE_PARTS {
+                return Err(IMAGE_REQUEST_TOO_LARGE.to_string());
+            }
+            let loaded = load_image(image, root)?;
+            let added = match &loaded {
+                LoadedImage::Remote => 0,
+                LoadedImage::Fitted(fitted) => fitted.bytes.len(),
+            };
+            let next_bytes = fitted_bytes.saturating_add(added);
+            if next_bytes > MAX_FITTED_REQUEST_BYTES {
+                return Err(IMAGE_REQUEST_TOO_LARGE.to_string());
+            }
+            let next = image_ref_from_loaded(&loaded, image);
+            *image = next;
+            parts += 1;
+            fitted_bytes = next_bytes;
+        }
+    }
+    Ok(prepared)
+}
+
+pub(crate) fn request_has_images(request: &ConversationRequest) -> bool {
+    request.items.iter().any(|item| match item {
+        ConversationItem::User(user) => !user.images.is_empty(),
+        ConversationItem::ToolResult(tool) => !tool.images.is_empty(),
+        _ => false,
+    })
+}
+
+pub(crate) fn reject_encoded_body(body: &serde_json::Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec(body).map_err(|err| err.to_string())?;
+    if bytes.len() > MAX_IMAGE_REQUEST_JSON_BYTES {
+        return Err(IMAGE_REQUEST_TOO_LARGE.to_string());
+    }
+    Ok(())
+}
+
+enum LoadedImage {
+    Remote,
+    Fitted(FittedImage),
+}
+
+fn load_image(image: &ImageRef, root: Option<&Path>) -> Result<LoadedImage, String> {
+    match image {
+        ImageRef::Url { url } => load_url(url),
+        ImageRef::Path { path } => load_path(root, path),
+    }
+}
+
+fn load_url(url: &str) -> Result<LoadedImage, String> {
+    if url.starts_with("https:") || url.starts_with("http:") {
+        return Ok(LoadedImage::Remote);
+    }
+    if url.starts_with("data:") {
+        let raw = protocol::decode_data_url(url).map_err(str::to_string)?;
+        let fitted = protocol::fit_image(&raw).map_err(str::to_string)?;
+        return Ok(LoadedImage::Fitted(fitted));
+    }
+    Err("unsupported image URL".to_string())
+}
+
+fn load_path(root: Option<&Path>, path: &str) -> Result<LoadedImage, String> {
+    let bytes = read_image_bytes(root, Path::new(path))
+        .map_err(|_| format!("image file unavailable: {path}"))?;
+    if bytes.len() > MAX_RAW_IMAGE_BYTES {
+        return Err("image is too large".to_string());
+    }
+    let fitted = protocol::fit_image(&bytes).map_err(str::to_string)?;
+    Ok(LoadedImage::Fitted(fitted))
+}
+
+fn image_ref_from_loaded(loaded: &LoadedImage, original: &ImageRef) -> ImageRef {
+    match loaded {
+        LoadedImage::Remote => original.clone(),
+        LoadedImage::Fitted(fitted) => data_image_ref(fitted),
+    }
+}
+
+fn data_image_ref(fitted: &FittedImage) -> ImageRef {
+    let data = base64::engine::general_purpose::STANDARD.encode(&fitted.bytes);
+    ImageRef::Url {
+        url: format!("data:{};base64,{data}", fitted.mime),
+    }
+}
+
+fn read_image_bytes(root: Option<&Path>, path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = open_image(root, path)?;
+    let bytes = read_limited(&mut file)?;
+    Ok(bytes)
+}
+
+fn read_limited(file: &mut File) -> std::io::Result<Vec<u8>> {
+    let max = MAX_RAW_IMAGE_BYTES + 1;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while buf.len() < max {
+        let read = match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let room = max - buf.len();
+        if read > room {
+            buf.extend_from_slice(&chunk[..room]);
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+    Ok(buf)
+}
+
+fn open_image(root: Option<&Path>, path: &Path) -> std::io::Result<File> {
+    if let Some(root) = root {
+        if let Some(leaf) = snapshot_leaf(root, path) {
+            return open_snapshot(root, leaf);
+        }
+    }
+    open_leaf_nofollow(path)
+}
+
+fn snapshot_leaf<'a>(root: &Path, path: &'a Path) -> Option<&'a std::ffi::OsStr> {
+    let parent = path.parent()?;
+    if parent != root {
+        return None;
+    }
+    let name = path.file_name()?;
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    Some(name)
+}
+
+fn require_regular_file(file: &File) -> std::io::Result<()> {
+    if file.metadata()?.is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn open_leaf_nofollow(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    reject_unless_regular_file(path)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    finish_opened_regular(file)
+}
+
+#[cfg(unix)]
+fn open_snapshot(root: &Path, leaf: &std::ffi::OsStr) -> std::io::Result<File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    reject_unless_real_directory(root)?;
+    reject_unless_regular_file(&root.join(leaf))?;
+
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(root)?;
+    let leaf = std::ffi::CString::new(leaf.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path component contains NUL",
+        )
+    })?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly opened descriptor, or the call returned before this point.
+    let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    finish_opened_regular(file)
+}
+
+#[cfg(unix)]
+fn reject_unless_regular_file(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn reject_unless_real_directory(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "image root is not a directory",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn finish_opened_regular(file: File) -> std::io::Result<File> {
+    if let Err(err) = require_regular_file(&file) {
+        drop(file);
+        return Err(err);
+    }
+    // A FIFO open can block; drop O_NONBLOCK only after fstat says regular.
+    clear_nonblock(&file)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn clear_nonblock(file: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let cleared = flags & !libc::O_NONBLOCK;
+    if cleared != flags {
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, cleared) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn open_leaf_nofollow(path: &Path) -> std::io::Result<File> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let file = File::open(path)?;
+    require_regular_file(&file)?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_snapshot(root: &Path, leaf: &std::ffi::OsStr) -> std::io::Result<File> {
+    let meta = std::fs::symlink_metadata(root)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "image root is not a directory",
+        ));
+    }
+    open_leaf_nofollow(&root.join(leaf))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use base64::Engine as _;
+    use protocol::{
+        ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ImageRef, ProviderScope,
+    };
+    use tokio::time::timeout;
+
+    use super::prepare_images;
+    use crate::config::{
+        SamplerConfig, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW,
+        DEFAULT_MAX_COMPLETION_TOKENS,
+    };
+    use crate::events::{SamplingError, SamplingEvent};
+    use crate::SamplerHandle;
+
+    const TINY_PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 224, 81, 178, 0, 0,
+        0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    /// Each file stays under the 5 MiB fitted-image cap. Four exceed 16 MiB; three do not.
+    const PADDED_PNG_LEN: usize = 4_250_000;
+
+    fn tiny_png() -> Vec<u8> {
+        TINY_PNG.to_vec()
+    }
+
+    fn scope() -> ProviderScope {
+        ProviderScope::new(ApiBackend::ChatCompletions, "test", "test-model")
+    }
+
+    fn request_with_user_path(path: &str) -> ConversationRequest {
+        request_with_user_images(vec![ImageRef::path(path)])
+    }
+
+    fn request_with_user_images(images: Vec<ImageRef>) -> ConversationRequest {
+        let mut item = ConversationItem::user("look");
+        match &mut item {
+            ConversationItem::User(user) => user.images = images,
+            other => panic!("{other:?}"),
+        }
+        ConversationRequest::new(scope(), vec![item], vec![])
+    }
+
+    fn request_with_n_remote_images(n: usize) -> ConversationRequest {
+        let images = (0..n)
+            .map(|index| {
+                let url = if index == 0 {
+                    format!("http://example.com/{index}.png")
+                } else {
+                    format!("https://example.com/{index}.png")
+                };
+                ImageRef::remote(url).unwrap()
+            })
+            .collect();
+        request_with_user_images(images)
+    }
+
+    fn user_url(request: &ConversationRequest) -> &str {
+        match &request.items[0] {
+            ConversationItem::User(user) => match &user.images[0] {
+                ImageRef::Url { url } => url,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn user_image_count(request: &ConversationRequest) -> usize {
+        match &request.items[0] {
+            ConversationItem::User(user) => user.images.len(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn assert_only_urls(request: &ConversationRequest) {
+        for item in &request.items {
+            let images = match item {
+                ConversationItem::User(user) => &user.images,
+                ConversationItem::ToolResult(tool) => &tool.images,
+                _ => continue,
+            };
+            for image in images {
+                assert!(matches!(image, ImageRef::Url { .. }), "{image:?}");
+            }
+        }
+    }
+
+    fn png_crc(data: &[u8]) -> u32 {
+        let mut table = [0u32; 256];
+        for (index, slot) in table.iter_mut().enumerate() {
+            let mut crc = index as u32;
+            for _ in 0..8 {
+                if crc & 1 == 1 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+            *slot = crc;
+        }
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            let index = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+            crc = table[index] ^ (crc >> 8);
+        }
+        !crc
+    }
+
+    fn padded_png(total_len: usize) -> Vec<u8> {
+        assert_eq!(png_crc(b"IEND"), 0xAE42_6082);
+        let base = tiny_png();
+        let overhead = 12;
+        assert!(total_len > base.len() + overhead);
+        let payload_len = total_len - base.len() - overhead;
+        let mut typed = Vec::with_capacity(4 + payload_len);
+        typed.extend_from_slice(b"junk");
+        typed.resize(4 + payload_len, 0);
+        let crc = png_crc(&typed);
+        let mut chunk = Vec::with_capacity(overhead + payload_len);
+        chunk.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        chunk.extend_from_slice(&typed);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        let iend = base
+            .windows(4)
+            .position(|window| window == b"IEND")
+            .unwrap()
+            - 4;
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&base[..iend]);
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&base[iend..]);
+        assert_eq!(out.len(), total_len);
+        out
+    }
+
+    fn data_url(bytes: &[u8]) -> String {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        format!("data:image/png;base64,{encoded}")
+    }
+
+    fn sampler_config() -> SamplerConfig {
+        let model = "test-model";
+        let api_backend = ApiBackend::ChatCompletions;
+        SamplerConfig {
+            base_url: "https://api.example.com/v1".into(),
+            api_key: None,
+            model: model.into(),
+            api_backend,
+            auth_scheme: AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            context_window_overridden: false,
+            max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
+            max_completion_tokens_overridden: false,
+            auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            provider_scope: ProviderScope::new(api_backend, "test", model),
+        }
+    }
+
+    #[test]
+    fn prepare_reads_a_live_path_and_rejects_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, tiny_png()).unwrap();
+        let request = request_with_user_path(path.to_str().unwrap());
+        let prepared = prepare_images(&request).unwrap();
+        assert!(user_url(&prepared).starts_with("data:image/png;base64,"));
+        assert_only_urls(&prepared);
+        assert!(matches!(
+            &request.items[0],
+            ConversationItem::User(user)
+                if matches!(user.images[0], ImageRef::Path { .. })
+        ));
+        let gone = dir.path().join("gone.png");
+        assert_eq!(
+            prepare_images(&request_with_user_path(gone.to_str().unwrap())).unwrap_err(),
+            format!("image file unavailable: {}", gone.display())
+        );
+    }
+
+    #[test]
+    fn twenty_first_image_is_rejected_before_partial_send() {
+        let request = request_with_n_remote_images(21);
+        assert_eq!(
+            prepare_images(&request).unwrap_err(),
+            "image request is too large"
+        );
+        assert_eq!(user_image_count(&request), 21);
+    }
+
+    #[test]
+    fn twenty_remote_images_pass_and_do_not_count_toward_fitted_bytes() {
+        let request = request_with_n_remote_images(20);
+        let prepared = prepare_images(&request).unwrap();
+        assert_eq!(user_image_count(&prepared), 20);
+        assert_eq!(user_url(&prepared), "http://example.com/0.png");
+        assert_only_urls(&prepared);
+    }
+
+    #[test]
+    fn tool_result_images_share_the_twenty_image_cap() {
+        let mut user_images = Vec::new();
+        let mut tool_images = Vec::new();
+        for index in 0..21 {
+            let image = ImageRef::remote(format!("https://example.com/{index}.png")).unwrap();
+            if index < 10 {
+                user_images.push(image);
+            } else {
+                tool_images.push(image);
+            }
+        }
+        let mut user = ConversationItem::user("look");
+        match &mut user {
+            ConversationItem::User(item) => item.images = user_images,
+            other => panic!("{other:?}"),
+        }
+        let mut tool = ConversationItem::tool_result("call", "out");
+        match &mut tool {
+            ConversationItem::ToolResult(item) => item.images = tool_images,
+            other => panic!("{other:?}"),
+        }
+        let request = ConversationRequest::new(scope(), vec![user, tool], vec![]);
+        assert_eq!(
+            prepare_images(&request).unwrap_err(),
+            "image request is too large"
+        );
+        match &request.items[1] {
+            ConversationItem::ToolResult(item) => assert_eq!(item.images.len(), 11),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn prepare_reads_a_tool_result_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool.png");
+        std::fs::write(&path, tiny_png()).unwrap();
+        let mut tool = ConversationItem::tool_result("call", "out");
+        match &mut tool {
+            ConversationItem::ToolResult(item) => {
+                item.images.push(ImageRef::path(path.to_str().unwrap()))
+            }
+            other => panic!("{other:?}"),
+        }
+        let prepared =
+            prepare_images(&ConversationRequest::new(scope(), vec![tool], vec![])).unwrap();
+        match &prepared.items[0] {
+            ConversationItem::ToolResult(item) => match &item.images[0] {
+                ImageRef::Url { url } => assert!(url.starts_with("data:image/png;base64,")),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn fitted_bytes_over_16_mib_are_rejected_without_a_short_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = padded_png(PADDED_PNG_LEN);
+        let mut images = Vec::new();
+        for index in 0..4 {
+            let path = dir.path().join(format!("{index}.png"));
+            std::fs::write(&path, &bytes).unwrap();
+            images.push(ImageRef::path(path.to_str().unwrap()));
+        }
+        let request = request_with_user_images(images);
+        assert_eq!(
+            prepare_images(&request).unwrap_err(),
+            "image request is too large"
+        );
+        assert_eq!(user_image_count(&request), 4);
+    }
+
+    #[test]
+    fn three_padded_data_urls_stay_under_the_fitted_byte_cap() {
+        let bytes = padded_png(PADDED_PNG_LEN);
+        let url = data_url(&bytes);
+        let images = (0..3).map(|_| ImageRef::Url { url: url.clone() }).collect();
+        let prepared = prepare_images(&request_with_user_images(images)).unwrap();
+        assert_eq!(user_image_count(&prepared), 3);
+        assert!(user_url(&prepared).starts_with("data:image/png;base64,"));
+        assert_only_urls(&prepared);
+    }
+
+    #[test]
+    fn legacy_data_url_is_refitted_before_it_counts_as_bytes() {
+        let request = request_with_user_images(vec![ImageRef::Url {
+            url: data_url(&tiny_png()),
+        }]);
+        let prepared = prepare_images(&request).unwrap();
+        let url = user_url(&prepared);
+        assert!(url.starts_with("data:image/png;base64,"));
+        let decoded = protocol::decode_data_url(url).unwrap();
+        assert_eq!(decoded, tiny_png());
+    }
+
+    #[test]
+    fn json_body_over_24_mib_is_rejected_without_a_short_list() {
+        let huge = format!("https://example.com/{}", "a".repeat(24 * 1024 * 1024 + 1));
+        let request = request_with_user_images(vec![
+            ImageRef::Url { url: huge },
+            ImageRef::remote("https://example.com/small.png").unwrap(),
+        ]);
+        let prepared = prepare_images(&request).unwrap();
+        assert_eq!(user_image_count(&request), 2);
+        let error =
+            crate::actor::encode_prepared_body(ApiBackend::ChatCompletions, &prepared, 1024, true)
+                .unwrap_err();
+        assert_eq!(error.to_string(), "image request is too large");
+    }
+
+    #[test]
+    fn final_body_counts_send_options_toward_the_24_mib_cap() {
+        let limit = 24 * 1024 * 1024;
+        let mut filler = limit;
+        let prepared = loop {
+            let url = format!("https://example.com/{}", "b".repeat(filler));
+            let request = request_with_user_images(vec![ImageRef::Url { url }]);
+            let prepared = prepare_images(&request).unwrap();
+            let plain =
+                protocol::conversation::chat_completions::encode_chat_completions(&prepared)
+                    .unwrap();
+            let plain_len = serde_json::to_vec(&plain).unwrap().len();
+            if plain_len <= limit {
+                assert!(
+                    limit - plain_len < 64,
+                    "plain body should sit just under the cap, gap {}",
+                    limit - plain_len
+                );
+                break prepared;
+            }
+            let over = plain_len - limit;
+            filler = filler.saturating_sub(over + 8);
+            assert!(
+                filler > 1024,
+                "could not place the plain body under the cap"
+            );
+        };
+        let error =
+            crate::actor::encode_prepared_body(ApiBackend::ChatCompletions, &prepared, 1024, true)
+                .unwrap_err();
+        assert_eq!(error.to_string(), "image request is too large");
+    }
+
+    #[test]
+    fn unsupported_image_url_is_rejected() {
+        let request = request_with_user_images(vec![ImageRef::Url {
+            url: "file:///tmp/a.png".into(),
+        }]);
+        assert_eq!(
+            prepare_images(&request).unwrap_err(),
+            "unsupported image URL"
+        );
+    }
+
+    #[test]
+    fn non_image_bytes_keep_the_fit_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, b"not an image").unwrap();
+        assert_eq!(
+            prepare_images(&request_with_user_path(path.to_str().unwrap())).unwrap_err(),
+            "unsupported image format"
+        );
+    }
+
+    #[test]
+    fn symlink_and_directory_are_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.png");
+        std::fs::write(&real, tiny_png()).unwrap();
+        let link = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            prepare_images(&request_with_user_path(link.to_str().unwrap())).unwrap_err(),
+            format!("image file unavailable: {}", link.display())
+        );
+        let folder = dir.path().join("dir.png");
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(
+            prepare_images(&request_with_user_path(folder.to_str().unwrap())).unwrap_err(),
+            format!("image file unavailable: {}", folder.display())
+        );
+    }
+
+    #[test]
+    fn snapshot_open_reads_a_direct_child_and_rejects_a_symlinked_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let image_root = dir.path().join("s.jsonl.images");
+        std::fs::create_dir(&image_root).unwrap();
+        let child = image_root.join("a.png");
+        std::fs::write(&child, tiny_png()).unwrap();
+        let mut request = request_with_user_path(child.to_str().unwrap());
+        request.image_root = Some(image_root.clone());
+        let prepared = prepare_images(&request).unwrap();
+        assert!(user_url(&prepared).starts_with("data:image/png;base64,"));
+
+        let nested = image_root.join("sub");
+        std::fs::create_dir(&nested).unwrap();
+        let nested_file = nested.join("b.png");
+        std::fs::write(&nested_file, tiny_png()).unwrap();
+        let mut nested_request = request_with_user_path(nested_file.to_str().unwrap());
+        nested_request.image_root = Some(image_root.clone());
+        assert!(user_url(&prepare_images(&nested_request).unwrap())
+            .starts_with("data:image/png;base64,"));
+
+        let outside = dir.path().join("outside.png");
+        std::fs::write(&outside, tiny_png()).unwrap();
+        let escaped = image_root.join("..").join("outside.png");
+        let mut escaped_request = request_with_user_path(escaped.to_str().unwrap());
+        escaped_request.image_root = Some(image_root.clone());
+        assert!(user_url(&prepare_images(&escaped_request).unwrap())
+            .starts_with("data:image/png;base64,"));
+
+        let linked_root = dir.path().join("linked.jsonl.images");
+        std::os::unix::fs::symlink(&image_root, &linked_root).unwrap();
+        let through_link = linked_root.join("a.png");
+        let mut linked = request_with_user_path(through_link.to_str().unwrap());
+        linked.image_root = Some(linked_root);
+        assert_eq!(
+            prepare_images(&linked).unwrap_err(),
+            format!("image file unavailable: {}", through_link.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_path_is_unavailable_within_two_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("img.fifo");
+        mkfifo(&fifo);
+        let err = prepare_within(request_with_user_path(fifo.to_str().unwrap()));
+        assert_eq!(err, format!("image file unavailable: {}", fifo.display()));
+
+        let image_root = dir.path().join("s.jsonl.images");
+        std::fs::create_dir(&image_root).unwrap();
+        let child = image_root.join("child.fifo");
+        mkfifo(&child);
+        let mut rooted = request_with_user_path(child.to_str().unwrap());
+        rooted.image_root = Some(image_root);
+        let err = prepare_within(rooted);
+        assert_eq!(err, format!("image file unavailable: {}", child.display()));
+    }
+
+    #[cfg(unix)]
+    fn mkfifo(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[cfg(unix)]
+    fn prepare_within(request: ConversationRequest) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(prepare_images(&request));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(_)) => panic!("fifo path must not be prepared"),
+            Ok(Err(message)) => message,
+            Err(_) => {
+                eprintln!("fifo open blocked for 2 seconds");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    #[test]
+    fn image_error_display_is_the_message_without_a_prefix() {
+        let error = SamplingError::Image {
+            message: "image request is too large".into(),
+        };
+        assert_eq!(error.to_string(), "image request is too large");
+        assert!(!error.to_string().starts_with("sampler config:"));
+        assert!(!error.to_string().starts_with("transport:"));
+    }
+
+    #[tokio::test]
+    async fn actor_emits_image_request_too_large_without_a_prefix() {
+        let handle = SamplerHandle::spawn(sampler_config());
+        let mut events = handle.subscribe();
+        handle.submit("img-too-large".into(), request_with_n_remote_images(21));
+        let event = timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(event @ SamplingEvent::Error { .. }) => return event,
+                    Ok(_) => {}
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        })
+        .await
+        .expect("image error event");
+        match event {
+            SamplingEvent::Error { request_id, error } => {
+                assert_eq!(request_id, "img-too-large");
+                assert_eq!(error.to_string(), "image request is too large");
+                assert!(matches!(
+                    error,
+                    SamplingError::Image { message } if message == "image request is too large"
+                ));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

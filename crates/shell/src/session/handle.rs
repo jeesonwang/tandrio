@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use chat::ChatStateHandle;
-use protocol::{ConversationItem, ToolSpec};
+use protocol::{ConversationItem, ImageSpan, ToolSpec};
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
 use tools::{PermissionHandle, SessionPolicy, ToolBridge};
@@ -137,10 +137,17 @@ impl SessionHandle {
         self.send(SessionCommand::QueueAbortEdit { drain });
     }
 
-    pub fn queue_edit(&self, prompt_id: String, text: String, drain: bool) {
+    pub fn queue_edit(
+        &self,
+        prompt_id: String,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        drain: bool,
+    ) {
         self.send(SessionCommand::QueueEdit {
             prompt_id,
             text,
+            image_spans,
             drain,
         });
     }
@@ -167,6 +174,13 @@ impl SessionHandle {
 
     pub fn session_path(&self) -> PathBuf {
         self.session_path.clone()
+    }
+
+    pub fn image_store(&self) -> Option<Arc<chat::SessionImageStore>> {
+        match self.chat.as_ref() {
+            Some(chat) => chat.image_store(),
+            None => None,
+        }
     }
 
     pub async fn items(&self) -> Result<Vec<ConversationItem>, String> {
@@ -260,6 +274,16 @@ impl SessionHandle {
         args: String,
         original_input: String,
     ) -> SubmittedSkill {
+        self.submit_skill_with_images(name, args, original_input, Vec::new())
+    }
+
+    pub fn submit_skill_with_images(
+        &self,
+        name: String,
+        args: String,
+        original_input: String,
+        image_spans: Vec<protocol::ImageSpan>,
+    ) -> SubmittedSkill {
         let prompt_id = uuid::Uuid::now_v7().to_string();
         let (tx, rx) = oneshot::channel();
         let cmd = SessionCommand::SkillPrompt {
@@ -267,6 +291,7 @@ impl SessionHandle {
             name,
             args,
             original_input,
+            image_spans,
             respond_to: tx,
         };
         if self.cmd_tx.send(cmd).is_err() {

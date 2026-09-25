@@ -1,9 +1,10 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InputElementKind {
     FileRef,
+    Image { id: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InputElement {
     pub kind: InputElementKind,
     pub start: usize,
@@ -13,13 +14,13 @@ pub(crate) struct InputElement {
 pub(crate) fn element_on_cursor(elements: &[InputElement], cursor: usize) -> Option<InputElement> {
     elements
         .iter()
-        .copied()
-        .find(|e| e.start == cursor)
+        .find(|element| element.start == cursor)
+        .cloned()
         .or_else(|| {
             elements
                 .iter()
-                .copied()
-                .find(|e| cursor > e.start && cursor <= e.end)
+                .find(|element| cursor > element.start && cursor <= element.end)
+                .cloned()
         })
 }
 

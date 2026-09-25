@@ -133,7 +133,7 @@ pub(crate) async fn inject_pending_steers(
             ConversationItem::system_reminder(interjection_reminder()),
             ConversationItem::User(UserItem {
                 content,
-                images: Vec::new(),
+                images: super::commands::image_refs_in_span_order(&item.image_spans),
                 prompt_index: None,
                 skill_invocation: None,
                 created_at: None,

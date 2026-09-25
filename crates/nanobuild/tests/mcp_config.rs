@@ -559,6 +559,7 @@ async fn ask_without_input_returns_error_and_does_not_call_tool() {
         text: "call echo".into(),
         route: FollowUpRoute::Queue,
         respond_to: tx,
+        image_spans: Vec::new(),
     });
     let outcome = timeout(Duration::from_secs(8), rx)
         .await

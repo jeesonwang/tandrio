@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use chat::{rewind::CheckpointTaint, ChatError, CONTINUATION_PREFIX};
 use protocol::{
-    validate_provider_state_limits, ConversationItem, ConversationResponse, InvocationOutcome,
-    InvocationPhase, SkillInvocationDisplay, UserItem,
+    validate_provider_state_limits, ConversationItem, ConversationResponse, ImageRef,
+    InvocationOutcome, InvocationPhase, SkillInvocationDisplay, UserItem,
 };
 use sampler::{estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent};
 use skills::{
@@ -418,6 +418,7 @@ async fn load_user_skill(
     );
     Ok(PreparedTurnInput {
         content: skill_user_content(&loaded, args),
+        images: Vec::new(),
         skill_invocation: Some(display),
     })
 }
@@ -477,6 +478,7 @@ pub(crate) struct TurnExecution {
 
 pub(crate) struct PreparedTurnInput {
     content: String,
+    images: Vec<ImageRef>,
     skill_invocation: Option<SkillInvocationDisplay>,
 }
 
@@ -511,7 +513,7 @@ pub(crate) async fn process_conversation_turn(
         .chat
         .push_item(ConversationItem::User(UserItem {
             content: input.content,
-            images: Vec::new(),
+            images: input.images,
             prompt_index: Some(prompt_index),
             skill_invocation: input.skill_invocation,
             created_at: None,
@@ -939,7 +941,7 @@ pub(crate) fn spawn_turn_supervisor(
             return TurnOutcome::Cancelled;
         }
         #[cfg(test)]
-        if matches!(&request, TurnRequest::Prompt { text } if text == "__panic__") {
+        if matches!(&request, TurnRequest::Prompt { text, .. } if text == "__panic__") {
             panic!("test panic");
         }
         match prepare_turn(&worker_prompt_id, &ctx, &cancel).await {
@@ -948,14 +950,16 @@ pub(crate) fn spawn_turn_supervisor(
             PrepareOutcome::Failed(message) => return TurnOutcome::Error { message },
         }
         let input = match request {
-            TurnRequest::Prompt { text } => PreparedTurnInput {
+            TurnRequest::Prompt { text, image_spans } => PreparedTurnInput {
                 content: text,
+                images: super::commands::image_refs_in_span_order(&image_spans),
                 skill_invocation: None,
             },
             TurnRequest::Skill {
                 name,
                 args,
                 original_input,
+                image_spans,
             } => {
                 match load_user_skill(
                     &worker_prompt_id,
@@ -967,7 +971,10 @@ pub(crate) fn spawn_turn_supervisor(
                 )
                 .await
                 {
-                    Ok(input) => input,
+                    Ok(input) => PreparedTurnInput {
+                        images: super::commands::image_refs_in_span_order(&image_spans),
+                        ..input
+                    },
                     Err(outcome) => return outcome,
                 }
             }
@@ -1103,6 +1110,7 @@ mod tests {
             text: "__panic__".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         match timeout(Duration::from_secs(2), rx).await.unwrap().unwrap() {
             TurnOutcome::Error { message } => assert!(!message.is_empty()),
@@ -1121,6 +1129,7 @@ mod tests {
             text: "hi".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx2,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx2).await.unwrap().unwrap(),
@@ -1161,6 +1170,7 @@ mod tests {
             text: "hi".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
@@ -1215,6 +1225,7 @@ mod tests {
             text: "hi".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
@@ -1260,6 +1271,7 @@ mod tests {
             text: "hi".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
@@ -1298,6 +1310,7 @@ mod tests {
             text: "hi".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
@@ -1345,6 +1358,7 @@ mod tests {
             text: "hi".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         match timeout(Duration::from_secs(2), rx).await.unwrap().unwrap() {
             TurnOutcome::Error { message } => {
@@ -1412,6 +1426,7 @@ mod tests {
             text: "hi".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         match timeout(Duration::from_secs(5), rx).await.unwrap().unwrap() {
             TurnOutcome::Error { message } => {
@@ -1435,6 +1450,7 @@ mod tests {
             text: "again".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
@@ -1473,6 +1489,7 @@ mod tests {
             text: "hi".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
@@ -1491,6 +1508,7 @@ mod tests {
             text: "more".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
@@ -1550,6 +1568,7 @@ mod tests {
                 text: "hi".into(),
                 route: FollowUpRoute::Queue,
                 respond_to: tx,
+                image_spans: Vec::new(),
             });
             assert_eq!(
                 timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
@@ -1570,6 +1589,7 @@ mod tests {
                 text: "go".into(),
                 route: FollowUpRoute::Queue,
                 respond_to: tx,
+                image_spans: Vec::new(),
             });
             assert_eq!(
                 timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
@@ -1622,6 +1642,7 @@ mod tests {
             text: "hi".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
@@ -1685,6 +1706,7 @@ mod tests {
             text: "@src/a.rs".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
@@ -1739,6 +1761,7 @@ mod tests {
             text: "next".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
@@ -1786,6 +1809,7 @@ mod tests {
             text: "@bin.dat".into(),
             route: FollowUpRoute::Queue,
             respond_to: tx,
+            image_spans: Vec::new(),
         });
         assert_eq!(
             timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
