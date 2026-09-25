@@ -222,9 +222,9 @@ pub(super) fn compose_status_style(color: Color, span: &SpanStyle) -> Style {
 }
 
 pub(super) fn body_text_fg(theme: ThemePreference) -> Color {
-    match theme {
-        ThemePreference::Terminal => Color::Reset,
-        ThemePreference::Oscura => rgb(FG),
+    match theme_paint(theme).body_fg {
+        Some(color) => rgb(color),
+        None => Color::Reset,
     }
 }
 

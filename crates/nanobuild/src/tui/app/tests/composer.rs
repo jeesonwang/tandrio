@@ -2029,6 +2029,27 @@ fn streaming_cursor_paints_while_responding() {
 }
 
 #[test]
+fn streaming_cursor_terminal_background_resets() {
+    assert_eq!(cursor_pulse_bg(ThemePreference::Terminal, 0), Color::Reset);
+    assert_eq!(cursor_pulse_bg(ThemePreference::Terminal, 8), Color::Reset);
+}
+
+#[test]
+fn terminal_dim_accent_blends_toward_black() {
+    let accent = ACCENT_SUCCESS;
+    let oscura = dim_accent(ThemePreference::Oscura, accent);
+    let terminal = dim_accent(ThemePreference::Terminal, accent);
+    let Color::Rgb(tr, tg, tb) = terminal else {
+        panic!("terminal dim accent must be rgb: {terminal:?}");
+    };
+    let Color::Rgb(or, og, ob) = oscura else {
+        panic!("oscura dim accent must be rgb: {oscura:?}");
+    };
+    assert!(tr <= or && tg <= og && tb <= ob);
+    assert_ne!(terminal, oscura);
+}
+
+#[test]
 fn shift_tab_does_not_cycle_while_slash_mention_or_help_owns_keys() {
     let mut slash = TuiView::headless_for_test(80, 16);
     slash.handle_crossterm(key('/'));

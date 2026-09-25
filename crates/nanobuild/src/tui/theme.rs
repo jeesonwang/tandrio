@@ -187,6 +187,35 @@ pub fn palette(theme: crate::config::ThemePreference) -> Palette {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePaint {
+    pub palette: Palette,
+    pub screen_bg: Option<(u8, u8, u8)>,
+    pub body_fg: Option<(u8, u8, u8)>,
+    pub blend_bg: (u8, u8, u8),
+    pub cursor_blends: bool,
+}
+
+pub fn theme_paint(theme: crate::config::ThemePreference) -> ThemePaint {
+    let colors = palette(theme);
+    match theme {
+        crate::config::ThemePreference::Oscura => ThemePaint {
+            palette: colors,
+            screen_bg: Some(colors.background),
+            body_fg: Some(colors.fg),
+            blend_bg: colors.accent_blend_bg,
+            cursor_blends: true,
+        },
+        crate::config::ThemePreference::Terminal => ThemePaint {
+            palette: colors,
+            screen_bg: None,
+            body_fg: None,
+            blend_bg: (0, 0, 0),
+            cursor_blends: false,
+        },
+    }
+}
+
 /// Checklist colors for the active theme.
 ///
 /// Both themes use `palette(theme)`, and `terminal` does not recolor these cards.
@@ -204,8 +233,9 @@ pub fn queue_palette(theme: crate::config::ThemePreference) -> QueuePalette {
 #[cfg(test)]
 mod tests {
     use super::{
-        palette, queue_palette, todo_palette, Palette, QueuePalette, TodoPalette, BACKGROUND,
-        BG_RESET, BRANCH, DIM, FG, INPUT_FOCUS, SLASH_SEL, TODO_IN_PROGRESS, WRITING,
+        palette, queue_palette, theme_paint, todo_palette, Palette, QueuePalette, TodoPalette,
+        ACCENT_BLEND_BG, BACKGROUND, BG_RESET, BRANCH, DIM, FG, INPUT_FOCUS, OSCURA, SLASH_SEL,
+        TODO_IN_PROGRESS, WRITING,
     };
     use crate::config::ThemePreference;
 
@@ -250,6 +280,7 @@ mod tests {
             }
         );
         assert_eq!(oscura.background, BACKGROUND);
+        assert_eq!(oscura.accent_blend_bg, ACCENT_BLEND_BG);
         assert_eq!(oscura.fg, FG);
         assert_eq!(oscura.dim, DIM);
         assert_eq!(oscura.branch, BRANCH);
@@ -262,6 +293,23 @@ mod tests {
         assert_eq!(queue_palette(ThemePreference::Oscura), oscura.queue());
         assert_eq!(todo_palette(ThemePreference::Terminal), oscura.todo());
         assert_eq!(queue_palette(ThemePreference::Terminal), oscura.queue());
+    }
+
+    #[test]
+    fn theme_paint_shares_the_oscura_palette() {
+        let oscura = theme_paint(ThemePreference::Oscura);
+        let terminal = theme_paint(ThemePreference::Terminal);
+        assert_eq!(oscura.palette, OSCURA);
+        assert_eq!(terminal.palette, OSCURA);
+        assert_eq!(oscura.screen_bg, Some(OSCURA.background));
+        assert_eq!(oscura.body_fg, Some(OSCURA.fg));
+        assert_eq!(oscura.blend_bg, OSCURA.accent_blend_bg);
+        assert!(oscura.cursor_blends);
+        assert_eq!(terminal.screen_bg, None);
+        assert_eq!(terminal.body_fg, None);
+        assert_eq!(terminal.blend_bg, (0, 0, 0));
+        assert!(!terminal.cursor_blends);
+        assert_eq!(OSCURA.background, OSCURA.accent_blend_bg);
     }
 
     #[test]

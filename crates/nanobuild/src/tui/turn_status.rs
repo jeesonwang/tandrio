@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use shell::{SessionEvent, SessionOperation};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{fmt_tokens, BACKGROUND, BRANCH, DIM, FAILED, OK, RETRYING, RUNNING, WRITING};
+use super::{fmt_tokens, theme_paint, BRANCH, DIM, FAILED, OK, RETRYING, RUNNING, WRITING};
 use crate::config::ThemePreference;
 use crate::ui::UiOperation;
 
@@ -592,10 +592,7 @@ fn sweep_spans(
     let period = label_width + 2.0 * half;
     let t = (tick % SWEEP_TICKS) as f64 / SWEEP_TICKS as f64;
     let pos = t * period;
-    let trough_rgb = match theme {
-        ThemePreference::Oscura => BACKGROUND,
-        ThemePreference::Terminal => (0, 0, 0),
-    };
+    let trough_rgb = theme_paint(theme).blend_bg;
     let trough = (
         blend_channel(accent.0, trough_rgb.0, 1, 2),
         blend_channel(accent.1, trough_rgb.1, 1, 2),
