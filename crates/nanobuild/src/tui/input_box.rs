@@ -807,6 +807,21 @@ impl InputBox {
         self.pending_cont.is_some()
     }
 
+    /// Includes a parked continuation so a composer replace does not drop its images.
+    pub(crate) fn materialized_draft(&self) -> (String, Vec<ImageSpan>) {
+        match &self.pending_cont {
+            Some(prev) if self.buffer.is_empty() && self.image_spans.is_empty() => {
+                (prev.text.clone(), prev.image_spans.clone())
+            }
+            Some(prev) => {
+                let joined =
+                    join_pending_line(prev.clone(), self.buffer.clone(), self.image_spans.clone());
+                (joined.text, joined.image_spans)
+            }
+            None => (self.buffer.clone(), self.image_spans.clone()),
+        }
+    }
+
     #[cfg(test)]
     pub fn history_len(&self) -> usize {
         self.history.len()

@@ -3673,7 +3673,7 @@ impl TuiView {
         };
         let stash = if let Some(session) = self.editing_queue.as_ref() {
             session.stash.clone()
-        } else if self.input.buffer().is_empty() && self.input.image_spans().is_empty() {
+        } else if self.input.is_empty() {
             None
         } else {
             Some(self.input_draft())
@@ -4104,10 +4104,8 @@ impl SessionView for TuiView {
     }
 
     fn input_draft(&self) -> ComposerDraft {
-        ComposerDraft {
-            text: self.input.buffer().to_string(),
-            image_spans: self.input.image_spans().to_vec(),
-        }
+        let (text, image_spans) = self.input.materialized_draft();
+        ComposerDraft { text, image_spans }
     }
 
     fn set_input_draft(&mut self, draft: &ComposerDraft) {
@@ -10171,6 +10169,75 @@ mod tests {
             v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL)),
             Some(InputEvent::QueueSendNow(ref id)) if id == "a"
         ));
+    }
+
+    #[test]
+    fn parked_image_continuation_survives_queue_edit_and_ctrl_c_draft() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v
+            .input
+            .insert_image("shot.png", protocol::ImageRef::path("/tmp/shot.png")));
+        v.handle_crossterm(key('\\'));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert_eq!(v.input.buffer(), "");
+        let draft = v.input_draft();
+        assert!(
+            draft.text.contains("[Image: shot.png]"),
+            "Ctrl+C draft must include the parked continuation: {}",
+            draft.text
+        );
+        assert_eq!(draft.image_spans.len(), 1);
+        assert_eq!(
+            draft.image_spans[0].image,
+            protocol::ImageRef::path("/tmp/shot.png")
+        );
+
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        assert!(matches!(
+            v.handle_crossterm(key('e')),
+            Some(InputEvent::QueueBeginEdit(ref id)) if id == "a"
+        ));
+        assert_eq!(v.input.buffer(), "alpha");
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(InputEvent::CtrlC {
+                edit_stash: Some(stash),
+                ..
+            }) if stash.text.contains("[Image: shot.png]") && stash.image_spans.len() == 1
+        ));
+
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v
+            .input
+            .insert_image("shot.png", protocol::ImageRef::path("/tmp/shot.png")));
+        v.handle_crossterm(key('\\'));
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+        v.overlays.queue.as_mut().expect("pane").selected = 0;
+        assert!(v.handle_crossterm(key('e')).is_some());
+        assert!(matches!(
+            v.handle_crossterm(key_code(KeyCode::Esc)),
+            Some(InputEvent::QueueAbortEdit { drain: true })
+        ));
+        assert!(
+            v.input.buffer().contains("[Image: shot.png]"),
+            "cancelling the edit must restore the parked image: {}",
+            v.input.buffer()
+        );
+        assert_eq!(v.input.image_spans().len(), 1);
+        match v.handle_crossterm(key_enter()) {
+            Some(InputEvent::ComposerSubmit(submission)) => {
+                assert_eq!(submission.image_spans.len(), 1);
+                assert_eq!(
+                    submission.image_spans[0].image,
+                    protocol::ImageRef::path("/tmp/shot.png")
+                );
+            }
+            other => panic!("restored continuation must still submit: {other:?}"),
+        }
     }
 
     #[test]

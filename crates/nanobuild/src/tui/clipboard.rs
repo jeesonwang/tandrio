@@ -302,10 +302,29 @@ fn open_leaf_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
+        use std::os::unix::io::AsRawFd;
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(nofollow_flags())
-            .open(path)
+            .custom_flags(nofollow_flags() | nonblock_flag())
+            .open(path)?;
+        let opened = file.metadata()?;
+        if !opened.file_type().is_file() {
+            drop(file);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        // A FIFO open can block; drop O_NONBLOCK only after fstat says regular.
+        clear_nonblock(file.as_raw_fd())?;
+        Ok(file)
     }
     #[cfg(not(unix))]
     {
@@ -327,6 +346,39 @@ fn nofollow_flags() -> i32 {
     {
         0x100 | 0x01000000
     }
+}
+
+#[cfg(unix)]
+fn nonblock_flag() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        0x800
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0x4
+    }
+}
+
+#[cfg(unix)]
+fn clear_nonblock(fd: i32) -> std::io::Result<()> {
+    let flags = unsafe { fcntl(fd, 3, 0) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let cleared = flags & !nonblock_flag();
+    if cleared != flags {
+        let rc = unsafe { fcntl(fd, 4, cleared) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -768,6 +820,49 @@ mod tests {
         let chosen = preferred_image_file(&[text, png.clone(), later]).expect("first image");
         assert_eq!(chosen, png);
         assert!(preferred_image_file(&[dir.path().join("missing.txt")]).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_image_fifo_sniff_returns_within_two_seconds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("clip.fifo");
+        let png = dir.path().join("shot.png");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        std::fs::write(
+            &png,
+            [
+                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
+                1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99,
+                224, 81, 178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68,
+                174, 66, 96, 130,
+            ],
+        )
+        .expect("png");
+        let paths = vec![fifo.clone(), png.clone()];
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let chosen = preferred_image_file(&paths);
+            let read = bytes_from_clipboard_image(ClipboardImage::File(fifo));
+            let _ = tx.send((chosen, read));
+        });
+        let (chosen, read) = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!("clipboard fifo sniff blocked for 2 seconds");
+                std::process::exit(1);
+            }
+        };
+        assert_eq!(chosen, Some(png));
+        let err = read.expect_err("fifo is not a clipboard image");
+        assert!(
+            err.starts_with("image file unavailable:"),
+            "fifo read must fail closed: {err}"
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
