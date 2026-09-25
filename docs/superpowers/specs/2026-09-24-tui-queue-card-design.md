@@ -6,6 +6,7 @@
 范围：输入框上方那份 follow-up 队列的绘制、高度、卡片内滚轮，以及这些颜色如何进主题。  
 参考：待办卡片（`2026-09-23-todo-write-design.md` §5 的圆角、嵌在边框上的标题、`todo_palette`）；今日 `crates/nanobuild/src/tui/overlays/queue.rs` 的 `render_list` 与 `row_detail`。  
 姊妹 spec：`2026-09-20-queue-inline-list-design.md`（位置、Hidden / Unfocused / Focused、不占底卡槽）；`2026-09-21-tui-queue-list-color-design.md`（正文斜体、旁注集合、不画 `skill`）；`2026-09-11-tui-queue-pane-design.md`（`e` / `d` / `j` / `k` / Send now 与 footer）；`2026-09-23-tui-settings-design.md` §5.6（`theme` 下一帧重绘）；`2026-09-23-todo-write-design.md`（todo 带仍在队列带上面）。  
+修订：新主题加一个 `Palette` 常量，并在 `palette()` 里加一支。队列颜色由 `Palette::queue()` 从基础色派生。绘制仍调用 `queue_palette(theme)`。见 `2026-09-26-tui-theme-palette.md`。  
 本文覆盖 **画成什么样、占几行、滚轮如何滚卡片、颜色从哪来**。路由、lease、延迟 echo、抢键、footer 文案不动。
 
 ## 1. 目标与非目标

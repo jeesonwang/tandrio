@@ -5,7 +5,8 @@
 实施计划：[2026-09-23-todo-write.md](../plans/2026-09-23-todo-write.md)  
 范围：内置工具 `todo_write`，以及交互 TUI 里输入框上方的当前清单。  
 参考：Grok `xai-grok-tools` 的 `todo_write`（`merge`、按 id 合并、四种状态、重复 id 拒绝、只改状态时的自动合并）。Codex `update_plan` 只作对照，不采用它的工具名、`explanation`、无 id 的整表 `plan`，也不限制同时只有一个 `in_progress`。界面位置对齐本仓库队列列表：有内容就画在 composer 上方，调用成功后原地替换。  
-姊妹 spec：`2026-09-20-queue-inline-list-design.md`（队列带仍在 todo 带下面）、`2026-08-23-session-tui-design.md`（会话壳）、`2026-09-03-terminal-output-rendering-design.md`（工具卡片；本文不给 `todo_write` 加卡）、`2026-09-08-tui-activity-group-design.md`（不产生条目，因此不拆组）、`2026-09-08-mcp-skills-design.md`（无 Skill 时内置工具由 8 个变为 9 个）。
+姊妹 spec：`2026-09-20-queue-inline-list-design.md`（队列带仍在 todo 带下面）、`2026-08-23-session-tui-design.md`（会话壳）、`2026-09-03-terminal-output-rendering-design.md`（工具卡片；本文不给 `todo_write` 加卡）、`2026-09-08-tui-activity-group-design.md`（不产生条目，因此不拆组）、`2026-09-08-mcp-skills-design.md`（无 Skill 时内置工具由 8 个变为 9 个）。  
+修订：新主题加一个 `Palette` 常量，并在 `palette()` 里加一支。清单颜色由 `Palette::todo()` 从基础色派生。绘制仍调用 `todo_palette(theme)`。见 `2026-09-26-tui-theme-palette.md`。
 
 ## 1. 目标与非目标
 
