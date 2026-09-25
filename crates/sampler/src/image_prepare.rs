@@ -178,12 +178,12 @@ fn require_regular_file(file: &File) -> std::io::Result<()> {
 #[cfg(unix)]
 fn open_leaf_nofollow(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
+    reject_unless_regular_file(path)?;
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
-    require_regular_file(&file)?;
-    Ok(file)
+    finish_opened_regular(file)
 }
 
 #[cfg(unix)]
@@ -192,9 +192,12 @@ fn open_snapshot(root: &Path, leaf: &std::ffi::OsStr) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
+    reject_unless_real_directory(root)?;
+    reject_unless_regular_file(&root.join(leaf))?;
+
     let dir = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(root)?;
     let leaf = std::ffi::CString::new(leaf.as_bytes()).map_err(|_| {
         std::io::Error::new(
@@ -206,7 +209,7 @@ fn open_snapshot(root: &Path, leaf: &std::ffi::OsStr) -> std::io::Result<File> {
         libc::openat(
             dir.as_raw_fd(),
             leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -214,8 +217,62 @@ fn open_snapshot(root: &Path, leaf: &std::ffi::OsStr) -> std::io::Result<File> {
     }
     // SAFETY: `fd` is a newly opened descriptor, or the call returned before this point.
     let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
-    require_regular_file(&file)?;
+    finish_opened_regular(file)
+}
+
+#[cfg(unix)]
+fn reject_unless_regular_file(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn reject_unless_real_directory(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "image root is not a directory",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn finish_opened_regular(file: File) -> std::io::Result<File> {
+    if let Err(err) = require_regular_file(&file) {
+        drop(file);
+        return Err(err);
+    }
+    // A FIFO open can block; drop O_NONBLOCK only after fstat says regular.
+    clear_nonblock(&file)?;
     Ok(file)
+}
+
+#[cfg(unix)]
+fn clear_nonblock(file: &File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let cleared = flags & !libc::O_NONBLOCK;
+    if cleared != flags {
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, cleared) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -643,6 +700,49 @@ mod tests {
             prepare_images(&linked).unwrap_err(),
             format!("image file unavailable: {}", through_link.display())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_path_is_unavailable_within_two_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("img.fifo");
+        mkfifo(&fifo);
+        let err = prepare_within(request_with_user_path(fifo.to_str().unwrap()));
+        assert_eq!(err, format!("image file unavailable: {}", fifo.display()));
+
+        let image_root = dir.path().join("s.jsonl.images");
+        std::fs::create_dir(&image_root).unwrap();
+        let child = image_root.join("child.fifo");
+        mkfifo(&child);
+        let mut rooted = request_with_user_path(child.to_str().unwrap());
+        rooted.image_root = Some(image_root);
+        let err = prepare_within(rooted);
+        assert_eq!(err, format!("image file unavailable: {}", child.display()));
+    }
+
+    #[cfg(unix)]
+    fn mkfifo(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[cfg(unix)]
+    fn prepare_within(request: ConversationRequest) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(prepare_images(&request));
+        });
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(_)) => panic!("fifo path must not be prepared"),
+            Ok(Err(message)) => message,
+            Err(_) => {
+                eprintln!("fifo open blocked for 2 seconds");
+                std::process::exit(1);
+            }
+        }
     }
 
     #[test]

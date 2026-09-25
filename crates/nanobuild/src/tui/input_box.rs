@@ -803,6 +803,10 @@ impl InputBox {
         self.buffer.is_empty() && self.pending_cont.is_none()
     }
 
+    pub(crate) fn has_pending_continuation(&self) -> bool {
+        self.pending_cont.is_some()
+    }
+
     #[cfg(test)]
     pub fn history_len(&self) -> usize {
         self.history.len()
@@ -1440,10 +1444,29 @@ fn open_leaf_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
+        use std::os::unix::io::AsRawFd;
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(nofollow_flags())
-            .open(path)
+            .custom_flags(nofollow_flags() | nonblock_flag())
+            .open(path)?;
+        let opened = file.metadata()?;
+        if !opened.file_type().is_file() {
+            drop(file);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        // A FIFO open can block; drop O_NONBLOCK only after fstat says regular.
+        clear_nonblock(file.as_raw_fd())?;
+        Ok(file)
     }
     #[cfg(not(unix))]
     {
@@ -1465,6 +1488,39 @@ fn nofollow_flags() -> i32 {
     {
         0x100 | 0x01000000
     }
+}
+
+#[cfg(unix)]
+fn nonblock_flag() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        0x800
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0x4
+    }
+}
+
+#[cfg(unix)]
+fn clear_nonblock(fd: i32) -> std::io::Result<()> {
+    let flags = unsafe { fcntl(fd, 3, 0) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let cleared = flags & !nonblock_flag();
+    if cleared != flags {
+        let rc = unsafe { fcntl(fd, 4, cleared) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
 }
 
 #[cfg(test)]
@@ -2560,5 +2616,32 @@ mod tests {
             .is_none());
         assert!(view.input.buffer().contains("see pic.png please"));
         assert_eq!(view.input.image_spans().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paste_fifo_is_not_an_image_within_two_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("paste.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let pasted = fifo.to_str().unwrap().to_string();
+        let cwd = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let found = image_paths_from_paste(&pasted, &cwd, None);
+            let _ = tx.send(found);
+        });
+        let found = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(found) => found,
+            Err(_) => {
+                eprintln!("fifo paste sniff blocked for 2 seconds");
+                std::process::exit(1);
+            }
+        };
+        assert!(found.is_none());
     }
 }

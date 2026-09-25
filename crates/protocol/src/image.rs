@@ -27,6 +27,8 @@ pub struct FittedImage {
     pub mime: &'static str,
     pub width: u32,
     pub height: u32,
+    pub decoded_width: u32,
+    pub decoded_height: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -175,17 +177,19 @@ pub fn fit_image(input: &[u8]) -> Result<FittedImage, &'static str> {
         return Err(IMAGE_TOO_LARGE);
     }
     let image = decode_within_limits(input, width, height)?;
-    let (width, height) = image.dimensions();
+    let (decoded_width, decoded_height) = image.dimensions();
     if mime != "image/gif"
-        && width <= MAX_IMAGE_EDGE
-        && height <= MAX_IMAGE_EDGE
+        && decoded_width <= MAX_IMAGE_EDGE
+        && decoded_height <= MAX_IMAGE_EDGE
         && input.len() <= MAX_FITTED_IMAGE_BYTES
     {
         return Ok(FittedImage {
             bytes: input.to_vec(),
             mime,
-            width,
-            height,
+            width: decoded_width,
+            height: decoded_height,
+            decoded_width,
+            decoded_height,
         });
     }
 
@@ -198,6 +202,8 @@ pub fn fit_image(input: &[u8]) -> Result<FittedImage, &'static str> {
             mime: "image/png",
             width,
             height,
+            decoded_width,
+            decoded_height,
         });
     }
     let jpeg = encode_jpeg(&image)?;
@@ -207,6 +213,8 @@ pub fn fit_image(input: &[u8]) -> Result<FittedImage, &'static str> {
             mime: "image/jpeg",
             width,
             height,
+            decoded_width,
+            decoded_height,
         });
     }
     Err(IMAGE_TOO_LARGE)
@@ -579,6 +587,16 @@ mod tests {
         assert_eq!(extension_for_mime("image/webp"), Some(".webp"));
         assert_eq!(extension_for_mime("image/gif"), None);
         assert_eq!(extension_for_mime("text/plain"), None);
+
+        assert_eq!(
+            (fitted.decoded_width, fitted.decoded_height),
+            (fitted.width, fitted.height)
+        );
+        assert_eq!((shrunk.decoded_width, shrunk.decoded_height), (3000, 10));
+        assert_eq!(
+            (fitted_jpeg.decoded_width, fitted_jpeg.decoded_height),
+            (fitted_jpeg.width, fitted_jpeg.height)
+        );
 
         let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
         assert_eq!(

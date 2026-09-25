@@ -2928,6 +2928,7 @@ dependencies = [
  "async-trait",
  "globset",
  "ignore",
+ "image",
  "libc",
  "protocol",
  "regex",

@@ -159,7 +159,7 @@ fn image_read_result(ctx: &ToolContext, raw_path: &str, bytes: &[u8]) -> ToolRun
     let display_path = workspace_display_path(&ctx.cwd, raw_path);
     let prompt_text = format!(
         "{} {}x{}\n{display_path}",
-        fitted.mime, fitted.width, fitted.height
+        fitted.mime, fitted.decoded_width, fitted.decoded_height
     );
     let summary = format!("{display_path} (image)");
     match ctx.image_store.as_ref() {
@@ -868,6 +868,57 @@ mod tests {
             panic!("expected read display");
         };
         assert_eq!(display.content, result.prompt_text);
+    }
+
+    #[tokio::test]
+    async fn read_file_wide_png_reports_decoded_size() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("ws");
+        std::fs::create_dir(&cwd).unwrap();
+        let png = wide_png(3000, 10);
+        std::fs::write(cwd.join("wide.png"), &png).unwrap();
+        let ctx = ctx_with_store(&cwd, root.path().join("session.jsonl.images"));
+        let result = ReadFileTool
+            .run(
+                &ctx,
+                ReadFileArgs {
+                    target_file: "wide.png".into(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.prompt_text);
+        assert_eq!(result.prompt_text.lines().next(), Some("image/png 3000x10"));
+        let ImageRef::Path { path } = &result.images[0] else {
+            panic!("expected path image ref, got {:?}", result.images);
+        };
+        let stored = std::fs::read(path).unwrap();
+        let (width, height) = png_ihdr_size(&stored);
+        assert!(
+            width <= 2048 && height <= 2048 && width < 3000,
+            "stored snapshot must be scaled, got {width}x{height}"
+        );
+    }
+
+    fn wide_png(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(width, height, image::Rgb([12, 34, 56]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode wide png");
+        bytes
+    }
+
+    fn png_ihdr_size(bytes: &[u8]) -> (u32, u32) {
+        assert!(bytes.len() >= 24, "stored image is not a png header");
+        assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        (width, height)
     }
 
     #[tokio::test]

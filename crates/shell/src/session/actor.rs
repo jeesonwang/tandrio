@@ -869,7 +869,8 @@ impl SessionActor {
                 original_input,
                 image_spans: spans,
             } => {
-                *args = edited_skill_args(name, &text);
+                let command_text = strip_image_spans(&text, &image_spans);
+                *args = edited_skill_args(name, &command_text);
                 *original_input = text;
                 *spans = image_spans;
             }
@@ -1990,6 +1991,53 @@ fn turn_request_spans_ok(request: &TurnRequest) -> bool {
             image_spans,
             ..
         } => protocol::validate_image_spans(original_input, image_spans).is_ok(),
+    }
+}
+
+fn strip_image_spans(text: &str, spans: &[ImageSpan]) -> String {
+    let mut out = text.to_string();
+    for span in spans.iter().rev() {
+        if span.start > span.end || span.end > out.len() {
+            continue;
+        }
+        if !out.is_char_boundary(span.start) || !out.is_char_boundary(span.end) {
+            continue;
+        }
+        out.replace_range(span.start..span.end, "");
+        collapse_meeting_whitespace(&mut out, span.start);
+    }
+    out.trim().to_string()
+}
+
+fn collapse_meeting_whitespace(text: &mut String, at: usize) {
+    let at = at.min(text.len());
+    if !text.is_char_boundary(at) {
+        return;
+    }
+    let mut left = at;
+    while left > 0 {
+        let ch = match text[..left].chars().next_back() {
+            Some(ch) => ch,
+            None => break,
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        left -= ch.len_utf8();
+    }
+    let mut right = at;
+    while right < text.len() {
+        let ch = match text[right..].chars().next() {
+            Some(ch) => ch,
+            None => break,
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        right += ch.len_utf8();
+    }
+    if left < at && right > at {
+        text.replace_range(left..right, " ");
     }
 }
 

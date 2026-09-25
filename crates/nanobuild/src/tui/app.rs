@@ -3149,6 +3149,9 @@ impl TuiView {
             return self.finish_queue_edit(then);
         }
         if self.input.buffer().trim().is_empty() && self.input.image_spans().is_empty() {
+            if self.input.has_pending_continuation() {
+                return None;
+            }
             let head = self.running_queue_head();
             let _ = self.input.take_submission();
             self.note_composer_replaced();
@@ -4121,11 +4124,17 @@ impl SessionView for TuiView {
 
     fn take_input_submission(&mut self) -> Option<Submission> {
         self.cancel_esc_arm();
-        let submission = self.input.take_submission()?;
-        self.note_composer_replaced();
-        self.sync_mention_list();
-        self.dirty = true;
-        Some(submission)
+        let composer_was_empty =
+            self.input.buffer().is_empty() && self.input.image_spans().is_empty();
+        let had_parked = self.input.has_pending_continuation();
+        let submission = self.input.take_submission();
+        let empty_noop = submission.is_none() && composer_was_empty && !had_parked;
+        if !empty_noop {
+            self.note_composer_replaced();
+            self.sync_mention_list();
+            self.dirty = true;
+        }
+        submission
     }
 
     fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
@@ -10164,6 +10173,42 @@ mod tests {
             v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL)),
             Some(InputEvent::QueueSendNow(ref id)) if id == "a"
         ));
+    }
+
+    #[test]
+    fn empty_ctrl_enter_keeps_parked_image_continuation() {
+        let mut v = TuiView::headless_for_test(80, 24);
+        seed_two_queued(&mut v);
+        assert!(v
+            .input
+            .insert_image("shot.png", protocol::ImageRef::path("/tmp/shot.png")));
+        v.handle_crossterm(key('\\'));
+        assert!(
+            v.handle_crossterm(key_enter()).is_none(),
+            "backslash Enter parks the continuation"
+        );
+        assert_eq!(v.input.buffer(), "");
+        let event = v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(
+            event.is_none(),
+            "empty Ctrl+Enter must keep the parked continuation, not send the queue head: {event:?}"
+        );
+        let submitted = v.handle_crossterm(key_enter());
+        match submitted {
+            Some(InputEvent::ComposerSubmit(submission)) => {
+                assert!(
+                    submission.text.contains("[Image: shot.png]"),
+                    "{}",
+                    submission.text
+                );
+                assert_eq!(submission.image_spans.len(), 1);
+                assert_eq!(
+                    submission.image_spans[0].image,
+                    protocol::ImageRef::path("/tmp/shot.png")
+                );
+            }
+            other => panic!("plain Enter should submit the parked image continuation: {other:?}"),
+        }
     }
 
     #[test]
@@ -21471,6 +21516,40 @@ Untracked files:
         assert_eq!(v.input.buffer(), "session target");
         assert!(v.input.image_spans().is_empty());
         assert!(v.toast.is_none());
+    }
+
+    #[tokio::test]
+    async fn ctrl_enter_continuation_discards_late_clipboard_paste() {
+        use crate::ui::SessionView;
+
+        let (mut v, _dir) = view_with_image_store().await;
+        let clipboard = GatedImageClipboard::png(tiny_png());
+        v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+        assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+        wait_until_clipboard_started(&clipboard).await;
+        for ch in "note\\".chars() {
+            v.handle_crossterm(key(ch));
+        }
+        assert!(matches!(
+            v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL)),
+            Some(InputEvent::SteerSubmit)
+        ));
+        assert!(v.take_input_submission().is_none());
+        clipboard.release();
+        tick_until_paste_settled(&mut v).await;
+        assert_eq!(v.input.buffer(), "");
+        assert!(
+            v.input.image_spans().is_empty(),
+            "a paste started before Ctrl+Enter must not land in the continuation draft"
+        );
+        assert!(v.toast.is_none());
+        match v.handle_crossterm(key_enter()) {
+            Some(InputEvent::Line(text)) => {
+                assert!(text.contains("note"), "{text}");
+                assert!(!text.contains("[Image:"), "{text}");
+            }
+            other => panic!("parked continuation should submit on plain Enter: {other:?}"),
+        }
     }
 
     #[tokio::test]

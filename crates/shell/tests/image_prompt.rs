@@ -595,6 +595,88 @@ async fn queue_edit_image_span_invalid_keeps_previous_row() {
 }
 
 #[tokio::test]
+async fn queue_edit_skill_args_omit_image_placeholder() {
+    let dir = tempfile::tempdir().unwrap();
+    write_skill(dir.path());
+    let (started, release, blocker_script) = gated_blocker();
+    let (handle, chat) = spawn_session(
+        dir.path().to_path_buf(),
+        vec![blocker_script, completed_text("from-skill")],
+    )
+    .await;
+    let mut events = handle.subscribe().unwrap();
+    let blocker = send_prompt(
+        &handle,
+        "block",
+        "running",
+        Vec::new(),
+        FollowUpRoute::Queue,
+    );
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("blocker should start");
+    let placeholder = "[Image: a.png]";
+    let prefix = "/skills review ";
+    let edited = format!("{prefix}{placeholder} notes");
+    let start = prefix.len();
+    let end = start + placeholder.len();
+    let span = ImageSpan {
+        id: "img-skill".into(),
+        start,
+        end,
+        placeholder: placeholder.into(),
+        image: ImageRef::path("/tmp/a.png"),
+    };
+    assert_eq!(&edited[start..end], placeholder);
+    let skill = send_skill(&handle, "skill", "/skills review look", Vec::new());
+    wait_queue(&mut events, |running, queued| {
+        running.as_deref() == Some("block") && queued.len() == 1 && queued[0].prompt_id == "skill"
+    })
+    .await;
+    handle.send(SessionCommand::QueueBeginEdit {
+        prompt_id: "skill".into(),
+    });
+    handle.send(SessionCommand::QueueEdit {
+        prompt_id: "skill".into(),
+        text: edited.clone(),
+        image_spans: vec![span],
+        drain: false,
+    });
+    let (_, rows) = wait_queue(&mut events, |running, queued| {
+        running.as_deref() == Some("block") && queued.len() == 1 && queued[0].text == edited
+    })
+    .await;
+    assert_eq!(rows[0].kind, shell::QueuedKind::Skill);
+    assert_eq!(rows[0].text, edited);
+    release.notify_one();
+    assert!(matches!(
+        outcome_within(blocker, "blocker").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let skill_outcome = outcome_within(skill, "edited skill").await;
+    assert!(
+        matches!(skill_outcome, TurnOutcome::Completed { .. }),
+        "{skill_outcome:?}"
+    );
+    let items = chat.items().await.unwrap();
+    let user = skill_user(&items);
+    let invocation = user.skill_invocation.as_ref().expect("skill invocation");
+    assert_eq!(invocation.name, "review");
+    assert_eq!(invocation.original_input, edited);
+    assert!(
+        !user.content.contains("[Image:"),
+        "skill args must drop the image placeholder: {}",
+        user.content
+    );
+    assert!(
+        user.content.contains("Arguments: notes"),
+        "{}",
+        user.content
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
 async fn rewind_had_images_follows_user_item_not_placeholder_text() {
     let dir = tempfile::tempdir().unwrap();
     let session_path = dir.path().join("session.jsonl");
