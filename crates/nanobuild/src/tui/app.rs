@@ -11662,7 +11662,10 @@ mod tests {
         v.overlays.queue.as_mut().expect("pane").selected = 1;
         v.overlays.queue_scroll = 2;
         let _ = v.draw();
-        assert_eq!(v.overlays.queue_scroll, 2, "draw must not pull a wheeled-away row");
+        assert_eq!(
+            v.overlays.queue_scroll, 2,
+            "draw must not pull a wheeled-away row"
+        );
         let removed = v
             .handle_crossterm(key_code(KeyCode::Char('d')))
             .expect("d removes the selected row");

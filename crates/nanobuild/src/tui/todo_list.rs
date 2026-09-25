@@ -120,9 +120,10 @@ fn paint_title(
     progress: &str,
     palette: TodoPalette,
 ) -> Vec<Span<'static>> {
-    let mut spans = vec![
-        Span::styled(format!(" {mark} "), title_style(palette.header_accent)),
-    ];
+    let mut spans = vec![Span::styled(
+        format!(" {mark} "),
+        title_style(palette.header_accent),
+    )];
     if !title.is_empty() {
         spans.push(Span::styled(
             title.to_string(),
