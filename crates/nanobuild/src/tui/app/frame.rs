@@ -281,10 +281,16 @@ impl TuiView {
             let modal_row_hits = &mut modal_row_hits;
             move |f| {
                 let area = f.area();
-                let clear_style = match theme {
-                    ThemePreference::Terminal => Style::default().bg(Color::Reset).fg(Color::Reset),
-                    ThemePreference::Oscura => Style::default().bg(reset_bg()).fg(rgb(FG)),
+                let paint = theme_paint(theme);
+                let clear_bg = match paint.screen_bg {
+                    Some(color) => rgb(color),
+                    None => Color::Reset,
                 };
+                let clear_fg = match paint.body_fg {
+                    Some(color) => rgb(color),
+                    None => Color::Reset,
+                };
+                let clear_style = Style::default().bg(clear_bg).fg(clear_fg);
                 f.render_widget(Block::default().style(clear_style), area);
                 let header_a = screen.header;
                 let trans_a = screen.transcript;

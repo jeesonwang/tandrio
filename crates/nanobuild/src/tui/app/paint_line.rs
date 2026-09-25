@@ -209,10 +209,7 @@ pub(super) fn paint_running_tool(text: String, animation_tick: u64) -> Line<'sta
 }
 
 pub(super) fn dim_accent(theme: ThemePreference, accent: (u8, u8, u8)) -> Color {
-    let base = match theme {
-        ThemePreference::Oscura => ACCENT_BLEND_BG,
-        ThemePreference::Terminal => (0, 0, 0),
-    };
+    let base = theme_paint(theme).blend_bg;
     Color::Rgb(
         dim_channel(base.0, accent.0),
         dim_channel(base.1, accent.1),
@@ -256,19 +253,22 @@ pub(super) fn cursor_pulse_intensity(status_tick: u64) -> u64 {
 }
 
 pub(super) fn cursor_pulse_bg(theme: ThemePreference, status_tick: u64) -> Color {
-    if theme == ThemePreference::Terminal {
+    let paint = theme_paint(theme);
+    if !paint.cursor_blends {
         return Color::Reset;
     }
+    let from = paint.palette.background;
+    let accent = paint.palette.running;
     let num = cursor_pulse_intensity(status_tick);
     let trough = (
-        blend_channel(BACKGROUND.0, RUNNING.0, 15, 100),
-        blend_channel(BACKGROUND.1, RUNNING.1, 15, 100),
-        blend_channel(BACKGROUND.2, RUNNING.2, 15, 100),
+        blend_channel(from.0, accent.0, 15, 100),
+        blend_channel(from.1, accent.1, 15, 100),
+        blend_channel(from.2, accent.2, 15, 100),
     );
     let peak = (
-        blend_channel(BACKGROUND.0, RUNNING.0, 55, 100),
-        blend_channel(BACKGROUND.1, RUNNING.1, 55, 100),
-        blend_channel(BACKGROUND.2, RUNNING.2, 55, 100),
+        blend_channel(from.0, accent.0, 55, 100),
+        blend_channel(from.1, accent.1, 55, 100),
+        blend_channel(from.2, accent.2, 55, 100),
     );
     Color::Rgb(
         blend_channel(trough.0, peak.0, num, 256),

@@ -86,18 +86,19 @@ use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
 use super::todo_list::{clamp_todo_scroll, render_todo_list, todo_list_rows};
 use super::turn_status::TurnStatus;
+#[cfg(test)]
+use super::BG_RESET;
 use super::{
     fmt_tokens, render_footer, render_header, shorten_cwd, slash_argument_ghost, slash_ghost,
     slash_matches_with, token_usage_style, tool_label, AnchorPoint, EntryId, Focus,
     HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
     SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToastKind, ToolFrame,
-    ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_BLEND_BG,
-    ACCENT_ERROR, ACCENT_SUCCESS, BACKGROUND, BG_RESET, BRANCH, DIFF_DELETE, DIFF_DELETE_BG,
-    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER,
-    INPUT_FOCUS, MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG,
-    WRITING,
+    ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR,
+    ACCENT_SUCCESS, BACKGROUND, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT,
+    DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER, INPUT_FOCUS, MUTED, OK,
+    RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
-use super::{queue_palette, todo_palette};
+use super::{queue_palette, theme_paint, todo_palette};
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::config::{FollowUpBehavior, RunEditCards, ThemePreference};

@@ -12,6 +12,7 @@ pub(super) fn highlight_selected_line(mut line: Line<'static>, width: usize) -> 
     line.patch_style(Style::default().bg(rgb(SELECT_BG)))
 }
 
+#[cfg(test)]
 pub(super) fn reset_bg() -> Color {
     match BG_RESET {
         None => Color::Reset,
@@ -222,9 +223,9 @@ pub(super) fn compose_status_style(color: Color, span: &SpanStyle) -> Style {
 }
 
 pub(super) fn body_text_fg(theme: ThemePreference) -> Color {
-    match theme {
-        ThemePreference::Terminal => Color::Reset,
-        ThemePreference::Oscura => rgb(FG),
+    match theme_paint(theme).body_fg {
+        Some(color) => rgb(color),
+        None => Color::Reset,
     }
 }
 
