@@ -68,6 +68,9 @@ pub fn items_to_chat_messages(
             pending_tools.push(pending_tool(tool)?);
             continue;
         }
+        if !encodes_chat_message(item) {
+            continue;
+        }
         emitted_tool_images |= flush_pending_tools(&mut pending_tools, &mut messages);
         push_non_tool(item, &mut messages)?;
     }
@@ -151,6 +154,16 @@ fn apply_untrusted_tool_image_notice(messages: &mut Vec<Value>) {
         0,
         json!({"role": "system", "content": UNTRUSTED_TOOL_IMAGE_PARAGRAPH}),
     );
+}
+
+fn encodes_chat_message(item: &ConversationItem) -> bool {
+    !matches!(
+        item,
+        ConversationItem::ToolResult(_)
+            | ConversationItem::Reasoning(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::SessionMeta(_)
+    )
 }
 
 fn push_non_tool(

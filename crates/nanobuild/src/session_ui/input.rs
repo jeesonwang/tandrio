@@ -327,9 +327,7 @@ impl SessionRuntime {
                     );
                     return None;
                 }
-                let Some(submission) = view.take_input_submission() else {
-                    return None;
-                };
+                let submission = view.take_input_submission()?;
                 if submission.text.trim().is_empty() {
                     let turn_running =
                         self.running_key.is_some() || self.queue.running_prompt_id.is_some();

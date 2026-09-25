@@ -19,6 +19,7 @@ pub(crate) enum ClipboardError {
     #[error("clipboard has no image")]
     NoImage,
     #[error("clipboard image paste is unsupported")]
+    #[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
     Unsupported,
     #[error("image is too large")]
     TooLarge,
@@ -334,13 +335,10 @@ fn platform_clipboard_image() -> Result<ClipboardImage, ClipboardError> {
         Ok(clipboard) => clipboard,
         Err(_) => return Err(ClipboardError::Unavailable),
     };
-    match clipboard.get().file_list() {
-        Ok(paths) => {
-            if let Some(path) = preferred_image_file(&paths) {
-                return Ok(ClipboardImage::File(path));
-            }
+    if let Ok(paths) = clipboard.get().file_list() {
+        if let Some(path) = preferred_image_file(&paths) {
+            return Ok(ClipboardImage::File(path));
         }
-        Err(_) => {}
     }
     match clipboard.get_image() {
         Ok(image) => bitmap_to_png(image),

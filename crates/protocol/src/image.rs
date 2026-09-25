@@ -321,7 +321,7 @@ fn data_url_payload(url: &str) -> Result<&str, &'static str> {
 
 fn standard_decoded_len(payload: &str) -> Result<usize, &'static str> {
     let bytes = payload.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(INVALID_IMAGE_DATA);
     }
     let padding = match bytes {
@@ -473,7 +473,7 @@ mod tests {
             placeholder: "[Image: a.png]".into(),
             image: image.clone(),
         };
-        assert!(validate_image_spans(text, &[span.clone()]).is_ok());
+        assert!(validate_image_spans(text, std::slice::from_ref(&span)).is_ok());
         let mut overlap = span.clone();
         overlap.id = "2".into();
         overlap.start = 1;

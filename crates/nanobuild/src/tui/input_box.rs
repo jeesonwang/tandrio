@@ -534,7 +534,7 @@ impl InputBox {
         self.take_submission().map(|submission| submission.text)
     }
 
-    pub fn image_spans<'a>(&'a self) -> &'a [ImageSpan] {
+    pub fn image_spans(&self) -> &[ImageSpan] {
         &self.image_spans
     }
 
@@ -1275,7 +1275,7 @@ fn text_without_image_spans(text: &str, spans: &[ImageSpan]) -> Option<String> {
         }
         out.replace_range(span.start..span.end, "");
     }
-    if out.is_empty() {
+    if out.trim().is_empty() {
         None
     } else {
         Some(out)
@@ -2526,6 +2526,21 @@ mod tests {
         view.set_input_draft(&draft);
         assert_eq!(view.input.buffer(), draft.text);
         assert_eq!(view.input.image_spans(), draft.image_spans.as_slice());
+    }
+
+    #[test]
+    fn history_ignores_whitespace_left_by_an_image_chip() {
+        let mut box_ = InputBox::default();
+        box_.insert_str("older");
+        assert_eq!(box_.submit().as_deref(), Some("older"));
+        assert_eq!(box_.history_len(), 1);
+        box_.insert_str(" ");
+        assert!(box_.insert_image("a.png", image_ref("/tmp/a.png")));
+        box_.insert_str(" ");
+        let _ = box_.take_submission().expect("image submission");
+        assert_eq!(box_.history_len(), 1);
+        box_.history(-1);
+        assert_eq!(box_.buffer(), "older");
     }
 
     #[test]

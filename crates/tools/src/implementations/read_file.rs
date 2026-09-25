@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek};
+use std::io::{BufRead, BufReader, Cursor, Read};
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -84,7 +84,9 @@ impl Tool for ReadFileTool {
         };
         match approved {
             ApprovedFile::Image(bytes) => image_read_result(ctx, &args.target_file, &bytes),
-            ApprovedFile::Text(file) => text_read_result(ctx, &args, &path, file),
+            ApprovedFile::Text { prefix, file } => {
+                text_read_result(ctx, &args, &path, prefix, file)
+            }
         }
     }
 }
@@ -101,9 +103,13 @@ fn text_read_result(
     ctx: &ToolContext,
     args: &ReadFileArgs,
     path: &std::path::Path,
+    prefix: Vec<u8>,
     file: File,
 ) -> ToolRunResult {
-    let lines = match BufReader::new(file).lines().collect::<Result<Vec<_>, _>>() {
+    let lines = match BufReader::new(Cursor::new(prefix).chain(file))
+        .lines()
+        .collect::<Result<Vec<_>, _>>()
+    {
         Ok(lines) => lines,
         Err(err) => return failed_read(path, err),
     };
@@ -201,20 +207,22 @@ const IMAGE_MAGIC_LEN: usize = 12;
 
 pub(crate) enum ApprovedFile {
     Image(Vec<u8>),
-    Text(File),
+    Text { prefix: Vec<u8>, file: File },
 }
 
-/// Read `file` from offset zero after a short magic sniff. Callers must pass the
-/// handle `open_guarded` already returned and must not reopen the workspace path.
+/// Sniff `file` and keep reading that same handle. The prefix already consumed
+/// stays in the result, so a FIFO does not need `seek`.
 pub(crate) fn read_approved_file(mut file: File) -> std::io::Result<ApprovedFile> {
     let mut magic = [0u8; IMAGE_MAGIC_LEN];
     let read_len = read_prefix(&mut file, &mut magic)?;
-    file.rewind()?;
-    if image_magic(&magic[..read_len]) {
-        let bytes = read_limited(&mut file, protocol::MAX_RAW_IMAGE_BYTES + 1)?;
+    let prefix = magic[..read_len].to_vec();
+    if image_magic(&prefix) {
+        let rest_cap = (protocol::MAX_RAW_IMAGE_BYTES + 1).saturating_sub(prefix.len());
+        let mut bytes = prefix;
+        bytes.extend(read_limited(&mut file, rest_cap)?);
         return Ok(ApprovedFile::Image(bytes));
     }
-    Ok(ApprovedFile::Text(file))
+    Ok(ApprovedFile::Text { prefix, file })
 }
 
 fn read_prefix(file: &mut File, magic: &mut [u8]) -> std::io::Result<usize> {

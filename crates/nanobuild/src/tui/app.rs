@@ -3749,10 +3749,7 @@ impl TuiView {
             };
         let submission = self.input.take_submission();
         self.note_composer_replaced();
-        let submission = match submission {
-            Some(submission) => submission,
-            None => return None,
-        };
+        let submission = submission?;
         if submission.text.trim().is_empty() && submission.image_spans.is_empty() {
             return head.map(InputEvent::QueueSendNow);
         }
@@ -4507,6 +4504,7 @@ fn input_paint_style(paint: InputPaint) -> Style {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_input(
     buffer: &str,
     cursor: usize,

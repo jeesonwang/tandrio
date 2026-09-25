@@ -356,20 +356,37 @@ fn encode_body(
 ) -> Result<serde_json::Value, SamplingError> {
     let prepared = crate::image_prepare::prepare_images(request)
         .map_err(|message| SamplingError::Image { message })?;
-    match backend {
+    encode_prepared_body(
+        backend,
+        &prepared,
+        max_completion_tokens,
+        include_stream_options,
+    )
+}
+
+pub(crate) fn encode_prepared_body(
+    backend: ApiBackend,
+    prepared: &ConversationRequest,
+    max_completion_tokens: u32,
+    include_stream_options: bool,
+) -> Result<serde_json::Value, SamplingError> {
+    let body = match backend {
         ApiBackend::ChatCompletions => encode_chat_completions_with_options(
-            &prepared,
+            prepared,
             Some(max_completion_tokens),
             include_stream_options,
         ),
         ApiBackend::Responses => {
-            encode_responses_with_options(&prepared, Some(max_completion_tokens))
+            encode_responses_with_options(prepared, Some(max_completion_tokens))
         }
-        ApiBackend::Messages => {
-            encode_messages_with_options(&prepared, Some(max_completion_tokens))
-        }
+        ApiBackend::Messages => encode_messages_with_options(prepared, Some(max_completion_tokens)),
     }
-    .map_err(SamplingError::from)
+    .map_err(SamplingError::from)?;
+    if crate::image_prepare::request_has_images(prepared) {
+        crate::image_prepare::reject_encoded_body(&body)
+            .map_err(|message| SamplingError::Image { message })?;
+    }
+    Ok(body)
 }
 
 fn header_bool(headers: &reqwest::header::HeaderMap, name: &str) -> Option<bool> {

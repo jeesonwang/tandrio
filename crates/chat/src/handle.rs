@@ -413,9 +413,7 @@ impl ChatStateHandle {
 
     /// Lazily opens one store shared by cloned handles. A failed open is not cached.
     pub fn image_store(&self) -> Option<Arc<SessionImageStore>> {
-        let Some(path) = self.persistent_path.as_ref() else {
-            return None;
-        };
+        let path = self.persistent_path.as_ref()?;
         let mut slot = self
             .image_slot
             .lock()

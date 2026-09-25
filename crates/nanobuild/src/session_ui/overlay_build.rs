@@ -569,6 +569,7 @@ pub(crate) fn open_session_picker(view: &mut dyn SessionView, current: &Path) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn submit_skill_turn(
     handle: &SessionHandle,
     queue: &mut PromptQueueView,
@@ -863,6 +864,7 @@ pub(crate) fn start_skills_reload(
     notify_user(view, overlay_open, "reloading skills", SystemKind::Info);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_invoke_skill(
     handle: &SessionHandle,
     queue: &mut PromptQueueView,

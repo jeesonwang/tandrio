@@ -3,9 +3,7 @@ use std::io::Read;
 use std::path::Path;
 
 use base64::Engine as _;
-use protocol::{
-    ApiBackend, ConversationItem, ConversationRequest, FittedImage, ImageRef, MAX_RAW_IMAGE_BYTES,
-};
+use protocol::{ConversationItem, ConversationRequest, FittedImage, ImageRef, MAX_RAW_IMAGE_BYTES};
 
 const MAX_IMAGE_PARTS: usize = 20;
 const MAX_FITTED_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -42,10 +40,23 @@ pub(crate) fn prepare_images(request: &ConversationRequest) -> Result<Conversati
             fitted_bytes = next_bytes;
         }
     }
-    if parts > 0 {
-        reject_oversized_json(&prepared)?;
-    }
     Ok(prepared)
+}
+
+pub(crate) fn request_has_images(request: &ConversationRequest) -> bool {
+    request.items.iter().any(|item| match item {
+        ConversationItem::User(user) => !user.images.is_empty(),
+        ConversationItem::ToolResult(tool) => !tool.images.is_empty(),
+        _ => false,
+    })
+}
+
+pub(crate) fn reject_encoded_body(body: &serde_json::Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec(body).map_err(|err| err.to_string())?;
+    if bytes.len() > MAX_IMAGE_REQUEST_JSON_BYTES {
+        return Err(IMAGE_REQUEST_TOO_LARGE.to_string());
+    }
+    Ok(())
 }
 
 enum LoadedImage {
@@ -94,26 +105,6 @@ fn data_image_ref(fitted: &FittedImage) -> ImageRef {
     ImageRef::Url {
         url: format!("data:{};base64,{data}", fitted.mime),
     }
-}
-
-fn reject_oversized_json(request: &ConversationRequest) -> Result<(), String> {
-    let value = encode_provider_body(request)?;
-    let bytes = serde_json::to_vec(&value).map_err(|err| err.to_string())?;
-    if bytes.len() > MAX_IMAGE_REQUEST_JSON_BYTES {
-        return Err(IMAGE_REQUEST_TOO_LARGE.to_string());
-    }
-    Ok(())
-}
-
-fn encode_provider_body(request: &ConversationRequest) -> Result<serde_json::Value, String> {
-    let encoded = match request.provider_scope.backend {
-        ApiBackend::ChatCompletions => {
-            protocol::conversation::chat_completions::encode_chat_completions(request)
-        }
-        ApiBackend::Responses => protocol::conversation::responses::encode_responses(request),
-        ApiBackend::Messages => protocol::conversation::messages::encode_messages(request),
-    };
-    encoded.map_err(|err| err.to_string())
 }
 
 fn read_image_bytes(root: Option<&Path>, path: &Path) -> std::io::Result<Vec<u8>> {
@@ -614,11 +605,45 @@ mod tests {
             ImageRef::Url { url: huge },
             ImageRef::remote("https://example.com/small.png").unwrap(),
         ]);
-        assert_eq!(
-            prepare_images(&request).unwrap_err(),
-            "image request is too large"
-        );
+        let prepared = prepare_images(&request).unwrap();
         assert_eq!(user_image_count(&request), 2);
+        let error =
+            crate::actor::encode_prepared_body(ApiBackend::ChatCompletions, &prepared, 1024, true)
+                .unwrap_err();
+        assert_eq!(error.to_string(), "image request is too large");
+    }
+
+    #[test]
+    fn final_body_counts_send_options_toward_the_24_mib_cap() {
+        let limit = 24 * 1024 * 1024;
+        let mut filler = limit;
+        let prepared = loop {
+            let url = format!("https://example.com/{}", "b".repeat(filler));
+            let request = request_with_user_images(vec![ImageRef::Url { url }]);
+            let prepared = prepare_images(&request).unwrap();
+            let plain =
+                protocol::conversation::chat_completions::encode_chat_completions(&prepared)
+                    .unwrap();
+            let plain_len = serde_json::to_vec(&plain).unwrap().len();
+            if plain_len <= limit {
+                assert!(
+                    limit - plain_len < 64,
+                    "plain body should sit just under the cap, gap {}",
+                    limit - plain_len
+                );
+                break prepared;
+            }
+            let over = plain_len - limit;
+            filler = filler.saturating_sub(over + 8);
+            assert!(
+                filler > 1024,
+                "could not place the plain body under the cap"
+            );
+        };
+        let error =
+            crate::actor::encode_prepared_body(ApiBackend::ChatCompletions, &prepared, 1024, true)
+                .unwrap_err();
+        assert_eq!(error.to_string(), "image request is too large");
     }
 
     #[test]
