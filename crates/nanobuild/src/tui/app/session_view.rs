@@ -1,0 +1,414 @@
+use super::*;
+
+impl SessionView for TuiView {
+    fn echo_user(&mut self, text: &str) {
+        self.return_to_bottom();
+        self.transcript.echo_user(text, Local::now());
+        self.dirty = true;
+    }
+
+    fn echo_skill_user(&mut self, prompt_id: &str, name: &str, original_input: &str) {
+        self.return_to_bottom();
+        self.transcript
+            .echo_skill_user(prompt_id, name, original_input, Local::now());
+        self.dirty = true;
+    }
+
+    fn begin_turn(&mut self) {
+        let now = Instant::now();
+        self.transcript.begin_turn(now);
+        self.turn_status.begin_turn(now);
+        self.dirty = true;
+    }
+
+    fn apply_event(&mut self, event: &SessionEvent) {
+        if let SessionEvent::Notice { text } = event {
+            self.toast(text, Duration::from_secs(2), ToastKind::Info);
+            return;
+        }
+        if let SessionEvent::TodosUpdated {
+            items, generation, ..
+        } = event
+        {
+            if *generation > self.todo_generation {
+                self.todo_generation = *generation;
+                self.todos = items.clone();
+                self.todo_scroll = clamp_todo_scroll(self.todos.len(), self.todo_scroll);
+            }
+        }
+        let now = Instant::now();
+        if matches!(
+            event,
+            SessionEvent::Error { .. } | SessionEvent::TurnEnded { .. }
+        ) && self.permission.is_some()
+        {
+            permission_overlay::clear_state(self);
+            self.transcript.permission_resolved(false);
+        }
+        self.turn_status.apply_event(event, now);
+        if let SessionEvent::Usage { used_tokens } = event {
+            self.used_tokens = Some(*used_tokens);
+        }
+        self.transcript
+            .apply_event(event, Local::now(), Instant::now());
+        self.note_new_output();
+        self.dirty = true;
+    }
+
+    fn system(&mut self, text: &str, kind: SystemKind) {
+        self.transcript.system(text, kind);
+        self.note_new_output();
+        self.dirty = true;
+    }
+
+    fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
+        self.cancel_esc_arm();
+        if ask.is_some() {
+            self.overlays.help = None;
+            self.overlays.settings = None;
+            self.overlays.copy = None;
+            self.overlays.status = None;
+            self.overlays.model = None;
+            self.overlays.rename = None;
+            self.overlays.yield_queue();
+        }
+        permission_overlay::clear_state(self);
+        match ask {
+            Some((name, summary)) => {
+                self.transcript.set_permission_ask(name, summary);
+                self.note_new_output();
+                self.permission = Some(PermissionCardState::new(name, summary));
+                self.last_permission_click = None;
+                self.turn_status
+                    .set_permission_waiting(true, Instant::now());
+            }
+            None => {
+                self.turn_status
+                    .set_permission_waiting(false, Instant::now());
+                self.restore_queue_if_pending();
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn set_permission_preview(&mut self, name: &str, preview: &tools::PermissionPreview) {
+        self.cancel_esc_arm();
+        self.overlays.help = None;
+        self.overlays.settings = None;
+        self.overlays.copy = None;
+        self.overlays.status = None;
+        self.overlays.model = None;
+        self.overlays.rename = None;
+        self.overlays.yield_queue();
+        permission_overlay::clear_state(self);
+        self.transcript.set_permission_preview(name, preview);
+        let mut state = PermissionCardState::new(name, &preview.summary);
+        state.command = match &preview.display {
+            Some(tools::ToolDisplayData::Execute(display)) => Some(display.command.clone()),
+            Some(tools::ToolDisplayData::Mcp(mcp)) if !mcp.arguments_preview.is_empty() => {
+                Some(mcp.arguments_preview.clone())
+            }
+            _ => None,
+        };
+        if let Some(tools::ToolDisplayData::Edit(edit)) = &preview.display {
+            state.edit_preview = true;
+            state.summary = format!(
+                "Allow Edit to {}?\nWaiting for approval — changes have not been applied.",
+                tools::workspace_display_path(&self.cwd, &edit.path)
+            );
+        }
+        self.permission = Some(state);
+        self.note_new_output();
+        self.turn_status
+            .set_permission_waiting(true, Instant::now());
+        self.dirty = true;
+    }
+
+    fn permission_resolved(&mut self, allowed: bool) {
+        self.transcript.permission_resolved(allowed);
+        self.note_new_output();
+        permission_overlay::clear_state(self);
+        self.turn_status
+            .set_permission_waiting(false, Instant::now());
+        self.restore_queue_if_pending();
+        self.dirty = true;
+    }
+
+    fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
+        self.bypass = bypass;
+        self.accept_edits = accept_edits;
+        self.dirty = true;
+    }
+
+    fn set_follow_up_behavior(&mut self, behavior: FollowUpBehavior) {
+        self.steer = behavior == FollowUpBehavior::Steer;
+        self.dirty = true;
+    }
+
+    fn set_theme(&mut self, theme: ThemePreference) {
+        self.theme = theme;
+        self.dirty = true;
+    }
+
+    fn set_run_edit_cards(&mut self, cards: RunEditCards) {
+        self.run_edit = cards;
+        self.transcript.set_run_edit_cards(cards);
+        self.dirty = true;
+    }
+
+    fn set_cancelling(&mut self) {
+        self.turn_status.set_cancelling(Instant::now());
+        self.dirty = true;
+    }
+
+    fn set_queue(&mut self, queue: &PromptQueueView) {
+        let previous_ids: Vec<String> = self
+            .queued
+            .iter()
+            .map(|row| row.prompt_id.clone())
+            .collect();
+        let prev_selected = self.overlays.queue.as_ref().map(|pane| pane.selected);
+        let prev_len = self.overlays.queue_prev_len;
+        self.queued = queue.queued.clone();
+        let new_len = self.queued.len();
+        if new_len == 0 {
+            self.overlays.hide_queue();
+        } else if self.overlays.queue.is_some() {
+            let prev_len = self.overlays.queue_prev_len;
+            if let Some(pane) = self.overlays.queue.as_mut() {
+                pane.selected = pane.selected.min(new_len - 1);
+                if new_len > prev_len {
+                    pane.selected = newest_queued_index(&previous_ids, &self.queued);
+                }
+            }
+            self.overlays.queue_prev_len = new_len;
+        } else if (self.overlays.queue_prev_len == 0 || new_len > self.overlays.queue_prev_len)
+            && !self.card_slot_occupied()
+        {
+            self.auto_show_unfocused_queue();
+        } else {
+            self.overlays.queue_prev_len = new_len;
+        }
+        self.transcript
+            .set_running_prompt_id(queue.running_prompt_id.clone());
+        if let Some(session) = self.editing_queue.as_ref() {
+            let id = session.prompt_id.as_str();
+            if queue.queued.iter().any(|row| row.prompt_id == id) {
+                if let Some(pane) = self.overlays.queue.as_mut() {
+                    if let Some(idx) = queue.queued.iter().position(|row| row.prompt_id == id) {
+                        pane.selected = idx;
+                    }
+                }
+            } else if queue.running_prompt_id.as_deref() == Some(id) {
+                self.restore_queue_edit_stash();
+                self.editing_queue = None;
+            } else {
+                self.restore_queue_edit_stash();
+                self.editing_queue = None;
+                self.toast(
+                    "queued prompt is no longer in the queue",
+                    Duration::from_secs(2),
+                    ToastKind::Info,
+                );
+            }
+        }
+        let selected_now = self.overlays.queue.as_ref().map(|pane| pane.selected);
+        // A non-tail delete keeps the same index. Length is what says the row changed.
+        if new_len > 0 && (new_len != prev_len || selected_now != prev_selected) {
+            self.overlays.reveal_queue();
+        }
+        self.dirty = true;
+    }
+
+    fn set_model(&mut self, model: &str) {
+        self.model = model.to_string();
+        self.dirty = true;
+    }
+
+    fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
+        self.branch = branch.map(str::to_string);
+        self.cwd = cwd.to_path_buf();
+        self.transcript.set_cwd(cwd);
+        self.cwd_disp = shorten_cwd(cwd, dirs::home_dir().as_deref());
+        self.dirty = true;
+    }
+
+    fn set_context_window(&mut self, window: u64) {
+        self.context_window = window;
+        self.dirty = true;
+    }
+
+    fn set_auto_compact_threshold_percent(&mut self, percent: u8) {
+        self.auto_compact_threshold_percent = percent;
+        self.dirty = true;
+    }
+
+    fn clear_todos(&mut self) {
+        TuiView::clear_todos(self);
+    }
+
+    fn replace_items(&mut self, items: &[ConversationItem]) {
+        self.transcript.replace_items(items);
+        self.activity_state.clear();
+        self.activity_units.clear();
+        self.session_epoch = self.session_epoch.saturating_add(1);
+        self.return_to_bottom();
+        self.selection = None;
+        self.text_selection = None;
+        self.geometry.header_hits.clear();
+        self.geometry.body_hits.clear();
+        self.anchor = None;
+        self.dirty = true;
+    }
+
+    fn reset_usage(&mut self) {
+        self.used_tokens = None;
+        self.dirty = true;
+    }
+
+    fn frame_interval(&self) -> Duration {
+        Duration::from_millis(16)
+    }
+
+    fn needs_frame(&self) -> bool {
+        self.dirty
+            || self.tool_animation_active()
+            || self.turn_status.animation_active()
+            || self.toast.is_some()
+            || self.copy_in_flight > 0
+            || self.paste_in_flight > 0
+    }
+
+    fn tick(&mut self, now: Instant) {
+        self.drain_copy_results();
+        self.drain_paste_results();
+        if self.toast.as_ref().is_some_and(|toast| now >= toast.until) {
+            self.toast = None;
+            self.dirty = true;
+        }
+        let tool_animate = self.tool_animation_active()
+            && now.saturating_duration_since(self.last_animation_frame) >= TOOL_ANIMATION_INTERVAL;
+        if tool_animate {
+            self.animation_tick = (self.animation_tick + 1) % TOOL_ANIMATION_STEPS;
+            self.last_animation_frame = now;
+        }
+        let status_animate = self.turn_status.advance(now);
+        if self.dirty || tool_animate || status_animate {
+            let _ = self.draw_at(now);
+        }
+    }
+
+    fn input_is_empty(&self) -> bool {
+        self.input.is_empty()
+    }
+
+    fn input_text(&self) -> String {
+        self.input.buffer().to_string()
+    }
+
+    fn clear_input(&mut self) {
+        self.cancel_esc_arm();
+        self.input.clear();
+        self.note_composer_replaced();
+        self.sync_mention_list();
+        self.dirty = true;
+    }
+
+    fn set_input(&mut self, text: &str) {
+        self.cancel_esc_arm();
+        self.input.set_text(text);
+        self.note_composer_replaced();
+        self.focus = Focus::Input;
+        self.sync_mention_list();
+        self.dirty = true;
+    }
+
+    fn take_input(&mut self) -> Option<String> {
+        self.cancel_esc_arm();
+        if !self.input.image_spans().is_empty() {
+            return None;
+        }
+        let text = self.input.submit();
+        self.note_composer_replaced();
+        self.sync_mention_list();
+        self.dirty = true;
+        text
+    }
+
+    fn input_draft(&self) -> ComposerDraft {
+        let (text, image_spans) = self.input.materialized_draft();
+        ComposerDraft { text, image_spans }
+    }
+
+    fn set_input_draft(&mut self, draft: &ComposerDraft) {
+        self.cancel_esc_arm();
+        self.input.restore_draft(&draft.text, &draft.image_spans);
+        self.note_composer_replaced();
+        self.focus = Focus::Input;
+        self.sync_mention_list();
+        self.dirty = true;
+    }
+
+    fn take_input_submission(&mut self) -> Option<Submission> {
+        self.cancel_esc_arm();
+        let composer_was_empty =
+            self.input.buffer().is_empty() && self.input.image_spans().is_empty();
+        let had_parked = self.input.has_pending_continuation();
+        let submission = self.input.take_submission();
+        let empty_noop = submission.is_none() && composer_was_empty && !had_parked;
+        if !empty_noop {
+            self.note_composer_replaced();
+            self.sync_mention_list();
+            self.dirty = true;
+        }
+        submission
+    }
+
+    fn set_ui_operation(&mut self, operation: Option<UiOperation>) {
+        if operation.is_some() {
+            self.turn_status.clear_cancelling();
+        }
+        self.turn_status.set_ui_operation(operation, Instant::now());
+        self.dirty = true;
+    }
+
+    fn set_session_image_store(
+        &mut self,
+        session_id: &str,
+        store: Option<Arc<chat::SessionImageStore>>,
+    ) {
+        self.install_session_image_store(session_id, store);
+    }
+
+    fn set_session_replace_pending(&mut self, pending: bool) {
+        self.replace_pending = pending;
+        self.dirty = true;
+    }
+
+    fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {
+        self.toast = Some(Toast {
+            text: text.to_string(),
+            until: Instant::now() + duration,
+            kind,
+        });
+        self.dirty = true;
+    }
+
+    fn hosts_overlays(&self) -> bool {
+        true
+    }
+
+    fn overlay_open(&self, kind: OverlayKind) -> bool {
+        self.overlays.is_open(kind)
+    }
+
+    fn overlay(&mut self, cmd: OverlayCommand) -> OverlayAck {
+        self.handle_overlay_command(cmd)
+    }
+
+    fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]) {
+        self.skill_slash = entries.to_vec();
+        self.input.set_skill_slash_entries(entries);
+        self.dirty = true;
+    }
+}

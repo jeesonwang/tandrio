@@ -1,0 +1,403 @@
+use super::*;
+
+impl TuiView {
+    pub(super) fn cancel_esc_arm(&mut self) {
+        if let Some(hint) = self
+            .pending_esc
+            .as_ref()
+            .and_then(|pending| esc_arm_hint(pending.arm))
+        {
+            if self.toast.as_ref().is_some_and(|toast| toast.text == hint) {
+                self.toast = None;
+            }
+        }
+        self.pending_esc = None;
+    }
+
+    pub(super) fn arm_esc(&mut self, arm: EscArm, now: Instant) {
+        self.pending_esc = Some(PendingEsc {
+            arm,
+            until: now + ESC_DOUBLE_PRESS_TTL,
+        });
+        if let Some(hint) = esc_arm_hint(arm) {
+            self.toast(hint, ESC_DOUBLE_PRESS_TTL, ToastKind::Info);
+        }
+    }
+
+    pub(super) fn try_handle_esc_policy(&mut self, key: &KeyEvent) -> EscPolicy {
+        if key.code != KeyCode::Esc || !key.modifiers.is_empty() {
+            self.cancel_esc_arm();
+            return EscPolicy::NotEsc;
+        }
+        if self.editing_queue.is_some() && !self.overlays.queue_focused() {
+            self.restore_queue_edit_stash();
+            self.editing_queue = None;
+            return EscPolicy::Handled(Some(InputEvent::QueueAbortEdit { drain: true }));
+        }
+        let now = Instant::now();
+        if let Some(pending) = self.pending_esc.take() {
+            if now <= pending.until {
+                return EscPolicy::Handled(match pending.arm {
+                    EscArm::Clear => {
+                        self.input.clear();
+                        self.note_composer_replaced();
+                        self.toast = None;
+                        None
+                    }
+                    EscArm::Rewind => {
+                        self.toast = None;
+                        Some(InputEvent::Line("/rewind".into()))
+                    }
+                });
+            }
+        }
+        let has_draft = !self.input.is_empty();
+        let has_user = self.transcript.has_user_entry();
+        match (has_draft, self.focus, has_user) {
+            (true, Focus::Input, _) => self.arm_esc(EscArm::Clear, now),
+            (true, Focus::Scrollback, _) => self.focus = Focus::Input,
+            (false, _, true) => self.arm_esc(EscArm::Rewind, now),
+            (false, Focus::Scrollback, false) => self.focus = Focus::Input,
+            (false, Focus::Input, false) => {}
+        }
+        EscPolicy::Handled(None)
+    }
+
+    pub(super) fn is_shift_tab(key: &KeyEvent) -> bool {
+        match key.code {
+            KeyCode::BackTab
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                true
+            }
+            KeyCode::Tab if key.modifiers == KeyModifiers::SHIFT => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn dispatch_key(&mut self, mut key: KeyEvent) -> Option<InputEvent> {
+        if self.permission.is_none() && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let page = self
+                .overlays
+                .details_view_rows(self.width, self.height)
+                .max(1) as i32;
+            if self.scroll_modal_details(if key.code == KeyCode::PageUp {
+                -page
+            } else {
+                page
+            }) {
+                return None;
+            }
+        }
+        self.overlays.modal_list.detail_scroll = 0;
+        if self.permission.is_some() {
+            self.cancel_esc_arm();
+            return permission_overlay::handle_key(self, key);
+        }
+        if self.overlays.delete.is_some() || self.overlays.rewind.is_some() {
+            self.cancel_esc_arm();
+            let page_step = self.overlay_page_step();
+            let ctx = OverlayCtx {
+                width: self.width,
+                height: self.height,
+                page_step,
+                queued: &self.queued,
+                cwd: &self.cwd,
+            };
+            return self.overlays.handle_key(key, ctx);
+        }
+        if self.modal_is_open() && (self.width < 20 || self.height < 6) {
+            if key.code == KeyCode::Esc {
+                self.close_modal();
+            }
+            return None;
+        }
+        if self.modal_is_open() && self.overlays.modal_list.search_active {
+            match key.code {
+                KeyCode::Char(ch) if !ch.is_control() && !overlay_blocks_modified_char(&key) => {
+                    let page_step = self.overlay_page_step();
+                    let ctx = OverlayCtx {
+                        width: self.width,
+                        height: self.height,
+                        page_step,
+                        queued: &self.queued,
+                        cwd: &self.cwd,
+                    };
+                    self.overlays.push_query_chars(std::iter::once(ch), ctx);
+                    return None;
+                }
+                KeyCode::Enter if self.overlays.settings.is_none() => key.code = KeyCode::Down,
+                KeyCode::Left | KeyCode::Right => return None,
+                _ => {}
+            }
+        }
+        let queue_was_focused = self.overlays.queue_focused();
+        if self.overlays.resume.is_some()
+            || self.overlays.help.is_some()
+            || self.overlays.settings.is_some()
+            || self.overlays.mcps.is_some()
+            || self.overlays.skills.is_some()
+            || self.overlays.copy.is_some()
+            || self.overlays.status.is_some()
+            || self.overlays.model.is_some()
+            || self.overlays.rename.is_some()
+            || queue_was_focused
+        {
+            self.cancel_esc_arm();
+            let replace_pending = self.replace_pending;
+            let page_step = if queue_was_focused {
+                self.overlays.queue_page_step()
+            } else {
+                self.overlay_page_step()
+            };
+            let ctx = OverlayCtx {
+                width: self.width,
+                height: self.height,
+                page_step,
+                queued: &self.queued,
+                cwd: &self.cwd,
+            };
+            let event = self.overlays.handle_key(key, ctx);
+            if queue_was_focused
+                && matches!(
+                    key.code,
+                    KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown
+                        | KeyCode::Char('j' | 'J' | 'k' | 'K')
+                )
+            {
+                self.overlays.reveal_queue();
+            }
+            if let Some((kind, text)) = self.overlays.take_clipboard_copy() {
+                self.spawn_copy(kind, text);
+            }
+            if let Some(InputEvent::QueueReorder { prompt_id, delta }) = &event {
+                self.apply_local_queue_reorder(prompt_id, *delta);
+            }
+            if queue_was_focused && !self.overlays.queue_focused() {
+                self.focus = Focus::Input;
+            }
+            return match event {
+                Some(InputEvent::ResumeSession(_)) if replace_pending => {
+                    self.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
+                    None
+                }
+                Some(InputEvent::ResumeSession(_)) => {
+                    self.overlays.close(OverlayKind::Resume);
+                    event
+                }
+                Some(InputEvent::DeleteListedSession(_)) if replace_pending => {
+                    self.toast(
+                        "session operation in progress",
+                        Duration::from_secs(2),
+                        ToastKind::Danger,
+                    );
+                    None
+                }
+                Some(InputEvent::QueueBeginEdit(id)) => {
+                    if self.editing_queue.as_ref().map(|s| s.prompt_id.as_str())
+                        == Some(id.as_str())
+                    {
+                        None
+                    } else if self.begin_queue_edit(id.clone()) {
+                        Some(InputEvent::QueueBeginEdit(id))
+                    } else if queue_was_focused {
+                        if let Some(pane) = self.overlays.queue.as_mut() {
+                            pane.focused = true;
+                        }
+                        None
+                    } else {
+                        None
+                    }
+                }
+                Some(InputEvent::QueueSendNow(id)) => {
+                    if self.editing_queue.as_ref().map(|s| s.prompt_id.as_str())
+                        == Some(id.as_str())
+                    {
+                        self.finish_queue_edit(QueueEditThen::SendNow)
+                    } else {
+                        Some(InputEvent::QueueSendNow(id))
+                    }
+                }
+                Some(InputEvent::QueueRemove(id)) => {
+                    if self.editing_queue.as_ref().map(|s| s.prompt_id.as_str())
+                        == Some(id.as_str())
+                    {
+                        self.restore_queue_edit_stash();
+                        self.editing_queue = None;
+                    }
+                    Some(InputEvent::QueueRemove(id))
+                }
+                other => other,
+            };
+        }
+        if self.slash_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            self.input.dismiss_slash();
+            return None;
+        }
+        if self.mention_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            self.input.dismiss_mention();
+            self.sync_mention_list();
+            return None;
+        }
+        match self.try_handle_esc_policy(&key) {
+            EscPolicy::Handled(outcome) => return outcome,
+            EscPolicy::NotEsc => {}
+        }
+        if Self::is_shift_tab(&key) {
+            if self.slash_card_open() || self.mention_card_open() {
+                return None;
+            }
+            return Some(InputEvent::CyclePermission);
+        }
+        if self.slash_card_open() {
+            return self.handle_slash_key(key);
+        }
+        if self.mention_card_open() {
+            return self.handle_mention_key(key);
+        }
+        self.handle_key(key)
+    }
+
+    pub(super) fn handle_slash_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        match key.code {
+            KeyCode::PageUp => {
+                self.input.move_slash(-self.overlay_page_step());
+                None
+            }
+            KeyCode::PageDown => {
+                self.input.move_slash(self.overlay_page_step());
+                None
+            }
+            KeyCode::Up => {
+                self.input.move_slash(-1);
+                None
+            }
+            KeyCode::Down => {
+                self.input.move_slash(1);
+                None
+            }
+            KeyCode::Tab => {
+                self.input.tab_complete();
+                None
+            }
+            KeyCode::Esc => {
+                self.input.dismiss_slash();
+                None
+            }
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.input.insert('\n');
+                None
+            }
+            KeyCode::Enter if self.replace_pending => {
+                self.toast(
+                    "session operation in progress",
+                    Duration::from_secs(2),
+                    ToastKind::Danger,
+                );
+                None
+            }
+            KeyCode::Enter => self.composer_submit_event(),
+            _ => self.handle_key(key),
+        }
+    }
+
+    pub(super) fn handle_mention_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        self.sync_mention_list();
+        let n = self.filtered_mentions().len();
+        match key.code {
+            KeyCode::PageUp => {
+                self.input.move_mention(-self.overlay_page_step(), n);
+                None
+            }
+            KeyCode::PageDown => {
+                self.input.move_mention(self.overlay_page_step(), n);
+                None
+            }
+            KeyCode::Up => {
+                self.input.move_mention(-1, n);
+                None
+            }
+            KeyCode::Down => {
+                self.input.move_mention(1, n);
+                None
+            }
+            KeyCode::Tab => {
+                self.complete_selected_mention();
+                None
+            }
+            KeyCode::Right if n > 0 => {
+                self.complete_selected_mention();
+                None
+            }
+            KeyCode::Esc => {
+                self.input.dismiss_mention();
+                self.sync_mention_list();
+                None
+            }
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) =>
+            {
+                self.input.insert('\n');
+                None
+            }
+            KeyCode::Enter if self.replace_pending => {
+                self.toast(
+                    "session operation in progress",
+                    Duration::from_secs(2),
+                    ToastKind::Danger,
+                );
+                None
+            }
+            KeyCode::Enter if n > 0 => {
+                self.complete_selected_mention();
+                None
+            }
+            _ => self.handle_key(key),
+        }
+    }
+
+    pub(super) fn dismiss_peer_modals(&mut self, keep: OverlayKind) {
+        self.overlays.dismiss_peers(keep);
+        self.input.dismiss_slash();
+        self.input.dismiss_mention();
+        self.sync_mention_list();
+    }
+
+    pub(super) fn dismiss_rewind_delete_card_peers(&mut self) {
+        self.overlays.help = None;
+        self.overlays.copy = None;
+        self.overlays.status = None;
+        self.overlays.model = None;
+        self.overlays.rename = None;
+        self.overlays.settings = None;
+        self.overlays.yield_queue();
+    }
+
+    pub(super) fn apply_local_queue_reorder(&mut self, prompt_id: &str, delta: i32) {
+        let Some(selected) = self
+            .queued
+            .iter()
+            .position(|item| item.prompt_id == prompt_id)
+        else {
+            return;
+        };
+        let target = selected as i32 + delta;
+        if target < 0 || target >= self.queued.len() as i32 {
+            return;
+        }
+        self.queued.swap(selected, target as usize);
+    }
+}

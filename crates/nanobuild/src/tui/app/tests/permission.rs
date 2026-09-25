@@ -1,0 +1,1280 @@
+use super::*;
+
+#[test]
+fn permission_keys_and_enter_ignored() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(matches!(v.handle_crossterm(key('y')), Some(InputEvent::Line(s)) if s == "y"));
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(matches!(v.handle_crossterm(key_enter()), Some(InputEvent::Line(s)) if s == "y"));
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(matches!(v.handle_crossterm(key('Y')), Some(InputEvent::Line(s)) if s == "y"));
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(matches!(v.handle_crossterm(key('a')), Some(InputEvent::Line(s)) if s == "a"));
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(matches!(v.handle_crossterm(key('w')), Some(InputEvent::Line(s)) if s == "w"));
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(matches!(v.handle_crossterm(key('n')), Some(InputEvent::Line(s)) if s == "n"));
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(v.handle_crossterm(key('h')).is_none());
+    assert!(v.input_is_empty());
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Esc)),
+        Some(InputEvent::Line(s)) if s == "n"
+    ));
+}
+
+#[test]
+fn permission_arrows_and_digits_select_options() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo")));
+    let _ = v.draw();
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
+    assert!(buffer_has(&v, "(●) 1. Allow"));
+    assert!(buffer_has(&v, "Allow for this session"));
+    assert!(buffer_has(&v, "Always allow"));
+    assert!(buffer_has(&v, "Cancel"));
+    assert!(
+        (0..v.test_backend().buffer().area().height).any(|y| buffer_row(&v, y).contains('┃')),
+        "permission card uses a left accent bar\n{}",
+        v.test_backend()
+    );
+    let perm_origin = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .map(|layout| (layout.outer.x, layout.outer.y))
+        .expect("permission card");
+    assert_eq!(
+        v.test_backend().buffer()[perm_origin].symbol(),
+        "┃",
+        "permission card must keep the accent bar, not a rounded box\n{}",
+        v.test_backend()
+    );
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(1));
+    assert!(v.handle_crossterm(key('j')).is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(2));
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(3));
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert_eq!(
+        v.permission.as_ref().map(|state| state.selected),
+        Some(3),
+        "selection clamps at the last option"
+    );
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(2));
+    assert!(v.handle_crossterm(key('k')).is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(1));
+    assert!(matches!(
+        v.handle_crossterm(key('2')),
+        Some(InputEvent::Line(s)) if s == "a"
+    ));
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(s)) if s == "a"
+    ));
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(v.handle_crossterm(key('0')).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key('4')),
+        Some(InputEvent::Line(s)) if s == "n"
+    ));
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(v.handle_crossterm(key('5')).is_none());
+}
+
+#[test]
+fn tiny_permission_card_keeps_keyboard_selection_visible() {
+    let mut v = TuiView::headless_for_test(20, 3);
+    v.set_permission_ask(Some(("bash", "echo")));
+    for _ in 0..3 {
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    }
+
+    let _ = v.draw();
+    assert!(
+        buffer_has(&v, "(●) 4. Cancel"),
+        "selected action must remain visible\n{}",
+        v.test_backend()
+    );
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(s)) if s == "n"
+    ));
+}
+
+#[test]
+fn permission_mouse_selects_and_double_click_submits() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo")));
+    let _ = v.draw();
+    let session_y = find_row(&v, "Allow for this session").expect("session option");
+    let cancel_y = find_row(&v, "Cancel").expect("cancel option");
+
+    assert!(v.handle_crossterm(mouse_move(4, session_y)).is_none());
+    assert_eq!(
+        v.permission.as_ref().and_then(|state| state.hovered),
+        Some(1)
+    );
+    let _ = v.draw();
+    let hover_x = buffer_row(&v, session_y)
+        .find("Allow for this session")
+        .expect("session column") as u16;
+    assert_eq!(
+        v.test_backend().buffer()[(hover_x, session_y)].bg,
+        rgb(super::super::super::PERMISSION_HOVER)
+    );
+
+    assert!(v.handle_crossterm(mouse_down(4, cancel_y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(4, cancel_y)).is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(3));
+    assert!(v.handle_crossterm(mouse_down(4, session_y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(4, session_y)).is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(1));
+    assert!(v.handle_crossterm(mouse_down(4, session_y)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(mouse_up(4, session_y)),
+        Some(InputEvent::Line(s)) if s == "a"
+    ));
+}
+
+#[tokio::test]
+async fn mouse_drag_keeps_permission_selection_until_copy_key() {
+    let clipboard = MemoryClipboard::new();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    v.set_permission_ask(Some(("bash", "echo alpha beta gamma")));
+    v.draw().expect("initial draw");
+
+    let body = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("permission card")
+        .body;
+    let row = body.y;
+    assert!(buffer_row(&v, row).contains("echo alpha beta gamma"));
+    let row_text = buffer_row(&v, row);
+    let start = UnicodeWidthStr::width(&row_text[..row_text.find("alpha beta").unwrap()]) as u16;
+    let end = start + "alpha beta".len() as u16 - 1;
+
+    assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+    assert!(v.permission_text_selection.is_some());
+    assert!(v.handle_crossterm(mouse_drag(end, row)).is_none());
+    assert!(
+        v.permission_text_selection
+            .as_ref()
+            .is_some_and(|state| state.dragging),
+        "permission drag must create an active text selection"
+    );
+    v.draw().expect("selection draw");
+    for col in start..=end {
+        assert!(
+            v.test_backend().buffer()[(col, row)]
+                .modifier
+                .contains(Modifier::REVERSED),
+            "selected permission cell {col} must be highlighted\n{}",
+            v.test_backend()
+        );
+    }
+
+    assert!(v.handle_crossterm(mouse_up(end, row)).is_none());
+    assert!(
+        v.permission_text_selection
+            .as_ref()
+            .is_some_and(|state| state.dragging),
+        "mouse-up must keep the card selection for Cmd/Ctrl+C"
+    );
+    v.tick(Instant::now());
+    assert!(
+        clipboard.texts().is_empty(),
+        "selecting must not auto-copy: {:?}",
+        clipboard.texts()
+    );
+    assert!(
+        !buffer_has(&v, "Copied selection"),
+        "selecting must not toast a copy\n{}",
+        v.test_backend()
+    );
+    v.draw().expect("kept selection");
+    for col in start..=end {
+        assert!(
+            v.test_backend().buffer()[(col, row)]
+                .modifier
+                .contains(Modifier::REVERSED),
+            "kept permission cell {col} must stay highlighted\n{}",
+            v.test_backend()
+        );
+    }
+
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .is_none());
+    wait_clipboard(&mut v, &clipboard, 1).await;
+    assert_eq!(clipboard.texts(), vec!["alpha beta".to_string()]);
+    assert!(buffer_has(&v, "Copied selection"));
+    assert!(
+        v.permission_text_selection.is_some(),
+        "copy must leave the selection in place"
+    );
+
+    v.draw().expect("option draw");
+    let card = v.geometry.card_layout.as_ref().expect("permission card");
+    let option_row = card
+        .row_hits
+        .iter()
+        .find(|(idx, _)| *idx == 1)
+        .expect("session option")
+        .1
+        .y;
+    let option_start = card.footer.x + UnicodeWidthStr::width("(○) 2. ") as u16;
+    let option_end = option_start + UnicodeWidthStr::width("Allow for this session") as u16 - 1;
+    select_permission_body(&mut v, option_start, option_end, option_row);
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::SUPER))
+        .is_none());
+    wait_clipboard(&mut v, &clipboard, 2).await;
+    assert_eq!(
+        clipboard.texts(),
+        vec![
+            "alpha beta".to_string(),
+            "Allow for this session".to_string()
+        ]
+    );
+}
+
+#[test]
+fn permission_selection_starts_from_row_padding() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo alpha")));
+    v.draw().expect("initial draw");
+    let body = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("permission card")
+        .body;
+    let padding = body.right().saturating_sub(1);
+    let start = body.x;
+    assert!(
+        padding > start + UnicodeWidthStr::width("echo alpha") as u16,
+        "test needs empty cells after the summary"
+    );
+
+    assert!(v.handle_crossterm(mouse_down(padding, body.y)).is_none());
+    assert!(
+        v.permission_text_selection.is_some(),
+        "mousedown on row padding must start a card selection"
+    );
+    assert!(v.handle_crossterm(mouse_drag(start, body.y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(start, body.y)).is_none());
+    assert!(
+        v.permission_text_selection
+            .as_ref()
+            .is_some_and(|state| state.dragging && !state.selection.is_empty()),
+        "dragging from padding onto the summary must keep the selection"
+    );
+}
+
+#[tokio::test]
+async fn permission_drag_after_click_does_not_submit_as_double_click() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo")));
+    v.draw().expect("initial draw");
+    let row = find_row(&v, "Allow for this session").expect("session option");
+    let start = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("permission card")
+        .footer
+        .x
+        + 2;
+
+    assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+    assert!(v.handle_crossterm(mouse_up(start, row)).is_none());
+    assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+    assert!(v.handle_crossterm(mouse_drag(start + 8, row)).is_none());
+    assert!(v.handle_crossterm(mouse_up(start + 8, row)).is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(1));
+}
+
+#[test]
+fn permission_drag_from_option_padding_does_not_submit_as_double_click() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo")));
+    v.draw().expect("initial draw");
+    let card = v.geometry.card_layout.as_ref().expect("permission card");
+    let row = card
+        .row_hits
+        .iter()
+        .find(|(idx, _)| *idx == 1)
+        .expect("session option")
+        .1
+        .y;
+    let padding = card.footer.right().saturating_sub(1);
+
+    assert!(v.handle_crossterm(mouse_down(padding, row)).is_none());
+    assert!(v.handle_crossterm(mouse_up(padding, row)).is_none());
+    assert!(v.handle_crossterm(mouse_down(padding, row)).is_none());
+    assert!(v
+        .handle_crossterm(mouse_drag(padding.saturating_sub(1), row))
+        .is_none());
+    assert!(v
+        .handle_crossterm(mouse_up(padding.saturating_sub(1), row))
+        .is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(1));
+}
+
+#[test]
+fn moving_permission_option_clears_active_card_text_selection() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo alpha beta")));
+    v.draw().expect("initial draw");
+    let body = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("permission card")
+        .body;
+    let start = body.x + UnicodeWidthStr::width("echo ") as u16;
+
+    assert!(v.handle_crossterm(mouse_down(start, body.y)).is_none());
+    assert!(v.handle_crossterm(mouse_drag(start + 4, body.y)).is_none());
+    assert!(v.permission_text_selection.is_some());
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(v.permission_text_selection.is_none());
+}
+
+#[test]
+fn turn_end_clears_active_permission_text_selection() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo alpha beta")));
+    v.draw().expect("initial draw");
+    let body = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("permission card")
+        .body;
+    let start = body.x + UnicodeWidthStr::width("echo ") as u16;
+
+    assert!(v.handle_crossterm(mouse_down(start, body.y)).is_none());
+    assert!(v.handle_crossterm(mouse_drag(start + 4, body.y)).is_none());
+    assert!(v.permission_text_selection.is_some());
+
+    v.apply_event(&SessionEvent::TurnEnded {
+        prompt_id: "p1".into(),
+        outcome: shell::TurnOutcome::Completed {
+            final_text: String::new(),
+        },
+    });
+    assert!(v.permission.is_none());
+    assert!(v.permission_text_selection.is_none());
+    assert!(v.permission_press.is_none());
+    assert!(v.last_permission_click.is_none());
+}
+
+#[test]
+fn permission_bash_preserves_syntax_colors() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "printf '%s' \"hello\"")));
+    v.draw().unwrap();
+    let layout = v.geometry.card_layout.as_ref().unwrap();
+    let buf = v.test_backend().buffer();
+    let mut colors = std::collections::HashSet::new();
+    for y in layout.body.y..layout.body.bottom() {
+        for x in layout.body.x..layout.body.right() {
+            let cell = &buf[(x, y)];
+            if !cell.symbol().trim().is_empty() {
+                colors.insert(cell.fg);
+            }
+        }
+    }
+    assert!(
+        colors.len() > 1,
+        "command rendered in one color: {colors:?}"
+    );
+}
+
+#[test]
+fn permission_long_command_can_expand() {
+    let mut v = TuiView::headless_for_test(80, 32);
+    let command = (0..16)
+        .map(|i| format!("echo row{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    v.set_permission_ask(Some(("bash", &command)));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Ctrl-F"));
+    let before = v.geometry.card_layout.as_ref().unwrap().body.height;
+    v.handle_crossterm(Event::Key(KeyEvent::new(
+        KeyCode::Char('f'),
+        KeyModifiers::CONTROL,
+    )));
+    v.draw().unwrap();
+    assert!(v.geometry.card_layout.as_ref().unwrap().body.height > before);
+    assert!(buffer_has(&v, "Allow for this session"));
+}
+
+#[test]
+fn permission_copy_does_not_add_newlines_at_soft_wraps() {
+    let mut v = TuiView::headless_for_test(24, 30);
+    v.set_permission_ask(Some(("bash", "echo abcdefghijklmnopqrstuvwxyz")));
+    v.draw().unwrap();
+    let layout = v.geometry.card_layout.as_ref().unwrap();
+    let (area, lines) = permission_overlay::selectable_lines(&v).unwrap();
+    let row = (layout.body.y + 1 - area.y) as usize;
+    assert!(matches!(
+        lines[row].as_ref().unwrap().joiner,
+        SelectionJoiner::Space | SelectionJoiner::Empty
+    ));
+}
+
+#[test]
+fn permission_edit_preview_is_visible_above_compact_card() {
+    let mut v = TuiView::headless_for_test(100, 30);
+    let mut preview = tools::PermissionPreview {
+        call_id: "edit-ui".into(),
+        summary: "src/main.rs".into(),
+        display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+            path: "src/main.rs".into(),
+            kind: tools::EditKind::Update,
+            additions: 1,
+            deletions: 1,
+            line_count: None,
+            preview: None,
+            hunks: vec![tools::DiffHunk {
+                header: "@@ -1 +1 @@".into(),
+                lines: vec![
+                    tools::DiffLine {
+                        old_line: Some(1),
+                        new_line: None,
+                        kind: tools::DiffLineKind::Delete,
+                        text: "old_value".into(),
+                    },
+                    tools::DiffLine {
+                        old_line: None,
+                        new_line: Some(1),
+                        kind: tools::DiffLineKind::Insert,
+                        text: "new_value".into(),
+                    },
+                ],
+            }],
+        })),
+    };
+    v.set_permission_preview("search_replace", &preview);
+    v.draw().unwrap();
+    let layout = v.geometry.card_layout.as_ref().unwrap();
+    let preview_y = find_row(&v, "new_value").expect("pending diff visible");
+    assert!(preview_y < layout.outer.y);
+    assert!(buffer_has(&v, "Allow Edit to src/main.rs?"));
+    assert!(!buffer_has(&v, "+++ src/main.rs"));
+    let text = buffer_row(&v, preview_y);
+    let x = UnicodeWidthStr::width(&text[..text.find("new_value").unwrap()]) as u16;
+    v.begin_text_selection(x, preview_y);
+    v.update_text_selection(x + 8, preview_y);
+    assert!(v.text_selection.is_some_and(|s| s.dragging));
+    if let Some(tools::ToolDisplayData::Edit(edit)) = &mut preview.display {
+        edit.hunks[0].lines.extend((2..60).map(|i| tools::DiffLine {
+            old_line: None,
+            new_line: Some(i),
+            kind: tools::DiffLineKind::Insert,
+            text: format!("long_diff_{i}"),
+        }));
+    }
+    let mut v = TuiView::headless_for_test(100, 30);
+    v.set_permission_preview("search_replace", &preview);
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "old_value"));
+    for _ in 0..10 {
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+    }
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "old_value"));
+    assert!(
+        !v.follow,
+        "Edit permission must allow inspecting scrollback"
+    );
+    v.permission_resolved(false);
+    assert!(v.transcript.entries().iter().any(|entry| matches!(
+        entry,
+        TranscriptEntry::Tool {
+            status: ToolStatus::Failed,
+            collapsed: false,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn permission_transcript_viewport_shrinks_only_for_edit_preview() {
+    let mut bash = TuiView::headless_for_test(100, 30);
+    bash.set_permission_ask(Some(("bash", "echo hi")));
+    bash.draw().unwrap();
+    let bash_card = bash.geometry.card_layout.as_ref().unwrap().outer;
+    assert!(
+        bash_card.y >= bash.geometry.transcript_area.y
+            && bash_card.bottom() <= bash.geometry.transcript_area.bottom(),
+        "bash permission overlays the transcript"
+    );
+
+    let mut plain = TuiView::headless_for_test(100, 30);
+    plain.set_permission_ask(Some(("search_replace", "src/main.rs")));
+    plain.draw().unwrap();
+    let plain_card = plain.geometry.card_layout.as_ref().unwrap().outer;
+    assert!(
+        plain_card.y >= plain.geometry.transcript_area.y
+            && plain_card.bottom() <= plain.geometry.transcript_area.bottom(),
+        "search_replace without edit_preview must overlay, not shrink the transcript\n{}",
+        plain.test_backend()
+    );
+
+    let preview = tools::PermissionPreview {
+        call_id: "edit-ui".into(),
+        summary: "src/main.rs".into(),
+        display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+            path: "src/main.rs".into(),
+            kind: tools::EditKind::Update,
+            additions: 1,
+            deletions: 1,
+            line_count: None,
+            preview: None,
+            hunks: vec![tools::DiffHunk {
+                header: "@@ -1 +1 @@".into(),
+                lines: vec![tools::DiffLine {
+                    old_line: None,
+                    new_line: Some(1),
+                    kind: tools::DiffLineKind::Insert,
+                    text: "new_value".into(),
+                }],
+            }],
+        })),
+    };
+    let mut edit = TuiView::headless_for_test(100, 30);
+    edit.set_permission_preview("search_replace", &preview);
+    edit.draw().unwrap();
+    let card = edit.geometry.card_layout.as_ref().unwrap().outer;
+    assert_eq!(
+        edit.geometry.transcript_area.bottom(),
+        card.y,
+        "edit preview must leave the pending diff in an uncovered transcript viewport"
+    );
+}
+
+#[test]
+fn permission_collapsed_bash_keeps_command_when_description_is_long() {
+    let mut v = TuiView::headless_for_test(80, 32);
+    v.set_permission_preview(
+        "bash",
+        &tools::PermissionPreview {
+            call_id: "bash-1".into(),
+            summary: (0..8)
+                .map(|i| format!("desc-line-{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            display: Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+                command: "unique-approved-command".into(),
+                task_id: None,
+            })),
+        },
+    );
+    v.draw().unwrap();
+    let body = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("permission card")
+        .body;
+    let in_card_body = |v: &TuiView, needle: &str| {
+        (body.y..body.y.saturating_add(body.height)).any(|y| buffer_row(v, y).contains(needle))
+    };
+    assert!(
+        in_card_body(&v, "unique-approved-command"),
+        "collapsed bash must keep the command being approved\n{}",
+        v.test_backend()
+    );
+    assert!(buffer_has(&v, "Ctrl-F"));
+}
+
+#[test]
+fn permission_edit_preview_jk_scroll_transcript_not_options() {
+    let mut preview = tools::PermissionPreview {
+        call_id: "edit-ui".into(),
+        summary: "src/main.rs".into(),
+        display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+            path: "src/main.rs".into(),
+            kind: tools::EditKind::Update,
+            additions: 1,
+            deletions: 1,
+            line_count: None,
+            preview: None,
+            hunks: vec![tools::DiffHunk {
+                header: "@@ -1 +1 @@".into(),
+                lines: vec![
+                    tools::DiffLine {
+                        old_line: Some(1),
+                        new_line: None,
+                        kind: tools::DiffLineKind::Delete,
+                        text: "old_value".into(),
+                    },
+                    tools::DiffLine {
+                        old_line: None,
+                        new_line: Some(1),
+                        kind: tools::DiffLineKind::Insert,
+                        text: "new_value".into(),
+                    },
+                ],
+            }],
+        })),
+    };
+    if let Some(tools::ToolDisplayData::Edit(edit)) = &mut preview.display {
+        edit.hunks[0].lines.extend((2..60).map(|i| tools::DiffLine {
+            old_line: None,
+            new_line: Some(i),
+            kind: tools::DiffLineKind::Insert,
+            text: format!("long_diff_{i}"),
+        }));
+    }
+    let mut v = TuiView::headless_for_test(100, 30);
+    v.set_permission_preview("search_replace", &preview);
+    v.draw().unwrap();
+    for _ in 0..10 {
+        v.handle_crossterm(key_code(KeyCode::PageUp));
+    }
+    v.draw().unwrap();
+    let scroll_before = v.scroll;
+    let page = v.page.max(1) as usize;
+    assert!(
+        page > 1,
+        "edit preview transcript page must be large enough to distinguish line vs page scroll"
+    );
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
+    assert!(v.handle_crossterm(key('j')).is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
+    assert_eq!(
+        v.scroll,
+        scroll_before + 1,
+        "j must scroll the pending diff by one line, not a full page ({page})"
+    );
+    let scroll_after_j = v.scroll;
+    assert!(v.handle_crossterm(key('k')).is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
+    assert_eq!(v.scroll, scroll_before);
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
+    assert_eq!(v.scroll, scroll_after_j);
+    assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+    assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(0));
+    assert_eq!(
+        v.scroll,
+        scroll_after_j + page,
+        "PageDown must keep paging the transcript"
+    );
+}
+
+#[test]
+fn page_up_scrolls_during_permission_overlay() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    for i in 0..40 {
+        v.echo_user(&format!("line {i}"));
+    }
+    let _ = v.draw();
+    assert!(v.follow);
+    let summary = (0..20)
+        .map(|i| format!("perm-body-{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    v.set_permission_ask(Some(("search_replace", &summary)));
+    let _ = v.draw();
+    assert_eq!(
+        v.permission.as_ref().map(|state| state.body_scroll),
+        Some(0)
+    );
+    assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+    assert!(
+        v.follow,
+        "permission card page keys must not hit the transcript"
+    );
+    let scrolled = v.permission.as_ref().map(|state| state.body_scroll);
+    assert!(
+        scrolled.unwrap_or(0) > 0,
+        "PageDown should scroll card body"
+    );
+    assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+    assert!(v.follow);
+    assert_eq!(
+        v.permission.as_ref().map(|state| state.body_scroll),
+        Some(0)
+    );
+    assert!(matches!(
+        v.handle_crossterm(key('y')),
+        Some(InputEvent::Line(s)) if s == "y"
+    ));
+}
+
+#[test]
+fn paste_ignored_during_permission_overlay() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(v
+        .handle_crossterm(Event::Paste("should not land\n".into()))
+        .is_none());
+    assert!(v.input_is_empty());
+}
+
+#[test]
+fn ctrl_r_opens_resume_unless_permission_is_open() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    assert!(matches!(
+        v.handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        Some(InputEvent::Line(s)) if s == "/resume"
+    ));
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('r'), KeyModifiers::CONTROL))
+        .is_none());
+}
+
+#[test]
+fn permission_ctrl_f_still_toggles_expansion() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(!v.permission.as_ref().unwrap().expanded);
+    v.handle_crossterm(key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL));
+    assert!(v.permission.as_ref().unwrap().expanded);
+}
+
+#[test]
+fn permission_ctrl_a_does_not_submit_accept() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('a'), KeyModifiers::CONTROL))
+        .is_none());
+    assert!(v.permission.is_some());
+}
+
+#[test]
+fn permission_ctrl_enter_does_not_confirm() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(
+        v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL))
+            .is_none(),
+        "permission Ctrl+Enter must be a noop, not confirm"
+    );
+    assert!(v.permission.is_some());
+}
+
+#[test]
+fn permission_hides_skills_modal() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    assert_eq!(
+        v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+            items: vec![SkillsOverlayItem::Skill {
+                skill: overlay_skill(true, true),
+                group: SkillModalGroup::Project,
+            }]
+        })),
+        OverlayAck::Hosted
+    );
+    v.set_permission_ask(Some(("bash", "echo")));
+    let _ = v.draw();
+    assert!(v.overlay_open(OverlayKind::Skills));
+    assert!(v.overlays.modal_chrome.popup_area.is_none());
+    assert!(buffer_has(&v, "Run"), "{}", v.test_backend());
+}
+
+#[test]
+fn set_permission_preview_closes_copy_overlay() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Copy {
+        items: vec!["hello from assistant".into()],
+    }));
+    assert!(v.overlays.copy.is_some());
+    v.set_permission_preview("search_replace", &edit_permission_preview("src/main.rs"));
+    assert!(
+        v.overlays.copy.is_none(),
+        "edit-permission preview must close the copy overlay"
+    );
+}
+
+#[test]
+fn set_permission_preview_closes_status_overlay() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Status {
+        lines: sample_status_lines(),
+    }));
+    assert!(v.overlays.status.is_some());
+    v.set_permission_preview("search_replace", &edit_permission_preview("src/main.rs"));
+    assert!(
+        v.overlays.status.is_none(),
+        "edit-permission preview must close the status overlay"
+    );
+}
+
+#[test]
+fn set_permission_ask_closes_status_overlay() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Status {
+        lines: sample_status_lines(),
+    }));
+    assert!(v.overlays.status.is_some());
+    v.set_permission_ask(Some(("bash", "echo hi")));
+    assert!(
+        v.overlays.status.is_none(),
+        "permission ask must close the status overlay"
+    );
+}
+
+#[test]
+fn set_permission_preview_closes_model_overlay() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Model {
+        current: sample_model_overlay().current,
+        entries: sample_model_overlay().entries,
+    }));
+    assert!(v.overlays.model.is_some());
+    v.set_permission_preview("search_replace", &edit_permission_preview("src/main.rs"));
+    assert!(
+        v.overlays.model.is_none(),
+        "edit-permission preview must close the model overlay"
+    );
+}
+
+#[test]
+fn set_permission_ask_closes_model_overlay() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Model {
+        current: sample_model_overlay().current,
+        entries: sample_model_overlay().entries,
+    }));
+    assert!(v.overlays.model.is_some());
+    v.set_permission_ask(Some(("bash", "echo hi")));
+    assert!(
+        v.overlays.model.is_none(),
+        "permission ask must close the model overlay"
+    );
+}
+
+#[test]
+fn set_permission_preview_closes_rename_overlay() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Rename {
+        initial: "hello".into(),
+    }));
+    assert!(v.overlays.rename.is_some());
+    v.set_permission_preview("search_replace", &edit_permission_preview("src/main.rs"));
+    assert!(
+        v.overlays.rename.is_none(),
+        "edit-permission preview must close the rename overlay"
+    );
+}
+
+#[test]
+fn set_permission_ask_closes_rename_overlay() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Rename {
+        initial: "hello".into(),
+    }));
+    assert!(v.overlays.rename.is_some());
+    v.set_permission_ask(Some(("bash", "echo hi")));
+    assert!(
+        v.overlays.rename.is_none(),
+        "permission ask must close the rename overlay"
+    );
+}
+
+#[test]
+fn permission_blocks_auto_show_then_restore_on_resolve() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_permission_ask(Some(("bash", "echo hi")));
+    seed_two_queued(&mut v);
+    assert!(
+        v.overlays.queue.is_none(),
+        "permission occupies the card slot and must block auto-show"
+    );
+    assert_eq!(v.overlays.queue_prev_len, 2);
+    v.permission_resolved(false);
+    let pane = v.overlays.queue.as_ref().expect("restore after permission");
+    assert!(!pane.focused);
+    assert_eq!(pane.selected, 1);
+    assert!(v.overlays.queue_painted());
+}
+
+#[test]
+fn permission_wait_freezes_braille_but_keeps_diamond_pulse() {
+    let mut v = TuiView::headless_for_test(80, 12);
+    let now = Instant::now();
+    v.tick(now);
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        summary: "cargo test".into(),
+        display: None,
+    });
+    v.tick(now + TOOL_ANIMATION_INTERVAL);
+    v.set_permission_ask(Some(("bash", "cargo test")));
+    v.tick(now + TOOL_ANIMATION_INTERVAL);
+    let tool_tick = v.animation_tick;
+    let (status_y, status) = row_above_input(&v);
+    let diamond_color = v.test_backend().buffer()[(content_x(&v), status_y)].fg;
+    assert!(status.contains("◆ Waiting for approval…"), "{status:?}");
+    assert!(v.needs_frame());
+
+    v.tick(now + TOOL_ANIMATION_INTERVAL + STATUS_ANIMATION_INTERVAL);
+    assert_eq!(
+        v.animation_tick, tool_tick,
+        "Braille tool animation must freeze"
+    );
+    assert_ne!(
+        v.test_backend().buffer()[(content_x(&v), status_y)].fg,
+        diamond_color,
+        "approval diamond should keep pulsing"
+    );
+}
+
+#[test]
+fn terminal_event_clears_permission_status_and_animation() {
+    let mut v = TuiView::headless_for_test(80, 12);
+    let now = Instant::now();
+    v.begin_turn();
+    v.set_permission_ask(Some(("bash", "cargo test")));
+    assert!(v.turn_status.animation_active());
+
+    v.apply_event(&SessionEvent::TurnEnded {
+        prompt_id: "p1".into(),
+        outcome: shell::TurnOutcome::Cancelled,
+    });
+
+    assert!(v.permission.is_none());
+    assert!(v.turn_status.line(now, 80, None).is_none());
+    assert!(!v.turn_status.animation_active());
+}
+
+#[test]
+fn permission_card_overlays_scrollback_without_changing_baseline_geometry() {
+    let now = Instant::now();
+    let mut baseline = TuiView::headless_for_test(80, 24);
+    fill_users(&mut baseline, 40);
+    baseline.set_permission_ask(Some(("bash", "cargo test")));
+    baseline.permission = None;
+    let _ = baseline.draw_at(now);
+    let expected_area = baseline.geometry.transcript_area;
+    let expected_page = baseline.page;
+    let expected_scroll = baseline.scroll;
+    let expected_top = buffer_row(&baseline, expected_area.y);
+
+    let mut overlay = TuiView::headless_for_test(80, 24);
+    fill_users(&mut overlay, 40);
+    overlay.set_permission_ask(Some(("bash", "cargo test")));
+    let _ = overlay.draw_at(now);
+
+    assert_eq!(overlay.geometry.transcript_area, expected_area);
+    assert_eq!(overlay.page, expected_page);
+    assert_eq!(overlay.scroll, expected_scroll);
+    assert_eq!(buffer_row(&overlay, expected_area.y), expected_top);
+    let card = overlay
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("permission card");
+    assert!(
+        card.outer.y >= overlay.geometry.transcript_area.y
+            && card.outer.bottom() <= overlay.geometry.transcript_area.bottom(),
+        "permission card must be painted inside the scrollback surface\n{}",
+        overlay.test_backend()
+    );
+}
+
+#[test]
+fn permission_card_keeps_footer_while_body_scrolls() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let summary = (0..20)
+        .map(|i| format!("perm-body-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    v.set_permission_ask(Some(("bash", &summary)));
+    let _ = v.draw();
+    assert!(buffer_has(&v, "Permission required"));
+    assert!(buffer_has(&v, "Run"));
+    assert!(buffer_has(&v, "Allow"));
+    let body = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("permission card")
+        .body;
+    let in_card_body = |v: &TuiView, body: Rect, needle: &str| {
+        (body.y..body.y.saturating_add(body.height)).any(|y| buffer_row(v, y).contains(needle))
+    };
+    assert!(
+        in_card_body(&v, body, "perm-body-00"),
+        "first summary line starts in the card body\n{}",
+        v.test_backend()
+    );
+    assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+    let _ = v.draw();
+    assert!(
+        v.permission
+            .as_ref()
+            .is_some_and(|state| state.expanded && state.body_scroll == 0),
+        "first PageDown must expand a collapsed bash card without jumping"
+    );
+    let body = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("permission card")
+        .body;
+    assert!(
+        in_card_body(&v, body, "perm-body-00"),
+        "expand-in-place must keep the first command line visible\n{}",
+        v.test_backend()
+    );
+    assert!(
+        in_card_body(&v, body, "perm-body-04"),
+        "newly revealed command lines under the fold must stay on screen\n{}",
+        v.test_backend()
+    );
+    assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+    let _ = v.draw();
+    let body = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("permission card")
+        .body;
+    assert!(
+        buffer_has(&v, "Always allow"),
+        "footer must stay while the body scrolls\n{}",
+        v.test_backend()
+    );
+    assert!(
+        !(body.y..body.y.saturating_add(body.height))
+            .any(|y| buffer_row(&v, y).contains("perm-body-00")),
+        "second PageDown should hide the first summary line\n{}",
+        v.test_backend()
+    );
+    assert!(v
+        .permission
+        .as_ref()
+        .is_some_and(|state| state.body_scroll > 0));
+    assert!(v.follow);
+}
+
+#[test]
+fn off_bottom_permission_audit_sets_cue_without_prior_output() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    let _ = v.draw();
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    assert!(!v.follow);
+    assert!(!v.new_output);
+
+    v.set_permission_ask(Some(("bash", "cargo test")));
+    assert!(
+        v.new_output,
+        "opening a permission audit entry must record unseen output"
+    );
+
+    v.new_output = false;
+    v.seen_revision = v.transcript.content_revision();
+    v.permission_resolved(false);
+    let _ = v.draw();
+    assert!(
+        v.new_output,
+        "denying the permission audit entry must record its status change"
+    );
+    assert!(buffer_has(&v, NEW_MESSAGES_CUE));
+}
+
+#[test]
+fn layout_20x6_permission_slash_and_no_card() {
+    let mut perm = TuiView::headless_for_test(20, 6);
+    perm.set_permission_ask(Some(("bash", "cargo test --workspace")));
+    let _ = perm.draw();
+    assert!(
+        buffer_has(&perm, "Resize"),
+        "tiny permission resize guidance\n{}",
+        perm.test_backend()
+    );
+    assert!(buffer_has(&perm, "Run"));
+    assert!(
+        buffer_has(&perm, "Allow") || buffer_has(&perm, "(●) 1."),
+        "tiny permission actions\n{}",
+        perm.test_backend()
+    );
+    assert!(buffer_has(&perm, "Session"));
+    assert!(buffer_has(&perm, "Always"));
+    assert!(buffer_has(&perm, "Cancel"));
+    assert_eq!(
+        perm.geometry.input_area.height,
+        0,
+        "permission tiny mode hides the input box\n{}",
+        perm.test_backend()
+    );
+    assert!(!buffer_has(&perm, NEW_MESSAGES_CUE));
+    assert!(!buffer_has(&perm, JUMP_TO_BOTTOM_CUE));
+
+    let mut slash = TuiView::headless_for_test(20, 6);
+    slash.handle_crossterm(key('/'));
+    let _ = slash.draw();
+    assert!(
+        buffer_has(&slash, "/help") || buffer_has(&slash, "Commands"),
+        "slash tiny keeps the selected command\n{}",
+        slash.test_backend()
+    );
+    assert_eq!(
+        slash.geometry.input_area.height,
+        3,
+        "slash tiny keeps input\n{}",
+        slash.test_backend()
+    );
+
+    let mut none = TuiView::headless_for_test(20, 6);
+    none.echo_user("hello-transcript");
+    let _ = none.draw();
+    assert!(
+        buffer_has(&none, "hello-transcript"),
+        "no-card 20x6 keeps a transcript row\n{}",
+        none.test_backend()
+    );
+    assert_eq!(
+        none.geometry.input_area.height,
+        3,
+        "no-card 20x6 keeps input\n{}",
+        none.test_backend()
+    );
+}
+
+#[test]
+fn permission_panel_background_stays_distinct_from_user_bar() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("user-bar-probe");
+    v.set_permission_ask(Some(("bash", "echo")));
+    let _ = v.draw();
+    let buf = v.test_backend().buffer();
+    let user_y = find_row(&v, "user-bar-probe").expect("user row");
+    let user_x = content_x(&v).saturating_add(2);
+    assert_eq!(
+        buf[(user_x, user_y)].bg,
+        rgb(USER_BG),
+        "user bar uses the lifted fill\n{}",
+        v.test_backend()
+    );
+    let card = v.geometry.card_layout.as_ref().expect("permission card");
+    let panel = Color::Rgb(0x1B, 0x1F, 0x27);
+    assert_eq!(
+        buf[(card.header.x, card.header.y)].bg,
+        panel,
+        "permission panel keeps the original fill\n{}",
+        v.test_backend()
+    );
+    assert_ne!(
+        buf[(card.header.x, card.header.y)].bg,
+        rgb(USER_BG),
+        "lifting USER_BG must not brighten the permission card"
+    );
+}
+
+#[test]
+fn ux_fix_permission_requires_visible_context() {
+    for h in 1..=6 {
+        let mut v = TuiView::headless_for_test(40, h);
+        v.set_permission_ask(Some(("bash", "critical command context")));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Resize"));
+        for c in ['y', 'a', 'w', '1', '2', '3'] {
+            assert!(v.handle_crossterm(key(c)).is_none());
+        }
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(permission_overlay::submit_index(&mut v, 0).is_none());
+        assert!(
+            matches!(v.handle_crossterm(key_code(KeyCode::Esc)),Some(InputEvent::Line(ref s)) if s=="n")
+        );
+        v.test_backend_mut().resize(80, 24);
+        v.handle_crossterm(Event::Resize(80, 24));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "critical command context"));
+        assert!(matches!(v.handle_crossterm(key_enter()),Some(InputEvent::Line(ref s)) if s=="y"));
+    }
+}
+#[test]
+fn paint_toast_permission_off_uses_branch() {
+    let line = paint_toast("\u{2713} Always-approve: off", ToastKind::Info);
+    assert_eq!(line.spans.len(), 1);
+    assert_fg_only(&line.spans[0], BRANCH);
+}
+
+#[test]
+fn ux_fix_footer_preserves_approval_mode() {
+    let mut v = TuiView::headless_for_test(40, 24);
+    v.set_model(&"model-name-".repeat(8));
+    v.set_permission_mode(true, false);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "always-approve"));
+    v.set_permission_mode(false, true);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "accept-edits"));
+}
+
+#[test]
+fn footer_paints_permission_mode_colors() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_model("instruct_model");
+
+    v.set_permission_mode(true, false);
+    v.draw().unwrap();
+    let y = find_row(&v, "always-approve").expect("always-approve footer");
+    assert_eq!(fg_of_text(&v, y, "always-approve"), rgb(FAILED));
+    assert_eq!(fg_of_text(&v, y, "instruct_model"), rgb(DIM));
+
+    v.set_permission_mode(false, true);
+    v.draw().unwrap();
+    let y = find_row(&v, "accept-edits").expect("accept-edits footer");
+    assert_eq!(fg_of_text(&v, y, "accept-edits"), rgb(WRITING));
+    assert_eq!(fg_of_text(&v, y, "instruct_model"), rgb(DIM));
+
+    v.set_permission_mode(false, false);
+    v.draw().unwrap();
+    let y = find_row(&v, "instruct_model · default").expect("default footer");
+    assert_eq!(fg_of_text(&v, y, "default"), rgb(DIM));
+    assert_eq!(fg_of_text(&v, y, "instruct_model"), rgb(DIM));
+}
+
+#[test]
+fn shift_tab_emits_cycle_permission_for_all_encodings() {
+    let encodings = [
+        key_code(KeyCode::BackTab),
+        key_mod(KeyCode::BackTab, KeyModifiers::SHIFT),
+        key_mod(KeyCode::Tab, KeyModifiers::SHIFT),
+    ];
+    for event in encodings {
+        let mut v = TuiView::headless_for_test(80, 12);
+        assert!(
+            matches!(
+                v.handle_crossterm(event.clone()),
+                Some(InputEvent::CyclePermission)
+            ),
+            "Shift+Tab ({event:?}) must cycle permission mode"
+        );
+        assert_eq!(v.focus, Focus::Input);
+        assert!(
+            v.handle_crossterm(key_code(KeyCode::Tab)).is_none(),
+            "plain Tab must still enter scrollback"
+        );
+        assert_eq!(v.focus, Focus::Scrollback);
+        assert!(
+            matches!(v.handle_crossterm(event), Some(InputEvent::CyclePermission)),
+            "Shift+Tab from scrollback must still cycle"
+        );
+    }
+}

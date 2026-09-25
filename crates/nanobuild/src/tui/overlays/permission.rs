@@ -221,7 +221,7 @@ pub(crate) fn update_text_selection(view: &mut TuiView, column: u16, row: u16) {
 
 pub(crate) fn selectable_lines(view: &TuiView) -> Option<(Rect, Vec<Option<SelectableLine>>)> {
     let state = view.permission.as_ref()?;
-    let layout = view.card_layout.as_ref()?;
+    let layout = view.geometry.card_layout.as_ref()?;
     if layout.outer.width == 0 || layout.outer.height == 0 {
         return None;
     }
@@ -330,7 +330,7 @@ pub(crate) fn handle_hover(view: &mut TuiView, col: u16, row: u16) {
         return;
     }
     let pos = Position::new(col, row);
-    let hovered = view.card_layout.as_ref().and_then(|layout| {
+    let hovered = view.geometry.card_layout.as_ref().and_then(|layout| {
         layout
             .row_hits
             .iter()
@@ -345,7 +345,7 @@ pub(crate) fn handle_hover(view: &mut TuiView, col: u16, row: u16) {
 }
 
 pub(crate) fn handle_click(view: &mut TuiView, pos: Position) -> Option<InputEvent> {
-    let idx = view.card_layout.as_ref().and_then(|layout| {
+    let idx = view.geometry.card_layout.as_ref().and_then(|layout| {
         layout
             .row_hits
             .iter()
@@ -366,7 +366,7 @@ pub(crate) fn handle_click(view: &mut TuiView, pos: Position) -> Option<InputEve
 
 pub(crate) fn handle_release(view: &mut TuiView, pos: Position) -> Option<InputEvent> {
     let pressed = view.permission_press.take()?;
-    let idx = view.card_layout.as_ref().and_then(|layout| {
+    let idx = view.geometry.card_layout.as_ref().and_then(|layout| {
         layout
             .row_hits
             .iter()
@@ -401,12 +401,14 @@ pub(crate) fn scroll(view: &mut TuiView, delta: i32) {
         return;
     };
     let visible = view
+        .geometry
         .card_layout
         .as_ref()
         .map(|layout| layout.body.height as usize)
         .unwrap_or(1)
         .max(1);
     let inner = view
+        .geometry
         .card_layout
         .as_ref()
         .map(|layout| layout.body.width as usize)
@@ -457,7 +459,8 @@ pub(crate) fn body_rows(state: &PermissionCardState, width: usize) -> Vec<Line<'
 }
 
 fn page(view: &TuiView) -> usize {
-    view.card_layout
+    view.geometry
+        .card_layout
         .as_ref()
         .map(|layout| (layout.body.height as usize).max(1))
         .unwrap_or(1)

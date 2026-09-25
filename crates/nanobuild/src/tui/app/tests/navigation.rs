@@ -1,0 +1,1588 @@
+use super::*;
+
+#[test]
+fn scrollback_navigation_skips_members_hidden_inside_read_group() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    finish_view_tool(&mut v, "r1", "read_file", "src/app.rs");
+    finish_view_tool(&mut v, "r2", "read_file", "src/render.rs");
+    finish_view_tool(&mut v, "b1", "bash", "cargo test");
+    v.sync_scrollback();
+    let read_group = v.transcript.entries()[0].id();
+    let bash = v.transcript.entries()[2].id();
+    v.focus = Focus::Scrollback;
+    v.selection = Some(InteractionTarget::GroupHeader(read_group));
+
+    v.move_selection(1);
+
+    assert_eq!(v.selection, Some(InteractionTarget::Member(bash)));
+}
+
+#[test]
+fn page_up_and_mouse_scroll_return_none() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    for i in 0..40 {
+        v.echo_user(&format!("line {i}"));
+    }
+    let _ = v.draw();
+    assert!(v.follow);
+    assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+    assert!(!v.follow);
+    assert!(v
+        .handle_crossterm(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        }))
+        .is_none());
+}
+
+#[test]
+fn long_search_title_fits_complete_tui_transcript_width() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "grep".into(),
+            summary: r#""fn span_style|fn code_style|fn link_style|SpanRole::" in crates/nanobuild/src/tui/markdown.rs"#.into(),
+            display: None,
+        });
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "c1".into(),
+        name: "grep".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: "19 matches".into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: None,
+    });
+
+    v.draw().expect("draw long search title");
+
+    let row = find_row(&v, "Search").expect("search header");
+    let header = buffer_row(&v, row);
+    assert!(
+        header.contains('…'),
+        "pattern was not compacted: {header:?}"
+    );
+    assert!(
+        header.contains("crates/nanobuild/src/tui/markdown.rs"),
+        "search location was clipped: {header:?}"
+    );
+    assert!(
+        header.trim_end().ends_with("(19 matches)"),
+        "match count was clipped: {header:?}"
+    );
+    let next = buffer_row(&v, row.saturating_add(1));
+    assert!(
+        !next.contains("matches)"),
+        "search header wrapped into a second row: {next:?}"
+    );
+}
+
+#[test]
+fn status_is_separated_from_transcript_by_a_blank_row() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    v.begin_turn();
+    let now = Instant::now();
+    let _ = v.draw_at(now);
+    let (status_y, status) = row_above_input(&v);
+    assert!(
+        status.contains("Waiting for response…"),
+        "missing status above input: {status:?}\n{}",
+        v.test_backend()
+    );
+    assert!(status_y >= 2, "status row too close to the top: {status_y}");
+    let gap = buffer_row(&v, status_y - 1);
+    assert!(
+        gap.trim().is_empty(),
+        "expected a blank row between transcript and status\n{}",
+        v.test_backend()
+    );
+    assert!(
+        buffer_row(&v, status_y - 2).contains("line "),
+        "history should sit just above the blank row\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn skill_expanded_header_stays_bright_when_unselected() {
+    let header = Some(HeaderPresentation {
+        expanded: true,
+        group: false,
+        status_diamond: false,
+        keep_expanded_bright: true,
+    });
+    let name = SpanStyle {
+        role: SpanRole::ToolPath,
+        ..SpanStyle::default()
+    };
+    let verb = SpanStyle {
+        role: SpanRole::Plain,
+        bold: true,
+        ..SpanStyle::default()
+    };
+    assert_eq!(
+        compose_style(LineStyle::ToolHeader(ToolStatus::Ok), &name, header, false).fg,
+        Some(rgb(TOOL_PATH)),
+        "expanded skill name stays path-colored when unselected"
+    );
+    let verb_style = compose_style(LineStyle::ToolHeader(ToolStatus::Ok), &verb, header, false);
+    assert_eq!(verb_style.fg, Some(rgb(FG)));
+    assert!(verb_style.add_modifier.contains(Modifier::BOLD));
+    let collapsed = Some(HeaderPresentation {
+        expanded: false,
+        group: false,
+        status_diamond: false,
+        keep_expanded_bright: true,
+    });
+    assert_eq!(
+        compose_style(
+            LineStyle::ToolHeader(ToolStatus::Ok),
+            &name,
+            collapsed,
+            false
+        )
+        .fg,
+        Some(rgb(MUTED)),
+        "collapsed unselected skill stays muted"
+    );
+    let collapsed_verb = compose_style(
+        LineStyle::ToolHeader(ToolStatus::Ok),
+        &verb,
+        collapsed,
+        false,
+    );
+    assert_eq!(collapsed_verb.fg, Some(rgb(MUTED)));
+    assert!(collapsed_verb.add_modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn readonly_diamond_stays_dim_when_unselected() {
+    let header = Some(HeaderPresentation {
+        expanded: false,
+        group: false,
+        status_diamond: false,
+        keep_expanded_bright: false,
+    });
+    let indicator = SpanStyle {
+        role: SpanRole::ToolIndicator,
+        ..SpanStyle::default()
+    };
+    assert_eq!(
+        compose_style(
+            LineStyle::ToolHeader(ToolStatus::Ok),
+            &indicator,
+            header,
+            false
+        )
+        .fg,
+        Some(rgb(MUTED))
+    );
+}
+
+#[test]
+fn notice_event_toasts_instead_of_transcript() {
+    let mut v = TuiView::headless_for_test(80, 12);
+    v.apply_event(&SessionEvent::Notice {
+        text: "skipped binary: bin.dat".into(),
+    });
+    v.tick(Instant::now());
+    assert!(
+        buffer_has(&v, "skipped binary: bin.dat"),
+        "Notice must toast for 2s\n{}",
+        v.test_backend()
+    );
+    assert!(
+        !v.transcript.entries().iter().any(|entry| {
+            matches!(
+                entry,
+                TranscriptEntry::System { text, .. } if text.contains("skipped binary")
+            )
+        }),
+        "Notice must not enter the transcript"
+    );
+
+    let mut err = TuiView::headless_for_test(80, 12);
+    err.apply_event(&SessionEvent::Error {
+        message: "boom".into(),
+    });
+    err.tick(Instant::now());
+    assert!(
+        err.transcript.entries().iter().any(|entry| {
+            matches!(
+                entry,
+                TranscriptEntry::System {
+                    text,
+                    kind: SystemKind::Error,
+                    ..
+                } if text == "boom"
+            )
+        }),
+        "Error still goes to transcript"
+    );
+    assert!(
+        err.toast.is_none(),
+        "Error must not toast: {:?}",
+        err.toast.as_ref().map(|toast| toast.text.as_str())
+    );
+}
+
+#[test]
+fn off_bottom_delta_sets_cue_resize_and_fold_do_not() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::ReasoningDelta {
+        text: "ponder".into(),
+    });
+    fill_users(&mut v, 40);
+    let _ = v.draw();
+    assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+    assert!(!v.follow);
+    let thought = v.transcript.interactive_ids()[0];
+    let rev = v.transcript.content_revision();
+    let _ = v.draw();
+    assert!(
+        buffer_has(&v, JUMP_TO_BOTTOM_CUE),
+        "leaving the bottom without new output still offers jump\n{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
+    assert_cue_centered(&v, JUMP_TO_BOTTOM_CUE);
+
+    let _ = v.terminal.resize(Rect::new(0, 0, 60, 20));
+    assert!(v.handle_crossterm(Event::Resize(60, 20)).is_none());
+    let _ = v.draw();
+    assert!(!v.new_output, "resize must not set the new-output cue");
+    assert!(buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+    assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
+    assert_eq!(v.transcript.content_revision(), rev);
+
+    v.transcript.toggle_collapsed(thought);
+    let _ = v.draw();
+    assert!(!v.new_output, "fold must not set the new-output cue");
+    assert!(buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+    assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
+    assert_eq!(v.transcript.content_revision(), rev);
+
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "fresh assistant".into(),
+    });
+    let _ = v.draw();
+    assert!(v.new_output);
+    assert!(
+        buffer_has(&v, NEW_MESSAGES_CUE),
+        "assistant delta while off-bottom must show new-messages cue\n{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+    assert_cue_centered(&v, NEW_MESSAGES_CUE);
+
+    v.apply_event(&SessionEvent::ReasoningDelta {
+        text: "more thought".into(),
+    });
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        summary: "ls".into(),
+        display: None,
+    });
+    v.apply_event(&SessionEvent::ToolOutputDelta {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        text: "out\n".into(),
+    });
+    let _ = v.draw();
+    assert!(v.new_output);
+    assert!(buffer_has(&v, NEW_MESSAGES_CUE));
+    assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+}
+
+#[test]
+fn clicking_follow_cue_returns_to_bottom() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    let _ = v.draw();
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    let _ = v.draw();
+    assert!(!v.follow);
+    let jump_y = find_row(&v, JUMP_TO_BOTTOM_CUE).expect("jump cue");
+    v.handle_crossterm(mouse_down(content_x(&v), jump_y));
+    let _ = v.draw();
+    assert!(v.follow, "clicking the cue row must follow the bottom");
+    assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+    assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
+
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "fresh".into(),
+    });
+    let _ = v.draw();
+    assert!(v.new_output);
+    let msg_y = find_row(&v, NEW_MESSAGES_CUE).expect("new-messages cue");
+    v.handle_crossterm(mouse_down(
+        v.geometry.cue_area.right().saturating_sub(1),
+        msg_y,
+    ));
+    let _ = v.draw();
+    assert!(v.follow);
+    assert!(!v.new_output);
+    assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
+    assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+}
+
+#[test]
+fn scroll_up_with_short_content_does_not_show_jump_cue() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("short prompt");
+    let _ = v.draw();
+    assert!(v.follow);
+    assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    let _ = v.draw();
+    assert!(v.follow, "page up on short content must not leave bottom");
+    assert!(
+        !buffer_has(&v, JUMP_TO_BOTTOM_CUE),
+        "short content must not display jump cue\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn help_right_expands_the_focused_shortcut() {
+    let mut v = TuiView::headless_for_test(100, 40);
+    assert_eq!(
+        v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+            session_id: "sess-1".into(),
+        })),
+        OverlayAck::Hosted
+    );
+    let _ = v.draw();
+    assert!(
+        !popup_has(&v, "arms rewind"),
+        "collapsed help keeps the tail hidden\n{}",
+        v.test_backend()
+    );
+    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    let _ = v.draw();
+    assert!(
+        popup_has(&v, "arms rewind"),
+        "right arrow must expand the focused shortcut\n{}",
+        v.test_backend()
+    );
+    assert!(v.overlays.modal_list.expanded.contains("Esc"));
+    v.handle_crossterm(key_code(KeyCode::Left));
+    let _ = v.draw();
+    assert!(!popup_has(&v, "arms rewind"));
+}
+
+#[test]
+fn selected_user_draws_box_in_insets() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
+    v.echo_user("hello-gutter");
+    v.draw().expect("draw");
+    let user_y = find_row(&v, "hello-gutter").expect("user");
+    assert_eq!(cell_symbol(&v, 0, user_y), " ");
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().expect("selected");
+    assert_eq!(v.focus, Focus::Scrollback);
+    let user_y = find_row(&v, "hello-gutter").expect("user");
+    let right = box_right_x(&v);
+    assert_eq!(cell_symbol(&v, 0, user_y), "│");
+    assert_eq!(cell_symbol(&v, right, user_y), "│");
+    assert_eq!(cell_symbol(&v, 1, user_y), " ");
+    assert_eq!(cell_symbol(&v, 2, user_y), "›");
+    assert_eq!(cell_symbol(&v, 4, user_y), "h");
+    let buf = v.test_backend().buffer();
+    assert_eq!(buf[(0, user_y)].fg, rgb(FRAME));
+    assert_eq!(buf[(right, user_y)].fg, rgb(FRAME));
+    assert_eq!(buf[(2, user_y)].bg, rgb(USER_BG));
+    assert_ne!(buf[(0, user_y)].bg, rgb(USER_BG));
+    assert_ne!(buf[(right, user_y)].bg, rgb(USER_BG));
+    assert!(
+        user_y > 0,
+        "first user must have a row above for Grok corners"
+    );
+    assert_eq!(cell_symbol(&v, 0, user_y - 1), "┌");
+    assert_eq!(cell_symbol(&v, right, user_y - 1), "┐");
+    assert!(
+        buffer_row(&v, header_y(&v)).contains("nanobuild-mvp"),
+        "header stays on its own row\n{}",
+        v.test_backend()
+    );
+    assert_ne!(
+        cell_symbol(&v, 0, header_y(&v)),
+        "┌",
+        "selection box must not wrap the branch/cwd header\n{}",
+        v.test_backend()
+    );
+    assert!(
+        user_y > header_y(&v) + 1,
+        "one blank row between header and first query\n{}",
+        v.test_backend()
+    );
+    let below = user_y + 1;
+    assert_eq!(cell_symbol(&v, 0, below), "└");
+    assert_eq!(cell_symbol(&v, right, below), "┘");
+    assert_no_dashed_box(&v);
+}
+
+#[test]
+fn short_selected_user_does_not_box_header() {
+    let mut v = TuiView::headless_for_test(20, 12);
+    v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
+    v.echo_user("short-user");
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().expect("draw");
+    let user_y = find_row(&v, "short-user").expect("user");
+    let header = header_y(&v);
+    assert!(
+        user_y > header + 1,
+        "short terminals still gap header from the first query\n{}",
+        v.test_backend()
+    );
+    assert_ne!(cell_symbol(&v, 0, header), "┌");
+    assert_eq!(cell_symbol(&v, 0, user_y - 1), "┌");
+    assert_eq!(cell_symbol(&v, 0, user_y), "│");
+    assert!(buffer_row(&v, header).contains("nanobuild-mvp"));
+}
+
+#[test]
+fn narrow_selected_user_box_sits_in_one_col_gutter() {
+    let mut v = TuiView::headless_for_test(20, 16);
+    v.echo_user("hello-gutter");
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().expect("draw");
+    let user_y = find_row(&v, "hello-gutter").expect("user");
+    assert_eq!(cell_symbol(&v, 0, user_y), "│");
+    assert_eq!(cell_symbol(&v, 19, user_y), "│");
+    assert_eq!(cell_symbol(&v, 1, user_y), "›");
+    assert!(user_y > 0);
+    assert_eq!(cell_symbol(&v, 0, user_y - 1), "┌");
+    assert_eq!(cell_symbol(&v, 19, user_y - 1), "┐");
+}
+
+#[test]
+fn selected_assistant_draws_box_with_gap_corners() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("prompt-one");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "unique-assistant-reply".into(),
+    });
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().expect("draw");
+    let y = find_row(&v, "unique-assistant-reply").expect("assistant");
+    let right = box_right_x(&v);
+    assert_eq!(cell_symbol(&v, 0, y), "│");
+    assert_eq!(cell_symbol(&v, right, y), "│");
+    assert_eq!(cell_symbol(&v, 0, y - 1), "┌");
+    assert_eq!(cell_symbol(&v, right, y - 1), "┐");
+    let below = y + 1;
+    if below < v.geometry.transcript_area.bottom() {
+        assert_eq!(cell_symbol(&v, 0, below), "└");
+        assert_eq!(cell_symbol(&v, right, below), "┘");
+    }
+    let buf = v.test_backend().buffer();
+    assert!(
+        (0..buf.area().width).all(|x| buf[(x, y)].bg != rgb(SELECT_BG)),
+        "assistant must not use SELECT_BG\n{}",
+        v.test_backend()
+    );
+    assert_no_dashed_box(&v);
+}
+
+#[test]
+fn selected_user_box_stays_solid_when_head_scrolled_off() {
+    let mut v = TuiView::headless_for_test(80, 12);
+    v.echo_user(&format!("unique-user-head {}", "word ".repeat(200)));
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    // Tab 的 reveal 会把长 User 的首行拉回视口；再 End 才能测到顶裁切。
+    v.handle_crossterm(key_code(KeyCode::End));
+    v.draw().expect("draw");
+    assert!(
+        find_row(&v, "unique-user-head").is_none(),
+        "head must be scrolled off under follow\n{}",
+        v.test_backend()
+    );
+    let y = (v.geometry.transcript_area.y..v.geometry.transcript_area.bottom())
+        .find(|&row| buffer_row(&v, row).contains("word"))
+        .expect("visible wrap line");
+    let right = box_right_x(&v);
+    assert_eq!(cell_symbol(&v, 0, y), "│");
+    assert_eq!(cell_symbol(&v, right, y), "│");
+    assert_ne!(cell_symbol(&v, 0, y), "┌");
+    assert_no_dashed_box(&v);
+}
+
+#[test]
+fn selected_last_user_flush_with_viewport_bottom_closes_box() {
+    let mut v = TuiView::headless_for_test(80, 12);
+    for i in 0..20 {
+        v.echo_user(&format!("pad-user-{i}"));
+    }
+    v.echo_user("unique-last-user");
+    v.draw().expect("layout");
+    let last = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::User { text, .. } if text == "unique-last-user"),
+    );
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().expect("selected");
+    let page = v.geometry.transcript_area.height as usize;
+    let (start, len) = v.scrollback.entry_span(last).expect("last user span");
+    let last_body = start + len - 1;
+    v.follow = false;
+    v.scroll = last_body.saturating_add(1).saturating_sub(page);
+    v.anchor = v.scrollback.anchor_at(v.scroll);
+    v.draw().expect("flush");
+    let y = find_row(&v, "unique-last-user").expect("last user visible");
+    assert_eq!(
+        y,
+        v.geometry.transcript_area.bottom() - 1,
+        "last body must sit on the last transcript row\n{}",
+        v.test_backend()
+    );
+    let right = box_right_x(&v);
+    assert_eq!(cell_symbol(&v, 0, y), "│");
+    assert_eq!(cell_symbol(&v, right, y), "│");
+    assert_eq!(cell_symbol(&v, 0, y + 1), "└");
+    assert_eq!(cell_symbol(&v, right, y + 1), "┘");
+    assert_no_dashed_box(&v);
+}
+
+#[test]
+fn selected_assistant_after_skill_draws_complete_solid_box() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("请加载 skill");
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "s1".into(),
+        name: "load_skill".into(),
+        summary: "Skill codebase-memory".into(),
+        display: Some(skill_display("")),
+    });
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "s1".into(),
+        name: "load_skill".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: "Skill codebase-memory".into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: Some(skill_display("")),
+    });
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "unique-asst-head\n- unique-bullet-one\n- unique-bullet-two".into(),
+    });
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().expect("draw");
+    let y = find_row(&v, "unique-bullet-two").expect("last bullet");
+    let first = find_row(&v, "unique-asst-head").expect("assistant head");
+    let right = box_right_x(&v);
+    assert_eq!(cell_symbol(&v, 0, first), "│");
+    assert_eq!(cell_symbol(&v, 0, first - 1), "┌");
+    assert_eq!(cell_symbol(&v, right, first - 1), "┐");
+    assert_eq!(cell_symbol(&v, 0, y), "│");
+    assert_eq!(cell_symbol(&v, 0, y + 1), "└");
+    assert_eq!(cell_symbol(&v, right, y + 1), "┘");
+    assert_no_dashed_box(&v);
+    let skill_y = find_row(&v, "Skill").expect("skill tool");
+    assert_eq!(cell_symbol(&v, 0, skill_y), " ");
+}
+
+#[test]
+fn clicking_message_box_gutter_selects_the_message() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("unique-click-user");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "unique-click-assistant".into(),
+    });
+    v.draw().expect("draw");
+    let user = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::User { text, .. } if text == "unique-click-user"),
+    );
+    let asst = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Assistant { .. }));
+    let user_y = find_row(&v, "unique-click-user").expect("user");
+    let asst_y = find_row(&v, "unique-click-assistant").expect("assistant");
+    let right = box_right_x(&v);
+
+    v.handle_crossterm(mouse_down(0, user_y));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+
+    v.handle_crossterm(mouse_down(right, asst_y));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
+
+    v.handle_crossterm(mouse_down(1, user_y));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+
+    v.handle_crossterm(mouse_down(0, user_y.saturating_sub(1)));
+    assert_eq!(
+        v.selection,
+        Some(InteractionTarget::Member(user)),
+        "clicking the top corner selects the user"
+    );
+    v.handle_crossterm(mouse_down(right, user_y + 1));
+    assert_eq!(
+        v.selection,
+        Some(InteractionTarget::Member(user)),
+        "clicking the bottom corner selects the user"
+    );
+
+    v.handle_crossterm(mouse_down(right, asst_y));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
+    v.handle_crossterm(mouse_down(0, user_y.saturating_sub(1)));
+    assert_eq!(
+        v.selection,
+        Some(InteractionTarget::Member(user)),
+        "clicking the first-user top corner selects it even from another message"
+    );
+}
+
+#[test]
+fn clicking_narrow_gutter_selects_the_user() {
+    let mut v = TuiView::headless_for_test(20, 16);
+    v.echo_user("narrow-hit");
+    v.draw().expect("draw");
+    let user = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::User { text, .. } if text == "narrow-hit"),
+    );
+    let y = find_row(&v, "narrow-hit").expect("user");
+    v.handle_crossterm(mouse_down(0, y));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+    v.handle_crossterm(mouse_down(19, y));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+}
+
+#[test]
+fn expanded_skill_title_stays_bright_when_user_is_selected() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_skill_user("p1", "demo-skill", "unique-skill-prompt");
+    v.apply_event(&SessionEvent::SkillInvocationUpdated {
+        prompt_id: "p1".into(),
+        phase: None,
+        outcome: Some(InvocationOutcome::Succeeded),
+        display: Some(protocol::SkillInvocationDisplay {
+            version: 1,
+            name: "demo-skill".into(),
+            source: "project".into(),
+            base_directory: "/repo".into(),
+            original_input: "unique-skill-prompt".into(),
+            args_preview: String::new(),
+            body_preview: "# Demo\nbody".into(),
+            body_truncated: false,
+        }),
+        error: None,
+    });
+    let skill = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::Tool { name, .. } if name == "load_skill"),
+    );
+    v.transcript.set_collapsed(skill, false);
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    v.draw().expect("draw");
+    let user = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::User { text, .. } if text == "unique-skill-prompt"),
+    );
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+    let title_y = find_row(&v, "demo-skill").expect("skill title");
+    assert_eq!(fg_of_text(&v, title_y, "demo-skill"), rgb(TOOL_PATH));
+    assert_eq!(fg_of_text(&v, title_y, "Skill"), rgb(FG));
+}
+
+#[test]
+fn transcript_wraps_to_inset_content_width() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user(&"x".repeat(66));
+    let _ = v.draw();
+    let rows: Vec<u16> = (0..v.test_backend().buffer().area().height)
+        .filter(|&y| buffer_row(&v, y).contains('x'))
+        .collect();
+    assert!(
+        rows.len() >= 2,
+        "66 columns must wrap once timestamps reserve 11 of 76 inset cols\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn keyboard_selection_exits_follow_even_if_target_visible() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    finish_view_tool(&mut v, "t1", "bash", "alpha-cmd");
+    finish_view_tool(&mut v, "t2", "bash", "beta-cmd");
+    let _ = v.draw();
+    assert!(v.follow);
+    let ids = v.transcript.interactive_ids();
+    let alpha = InteractionTarget::Member(ids[ids.len() - 2]);
+    let beta = InteractionTarget::Member(ids[ids.len() - 1]);
+    let page = v.page.max(1) as usize;
+    let follow_off = v.scrollback.follow_offset(page);
+    let in_view = v.scrollback.interactive_in_view(follow_off, page);
+    assert!(
+        in_view.contains(&alpha) && in_view.contains(&beta),
+        "both tool titles must already be visible at the follow viewport"
+    );
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(v.selection, Some(beta));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.selection, Some(alpha));
+    let _ = v.draw();
+    assert!(
+        !v.follow,
+        "selecting a still-visible target must leave follow"
+    );
+    assert!(
+        buffer_has(&v, "alpha-cmd"),
+        "selected title must stay on screen\n{}",
+        v.test_backend()
+    );
+    let scroll_before = v.scroll;
+
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "streamed-output\n".repeat(40),
+    });
+    let _ = v.draw();
+    assert!(
+        !v.follow,
+        "streaming must not resume follow after selection"
+    );
+    assert_eq!(
+        v.scroll, scroll_before,
+        "streaming must not yank the viewport back to the bottom"
+    );
+    assert!(
+        buffer_has(&v, "alpha-cmd"),
+        "selected title must remain visible after streaming\n{}",
+        v.test_backend()
+    );
+    assert!(
+        v.scroll < v.scrollback.follow_offset(v.page.max(1) as usize),
+        "viewport must stay pinned above the new bottom"
+    );
+}
+
+#[test]
+fn collapsing_read_after_title_scrolls_offscreen_does_not_overflow() {
+    let mut v = TuiView::headless_for_test(80, 12);
+    let body = (1..=40)
+        .map(|n| format!("body-line-{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    start_view_read(&mut v, "r1", "src/long.rs", &body);
+    finish_view_read(&mut v, "r1", "src/long.rs", &body);
+    let id = tool_id(&v, "r1");
+    let _ = v.draw();
+
+    v.focus = Focus::Scrollback;
+    v.selection = Some(InteractionTarget::Member(id));
+    v.handle_scrollback_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert!(matches!(
+        v.transcript.entry(id),
+        Some(TranscriptEntry::Tool {
+            collapsed: false,
+            ..
+        })
+    ));
+
+    v.sync_scrollback();
+    let (start, _) = v
+        .scrollback
+        .target_span(InteractionTarget::Member(id))
+        .expect("member span");
+    let page = v.page.max(1) as usize;
+    assert!(
+        v.scrollback.total_lines() > page,
+        "fixture must be taller than the viewport"
+    );
+    v.follow = false;
+    v.scroll = start.saturating_add(page);
+    v.anchor = v.scrollback.anchor_at(v.scroll);
+    assert!(
+        start < v.scroll,
+        "title must sit above the visible window before collapse"
+    );
+
+    v.handle_scrollback_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    assert!(matches!(
+        v.transcript.entry(id),
+        Some(TranscriptEntry::Tool {
+            collapsed: true,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn scrollback_keys_navigate_fold_and_users() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("user-one");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "assistant-one".into(),
+    });
+    v.apply_event(&SessionEvent::ReasoningDelta {
+        text: "thought body".into(),
+    });
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        summary: "ls".into(),
+        display: None,
+    });
+    v.apply_event(&SessionEvent::ToolOutputDelta {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        text: "tool-body\n".into(),
+    });
+    v.echo_user("user-two");
+    let _ = v.draw();
+
+    let user_one = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::User { text, .. } if text == "user-one"),
+    );
+    let assistant = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Assistant { .. }));
+    let thought = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Thought { .. }));
+    let tool = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Tool { .. }));
+    let user_two = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::User { text, .. } if text == "user-two"),
+    );
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user_two)));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(tool)));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(thought)));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(assistant)));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user_one)));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(
+        v.selection,
+        Some(InteractionTarget::Member(user_one)),
+        "clamp at first message"
+    );
+
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    assert!(matches!(
+        v.transcript.entry(user_one),
+        Some(TranscriptEntry::User { .. })
+    ));
+
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(thought)));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
+        e,
+        TranscriptEntry::Thought {
+            collapsed: false,
+            ..
+        }
+    )));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    v.handle_crossterm(key_code(KeyCode::Right));
+    v.handle_crossterm(key_code(KeyCode::Left));
+    assert!(v.transcript.entry(thought).is_some_and(|e| matches!(
+        e,
+        TranscriptEntry::Thought {
+            collapsed: true,
+            ..
+        }
+    )));
+
+    let user_y = find_row(&v, "user-one").expect("user row");
+    v.handle_crossterm(mouse_down(content_x(&v).saturating_add(2), user_y));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user_one)));
+
+    fill_users(&mut v, 30);
+    let _ = v.draw();
+    if v.focus == Focus::Scrollback {
+        v.handle_crossterm(key_code(KeyCode::Tab));
+    }
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.handle_crossterm(key_code(KeyCode::Home));
+    assert!(!v.follow);
+    assert_eq!(v.scroll, 0);
+    v.handle_crossterm(key(']'));
+    let after_first = v.scroll;
+    assert!(after_first > 0);
+    v.handle_crossterm(key(']'));
+    assert!(v.scroll >= after_first);
+    v.handle_crossterm(key('['));
+    v.handle_crossterm(key_code(KeyCode::End));
+    assert!(v.follow);
+}
+
+#[test]
+fn jump_user_selects_the_landed_user() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("user-one");
+    finish_view_tool(&mut v, "c1", "bash", "ls");
+    v.echo_user("user-two");
+    let _ = v.draw();
+    let user_one = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::User { text, .. } if text == "user-one"),
+    );
+    let user_two = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::User { text, .. } if text == "user-two"),
+    );
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user_two)));
+    v.handle_crossterm(key_code(KeyCode::Home));
+    v.handle_crossterm(key(']'));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user_two)));
+    v.handle_crossterm(key('['));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user_one)));
+    v.draw().expect("bracket");
+    let y = find_row(&v, "user-one").expect("user-one visible");
+    assert_eq!(cell_symbol(&v, 0, y), "│");
+    assert_eq!(cell_symbol(&v, box_right_x(&v), y), "│");
+    assert!(y > 0);
+    assert_eq!(cell_symbol(&v, 0, y - 1), "┌");
+    assert_eq!(cell_symbol(&v, box_right_x(&v), y - 1), "┐");
+}
+
+#[test]
+fn selecting_next_message_scrolls_until_the_block_is_fully_visible() {
+    let mut v = TuiView::headless_for_test(80, 12);
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        summary: "Check render.rs diff details".into(),
+        display: None,
+    });
+    v.apply_event(&SessionEvent::ToolOutputDelta {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        text: (1..=20)
+            .map(|i| format!("diff-line-{i}\n"))
+            .collect::<String>(),
+    });
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "asst-head-unique\nasst-mid-unique\nasst-tail-unique".into(),
+    });
+    v.draw().expect("layout");
+    let tool = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Tool { .. }));
+    let asst = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Assistant { .. }));
+    let (start, len) = v
+        .scrollback
+        .target_span(InteractionTarget::Member(asst))
+        .expect("assistant span");
+    assert!(
+        len > 1,
+        "fixture must wrap the last message across multiple rows"
+    );
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    v.draw().expect("tool selected");
+    assert_eq!(v.selection, Some(InteractionTarget::Member(tool)));
+    assert!(
+        find_row(&v, "asst-tail-unique").is_none(),
+        "Down-target tail must start off-screen after focusing the tool\n{}",
+        v.test_backend()
+    );
+
+    v.handle_crossterm(key_code(KeyCode::Down));
+    v.draw().expect("message selected");
+    assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
+    let head = find_row(&v, "asst-head-unique").expect("focused block head");
+    let tail = find_row(&v, "asst-tail-unique").expect("focused block tail");
+    let top = v.geometry.transcript_area.y;
+    let bottom = v.geometry.transcript_area.bottom();
+    assert!(
+            head >= top && tail < bottom,
+            "focused block must sit fully in the transcript, span={start}+{len} page={} scroll={} follow={}\n{}",
+            v.page,
+            v.scroll,
+            v.follow,
+            v.test_backend()
+        );
+    assert_eq!(cell_symbol(&v, 0, head), "│");
+    assert_eq!(cell_symbol(&v, 0, tail), "│");
+    if head > 0 {
+        assert_eq!(cell_symbol(&v, 0, head - 1), "┌");
+    }
+    if tail + 1 < v.test_backend().buffer().area().height {
+        assert_eq!(cell_symbol(&v, 0, tail + 1), "└");
+    }
+    assert!(
+        !buffer_has(&v, JUMP_TO_BOTTOM_CUE),
+        "fully visible last block must not offer jump to bottom\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn mouse_header_toggles_and_body_selects() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        summary: "ls".into(),
+        display: None,
+    });
+    v.apply_event(&SessionEvent::ToolOutputDelta {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        text: "tool-body-line\n".into(),
+    });
+    let _ = v.draw();
+    let id = v.transcript.interactive_ids()[0];
+    assert!(v.transcript.entry(id).is_some_and(|e| matches!(
+        e,
+        TranscriptEntry::Tool {
+            collapsed: false,
+            ..
+        }
+    )));
+
+    let header_y = find_row(&v, "Run").expect("tool header");
+    v.handle_crossterm(mouse_down(2, header_y));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+    assert!(v.transcript.entry(id).is_some_and(|e| matches!(
+        e,
+        TranscriptEntry::Tool {
+            collapsed: false,
+            ..
+        }
+    )));
+    v.handle_crossterm(mouse_up(2, header_y));
+    assert!(
+        v.transcript.entry(id).is_some_and(|e| matches!(
+            e,
+            TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            }
+        )),
+        "first click on an unselected header only selects"
+    );
+    v.handle_crossterm(mouse_down(2, header_y));
+    v.handle_crossterm(mouse_up(2, header_y));
+    assert!(v.transcript.entry(id).is_some_and(|e| matches!(
+        e,
+        TranscriptEntry::Tool {
+            collapsed: true,
+            ..
+        }
+    )));
+
+    v.transcript.set_collapsed(id, false);
+    let _ = v.draw();
+    let body_y = find_row(&v, "tool-body-line").expect("tool body");
+    v.handle_crossterm(mouse_down(4, body_y));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+    assert!(v.transcript.entry(id).is_some_and(|e| matches!(
+        e,
+        TranscriptEntry::Tool {
+            collapsed: false,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn transcript_click_pins_viewport_without_folding() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    finish_view_tool(&mut v, "r1", "read_file", "render.rs");
+    let read = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::Tool { name, .. } if name == "read_file"),
+    );
+    v.draw().expect("draw");
+    assert!(v.follow);
+    let y = find_row(&v, "render.rs").expect("read header at the bottom");
+    let x = content_x(&v);
+    assert!(v.handle_crossterm(mouse_down(x, y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(x, y)).is_none());
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(v.selection, Some(InteractionTarget::Member(read)));
+    assert_eq!(
+        v.member_collapsed(read),
+        Some(true),
+        "selecting the header must not expand it"
+    );
+    assert!(
+        !v.follow,
+        "selecting a block must stop following the bottom"
+    );
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    let user = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::User { text, .. } if text == "line 39"),
+    );
+    v.draw().expect("draw");
+    assert!(v.follow);
+    let y = find_row(&v, "line 39").expect("last user");
+    assert!(v.handle_crossterm(mouse_down(content_x(&v), y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(content_x(&v), y)).is_none());
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+    assert!(
+        !v.follow,
+        "clicking a message must stop following the bottom"
+    );
+}
+
+#[tokio::test]
+async fn mouse_drag_selects_and_copies_transcript_text() {
+    let clipboard = MemoryClipboard::new();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    v.echo_user("alpha beta gamma");
+    v.draw().expect("initial draw");
+
+    let row = find_row(&v, "alpha beta gamma").expect("user row");
+    let start = content_x(&v).saturating_add(2);
+    let end = start + "alpha beta".len() as u16 - 1;
+
+    assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+    assert!(v.handle_crossterm(mouse_drag(end, row)).is_none());
+    v.draw().expect("selection draw");
+    for col in start..=end {
+        assert!(
+            v.test_backend().buffer()[(col, row)]
+                .modifier
+                .contains(Modifier::REVERSED),
+            "selected cell {col} must be highlighted\n{}",
+            v.test_backend()
+        );
+    }
+
+    assert!(v.handle_crossterm(mouse_up(end, row)).is_none());
+    for _ in 0..20 {
+        v.tick(Instant::now());
+        if !clipboard.texts().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(clipboard.texts(), vec!["alpha beta".to_string()]);
+    assert!(buffer_has(&v, "Copied selection"));
+}
+
+#[tokio::test]
+async fn mouse_drag_copies_cjk_across_markdown_lines() {
+    let clipboard = MemoryClipboard::new();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "第一行 **粗体**\n第二行 `代码`".into(),
+    });
+    v.draw().expect("initial draw");
+
+    let first_row = find_visual_row(&v, "第一行 粗体")
+        .unwrap_or_else(|| panic!("first markdown row\n{}", v.test_backend()));
+    let last_row = find_visual_row(&v, "第二行 代码")
+        .unwrap_or_else(|| panic!("second markdown row\n{}", v.test_backend()));
+    let end = content_x(&v) + UnicodeWidthStr::width("第二行 代码") as u16 - 1;
+    assert!(v
+        .handle_crossterm(mouse_down(content_x(&v), first_row))
+        .is_none());
+    assert!(v.handle_crossterm(mouse_drag(end, last_row)).is_none());
+    assert!(v.handle_crossterm(mouse_up(end, last_row)).is_none());
+
+    for _ in 0..20 {
+        v.tick(Instant::now());
+        if !clipboard.texts().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        clipboard.texts(),
+        vec!["第一行 粗体\n第二行 代码".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn transcript_reflow_cancels_an_in_progress_mouse_selection() {
+    let clipboard = MemoryClipboard::new();
+    let mut v = TuiView::headless_for_test(40, 16);
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    v.echo_user("select this text");
+    v.draw().expect("initial draw");
+
+    let row = find_row(&v, "select this text").expect("user row");
+    assert!(v
+        .handle_crossterm(mouse_down(content_x(&v).saturating_add(2), row))
+        .is_none());
+    assert!(v.handle_crossterm(mouse_drag(5, row)).is_none());
+    assert!(v.text_selection.is_some());
+
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "new output changes the scrollback layout".into(),
+    });
+    assert!(v.handle_crossterm(mouse_up(5, row)).is_none());
+    tokio::task::yield_now().await;
+
+    assert!(v.text_selection.is_none());
+    assert!(clipboard.texts().is_empty());
+}
+
+#[tokio::test]
+async fn replace_items_clears_selection_hits_and_anchor_late_copy_only_toasts() {
+    let (clipboard, _) = SlowClipboard::new(Duration::from_millis(80));
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_clipboard(clipboard);
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "old".into(),
+        name: "bash".into(),
+        summary: "build".into(),
+        display: None,
+    });
+    v.apply_event(&SessionEvent::ToolOutputDelta {
+        call_id: "old".into(),
+        name: "bash".into(),
+        text: "old-tool-output\n".into(),
+    });
+    let _ = v.draw();
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    let old_id = v.selection.expect("old Tool selected");
+    assert!(
+        v.geometry.header_hits.iter().any(|(id, _)| *id == old_id)
+            || v.geometry.body_hits.iter().any(|(id, _)| *id == old_id),
+        "selected Tool must have a hit rect before replace"
+    );
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    assert!(!v.follow);
+    assert!(v.anchor.is_some(), "leaving follow must keep an anchor");
+    assert_eq!(v.selection, Some(old_id));
+    v.spawn_copy(CopyKind::Selection, "old-tool-output".into());
+    assert!(v.copy_in_flight > 0);
+
+    v.replace_items(&[ConversationItem::user("after-replace")]);
+    assert!(v.selection.is_none(), "replace_items must clear selection");
+    assert!(
+        v.anchor.is_none(),
+        "replace_items must clear the scroll anchor"
+    );
+    assert!(
+        v.geometry.header_hits.is_empty() && v.geometry.body_hits.is_empty(),
+        "replace_items must clear stale hit rects"
+    );
+    assert!(
+        v.copy_in_flight > 0,
+        "copy must stay in flight across replace"
+    );
+
+    tick_until_toast(&mut v, "Copied selection").await;
+    assert!(
+        v.selection.is_none(),
+        "late copy must not restore selection"
+    );
+    assert!(v.anchor.is_none());
+    assert!(
+        v.geometry.header_hits.iter().all(|(id, _)| *id != old_id)
+            && v.geometry.body_hits.iter().all(|(id, _)| *id != old_id),
+        "late copy must not restore old hit rects"
+    );
+    assert!(!transcript_blob(&v).contains("Copied selection"));
+    assert!(buffer_has(&v, "after-replace"));
+    assert!(v.text_selection.is_none());
+
+    finish_view_tool(&mut v, "n1", "read_file", "a.rs");
+    finish_view_tool(&mut v, "n2", "read_file", "b.rs");
+    let _ = v.draw();
+    let new_first = v
+        .transcript
+        .entries()
+        .iter()
+        .find_map(|entry| match entry {
+            TranscriptEntry::Tool { id, name, .. } if name == "read_file" => Some(*id),
+            _ => None,
+        })
+        .expect("replacement reads");
+    assert!(
+        !v.activity_state.expanded(old_id.entry_id()),
+        "old group state must not leak across sessions"
+    );
+    assert!(
+        !v.activity_state.expanded(new_first),
+        "replacement group must start collapsed"
+    );
+    v.selection = Some(old_id);
+    v.sync_scrollback();
+    assert_ne!(
+        v.selection,
+        Some(old_id),
+        "same numeric id must not restore the previous session target"
+    );
+}
+
+#[test]
+fn mcp_expand_then_update_keeps_fold_and_focus() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    apply_mcp(
+        &mut v,
+        "c1",
+        "MCP · docs / search · 执行中",
+        mcp_display("", false, false),
+        None,
+    );
+    let id = tool_id(&v, "c1");
+    v.transcript.set_collapsed(id, false);
+    v.focus = Focus::Scrollback;
+    v.selection = Some(InteractionTarget::Member(id));
+    v.sync_scrollback();
+    let scroll = v.scroll;
+    apply_mcp(
+        &mut v,
+        "c1",
+        "MCP · docs / search · 成功",
+        mcp_display(r#"{"hits":[{"title":"中文"}]} "#, false, false),
+        Some((InvocationOutcome::Succeeded, r#"{"hits":1}"#)),
+    );
+    match &v.transcript.entries()[0] {
+        TranscriptEntry::Tool {
+            id: card_id,
+            collapsed: false,
+            summary,
+            display: Some(tools::ToolDisplayData::Mcp(mcp)),
+            ..
+        } => {
+            assert_eq!(*card_id, id);
+            assert_eq!(summary, "MCP · docs / search · 成功");
+            assert!(mcp.result_preview.contains("hits"));
+        }
+        other => panic!("{other:?}"),
+    }
+    v.sync_scrollback();
+    assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(v.scroll, scroll);
+    assert!(painted_has(&v, "中文"));
+    assert!(painted_has(&v, tools::MCP_REWIND_NOTE));
+}
+
+#[test]
+fn mcp_relayout_keeps_scroll_anchor_across_widths() {
+    for width in [40_u16, 80, 120] {
+        let mut v = TuiView::headless_for_test(width, 24);
+        apply_mcp(
+            &mut v,
+            "c1",
+            "MCP · docs / search · 成功",
+            mcp_display("{\"hits\":1}", true, false),
+            Some((InvocationOutcome::Succeeded, "{\"hits\":1}")),
+        );
+        let id = tool_id(&v, "c1");
+        v.transcript.set_collapsed(id, false);
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(id));
+        v.sync_scrollback();
+        let _ = v.draw();
+        assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+        assert!(
+            buffer_has(&v, "MCP") || painted_has(&v, "MCP"),
+            "width {width} missing MCP header"
+        );
+    }
+}
+
+#[test]
+fn skill_expand_then_update_keeps_fold_and_focus() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c1".into(),
+        name: "load_skill".into(),
+        summary: "Skill review  loading".into(),
+        display: Some(skill_display("")),
+    });
+    let id = tool_id(&v, "c1");
+    v.transcript.set_collapsed(id, false);
+    v.focus = Focus::Scrollback;
+    v.selection = Some(InteractionTarget::Member(id));
+    v.sync_scrollback();
+    let scroll = v.scroll;
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "c1".into(),
+        name: "load_skill".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: String::new(),
+        preview: "Check".into(),
+        preview_truncated: false,
+        display: Some(skill_display("Check the 中文 diff.")),
+    });
+    match &v.transcript.entries()[0] {
+        TranscriptEntry::Tool {
+            id: card_id,
+            collapsed: false,
+            summary,
+            ..
+        } => {
+            assert_eq!(*card_id, id);
+            assert_eq!(summary, "Skill review");
+        }
+        other => panic!("{other:?}"),
+    }
+    v.sync_scrollback();
+    assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(v.scroll, scroll);
+    assert!(painted_has(&v, "中文"));
+}
+
+#[test]
+fn skill_relayout_keeps_scroll_anchor_across_widths() {
+    for width in [40_u16, 80, 120] {
+        let mut v = TuiView::headless_for_test(width, 24);
+        v.apply_event(&SessionEvent::ToolStarted {
+            call_id: "c1".into(),
+            name: "load_skill".into(),
+            summary: "Skill review".into(),
+            display: Some(skill_display("preview")),
+        });
+        v.apply_event(&SessionEvent::ToolFinished {
+            call_id: "c1".into(),
+            name: "load_skill".into(),
+            ok: true,
+            outcome: InvocationOutcome::Succeeded,
+            summary: String::new(),
+            preview: "preview".into(),
+            preview_truncated: false,
+            display: Some(skill_display("preview")),
+        });
+        let id = tool_id(&v, "c1");
+        v.transcript.set_collapsed(id, false);
+        v.focus = Focus::Scrollback;
+        v.selection = Some(InteractionTarget::Member(id));
+        v.sync_scrollback();
+        let _ = v.draw();
+        assert_eq!(v.selection, Some(InteractionTarget::Member(id)));
+        assert!(
+            buffer_has(&v, "Skill") || painted_has(&v, "Skill"),
+            "width {width} missing Skill header"
+        );
+    }
+}
+
+#[test]
+fn user_skill_is_foldable_and_replace_items_clears_focus() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_skill_user("p1", "review", "/review src");
+    v.apply_event(&SessionEvent::SkillInvocationUpdated {
+        prompt_id: "p1".into(),
+        phase: None,
+        outcome: Some(InvocationOutcome::Succeeded),
+        display: Some(protocol::SkillInvocationDisplay {
+            version: 1,
+            name: "review".into(),
+            source: "project".into(),
+            base_directory: "/repo".into(),
+            original_input: "/review src".into(),
+            args_preview: "src".into(),
+            body_preview: "preview".into(),
+            body_truncated: false,
+        }),
+        error: None,
+    });
+    let ids = v.transcript.interactive_ids();
+    assert_eq!(ids.len(), 2);
+    let skill_id = ids[1];
+    v.focus = Focus::Scrollback;
+    v.selection = Some(InteractionTarget::Member(skill_id));
+    v.sync_scrollback();
+    v.handle_crossterm(key_code(KeyCode::Right));
+    match v.transcript.entry(skill_id) {
+        Some(TranscriptEntry::Tool {
+            collapsed: false, ..
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+    v.replace_items(&[ConversationItem::User(protocol::UserItem {
+        content: "body".into(),
+        images: Vec::new(),
+        prompt_index: Some(1),
+        skill_invocation: Some(protocol::SkillInvocationDisplay {
+            version: 1,
+            name: "review".into(),
+            source: "project".into(),
+            base_directory: "/repo".into(),
+            original_input: "/review src".into(),
+            args_preview: "src".into(),
+            body_preview: "preview".into(),
+            body_truncated: false,
+        }),
+        created_at: None,
+        interjection: false,
+    })]);
+    assert!(v.selection.is_none(), "rewind/replace must clear focus");
+    assert!(v.anchor.is_none());
+    assert_eq!(v.transcript.entries().len(), 2);
+    let user = crate::tui::render::render_entry(&v.transcript.entries()[0], 80).join("\n");
+    let skill = crate::tui::render::render_entry(&v.transcript.entries()[1], 80).join("\n");
+    assert!(user.contains("/review src"), "{user}");
+    assert!(skill.contains("Skill"), "{skill}");
+    assert!(skill.contains("review"), "{skill}");
+    assert!(!skill.contains("已加载"), "{skill}");
+    assert!(!user.contains("body"), "{user}");
+}
+
+#[test]
+fn ux_fix_scrollback_accepts_unicode_and_digits() {
+    for text in ["你好123", "123", "👩‍💻"] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.echo_user("previous");
+        v.draw().unwrap();
+        v.handle_crossterm(key_code(KeyCode::Tab));
+        for c in text.chars() {
+            v.handle_crossterm(key(c));
+        }
+        assert_eq!(v.input.buffer(), text);
+        assert_eq!(v.focus, Focus::Input);
+    }
+}
+#[test]
+fn todo_list_wheel_scrolls_past_the_fifth_task() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items: (0..7)
+            .map(|idx| tools::TodoItem {
+                id: idx.to_string(),
+                content: format!("task {idx}"),
+                status: tools::TodoStatus::Pending,
+            })
+            .collect(),
+        prompt_text: String::new(),
+        generation: 1,
+    });
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "task 0"));
+    assert!(!buffer_has(&v, "task 5"));
+    let y = (0..v.height)
+        .find(|y| buffer_row(&v, *y).contains("task 0"))
+        .unwrap();
+    v.handle_crossterm(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 4,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "task 0"));
+    assert!(buffer_has(&v, "task 5"));
+    assert!(!buffer_has(&v, "task 6"));
+}
