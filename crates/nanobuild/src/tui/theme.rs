@@ -39,6 +39,8 @@ pub struct Palette {
     pub frame: (u8, u8, u8),
     /// Collapsed unselected tool titles. Grok Oscura Midnight `gray` `#81868F`.
     pub muted: (u8, u8, u8),
+    /// Overlay list scrollbar thumb. Grok command dropdown `gray_dim` `#5E646C`.
+    pub scrollbar_thumb: (u8, u8, u8),
     /// Secondary body text for expanded tool output. Darker than FG so stdout
     /// recedes like Codex `Modifier::DIM`.
     pub tool_output: (u8, u8, u8),
@@ -124,6 +126,7 @@ pub const OSCURA: Palette = Palette {
     dim: (0x6A, 0x6A, 0x6A),
     frame: (0x34, 0x30, 0x48),
     muted: (0x81, 0x86, 0x8F),
+    scrollbar_thumb: (0x5E, 0x64, 0x6C),
     tool_output: (0x8A, 0x8A, 0x8A),
     tool_path: (0xA7, 0xD7, 0xA0),
     diff_meta: (0xA5, 0xB4, 0xFC),
@@ -158,6 +161,7 @@ pub const FG: (u8, u8, u8) = OSCURA.fg;
 pub const DIM: (u8, u8, u8) = OSCURA.dim;
 pub const FRAME: (u8, u8, u8) = OSCURA.frame;
 pub const MUTED: (u8, u8, u8) = OSCURA.muted;
+pub const SCROLLBAR_THUMB: (u8, u8, u8) = OSCURA.scrollbar_thumb;
 pub const TOOL_OUTPUT: (u8, u8, u8) = OSCURA.tool_output;
 pub const TOOL_PATH: (u8, u8, u8) = OSCURA.tool_path;
 pub const DIFF_META: (u8, u8, u8) = OSCURA.diff_meta;
@@ -235,8 +239,8 @@ pub fn queue_palette(theme: crate::config::ThemePreference) -> QueuePalette {
 mod tests {
     use super::{
         palette, queue_palette, theme_paint, todo_palette, Palette, QueuePalette, TodoPalette,
-        ACCENT_BLEND_BG, BACKGROUND, BG_RESET, BRANCH, DIM, FG, INPUT_FOCUS, OSCURA, SLASH_SEL,
-        TODO_IN_PROGRESS, WRITING,
+        ACCENT_BLEND_BG, BACKGROUND, BG_RESET, BRANCH, DIM, FG, INPUT_FOCUS, OSCURA,
+        SCROLLBAR_THUMB, SLASH_SEL, TODO_IN_PROGRESS, WRITING,
     };
     use crate::config::ThemePreference;
 
@@ -254,6 +258,7 @@ mod tests {
                 dim: (0x6A, 0x6A, 0x6A),
                 frame: (0x34, 0x30, 0x48),
                 muted: (0x81, 0x86, 0x8F),
+                scrollbar_thumb: (0x5E, 0x64, 0x6C),
                 tool_output: (0x8A, 0x8A, 0x8A),
                 tool_path: (0xA7, 0xD7, 0xA0),
                 diff_meta: (0xA5, 0xB4, 0xFC),
@@ -284,6 +289,7 @@ mod tests {
         assert_eq!(oscura.accent_blend_bg, ACCENT_BLEND_BG);
         assert_eq!(oscura.fg, FG);
         assert_eq!(oscura.dim, DIM);
+        assert_eq!(oscura.scrollbar_thumb, SCROLLBAR_THUMB);
         assert_eq!(oscura.branch, BRANCH);
         assert_eq!(oscura.input_focus, INPUT_FOCUS);
         assert_eq!(oscura.todo_in_progress, TODO_IN_PROGRESS);

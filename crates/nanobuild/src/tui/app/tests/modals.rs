@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::SCROLLBAR_THUMB;
 
 #[test]
 fn tui_view_hosts_help_overlay_command() {
@@ -1113,8 +1114,10 @@ fn model_overlay_scrollbar_when_more_than_eight() {
     let gutter = card_body_gutter_cells(&v);
     assert_eq!(gutter.len(), MAX_BODY_ROWS);
     assert!(
-        gutter.iter().all(|(sym, _)| !sym.trim().is_empty()),
-        "model card with n > 8 must paint a scrollbar gutter\n{}",
+        gutter
+            .iter()
+            .any(|(sym, fg)| sym == "█" && *fg == rgb(SCROLLBAR_THUMB)),
+        "model card with n > 8 must paint a muted scrollbar\n{}",
         v.test_backend()
     );
 }

@@ -8,15 +8,14 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    wrap_display, BRANCH, DIM, FG, INPUT_FOCUS, PERMISSION_BG, PERMISSION_HOVER, SLASH_SEL,
-    TOOL_NUMBER, TOOL_PATH,
+    wrap_display, BACKGROUND, BRANCH, DIM, FG, INPUT_FOCUS, PERMISSION_BG, PERMISSION_HOVER,
+    SCROLLBAR_THUMB, SLASH_SEL, TOOL_NUMBER, TOOL_PATH,
 };
 
 pub(crate) const MAX_BODY_ROWS: usize = 8;
 pub(crate) const PERMISSION_DOUBLE_CLICK_MS: u128 = 300;
 const ACCENT_BAR: &str = "┃";
-const SCROLLBAR_TRACK: &str = "│";
-const SCROLLBAR_THUMB: &str = "█";
+const SCROLLBAR_THUMB_BLOCK: &str = "█";
 
 pub(crate) fn scrollbar_thumb(offset: usize, n: usize, view: usize) -> Option<(usize, usize)> {
     if view == 0 || n <= view {
@@ -40,12 +39,18 @@ pub(crate) fn paint_overlay_scrollbar(frame: &mut Frame<'_>, body: Rect, thumb: 
         let y = body.y.saturating_add(row as u16);
         let on_thumb = row >= thumb_y && row < thumb_end;
         if let Some(cell) = buf.cell_mut((x, y)) {
-            cell.set_symbol(if on_thumb {
-                SCROLLBAR_THUMB
+            if on_thumb {
+                // Background matches the glyph so the thumb stays a flat bar across the cell.
+                cell.set_symbol(SCROLLBAR_THUMB_BLOCK);
+                cell.set_style(
+                    Style::default()
+                        .fg(rgb(SCROLLBAR_THUMB))
+                        .bg(rgb(SCROLLBAR_THUMB)),
+                );
             } else {
-                SCROLLBAR_TRACK
-            });
-            cell.set_style(Style::default().fg(rgb(if on_thumb { FG } else { DIM })));
+                cell.set_symbol(" ");
+                cell.set_style(Style::default().bg(rgb(BACKGROUND)));
+            }
         }
     }
 }
