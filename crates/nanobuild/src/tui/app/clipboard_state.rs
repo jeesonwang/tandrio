@@ -21,10 +21,9 @@ impl TuiView {
             }
             match result.outcome {
                 Ok(path) => {
-                    let _ = self.input.insert_image(
-                        "clipboard",
-                        protocol::ImageRef::path(path.display().to_string()),
-                    );
+                    let _ = self
+                        .input
+                        .insert_image(protocol::ImageRef::path(path.display().to_string()));
                     self.dirty = true;
                 }
                 Err(message) => {

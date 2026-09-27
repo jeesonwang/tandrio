@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::SCROLLBAR_THUMB;
 
 #[test]
 fn edit_header_preserves_count_colors_in_terminal_paint() {
@@ -433,13 +434,37 @@ fn slash_scrollbar_leaves_gutter_instead_of_overwriting_text() {
         .collect();
     v.set_skill_slash_entries(&entries);
     v.draw().unwrap();
-    let body = v.geometry.card_layout.as_ref().expect("slash card").body;
     let gutter = card_body_gutter_cells(&v);
     assert!(
-        gutter.iter().all(|(sym, _)| sym == "█" || sym == "│"),
-        "slash card must paint a scrollbar gutter when n > vis\n{}",
+        gutter
+            .iter()
+            .any(|(sym, fg)| sym == "█" && *fg == rgb(SCROLLBAR_THUMB)),
+        "slash card thumb must be the muted block\n{}",
         v.test_backend()
     );
+    assert!(
+        gutter.iter().all(|(sym, fg)| match sym.as_str() {
+            "█" => *fg == rgb(SCROLLBAR_THUMB),
+            " " => true,
+            _ => false,
+        }),
+        "slash card scrollbar is a muted thumb on a blank track\n{}",
+        v.test_backend()
+    );
+    let body = v.geometry.card_layout.as_ref().expect("slash card").body;
+    let buf = v.test_backend().buffer();
+    let thumb_row = gutter
+        .iter()
+        .position(|(sym, _)| sym == "█")
+        .expect("thumb row");
+    let thumb_cell = &buf[(body.right() - 1, body.y.saturating_add(thumb_row as u16))];
+    assert_eq!(thumb_cell.bg, rgb(SCROLLBAR_THUMB));
+    let track_row = gutter
+        .iter()
+        .position(|(sym, _)| sym == " ")
+        .expect("track row");
+    let track_cell = &buf[(body.right() - 1, body.y.saturating_add(track_row as u16))];
+    assert_eq!(track_cell.bg, rgb(BACKGROUND));
     let y = find_row(&v, "/zzzz00").expect("slash row");
     let buf = v.test_backend().buffer();
     assert_ne!(
@@ -463,13 +488,15 @@ fn mention_scrollbar_when_more_than_eight_files() {
     let gutter = card_body_gutter_cells(&v);
     assert_eq!(gutter.len(), MAX_BODY_ROWS);
     assert!(
-        gutter.iter().all(|(sym, _)| !sym.trim().is_empty()),
-        "mention card must paint a scrollbar when n > 8\n{}",
+        gutter
+            .iter()
+            .any(|(sym, fg)| sym == "█" && *fg == rgb(SCROLLBAR_THUMB)),
+        "mention card must paint a muted scrollbar when n > 8\n{}",
         v.test_backend()
     );
     assert_eq!(
         gutter[0].1,
-        rgb(FG),
+        rgb(SCROLLBAR_THUMB),
         "thumb starts at the top when selected=0\n{}",
         v.test_backend()
     );
@@ -941,7 +968,7 @@ fn empty_ctrl_enter_keeps_parked_image_continuation() {
     seed_two_queued(&mut v);
     assert!(v
         .input
-        .insert_image("shot.png", protocol::ImageRef::path("/tmp/shot.png")));
+        .insert_image(protocol::ImageRef::path("/tmp/shot.png")));
     v.handle_crossterm(key('\\'));
     assert!(
         v.handle_crossterm(key_enter()).is_none(),
@@ -957,7 +984,7 @@ fn empty_ctrl_enter_keeps_parked_image_continuation() {
     match submitted {
         Some(InputEvent::ComposerSubmit(submission)) => {
             assert!(
-                submission.text.contains("[Image: shot.png]"),
+                submission.text.contains("[Image #1]"),
                 "{}",
                 submission.text
             );
@@ -2221,7 +2248,7 @@ async fn ctrl_v_inserts_clipboard_image_chip() {
     assert!(v.handle_crossterm(ctrl_v_key()).is_none());
     tick_until_paste_settled(&mut v).await;
 
-    assert_eq!(v.input.buffer(), "/[Image: clipboard]");
+    assert_eq!(v.input.buffer(), "/[Image #1]");
     assert_eq!(v.input.image_spans().len(), 1);
     assert!(!v.input.overlay_open());
     assert!(v.toast.is_none());
@@ -2307,7 +2334,7 @@ async fn ctrl_enter_continuation_discards_late_clipboard_paste() {
     match v.handle_crossterm(key_enter()) {
         Some(InputEvent::Line(text)) => {
             assert!(text.contains("note"), "{text}");
-            assert!(!text.contains("[Image:"), "{text}");
+            assert!(!text.contains("[Image #"), "{text}");
         }
         other => panic!("parked continuation should submit on plain Enter: {other:?}"),
     }

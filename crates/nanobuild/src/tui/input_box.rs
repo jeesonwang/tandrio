@@ -15,6 +15,7 @@ use super::{
     SkillSlashEntry, SlashEntryView,
 };
 use crate::input::split_continuation;
+use crate::ui::{image_chip_text, image_display_high_water};
 
 const HISTORY_CAP: usize = 256;
 const UNDO_CAP: usize = 100;
@@ -32,6 +33,7 @@ struct UndoEntry {
     pending_cont: Option<PendingCont>,
     elements: Vec<InputElement>,
     image_spans: Vec<ImageSpan>,
+    image_counter: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,7 +97,9 @@ pub struct InputBox {
     mention_dismissed: bool,
     elements: Vec<InputElement>,
     image_spans: Vec<ImageSpan>,
-    hist_draft: Option<(String, Vec<InputElement>, Vec<ImageSpan>)>,
+    /// Next chip is `[Image #{image_counter + 1}]`. Cleared prompts start again at 1.
+    image_counter: usize,
+    hist_draft: Option<(String, Vec<InputElement>, Vec<ImageSpan>, usize)>,
     preferred_col: Option<usize>,
     undo: UndoState,
     skill_slash: Vec<SkillSlashEntry>,
@@ -437,6 +441,9 @@ impl InputBox {
         self.buffer = format!("{} ", entry.command.trim_end());
         self.elements.clear();
         self.image_spans.clear();
+        if self.pending_cont.is_none() {
+            self.image_counter = 0;
+        }
         self.cursor = self.buffer.len();
         self.slash_idx = 0;
         self.slash_dismissed = false;
@@ -480,6 +487,7 @@ impl InputBox {
                     self.buffer.clone(),
                     self.elements.clone(),
                     self.image_spans.clone(),
+                    self.image_counter,
                 ));
                 let back = (-delta) as usize;
                 self.hist_idx = Some(len.saturating_sub(back).min(len - 1));
@@ -490,15 +498,20 @@ impl InputBox {
                     self.push_history_checkpoint();
                     self.hist_idx = None;
                     match self.hist_draft.take() {
-                        Some((text, elements, spans)) => {
+                        Some((text, elements, spans, image_counter)) => {
                             self.buffer = text;
                             self.elements = elements;
                             self.image_spans = spans;
+                            self.image_counter =
+                                image_counter.max(image_display_high_water(&self.image_spans));
                         }
                         None => {
                             self.buffer.clear();
                             self.elements.clear();
                             self.image_spans.clear();
+                            if self.pending_cont.is_none() {
+                                self.image_counter = 0;
+                            }
                         }
                     }
                     self.cursor = self.buffer.len();
@@ -523,6 +536,10 @@ impl InputBox {
         self.buffer = line.clone();
         self.elements.clear();
         self.image_spans.clear();
+        // History replaces the visible line; parked images still belong to this prompt.
+        if self.pending_cont.is_none() {
+            self.image_counter = 0;
+        }
         self.cursor = self.buffer.len();
         self.slash_dismissed = true;
         self.mention_dismissed = true;
@@ -545,10 +562,10 @@ impl InputBox {
             .collect()
     }
 
-    pub fn insert_image(&mut self, label: &str, image: ImageRef) -> bool {
-        let label = sanitize_image_label(label);
-        let placeholder = unique_image_placeholder(&label, &self.image_spans);
+    pub fn insert_image(&mut self, image: ImageRef) -> bool {
         self.pre_mutate(MutationKind::Replace);
+        self.image_counter = self.image_counter.saturating_add(1);
+        let placeholder = image_chip_text(self.image_counter);
         let at = self.cursor;
         let n = placeholder.len();
         self.buffer.insert_str(at, &placeholder);
@@ -608,6 +625,7 @@ impl InputBox {
         if let Some(recorded) = text_without_image_spans(&text, &spans) {
             self.remember(recorded);
         }
+        self.image_counter = 0;
         Some(crate::ui::Submission {
             text,
             image_spans: spans,
@@ -615,10 +633,11 @@ impl InputBox {
         })
     }
 
-    pub fn restore_draft(&mut self, text: &str, spans: &[ImageSpan]) {
+    pub fn restore_draft(&mut self, text: &str, spans: &[ImageSpan], image_counter: usize) {
         self.pre_mutate(MutationKind::Replace);
         self.buffer = text.to_string();
         self.image_spans = spans.to_vec();
+        self.image_counter = image_counter.max(image_display_high_water(spans));
         self.elements = spans
             .iter()
             .map(|span| InputElement {
@@ -725,6 +744,7 @@ impl InputBox {
             .collect();
         self.elements.clear();
         self.image_spans.clear();
+        self.image_counter = 0;
         self.cursor = self.buffer.len();
         self.slash_idx = 0;
         self.slash_dismissed = true;
@@ -735,7 +755,7 @@ impl InputBox {
     }
 
     pub fn clear(&mut self) {
-        if self.is_empty() && self.cursor == 0 {
+        if self.is_empty() && self.cursor == 0 && self.image_counter == 0 {
             self.hist_idx = None;
             self.hist_draft = None;
             self.slash_idx = 0;
@@ -748,6 +768,7 @@ impl InputBox {
         self.buffer.clear();
         self.elements.clear();
         self.image_spans.clear();
+        self.image_counter = 0;
         self.cursor = 0;
         self.hist_idx = None;
         self.hist_draft = None;
@@ -805,6 +826,10 @@ impl InputBox {
 
     pub(crate) fn has_pending_continuation(&self) -> bool {
         self.pending_cont.is_some()
+    }
+
+    pub(crate) fn image_counter(&self) -> usize {
+        self.image_counter
     }
 
     /// Includes a parked continuation so a composer replace does not drop its images.
@@ -902,6 +927,7 @@ impl InputBox {
             pending_cont: self.pending_cont.clone(),
             elements: self.elements.clone(),
             image_spans: self.image_spans.clone(),
+            image_counter: self.image_counter,
         }
     }
 
@@ -911,6 +937,9 @@ impl InputBox {
         self.pending_cont = entry.pending_cont;
         self.elements = entry.elements;
         self.image_spans = entry.image_spans;
+        self.image_counter = entry
+            .image_counter
+            .max(image_display_high_water(&self.image_spans));
         self.undo.last_kind = None;
         self.undo.last_cursor = self.cursor;
         self.edit_live();
@@ -1151,39 +1180,6 @@ pub(crate) fn edit_window(text: &str, cursor: usize, width: usize) -> (String, u
         used += w;
     }
     (shown, col)
-}
-
-fn sanitize_image_label(label: &str) -> String {
-    label
-        .chars()
-        .map(|ch| {
-            if ch == ']' || ch == '\n' || ch == '\r' {
-                '_'
-            } else {
-                ch
-            }
-        })
-        .collect()
-}
-
-fn image_placeholder(label: &str, index: usize) -> String {
-    if index <= 1 {
-        format!("[Image: {label}]")
-    } else {
-        format!("[Image: {label} #{index}]")
-    }
-}
-
-fn unique_image_placeholder(label: &str, spans: &[ImageSpan]) -> String {
-    let mut index = 1usize;
-    loop {
-        let placeholder = image_placeholder(label, index);
-        let taken = spans.iter().any(|span| span.placeholder == placeholder);
-        if !taken {
-            return placeholder;
-        }
-        index = index.saturating_add(1);
-    }
 }
 
 fn shift_image_spans_insert(spans: &mut [ImageSpan], at: usize, len: usize) {
@@ -2363,8 +2359,8 @@ mod tests {
     #[test]
     fn insert_image_chip_is_not_a_typed_placeholder() {
         let mut box_ = InputBox::default();
-        assert!(box_.insert_image("a].png\nb", image_ref("/tmp/a.png")));
-        assert_eq!(box_.buffer(), "[Image: a_.png_b]");
+        assert!(box_.insert_image(image_ref("/tmp/a.png")));
+        assert_eq!(box_.buffer(), "[Image #1]");
         assert_eq!(box_.image_spans().len(), 1);
         assert!(matches!(
             &box_.elements[0].kind,
@@ -2377,10 +2373,10 @@ mod tests {
         );
         assert_eq!(span.image, image_ref("/tmp/a.png"));
 
-        assert!(box_.insert_image("a].png\nb", image_ref("/tmp/b.png")));
-        assert!(box_.buffer().contains("[Image: a_.png_b #2]"));
-        assert!(box_.insert_image("a].png\nb", image_ref("/tmp/c.png")));
-        assert!(box_.buffer().contains("[Image: a_.png_b #3]"));
+        assert!(box_.insert_image(image_ref("/tmp/b.png")));
+        assert!(box_.buffer().contains("[Image #2]"));
+        assert!(box_.insert_image(image_ref("/tmp/c.png")));
+        assert!(box_.buffer().contains("[Image #3]"));
         assert_eq!(box_.image_spans().len(), 3);
         assert!(box_.undo());
         assert!(box_.undo());
@@ -2388,10 +2384,10 @@ mod tests {
         assert_eq!(box_.buffer(), "");
         assert!(box_.image_spans().is_empty());
 
-        assert!(box_.insert_image("a.png", image_ref("/tmp/a.png")));
+        assert!(box_.insert_image(image_ref("/tmp/a.png")));
         box_.move_home();
         box_.insert('x');
-        assert_eq!(box_.buffer(), "x[Image: a.png]");
+        assert_eq!(box_.buffer(), "x[Image #1]");
         assert_eq!(box_.image_spans()[0].start, 1);
         box_.move_end();
         box_.backspace();
@@ -2400,7 +2396,7 @@ mod tests {
         assert!(box_.elements.is_empty());
 
         let mut typed = InputBox::default();
-        typed.insert_str("[Image: a.png]");
+        typed.insert_str("[Image #1]");
         assert!(typed.image_spans().is_empty());
         assert!(typed
             .elements
@@ -2409,35 +2405,35 @@ mod tests {
 
         let mut skills = InputBox::default();
         skills.insert_str("/skills review ");
-        assert!(skills.insert_image("a.png", image_ref("/tmp/a.png")));
+        assert!(skills.insert_image(image_ref("/tmp/a.png")));
         let submitted = skills.take_submission().expect("submission");
         assert_eq!(submitted.command_text, "/skills review");
-        assert!(submitted.text.contains("[Image: a.png]"));
+        assert!(submitted.text.contains("[Image #1]"));
         assert_eq!(submitted.image_spans.len(), 1);
 
         let mut compact = InputBox::default();
         compact.insert_str("/compact ");
-        assert!(compact.insert_image("a.png", image_ref("/tmp/a.png")));
+        assert!(compact.insert_image(image_ref("/tmp/a.png")));
         let submitted = compact.take_submission().expect("submission");
         assert!(matches!(
             parse_input(&submitted.command_text),
             ParsedInput::Slash(SlashCommand::Compact { .. })
         ));
-        assert!(submitted.text.contains("[Image: a.png]"));
+        assert!(submitted.text.contains("[Image #1]"));
 
         let mut spaced = InputBox::default();
         spaced.insert_str("a  b ");
-        assert!(spaced.insert_image("a.png", image_ref("/tmp/a.png")));
+        assert!(spaced.insert_image(image_ref("/tmp/a.png")));
         spaced.insert_str("  c\nkeep  me");
         let submitted = spaced.take_submission().expect("submission");
         assert_eq!(submitted.command_text, "a  b c\nkeep  me");
 
         let mut only = InputBox::default();
-        assert!(only.insert_image("a.png", image_ref("/tmp/a.png")));
+        assert!(only.insert_image(image_ref("/tmp/a.png")));
         let before = only.history_len();
         let submitted = only.take_submission().expect("chip only");
         assert_eq!(submitted.command_text, "");
-        assert_eq!(submitted.text, "[Image: a.png]");
+        assert_eq!(submitted.text, "[Image #1]");
         assert_eq!(only.history_len(), before);
 
         let mut slash = InputBox::default();
@@ -2445,27 +2441,27 @@ mod tests {
             slash.insert(ch);
         }
         assert!(slash.overlay_open());
-        assert!(slash.insert_image("a.png", image_ref("/tmp/a.png")));
+        assert!(slash.insert_image(image_ref("/tmp/a.png")));
         let submitted = slash.take_submission().expect("submission");
         assert_ne!(submitted.text, "/compact");
-        assert!(submitted.text.contains("[Image: a.png]"));
+        assert!(submitted.text.contains("[Image #1]"));
 
         let mut continued = InputBox::default();
         for ch in "foo\\".chars() {
             continued.insert(ch);
         }
         assert!(continued.take_submission().is_none());
-        assert!(continued.insert_image("a.png", image_ref("/tmp/a.png")));
+        assert!(continued.insert_image(image_ref("/tmp/a.png")));
         let submitted = continued.take_submission().expect("joined");
-        assert_eq!(submitted.text, "foo\n[Image: a.png]");
+        assert_eq!(submitted.text, "foo\n[Image #1]");
         assert_eq!(submitted.image_spans[0].start, "foo\n".len());
         assert_eq!(
             &submitted.text[submitted.image_spans[0].start..submitted.image_spans[0].end],
-            "[Image: a.png]"
+            "[Image #1]"
         );
 
         let mut painted = InputBox::default();
-        assert!(painted.insert_image("a.png", image_ref("/tmp/a.png")));
+        assert!(painted.insert_image(image_ref("/tmp/a.png")));
         let ranges: Vec<(usize, usize)> = painted
             .image_spans()
             .iter()
@@ -2484,7 +2480,7 @@ mod tests {
         let chip = layout.lines[0]
             .spans
             .iter()
-            .find(|span| span.content.contains("[Image:"))
+            .find(|span| span.content.contains("[Image #"))
             .expect("image chip span");
         assert_eq!(
             chip.style.fg,
@@ -2522,7 +2518,7 @@ mod tests {
             }],
             unconfirmed: Vec::new(),
         });
-        assert!(view.input.insert_image("a.png", image_ref("/tmp/a.png")));
+        assert!(view.input.insert_image(image_ref("/tmp/a.png")));
         let event = view.handle_crossterm(crossterm::event::Event::Key(
             crossterm::event::KeyEvent::new(
                 crossterm::event::KeyCode::Enter,
@@ -2533,7 +2529,7 @@ mod tests {
             matches!(event, Some(crate::ui::InputEvent::ComposerSubmit(ref submission)) if submission.command_text.is_empty() && !submission.image_spans.is_empty()),
             "chip-only enter must submit the chip, not the queue head: {event:?}"
         );
-        assert!(view.input.insert_image("b.png", image_ref("/tmp/b.png")));
+        assert!(view.input.insert_image(image_ref("/tmp/b.png")));
         let draft = view.input_draft();
         assert_eq!(draft.image_spans.len(), 1);
         view.clear_input();
@@ -2544,13 +2540,93 @@ mod tests {
     }
 
     #[test]
+    fn image_chip_numbers_are_monotonic_until_clear_or_submit() {
+        let mut box_ = InputBox::default();
+        assert!(box_.insert_image(image_ref("/tmp/a.png")));
+        assert!(box_.insert_image(image_ref("/tmp/b.png")));
+        assert_eq!(box_.buffer(), "[Image #1][Image #2]");
+        box_.move_end();
+        box_.backspace();
+        assert_eq!(box_.buffer(), "[Image #1]");
+        assert!(box_.insert_image(image_ref("/tmp/c.png")));
+        assert_eq!(box_.buffer(), "[Image #1][Image #3]");
+        box_.clear();
+        assert!(box_.insert_image(image_ref("/tmp/d.png")));
+        assert_eq!(box_.buffer(), "[Image #1]");
+        assert!(box_.undo());
+        assert!(box_.undo());
+        assert_eq!(box_.buffer(), "[Image #1][Image #3]");
+        assert!(box_.insert_image(image_ref("/tmp/e.png")));
+        assert_eq!(box_.buffer(), "[Image #1][Image #3][Image #4]");
+
+        let submitted = box_.take_submission().expect("submit");
+        assert_eq!(submitted.text, "[Image #1][Image #3][Image #4]");
+        assert!(box_.insert_image(image_ref("/tmp/f.png")));
+        assert_eq!(box_.buffer(), "[Image #1]");
+    }
+
+    #[test]
+    fn image_number_regression_history_preserves_parked_continuation() {
+        let mut box_ = InputBox::default();
+        box_.remember("older".into());
+        box_.remember("newer".into());
+        assert!(box_.insert_image(image_ref("/tmp/a.png")));
+        assert!(box_.insert_image(image_ref("/tmp/deleted.png")));
+        box_.backspace();
+        box_.insert('\\');
+        assert!(box_.take_submission().is_none());
+
+        assert!(box_.history(-1));
+        assert!(box_.history(-1));
+        assert!(box_.history(2));
+        assert!(box_.history(-1));
+        assert!(box_.insert_image(image_ref("/tmp/b.png")));
+        let submitted = box_.take_submission().expect("joined submission");
+        assert_eq!(submitted.text, "[Image #1]\nnewer[Image #3]");
+        assert_eq!(submitted.image_spans[0].image, image_ref("/tmp/a.png"));
+        assert_eq!(submitted.image_spans[1].image, image_ref("/tmp/b.png"));
+        assert!(protocol::validate_image_spans(&submitted.text, &submitted.image_spans).is_ok());
+    }
+
+    #[test]
+    fn image_number_regression_completion_preserves_parked_continuation() {
+        let mut box_ = InputBox::default();
+        assert!(box_.insert_image(image_ref("/tmp/a.png")));
+        box_.insert('\\');
+        assert!(box_.take_submission().is_none());
+        box_.insert_str("/help");
+        box_.tab_complete();
+        assert!(box_.insert_image(image_ref("/tmp/b.png")));
+        let submitted = box_.take_submission().expect("joined submission");
+        assert_eq!(submitted.text, "[Image #1]\n/help [Image #2]");
+        assert!(protocol::validate_image_spans(&submitted.text, &submitted.image_spans).is_ok());
+    }
+
+    #[test]
+    fn image_number_regression_clear_empty_composer_resets_and_undoes() {
+        let mut box_ = InputBox::default();
+        assert!(box_.insert_image(image_ref("/tmp/a.png")));
+        box_.backspace();
+        assert!(box_.is_empty());
+        box_.clear();
+        assert_eq!(box_.image_counter(), 0);
+        assert!(box_.undo());
+        assert!(box_.is_empty());
+        assert_eq!(box_.image_counter(), 1);
+        assert!(box_.redo());
+        assert_eq!(box_.image_counter(), 0);
+        assert!(box_.insert_image(image_ref("/tmp/b.png")));
+        assert_eq!(box_.buffer(), "[Image #1]");
+    }
+
+    #[test]
     fn history_ignores_whitespace_left_by_an_image_chip() {
         let mut box_ = InputBox::default();
         box_.insert_str("older");
         assert_eq!(box_.submit().as_deref(), Some("older"));
         assert_eq!(box_.history_len(), 1);
         box_.insert_str(" ");
-        assert!(box_.insert_image("a.png", image_ref("/tmp/a.png")));
+        assert!(box_.insert_image(image_ref("/tmp/a.png")));
         box_.insert_str(" ");
         let _ = box_.take_submission().expect("image submission");
         assert_eq!(box_.history_len(), 1);
@@ -2564,7 +2640,7 @@ mod tests {
         box_.insert_str("older");
         assert_eq!(box_.submit().as_deref(), Some("older"));
         box_.insert_str("look ");
-        assert!(box_.insert_image("a.png", image_ref("/tmp/a.png")));
+        assert!(box_.insert_image(image_ref("/tmp/a.png")));
         let _ = box_.take_submission().expect("submission");
         box_.history(-1);
         assert_eq!(box_.buffer(), "look ");
@@ -2574,7 +2650,7 @@ mod tests {
         assert_eq!(box_.buffer(), "");
 
         box_.insert_str("draft ");
-        assert!(box_.insert_image("b.png", image_ref("/tmp/b.png")));
+        assert!(box_.insert_image(image_ref("/tmp/b.png")));
         let draft = box_.buffer().to_string();
         box_.history(-1);
         assert_eq!(box_.buffer(), "look ");
@@ -2582,7 +2658,7 @@ mod tests {
         box_.history(1);
         assert_eq!(box_.buffer(), draft);
         assert_eq!(box_.image_spans().len(), 1);
-        assert_eq!(box_.image_spans()[0].placeholder, "[Image: b.png]");
+        assert_eq!(box_.image_spans()[0].placeholder, "[Image #1]");
         let span = box_.image_spans()[0].clone();
         assert_eq!(
             &box_.buffer()[span.start..span.end],
@@ -2639,7 +2715,7 @@ mod tests {
         assert!(view
             .handle_crossterm(crossterm::event::Event::Paste("pic.png".into()))
             .is_none());
-        assert_eq!(view.input.buffer(), "[Image: pic.png]");
+        assert_eq!(view.input.buffer(), "[Image #1]");
         assert_eq!(view.input.image_spans().len(), 1);
         assert!(view
             .handle_crossterm(crossterm::event::Event::Paste("see pic.png please".into()))

@@ -136,14 +136,9 @@ impl TuiView {
                 let home = dirs::home_dir();
                 if let Some(paths) = image_paths_from_paste(&text, &self.cwd, home.as_deref()) {
                     for path in &paths {
-                        let label = match path.file_name() {
-                            Some(name) => name.to_string_lossy().into_owned(),
-                            None => "image".to_string(),
-                        };
-                        let _ = self.input.insert_image(
-                            &label,
-                            protocol::ImageRef::path(path.display().to_string()),
-                        );
+                        let _ = self
+                            .input
+                            .insert_image(protocol::ImageRef::path(path.display().to_string()));
                     }
                     self.input.dismiss_slash();
                     self.input.dismiss_mention();

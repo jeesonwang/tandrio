@@ -65,6 +65,7 @@ pub trait SessionView: Send {
         ComposerDraft {
             text: self.input_text(),
             image_spans: Vec::new(),
+            image_counter: 0,
         }
     }
     fn set_input_draft(&mut self, draft: &ComposerDraft) {

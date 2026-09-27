@@ -8,6 +8,28 @@ use crate::settings_menu::SettingId;
 pub struct ComposerDraft {
     pub text: String,
     pub image_spans: Vec<ImageSpan>,
+    /// Highest image chip number issued in this draft. Deleting a chip does not lower it.
+    pub image_counter: usize,
+}
+
+pub(crate) fn image_chip_text(number: usize) -> String {
+    format!("[Image #{number}]")
+}
+
+pub(crate) fn image_display_high_water(spans: &[ImageSpan]) -> usize {
+    spans
+        .iter()
+        .filter_map(|span| image_display_number(&span.placeholder))
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) fn image_display_number(placeholder: &str) -> Option<usize> {
+    let rest = placeholder.strip_prefix("[Image #")?.strip_suffix(']')?;
+    if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

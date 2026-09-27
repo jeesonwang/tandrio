@@ -337,12 +337,17 @@ impl SessionView for TuiView {
 
     fn input_draft(&self) -> ComposerDraft {
         let (text, image_spans) = self.input.materialized_draft();
-        ComposerDraft { text, image_spans }
+        ComposerDraft {
+            text,
+            image_spans,
+            image_counter: self.input.image_counter(),
+        }
     }
 
     fn set_input_draft(&mut self, draft: &ComposerDraft) {
         self.cancel_esc_arm();
-        self.input.restore_draft(&draft.text, &draft.image_spans);
+        self.input
+            .restore_draft(&draft.text, &draft.image_spans, draft.image_counter);
         self.note_composer_replaced();
         self.focus = Focus::Input;
         self.sync_mention_list();

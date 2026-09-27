@@ -311,13 +311,13 @@ fn parked_image_continuation_survives_queue_edit_and_ctrl_c_draft() {
     seed_two_queued(&mut v);
     assert!(v
         .input
-        .insert_image("shot.png", protocol::ImageRef::path("/tmp/shot.png")));
+        .insert_image(protocol::ImageRef::path("/tmp/shot.png")));
     v.handle_crossterm(key('\\'));
     assert!(v.handle_crossterm(key_enter()).is_none());
     assert_eq!(v.input.buffer(), "");
     let draft = v.input_draft();
     assert!(
-        draft.text.contains("[Image: shot.png]"),
+        draft.text.contains("[Image #1]"),
         "Ctrl+C draft must include the parked continuation: {}",
         draft.text
     );
@@ -339,14 +339,14 @@ fn parked_image_continuation_survives_queue_edit_and_ctrl_c_draft() {
         Some(InputEvent::CtrlC {
             edit_stash: Some(stash),
             ..
-        }) if stash.text.contains("[Image: shot.png]") && stash.image_spans.len() == 1
+        }) if stash.text.contains("[Image #1]") && stash.image_spans.len() == 1
     ));
 
     let mut v = TuiView::headless_for_test(80, 24);
     seed_two_queued(&mut v);
     assert!(v
         .input
-        .insert_image("shot.png", protocol::ImageRef::path("/tmp/shot.png")));
+        .insert_image(protocol::ImageRef::path("/tmp/shot.png")));
     v.handle_crossterm(key('\\'));
     assert!(v.handle_crossterm(key_enter()).is_none());
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
@@ -357,7 +357,7 @@ fn parked_image_continuation_survives_queue_edit_and_ctrl_c_draft() {
         Some(InputEvent::QueueAbortEdit { drain: true })
     ));
     assert!(
-        v.input.buffer().contains("[Image: shot.png]"),
+        v.input.buffer().contains("[Image #1]"),
         "cancelling the edit must restore the parked image: {}",
         v.input.buffer()
     );
@@ -372,6 +372,27 @@ fn parked_image_continuation_survives_queue_edit_and_ctrl_c_draft() {
         }
         other => panic!("restored continuation must still submit: {other:?}"),
     }
+}
+
+#[test]
+fn image_number_regression_cancel_empty_queue_edit_resets_composer() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    v.overlays.queue.as_mut().expect("pane").selected = 0;
+    assert!(v.handle_crossterm(key('e')).is_some());
+    assert!(v
+        .input
+        .insert_image(protocol::ImageRef::path("/tmp/deleted.png")));
+    v.input.move_home();
+    v.input.kill_to_line_end();
+    assert!(v.input.is_empty());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Esc)),
+        Some(InputEvent::QueueAbortEdit { drain: true })
+    ));
+    assert!(v.input.insert_image(protocol::ImageRef::path("/tmp/a.png")));
+    assert_eq!(v.input.buffer(), "[Image #1]");
 }
 
 #[test]

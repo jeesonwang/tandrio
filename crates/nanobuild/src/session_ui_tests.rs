@@ -247,6 +247,7 @@ impl SessionView for RecordingView {
         ComposerDraft {
             text: self.input_text(),
             image_spans: self.input_spans.clone(),
+            image_counter: 0,
         }
     }
     fn set_input_draft(&mut self, draft: &ComposerDraft) {
@@ -472,6 +473,7 @@ fn set_recorded_draft(view: &mut RecordingView, text: &str, spans: Vec<ImageSpan
     view.set_input_draft(&ComposerDraft {
         text: text.into(),
         image_spans: spans,
+        image_counter: 0,
     });
 }
 
@@ -1502,6 +1504,7 @@ fn ctrl_c(editing: bool, id: Option<&str>, stash: Option<&str>) -> InputEvent {
         edit_stash: stash.map(|text| ComposerDraft {
             text: text.to_string(),
             image_spans: Vec::new(),
+            image_counter: 0,
         }),
     }
 }
@@ -1862,6 +1865,7 @@ async fn ctrl_c_restore_edited_row_uses_composer_spans() {
             edit_stash: Some(ComposerDraft {
                 text: "D".into(),
                 image_spans: vec![stashed.clone()],
+                image_counter: 0,
             }),
         },
         &mut view,
@@ -1908,6 +1912,7 @@ async fn ctrl_c_restore_stale_composer_keeps_current_spans() {
             edit_stash: Some(ComposerDraft {
                 text: "D".into(),
                 image_spans: vec![stashed.clone()],
+                image_counter: 0,
             }),
         },
         &mut view,
@@ -7230,7 +7235,7 @@ async fn session_ui_chip_only_prompt_attaches_user_images() {
     let mut view = crate::tui::TuiView::headless_for_test(80, 24);
     assert!(view
         .input
-        .insert_image("a.png", protocol::ImageRef::path("/tmp/a.png")));
+        .insert_image(protocol::ImageRef::path("/tmp/a.png")));
     let event = view.handle_crossterm(enter_key()).expect("chip submit");
     rt.dispatch_input(event, &mut view).await;
     let images = wait_user_images(&rt.handle).await;
@@ -7282,7 +7287,7 @@ async fn session_ui_chip_steer_attaches_user_images() {
     rt.running_key = Some(key);
     assert!(view
         .input
-        .insert_image("shot.png", protocol::ImageRef::path("/tmp/shot.png")));
+        .insert_image(protocol::ImageRef::path("/tmp/shot.png")));
     let event = view.handle_crossterm(ctrl_enter_key()).expect("steer");
     assert!(matches!(event, InputEvent::SteerSubmit));
     rt.dispatch_input(event, &mut view).await;
@@ -7317,7 +7322,7 @@ async fn session_ui_chip_skill_attaches_user_images() {
     view.input.insert_str("/skills review ");
     assert!(view
         .input
-        .insert_image("a.png", protocol::ImageRef::path("/tmp/a.png")));
+        .insert_image(protocol::ImageRef::path("/tmp/a.png")));
     let event = view.handle_crossterm(enter_key()).expect("skill submit");
     rt.dispatch_input(event, &mut view).await;
     let images = wait_user_images(&rt.handle).await;

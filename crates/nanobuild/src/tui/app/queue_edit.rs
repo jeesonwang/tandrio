@@ -17,6 +17,7 @@ impl TuiView {
         let draft = ComposerDraft {
             text: row.text.clone(),
             image_spans: row.image_spans.clone(),
+            image_counter: 0,
         };
         let stash = if let Some(session) = self.editing_queue.as_ref() {
             session.stash.clone()
