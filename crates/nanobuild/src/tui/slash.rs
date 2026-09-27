@@ -137,7 +137,7 @@ const COMMANDS: &[SlashEntry] = &[
     },
     SlashEntry {
         command: "/status",
-        help: "Show session status",
+        help: "Show session status and recent notifications",
         tab: "/status ",
         ghost: "",
     },
@@ -641,7 +641,12 @@ mod tests {
                     " [reload | <name>]"
                 ),
                 ("/copy", "Copy an assistant reply", "/copy ", " [last]"),
-                ("/status", "Show session status", "/status ", ""),
+                (
+                    "/status",
+                    "Show session status and recent notifications",
+                    "/status ",
+                    ""
+                ),
                 (
                     "/model",
                     "Switch model for this session",

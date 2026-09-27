@@ -10,6 +10,7 @@ mod input;
 mod mouse;
 mod mouse_selection;
 mod navigation;
+mod notifications;
 mod overlay_commands;
 mod paint_line;
 mod policy;
@@ -29,7 +30,7 @@ use self::selection::*;
 pub(crate) use self::style::compose_style;
 use self::style::*;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
@@ -80,11 +81,14 @@ use super::overlays::{
     queue as queue_overlay, rename as rename_overlay, resume as resume_overlay,
     rewind as rewind_overlay, settings as settings_overlay, skills as skills_overlay,
     status as status_overlay, OverlayCtx, OverlayHost, OverlayLayout, QueueState, RewindState,
-    QUEUE_FOOTER_COMPACT, QUEUE_FOOTER_HINT,
+    QUEUE_FOOTER_HINT,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
-use super::todo_list::{clamp_todo_scroll, render_todo_list, todo_list_rows};
+use super::todo_list::{
+    clamp_todo_scroll, clamp_todo_scroll_in, render_todo_list_in, todo_list_rows,
+    visible_todo_count,
+};
 use super::turn_status::TurnStatus;
 #[cfg(test)]
 use super::BG_RESET;
@@ -133,6 +137,8 @@ pub(crate) struct InputLayout {
 pub(crate) struct Toast {
     text: String,
     until: Instant,
+    remaining: Duration,
+    visible: bool,
     kind: ToastKind,
 }
 
@@ -184,6 +190,7 @@ pub(crate) struct FrameGeometry {
     row_hits: Vec<(usize, Rect)>,
     confirmation_area: Rect,
     cue_area: Rect,
+    header_cue_area: Rect,
     pub(crate) card_layout: Option<CardLayout>,
     modal_row_hits: Vec<(usize, Rect, Option<String>)>,
 }
@@ -278,6 +285,7 @@ pub struct TuiView {
     pub(crate) turn_status: TurnStatus,
     pub(crate) todos: Vec<tools::TodoItem>,
     todo_scroll: usize,
+    todo_scroll_manual: bool,
     todo_generation: u64,
     todo_hidden: bool,
     scrollback: ScrollbackCache,
@@ -285,6 +293,7 @@ pub struct TuiView {
     pub(crate) last_permission_click: Option<(Instant, usize)>,
     pub(crate) permission_press: Option<usize>,
     pub(crate) toast: Option<Toast>,
+    notifications: VecDeque<(String, ToastKind)>,
     pending_esc: Option<PendingEsc>,
     replace_pending: bool,
     clipboard: Arc<dyn Clipboard>,
@@ -398,6 +407,7 @@ impl TuiView {
             turn_status: TurnStatus::default(),
             todos: Vec::new(),
             todo_scroll: 0,
+            todo_scroll_manual: false,
             todo_generation: 0,
             todo_hidden: false,
             scrollback: ScrollbackCache::new(),
@@ -405,6 +415,7 @@ impl TuiView {
             last_permission_click: None,
             permission_press: None,
             toast: None,
+            notifications: VecDeque::new(),
             pending_esc: None,
             replace_pending: false,
             clipboard: Arc::new(SystemClipboard::new()),
@@ -482,6 +493,7 @@ impl TuiView {
     pub(crate) fn clear_todos(&mut self) {
         self.todos.clear();
         self.todo_scroll = 0;
+        self.todo_scroll_manual = false;
         self.todo_generation = 0;
         self.dirty = true;
     }
@@ -525,8 +537,10 @@ impl TuiView {
         if self.geometry.todo_list_area.height == 0 || !self.geometry.todo_list_area.contains(pos) {
             return false;
         }
-        let next = clamp_todo_scroll(
+        self.todo_scroll_manual = true;
+        let next = clamp_todo_scroll_in(
             self.todos.len(),
+            visible_todo_count(self.geometry.todo_list_area.height),
             self.todo_scroll.saturating_add_signed(dir as isize),
         );
         if next != self.todo_scroll {

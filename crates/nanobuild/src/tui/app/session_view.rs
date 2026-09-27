@@ -33,6 +33,7 @@ impl SessionView for TuiView {
             if *generation > self.todo_generation {
                 self.todo_generation = *generation;
                 self.todos = items.clone();
+                self.todo_scroll_manual = false;
                 self.todo_scroll = clamp_todo_scroll(self.todos.len(), self.todo_scroll);
             }
         }
@@ -274,7 +275,7 @@ impl SessionView for TuiView {
         self.dirty
             || self.tool_animation_active()
             || self.turn_status.animation_active()
-            || self.toast.is_some()
+            || self.toast.as_ref().is_some_and(|toast| toast.visible)
             || self.copy_in_flight > 0
             || self.paste_in_flight > 0
     }
@@ -282,7 +283,11 @@ impl SessionView for TuiView {
     fn tick(&mut self, now: Instant) {
         self.drain_copy_results();
         self.drain_paste_results();
-        if self.toast.as_ref().is_some_and(|toast| now >= toast.until) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.visible && now >= toast.until)
+        {
             self.toast = None;
             self.dirty = true;
         }
@@ -391,12 +396,7 @@ impl SessionView for TuiView {
     }
 
     fn toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {
-        self.toast = Some(Toast {
-            text: text.to_string(),
-            until: Instant::now() + duration,
-            kind,
-        });
-        self.dirty = true;
+        self.show_toast(text, duration, kind);
     }
 
     fn hosts_overlays(&self) -> bool {

@@ -56,8 +56,9 @@ impl TuiView {
                         ack
                     }
                 }
-                OverlayOpen::Status { lines } => {
+                OverlayOpen::Status { mut lines } => {
                     self.cancel_esc_arm();
+                    self.append_notifications(&mut lines);
                     self.dismiss_peer_modals(OverlayKind::Status);
                     let ack = self.overlays.open(OverlayOpen::Status { lines });
                     self.focus = Focus::Input;

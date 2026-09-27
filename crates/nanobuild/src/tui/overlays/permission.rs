@@ -127,12 +127,14 @@ pub(crate) fn context_visible(view: &TuiView) -> bool {
         cue: !view.follow
             && (view.last_total.saturating_sub(view.page.max(1) as usize) > 0 || view.new_output),
         toast: view.toast.is_some(),
+        toast_urgent: view.toast.as_ref().is_some_and(|toast| toast.urgent()),
         status: view
             .turn_status
             .line(Instant::now(), width, view.used_tokens)
             .is_some(),
         todo_list_rows: 0,
         queue_list_rows: 0,
+        queue_focused: false,
         input_content_rows: input.lines.len() as u16,
     });
     let layout = layout_permission_card(

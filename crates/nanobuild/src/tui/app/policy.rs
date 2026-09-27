@@ -87,7 +87,7 @@ impl TuiView {
         } else if self.overlays.delete.is_some() {
             Some("y delete · n/Esc cancel")
         } else if matches!(self.overlays.rewind, Some(RewindState::Picker { .. })) {
-            Some("↑/↓ · Enter · Esc")
+            Some("↑/↓ · Enter select · Esc")
         } else if matches!(self.overlays.rewind, Some(RewindState::Confirm { .. })) {
             Some("y rewind · n/Esc cancel")
         } else if self.overlays.resume.is_some()
@@ -98,13 +98,13 @@ impl TuiView {
         {
             None
         } else if self.overlays.copy.is_some() {
-            Some("↑/↓ · Enter · Esc")
+            Some("↑/↓ · Enter copy · Esc close")
         } else if self.overlays.status.is_some() {
             Some("↑/↓ · Enter copy value · Esc")
         } else if self.overlays.model.is_some() {
-            Some("↑/↓ · Enter · Esc")
+            Some("↑/↓ · Enter select · Esc close")
         } else if self.overlays.rename.is_some() {
-            Some("Enter · Esc")
+            Some("Enter save · Esc close")
         } else if self.overlays.queue_focused() {
             Some(QUEUE_FOOTER_HINT)
         } else if self.mention_card_open() {

@@ -197,9 +197,11 @@ pub(crate) struct LayoutRequest {
     pub confirmation: bool,
     pub cue: bool,
     pub toast: bool,
+    pub toast_urgent: bool,
     pub status: bool,
     pub todo_list_rows: u16,
     pub queue_list_rows: u16,
+    pub queue_focused: bool,
     pub input_content_rows: u16,
 }
 
@@ -826,7 +828,54 @@ fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 11])
     }
 }
 
+fn compact_request(mut req: LayoutRequest) -> LayoutRequest {
+    if req.permission || req.slash_rows > 0 || req.height < 10 {
+        return req;
+    }
+    let transcript = if req.height >= 24 {
+        6
+    } else if req.height >= 16 {
+        4
+    } else {
+        2
+    };
+    let packed = req.height.saturating_sub(outer_vpad(req.height) * 2);
+    // Header, footer, header gap, input borders, and a readable transcript.
+    let fixed = 5 + transcript + u16::from(req.status) + u16::from(req.toast) + u16::from(req.cue);
+    let budget = packed.saturating_sub(fixed);
+    let mut input = req.input_content_rows.clamp(1, 6);
+    let fits = |todo: u16, queue: u16, input: u16| {
+        todo.saturating_add(queue).saturating_add(input) <= budget
+    };
+    if !fits(req.todo_list_rows, req.queue_list_rows, input) {
+        req.todo_list_rows = req.todo_list_rows.min(3);
+    }
+    if !fits(req.todo_list_rows, req.queue_list_rows, input) {
+        req.queue_list_rows = req
+            .queue_list_rows
+            .min(if req.queue_focused { 3 } else { 1 });
+    }
+    if !fits(req.todo_list_rows, req.queue_list_rows, input) {
+        req.todo_list_rows = req.todo_list_rows.min(1);
+    }
+    while input > 1 && !fits(req.todo_list_rows, req.queue_list_rows, input) {
+        input -= 1;
+    }
+    if !fits(req.todo_list_rows, req.queue_list_rows, input) {
+        req.todo_list_rows = 0;
+    }
+    if !fits(req.todo_list_rows, req.queue_list_rows, input) {
+        req.queue_list_rows = req.queue_list_rows.min(1);
+    }
+    req.input_content_rows = input;
+    req
+}
+
 fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
+    allocate_stacked_screen_inner(compact_request(req))
+}
+
+fn allocate_stacked_screen_inner(req: LayoutRequest) -> ScreenLayout {
     let h = req.height;
     let w = req.width;
     if h == 0 {
@@ -911,7 +960,7 @@ fn allocate_stacked_screen(req: LayoutRequest) -> ScreenLayout {
         footer,
     );
 
-    if !fits_with_trans {
+    if !fits_with_trans && !req.toast_urgent {
         toast = 0;
         fits_with_trans = refresh(
             header,
@@ -1207,7 +1256,8 @@ pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
     base_req.permission = false;
     base_req.permission_body_lines = 0;
     base_req.slash_rows = 0;
-    let mut base = allocate_stacked_screen(base_req);
+    // Keep the composer's existing size when measuring space for an overlay.
+    let mut base = allocate_stacked_screen_inner(base_req);
     let useful = useful_card_height(&req);
     if base.transcript.height < useful {
         if fallback.mode == LayoutMode::Normal {
@@ -1465,8 +1515,10 @@ mod tests {
             confirmation: false,
             cue: false,
             toast: false,
+            toast_urgent: false,
             status: false,
             queue_list_rows: 0,
+            queue_focused: false,
             todo_list_rows: 0,
             input_content_rows: 1,
         }
@@ -1575,12 +1627,7 @@ mod tests {
     }
 
     #[test]
-    fn allocate_screen_shrinks_todo_list_before_queue() {
-        // Height 10 has no vertical pad, so pack_h is 10. Header, status,
-        // footer, a 3-row composer, and 3 queue rows already use 9, plus the
-        // reserved transcript row. A 4-row todo band cannot fit, so it drops
-        // to 0 while the queue stays at 3. Height 12 still leaves room for
-        // 2 todo rows and does not prove the band yields first.
+    fn allocate_screen_compacts_cards_to_keep_transcript_readable() {
         let mut r = req(80, 10);
         r.status = true;
         r.todo_list_rows = 4;
@@ -1588,7 +1635,8 @@ mod tests {
         r.input_content_rows = 1;
         let screen = allocate_screen(r);
         assert_eq!(screen.todo_list.height, 0);
-        assert_eq!(screen.queue_list.height, 3);
+        assert_eq!(screen.queue_list.height, 1);
+        assert!(screen.transcript.height >= 2);
     }
 
     #[test]

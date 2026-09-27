@@ -535,7 +535,7 @@ fn toast_renders_when_idle_and_expires_on_tick() {
         "active toast must keep the view ticking so it can expire"
     );
 
-    v.tick(Instant::now() + Duration::from_secs(3));
+    v.tick(Instant::now() + Duration::from_secs(7));
     assert!(
         !(0..v.test_backend().buffer().area().height)
             .any(|y| buffer_row(&v, y).contains("rewind cannot be stopped")),
@@ -997,6 +997,8 @@ fn toast_paints_kind_colors() {
     v.draw().unwrap();
     let y = find_row(&v, "rewind cannot be stopped").expect("danger toast");
     assert_eq!(fg_of_text(&v, y, "rewind cannot be stopped"), rgb(FAILED));
+
+    v.tick(Instant::now() + Duration::from_secs(7));
 
     v.toast(
         "\u{26A0} Accept-edits ON: file edits auto-run",

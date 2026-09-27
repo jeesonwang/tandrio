@@ -1,3 +1,4 @@
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use tools::{TodoItem, TodoStatus};
@@ -20,23 +21,65 @@ pub(crate) fn todo_list_rows(items: &[TodoItem]) -> u16 {
 }
 
 pub(crate) fn clamp_todo_scroll(len: usize, scroll: usize) -> usize {
-    scroll.min(len.saturating_sub(TODO_WINDOW))
+    clamp_todo_scroll_in(len, TODO_WINDOW, scroll)
+}
+
+pub(crate) fn clamp_todo_scroll_in(len: usize, visible: usize, scroll: usize) -> usize {
+    scroll.min(len.saturating_sub(visible.max(1)))
+}
+
+pub(crate) fn visible_todo_count(height: u16) -> usize {
+    if height == 0 {
+        0
+    } else {
+        height.saturating_sub(2).max(1).min(TODO_WINDOW as u16) as usize
+    }
 }
 
 fn content_rows(items: &[TodoItem]) -> u16 {
     items.len().min(TODO_WINDOW) as u16
 }
 
+#[cfg(test)]
 pub(crate) fn render_todo_list(
     items: &[TodoItem],
     width: usize,
     palette: TodoPalette,
     scroll: usize,
 ) -> Vec<Line<'static>> {
-    if items.is_empty() || width == 0 {
+    render_todo_list_in(items, Rect::new(0, 0, width as u16, 7), palette, scroll)
+}
+
+pub(crate) fn render_todo_list_in(
+    items: &[TodoItem],
+    area: Rect,
+    palette: TodoPalette,
+    scroll: usize,
+) -> Vec<Line<'static>> {
+    let width = area.width as usize;
+    if items.is_empty() || width == 0 || area.height == 0 {
         return Vec::new();
     }
-    let window = visible_items(items, scroll);
+    let visible = visible_todo_count(area.height);
+    let start = clamp_todo_scroll_in(items.len(), visible, scroll);
+    let window = &items[start..(start + visible).min(items.len())];
+    if area.height < 3 {
+        let (done, total) = progress(items);
+        let item = &window[0];
+        let (icon, style) = row_style(item.status, palette);
+        let prefix = clip_body(&format!("≡ Todos {done}/{total} · "), width);
+        let body_width = width.saturating_sub(prefix.width());
+        return vec![Line::from(vec![
+            Span::styled(prefix, title_style(palette.header_title)),
+            Span::styled(
+                clip_body(
+                    &format!("{icon} {}", flatten_content(&item.content)),
+                    body_width,
+                ),
+                style,
+            ),
+        ])];
+    }
     let inner = window
         .iter()
         .map(|item| render_item(item, width.saturating_sub(2), palette))
@@ -49,12 +92,6 @@ pub(crate) fn render_todo_list(
     lines.extend(inner.into_iter().map(|line| enclose(line, width, palette)));
     lines.push(edge('╰', '╯', width, palette));
     lines
-}
-
-fn visible_items(items: &[TodoItem], scroll: usize) -> &[TodoItem] {
-    let start = clamp_todo_scroll(items.len(), scroll);
-    let end = (start + TODO_WINDOW).min(items.len());
-    &items[start..end]
 }
 
 fn progress(items: &[TodoItem]) -> (usize, usize) {

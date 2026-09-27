@@ -82,7 +82,8 @@ impl TuiView {
             .line_for_theme(now, width, self.used_tokens, self.theme);
         let cue_page = self.page.max(1) as usize;
         let visible_end = self.scroll.saturating_add(cue_page);
-        let cue_active = !self.follow && self.scrollback.last_content_end() > visible_end;
+        let cue_active =
+            !self.follow && (self.new_output || self.scrollback.last_content_end() > visible_end);
         let mut screen = allocate_screen(LayoutRequest {
             width: self.width.max(1),
             height: self.height,
@@ -101,9 +102,11 @@ impl TuiView {
             confirmation: false,
             cue: cue_active && !self.overlays.queue_painted(),
             toast: self.toast.is_some(),
+            toast_urgent: self.toast.as_ref().is_some_and(Toast::urgent),
             status: status_line.is_some(),
             todo_list_rows: self.todo_list_row_budget(),
             queue_list_rows: self.overlays.queue_list_rows(self.queued.len()),
+            queue_focused: self.overlays.queue_focused(),
             input_content_rows: estimated.lines.len() as u16,
         });
         // Keep the pending diff in the uncovered transcript viewport.
@@ -118,26 +121,24 @@ impl TuiView {
         self.geometry.input_area = screen.input;
         self.geometry.queue_list_area = screen.queue_list;
         self.geometry.todo_list_area = screen.todo_list;
-        let header = render_header(
-            self.branch.as_deref(),
-            &self.cwd_disp,
-            self.used_tokens,
-            self.context_window,
-            width,
-        );
-        let header_line = paint_header(
-            &header,
-            self.branch.as_deref(),
-            self.used_tokens,
-            self.context_window,
-            self.auto_compact_threshold_percent,
-        );
+        let cue_visible = screen.cue.height > 0 && cue_active && self.can_show_follow_cue();
+        let (header_line, header_cue_width) =
+            self.prepare_header(width, cue_active && !cue_visible);
+        let header_cue_area = if screen.header.height > 0 && header_cue_width > 0 {
+            Rect::new(
+                screen.header.right() - header_cue_width,
+                screen.header.y,
+                header_cue_width,
+                1,
+            )
+        } else {
+            Rect::default()
+        };
         let footer_line = self.prepare_footer(width, slash_open, mention_open);
         let toast_line = self
             .toast
             .as_ref()
             .map(|toast| paint_toast(&truncate_cols(&toast.text, width), toast.kind));
-        let cue_visible = screen.cue.height > 0 && cue_active && self.can_show_follow_cue();
         let cue_line = cue_visible.then(|| {
             centered_label_line(
                 follow_cue_label(self.new_output),
@@ -264,10 +265,22 @@ impl TuiView {
         let resume_home = dirs::home_dir();
         let resume_now = SystemTime::now();
         let theme = self.theme;
+        if !self.todo_scroll_manual && screen.todo_list.height > 0 {
+            let current = self
+                .todos
+                .iter()
+                .position(|item| item.status == tools::TodoStatus::InProgress)
+                .unwrap_or(0);
+            self.todo_scroll = clamp_todo_scroll_in(
+                self.todos.len(),
+                visible_todo_count(screen.todo_list.height),
+                current,
+            );
+        }
         let todo_lines = if screen.todo_list.height > 0 {
-            render_todo_list(
+            render_todo_list_in(
                 &self.todos,
-                screen.todo_list.width as usize,
+                screen.todo_list,
                 todo_palette(theme),
                 self.todo_scroll,
             )
@@ -475,7 +488,8 @@ impl TuiView {
                 }
             }
         });
-        self.commit_frame(
+        let toast_visible = screen.toast.height > 0;
+        let result = self.commit_frame(
             draw_result,
             FrameCommit {
                 chrome,
@@ -489,6 +503,11 @@ impl TuiView {
                 total,
                 follow_off,
             },
-        )
+        );
+        if result.is_ok() {
+            self.geometry.header_cue_area = header_cue_area;
+            self.update_toast_visibility(toast_visible, now);
+        }
+        result
     }
 }

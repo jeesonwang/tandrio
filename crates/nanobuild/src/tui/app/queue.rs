@@ -49,19 +49,15 @@ impl TuiView {
                 };
                 let palette = queue_palette(self.theme);
                 let scroll = self.overlays.queue_scroll;
-                queue_list_lines = queue_overlay::render_list(
+                queue_list_lines = queue_overlay::render_list_in(
                     &self.queued,
-                    screen.queue_list.width as usize,
+                    screen.queue_list,
                     overlay.focused,
                     selected,
                     scroll,
                     self.editing_queue.as_ref().map(|s| s.prompt_id.as_str()),
                     palette,
                 );
-                let height = screen.queue_list.height as usize;
-                if queue_list_lines.len() > height {
-                    queue_list_lines.truncate(height);
-                }
                 let mut item_ordinal = 0usize;
                 for (line_index, line) in queue_list_lines.iter().enumerate() {
                     if !queue_line_is_item(line) {

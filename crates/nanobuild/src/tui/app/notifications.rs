@@ -1,0 +1,82 @@
+use super::*;
+
+const NOTIFICATION_LIMIT: usize = 20;
+const ERROR_TOAST_DURATION: Duration = Duration::from_secs(6);
+
+fn is_error_notice(text: &str, kind: ToastKind) -> bool {
+    // The red permission announcement describes current state. A subsequent
+    // mode switch must be able to replace it immediately.
+    kind == ToastKind::Danger && text != super::super::permission_toggle_notice(true, true)
+}
+
+impl Toast {
+    pub(crate) fn urgent(&self) -> bool {
+        is_error_notice(&self.text, self.kind)
+    }
+}
+
+impl TuiView {
+    pub(super) fn show_toast(&mut self, text: &str, duration: Duration, kind: ToastKind) {
+        // Escape's short-lived key hint is not a session notification.
+        let transient = self
+            .pending_esc
+            .as_ref()
+            .and_then(|pending| esc_arm_hint(pending.arm))
+            == Some(text);
+        if !transient
+            && self
+                .notifications
+                .back()
+                .is_none_or(|(last, last_kind)| last != text || *last_kind != kind)
+        {
+            self.notifications.push_back((text.to_string(), kind));
+            if self.notifications.len() > NOTIFICATION_LIMIT {
+                self.notifications.pop_front();
+            }
+        }
+        let urgent = is_error_notice(text, kind);
+        if !urgent
+            && self.toast.as_ref().is_some_and(|toast| {
+                toast.urgent() && (!toast.visible || Instant::now() < toast.until)
+            })
+        {
+            return;
+        }
+        let duration = if urgent {
+            duration.max(ERROR_TOAST_DURATION)
+        } else {
+            duration
+        };
+        self.toast = Some(Toast {
+            text: text.to_string(),
+            until: Instant::now() + duration,
+            remaining: duration,
+            visible: false,
+            kind,
+        });
+        self.dirty = true;
+    }
+
+    pub(super) fn update_toast_visibility(&mut self, visible: bool, now: Instant) {
+        if let Some(toast) = self.toast.as_mut() {
+            if visible && !toast.visible {
+                toast.until = now + toast.remaining;
+            } else if !visible && toast.visible {
+                toast.remaining = toast.until.saturating_duration_since(now);
+            }
+            toast.visible = visible;
+        }
+    }
+
+    pub(super) fn append_notifications(&self, lines: &mut Vec<(String, String)>) {
+        for (index, (text, kind)) in self.notifications.iter().rev().enumerate() {
+            let label = match kind {
+                ToastKind::Danger if is_error_notice(text, *kind) => "error",
+                ToastKind::Danger => "permission",
+                ToastKind::Info => "info",
+                ToastKind::Permission => "permission",
+            };
+            lines.push((format!("Recent {label} {}", index + 1), text.clone()));
+        }
+    }
+}

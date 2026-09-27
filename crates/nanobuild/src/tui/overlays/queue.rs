@@ -1,4 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
@@ -119,14 +120,7 @@ fn reorder(state: &mut QueueState, delta: i32, ctx: OverlayCtx<'_>) -> Option<In
 }
 
 pub(crate) fn visible_item_count(planned: usize, height: u16) -> usize {
-    if planned == 0 || height == 0 {
-        return 0;
-    }
-    if height as usize >= planned + 2 {
-        planned
-    } else {
-        planned.min(height as usize - 1)
-    }
+    planned.min(height.saturating_sub(2) as usize)
 }
 
 pub(crate) fn clamp_queue_scroll(len: usize, visible: usize, scroll: usize) -> usize {
@@ -157,6 +151,7 @@ pub(crate) fn list_height(queued_len: usize, _focused: bool) -> u16 {
     2 + queued_len.min(QUEUE_WINDOW) as u16
 }
 
+#[cfg(test)]
 pub(crate) fn render_list(
     queued: &[QueuedPromptView],
     width: usize,
@@ -166,15 +161,45 @@ pub(crate) fn render_list(
     editing_id: Option<&str>,
     palette: QueuePalette,
 ) -> Vec<Line<'static>> {
-    if queued.is_empty() {
+    render_list_in(
+        queued,
+        Rect::new(0, 0, width as u16, 7),
+        focused,
+        selected,
+        scroll,
+        editing_id,
+        palette,
+    )
+}
+
+pub(crate) fn render_list_in(
+    queued: &[QueuedPromptView],
+    area: Rect,
+    focused: bool,
+    selected: usize,
+    scroll: usize,
+    editing_id: Option<&str>,
+    palette: QueuePalette,
+) -> Vec<Line<'static>> {
+    if queued.is_empty() || area.height == 0 {
         return Vec::new();
+    }
+    let width = area.width as usize;
+    if area.height < 3 {
+        return vec![Line::from(Span::styled(
+            clip_body(
+                &format!("≡ Queue {} queued · ↑ to review", queued.len()),
+                width,
+            ),
+            title_style(palette.header_title),
+        ))];
     }
     let scroll = scroll.min(queued.len().saturating_sub(1));
     let visible: Vec<(usize, &QueuedPromptView)> = queued
         .iter()
         .enumerate()
         .skip(scroll)
-        .take(QUEUE_WINDOW)
+        .take(visible_item_count(QUEUE_WINDOW, area.height))
         .collect();
     match width {
         0 => std::iter::repeat_with(Line::default)
@@ -1013,11 +1038,11 @@ mod tests {
     }
 
     #[test]
-    fn queue_card_visible_item_count_drops_the_bottom_before_items() {
+    fn queue_card_visible_item_count_preserves_both_borders() {
         assert_eq!(visible_item_count(5, 0), 0);
         assert_eq!(visible_item_count(5, 1), 0);
-        assert_eq!(visible_item_count(5, 2), 1);
-        assert_eq!(visible_item_count(5, 6), 5);
+        assert_eq!(visible_item_count(5, 2), 0);
+        assert_eq!(visible_item_count(5, 6), 4);
         assert_eq!(visible_item_count(5, 7), 5);
         assert_eq!(visible_item_count(1, 3), 1);
     }

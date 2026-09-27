@@ -63,8 +63,8 @@ fn set_queue_auto_shows_unfocused() {
     assert!(!v.modal_overlay_open());
     let _ = v.draw();
     assert!(
-        !buffer_has(&v, "Enter send now"),
-        "unfocused footer must not use the queue hint\n{}",
+        buffer_has(&v, "Enter send now"),
+        "an empty composer can send the running queue head\n{}",
         v.test_backend()
     );
     assert!(buffer_has(&v, "queued 2"), "{}", v.test_backend());
@@ -1392,7 +1392,7 @@ fn queue_card_page_down_uses_the_visible_window() {
     v.overlays.queue_scroll = 0;
     v.overlays.queue.as_mut().expect("pane").selected = 0;
     assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
-    assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 2);
+    assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 1);
 }
 
 #[test]
@@ -1484,11 +1484,11 @@ fn queue_card_shrink_keeps_an_offscreen_row_outside() {
         .is_none());
     assert_eq!(v.overlays.queue_scroll, 0);
     assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 5);
-    // 80×11 drops one visible row (5 → 4) without zeroing the list.
+    // 80×11 keeps a smaller card with complete borders.
     v.test_backend_mut().resize(80, 11);
     assert!(v.handle_crossterm(Event::Resize(80, 11)).is_none());
     let _ = v.draw();
-    assert_eq!(v.overlays.queue_visible, 4);
+    assert_eq!(v.overlays.queue_visible, 1);
     assert_eq!(
         v.overlays.queue_scroll, 0,
         "a row the wheel already left outside stays outside"
@@ -1515,8 +1515,8 @@ fn queue_card_shrink_keeps_an_offscreen_row_outside() {
     v.test_backend_mut().resize(80, 11);
     assert!(v.handle_crossterm(Event::Resize(80, 11)).is_none());
     let _ = v.draw();
-    assert_eq!(v.overlays.queue_visible, visible - 1);
-    assert_eq!(v.overlays.queue_scroll, selected + 1 - (visible - 1));
+    assert_eq!(v.overlays.queue_visible, 1);
+    assert_eq!(v.overlays.queue_scroll, selected);
     let scroll = v.overlays.queue_scroll;
     let visible = v.overlays.queue_visible;
     assert!(selected >= scroll && selected < scroll + visible);
