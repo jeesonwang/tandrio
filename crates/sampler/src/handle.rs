@@ -288,6 +288,11 @@ impl SamplerHandle {
         self.runtime_config().context_window
     }
 
+    /// Model id on the endpoint last confirmed by `update_endpoint`.
+    pub fn model(&self) -> String {
+        lock_endpoint(&self.endpoint).model.clone()
+    }
+
     pub fn max_completion_tokens(&self) -> u32 {
         self.runtime_config().max_completion_tokens
     }

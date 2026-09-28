@@ -8,9 +8,11 @@ use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
 use tools::{PermissionHandle, SessionPolicy, ToolBridge};
 
+use protocol::ThinkingLevel;
+
 use super::{
-    ExtensionOps, ExtensionSnapshot, InjectTestPause, SessionCommand, SessionEventReceiver,
-    SubscribeError, TurnOutcome,
+    ExtensionOps, ExtensionSnapshot, InjectTestPause, RewindTestHold, RouteSnapshot,
+    SessionCommand, SessionEventReceiver, SubscribeError, TurnOutcome,
 };
 
 pub struct SubmittedOperation {
@@ -36,6 +38,7 @@ pub struct SessionHandle {
     bridge: Option<Arc<ToolBridge>>,
     chat: Option<ChatStateHandle>,
     inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
+    rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -69,6 +72,7 @@ impl SessionHandle {
             bridge: None,
             chat: None,
             inject_pause: Arc::new(Mutex::new(None)),
+            rewind_test_hold: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -82,6 +86,18 @@ impl SessionHandle {
 
     pub fn set_inject_test_pause(&self, pause: Option<InjectTestPause>) {
         *self.inject_pause.lock().expect("inject pause") = pause;
+    }
+
+    pub(crate) fn with_rewind_test_hold(
+        mut self,
+        rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
+    ) -> Self {
+        self.rewind_test_hold = rewind_test_hold;
+        self
+    }
+
+    pub fn set_rewind_test_hold(&self, hold: Option<RewindTestHold>) {
+        *self.rewind_test_hold.lock().expect("rewind hold") = hold;
     }
 
     pub(crate) fn with_session_policy(mut self, policy: SessionPolicy) -> Self {
@@ -221,6 +237,39 @@ impl SessionHandle {
             model,
             context_window,
             max_completion_tokens,
+            respond_to: tx,
+        });
+        rx.await.map_err(|_| "session actor closed".to_string())?
+    }
+
+    pub async fn replace_routes(
+        &self,
+        routes: Vec<RouteSnapshot>,
+        default_thinking_level: ThinkingLevel,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::ReplaceRoutes {
+            routes,
+            default_thinking_level,
+            respond_to: tx,
+        });
+        let _ = rx.await;
+    }
+
+    pub async fn set_route(&self, route_name: String, model_id: String) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::SetRoute {
+            route_name,
+            model_id,
+            respond_to: tx,
+        });
+        rx.await.map_err(|_| "session actor closed".to_string())?
+    }
+
+    pub async fn set_effort(&self, level: ThinkingLevel) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::SetEffort {
+            level,
             respond_to: tx,
         });
         rx.await.map_err(|_| "session actor closed".to_string())?

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use protocol::{
-    AssistantItem, ConversationItem, ProviderScope, TokenUsage, ToolResultItem, ToolSpec,
+    AssistantItem, ConversationItem, ProviderScope, RouteItem, TokenUsage, ToolResultItem, ToolSpec,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
@@ -235,6 +235,16 @@ impl ChatStateHandle {
 
     pub async fn push_item(&self, item: ConversationItem) -> ChatResult<()> {
         self.push(item).await
+    }
+
+    /// Append one route through the open writer. v1/v2 files are rewritten to header 3
+    /// and reopened so later appends do not keep the pre-rename inode.
+    pub async fn append_route(&self, item: RouteItem) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::AppendRoute { item, reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
     pub async fn push_items_batch(&self, items: Vec<ConversationItem>) -> ChatResult<()> {

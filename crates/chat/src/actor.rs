@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use protocol::{ConversationItem, TokenUsage};
+use protocol::{ConversationItem, RouteItem, TokenUsage};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -132,6 +132,18 @@ pub(crate) async fn run(
                         &mut persistence,
                         &mut items,
                         &mut ledger,
+                        &mut failed,
+                        &rewind_pause,
+                        item,
+                    )
+                    .await,
+                );
+            }
+            ChatCommand::AppendRoute { item, reply } => {
+                let _ = reply.send(
+                    append_route(
+                        &mut persistence,
+                        &mut items,
                         &mut failed,
                         &rewind_pause,
                         item,
@@ -451,6 +463,44 @@ async fn push_batch(
 
 fn starts_prompt_user(item: &ConversationItem) -> bool {
     matches!(item, ConversationItem::User(_)) && !item.is_environment_context()
+}
+
+fn route_file_needs_upgrade(persistence: &ChatPersistence) -> bool {
+    match persistence {
+        ChatPersistence::File { format, .. } => matches!(
+            format,
+            persist::PersistenceFormat::LegacyV1 | persist::PersistenceFormat::SchemaV2
+        ),
+        ChatPersistence::Injected(_) => false,
+    }
+}
+
+async fn append_route(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    failed: &mut Option<String>,
+    rewind_pause: &Option<RewindPause>,
+    item: RouteItem,
+) -> ChatResult<()> {
+    rewind_blocked(rewind_pause)?;
+    snapshot(failed, || ())?;
+    let route = ConversationItem::Route(item);
+    if route_file_needs_upgrade(persistence) {
+        let mut next = items.clone();
+        next.push(route);
+        let rewrite = persistence.rewrite(&next).await;
+        if recover_committed_rewrite(persistence, rewrite, failed).await? {
+            *items = next;
+        }
+        return Ok(());
+    }
+    match persistence.append(&route).await {
+        Ok(()) => {
+            items.push(route);
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn push(

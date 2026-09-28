@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use protocol::ConversationRequest;
@@ -32,6 +32,8 @@ pub struct ScriptedProbe {
     pub subscriptions: Arc<AtomicU32>,
     pub active_requests: Arc<AtomicU32>,
     pub requests: Arc<Mutex<Vec<ConversationRequest>>>,
+    /// When set, `UpdateEndpoint` acks `sampler channel closed` and does not apply.
+    pub reject_endpoint_updates: Arc<AtomicBool>,
 }
 
 impl ScriptedProbe {
@@ -59,11 +61,13 @@ pub fn scripted_handle_with_limits(
     let subscriptions = Arc::new(AtomicU32::new(0));
     let active_requests = Arc::new(AtomicU32::new(0));
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let reject_endpoint_updates = Arc::new(AtomicBool::new(false));
     let probe = ScriptedProbe {
         submits: submits.clone(),
         subscriptions: subscriptions.clone(),
         active_requests: active_requests.clone(),
         requests: requests.clone(),
+        reject_endpoint_updates: reject_endpoint_updates.clone(),
     };
     let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig {
         context_window,
@@ -103,6 +107,7 @@ pub fn scripted_handle_with_limits(
         submits,
         active_requests,
         requests,
+        reject_endpoint_updates,
     ));
     (handle, probe)
 }
@@ -116,6 +121,7 @@ async fn scripted_actor(
     submits: Arc<AtomicU32>,
     active_requests: Arc<AtomicU32>,
     requests: Arc<Mutex<Vec<ConversationRequest>>>,
+    reject_endpoint_updates: Arc<AtomicBool>,
 ) {
     let mut scripts: VecDeque<ScriptedResponse> = scripts.into();
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
@@ -165,6 +171,10 @@ async fn scripted_actor(
             }
             SamplerCommand::DiscoveryFinished { .. } => {}
             SamplerCommand::UpdateEndpoint { update, ack } => {
+                if reject_endpoint_updates.load(Ordering::SeqCst) {
+                    let _ = ack.send(Err("sampler channel closed".to_string()));
+                    continue;
+                }
                 let mut runtime = lock_runtime(&runtime);
                 runtime.context_window = update.context_window;
                 runtime.max_completion_tokens = update.max_completion_tokens;

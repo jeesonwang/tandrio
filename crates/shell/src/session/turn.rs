@@ -3,8 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use chat::{rewind::CheckpointTaint, ChatError, CONTINUATION_PREFIX};
 use protocol::{
-    validate_provider_state_limits, ConversationItem, ConversationResponse, ImageRef,
-    InvocationOutcome, InvocationPhase, SkillInvocationDisplay, UserItem,
+    validate_provider_state_limits, ApiBackend, ConversationItem, ConversationRequest,
+    ConversationResponse, ImageRef, InvocationOutcome, InvocationPhase, ReasoningRequest,
+    SkillInvocationDisplay, ThinkingLevel, UserItem,
 };
 use sampler::{estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent};
 use skills::{
@@ -440,6 +441,38 @@ pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError)
     TurnOutcome::Error { message }
 }
 
+pub(crate) fn stamp_reasoning(request: &mut ConversationRequest, ctx: &TurnCtx) {
+    request.reasoning = reasoning_request(ctx);
+}
+
+fn reasoning_request(ctx: &TurnCtx) -> ReasoningRequest {
+    if !ctx.reasoning {
+        return ReasoningRequest::Omit;
+    }
+    let level = *ctx
+        .thinking_level
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let level = match level {
+        Some(level) => level,
+        None => return ReasoningRequest::Omit,
+    };
+    let effort = match ctx.thinking_map.get(&level) {
+        Some(effort) => effort.clone(),
+        None => return ReasoningRequest::Omit,
+    };
+    match ctx.provider_scope.backend {
+        ApiBackend::Messages => {
+            if level == ThinkingLevel::Off {
+                ReasoningRequest::MessagesDisabled
+            } else {
+                ReasoningRequest::MessagesAdaptive { effort }
+            }
+        }
+        ApiBackend::ChatCompletions | ApiBackend::Responses => ReasoningRequest::Effort(effort),
+    }
+}
+
 fn budget_filtered_request(
     req: &mut protocol::ConversationRequest,
     accepts_images: bool,
@@ -660,6 +693,7 @@ pub(crate) async fn process_conversation_turn(
         if images_omitted && !images_omitted_emitted.swap(true, Ordering::Relaxed) {
             let _ = ctx.events.send(SessionEvent::ImagesOmitted);
         }
+        stamp_reasoning(&mut req, &ctx);
         ctx.sampler
             .submit_with_token_estimate(request_id.clone(), req, token_estimate);
         let response = match drain_sample(

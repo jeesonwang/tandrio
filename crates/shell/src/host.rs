@@ -157,6 +157,14 @@ fn finish_session(
         cmd_tx: mpsc::unbounded_channel().0,
         inject_pause: TurnCtx::idle_inject_pause(),
         accepts_images: true,
+        routes: Vec::new(),
+        default_thinking_level: protocol::ThinkingLevel::Medium,
+        route_name: String::new(),
+        reasoning: false,
+        thinking_level: TurnCtx::idle_thinking_level(),
+        thinking_map: BTreeMap::new(),
+        sampling_blocked: false,
+        rewind_test_hold: TurnCtx::idle_rewind_hold(),
     };
     session::spawn(built.agent, turn_ctx, event_rx)
 }

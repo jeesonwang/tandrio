@@ -270,6 +270,14 @@ async fn turn_ctx(
         cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
         inject_pause: shell::TurnCtx::idle_inject_pause(),
         accepts_images: true,
+        routes: Vec::new(),
+        default_thinking_level: protocol::ThinkingLevel::Medium,
+        route_name: String::new(),
+        reasoning: false,
+        thinking_level: TurnCtx::idle_thinking_level(),
+        thinking_map: std::collections::BTreeMap::new(),
+        sampling_blocked: false,
+        rewind_test_hold: TurnCtx::idle_rewind_hold(),
     };
     (ctx, chat, rx)
 }

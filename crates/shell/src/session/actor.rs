@@ -559,6 +559,12 @@ impl SessionActor {
         request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) -> bool {
+        if self.turn_ctx.sampling_blocked {
+            let _ = respond_to.send(TurnOutcome::Error {
+                message: "model switch failed".into(),
+            });
+            return false;
+        }
         if !turn_request_spans_ok(&request) {
             let _ = respond_to.send(TurnOutcome::Error {
                 message: "image attachment state invalid".into(),
@@ -1349,6 +1355,152 @@ impl SessionActor {
         let _ = respond_to.send(Ok(()));
     }
 
+    fn route_switch_busy(&self) -> bool {
+        self.running.is_some() || !self.queued.is_empty() || self.skills_reload.is_some()
+    }
+
+    fn stored_thinking(&self) -> Option<protocol::ThinkingLevel> {
+        *self
+            .turn_ctx
+            .thinking_level
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn store_thinking(&mut self, level: Option<protocol::ThinkingLevel>) {
+        *self
+            .turn_ctx
+            .thinking_level
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = level;
+    }
+
+    async fn apply_set_route(
+        &mut self,
+        route_name: String,
+        model_id: String,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    ) {
+        if self.route_switch_busy() {
+            let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+            return;
+        }
+        let snapshot = match self
+            .turn_ctx
+            .routes
+            .iter()
+            .find(|route| route.route_name == route_name && route.model_id == model_id)
+            .cloned()
+        {
+            Some(snapshot) => snapshot,
+            None => {
+                let _ = respond_to.send(Err("unknown model".into()));
+                return;
+            }
+        };
+        let same = self.turn_ctx.route_name == route_name
+            && self.turn_ctx.provider_scope.model == model_id;
+        if same && !self.turn_ctx.sampling_blocked {
+            let _ = respond_to.send(Ok(()));
+            return;
+        }
+        // A blocked session must append again so the last route row matches the
+        // sampler. The same model keeps the level already chosen with /effort.
+        let thinking = if same {
+            self.stored_thinking()
+        } else {
+            thinking_for_snapshot(&snapshot, self.turn_ctx.default_thinking_level)
+        };
+        let previous = protocol::RouteItem {
+            provider: self.turn_ctx.route_name.clone(),
+            model: self.turn_ctx.provider_scope.model.clone(),
+            thinking: self.stored_thinking(),
+        };
+        let saved = protocol::RouteItem {
+            provider: snapshot.route_name.clone(),
+            model: snapshot.model_id.clone(),
+            thinking,
+        };
+        if self.turn_ctx.chat.append_route(saved).await.is_err() {
+            let _ = respond_to.send(Err("route save failed".into()));
+            return;
+        }
+        let scope = match sampler::derive_provider_scope(
+            snapshot.endpoint.api_backend,
+            None,
+            snapshot.model_id.clone(),
+            &snapshot.endpoint.base_url,
+        ) {
+            Ok(scope) => scope,
+            Err(_) => {
+                self.finish_failed_switch(previous, respond_to).await;
+                return;
+            }
+        };
+        let accepts_images = snapshot.endpoint.accepts_images;
+        if self
+            .turn_ctx
+            .sampler
+            .update_endpoint(snapshot.endpoint.clone())
+            .is_err()
+        {
+            self.finish_failed_switch(previous, respond_to).await;
+            return;
+        }
+        self.turn_ctx.thinking_map = snapshot.thinking_map;
+        self.turn_ctx.reasoning = snapshot.reasoning;
+        self.turn_ctx.accepts_images = accepts_images;
+        self.store_thinking(thinking);
+        self.turn_ctx.route_name = snapshot.route_name;
+        self.turn_ctx.provider_scope = scope;
+        self.turn_ctx.sampling_blocked = false;
+        self.turn_ctx.compact.clear_sticky();
+        let _ = respond_to.send(Ok(()));
+    }
+
+    async fn finish_failed_switch(
+        &mut self,
+        previous: protocol::RouteItem,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    ) {
+        if self.turn_ctx.chat.append_route(previous).await.is_err() {
+            self.turn_ctx.sampling_blocked = true;
+            let _ = respond_to.send(Err("route save failed".into()));
+            return;
+        }
+        let _ = respond_to.send(Err("model switch failed".into()));
+    }
+
+    async fn apply_set_effort(
+        &mut self,
+        level: protocol::ThinkingLevel,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    ) {
+        if !self.turn_ctx.reasoning {
+            let _ = respond_to.send(Err("does not support reasoning".into()));
+            return;
+        }
+        if self.stored_thinking() == Some(level) {
+            let _ = respond_to.send(Ok(()));
+            return;
+        }
+        if !self.turn_ctx.thinking_map.contains_key(&level) {
+            let _ = respond_to.send(Err("unknown effort".into()));
+            return;
+        }
+        let saved = protocol::RouteItem {
+            provider: self.turn_ctx.route_name.clone(),
+            model: self.turn_ctx.provider_scope.model.clone(),
+            thinking: Some(level),
+        };
+        if self.turn_ctx.chat.append_route(saved).await.is_err() {
+            let _ = respond_to.send(Err("route save failed".into()));
+            return;
+        }
+        self.store_thinking(Some(level));
+        let _ = respond_to.send(Ok(()));
+    }
+
     fn submit_idle_extension_op(
         &mut self,
         kind: ExtensionOperationKind,
@@ -1475,6 +1627,206 @@ impl SessionActor {
                 let _ = op.respond_to.send(Err(error));
             }
         }
+    }
+
+    async fn poll_rewind(&mut self, target: Option<u64>) -> (bool, RewindReport) {
+        let ctx = self.turn_ctx.clone();
+        let work = async move {
+            await_rewind_test_hold(&ctx).await;
+            run_rewind(&ctx, target).await
+        };
+        tokio::pin!(work);
+        let mut cancel_acks = Vec::new();
+        let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
+        let mut shutting_down = false;
+        let mut delete_reply = None;
+
+        let report = loop {
+            tokio::select! {
+                report = &mut work => break report,
+                cmd = self.mailbox.recv(), if !shutting_down => match cmd {
+                    None | Some(SessionCommand::Shutdown) => {
+                        shutting_down = true;
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                    }
+                    Some(SessionCommand::Cancel {
+                        drop_queue,
+                        quiet_drop,
+                        respond_to,
+                    }) => {
+                        if drop_queue {
+                            if quiet_drop {
+                                quiet_cancel_batch = Some(self.quiet_drop_queue());
+                            } else {
+                                self.fail_queue(TurnOutcome::Cancelled);
+                                quiet_cancel_batch = None;
+                            }
+                            self.publish_queue_state();
+                        }
+                        self.cancel_extension_op();
+                        cancel_acks.push(respond_to);
+                    }
+                    Some(SessionCommand::QueueRemove { prompt_id }) => {
+                        self.queue_remove(prompt_id);
+                    }
+                    Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
+                        self.queue_reorder(prompt_id, delta);
+                    }
+                    Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
+                        self.queue_take(prompt_id, respond_to);
+                    }
+                    Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
+                        self.queue_begin_edit(prompt_id);
+                    }
+                    Some(SessionCommand::QueueAbortEdit { drain }) => {
+                        self.queue_abort_edit(drain);
+                    }
+                    Some(SessionCommand::QueueEdit {
+                        prompt_id,
+                        text,
+                        image_spans,
+                        drain,
+                    }) => {
+                        self.queue_edit(prompt_id, text, image_spans, drain);
+                    }
+                    Some(SessionCommand::QueueSendNow { prompt_id }) => {
+                        self.queue_send_now(prompt_id, false);
+                    }
+                    Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
+                        self.queue_steer(prompt_id, expected_target);
+                    }
+                    Some(SessionCommand::LeasePendingSteers { target, respond_to }) => {
+                        self.lease_pending_steers(target, respond_to, false);
+                    }
+                    Some(SessionCommand::ResolveSteerLease {
+                        lease_id,
+                        persisted_prompt_ids,
+                        reason,
+                    }) => {
+                        if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
+                            shutting_down = true;
+                        }
+                    }
+                    Some(SessionCommand::Prompt {
+                        prompt_id,
+                        text,
+                        image_spans,
+                        route,
+                        respond_to,
+                    }) => {
+                        self.handle_prompt(prompt_id, text, image_spans, route, respond_to, false);
+                    }
+                    Some(SessionCommand::SkillPrompt {
+                        prompt_id,
+                        name,
+                        args,
+                        original_input,
+                        image_spans,
+                        respond_to,
+                    }) => {
+                        self.enqueue_prompt(
+                            prompt_id,
+                            TurnRequest::Skill {
+                                name,
+                                args,
+                                original_input,
+                                image_spans,
+                            },
+                            respond_to,
+                            None,
+                        );
+                    }
+                    Some(SessionCommand::Compact { respond_to, .. }) => {
+                        let _ = respond_to.send(Err("rewind is already running".into()));
+                    }
+                    Some(SessionCommand::Rewind { respond_to, .. }) => {
+                        let _ = respond_to.send(RewindReport::error("rewind is already running"));
+                    }
+                    Some(SessionCommand::GetItems { respond_to }) => {
+                        let result = self.turn_ctx.chat.items().await.map_err(|err| err.to_string());
+                        let _ = respond_to.send(result);
+                    }
+                    Some(SessionCommand::Delete { respond_to }) => {
+                        shutting_down = true;
+                        delete_reply = Some(respond_to);
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                    }
+                    Some(SessionCommand::Reconnect { respond_to, .. })
+                    | Some(SessionCommand::Reload { respond_to, .. })
+                    | Some(SessionCommand::SkillsReload { respond_to, .. })
+                    | Some(SessionCommand::SetSkillEnabled { respond_to, .. })
+                    | Some(SessionCommand::SetModel { respond_to, .. })
+                    | Some(SessionCommand::SetRoute { respond_to, .. }) => {
+                        let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                    }
+                    Some(SessionCommand::SetEffort { level, respond_to }) => {
+                        self.apply_set_effort(level, respond_to).await;
+                    }
+                    Some(SessionCommand::ReplaceRoutes {
+                        routes,
+                        default_thinking_level,
+                        respond_to,
+                    }) => {
+                        self.turn_ctx.routes = routes;
+                        self.turn_ctx.default_thinking_level = default_thinking_level;
+                        let _ = respond_to.send(());
+                    }
+                    Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
+                        self.turn_ctx
+                            .sampler
+                            .set_auto_compact_threshold_percent(percent);
+                    }
+                    Some(SessionCommand::ReadAutoCompactThreshold { respond_to }) => {
+                        let _ = respond_to
+                            .send(self.turn_ctx.sampler.auto_compact_threshold_percent());
+                    }
+                    Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
+                    Some(SessionCommand::ExtensionCompleted {
+                        operation_id,
+                        epoch,
+                        generation,
+                        kind,
+                        result,
+                        status,
+                        next_generation,
+                    }) => {
+                        self.apply_extension_completed(
+                            operation_id,
+                            epoch,
+                            generation,
+                            kind,
+                            result,
+                            status,
+                            next_generation,
+                        );
+                    }
+                },
+            }
+        };
+
+        let batch = quiet_cancel_batch.unwrap_or_default();
+        for ack in cancel_acks {
+            let _ = ack.send(batch.clone());
+        }
+        if shutting_down {
+            self.shutdown_extension_op().await;
+            self.turn_ctx.bridge.kill_all_background().await;
+            if let Some(reply) = delete_reply {
+                let result = self
+                    .turn_ctx
+                    .chat
+                    .delete()
+                    .await
+                    .map_err(|err| err.to_string());
+                let _ = reply.send(result);
+            }
+            return (true, report);
+        }
+        self.maybe_start_next();
+        self.publish_queue_state();
+        (false, report)
     }
 
     async fn run_manual_compact(
@@ -1620,8 +1972,21 @@ impl SessionActor {
                     | Some(SessionCommand::Reload { respond_to, .. })
                     | Some(SessionCommand::SkillsReload { respond_to, .. })
                     | Some(SessionCommand::SetSkillEnabled { respond_to, .. })
-                    | Some(SessionCommand::SetModel { respond_to, .. }) => {
+                    | Some(SessionCommand::SetModel { respond_to, .. })
+                    | Some(SessionCommand::SetRoute { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                    }
+                    Some(SessionCommand::SetEffort { level, respond_to }) => {
+                        self.apply_set_effort(level, respond_to).await;
+                    }
+                    Some(SessionCommand::ReplaceRoutes {
+                        routes,
+                        default_thinking_level,
+                        respond_to,
+                    }) => {
+                        self.turn_ctx.routes = routes;
+                        self.turn_ctx.default_thinking_level = default_thinking_level;
+                        let _ = respond_to.send(());
                     }
                     Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
                         self.turn_ctx
@@ -1803,13 +2168,16 @@ impl SessionActor {
                         self.turn_ctx.events.clone(),
                         SessionOperation::Rewinding,
                     );
-                    let report = run_rewind(&self.turn_ctx, target).await;
+                    let (stop_after, report) = self.poll_rewind(target).await;
                     if report.message == "rewound" {
                         self.turn_ctx.emit_usage().await;
                         self.turn_ctx.compact.clear_sticky();
                     }
                     drop(guard);
                     let _ = respond_to.send(report);
+                    if stop_after {
+                        stop = true;
+                    }
                 }
                 Some(SessionCommand::GetItems { respond_to }) => {
                     let result = self
@@ -1931,6 +2299,25 @@ impl SessionActor {
                 }) => {
                     self.apply_set_model(model, context_window, max_completion_tokens, respond_to);
                 }
+                Some(SessionCommand::SetRoute {
+                    route_name,
+                    model_id,
+                    respond_to,
+                }) => {
+                    self.apply_set_route(route_name, model_id, respond_to).await;
+                }
+                Some(SessionCommand::SetEffort { level, respond_to }) => {
+                    self.apply_set_effort(level, respond_to).await;
+                }
+                Some(SessionCommand::ReplaceRoutes {
+                    routes,
+                    default_thinking_level,
+                    respond_to,
+                }) => {
+                    self.turn_ctx.routes = routes;
+                    self.turn_ctx.default_thinking_level = default_thinking_level;
+                    let _ = respond_to.send(());
+                }
                 Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
                     self.turn_ctx
                         .sampler
@@ -1972,6 +2359,33 @@ impl SessionActor {
                 }
             }
         }
+    }
+}
+
+fn thinking_for_snapshot(
+    snapshot: &super::RouteSnapshot,
+    default_level: protocol::ThinkingLevel,
+) -> Option<protocol::ThinkingLevel> {
+    if !snapshot.reasoning {
+        return None;
+    }
+    let requested = match snapshot.startup_thinking {
+        Some(level) => level,
+        None => default_level,
+    };
+    let available: Vec<protocol::ThinkingLevel> = snapshot.thinking_map.keys().copied().collect();
+    protocol::clamp_thinking_level(requested, &available)
+}
+
+async fn await_rewind_test_hold(ctx: &super::TurnCtx) {
+    let hold = ctx
+        .rewind_test_hold
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(hold) = hold {
+        hold.started.notify_one();
+        hold.release.notified().await;
     }
 }
 

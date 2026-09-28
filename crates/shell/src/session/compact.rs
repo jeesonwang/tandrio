@@ -316,6 +316,7 @@ async fn compact_full_replace(
             if summary_omitted {
                 emit_images_omitted_once(&ctx.events, images_omitted_emitted);
             }
+            super::turn::stamp_reasoning(&mut request, ctx);
             ctx.sampler.submit(request_id.clone(), request.clone());
             let sampled = drain_sample(
                 ctx.sampler.clone(),
