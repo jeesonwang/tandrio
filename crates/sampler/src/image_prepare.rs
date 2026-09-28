@@ -457,6 +457,8 @@ mod tests {
             models_url: None,
             models_inherit_request_config: false,
             include_stream_options: true,
+            accepts_images: true,
+            generation: 0,
             provider_scope: ProviderScope::new(api_backend, "test", model),
         }
     }

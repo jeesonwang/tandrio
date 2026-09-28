@@ -7,7 +7,9 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::events::{SamplingError, SamplingEvent};
-use crate::handle::{SamplerCommand, SamplerHandle, SamplerRuntimeConfig};
+use crate::handle::{
+    lock_runtime, EndpointUpdate, SamplerCommand, SamplerHandle, SamplerRuntimeConfig,
+};
 
 pub enum ScriptedResponse {
     Events(Vec<SamplingEvent>),
@@ -63,20 +65,40 @@ pub fn scripted_handle_with_limits(
         active_requests: active_requests.clone(),
         requests: requests.clone(),
     };
+    let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig {
+        context_window,
+        max_completion_tokens,
+        ..SamplerRuntimeConfig::default()
+    }));
     let handle = SamplerHandle {
         cmd_tx: cmd_tx.clone(),
         event_tx: event_tx.clone(),
         subscriptions,
-        runtime: Arc::new(Mutex::new(SamplerRuntimeConfig {
+        runtime: runtime.clone(),
+        endpoint: Arc::new(Mutex::new(EndpointUpdate {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: None,
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "scripted".into(),
             context_window,
             max_completion_tokens,
-            ..SamplerRuntimeConfig::default()
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: true,
         })),
     };
     tokio::spawn(scripted_actor(
         cmd_rx,
         cmd_tx,
         event_tx,
+        runtime,
         scripts,
         submits,
         active_requests,
@@ -89,6 +111,7 @@ async fn scripted_actor(
     mut cmd_rx: mpsc::UnboundedReceiver<SamplerCommand>,
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     event_tx: broadcast::Sender<SamplingEvent>,
+    runtime: Arc<Mutex<SamplerRuntimeConfig>>,
     scripts: Vec<ScriptedResponse>,
     submits: Arc<AtomicU32>,
     active_requests: Arc<AtomicU32>,
@@ -140,7 +163,13 @@ async fn scripted_actor(
                 tokens.remove(&request_id);
                 pending_cancels.remove(&request_id);
             }
-            SamplerCommand::DiscoveryFinished { .. } | SamplerCommand::UpdateModel { .. } => {}
+            SamplerCommand::DiscoveryFinished { .. } => {}
+            SamplerCommand::UpdateEndpoint { update, ack } => {
+                let mut runtime = lock_runtime(&runtime);
+                runtime.context_window = update.context_window;
+                runtime.max_completion_tokens = update.max_completion_tokens;
+                let _ = ack.send(Ok(()));
+            }
         }
     }
 }

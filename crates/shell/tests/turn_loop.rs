@@ -1351,7 +1351,7 @@ async fn manual_compact_ignores_suppress_and_resets_or_resticks() {
     assert_eq!(summarizer_submit_count(&probe), 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_model_clears_compact_sticky() {
     let mut scripts = overflow_ladder();
     scripts.extend([
@@ -4356,7 +4356,7 @@ async fn structured_display_on_background_bash_tool_finished() {
     h.send(SessionCommand::Shutdown);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_model_updates_next_prompt_model_id() {
     let (h, probe, _) = spawn_session(vec![completed_text("ok")]).await;
     h.set_model("grok-3".into(), None, None)

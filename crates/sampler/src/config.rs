@@ -92,6 +92,10 @@ pub struct SamplerConfig {
     /// and query params. Same-origin catalogs inherit them automatically.
     pub models_inherit_request_config: bool,
     pub include_stream_options: bool,
+    /// Image acceptance comes from configuration. Discovery must not write it.
+    pub accepts_images: bool,
+    /// Starts at 0. Increments only after a successful endpoint apply.
+    pub generation: u64,
     /// Read-only runtime fact. Must match `api_backend` and `model`.
     pub provider_scope: ProviderScope,
 }
@@ -235,6 +239,29 @@ mod tests {
     }
 
     #[test]
+    fn derive_provider_scope_none_uses_distinct_endpoint_fingerprints() {
+        let left = derive_provider_scope(
+            ApiBackend::ChatCompletions,
+            None,
+            "m",
+            "https://a.example/v1",
+        )
+        .unwrap();
+        let right = derive_provider_scope(
+            ApiBackend::ChatCompletions,
+            None,
+            "m",
+            "https://b.example/v1",
+        )
+        .unwrap();
+        assert_ne!(left.provider_id, right.provider_id);
+        assert!(left.provider_id.starts_with("endpoint-"));
+        assert!(right.provider_id.starts_with("endpoint-"));
+        assert_eq!(left.provider_id.len(), "endpoint-".len() + 16);
+        assert_eq!(right.provider_id.len(), "endpoint-".len() + 16);
+    }
+
+    #[test]
     fn sampler_config_rejects_drifted_provider_scope() {
         let mut config = SamplerConfig {
             base_url: "https://api.example.com/v1".into(),
@@ -253,6 +280,8 @@ mod tests {
             models_url: None,
             models_inherit_request_config: false,
             include_stream_options: true,
+            accepts_images: true,
+            generation: 0,
             provider_scope: derive_provider_scope(
                 ApiBackend::Responses,
                 Some("openai"),

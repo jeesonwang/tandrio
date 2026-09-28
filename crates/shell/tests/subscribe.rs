@@ -235,6 +235,8 @@ async fn new_session_reports_resume_open_error() {
             models_url: None,
             models_inherit_request_config: false,
             include_stream_options: true,
+            accepts_images: true,
+            generation: 0,
             provider_scope: derive_provider_scope(
                 ApiBackend::ChatCompletions,
                 None,

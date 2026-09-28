@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use protocol::ConversationRequest;
-use tokio::sync::{broadcast, mpsc};
+use protocol::{ApiBackend, AuthScheme, ConversationRequest};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::actor;
 use crate::budget::{estimate_request_token_budget, RequestTokenEstimate};
@@ -11,6 +11,51 @@ use crate::config::{
     DEFAULT_MAX_COMPLETION_TOKENS,
 };
 use crate::events::SamplingEvent;
+
+/// Absolute endpoint replacement. Omitted model windows are already resolved to
+/// the built-in defaults with their override flags cleared.
+#[derive(Debug, Clone)]
+pub struct EndpointUpdate {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub api_backend: ApiBackend,
+    pub auth_scheme: AuthScheme,
+    pub headers: Vec<(String, String)>,
+    pub query_params: Vec<(String, String)>,
+    pub model: String,
+    pub context_window: u64,
+    pub max_completion_tokens: u32,
+    pub context_window_overridden: bool,
+    pub max_completion_tokens_overridden: bool,
+    pub model_discovery: bool,
+    pub models_url: Option<String>,
+    pub models_inherit_request_config: bool,
+    pub include_stream_options: bool,
+    pub accepts_images: bool,
+}
+
+impl EndpointUpdate {
+    pub(crate) fn from_config(config: &SamplerConfig) -> Self {
+        Self {
+            base_url: config.base_url.clone(),
+            api_key: config.api_key.clone(),
+            api_backend: config.api_backend,
+            auth_scheme: config.auth_scheme,
+            headers: config.headers.clone(),
+            query_params: config.query_params.clone(),
+            model: config.model.clone(),
+            context_window: config.context_window,
+            max_completion_tokens: config.max_completion_tokens,
+            context_window_overridden: config.context_window_overridden,
+            max_completion_tokens_overridden: config.max_completion_tokens_overridden,
+            model_discovery: config.model_discovery,
+            models_url: config.models_url.clone(),
+            models_inherit_request_config: config.models_inherit_request_config,
+            include_stream_options: config.include_stream_options,
+            accepts_images: config.accepts_images,
+        }
+    }
+}
 
 pub(crate) enum SamplerCommand {
     Submit {
@@ -25,12 +70,15 @@ pub(crate) enum SamplerCommand {
         request_id: String,
     },
     DiscoveryFinished {
-        config: SamplerConfig,
-    },
-    UpdateModel {
+        generation: u64,
+        backend: ApiBackend,
+        provider_id: String,
         model: String,
-        context_window: Option<u64>,
-        max_completion_tokens: Option<u32>,
+        discovered: SamplerConfig,
+    },
+    UpdateEndpoint {
+        update: EndpointUpdate,
+        ack: oneshot::Sender<Result<(), String>>,
     },
 }
 
@@ -45,6 +93,7 @@ pub struct SamplerHandle {
     pub(crate) event_tx: broadcast::Sender<SamplingEvent>,
     pub(crate) subscriptions: Arc<AtomicU32>,
     pub(crate) runtime: Arc<Mutex<SamplerRuntimeConfig>>,
+    pub(crate) endpoint: Arc<Mutex<EndpointUpdate>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -69,10 +118,34 @@ pub(crate) fn spawn_model_discovery(
     client: reqwest::Client,
     discovery_tx: mpsc::UnboundedSender<SamplerCommand>,
 ) {
+    let generation = config.generation;
+    let backend = config.api_backend;
+    let provider_id = config.provider_scope.provider_id.clone();
+    let model = config.model.clone();
     tokio::spawn(async move {
         crate::models::apply_discovered_model_capabilities_with_client(&mut config, &client).await;
-        let _ = discovery_tx.send(SamplerCommand::DiscoveryFinished { config });
+        let _ = discovery_tx.send(SamplerCommand::DiscoveryFinished {
+            generation,
+            backend,
+            provider_id,
+            model,
+            discovered: config,
+        });
     });
+}
+
+pub(crate) fn lock_endpoint(endpoint: &Mutex<EndpointUpdate>) -> MutexGuard<'_, EndpointUpdate> {
+    endpoint
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn recv_ack(ack_rx: oneshot::Receiver<Result<(), String>>) -> Result<(), String> {
+    let waited = match tokio::runtime::Handle::try_current() {
+        Ok(_) => tokio::task::block_in_place(|| ack_rx.blocking_recv()),
+        Err(_) => ack_rx.blocking_recv(),
+    };
+    waited.unwrap_or_else(|_| Err("sampler channel closed".to_string()))
 }
 
 pub(crate) fn lock_runtime(
@@ -103,6 +176,7 @@ impl SamplerHandle {
             max_completion_tokens: config.max_completion_tokens,
             auto_compact_threshold_percent: config.auto_compact_threshold_percent,
         }));
+        let endpoint = Arc::new(Mutex::new(EndpointUpdate::from_config(&config)));
         let client = reqwest::Client::new();
         tokio::spawn(actor::run(
             cmd_rx,
@@ -117,6 +191,7 @@ impl SamplerHandle {
             event_tx,
             subscriptions,
             runtime,
+            endpoint,
         }
     }
 
@@ -148,18 +223,53 @@ impl SamplerHandle {
         });
     }
 
-    /// Updates the model used for subsequent sampling requests.
+    /// Replaces the live endpoint and waits until the actor has applied it.
+    /// `Err` leaves the previous endpoint current.
+    pub fn update_endpoint(&self, update: EndpointUpdate) -> Result<(), String> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SamplerCommand::UpdateEndpoint {
+                update: update.clone(),
+                ack: ack_tx,
+            })
+            .map_err(|_| "sampler channel closed".to_string())?;
+        recv_ack(ack_rx)?;
+        *lock_endpoint(&self.endpoint) = update;
+        Ok(())
+    }
+
+    /// Updates the model on the current endpoint. Omitted windows become the
+    /// built-in defaults and are discoverable again; they do not keep the
+    /// previous model's values.
     pub fn update_model(
         &self,
         model: String,
         context_window: Option<u64>,
         max_completion_tokens: Option<u32>,
     ) {
-        let _ = self.cmd_tx.send(SamplerCommand::UpdateModel {
-            model,
-            context_window,
-            max_completion_tokens,
-        });
+        let mut update = lock_endpoint(&self.endpoint).clone();
+        update.model = model;
+        match context_window {
+            Some(context_window) => {
+                update.context_window = context_window;
+                update.context_window_overridden = true;
+            }
+            None => {
+                update.context_window = DEFAULT_CONTEXT_WINDOW;
+                update.context_window_overridden = false;
+            }
+        }
+        match max_completion_tokens {
+            Some(max_completion_tokens) => {
+                update.max_completion_tokens = max_completion_tokens;
+                update.max_completion_tokens_overridden = true;
+            }
+            None => {
+                update.max_completion_tokens = DEFAULT_MAX_COMPLETION_TOKENS;
+                update.max_completion_tokens_overridden = false;
+            }
+        }
+        let _ = self.update_endpoint(update);
     }
 
     /// Subscribes to sampler events and returns a broadcast receiver.
@@ -208,6 +318,8 @@ mod tests {
             models_url: None,
             models_inherit_request_config: false,
             include_stream_options: true,
+            accepts_images: true,
+            generation: 0,
             provider_scope,
         }
     }
@@ -233,6 +345,9 @@ mod tests {
             event_tx,
             subscriptions: Arc::new(AtomicU32::new(0)),
             runtime: runtime.clone(),
+            endpoint: Arc::new(Mutex::new(EndpointUpdate::from_config(&sampler_config(
+                ProviderScope::new(ApiBackend::Responses, "provider", "expected-model"),
+            )))),
         };
         let poisoned = std::panic::catch_unwind(move || {
             let _guard = runtime.lock().unwrap();

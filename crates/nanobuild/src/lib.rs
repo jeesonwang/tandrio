@@ -161,6 +161,8 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         models_url: cfg.models_url,
         models_inherit_request_config: cfg.models_inherit_request_config,
         include_stream_options: cfg.include_stream_options,
+        accepts_images: true,
+        generation: 0,
         provider_scope,
     };
 
