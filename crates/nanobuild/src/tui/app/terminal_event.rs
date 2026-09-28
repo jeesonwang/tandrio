@@ -5,15 +5,17 @@ impl TuiView {
         if matches!(event, Event::Key(key) if key.kind == KeyEventKind::Release) {
             return None;
         }
-        if matches!(
-            event,
-            Event::Mouse(MouseEvent {
-                kind: MouseEventKind::Moved,
-                ..
-            })
-        ) && self.permission.is_none()
+        if let Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column,
+            row,
+            ..
+        }) = event
         {
-            return None;
+            if self.permission.is_none() {
+                self.note_cue_pointer(column, row);
+                return None;
+            }
         }
         self.dirty = true;
         match event {

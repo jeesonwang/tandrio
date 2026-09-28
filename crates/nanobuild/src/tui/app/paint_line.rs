@@ -86,11 +86,39 @@ pub(super) fn pad_line_to_width(mut line: Line<'static>, width: usize) -> Line<'
     line
 }
 
-pub(super) fn follow_cue_label(new_output: bool) -> &'static str {
-    if new_output {
-        NEW_MESSAGES_CUE
+pub(super) fn follow_cue_label(new_output: bool, width: usize) -> Option<&'static str> {
+    let labels: &[&str] = if new_output {
+        &[
+            " ↓ New messages · esc ",
+            " ↓ New messages ",
+            " ↓ New · esc ",
+            " ↓ New ",
+            " ↓ ",
+        ]
     } else {
-        JUMP_TO_BOTTOM_CUE
+        &[
+            " ↓ Jump to bottom · esc ",
+            " ↓ Jump to bottom ",
+            " ↓ Bottom · esc ",
+            " ↓ Bottom ",
+            " ↓ ",
+        ]
+    };
+    labels
+        .iter()
+        .copied()
+        .find(|label| UnicodeWidthStr::width(*label) <= width)
+}
+
+pub(super) fn follow_cue_style(theme: ThemePreference, hovered: bool) -> Style {
+    let colors = cue_palette(theme);
+    if hovered {
+        Style::default()
+            .fg(rgb(colors.hover_fg))
+            .bg(rgb(colors.hover_bg))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(rgb(colors.fg)).bg(rgb(colors.bg))
     }
 }
 

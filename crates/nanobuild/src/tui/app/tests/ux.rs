@@ -106,6 +106,11 @@ fn ux_new_output_has_a_header_entry_with_queue_visible() {
         "{}",
         v.test_backend()
     );
+    assert!(
+        !buffer_row(&v, y).contains("esc"),
+        "header fallback stays short\n{}",
+        v.test_backend()
+    );
     let x = (0..40).find(|&x| cell_symbol(&v, x, y) == "↓").unwrap();
     v.handle_crossterm(Event::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),

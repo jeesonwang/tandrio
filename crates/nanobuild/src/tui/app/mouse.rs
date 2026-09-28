@@ -1,6 +1,18 @@
 use super::*;
 
 impl TuiView {
+    pub(super) fn note_cue_pointer(&mut self, column: u16, row: u16) {
+        let point = Position::new(column, row);
+        let was = self
+            .cue_pointer
+            .is_some_and(|old| self.geometry.cue_button.contains(old));
+        self.cue_pointer = Some(point);
+        let now = self.geometry.cue_button.contains(point);
+        if was != now {
+            self.dirty = true;
+        }
+    }
+
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<InputEvent> {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -20,6 +32,7 @@ impl TuiView {
                 None
             }
             MouseEventKind::Moved => {
+                self.note_cue_pointer(mouse.column, mouse.row);
                 permission_overlay::handle_hover(self, mouse.column, mouse.row);
                 None
             }
@@ -380,8 +393,10 @@ impl TuiView {
             return None;
         }
         if self.geometry.cue_area.height > 0 && self.geometry.cue_area.contains(pos) {
-            self.return_to_bottom();
-            self.dirty = true;
+            if self.geometry.cue_button.contains(pos) {
+                self.return_to_bottom();
+                self.dirty = true;
+            }
             return None;
         }
         if self.geometry.input_area.contains(pos) {

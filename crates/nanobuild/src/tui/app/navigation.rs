@@ -213,6 +213,17 @@ impl TuiView {
         self.anchor = None;
     }
 
+    /// The reader is off the latest row, so the jump cue (or its header fallback) applies.
+    /// Selecting a block that still shows the tail does not count.
+    pub(super) fn follow_cue_active(&self) -> bool {
+        if self.follow {
+            return false;
+        }
+        let page = self.page.max(1) as usize;
+        let visible_end = self.scroll.saturating_add(page);
+        self.new_output || self.scrollback.last_content_end() > visible_end
+    }
+
     pub(super) fn jump_user(&mut self, dir: i32) {
         self.sync_scrollback();
         let users = self.scrollback.user_line_starts();

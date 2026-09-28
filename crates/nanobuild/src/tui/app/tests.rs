@@ -862,22 +862,37 @@ fn assert_cue_centered(v: &TuiView, label: &str) {
         panic!("missing cue {label:?}\n{}", v.test_backend());
     });
     let buffer = v.test_backend().buffer();
-    let width = buffer.area().width as usize;
+    let width = buffer.area().width;
+    let bg = rgb(crate::tui::cue_palette(v.theme).bg);
     let mut start = None;
-    let mut col = 0u16;
-    while col < buffer.area().width {
-        if buffer[(col, y)].symbol() != " " {
-            start = Some(col as usize);
+    let mut end = 0u16;
+    for x in 0..width {
+        if buffer[(x, y)].bg == bg {
+            if start.is_none() {
+                start = Some(x);
+            }
+            end = x + 1;
+        } else if start.is_some() {
             break;
         }
-        col = col.saturating_add(1);
     }
-    let start = start.expect("cue row should contain the label");
-    let expected = width.saturating_sub(UnicodeWidthStr::width(label)) / 2;
+    let start =
+        start.unwrap_or_else(|| panic!("cue pill missing theme background\n{}", v.test_backend()));
+    let span = end - start;
+    let expected = width.saturating_sub(span) / 2;
     assert_eq!(
         start,
         expected,
-        "cue {label:?} should be centered on row {y}\n{}",
+        "cue pill should be centered on row {y}\n{}",
+        v.test_backend()
+    );
+    let mut text = String::new();
+    for x in start..end {
+        text.push_str(buffer[(x, y)].symbol());
+    }
+    assert!(
+        text.contains(label),
+        "pill {text:?} should contain {label:?}\n{}",
         v.test_backend()
     );
 }

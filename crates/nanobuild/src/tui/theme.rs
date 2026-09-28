@@ -9,6 +9,15 @@ pub struct TodoPalette {
     pub dim: (u8, u8, u8),
 }
 
+/// Colors for the jump-to-bottom pill. Roles come from the active palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CuePalette {
+    pub bg: (u8, u8, u8),
+    pub fg: (u8, u8, u8),
+    pub hover_bg: (u8, u8, u8),
+    pub hover_fg: (u8, u8, u8),
+}
+
 /// Colors for the follow-up queue card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueuePalette {
@@ -99,6 +108,15 @@ impl Palette {
             pending: self.fg,
             in_progress: self.todo_in_progress,
             dim: self.dim,
+        }
+    }
+
+    pub const fn cue(self) -> CuePalette {
+        CuePalette {
+            bg: self.user_bg,
+            fg: self.running,
+            hover_bg: self.running,
+            hover_fg: self.background,
         }
     }
 
@@ -221,6 +239,13 @@ pub fn theme_paint(theme: crate::config::ThemePreference) -> ThemePaint {
     }
 }
 
+/// Jump-to-bottom pill colors for the active theme.
+///
+/// Both themes use `palette(theme)`, and `terminal` does not recolor the pill.
+pub fn cue_palette(theme: crate::config::ThemePreference) -> CuePalette {
+    palette(theme).cue()
+}
+
 /// Checklist colors for the active theme.
 ///
 /// Both themes use `palette(theme)`, and `terminal` does not recolor these cards.
@@ -238,9 +263,10 @@ pub fn queue_palette(theme: crate::config::ThemePreference) -> QueuePalette {
 #[cfg(test)]
 mod tests {
     use super::{
-        palette, queue_palette, theme_paint, todo_palette, Palette, QueuePalette, TodoPalette,
-        ACCENT_BLEND_BG, BACKGROUND, BG_RESET, BRANCH, DIM, FG, INPUT_FOCUS, OSCURA,
-        SCROLLBAR_THUMB, SLASH_SEL, TODO_IN_PROGRESS, WRITING,
+        cue_palette, palette, queue_palette, theme_paint, todo_palette, CuePalette, Palette,
+        QueuePalette, TodoPalette, ACCENT_BLEND_BG, BACKGROUND, BG_RESET, BRANCH, DIM, FG,
+        INPUT_FOCUS, OSCURA, RUNNING, SCROLLBAR_THUMB, SLASH_SEL, TODO_IN_PROGRESS, USER_BG,
+        WRITING,
     };
     use crate::config::ThemePreference;
 
@@ -317,6 +343,19 @@ mod tests {
         assert_eq!(terminal.blend_bg, (0, 0, 0));
         assert!(!terminal.cursor_blends);
         assert_eq!(OSCURA.background, OSCURA.accent_blend_bg);
+    }
+
+    #[test]
+    fn cue_palette_uses_existing_theme_roles() {
+        let expected = CuePalette {
+            bg: USER_BG,
+            fg: RUNNING,
+            hover_bg: RUNNING,
+            hover_fg: BACKGROUND,
+        };
+        assert_eq!(palette(ThemePreference::Oscura).cue(), expected);
+        assert_eq!(cue_palette(ThemePreference::Oscura), expected);
+        assert_eq!(cue_palette(ThemePreference::Terminal), expected);
     }
 
     #[test]

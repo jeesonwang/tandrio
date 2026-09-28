@@ -34,6 +34,15 @@ impl TuiView {
             self.editing_queue = None;
             return EscPolicy::Handled(Some(InputEvent::QueueAbortEdit { drain: true }));
         }
+        // The pill advertises Esc only while older rows hide the tail.
+        if !self.follow {
+            self.sync_scrollback();
+            if self.follow_cue_active() {
+                self.cancel_esc_arm();
+                self.return_to_bottom();
+                return EscPolicy::Handled(None);
+            }
+        }
         let now = Instant::now();
         if let Some(pending) = self.pending_esc.take() {
             if now <= pending.until {

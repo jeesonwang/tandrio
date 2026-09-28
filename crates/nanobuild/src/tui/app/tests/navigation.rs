@@ -248,6 +248,7 @@ fn off_bottom_delta_sets_cue_resize_and_fold_do_not() {
         "leaving the bottom without new output still offers jump\n{}",
         v.test_backend()
     );
+    assert!(buffer_has(&v, "· esc"));
     assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
     assert_cue_centered(&v, JUMP_TO_BOTTOM_CUE);
 
@@ -276,6 +277,7 @@ fn off_bottom_delta_sets_cue_resize_and_fold_do_not() {
         "assistant delta while off-bottom must show new-messages cue\n{}",
         v.test_backend()
     );
+    assert!(buffer_has(&v, "· esc"));
     assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
     assert_cue_centered(&v, NEW_MESSAGES_CUE);
 
@@ -308,9 +310,9 @@ fn clicking_follow_cue_returns_to_bottom() {
     let _ = v.draw();
     assert!(!v.follow);
     let jump_y = find_row(&v, JUMP_TO_BOTTOM_CUE).expect("jump cue");
-    v.handle_crossterm(mouse_down(content_x(&v), jump_y));
+    v.handle_crossterm(mouse_down(cue_glyph_x(&v, jump_y), jump_y));
     let _ = v.draw();
-    assert!(v.follow, "clicking the cue row must follow the bottom");
+    assert!(v.follow, "clicking the cue pill must follow the bottom");
     assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
     assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
 
@@ -321,15 +323,186 @@ fn clicking_follow_cue_returns_to_bottom() {
     let _ = v.draw();
     assert!(v.new_output);
     let msg_y = find_row(&v, NEW_MESSAGES_CUE).expect("new-messages cue");
-    v.handle_crossterm(mouse_down(
-        v.geometry.cue_area.right().saturating_sub(1),
-        msg_y,
-    ));
+    v.handle_crossterm(mouse_down(cue_glyph_x(&v, msg_y), msg_y));
     let _ = v.draw();
     assert!(v.follow);
     assert!(!v.new_output);
     assert!(!buffer_has(&v, NEW_MESSAGES_CUE));
     assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+}
+
+fn cue_glyph_x(v: &TuiView, y: u16) -> u16 {
+    (0..v.width)
+        .find(|&x| cell_symbol(v, x, y) == "↓")
+        .expect("cue glyph")
+}
+
+#[test]
+fn clicking_beside_the_follow_cue_stays_put() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    let _ = v.draw();
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    let _ = v.draw();
+    let y = find_row(&v, JUMP_TO_BOTTOM_CUE).expect("jump cue");
+    let edge = v.geometry.cue_area.right().saturating_sub(1);
+    assert!(edge >= v.geometry.cue_button.right());
+    v.handle_crossterm(mouse_down(edge, y));
+    let _ = v.draw();
+    assert!(!v.follow, "empty cue-row space must not jump");
+    assert!(buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+}
+
+#[test]
+fn hovering_the_follow_cue_recolors_the_whole_pill() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    let _ = v.draw();
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    let _ = v.draw();
+    let y = find_row(&v, JUMP_TO_BOTTOM_CUE).expect("jump cue");
+    let colors = crate::tui::cue_palette(v.theme);
+    let pill = pill_columns(&v, y, rgb(colors.bg));
+    assert!(pill.len() > 2, "pill needs padding cells");
+    assert_eq!(cell_symbol(&v, pill[0], y), " ");
+    assert_eq!(cell_symbol(&v, *pill.last().unwrap(), y), " ");
+    let buf = v.test_backend().buffer();
+    for x in &pill {
+        let cell = &buf[(*x, y)];
+        assert_eq!(cell.fg, rgb(colors.fg));
+        assert_eq!(cell.bg, rgb(colors.bg));
+        assert!(!cell.modifier.contains(Modifier::BOLD));
+    }
+    if pill[0] > 0 {
+        assert_ne!(buf[(pill[0] - 1, y)].bg, rgb(colors.bg));
+    }
+    let x = pill[pill.len() / 2];
+    v.handle_crossterm(mouse_move(x, y));
+    let _ = v.draw();
+    let hovered = pill_columns(&v, y, rgb(colors.hover_bg));
+    assert_eq!(hovered, pill);
+    let buf = v.test_backend().buffer();
+    for x in &hovered {
+        let cell = &buf[(*x, y)];
+        assert_eq!(cell.fg, rgb(colors.hover_fg));
+        assert_eq!(cell.bg, rgb(colors.hover_bg));
+        assert!(cell.modifier.contains(Modifier::BOLD));
+    }
+    v.handle_crossterm(mouse_move(0, 0));
+    let _ = v.draw();
+    let buf = v.test_backend().buffer();
+    assert_eq!(buf[(x, y)].bg, rgb(colors.bg));
+    assert!(!buf[(x, y)].modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn follow_cue_label_drops_esc_as_the_line_gets_narrow() {
+    let label = super::super::paint_line::follow_cue_label;
+    assert_eq!(label(false, 24), Some(" ↓ Jump to bottom · esc "));
+    assert_eq!(label(false, 23), Some(" ↓ Jump to bottom "));
+    assert_eq!(label(false, 16), Some(" ↓ Bottom · esc "));
+    assert_eq!(label(false, 10), Some(" ↓ Bottom "));
+    assert_eq!(label(false, 3), Some(" ↓ "));
+    assert_eq!(label(false, 2), None);
+    assert_eq!(label(true, 22), Some(" ↓ New messages · esc "));
+    assert_eq!(label(true, 21), Some(" ↓ New messages "));
+    assert_eq!(label(true, 13), Some(" ↓ New · esc "));
+    assert_eq!(label(true, 7), Some(" ↓ New "));
+    assert_eq!(label(true, 3), Some(" ↓ "));
+    assert_eq!(label(true, 2), None);
+}
+
+#[test]
+fn esc_off_the_bottom_returns_and_keeps_the_draft() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    let _ = v.draw();
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    v.handle_crossterm(key('h'));
+    v.handle_crossterm(key('i'));
+    assert!(!v.follow);
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(v.follow);
+    assert_eq!(v.input.buffer(), "hi");
+    assert!(v.pending_esc.is_none());
+    let _ = v.draw();
+    assert!(!buffer_has(&v, "press again to clear"));
+    assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
+}
+
+#[test]
+fn esc_off_the_bottom_then_arms_rewind_once_home() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    let _ = v.draw();
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(v.follow);
+    assert!(v.pending_esc.is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(matches!(
+        v.pending_esc.as_ref().map(|pending| pending.arm),
+        Some(EscArm::Rewind)
+    ));
+}
+
+#[test]
+fn esc_dismisses_slash_before_returning_to_the_bottom() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    let _ = v.draw();
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    v.handle_crossterm(key('/'));
+    assert!(v.input.overlay_open());
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(!v.follow);
+    assert!(!v.input.overlay_open());
+    assert_eq!(v.input.buffer(), "/");
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(v.follow);
+    assert_eq!(v.input.buffer(), "/");
+    assert!(v.pending_esc.is_none());
+}
+
+#[test]
+fn esc_returns_when_the_queue_hides_the_pill() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    let _ = v.draw();
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    seed_two_queued(&mut v);
+    let _ = v.draw();
+    assert_eq!(v.geometry.cue_area.height, 0);
+    assert!(buffer_has(&v, "↓ Latest"), "{}", v.test_backend());
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(v.follow);
+    let _ = v.draw();
+    assert!(!buffer_has(&v, "↓ Latest"));
+}
+
+#[test]
+fn esc_aborts_a_queue_edit_before_returning_to_the_bottom() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.follow = false;
+    v.editing_queue = Some(QueueEditSession {
+        prompt_id: "p".into(),
+        original: "orig".into(),
+        stash: None,
+    });
+    v.set_input("edited");
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Esc)),
+        Some(InputEvent::QueueAbortEdit { drain: true })
+    ));
+    assert!(!v.follow);
+    assert!(v.editing_queue.is_none());
+}
+
+fn pill_columns(v: &TuiView, y: u16, bg: ratatui::style::Color) -> Vec<u16> {
+    let buffer = v.test_backend().buffer();
+    (0..buffer.area().width)
+        .filter(|&x| buffer[(x, y)].bg == bg)
+        .collect()
 }
 
 #[test]

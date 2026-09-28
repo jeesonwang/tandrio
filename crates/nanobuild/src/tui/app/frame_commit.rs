@@ -9,6 +9,7 @@ pub(super) struct FrameCommit {
     pub(super) modal_row_hits: Vec<(usize, Rect, Option<String>)>,
     pub(super) screen: ScreenLayout,
     pub(super) cue_visible: bool,
+    pub(super) cue_button: Rect,
     pub(super) card_layout: Option<CardLayout>,
     pub(super) offset: usize,
     pub(super) page: u16,
@@ -28,6 +29,7 @@ impl TuiView {
             modal_row_hits,
             screen,
             cue_visible,
+            cue_button,
             card_layout,
             offset,
             page,
@@ -54,6 +56,11 @@ impl TuiView {
         self.geometry.confirmation_area = screen.confirmation;
         self.geometry.cue_area = if cue_visible {
             screen.cue
+        } else {
+            Rect::default()
+        };
+        self.geometry.cue_button = if cue_visible {
+            cue_button
         } else {
             Rect::default()
         };

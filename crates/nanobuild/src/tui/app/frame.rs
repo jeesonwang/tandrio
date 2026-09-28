@@ -4,6 +4,19 @@ use super::queue::QueuePresentation;
 use super::*;
 
 impl TuiView {
+    fn prepare_follow_cue(&self, area: Rect) -> (Option<Line<'static>>, Rect) {
+        let width = area.width as usize;
+        let Some(label) = follow_cue_label(self.new_output, width) else {
+            return (None, Rect::default());
+        };
+        let used = UnicodeWidthStr::width(label) as u16;
+        let left = area.width.saturating_sub(used) / 2;
+        let button = Rect::new(area.x.saturating_add(left), area.y, used, 1);
+        let hovered = self.cue_pointer.is_some_and(|point| button.contains(point));
+        let line = centered_label_line(label, width, follow_cue_style(self.theme, hovered));
+        (Some(line), button)
+    }
+
     pub(super) fn draw_at(&mut self, now: Instant) -> io::Result<()> {
         if let Ok(size) = self.terminal.size() {
             self.width = size.width;
@@ -80,10 +93,7 @@ impl TuiView {
         let status_line = self
             .turn_status
             .line_for_theme(now, width, self.used_tokens, self.theme);
-        let cue_page = self.page.max(1) as usize;
-        let visible_end = self.scroll.saturating_add(cue_page);
-        let cue_active =
-            !self.follow && (self.new_output || self.scrollback.last_content_end() > visible_end);
+        let cue_active = self.follow_cue_active();
         let mut screen = allocate_screen(LayoutRequest {
             width: self.width.max(1),
             height: self.height,
@@ -139,13 +149,11 @@ impl TuiView {
             .toast
             .as_ref()
             .map(|toast| paint_toast(&truncate_cols(&toast.text, width), toast.kind));
-        let cue_line = cue_visible.then(|| {
-            centered_label_line(
-                follow_cue_label(self.new_output),
-                width,
-                Style::default().fg(rgb(RUNNING)),
-            )
-        });
+        let (cue_line, cue_button) = if cue_visible {
+            self.prepare_follow_cue(screen.cue)
+        } else {
+            (None, Rect::default())
+        };
         let max_input_rows = screen.input.height.saturating_sub(2).clamp(1, 6) as usize;
         let input_inner = if screen.input.height >= 2 {
             screen.input.width.saturating_sub(2) as usize
@@ -497,6 +505,7 @@ impl TuiView {
                 modal_row_hits,
                 screen,
                 cue_visible,
+                cue_button,
                 card_layout,
                 offset,
                 page,

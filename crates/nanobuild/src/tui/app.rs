@@ -92,6 +92,7 @@ use super::todo_list::{
 use super::turn_status::TurnStatus;
 #[cfg(test)]
 use super::BG_RESET;
+use super::{cue_palette, queue_palette, theme_paint, todo_palette};
 use super::{
     fmt_tokens, render_footer, render_header, shorten_cwd, slash_argument_ghost, slash_ghost,
     slash_matches_with, token_usage_style, tool_label, AnchorPoint, EntryId, Focus,
@@ -102,7 +103,6 @@ use super::{
     DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER, INPUT_FOCUS, MUTED, OK,
     RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
-use super::{queue_palette, theme_paint, todo_palette};
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::config::{FollowUpBehavior, RunEditCards, ThemePreference};
@@ -115,7 +115,9 @@ use shell::{QueuedPromptView, SessionEvent};
 
 const TOOL_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
 const TOOL_ANIMATION_STEPS: u64 = 12;
+#[cfg(test)]
 const NEW_MESSAGES_CUE: &str = "↓ New messages";
+#[cfg(test)]
 const JUMP_TO_BOTTOM_CUE: &str = "↓ Jump to bottom";
 const ESC_DOUBLE_PRESS_TTL: Duration = Duration::from_millis(800);
 const ESC_CLEAR_HINT: &str = "press again to clear";
@@ -190,6 +192,7 @@ pub(crate) struct FrameGeometry {
     row_hits: Vec<(usize, Rect)>,
     confirmation_area: Rect,
     cue_area: Rect,
+    cue_button: Rect,
     header_cue_area: Rect,
     pub(crate) card_layout: Option<CardLayout>,
     modal_row_hits: Vec<(usize, Rect, Option<String>)>,
@@ -309,6 +312,8 @@ pub struct TuiView {
     text_selection: Option<TextSelectionState>,
     pub(crate) permission_text_selection: Option<permission_overlay::PermissionTextSelectionState>,
     pointer_dragged: bool,
+    /// Last mouse position, used to restyle the jump-to-bottom pill.
+    cue_pointer: Option<Position>,
     /// Header already selected in scrollback on mouse-down. Release toggles
     /// that header only; a click that merely selects does not.
     header_toggle_arm: Option<InteractionTarget>,
@@ -431,6 +436,7 @@ impl TuiView {
             text_selection: None,
             permission_text_selection: None,
             pointer_dragged: false,
+            cue_pointer: None,
             header_toggle_arm: None,
             modal_pointer_capture: false,
             #[cfg(test)]
