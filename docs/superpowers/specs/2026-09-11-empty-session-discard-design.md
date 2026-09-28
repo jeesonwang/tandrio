@@ -4,7 +4,8 @@
 状态：已实现  
 范围：启动产生的无 User 会话在放弃时删除；`/resume` picker 与 `--resume`（无 id）不展示/不选中这类会话。历史 Untitled 文件只藏不删。  
 参考：Codex resume listing `preview <> ''`；Grok welcome-first + dashboard 藏 untitled idle。nanobuild 无 welcome，启动即建 JSONL。  
-修订：`images` 的元素类型见 `2026-09-24-image-input-design.md`。非空文本或 `images` 非空仍算有效 User，空会话的删除范围仍以本文为准。
+修订：`images` 的元素类型见 `2026-09-24-image-input-design.md`。非空文本或 `images` 非空仍算有效 User，空会话的删除范围仍以本文为准。  
+修订：`route` 条目不使会话变为非空。见 `2026-09-28-providers-and-effort-design.md`。
 
 ## 1. 目标与非目标
 

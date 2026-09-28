@@ -5,7 +5,8 @@
 范围：交互 TUI 的 `/settings` 浮窗，以及下面六项偏好。写盘沿用 `~/.nanobuild/config.toml` 的局部更新。  
 参考：浮窗 chrome 用 `2026-09-14-tui-modal-window-design.md` 的 Help 那一档（居中 `large()`、搜索、可折叠分组）。Grok 的设置目录有大约四十项；本文只收已经有运行时效果的六行，不搬那份目录。  
 姊妹 spec：`2026-08-23-session-tui-design.md`（斜杠集合）、`2026-09-14-tui-modal-window-design.md`（浮窗）、`2026-09-11-tui-copy-status-model-design.md`（`/model` 仍不写文件）、`2026-09-19-follow-up-queue-steer-design.md`（queue / steer）、`2026-09-08-tui-activity-group-design.md`（Run / Edit 内建默认展开）、`2026-09-09-compaction-full-replace-design.md` 与 `2026-09-18-compaction-strategy-design.md`（自动压缩闸门；百分比默认仍是 85）、`2026-09-21-tui-footer-permission-color-design.md`（权限词颜色，两个主题都不变）。  
-修订：非字符串 `theme` 也落入默认值。`/new` 与 `/resume` 继承本进程当前压缩百分比。`StreamingTail` 前景在两个主题里保持现有混色。色板收到 `Palette`。`terminal` 仍只改清屏底、助手正文、扫光和菱形的混合底，以及流式光标底，不另备一套色值。见 `2026-09-26-tui-theme-palette.md`。
+修订：非字符串 `theme` 也落入默认值。`/new` 与 `/resume` 继承本进程当前压缩百分比。`StreamingTail` 前景在两个主题里保持现有混色。色板收到 `Palette`。`terminal` 仍只改清屏底、助手正文、扫光和菱形的混合底，以及流式光标底，不另备一套色值。见 `2026-09-26-tui-theme-palette.md`。  
+修订：有多家 provider 时，Startup model 显示并写入 `provider` 与 `model`。只有隐式一家时仍只写顶层 `model`。见 `2026-09-28-providers-and-effort-design.md`。
 
 ## 1. 目标与非目标
 

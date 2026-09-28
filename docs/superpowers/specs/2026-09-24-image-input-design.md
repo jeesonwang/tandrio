@@ -6,7 +6,8 @@
 范围：输入框接受剪贴板图片和粘贴的本地图片路径；`read_file` 与 MCP 图片块把图片交给模型。三个 API 在发请求时编码；Chat Completions 的工具图片使用单独的线级映射。会话 JSONL 只记路径或远程 URL。\
 参考：Codex `paste_image_to_temp_png`（文件列表优先于位图，Ctrl+V / Alt+V）和粘贴路径变成附件。Grok 的 `ToolResultItem.images`；[Chat Completions 工具消息](https://github.com/openai/openai-python/blob/main/src/openai/types/chat/chat_completion_tool_message_param.py)、[Responses 工具输出](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_function_call_output_item_list_param.py)和 [Messages 工具结果图片](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls)的内容块契约。\
 姊妹 spec：`2026-09-16-tui-input-elements-design.md`（Image 芯片）、`2026-09-11-tui-file-mentions-design.md`（`@` 仍是文本）、`2026-09-19-follow-up-queue-steer-design.md`（通道不变，载荷带图）、`2026-09-21-queue-edit-in-place-design.md`、`2026-09-22-tui-ctrl-c-restore-queue-design.md`、`2026-09-08-mcp-skills-design.md`（M5 的图片块）、`2026-09-11-empty-session-discard-design.md`（有图即非空会话）。  
-不抄：Grok 把 data URL 写进会话记录。Codex 的临时文件不挂在会话旁边。终端拖拽。PDF。
+不抄：Grok 把 data URL 写进会话记录。Codex 的临时文件不挂在会话旁边。终端拖拽。PDF。  
+修订：模型 `input` 不含 `image` 时，请求副本省略图片并换成占位句；会话里的 `ImageRef` 保留。见 `2026-09-28-providers-and-effort-design.md`。
 
 本地源码核验（2026-09-24）：Codex `774d64258260` 的 `codex-rs/tui/src/clipboard_paste.rs` 先读 `arboard` 文件列表、再取位图，并在 `normalize_pasted_path` 里解析 `file://`；`bottom_pane/chat_composer/attachment_state.rs` 把图片路径与输入元素一起提交。Grok Build `4247f6616893` 的 `xai-grok-sampling-types/src/conversation.rs` 把图片保存在 `ToolResultItem.images`，Responses 与 Messages 编码器把图留在该工具结果中。借用的是入口顺序、附件身份和工具结果数据链。Grok 的 Chat Completions 编码器在 `role:tool` 放图片块；这里仍按 §7 的标准类型约束采用线级映射。两份参考实现的图片大小、持久化和失败回退策略不直接搬用。
 

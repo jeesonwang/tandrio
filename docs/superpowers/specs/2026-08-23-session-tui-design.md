@@ -7,7 +7,8 @@
 修订：screen footer 权限词着色见 `2026-09-21-tui-footer-permission-color-design.md`。toast 按 kind 整行上色、权限开关文案、流式块光标见 `2026-09-21-tui-toast-kind-and-streaming-cursor-design.md`。footer 文案与拼接仍以本文 §3 为准。  
 修订：斜杠集合增加 `/settings`，见 `2026-09-23-tui-settings-design.md`。  
 修订：内置工具增加 `todo_write`，当前清单画在输入框上方。见 `2026-09-23-todo-write-design.md`。  
-修订：`/rewind` 只打开 turn picker；后面的文字忽略。见 `2026-09-24-rewind-picker-only-design.md`。
+修订：`/rewind` 只打开 turn picker；后面的文字忽略。见 `2026-09-24-rewind-picker-only-design.md`。  
+修订：有多家 provider 时 footer 的模型段改为 `provider/id`。只有隐式一家时仍是裸 id。见 `2026-09-28-providers-and-effort-design.md`。
 
 视觉对齐 Grok Build 会话壳的骨架（用户全宽底条、助手左文右时间、菱形工具行、底部输入盒），但只做瘦身版，不搬 pager crate。
 
