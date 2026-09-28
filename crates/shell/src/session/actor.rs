@@ -434,6 +434,16 @@ impl SessionActor {
         }
     }
 
+    fn fail_blocked_queue(&mut self) {
+        if self.queued.is_empty() {
+            return;
+        }
+        self.fail_queue(TurnOutcome::Error {
+            message: "model switch failed".into(),
+        });
+        self.publish_queue_state();
+    }
+
     fn begin_cancel_episode(&mut self, quiet: bool) {
         if self.cancel_episode.is_none() {
             self.cancel_episode = Some(CancelEpisode {
@@ -563,6 +573,7 @@ impl SessionActor {
             let _ = respond_to.send(TurnOutcome::Error {
                 message: "model switch failed".into(),
             });
+            self.fail_blocked_queue();
             return false;
         }
         if !turn_request_spans_ok(&request) {
@@ -619,6 +630,10 @@ impl SessionActor {
     }
 
     fn start_next_queued(&mut self) {
+        if self.turn_ctx.sampling_blocked {
+            self.fail_blocked_queue();
+            return;
+        }
         let next = match self.queued.pop_front() {
             Some(next) => next,
             None => return,
@@ -1333,26 +1348,16 @@ impl SessionActor {
 
     fn apply_set_model(
         &mut self,
-        model: String,
-        context_window: Option<u64>,
-        max_completion_tokens: Option<u32>,
+        _model: String,
+        _context_window: Option<u64>,
+        _max_completion_tokens: Option<u32>,
         respond_to: oneshot::Sender<Result<(), String>>,
     ) {
-        if self.running.is_some() || !self.queued.is_empty() || self.skills_reload.is_some() {
+        if self.route_switch_busy() {
             let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
             return;
         }
-        if let Err(error) =
-            self.turn_ctx
-                .sampler
-                .update_model(model.clone(), context_window, max_completion_tokens)
-        {
-            let _ = respond_to.send(Err(error));
-            return;
-        }
-        self.turn_ctx.provider_scope.model = model;
-        self.turn_ctx.compact.clear_sticky();
-        let _ = respond_to.send(Ok(()));
+        let _ = respond_to.send(Err("unknown model".into()));
     }
 
     fn route_switch_busy(&self) -> bool {

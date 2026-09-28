@@ -18,7 +18,8 @@ use tokio::time::timeout;
 use tools::AtomicPermission;
 
 use super::{
-    FollowUpRoute, RewindTestHold, RouteSnapshot, SessionCommand, SessionHandle, TurnOutcome,
+    FollowUpRoute, RewindTestHold, RouteSnapshot, SessionCommand, SessionEvent, SessionHandle,
+    TurnOutcome,
 };
 use crate::{AgentHost, SessionWiring};
 
@@ -923,4 +924,141 @@ async fn session_route_unknown_model_writes_nothing() {
     assert_eq!(kit.sampler.model(), model_before);
     assert_eq!(kit.sampler.context_window(), window_before);
     assert!(route_rows(&kit.handle).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_blocked_queue_completes_both_without_sampling() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn_with_writer(
+        cwd.join("session.jsonl"),
+        FailCompensatingWriter { armed: false },
+        "sys".into(),
+    )
+    .await
+    .unwrap();
+    let (sampler, probe) = scripted_handle(vec![completed("should-not-run")]);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "grok-4",
+        )),
+    );
+    let mut events = handle.subscribe().unwrap();
+    handle
+        .replace_routes(
+            vec![
+                route_snapshot(
+                    "alpha",
+                    "alpha-model",
+                    "https://alpha.example/v1",
+                    ApiBackend::ChatCompletions,
+                    111_000,
+                    true,
+                    false,
+                    None,
+                    BTreeMap::new(),
+                ),
+                route_snapshot(
+                    "beta",
+                    "beta-model",
+                    "https://beta.example/v1",
+                    ApiBackend::ChatCompletions,
+                    222_000,
+                    true,
+                    false,
+                    None,
+                    BTreeMap::new(),
+                ),
+            ],
+            ThinkingLevel::Medium,
+        )
+        .await;
+    handle
+        .set_route("alpha".into(), "alpha-model".into())
+        .await
+        .unwrap();
+    probe.reject_endpoint_updates.store(true, Ordering::SeqCst);
+    assert_eq!(
+        handle.set_route("beta".into(), "beta-model".into()).await,
+        Err("route save failed".into())
+    );
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    handle.set_rewind_test_hold(Some(RewindTestHold {
+        started: started.clone(),
+        release: release.clone(),
+    }));
+    let (rewind_tx, rewind_rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target: None,
+        respond_to: rewind_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("rewind hold");
+
+    let first = send_prompt(&handle, "q1", "one");
+    let second = send_prompt(&handle, "q2", "two");
+    wait_queued(&mut events, 2).await;
+    release.notify_one();
+
+    let first = timeout(Duration::from_secs(2), first)
+        .await
+        .expect("first queued prompt")
+        .expect("first channel");
+    let second = timeout(Duration::from_secs(2), second)
+        .await
+        .expect("second queued prompt")
+        .expect("second channel");
+    assert_eq!(
+        first,
+        TurnOutcome::Error {
+            message: "model switch failed".into()
+        }
+    );
+    assert_eq!(
+        second,
+        TurnOutcome::Error {
+            message: "model switch failed".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+    let _ = timeout(Duration::from_secs(2), rewind_rx).await;
+}
+
+fn send_prompt(
+    handle: &SessionHandle,
+    prompt_id: &str,
+    text: &str,
+) -> oneshot::Receiver<TurnOutcome> {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: prompt_id.into(),
+        text: text.into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    rx
+}
+
+async fn wait_queued(events: &mut super::SessionEventReceiver, count: usize) {
+    let mut seen = 0;
+    while seen < count {
+        let event = timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("queue event")
+            .expect("event channel");
+        if matches!(event, SessionEvent::PromptQueued { .. }) {
+            seen += 1;
+        }
+    }
 }
