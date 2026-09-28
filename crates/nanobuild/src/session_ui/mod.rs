@@ -1011,6 +1011,8 @@ mod tests {
         }
     }
 
+    impl TerminalEvents for ModelProbe {}
+
     impl SessionView for ModelProbe {
         fn echo_user(&mut self, text: &str) {
             self.inner.echo_user(text);
@@ -1776,6 +1778,59 @@ id = "grok-3"
                 .all(|text| !text.contains("auto-approve")),
             "{:?}",
             dump.systems
+        );
+    }
+
+    #[tokio::test]
+    async fn status_overlay_cold_resume_header_uses_live_context_window() {
+        let (handle, _cmd_rx) = dummy_session_handle();
+        let (event_tx, events) = session_event_channel();
+        drop(event_tx);
+        let (permission, asks_rx) = InteractivePermission::pair();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        drop(input_tx);
+        let mut sampler = unused_sampler_config();
+        sampler.context_window = 11_000;
+        let memory = bare_route_memory();
+        {
+            let mut live = memory
+                .live
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            live.model_id = "resumed-model".into();
+            live.route_name = "remote".into();
+            live.endpoint.context_window = 77_000;
+        }
+        let mut view = ModelProbe::hosted();
+        let code = run_session_loop_with_max_turns(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            Some(input_rx),
+            None,
+            None,
+            sampler,
+            None,
+            counting_hanging_factory(Arc::new(AtomicUsize::new(0))),
+            None,
+            FollowUpBehavior::Queue,
+            None,
+            None,
+            Arc::new(AtomicU8::new(85)),
+            ThemePreference::Oscura,
+            RunEditCards::Expanded,
+            memory,
+            None,
+            None,
+            &mut view,
+        )
+        .await;
+        assert_eq!(code, 1, "closed event channel ends the loop");
+        assert_eq!(
+            view.context_window,
+            Some(77_000),
+            "header denominator must follow the resumed live window, not startup 11_000"
         );
     }
 

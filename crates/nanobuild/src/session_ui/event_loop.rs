@@ -259,7 +259,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
 
     view.set_model(&rt.status.model);
     view.set_header(branch.as_deref(), &rt.handle.cwd());
-    view.set_context_window(sampler.context_window);
+    view.set_context_window(rt.status.context_window);
     view.set_auto_compact_threshold_percent(sampler.auto_compact_threshold_percent);
     view.set_permission_mode(rt.permission.bypass(), rt.permission.accept_edits());
     view.set_follow_up_behavior(rt.follow_up);
