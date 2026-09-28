@@ -2,7 +2,8 @@ use serde_json::{json, Value};
 
 use super::{
     prepared_image, sanitize_tool_arguments, wrap_system_reminder, ConversationItem,
-    ConversationRequest, ProviderStateError, ToolChoice, ToolResultItem, UserItem,
+    ConversationRequest, ProviderStateError, ReasoningRequest, ToolChoice, ToolResultItem,
+    UserItem,
 };
 use crate::ApiBackend;
 
@@ -131,6 +132,16 @@ pub fn encode_messages_with_options(
         if req.tool_choice == ToolChoice::None {
             body["tool_choice"] = json!({"type": "none"});
         }
+    }
+    match &req.reasoning {
+        ReasoningRequest::MessagesAdaptive { effort } => {
+            body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+            body["output_config"] = json!({"effort": effort});
+        }
+        ReasoningRequest::MessagesDisabled => {
+            body["thinking"] = json!({"type": "disabled"});
+        }
+        ReasoningRequest::Omit | ReasoningRequest::Effort(_) => {}
     }
     apply_cache_control(&mut body);
     Ok(body)

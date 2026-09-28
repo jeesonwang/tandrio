@@ -235,6 +235,7 @@ fn opaque_items_are_skipped_entirely() {
         prompt_cache_key: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
     };
     let body = encode_chat_completions(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -263,6 +264,7 @@ fn same_backend_different_provider_scope_is_not_replayed() {
         prompt_cache_key: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
     };
     let body = encode_chat_completions(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -574,4 +576,33 @@ fn chat_tool_images_are_a_following_user_message() {
     .unwrap_err();
     assert_eq!(err.to_string(), "unsupported image URL");
     assert!(!err.to_string().contains("secret-chat"));
+}
+
+#[test]
+fn reasoning_effort() {
+    let low = encode_chat_completions(
+        &sample_req("{}").with_reasoning(ReasoningRequest::Effort("low".into())),
+    )
+    .unwrap();
+    assert_eq!(low["reasoning_effort"], "low");
+
+    let none = encode_chat_completions(
+        &sample_req("{}").with_reasoning(ReasoningRequest::Effort("none".into())),
+    )
+    .unwrap();
+    assert_eq!(none["reasoning_effort"], "none");
+
+    for reasoning in [
+        ReasoningRequest::Omit,
+        ReasoningRequest::MessagesAdaptive {
+            effort: "low".into(),
+        },
+        ReasoningRequest::MessagesDisabled,
+    ] {
+        let body = encode_chat_completions(&sample_req("{}").with_reasoning(reasoning)).unwrap();
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "chat completions must omit reasoning_effort: {body}"
+        );
+    }
 }

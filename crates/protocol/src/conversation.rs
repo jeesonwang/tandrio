@@ -307,6 +307,18 @@ pub enum ToolChoice {
     None,
 }
 
+/// Caller-resolved wire value. Encoders write it and do not choose a level.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ReasoningRequest {
+    #[default]
+    Omit,
+    Effort(String),
+    MessagesAdaptive {
+        effort: String,
+    },
+    MessagesDisabled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationRequest {
     pub items: Vec<ConversationItem>,
@@ -322,6 +334,9 @@ pub struct ConversationRequest {
     /// Directory of on-disk image bytes for this session. Not part of the provider body.
     #[serde(default, skip_serializing, skip_deserializing)]
     pub image_root: Option<PathBuf>,
+    /// Caller-resolved wire value. Not part of persisted JSONL.
+    #[serde(default, skip_serializing)]
+    pub reasoning: ReasoningRequest,
 }
 
 impl ConversationRequest {
@@ -342,12 +357,18 @@ impl ConversationRequest {
             prompt_cache_key: None,
             tool_choice: ToolChoice::Auto,
             image_root: None,
+            reasoning: ReasoningRequest::Omit,
         }
     }
 
     pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
         self.prompt_cache_key = (!key.is_empty()).then_some(key);
+        self
+    }
+
+    pub fn with_reasoning(mut self, reasoning: ReasoningRequest) -> Self {
+        self.reasoning = reasoning;
         self
     }
 }
@@ -1104,5 +1125,17 @@ mod tests {
         let req = ConversationRequest::new(provider_scope.clone(), vec![], vec![]);
         assert_eq!(req.model, provider_scope.model);
         assert_eq!(req.provider_scope, provider_scope);
+    }
+
+    #[test]
+    fn conversation_request_reasoning_defaults_and_is_not_serialized() {
+        let line = r#"{"items":[],"tools":[],"model":"m","provider_scope":{"backend":"messages","provider_id":"anthropic","model":"m"}}"#;
+        let req: ConversationRequest = serde_json::from_str(line).unwrap();
+        assert_eq!(req.reasoning, ReasoningRequest::Omit);
+
+        let encoded =
+            serde_json::to_value(req.with_reasoning(ReasoningRequest::Effort("low".into())))
+                .unwrap();
+        assert!(encoded.get("reasoning").is_none());
     }
 }

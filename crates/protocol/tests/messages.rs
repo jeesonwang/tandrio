@@ -208,6 +208,7 @@ fn reasoning_signature_replays_as_thinking_block() {
         prompt_cache_key: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -240,6 +241,7 @@ fn foreign_backend_reasoning_is_skipped_not_leaked() {
         prompt_cache_key: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -268,6 +270,7 @@ fn foreign_backend_tool_summary_is_skipped_not_leaked() {
         prompt_cache_key: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -295,6 +298,7 @@ fn text_only_reasoning_is_skipped() {
         prompt_cache_key: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -332,6 +336,7 @@ fn reasoning_merges_into_assistant_before_tool_results() {
         prompt_cache_key: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -378,6 +383,7 @@ fn user_images_encode_as_content_parts() {
         prompt_cache_key: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
     };
     let body = encode_messages(&req).unwrap();
     let content = body["messages"][0]["content"].as_array().unwrap();
@@ -612,4 +618,52 @@ fn tool_choice_omitted_for_auto_or_empty_tools() {
     empty_tools.tool_choice = ToolChoice::None;
     let body = encode_messages(&empty_tools).unwrap();
     assert!(body.get("tool_choice").is_none());
+}
+
+#[test]
+fn reasoning_effort() {
+    let adaptive = encode_messages(
+        &make_req("claude-test", vec![ConversationItem::user("hi")], vec![]).with_reasoning(
+            ReasoningRequest::MessagesAdaptive {
+                effort: "high".into(),
+            },
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        adaptive["thinking"],
+        serde_json::json!({"type": "adaptive", "display": "summarized"})
+    );
+    assert_eq!(
+        adaptive["output_config"],
+        serde_json::json!({"effort": "high"})
+    );
+    assert!(!adaptive.to_string().contains("budget_tokens"));
+    assert!(!adaptive.to_string().contains("block_binding"));
+
+    let disabled = encode_messages(
+        &make_req("claude-test", vec![ConversationItem::user("hi")], vec![])
+            .with_reasoning(ReasoningRequest::MessagesDisabled),
+    )
+    .unwrap();
+    assert_eq!(
+        disabled["thinking"],
+        serde_json::json!({"type": "disabled"})
+    );
+    assert!(disabled.get("output_config").is_none());
+    assert!(!disabled.to_string().contains("budget_tokens"));
+    assert!(!disabled.to_string().contains("block_binding"));
+
+    for reasoning in [
+        ReasoningRequest::Omit,
+        ReasoningRequest::Effort("low".into()),
+    ] {
+        let body = encode_messages(
+            &make_req("claude-test", vec![ConversationItem::user("hi")], vec![])
+                .with_reasoning(reasoning),
+        )
+        .unwrap();
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert!(body.get("output_config").is_none(), "{body}");
+    }
 }

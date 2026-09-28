@@ -2,7 +2,8 @@ use serde_json::{json, Value};
 
 use super::{
     require_image_url, sanitize_tool_arguments, wrap_system_reminder, ConversationItem,
-    ConversationRequest, ProviderStateError, ToolChoice, ToolResultItem, UserItem,
+    ConversationRequest, ProviderStateError, ReasoningRequest, ToolChoice, ToolResultItem,
+    UserItem,
 };
 use crate::ApiBackend;
 
@@ -127,6 +128,9 @@ pub fn encode_responses_with_options(
         {
             body["prompt_cache_key"] = json!(key);
         }
+    }
+    if let ReasoningRequest::Effort(effort) = &req.reasoning {
+        body["reasoning"]["effort"] = json!(effort);
     }
     Ok(body)
 }
