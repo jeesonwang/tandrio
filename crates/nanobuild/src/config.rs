@@ -1110,6 +1110,64 @@ pub fn write_top_level_string(path: &Path, key: &str, value: &str) -> Result<(),
     write_top_level_item(path, key, toml_edit::value(value))
 }
 
+/// Write the startup model. `provider = None` with `clear_provider` removes a
+/// `provider` key so the next launch does not look the model up inside it.
+pub fn write_startup_selection(
+    path: &Path,
+    provider: Option<&str>,
+    model: &str,
+    clear_provider: bool,
+) -> Result<(), ConfigWriteError> {
+    let original = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+    };
+    let mut doc = match original.as_deref() {
+        None => toml_edit::DocumentMut::new(),
+        Some(text) => text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| ConfigWriteError::InvalidToml)?,
+    };
+    doc["model"] = toml_edit::value(model);
+    if let Some(provider) = provider {
+        doc["provider"] = toml_edit::value(provider);
+    } else if clear_provider {
+        doc.remove("provider");
+    }
+    let has_key = document_has_api_key(&doc);
+    write_config_atomic(path, &doc.to_string(), has_key)
+        .map_err(|err| ConfigWriteError::Io(err.to_string()))
+}
+
+pub fn read_optional_top_level_string(
+    path: &Path,
+    key: &str,
+) -> Result<Option<String>, ConfigWriteError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+    };
+    let doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| ConfigWriteError::InvalidToml)?;
+    Ok(doc
+        .get(key)
+        .and_then(toml_edit::Item::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string))
+}
+
+pub(crate) fn catalog_is_implicit_only(catalog: &ProviderCatalog) -> bool {
+    catalog.providers.len() == 1
+        && catalog
+            .providers
+            .first()
+            .is_some_and(|provider| provider.route_name == "default")
+}
+
 pub fn write_top_level_u8(path: &Path, key: &str, value: u8) -> Result<(), ConfigWriteError> {
     write_top_level_item(path, key, toml_edit::value(i64::from(value)))
 }

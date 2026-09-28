@@ -1,5 +1,6 @@
 pub(crate) mod copy;
 pub(crate) mod delete;
+pub(crate) mod effort;
 pub(crate) mod help;
 pub(crate) mod mcps;
 pub(crate) mod model;
@@ -31,6 +32,7 @@ use shell::QueuedPromptView;
 
 pub(crate) use copy::CopyState;
 pub(crate) use delete::DeleteState;
+pub(crate) use effort::EffortState;
 pub(crate) use help::HelpState;
 pub(crate) use mcps::McpsState;
 pub(crate) use model::ModelState;
@@ -58,6 +60,7 @@ pub(crate) struct OverlayLayout {
     pub copy_rows: usize,
     pub status_rows: usize,
     pub model_rows: usize,
+    pub effort_rows: usize,
     pub rename_rows: usize,
     pub rewind_rows: usize,
     pub delete_rows: usize,
@@ -71,6 +74,7 @@ pub(crate) struct OverlayHost {
     pub copy: Option<CopyState>,
     pub status: Option<StatusState>,
     pub model: Option<ModelState>,
+    pub effort: Option<EffortState>,
     pub rename: Option<RenameState>,
     pub queue: Option<QueueState>,
     pub(crate) queue_scroll: usize,
@@ -95,6 +99,7 @@ impl Default for OverlayHost {
             copy: None,
             status: None,
             model: None,
+            effort: None,
             rename: None,
             queue: None,
             queue_scroll: 0,
@@ -161,6 +166,18 @@ impl OverlayHost {
                 self.model = Some(ModelState {
                     current,
                     entries,
+                    selected,
+                });
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Effort { current, levels } => {
+                let selected = levels
+                    .iter()
+                    .position(|level| level == &current)
+                    .unwrap_or(0);
+                self.effort = Some(EffortState {
+                    current,
+                    levels,
                     selected,
                 });
                 OverlayAck::Hosted
@@ -259,6 +276,7 @@ impl OverlayHost {
             OverlayKind::Copy => self.copy = None,
             OverlayKind::Status => self.status = None,
             OverlayKind::Model => self.model = None,
+            OverlayKind::Effort => self.effort = None,
             OverlayKind::Rename => self.rename = None,
             OverlayKind::Queue => self.hide_queue(),
             OverlayKind::Rewind => self.rewind = None,
@@ -286,6 +304,7 @@ impl OverlayHost {
         self.copy = None;
         self.status = None;
         self.model = None;
+        self.effort = None;
         self.rename = None;
         self.hide_queue();
         self.rewind = None;
@@ -370,6 +389,7 @@ impl OverlayHost {
             OverlayKind::Copy => self.copy.is_some(),
             OverlayKind::Status => self.status.is_some(),
             OverlayKind::Model => self.model.is_some(),
+            OverlayKind::Effort => self.effort.is_some(),
             OverlayKind::Rename => self.rename.is_some(),
             OverlayKind::Queue => self.queue.is_some(),
             OverlayKind::Rewind => self.rewind.is_some(),
@@ -522,6 +542,17 @@ impl OverlayHost {
             }
             return event;
         }
+        if self.effort.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let close_current = !blocked
+                && matches!(key.code, KeyCode::Enter)
+                && self.effort.as_ref().is_some_and(effort::is_current);
+            let event = effort::handle_key(self.effort.as_mut().unwrap(), key, ctx);
+            if (!blocked && matches!(key.code, KeyCode::Esc)) || close_current {
+                self.effort = None;
+            }
+            return event;
+        }
         if self.rename.is_some() {
             let blocked = overlay_blocks_modified_char(&key);
             let close = !blocked && matches!(key.code, KeyCode::Esc | KeyCode::Enter);
@@ -601,6 +632,8 @@ impl OverlayHost {
             status::move_selection(state, delta);
         } else if let Some(state) = self.model.as_mut() {
             model::move_selection(state, delta);
+        } else if let Some(state) = self.effort.as_mut() {
+            effort::move_selection(state, delta);
         } else if let Some(state) = self.queue.as_mut() {
             queue::move_selection(state, delta, ctx.queued.len());
         }
@@ -666,6 +699,11 @@ impl OverlayHost {
                 .as_ref()
                 .map(|overlay| overlay.entries.len())
                 .unwrap_or(0),
+            effort_rows: self
+                .effort
+                .as_ref()
+                .map(|overlay| overlay.levels.len())
+                .unwrap_or(0),
             rename_rows: self.rename.as_ref().map(|_| 1).unwrap_or(0),
             rewind_rows: self
                 .rewind
@@ -695,6 +733,7 @@ impl OverlayHost {
         self.copy = None;
         self.status = None;
         self.model = None;
+        self.effort = None;
         self.rename = None;
         if keep == OverlayKind::Queue {
             self.queue_yielded = false;

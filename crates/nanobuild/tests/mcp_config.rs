@@ -408,6 +408,8 @@ async fn interactive_new_wires_mcp_and_spawns_fixture() {
             follow_up_behavior: FollowUpBehavior::Queue,
             theme: ThemePreference::Oscura,
             run_edit_cards: RunEditCards::Expanded,
+            provider_catalog: None,
+            endpoint_override_notice: None,
         },
         Some(input_rx),
     ));
@@ -444,6 +446,8 @@ async fn interactive_resume_wires_mcp_and_spawns_fixture() {
             follow_up_behavior: FollowUpBehavior::Queue,
             theme: ThemePreference::Oscura,
             run_edit_cards: RunEditCards::Expanded,
+            provider_catalog: None,
+            endpoint_override_notice: None,
         },
         Some(input_rx),
     ));

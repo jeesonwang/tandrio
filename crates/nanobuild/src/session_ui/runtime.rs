@@ -1,9 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 
 use mcp::McpServerInfo;
+use protocol::ThinkingLevel;
 use sampler::SamplerConfig;
 use shell::{
     route_snapshot_from_sampler, RestoredQueueItem, RewindReport, RouteSnapshot, SessionHandle,
@@ -12,8 +13,9 @@ use shell::{
 use skills::SkillInfo;
 use tokio::sync::oneshot;
 
-use crate::config::{FollowUpBehavior, ModelCatalogLoad, RunEditCards, ThemePreference};
+use crate::config::{FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
+use crate::settings_menu::StartupWrite;
 use crate::ui::PromptQueueView;
 
 use super::restore::RestoreCapture;
@@ -28,7 +30,15 @@ pub(crate) struct CancelWait {
 }
 
 pub(crate) struct StatusSnapshot {
+    /// Footer and `/status` model label.
     pub(crate) model: String,
+    pub(crate) route_name: String,
+    pub(crate) model_id: String,
+    pub(crate) reasoning: bool,
+    pub(crate) thinking: Option<ThinkingLevel>,
+    pub(crate) thinking_map: BTreeMap<ThinkingLevel, String>,
+    pub(crate) accepts_images: bool,
+    pub(crate) max_completion_tokens: u32,
     pub(crate) used_tokens: Option<u64>,
     pub(crate) context_window: u64,
     pub(crate) auto_compact_threshold_percent: u8,
@@ -118,12 +128,14 @@ pub(crate) struct SessionRuntime {
     pub pending_line: Option<String>,
     pub replace_phase: Option<SessionReplacePhase>,
     pub status: StatusSnapshot,
-    pub catalog: ModelCatalogLoad,
+    pub catalog: ProviderCatalog,
     pub follow_up: FollowUpBehavior,
     pub running_key: Option<TurnKey>,
     pub echoed: HashSet<String>,
     pub startup_model: String,
     pub startup_choices: Vec<String>,
+    pub startup_writes: Vec<StartupWrite>,
+    pub images_omitted_noted: bool,
     pub theme: ThemePreference,
     pub run_edit: RunEditCards,
     pub live_auto_compact_threshold: Arc<AtomicU8>,

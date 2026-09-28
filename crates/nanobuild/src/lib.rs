@@ -94,6 +94,51 @@ fn route_snapshots(cfg: &AppConfig) -> (RouteSnapshot, Vec<RouteSnapshot>) {
     (startup, routes)
 }
 
+pub(crate) fn route_snapshots_from_catalog(
+    catalog: &config::ProviderCatalog,
+) -> Vec<RouteSnapshot> {
+    let mut routes = Vec::new();
+    for provider in &catalog.providers {
+        for model in &provider.models {
+            routes.push(route_snapshot_for_model(provider, model));
+        }
+    }
+    routes
+}
+
+pub(crate) fn route_snapshot_for_model(
+    provider: &config::ProviderDefinition,
+    model: &config::ModelCapabilities,
+) -> RouteSnapshot {
+    let context = model.context_window.filter(|value| *value > 0);
+    let max_tokens = model.max_completion_tokens.filter(|value| *value > 0);
+    RouteSnapshot {
+        route_name: provider.route_name.clone(),
+        model_id: model.id.clone(),
+        endpoint: EndpointUpdate {
+            base_url: provider.base_url.clone(),
+            api_key: provider.api_key.clone(),
+            api_backend: provider.api,
+            auth_scheme: provider.auth,
+            headers: provider.headers.clone(),
+            query_params: provider.query_params.clone(),
+            model: model.id.clone(),
+            context_window: context.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+            max_completion_tokens: max_tokens.unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS),
+            context_window_overridden: context.is_some(),
+            max_completion_tokens_overridden: max_tokens.is_some(),
+            model_discovery: provider.model_discovery,
+            models_url: provider.models_url.clone(),
+            models_inherit_request_config: provider.models_inherit_request_config,
+            include_stream_options: provider.include_stream_options,
+            accepts_images: model.accepts_images,
+        },
+        reasoning: model.reasoning,
+        startup_thinking: model.startup_thinking,
+        thinking_map: model.thinking_map.clone(),
+    }
+}
+
 fn catalog_route_snapshot(
     cfg: &AppConfig,
     provider: &config::ProviderDefinition,
@@ -325,6 +370,8 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
                 follow_up_behavior: cfg.follow_up_behavior,
                 theme: cfg.theme,
                 run_edit_cards: cfg.run_edit_cards,
+                provider_catalog: Some(cfg.catalog.clone()),
+                endpoint_override_notice: cfg.endpoint_override_notice,
             },
         )
         .await;

@@ -1,21 +1,27 @@
 use std::collections::{BTreeMap, HashSet};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
 use mcp::McpServerInfo;
-use protocol::{ConversationItem, SessionMetaItem};
+use protocol::{
+    clamp_thinking_level, ApiBackend, AuthScheme, ConversationItem, SessionMetaItem, ThinkingLevel,
+};
 use shell::{RewindReport, SessionHandle};
 use skills::{SkillDiagnostic, SkillInfo};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    load_model_catalog, write_skills_disabled, FollowUpBehavior, ModelCatalogEntry,
-    ModelCatalogLoad,
+    catalog_is_implicit_only, load_provider_catalog, read_startup_model, resolve_model_token,
+    write_skills_disabled, FollowUpBehavior, ModelCapabilities, ModelCatalogEntry, ModelTokenError,
+    ProviderCatalog, ProviderDefinition,
 };
 use crate::extensions_ui::{
     classify_skill_source, format_mcp_status, format_skills_status, mcp_tools_by_server,
 };
 use crate::permission_ui::InteractivePermission;
+use crate::route_snapshots_from_catalog;
+use crate::tui::model_footer_label;
 use crate::tui::{
     fmt_tokens, permission_label, shorten_cwd, skill_slash_entries, slash_commands, SystemKind,
     ToastKind,
@@ -64,15 +70,38 @@ pub(crate) fn first_user_title_from_items(items: &[ConversationItem]) -> Option<
 }
 
 pub(crate) fn model_overlay_from(
-    catalog: &ModelCatalogLoad,
-    current: &str,
+    catalog: &ProviderCatalog,
+    route_name: &str,
+    model_id: &str,
 ) -> (String, Vec<ModelCatalogEntry>) {
-    (current.to_string(), catalog.entries.clone())
+    let implicit = catalog_is_implicit_only(catalog);
+    let current = model_footer_label(route_name, model_id, implicit);
+    let mut entries = Vec::new();
+    for provider in &catalog.providers {
+        for model in &provider.models {
+            let label = model_footer_label(&provider.route_name, &model.id, implicit);
+            let name = if model.name != model.id {
+                model.name.clone()
+            } else {
+                label.clone()
+            };
+            entries.push(ModelCatalogEntry {
+                id: label,
+                name,
+                context_window: model.context_window,
+                max_completion_tokens: model.max_completion_tokens,
+            });
+        }
+    }
+    (current, entries)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn status_overlay_from(
     model: &str,
+    thinking: &str,
+    input: &str,
+    max_output: u32,
     bypass: bool,
     accept_edits: bool,
     used_tokens: Option<u64>,
@@ -89,6 +118,9 @@ pub(crate) fn status_overlay_from(
         .unwrap_or_else(|| "—".to_string());
     vec![
         ("model".into(), model.to_string()),
+        ("thinking".into(), thinking.to_string()),
+        ("input".into(), input.to_string()),
+        ("max output".into(), max_output.to_string()),
         (
             "permission".into(),
             permission_label(bypass, accept_edits).to_string(),
@@ -220,8 +252,13 @@ pub(crate) fn handle_status_command(
     follow_up: FollowUpBehavior,
     view: &mut dyn SessionView,
 ) {
+    let thinking = thinking_status_label(snapshot.reasoning, snapshot.thinking);
+    let input = input_status_label(snapshot.accepts_images);
     let lines = status_overlay_from(
         &snapshot.model,
+        &thinking,
+        input,
+        snapshot.max_completion_tokens,
         permission.bypass(),
         permission.accept_edits(),
         snapshot.used_tokens,
@@ -243,16 +280,94 @@ pub(crate) fn handle_status_command(
     }
 }
 
-pub(crate) fn current_only_catalog(current_model: &str) -> ModelCatalogLoad {
-    ModelCatalogLoad {
-        entries: vec![ModelCatalogEntry {
-            id: current_model.to_string(),
-            name: current_model.to_string(),
-            context_window: None,
-            max_completion_tokens: None,
+pub(crate) fn current_only_catalog(current_model: &str) -> ProviderCatalog {
+    ProviderCatalog {
+        providers: vec![ProviderDefinition {
+            route_name: "default".into(),
+            api: ApiBackend::ChatCompletions,
+            base_url: "https://api.x.ai/v1".into(),
+            auth: AuthScheme::None,
+            api_key: None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            models: vec![ModelCapabilities {
+                id: current_model.to_string(),
+                name: current_model.to_string(),
+                context_window: None,
+                max_completion_tokens: None,
+                accepts_images: true,
+                reasoning: false,
+                startup_thinking: None,
+                thinking_map: BTreeMap::new(),
+            }],
         }],
         warnings: Vec::new(),
+        default_thinking_level: ThinkingLevel::Medium,
     }
+}
+
+pub(crate) fn thinking_status_label(reasoning: bool, level: Option<ThinkingLevel>) -> String {
+    if !reasoning {
+        return "unsupported".into();
+    }
+    level
+        .map(|level| level.as_str().to_string())
+        .unwrap_or_else(|| "unsupported".into())
+}
+
+pub(crate) fn input_status_label(accepts_images: bool) -> &'static str {
+    if accepts_images {
+        "text, image"
+    } else {
+        "text"
+    }
+}
+
+fn offered_effort(map: &BTreeMap<ThinkingLevel, String>) -> String {
+    ThinkingLevel::ORDER
+        .iter()
+        .filter(|level| map.contains_key(level))
+        .map(|level| level.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn unknown_effort_message(raw: &str, map: &BTreeMap<ThinkingLevel, String>) -> String {
+    format!("unknown effort: {raw} ({})", offered_effort(map))
+}
+
+fn effort_levels(map: &BTreeMap<ThinkingLevel, String>) -> Vec<String> {
+    ThinkingLevel::ORDER
+        .iter()
+        .filter(|level| map.contains_key(level))
+        .map(|level| level.as_str().to_string())
+        .collect()
+}
+
+fn thinking_after_switch(
+    model: &ModelCapabilities,
+    default_level: ThinkingLevel,
+) -> Option<ThinkingLevel> {
+    if !model.reasoning {
+        return None;
+    }
+    let requested = match model.startup_thinking {
+        Some(level) => level,
+        None => default_level,
+    };
+    let available: Vec<ThinkingLevel> = model.thinking_map.keys().copied().collect();
+    clamp_thinking_level(requested, &available)
+}
+
+fn catalog_has_model(catalog: &ProviderCatalog, route_name: &str, model_id: &str) -> bool {
+    catalog.providers.iter().any(|provider| {
+        provider.route_name == route_name
+            && provider.models.iter().any(|model| model.id == model_id)
+    })
 }
 
 pub(crate) fn model_notice(view: &mut dyn SessionView, text: &str) {
@@ -274,12 +389,22 @@ pub(crate) fn ephemeral_info(view: &mut dyn SessionView, text: &str, kind: Toast
 pub(crate) fn reload_model_catalog(
     path: Option<&Path>,
     current_model: &str,
-    catalog: &mut ModelCatalogLoad,
+    catalog: &mut ProviderCatalog,
     view: &mut dyn SessionView,
-) {
+) -> bool {
     let loaded = match path {
         None => Ok(current_only_catalog(current_model)),
-        Some(path) => load_model_catalog(path, current_model),
+        Some(path) => match std::fs::read_to_string(path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                Ok(current_only_catalog(current_model))
+            }
+            Err(err) => Err(err.to_string()),
+            Ok(text) => {
+                let implicit =
+                    read_startup_model(path).unwrap_or_else(|_| current_model.to_string());
+                load_provider_catalog(Some(&text), &implicit).map_err(|err| err.to_string())
+            }
+        },
     };
     match loaded {
         Ok(loaded) => {
@@ -287,12 +412,14 @@ pub(crate) fn reload_model_catalog(
                 model_notice(view, warning);
             }
             *catalog = loaded;
+            true
         }
         Err(err) => {
             model_notice(view, &format!("config.toml: {err}"));
-            if catalog.entries.is_empty() {
+            if catalog.providers.is_empty() {
                 *catalog = current_only_catalog(current_model);
             }
+            false
         }
     }
 }
@@ -321,14 +448,23 @@ pub(crate) async fn handle_model_command(
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     config_path: Option<&Path>,
-    catalog: &mut ModelCatalogLoad,
+    catalog: &mut ProviderCatalog,
     status: &mut StatusSnapshot,
     view: &mut dyn SessionView,
 ) {
     match id {
         None => {
-            reload_model_catalog(config_path, &status.model, catalog, view);
-            let (current, entries) = model_overlay_from(catalog, &status.model);
+            let reloaded = reload_model_catalog(config_path, &status.model_id, catalog, view);
+            if reloaded {
+                let routes = route_snapshots_from_catalog(catalog);
+                let default_level = catalog.default_thinking_level;
+                handle.replace_routes(routes, default_level).await;
+                if !catalog_has_model(catalog, &status.route_name, &status.model_id) {
+                    model_notice(view, "current model missing");
+                }
+            }
+            let (current, entries) =
+                model_overlay_from(catalog, &status.route_name, &status.model_id);
             if view.overlay(OverlayCommand::Open(OverlayOpen::Model {
                 current: current.clone(),
                 entries: entries.clone(),
@@ -354,43 +490,147 @@ pub(crate) async fn apply_model_id(
     compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
-    catalog: &ModelCatalogLoad,
+    catalog: &ProviderCatalog,
     status: &mut StatusSnapshot,
     view: &mut dyn SessionView,
 ) {
-    if id == status.model {
-        let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
-        return;
-    }
-    let Some(entry) = catalog.entries.iter().find(|entry| entry.id == id).cloned() else {
-        model_notice(view, "unknown model");
-        return;
+    let resolved = match resolve_model_token(catalog, id) {
+        Ok(resolved) => resolved,
+        Err(ModelTokenError::Unknown { .. }) => {
+            model_notice(view, "unknown model");
+            return;
+        }
+        Err(ModelTokenError::Ambiguous { token, choices }) => {
+            model_notice(
+                view,
+                &format!("ambiguous model: {token} ({})", choices.join(", ")),
+            );
+            return;
+        }
     };
+    let same = status.route_name == resolved.route_name && status.model_id == resolved.model.id;
     if session_busy(queue, compact_rx, rewind_rx) || skills_rx.is_some() {
-        model_notice(view, "busy");
+        if same {
+            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
+        } else {
+            model_notice(view, "busy");
+        }
         return;
     }
     match handle
-        .set_model(
-            entry.id.clone(),
-            entry.context_window,
-            entry.max_completion_tokens,
-        )
+        .set_route(resolved.route_name.clone(), resolved.model.id.clone())
         .await
     {
         Ok(()) => {
-            status.model = entry.id.clone();
-            view.set_model(&entry.id);
-            if let Some(window) = entry.context_window {
-                status.context_window = window;
-                view.set_context_window(window);
+            let implicit = catalog_is_implicit_only(catalog);
+            let label = model_footer_label(&resolved.route_name, &resolved.model.id, implicit);
+            let label_changed = status.model != label;
+            if !same {
+                remember_resolved_model(catalog, status, &resolved);
+                view.set_model(&status.model);
+                view.set_context_window(status.context_window);
+            } else if label_changed {
+                status.model = label;
+                view.set_model(&status.model);
             }
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
-            if !view.hosts_overlays() {
-                view.system(&format!("model {}", entry.id), SystemKind::Info);
+            if (!same || label_changed) && !view.hosts_overlays() {
+                view.system(&format!("model {}", status.model), SystemKind::Info);
             }
         }
-        Err(err) if err == "busy" => model_notice(view, "busy"),
+        Err(err) => model_notice(view, &err),
+    }
+}
+
+fn remember_resolved_model(
+    catalog: &ProviderCatalog,
+    status: &mut StatusSnapshot,
+    resolved: &crate::config::ResolvedModel,
+) {
+    let implicit = catalog_is_implicit_only(catalog);
+    status.route_name = resolved.route_name.clone();
+    status.model_id = resolved.model.id.clone();
+    status.model = model_footer_label(&resolved.route_name, &resolved.model.id, implicit);
+    status.reasoning = resolved.model.reasoning;
+    status.thinking_map = resolved.model.thinking_map.clone();
+    status.accepts_images = resolved.model.accepts_images;
+    status.thinking = thinking_after_switch(&resolved.model, catalog.default_thinking_level);
+    let context = resolved
+        .model
+        .context_window
+        .filter(|value| *value > 0)
+        .unwrap_or(sampler::DEFAULT_CONTEXT_WINDOW);
+    let max_tokens = resolved
+        .model
+        .max_completion_tokens
+        .filter(|value| *value > 0)
+        .unwrap_or(sampler::DEFAULT_MAX_COMPLETION_TOKENS);
+    status.context_window = context;
+    status.max_completion_tokens = max_tokens;
+    if let Some(provider) = catalog
+        .providers
+        .iter()
+        .find(|provider| provider.route_name == resolved.route_name)
+    {
+        status.base_url = provider.base_url.clone();
+    }
+}
+
+pub(crate) async fn handle_effort_command(
+    handle: &SessionHandle,
+    level: Option<String>,
+    status: &mut StatusSnapshot,
+    view: &mut dyn SessionView,
+) {
+    if !status.reasoning {
+        model_notice(view, "does not support reasoning");
+        return;
+    }
+    let Some(raw) = level else {
+        let levels = effort_levels(&status.thinking_map);
+        let current = status
+            .thinking
+            .map(|level| level.as_str().to_string())
+            .unwrap_or_default();
+        if view.overlay(OverlayCommand::Open(OverlayOpen::Effort {
+            current: current.clone(),
+            levels: levels.clone(),
+        })) == OverlayAck::Unhosted
+        {
+            for level in &levels {
+                let line = if level == &current {
+                    format!("› {level}")
+                } else {
+                    level.clone()
+                };
+                view.system(&line, SystemKind::Info);
+            }
+        }
+        return;
+    };
+    let Some(parsed) = ThinkingLevel::parse(&raw) else {
+        model_notice(view, &unknown_effort_message(&raw, &status.thinking_map));
+        return;
+    };
+    if !status.thinking_map.contains_key(&parsed) {
+        model_notice(view, &unknown_effort_message(&raw, &status.thinking_map));
+        return;
+    }
+    if status.thinking == Some(parsed) {
+        let _ = view.overlay(OverlayCommand::Close(OverlayKind::Effort));
+        return;
+    }
+    match handle.set_effort(parsed).await {
+        Ok(()) => {
+            status.thinking = Some(parsed);
+            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Effort));
+            if !view.hosts_overlays() {
+                view.system(&format!("thinking {}", parsed.as_str()), SystemKind::Info);
+            }
+        }
+        Err(err) if err == "unknown effort" => {
+            model_notice(view, &unknown_effort_message(&raw, &status.thinking_map));
+        }
         Err(err) => model_notice(view, &err),
     }
 }

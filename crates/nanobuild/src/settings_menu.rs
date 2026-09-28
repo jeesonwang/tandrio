@@ -1,4 +1,5 @@
-use crate::tui::cycle_permission_mode;
+use crate::config::{catalog_is_implicit_only, ProviderCatalog};
+use crate::tui::{cycle_permission_mode, model_footer_label};
 use crate::{FollowUpBehavior, RunEditCards, ThemePreference};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +108,59 @@ pub fn next_threshold(current: u8) -> u8 {
         }
     }
     70
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupWrite {
+    pub model_id: String,
+    pub provider: Option<String>,
+    pub clear_provider: bool,
+}
+
+pub fn startup_selection(
+    file_model: &str,
+    file_provider: Option<&str>,
+    catalog: &ProviderCatalog,
+) -> (String, Vec<String>, Vec<StartupWrite>) {
+    let implicit = catalog_is_implicit_only(catalog);
+    let mut labels = Vec::new();
+    let mut writes = Vec::new();
+    for provider in &catalog.providers {
+        for model in &provider.models {
+            labels.push(model_footer_label(
+                &provider.route_name,
+                &model.id,
+                implicit,
+            ));
+            writes.push(StartupWrite {
+                model_id: model.id.clone(),
+                provider: if implicit {
+                    None
+                } else {
+                    Some(provider.route_name.clone())
+                },
+                clear_provider: implicit,
+            });
+        }
+    }
+    let file_label = match file_provider {
+        Some(provider) if !implicit && !provider.is_empty() => {
+            format!("{provider}/{file_model}")
+        }
+        _ => file_model.to_string(),
+    };
+    if !labels.iter().any(|label| label == &file_label) {
+        labels.insert(0, file_label.clone());
+        writes.insert(
+            0,
+            StartupWrite {
+                model_id: file_model.to_string(),
+                provider: None,
+                clear_provider: implicit,
+            },
+        );
+    }
+    (file_label, labels, writes)
 }
 
 pub fn startup_choices(file_model: &str, catalog_ids: &[String]) -> Vec<String> {

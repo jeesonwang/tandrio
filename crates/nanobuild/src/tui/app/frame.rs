@@ -43,6 +43,7 @@ impl TuiView {
             copy_rows,
             status_rows,
             model_rows,
+            effort_rows,
             rename_rows,
             rewind_rows,
             delete_rows,
@@ -97,6 +98,7 @@ impl TuiView {
                 .max(copy_rows)
                 .max(status_rows)
                 .max(model_rows)
+                .max(effort_rows)
                 .max(rename_rows)
                 .max(mention_rows),
             confirmation: false,

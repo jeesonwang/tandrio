@@ -22,6 +22,7 @@ impl TuiView {
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
             || self.overlays.model.is_some()
+            || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.queue_focused()
             || self.slash_card_open()

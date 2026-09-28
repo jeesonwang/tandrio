@@ -11,16 +11,18 @@ use shell::{SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring};
 use tokio::sync::mpsc;
 
 use crate::config::{
-    load_model_catalog, read_startup_model, FollowUpBehavior, RunEditCards, ThemePreference,
+    catalog_is_implicit_only, read_startup_model, FollowUpBehavior, ProviderCatalog, RunEditCards,
+    ThemePreference,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{git_branch, skill_slash_entries, NullView, SessionView, SystemKind};
+use crate::tui::{model_footer_label, ToastKind};
 use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
 
 use super::commands::send_prompt;
 use super::overlay_build::{
-    current_only_catalog, finish_skills_reload, mcp_tools_map, notify_user, refresh_mcps_overlay,
-    refresh_skills_overlay, show_rewind_report,
+    current_only_catalog, ephemeral_info, finish_skills_reload, mcp_tools_map, model_notice,
+    notify_user, refresh_mcps_overlay, refresh_skills_overlay, show_rewind_report,
 };
 use super::runtime::{AfterCancel, RouteMemory, SessionRuntime, StatusSnapshot};
 use super::session_ops::{
@@ -31,6 +33,38 @@ use super::session_ops::{
     TurnEndedRestore,
 };
 use super::TerminalEvents;
+
+fn apply_live_route(rt: &mut SessionRuntime) {
+    let live = rt
+        .route_memory
+        .live
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if live.model_id.is_empty() {
+        return;
+    }
+    let unnamed = live.route_name.is_empty();
+    rt.status.route_name = if unnamed {
+        "default".to_string()
+    } else {
+        live.route_name.clone()
+    };
+    rt.status.model_id = live.model_id.clone();
+    let implicit = catalog_is_implicit_only(&rt.catalog) || unnamed;
+    rt.status.model = model_footer_label(&rt.status.route_name, &rt.status.model_id, implicit);
+    rt.status.reasoning = live.reasoning;
+    rt.status.thinking = live.startup_thinking;
+    rt.status.thinking_map = live.thinking_map;
+    rt.status.accepts_images = live.endpoint.accepts_images;
+    rt.status.max_completion_tokens = live.endpoint.max_completion_tokens;
+    if live.endpoint.context_window > 0 {
+        rt.status.context_window = live.endpoint.context_window;
+    }
+    if !live.endpoint.base_url.is_empty() {
+        rt.status.base_url = live.endpoint.base_url;
+    }
+}
 
 fn clear_unconfirmed_on_ack(queue: &mut PromptQueueView, view: &mut dyn SessionView, clear: bool) {
     if !clear {
@@ -86,6 +120,8 @@ pub async fn run_session_loop(
         ThemePreference::Oscura,
         RunEditCards::Expanded,
         route_memory,
+        None,
+        None,
         &mut view,
     )
     .await
@@ -130,6 +166,8 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
         ThemePreference::Oscura,
         RunEditCards::Expanded,
         route_memory,
+        None,
+        None,
         view,
     )
     .await
@@ -173,15 +211,13 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     theme: ThemePreference,
     run_edit: RunEditCards,
     route_memory: RouteMemory,
+    provider_catalog: Option<ProviderCatalog>,
+    endpoint_override_notice: Option<&'static str>,
     view: &mut V,
 ) -> i32 {
     let mcp_cache = handle.mcp_status();
     let skills_cache = handle.skills_status();
-    let catalog = match config_path.as_deref() {
-        Some(path) => load_model_catalog(path, &sampler.model)
-            .unwrap_or_else(|_| current_only_catalog(&sampler.model)),
-        None => current_only_catalog(&sampler.model),
-    };
+    let catalog = provider_catalog.unwrap_or_else(|| current_only_catalog(&sampler.model));
     let startup_model = match config_path.as_deref() {
         Some(path) => read_startup_model(path).unwrap_or_else(|_| "grok-4".into()),
         None => "grok-4".into(),
@@ -211,6 +247,13 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         replace_phase: None,
         status: StatusSnapshot {
             model: sampler.model.clone(),
+            route_name: "default".into(),
+            model_id: sampler.model.clone(),
+            reasoning: false,
+            thinking: None,
+            thinking_map: std::collections::BTreeMap::new(),
+            accepts_images: sampler.accepts_images,
+            max_completion_tokens: sampler.max_completion_tokens,
             used_tokens: None,
             context_window: sampler.context_window,
             auto_compact_threshold_percent: sampler.auto_compact_threshold_percent,
@@ -222,24 +265,24 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         echoed: HashSet::new(),
         startup_choices: vec![startup_model.clone()],
         startup_model,
+        startup_writes: Vec::new(),
+        images_omitted_noted: false,
         theme,
         run_edit,
         live_auto_compact_threshold,
         route_memory,
     };
-    let live_model = rt
-        .route_memory
-        .live
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .model_id
-        .clone();
-    if !live_model.is_empty() && live_model != rt.status.model {
-        rt.status.model = live_model;
-    }
+    apply_live_route(&mut rt);
     // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
     let mut ticks = tokio::time::interval(view.frame_interval());
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    for warning in &rt.catalog.warnings {
+        model_notice(view, warning);
+    }
+    if let Some(notice) = endpoint_override_notice {
+        ephemeral_info(view, notice, ToastKind::Info);
+    }
 
     view.set_model(&rt.status.model);
     view.set_header(branch.as_deref(), &rt.handle.cwd());
@@ -283,6 +326,13 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 Some(event) => {
                     view.apply_event(&event);
                     rt.apply_prompt_lifecycle(&event, view);
+                    if matches!(event, SessionEvent::PromptStarted { .. }) {
+                        rt.images_omitted_noted = false;
+                    }
+                    if matches!(event, SessionEvent::ImagesOmitted) && !rt.images_omitted_noted {
+                        rt.images_omitted_noted = true;
+                        ephemeral_info(view, "images omitted for this model", ToastKind::Info);
+                    }
                     if let SessionEvent::Usage { used_tokens } = &event {
                         rt.status.used_tokens = Some(*used_tokens);
                     }

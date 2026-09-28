@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::cli::resolve_resume_path;
-use crate::config::{FollowUpBehavior, ModelCatalogLoad, RunEditCards, ThemePreference};
+use crate::config::{FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference};
 use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
@@ -415,20 +415,30 @@ fn test_runtime() -> SessionRuntime {
         replace_phase: None,
         status: StatusSnapshot {
             model: "grok-4".into(),
+            route_name: "default".into(),
+            model_id: "grok-4".into(),
+            reasoning: false,
+            thinking: None,
+            thinking_map: std::collections::BTreeMap::new(),
+            accepts_images: true,
+            max_completion_tokens: 8_192,
             used_tokens: None,
             context_window: 256_000,
             auto_compact_threshold_percent: 85,
             base_url: "https://example.invalid/v1".into(),
         },
-        catalog: ModelCatalogLoad {
-            entries: Vec::new(),
+        catalog: ProviderCatalog {
+            providers: Vec::new(),
             warnings: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
         },
         follow_up: FollowUpBehavior::Queue,
         running_key: None,
         echoed: HashSet::new(),
         startup_model: "grok-4".into(),
         startup_choices: vec!["grok-4".into()],
+        startup_writes: Vec::new(),
+        images_omitted_noted: false,
         theme: ThemePreference::Oscura,
         run_edit: RunEditCards::Expanded,
         live_auto_compact_threshold: Arc::new(AtomicU8::new(85)),
@@ -887,7 +897,7 @@ fn parse_slash_commands() {
         parse_input("/model grok-3 extra"),
         ParsedInput::Slash(SlashCommand::InvalidUsage {
             command: "/model",
-            usage: "/model [id]"
+            usage: "/model [provider/id]"
         })
     ));
     assert!(matches!(
@@ -2747,6 +2757,8 @@ async fn session_ui_options_threads_initial_follow_up_behavior() {
         follow_up_behavior: FollowUpBehavior::Steer,
         theme: ThemePreference::Oscura,
         run_edit_cards: RunEditCards::Expanded,
+        provider_catalog: None,
+        endpoint_override_notice: None,
     };
     assert_eq!(options.follow_up_behavior, FollowUpBehavior::Steer);
 
@@ -7157,6 +7169,32 @@ fn settings_follow_up_persists_and_updates_live_route() {
 }
 
 #[test]
+fn settings_implicit_only_startup_model_removes_provider_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "provider = \"xai\"\nmodel = \"grok-4\"\napi_key = \"test-key\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-3\"\n",
+    )
+    .unwrap();
+    let mut rt = runtime_at(path.as_path());
+    rt.status.model = "session-model".into();
+    let mut view = RecordingView::new();
+    show_settings(&mut rt, &mut view);
+    apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
+    assert_eq!(rt.status.model, "session-model");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("model = \"grok-3\""),
+        "cycle must write the next bare model: {text}"
+    );
+    assert!(
+        !text.contains("provider"),
+        "implicit-only startup model must remove provider: {text}"
+    );
+}
+
+#[test]
 fn settings_startup_model_writes_file_and_leaves_session_model() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -7183,7 +7221,7 @@ fn settings_startup_model_toasts_duplicate_id() {
     let path = dir.path().join("config.toml");
     std::fs::write(
         &path,
-        "model = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n",
+        "api_key = \"test-key\"\nmodel = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n",
     )
     .unwrap();
     let mut rt = runtime_at(path.as_path());
@@ -7194,7 +7232,7 @@ fn settings_startup_model_toasts_duplicate_id() {
     assert!(
         texts
             .iter()
-            .any(|text| text == "duplicate model id: grok-4"),
+            .any(|text| text == "duplicate model id: default/grok-4"),
         "{texts:?}"
     );
 }

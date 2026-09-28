@@ -7,12 +7,12 @@ use sampler::SamplerConfig;
 use shell::{AgentHost, SessionWiring};
 use tokio::sync::mpsc;
 
-use crate::config::{FollowUpBehavior, RunEditCards, ThemePreference};
+use crate::config::{FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{git_branch, NullView, SessionView, TuiView};
 
 #[cfg(test)]
-use crate::config::{load_model_catalog, ModelCatalogEntry, ModelCatalogLoad};
+use crate::config::{ModelCapabilities, ModelCatalogEntry, ProviderDefinition};
 #[cfg(test)]
 use crate::extensions_ui::SkillModalGroup;
 #[cfg(test)]
@@ -105,6 +105,8 @@ pub struct SessionUiOptions {
     pub follow_up_behavior: FollowUpBehavior,
     pub theme: ThemePreference,
     pub run_edit_cards: RunEditCards,
+    pub provider_catalog: Option<ProviderCatalog>,
+    pub endpoint_override_notice: Option<&'static str>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -133,6 +135,8 @@ pub async fn run_session_ui(
             follow_up_behavior: FollowUpBehavior::Queue,
             theme: ThemePreference::Oscura,
             run_edit_cards: RunEditCards::Expanded,
+            provider_catalog: None,
+            endpoint_override_notice: None,
         },
     )
     .await
@@ -177,6 +181,8 @@ pub async fn run_session_ui_with_input(
             follow_up_behavior: FollowUpBehavior::Queue,
             theme: ThemePreference::Oscura,
             run_edit_cards: RunEditCards::Expanded,
+            provider_catalog: None,
+            endpoint_override_notice: None,
         },
         input_rx,
     )
@@ -201,6 +207,8 @@ pub async fn run_session_ui_with_input_options(
         follow_up_behavior,
         theme,
         run_edit_cards,
+        provider_catalog,
+        endpoint_override_notice,
     } = options;
     let mut wiring = wiring;
     let route_memory = RouteMemory::install(&mut wiring, &sampler);
@@ -267,6 +275,8 @@ pub async fn run_session_ui_with_input_options(
             theme,
             run_edit_cards,
             route_memory.clone(),
+            provider_catalog.clone(),
+            endpoint_override_notice,
             &mut view,
         )
         .await
@@ -304,6 +314,8 @@ pub async fn run_session_ui_with_input_options(
             theme,
             run_edit_cards,
             route_memory,
+            provider_catalog,
+            endpoint_override_notice,
             &mut view,
         )
         .await
@@ -1092,16 +1104,55 @@ mod tests {
         }
     }
 
-    fn fallback_catalog(current: &str) -> ModelCatalogLoad {
-        ModelCatalogLoad {
-            entries: vec![ModelCatalogEntry {
-                id: current.to_string(),
-                name: current.to_string(),
-                context_window: None,
-                max_completion_tokens: None,
+    fn bare_model(
+        id: &str,
+        name: &str,
+        context_window: Option<u64>,
+        max_completion_tokens: Option<u32>,
+    ) -> ModelCapabilities {
+        ModelCapabilities {
+            id: id.to_string(),
+            name: name.to_string(),
+            context_window,
+            max_completion_tokens,
+            accepts_images: true,
+            reasoning: false,
+            startup_thinking: None,
+            thinking_map: BTreeMap::new(),
+        }
+    }
+
+    fn provider_catalog(models: Vec<ModelCapabilities>) -> ProviderCatalog {
+        ProviderCatalog {
+            providers: vec![ProviderDefinition {
+                route_name: "default".into(),
+                api: ApiBackend::ChatCompletions,
+                base_url: "https://api.x.ai/v1".into(),
+                auth: AuthScheme::None,
+                api_key: None,
+                headers: Vec::new(),
+                query_params: Vec::new(),
+                model_discovery: false,
+                models_url: None,
+                models_inherit_request_config: false,
+                include_stream_options: true,
+                models,
             }],
             warnings: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
         }
+    }
+
+    fn catalog_model_ids(catalog: &ProviderCatalog) -> Vec<&str> {
+        catalog
+            .providers
+            .iter()
+            .flat_map(|provider| provider.models.iter().map(|model| model.id.as_str()))
+            .collect()
+    }
+
+    fn fallback_catalog(current: &str) -> ProviderCatalog {
+        provider_catalog(vec![bare_model(current, current, None, None)])
     }
 
     fn write_home_config(home: &Path, contents: &str) -> PathBuf {
@@ -1114,6 +1165,13 @@ mod tests {
     fn sample_status(model: &str) -> StatusSnapshot {
         StatusSnapshot {
             model: model.to_string(),
+            route_name: "default".into(),
+            model_id: model.to_string(),
+            reasoning: false,
+            thinking: None,
+            thinking_map: BTreeMap::new(),
+            accepts_images: true,
+            max_completion_tokens: 8_192,
             used_tokens: None,
             context_window: 256_000,
             auto_compact_threshold_percent: 85,
@@ -1127,16 +1185,20 @@ mod tests {
         let path = write_home_config(
             home.path(),
             r#"
+api_key = "test-key"
 model = "grok-4"
 "#,
         );
-        let mut catalog = load_model_catalog(&path, "grok-4").unwrap();
-        assert_eq!(catalog.entries.len(), 1);
-        assert_eq!(catalog.entries[0].id, "grok-4");
+        let mut catalog = fallback_catalog("grok-4");
+        let mut view = ModelProbe::hosted();
+        reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
+        assert_eq!(catalog_model_ids(&catalog), ["grok-4"]);
+        assert!(view.toasts.is_empty(), "{:?}", view.toasts);
 
         std::fs::write(
             &path,
             r#"
+api_key = "test-key"
 [[models]]
 id = "grok-4"
 name = "Grok 4"
@@ -1147,16 +1209,8 @@ name = "Grok 3"
 "#,
         )
         .unwrap();
-        let mut view = ModelProbe::hosted();
         reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
-        assert_eq!(
-            catalog
-                .entries
-                .iter()
-                .map(|entry| entry.id.as_str())
-                .collect::<Vec<_>>(),
-            ["grok-4", "grok-3"]
-        );
+        assert_eq!(catalog_model_ids(&catalog), ["grok-4", "grok-3"]);
         assert!(
             view.toasts.is_empty(),
             "successful reload without duplicates must not toast: {:?}",
@@ -1192,23 +1246,10 @@ name = "Grok 3"
     #[tokio::test]
     async fn model_busy_toasts_busy() {
         let (handle, _cmd_rx) = dummy_session_handle();
-        let mut catalog = ModelCatalogLoad {
-            entries: vec![
-                ModelCatalogEntry {
-                    id: "grok-4".into(),
-                    name: "grok-4".into(),
-                    context_window: None,
-                    max_completion_tokens: None,
-                },
-                ModelCatalogEntry {
-                    id: "grok-3".into(),
-                    name: "grok-3".into(),
-                    context_window: None,
-                    max_completion_tokens: None,
-                },
-            ],
-            warnings: Vec::new(),
-        };
+        let mut catalog = provider_catalog(vec![
+            bare_model("grok-4", "grok-4", None, None),
+            bare_model("grok-3", "grok-3", None, None),
+        ]);
         let mut status = sample_status("grok-4");
         let mut view = ModelProbe::hosted();
         let queue = PromptQueueView {
@@ -1241,8 +1282,7 @@ name = "Grok 3"
         let mut catalog = fallback_catalog("grok-4");
         let mut view = ModelProbe::hosted();
         reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
-        assert_eq!(catalog.entries.len(), 1);
-        assert_eq!(catalog.entries[0].id, "grok-4");
+        assert_eq!(catalog_model_ids(&catalog), ["grok-4"]);
         assert!(view.toasts.is_empty(), "{:?}", view.toasts);
     }
 
@@ -1252,19 +1292,23 @@ name = "Grok 3"
         let path = write_home_config(
             home.path(),
             r#"
+api_key = "test-key"
 [[models]]
 id = "grok-4"
 [[models]]
 id = "grok-3"
 "#,
         );
-        let mut catalog = load_model_catalog(&path, "grok-4").unwrap();
-        assert_eq!(catalog.entries.len(), 2);
+        let mut catalog = fallback_catalog("placeholder");
+        let mut view = ModelProbe::hosted();
+        reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
+        assert!(view.toasts.is_empty(), "{:?}", view.toasts);
+        assert_eq!(catalog_model_ids(&catalog).len(), 2);
         std::fs::write(&path, "[[[ not toml").unwrap();
         let mut view = ModelProbe::hosted();
         reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
         assert_eq!(
-            catalog.entries.len(),
+            catalog_model_ids(&catalog).len(),
             2,
             "bad toml must keep last good catalog"
         );
@@ -1277,6 +1321,7 @@ id = "grok-3"
         let path = write_home_config(
             home.path(),
             r#"
+api_key = "test-key"
 [[models]]
 id = "grok-4"
 [[models]]
@@ -1287,9 +1332,12 @@ name = "Grok 4 last"
         let mut catalog = fallback_catalog("grok-4");
         let mut view = ModelProbe::hosted();
         reload_model_catalog(Some(path.as_path()), "grok-4", &mut catalog, &mut view);
-        assert_eq!(catalog.entries.len(), 1);
-        assert_eq!(catalog.entries[0].name, "Grok 4 last");
-        assert_eq!(view.toasts, vec!["duplicate model id: grok-4".to_string()]);
+        assert_eq!(catalog_model_ids(&catalog), ["grok-4"]);
+        assert_eq!(catalog.providers[0].models[0].name, "Grok 4 last");
+        assert_eq!(
+            view.toasts,
+            vec!["duplicate model id: default/grok-4".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -1297,40 +1345,25 @@ name = "Grok 4 last"
         let (handle, mut cmd_rx) = dummy_session_handle();
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
-                if let SessionCommand::SetModel {
-                    model,
-                    context_window,
-                    max_completion_tokens,
+                if let SessionCommand::SetRoute {
+                    route_name,
+                    model_id,
                     respond_to,
                 } = cmd
                 {
-                    assert_eq!(model, "grok-3");
-                    assert_eq!(context_window, Some(128_000));
-                    assert_eq!(max_completion_tokens, Some(4096));
+                    assert_eq!(route_name, "default");
+                    assert_eq!(model_id, "grok-3");
                     let _ = respond_to.send(Ok(()));
                 }
             }
         });
-        let mut catalog = ModelCatalogLoad {
-            entries: vec![
-                ModelCatalogEntry {
-                    id: "grok-4".into(),
-                    name: "Grok 4".into(),
-                    context_window: Some(256_000),
-                    max_completion_tokens: Some(8192),
-                },
-                ModelCatalogEntry {
-                    id: "grok-3".into(),
-                    name: "Grok 3".into(),
-                    context_window: Some(128_000),
-                    max_completion_tokens: Some(4096),
-                },
-            ],
-            warnings: Vec::new(),
-        };
+        let mut catalog = provider_catalog(vec![
+            bare_model("grok-4", "Grok 4", Some(256_000), Some(8192)),
+            bare_model("grok-3", "Grok 3", Some(128_000), Some(4096)),
+        ]);
         let mut status = sample_status("grok-4");
         let mut view = ModelProbe::hosted();
-        view.overlay = Some(model_overlay_from(&catalog, "grok-4"));
+        view.overlay = Some(model_overlay_from(&catalog, "default", "grok-4"));
         let queue = PromptQueueView::default();
         handle_model_command(
             &handle,
@@ -1359,13 +1392,22 @@ name = "Grok 4 last"
         let path = write_home_config(
             home.path(),
             r#"
+api_key = "test-key"
 [[models]]
 id = "grok-4"
 [[models]]
 id = "grok-3"
 "#,
         );
-        let (handle, _cmd_rx) = dummy_session_handle();
+        let (handle, cmd_rx) = dummy_session_handle();
+        tokio::spawn(async move {
+            let mut cmd_rx = cmd_rx;
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let SessionCommand::ReplaceRoutes { respond_to, .. } = cmd {
+                    let _ = respond_to.send(());
+                }
+            }
+        });
         let mut catalog = fallback_catalog("grok-4");
         let mut status = sample_status("grok-4");
         let mut view = ModelProbe::null();
@@ -1532,6 +1574,9 @@ id = "grok-3"
     fn status_overlay_formats_used_tokens_and_always_approve() {
         let overlay = status_overlay_from(
             "grok-4",
+            "high",
+            "text, image",
+            8192,
             true,
             false,
             Some(12_000),
@@ -1543,10 +1588,10 @@ id = "grok-3"
             "not a url https://user:secret@api.example.com/v1",
             FollowUpBehavior::Queue,
         );
-        assert_eq!(overlay[1].1, "always-approve");
-        assert_eq!(overlay[2], ("follow-up".into(), "queue".into()));
-        assert_eq!(overlay[3].1, "12K / 256K (compact 85%)");
-        assert_eq!(overlay[6].1, "not a url https://api.example.com/v1");
+        assert_eq!(overlay[4].1, "always-approve");
+        assert_eq!(overlay[5], ("follow-up".into(), "queue".into()));
+        assert_eq!(overlay[6].1, "12K / 256K (compact 85%)");
+        assert_eq!(overlay[9].1, "not a url https://api.example.com/v1");
         let blob = overlay
             .iter()
             .map(|(_, value)| value.as_str())
@@ -1555,6 +1600,9 @@ id = "grok-3"
 
         let defaulted = status_overlay_from(
             "grok-4",
+            "unsupported",
+            "text",
+            4096,
             false,
             false,
             None,
@@ -1573,6 +1621,9 @@ id = "grok-3"
                 .collect::<Vec<_>>(),
             [
                 "model",
+                "thinking",
+                "input",
+                "max output",
                 "permission",
                 "follow-up",
                 "tokens",
@@ -1581,17 +1632,86 @@ id = "grok-3"
                 "endpoint"
             ]
         );
-        assert_eq!(defaulted[1].1, "default");
-        assert_eq!(defaulted[2].1, "steer");
-        assert!(defaulted[3].1.contains('—'), "{}", defaulted[3].1);
-        assert_eq!(defaulted[5].1, "~/work");
-        assert_eq!(defaulted[6].1, "api.example.com");
+        assert_eq!(defaulted[4].1, "default");
+        assert_eq!(defaulted[5].1, "steer");
+        assert!(defaulted[6].1.contains('—'), "{}", defaulted[6].1);
+        assert_eq!(defaulted[8].1, "~/work");
+        assert_eq!(defaulted[9].1, "api.example.com");
         let blob: String = defaulted
             .iter()
             .flat_map(|(label, value)| [label.as_str(), value.as_str()])
             .collect();
         assert!(!blob.contains("secret"), "{blob}");
         assert!(!blob.contains("user:"), "{blob}");
+    }
+
+    #[test]
+    fn status_overlay_includes_thinking_input_and_max_output() {
+        let rows = status_overlay_from(
+            "xai/grok-4.7",
+            "high",
+            "text, image",
+            8192,
+            false,
+            true,
+            Some(12_000),
+            256_000,
+            85,
+            "sess",
+            Path::new("/tmp/work"),
+            None,
+            "https://user:secret@api.example.com/v1",
+            FollowUpBehavior::Queue,
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "model",
+                "thinking",
+                "input",
+                "max output",
+                "permission",
+                "follow-up",
+                "tokens",
+                "session",
+                "cwd",
+                "endpoint",
+            ]
+        );
+        assert_eq!(rows[0].1, "xai/grok-4.7");
+        assert_eq!(rows[1].1, "high");
+        assert_eq!(rows[2].1, "text, image");
+        assert_eq!(rows[3].1, "8192");
+        assert_eq!(rows[4].1, "accept-edits");
+        assert_eq!(rows[9].1, "api.example.com");
+        let blob: String = rows
+            .iter()
+            .flat_map(|(label, value)| [label.as_str(), value.as_str()])
+            .collect();
+        assert!(!blob.contains("secret"), "{blob}");
+
+        let text_only = status_overlay_from(
+            "grok-4",
+            "unsupported",
+            "text",
+            4096,
+            false,
+            false,
+            None,
+            256_000,
+            85,
+            "sess",
+            Path::new("/tmp"),
+            None,
+            "https://api.example.com/v1",
+            FollowUpBehavior::Steer,
+        );
+        assert_eq!(text_only[1].1, "unsupported");
+        assert_eq!(text_only[2].1, "text");
+        assert_eq!(text_only[3].1, "4096");
+        assert_eq!(text_only[5].1, "steer");
     }
 
     #[test]
