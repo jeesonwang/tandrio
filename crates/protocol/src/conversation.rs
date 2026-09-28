@@ -26,6 +26,7 @@ pub enum ConversationItem {
     Reasoning(ReasoningItem),
     BackendToolCall(BackendToolCallItem),
     SessionMeta(SessionMetaItem),
+    Route(RouteItem),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -259,6 +260,15 @@ pub struct SessionMetaItem {
     pub title: Option<String>,
     #[serde(default)]
     pub manual: bool,
+}
+
+/// Session route. Not a model message and not a user turn.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteItem {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<crate::thinking::ThinkingLevel>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]

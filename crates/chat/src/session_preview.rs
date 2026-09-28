@@ -354,6 +354,20 @@ mod tests {
     }
 
     #[test]
+    fn route_schema_system_plus_route_is_not_a_user_turn() {
+        let items = [
+            ConversationItem::system("sys"),
+            ConversationItem::Route(protocol::RouteItem {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                thinking: None,
+            }),
+        ];
+        assert!(!conversation_has_user_turn(&items));
+        assert!(conversation_is_unused(&items));
+    }
+
+    #[test]
     fn whitespace_user_is_not_a_user_turn() {
         assert!(!conversation_has_user_turn(&[
             ConversationItem::system("sys"),

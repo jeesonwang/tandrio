@@ -167,6 +167,7 @@ fn encodes_chat_message(item: &ConversationItem) -> bool {
             | ConversationItem::Reasoning(_)
             | ConversationItem::BackendToolCall(_)
             | ConversationItem::SessionMeta(_)
+            | ConversationItem::Route(_)
     )
 }
 
@@ -210,7 +211,8 @@ fn push_non_tool(
         ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_)
-        | ConversationItem::SessionMeta(_) => {}
+        | ConversationItem::SessionMeta(_)
+        | ConversationItem::Route(_) => {}
     }
     Ok(())
 }

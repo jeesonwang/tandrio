@@ -106,7 +106,7 @@ pub fn encode_messages_with_options(
                 // 包括同 backend/foreign backend 在内都不转换成 assistant text。
                 let _ = b;
             }
-            ConversationItem::SessionMeta(_) => {}
+            ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
         }
     }
     flush_assistant(&mut pending_assistant, &mut messages);

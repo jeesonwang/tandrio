@@ -48,9 +48,9 @@ impl ChatPersistence {
     async fn append(&mut self, item: &ConversationItem) -> ChatResult<()> {
         match self {
             Self::File { writer, format, .. } => match *format {
-                persist::PersistenceFormat::LegacyV1 | persist::PersistenceFormat::SchemaV2 => {
-                    persist::write_item(writer, item).await
-                }
+                persist::PersistenceFormat::LegacyV1
+                | persist::PersistenceFormat::SchemaV2
+                | persist::PersistenceFormat::SchemaV3 => persist::write_item(writer, item).await,
             },
             Self::Injected(writer) => persist::write_item(writer.as_mut(), item).await,
         }
@@ -66,7 +66,9 @@ impl ChatPersistence {
                 persist::write_jsonl_file_atomic(path, items)
                     .await
                     .map_err(BatchRewriteError::Uncommitted)?;
-                *format = persist::PersistenceFormat::SchemaV2;
+                *format = persist::PersistenceFormat::from_schema_version(
+                    persist::jsonl_header_for_items(items),
+                );
                 if persist::fault::take_fail_reopen_after_rewrite(path) {
                     return Err(BatchRewriteError::Committed(ChatError::PersistenceFailed(
                         "injected reopen after rewrite".into(),
@@ -767,7 +769,9 @@ async fn commit_rewind(
     match persist::open_private_append(&session_path).await {
         Ok(new_writer) => {
             *writer = new_writer;
-            *format = persist::PersistenceFormat::SchemaV2;
+            *format = persist::PersistenceFormat::from_schema_version(
+                persist::jsonl_header_for_items(&pause.new_items),
+            );
         }
         Err(error) => {
             *failed = Some(error.to_string());
@@ -869,7 +873,7 @@ async fn restore_after_rewind_rollback(
 
 fn ledger_from_disk(path: &std::path::Path, items: &[ConversationItem]) -> TokenLedger {
     match read_meta(&meta_path_for(path)) {
-        Ok(Some(meta)) if meta.schema_version == persist::SCHEMA_VERSION => {
+        Ok(Some(meta)) if meta.schema_version == persist::META_SCHEMA_VERSION => {
             let mut restored = meta.usage;
             restored.restore_against_items(items);
             restored

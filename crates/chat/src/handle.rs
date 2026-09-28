@@ -104,7 +104,7 @@ impl ChatStateHandle {
         environment: Option<String>,
     ) -> ChatResult<Self> {
         let mut file = persist::open_private_create(&path).await?;
-        persist::write_header(&mut file).await?;
+        persist::write_header(&mut file, persist::ROUTE_FREE_SCHEMA_VERSION).await?;
         let system = ConversationItem::system(initial_system);
         persist::write_item(&mut file, &system).await?;
         let mut items = vec![system];
@@ -115,7 +115,9 @@ impl ChatStateHandle {
         let persistence = actor::ChatPersistence::File {
             path: path.clone(),
             writer: file,
-            format: persist::PersistenceFormat::SchemaV2,
+            format: persist::PersistenceFormat::from_schema_version(
+                persist::ROUTE_FREE_SCHEMA_VERSION,
+            ),
         };
         Ok(Self::start(
             path.clone(),
@@ -147,7 +149,9 @@ impl ChatStateHandle {
         let (file, format) = if system_changed || env_changed || repaired > 0 {
             (
                 persist::rewrite_jsonl(&path, &items).await?,
-                persist::PersistenceFormat::SchemaV2,
+                persist::PersistenceFormat::from_schema_version(persist::jsonl_header_for_items(
+                    &items,
+                )),
             )
         } else {
             (
@@ -455,10 +459,10 @@ fn load_validated_ledger(path: &Path, items: &[ConversationItem]) -> (TokenLedge
             (TokenLedger::default(), 1)
         }
         Ok(Some(meta)) => {
-            if meta.schema_version != persist::SCHEMA_VERSION {
+            if meta.schema_version != persist::META_SCHEMA_VERSION {
                 tracing::warn!(
                     schema_version = meta.schema_version,
-                    expected = persist::SCHEMA_VERSION,
+                    expected = persist::META_SCHEMA_VERSION,
                     "unsupported session meta schema; recomputing usage"
                 );
                 return (TokenLedger::default(), 1);
@@ -919,7 +923,7 @@ mod tests {
         let mut usage = TokenLedger::default();
         usage.authoritative_total = Some(1_000);
         let mut future = SessionMeta::new(0, 1, usage);
-        future.schema_version = persist::SCHEMA_VERSION + 1;
+        future.schema_version = persist::META_SCHEMA_VERSION + 1;
         usage::write_meta_atomic(&meta_path, &future).unwrap();
         let loaded = ChatStateHandle::load(path.clone(), "sys".into())
             .await
