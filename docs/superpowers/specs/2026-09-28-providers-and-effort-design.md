@@ -40,7 +40,9 @@
 | 旧文件 | 没有 `[[providers]]` 时合成一家 id 为 `default` 的隐式 provider | 现有配置不用迁移 |
 | 思考档词汇 | `off` `minimal` `low` `medium` `high` `xhigh` `max` | 与 Pi 的菜单一致 |
 | 谁能选 | 映射表里写成非空字符串的档 | 手写配置不猜测未列出的档 |
-| 线上的值 | 映射字符串原样发送 | `minimal = "low"` 表示菜单是 minimal、请求发 low |
+| 线上的值 | Chat Completions 与 Responses 原样发送映射字符串；Messages 见第 6 节 | `minimal = "low"` 表示菜单是 minimal、请求发 low |
+| 与 Pi 的映射 | 没写的档不可选 | Pi 把缺键当默认、null 才表示不支持。这里没有 null |
+| 与 Pi 的记忆 | 换模型时重新取该模型的启动档 | Pi 记住每个模型上次的档。这里不记 |
 | 不支持思考 | `reasoning = false` 时省略思考字段 | 避免 grok-4 这类模型 400 |
 | 图片 | 会话里保留；纯文本模型只在请求副本里换成占位句 | 换回支持图片的模型后历史图片还能发 |
 | 窗口 | 写在模型上就固定；没写才向该 provider 发现 | 换模型后不用上一家留下的窗口 |
@@ -70,7 +72,7 @@ api_key_env = "XAI_API_KEY"      # 或内联 api_key
 # include_stream_options = true
 
 [[providers.models]]
-id = "grok-4.7"                  # 可以含 `/`
+id = "grok-4.7"                  # 可以含 `/`；令牌怎么拆见第 4 节
 name = "Grok 4.7"                # 可选；缺省等于 id
 context_window = 500000          # 可选
 max_completion_tokens = 32768    # 可选
@@ -104,6 +106,10 @@ xhigh = "xhigh"
 
 这家的模型没写 `input` 时，仍按今天的行为发送图片。写了 `input` 就按第 3 节判断。`reasoning` 缺省仍是 false，所以旧模型不会突然带上思考字段。
 
+`[[models]]` 不存在或是空数组时，合成唯一一条目录项，规则与今天的 `fallback_model_catalog` 相同：`id` 和 `name` 都是这家的启动模型名，不写窗口和最大输出，`input` 缺省，`reasoning` 为 false。启动模型名来自 `--model`、`NANOBUILD_MODEL`、顶层 `model`、内建 `grok-4` 这条链；这一步使用裸模型名。令牌若因前缀命中了 provider 而已被拆开，合成用的是拆开后的模型 id。这样「没有 `[[models]]`」的旧文件仍然有一条可选模型，不会被「目标必须在目录里」拒绝。
+
+`[[models]]` 里至少有一条有效 id 时，不再合成。启动模型不在这份名单里时仍允许启动，会话就用这个 id，目录不自动加入。`/model` 只有在令牌等于当前会话模型时能再次选中它。具名 provider 的模型表为空则跳过该 provider，不合成 `grok-4`。
+
 文件里有 `[[providers]]`，并且顶层还写了任一连接键（`api`、`base_url`、`api_key`、`auth_scheme`、`extra_headers`、`query_params`、`env_http_headers`、`model_discovery`、`models_url`、`models_inherit_request_config`、`include_stream_options`、`[[models]]`、顶层 `context_window`、顶层 `max_completion_tokens`）时，同样合成 `default`，与具名 provider 并列。`provider`、`model` 和 `default_thinking_level` 只是启动选择，不算连接键。因此只写这三项和 `[[providers]]` 时不合成第二家。代码里的内建 `base_url` 也不算用户写了连接键。
 
 `[[providers]]` 的 id 不得为 `default`。撞上则跳过该家并警告 `provider id default is reserved`。
@@ -129,7 +135,12 @@ xhigh = "xhigh"
 
 ## 4. 启动解析
 
-模型令牌的拆分：含 `/` 时，第一个 `/` 之前是 provider id，之后整段是模型 id。不含 `/` 时，在全部有效模型里找这个 id。恰好一个则选中；零个是 `unknown model: {id}`；多个是 `ambiguous model: {id} ({provider/id, ...})`，列出的顺序与配置顺序一致。大小写敏感。
+模型令牌大小写敏感，按这个顺序解释：
+
+1. 令牌含 `/`，且第一个 `/` 之前恰好是某个已配置 provider 的 id：拆开。余下整段是该 provider 的模型 id，余下部分仍可以含 `/`。该 provider 没有这个模型时，结果是 `unknown model: {令牌}`，不再把整段当成其他 provider 的模型 id。
+2. 其余情况把整段当成模型 id，在全部 provider 里找。恰好一个则选中。零个是 `unknown model: {id}`。多个是 `ambiguous model: {id} ({provider/id, ...})`，括号内按配置顺序排列。
+
+因此没有 id 为 `Qwen` 的 provider 时，`Qwen/Qwen3-32B` 按完整模型 id 查找。隐式 provider 上的同一条也可以写成 `default/Qwen/Qwen3-32B`。若同时存在 provider `Qwen`，令牌 `Qwen/Qwen3-32B` 选中该 provider 的模型 `Qwen3-32B`；前缀命中优先于完整 id。
 
 优先级：
 
@@ -150,19 +161,34 @@ xhigh = "xhigh"
 5. 该 provider 的模型发现
 6. 内建 `256000` / `8192`
 
-发现只补这两个数，不补 `input`、`reasoning` 或映射。发现请求使用该 provider 的地址、鉴权、请求头和 query。失败仍静默，并继续往下走。写了第 3 或第 4 步的字段之后，不再为这个字段发发现。
+发现只补这两个数，不补 `input`、`reasoning` 或映射。失败仍静默，并继续往下走。写了第 3 或第 4 步的字段之后，不再为这个字段发发现。
+
+发现请求的凭据边界按 provider 保留今天的规则。没有 `models_url` 时，向该 provider 自己的 `base_url` 加 `/models`，并带上这家的鉴权、请求头和 query。设置了 `models_url` 时，只有目录与推理地址同源，或该 provider 显式写了 `models_inherit_request_config = true`，才带上这些凭据。跨源且没有这个开关时，不发送鉴权头、推理请求头和推理 query；`models_url` 自己带的 query 保留。
 
 命令行和环境变量的窗口只作用于启动选中的模型。之后 `/model` 换成别的模型时，这两项不再生效。
 
-启动思考档：该模型的 `thinking_level`，否则 `default_thinking_level`，再按第 5.2 节夹进映射。`reasoning = false` 时没有思考档。
+启动思考档：该模型的 `thinking_level`，否则 `default_thinking_level`，再按第 5.2 节夹进映射。`reasoning = false` 时没有思考档。换到另一个模型时也是这次解析，不读取该模型上次在本会话里选过的档。
+
+### 4.1 命令行与环境变量
+
+没有 `[[providers]]` 时，`--api`、`--base-url`、`NANOBUILD_BASE_URL` 和 `NANOBUILD_API_KEY` 的优先级与今天相同，只作用于隐式 `default`。
+
+有 `[[providers]]` 时，这些开关和变量仍然只作用于隐式 `default`，不改任何具名 provider 的协议、地址或密钥。
+
+- 文件本身会合成 `default` 时，它们只覆盖这家在本进程里的值，不写回文件。
+- 文件本不会合成 `default`，但用户传了 `--api`、`--base-url` 或设置了 `NANOBUILD_BASE_URL` 时，为本进程合成一家 `default`。地址和协议用这些覆盖，没传的用内建默认。具名 provider 不变，也不写回文件。
+- 没传这些开关，文件也没有连接键时，不合成 `default`。
+- 启动选中的不是 `default`，而这些覆盖又确实生效时，启动 toast 一次 `endpoint override applies to provider default`。
+
+`--model` 与 `NANOBUILD_MODEL` 仍按第 4 节在整个目录里选择，可以选中具名 provider。`--context-window`、`--max-completion-tokens` 和对应的 `NANOBUILD_*` 仍只覆盖本次启动选中的那个模型。没有 `NANOBUILD_API`。协议的命令行入口只有 `--api`。
 
 ## 5. 能力如何跟着模型走
 
-`/model` 成功后，sampler 改到目标 provider 的整份端点：`api`、`base_url`、鉴权、请求头、query、模型发现相关项、`include_stream_options`、模型 id，以及按第 4 节窗口顺序的第 3 到第 6 步算出的窗口和最大输出。命令行和环境变量不参加这次计算。目标是隐式 provider 且模型自己没写窗口时，顶层同名字段仍算第 4 步。`ProviderScope.provider_id` 用配置里的 id，隐式这家就是 `default`。`backend` 与 `model` 同时换成新的。
+`/model` 成功后，sampler 改到目标 provider 的整份端点：`api`、`base_url`、鉴权、请求头、query、模型发现相关项、`include_stream_options`、模型 id，以及按第 4 节窗口顺序的第 3 到第 6 步算出的窗口和最大输出。命令行和环境变量不参加这次计算。目标是隐式 provider 且模型自己没写窗口时，顶层同名字段仍算第 4 步。确认顺序见第 11.2 节。
 
 从下一轮采样起用新端点。当前 turn 不会被改写；忙时根本不切换，见第 8 节。
 
-旧会话里已经写成 `endpoint-…` 的 `provider_id` 不回溯改写。新请求用配置 id。scope 对不上的 opaque reasoning 沿用现在的规则，不放进新 provider 的请求。
+路由名和重放作用域分开。`/model`、footer、`/settings` 和 route 里的 `provider` 是配置 id，例如 `xai` 或 `default`。`ProviderScope` 不使用这个名字。它的 `provider_id` 仍是端点指纹：`endpoint-` 加上 backend、换行、以及去掉 userinfo、query 和 fragment 之后的 `base_url` 的 SHA-256 前 8 字节的十六进制。`backend` 与 `model` 仍在 scope 里。因此只改 `base_url` 或 `api`、却沿用原来的 provider id 时，新请求的指纹会变，旧的 reasoning signature 和 Responses opaque state 不会重放到新端点。scope 对不上时沿用现在的规则，不放进请求。已经写在旧会话里的 `endpoint-…` 不回溯改写。
 
 ### 5.1 输入模态
 
@@ -174,23 +200,40 @@ xhigh = "xhigh"
 
 目标档在当前映射里就用它。否则从该档的位置向后找映射里存在的第一档；后面没有，再向前找最近的一档。例如模型只有 `low` 和 `high` 时，`medium` 变成 `high`，`xhigh` 变成 `high`，`off` 变成 `low`。夹档不 toast。
 
-换到 `reasoning = false` 的模型时，会话思考档清空。换到支持思考的模型时，先取该模型的 `thinking_level`，没有再用 `default_thinking_level`，然后夹档。不沿用上一个模型当时选中的档。
+换到 `reasoning = false` 的模型时，会话思考档清空。换到支持思考的模型时，先取该模型的 `thinking_level`，没有再用 `default_thinking_level`，然后夹档。不沿用上一个模型当时选中的档，也不读取目标模型在本会话里更早选过的档。
+
+### 5.3 发现任务的代际
+
+每次成功应用的端点更新把 sampler 的 generation 加一。发现任务在发出时复制这份 generation，以及当时的 backend、端点指纹和模型 id。完成事件带回这四项。只有四者都与当前配置相同时，才合并窗口和最大输出。任一不同，包括同名模型属于另一家 provider，整份结果丢弃。发现结果不能修改 `input`、`reasoning` 或映射；图片能力只来自配置。
 
 ## 6. 请求里的思考字段
 
 会话保存的是菜单档，不是映射字符串。每次组请求时用当前模型的映射现查。
 
-| `api` | 字段 | 有菜单档时 |
-| --- | --- | --- |
-| `chat_completions` | 顶层 `reasoning_effort` | 映射字符串 |
-| `responses` | `reasoning.effort` | 映射字符串 |
-| `messages` | `output_config.effort` | 映射字符串 |
+Chat Completions 与 Responses 在有菜单档时写入映射字符串，没有菜单档时省略字段：
 
-`reasoning = false`，或当前没有菜单档时，三个字段都不写。不把 `off` 翻译成省略，也不把 `none` / `minimal` 按协议删掉。用户若要发送 `none`，就在映射里写 `off = "none"`，并且 `/effort off` 选中它。
+| `api` | 字段 |
+| --- | --- |
+| `chat_completions` | 顶层 `reasoning_effort` |
+| `responses` | `reasoning.effort` |
+
+这两套协议不把 `off` 翻译成省略，也不按协议删掉 `none` 或 `minimal`。用户要发送 `none` 时，在映射里写 `off = "none"` 并选中 `/effort off`。
+
+Messages 同时写思考开关和 effort，对齐 Pi 的 adaptive 路径，不使用 token budget，也不写 mid-conversation 的 `block_binding`：
+
+| 会话状态 | `thinking` | `output_config.effort` |
+| --- | --- | --- |
+| `reasoning = false`，或没有菜单档 | 省略 | 省略 |
+| 选中的档不是 `off` | `{ "type": "adaptive", "display": "summarized" }` | 映射字符串 |
+| 选中的档是 `off` | `{ "type": "disabled" }` | 省略 |
+
+`reasoning = false` 时不发送 `thinking: disabled`，避免不认识该字段的端点返回 400。`display` 固定为 `summarized`，没有单独的配置项。
 
 ## 7. 纯文本模型上的图片
 
-会话 JSONL、输入框芯片、队列、steer 和 Ctrl+C 拼回都不改。降级只发生在发给模型的副本上，与现在的 data URL 编码同一处。
+会话 JSONL、输入框芯片、队列、steer 和 Ctrl+C 拼回都不改。
+
+每次采样先从当前持久化 items 生成一份能力过滤快照。过滤只按第 7 节去掉当前模型不接受的图片。token 估算、自动压缩判定、输出上限和编码都使用这一份快照。压缩若改写了持久化历史，用新历史重新生成快照，再估算和编码，不沿用压缩前的快照。快照不写回 JSONL。data URL 编码发生在这份已经过滤的快照上，不再做第二次独立过滤。
 
 - 用户消息里的图片块不编码。连续的图片收成一句 `(image omitted: model does not support images)`。原来的文字留下。整条只有图片时，请求里的文字就是这一句。
 - 工具结果的 `images` 不编码，JSONL 里的 `prompt_text` 不改。请求副本的工具文本若因此丢掉了至少一张图，追加一行 `(tool image omitted: model does not support images)`。Chat Completions 不再为这些图合成那条用户消息。
@@ -218,7 +261,7 @@ xhigh = "xhigh"
 
 无叠层时，`/model` 逐行打印名单；直接切换成功时 system 一行 `model {标签}`。标签规则与卡片行文相同。
 
-成功切换后 footer 立刻改。只有隐式一家时 footer 模型段仍是裸 id，例如 `grok-4 · default`。有多家时模型段是 `provider/id`，例如 `xai/grok-4.7 · default`。权限词、steer 和 `queued N` 的顺序与颜色不变。
+确认成功后 footer 才改，见第 11.2 节。只有隐式一家时 footer 模型段仍是裸 id，例如 `grok-4 · default`。有多家时模型段是 `provider/id`，例如 `xai/grok-4.7 · default`。权限词、steer 和 `queued N` 的顺序与颜色不变。
 
 打开卡时的重读失败：toast `config.toml: {错误}`，沿用上次成功的名单。重读成功但当前模型已不在名单里：不改变正在用的端点，toast `current model missing`。
 
@@ -274,12 +317,32 @@ TUI 成功时不 toast。无叠层时 system 一行 `thinking {level}`；不支�
 
 1. 先按第 4 节得到本次进程的启动路由。
 2. 文件里没有 route 时，使用启动路由，不 toast。
-3. 有 route 时取最后一条。provider 与模型仍在当前配置里则采用它，思考档按当前映射夹好。夹完与文件里的值不同也不回写。
+3. 有 route 时取最后一条。provider 与模型仍在当前配置里则采用该 provider 现在的端点，按第 5 节重新计算指纹，思考档按当前映射夹好。夹完与文件里的值不同也不回写。端点相对当初写入时已经变化时，不重放旧的 opaque state。
 4. 最后一条的 provider 或模型已经不在配置里时，toast `route not in config: {provider}/{model}`，改用启动路由。
 
 `/rewind` 截断时去掉切点之后的 route。截断后的当前路由是剩余的最后一条；一家或模型已经不在配置里则改用本进程启动路由，并使用上面的 toast。sampler 跟着这条路由重绑。没有剩余 route 的旧文件使用本进程启动路由。rewind 本身不追加 route。
 
-全量压缩后的新记录保留压缩前的最后一条 route，放在摘要之后。`/resume` 仍取文件中的最后一条。
+全量压缩后的新记录保留压缩前的最后一条 route，放在摘要之后。`/resume` 仍取文件中的最后一条。恢复和 rewind 重绑 sampler 时使用第 11.2 节的确认；route 已经在盘上，不再先写一条。确认失败则不把会话标成已切换，toast `model switch failed`，并拒绝采样，直到一次确认成功。不追加补偿 route。
+
+### 11.1 schema
+
+`SCHEMA_VERSION` 升到 3。没有 route 的会话保持原来的 v1 或 v2，旧程序仍能打开。
+
+第一次要写 route 时，若当前头不是 3：把现有条目和新 route 原子写成带 `{"schema_version":3}` 的新文件，替换成功才算写完。替换失败则旧文件保持原样，这次 route 不算写成功。已经是 v3 之后只追加 route 行。
+
+读取时，头大于 3 报 `UnsupportedSchema`，不把文件当成空会话。v3 里的 route 能解析就保留。损坏的 route 行仍按现有坏行规则跳过并警告。旧程序看到 v3 头时按它自己的「头大于支持版本」拒绝文件，而不是跳过 route 后继续用错误端点采样。
+
+### 11.2 切换的原子性
+
+`/model`，以及会更换端点的操作，按这个顺序：
+
+1. 在内存目录上验证。失败则到此为止。
+2. 把新 route 写入磁盘。需要时先完成第 11.1 节的迁移。写入失败：sampler、内存路由和 footer 都保持原样，toast `route save failed`。
+3. 向 sampler 提交新端点并等待确认。确认前不改 footer。sampler 在返回成功之前完成替换；返回失败表示端点没有变。通道关闭也算确认失败。
+4. 确认成功：更新内存路由和 footer。无叠层时的 `model {标签}` 也在这一步打印。
+5. 确认失败：再追加一条内容为切换前路由的 route。补偿写成功后，磁盘上最后一条仍是旧路由，内存与 sampler 保持旧端点，toast `model switch failed`。补偿也写失败：内存保持旧路由，toast `route save failed`，并且在下一次成功让磁盘最后一条 route 与 sampler 对齐之前拒绝开始新的采样。
+
+`/effort` 不更换端点。验证之后先写 route；写入失败则思考档不变，toast `route save failed`。写成功后才更新会话里的思考档。
 
 ## 12. 测试
 
@@ -296,6 +359,16 @@ TUI 成功时不 toast。无叠层时 system 一行 `thinking {level}`；不支�
 - 新会话有一条 route。`/resume` 恢复最后一条。目标已删除时回到启动路由并 toast。无 route 的旧文件不改写，使用启动路由。
 - rewind 去掉切点之后的 route，并把 sampler 绑回剩余的最后一条。压缩结果仍能读到最后一条 route。
 - 只有 route、没有有效 User 的新文件，在退出时仍按空会话删除。
+- 没有名为 `Qwen` 的 provider 时，`Qwen/Qwen3-32B` 命中完整模型 id。存在 provider `Qwen` 时，同一令牌选中该 provider 的 `Qwen3-32B`，并且不会回退成完整 id。
+- 零 `[[models]]` 的旧文件能启动，目录只有启动模型那一条。`[[models]]` 非空且不含启动模型时仍能启动，目录不自动加入它。
+- 跨源 `models_url` 在 `models_inherit_request_config` 未打开时不收到鉴权头、推理请求头和推理 query。同源目录仍继承。每家 provider 各自判断。
+- Messages 在选中非 `off` 档时同时发送 adaptive thinking 和 `output_config.effort`。选中 `off` 时只发送 `thinking: disabled`。`reasoning = false` 时两者都省略。
+- 只修改 provider 的 `base_url` 后，新请求的 `ProviderScope.provider_id` 变化，旧 reasoning 不重放。route 里的 provider 名可以不变。
+- 纯文本模型的图片不进入压缩判定和输出预算。过滤快照与编码使用同一份 items。JSONL 仍保留原图片。
+- provider A 的发现迟到时，不覆盖已经切换到的 provider B，即使两边模型 id 相同。generation 或端点指纹不同的完成事件被丢弃。
+- v1 无 route 仍可读。v2 在写出 route 之前版本不变。首次 route 后头为 3，原条目还在。原子替换失败时原文件仍在。支持版本为 2 的读取拒绝 v3 头。
+- 有具名 provider 时，`--api`、`--base-url` 与 `NANOBUILD_BASE_URL` 不改具名 provider。启动目标不是 `default` 时 toast `endpoint override applies to provider default`。没有 `[[providers]]` 的旧命令行行为不变。
+- route 写盘失败时，`/model` 与 `/effort` 都不改变内存或 sampler。sampler 确认失败时追加补偿 route，footer 仍是旧模型。补偿写盘也失败时拒绝下一次采样。sampler 通道关闭按确认失败处理。
 
 ## 13. README
 
