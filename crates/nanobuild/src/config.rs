@@ -5,7 +5,7 @@ use mcp::{
     resolve_http_config, McpServerConfig, DEFAULT_STARTUP_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC,
     MAX_TIMEOUT_SEC, MIN_TIMEOUT_SEC,
 };
-use protocol::{default_auth_scheme, ApiBackend, AuthScheme};
+use protocol::{default_auth_scheme, ApiBackend, AuthScheme, ThinkingLevel};
 use sampler::{
     validate_header, validate_http_url, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
     DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
@@ -51,6 +51,12 @@ pub struct AppConfig {
     pub follow_up_behavior: FollowUpBehavior,
     pub theme: ThemePreference,
     pub run_edit_cards: RunEditCards,
+    pub catalog: ProviderCatalog,
+    pub route_name: String,
+    pub accepts_images: bool,
+    pub reasoning: bool,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub thinking_map: BTreeMap<ThinkingLevel, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -146,6 +152,41 @@ pub struct ModelCatalogLoad {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    pub id: String,
+    pub name: String,
+    pub context_window: Option<u64>,
+    pub max_completion_tokens: Option<u32>,
+    pub accepts_images: bool,
+    pub reasoning: bool,
+    pub startup_thinking: Option<ThinkingLevel>,
+    pub thinking_map: BTreeMap<ThinkingLevel, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderDefinition {
+    pub route_name: String,
+    pub api: ApiBackend,
+    pub base_url: String,
+    pub auth: AuthScheme,
+    pub api_key: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub query_params: Vec<(String, String)>,
+    pub model_discovery: bool,
+    pub models_url: Option<String>,
+    pub models_inherit_request_config: bool,
+    pub include_stream_options: bool,
+    pub models: Vec<ModelCapabilities>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderCatalog {
+    pub providers: Vec<ProviderDefinition>,
+    pub warnings: Vec<String>,
+    pub default_thinking_level: ThinkingLevel,
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
     #[error("missing API key")]
@@ -168,6 +209,8 @@ pub enum ConfigError {
     BadPermissionRule(String),
     #[error("invalid writable root: {0}")]
     BadWritableRoot(String),
+    #[error("invalid TOML")]
+    InvalidToml,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -231,13 +274,66 @@ struct FileConfig {
     run_edit_cards: Option<toml::Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct ModelFileEntry {
     #[serde(default)]
     id: String,
     name: Option<String>,
     context_window: Option<u64>,
     max_completion_tokens: Option<u32>,
+    input: Option<Vec<String>>,
+    #[serde(default)]
+    reasoning: bool,
+    thinking_level: Option<String>,
+    thinking_level_map: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Default, Deserialize)]
+struct ProviderFile {
+    #[serde(default)]
+    id: String,
+    api: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    api_key_env: Option<String>,
+    auth_scheme: Option<String>,
+    #[serde(default)]
+    extra_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    env_http_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    query_params: BTreeMap<String, String>,
+    model_discovery: Option<bool>,
+    models_url: Option<String>,
+    models_inherit_request_config: Option<bool>,
+    include_stream_options: Option<bool>,
+    #[serde(default)]
+    models: Vec<ModelFileEntry>,
+}
+
+#[derive(Default, Deserialize)]
+struct CatalogFile {
+    api: Option<String>,
+    auth_scheme: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    #[serde(default)]
+    models: Vec<ModelFileEntry>,
+    #[serde(default)]
+    extra_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    env_http_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    query_params: BTreeMap<String, String>,
+    model_discovery: Option<bool>,
+    models_url: Option<String>,
+    models_inherit_request_config: Option<bool>,
+    include_stream_options: Option<bool>,
+    context_window: Option<u64>,
+    max_completion_tokens: Option<u32>,
+    default_thinking_level: Option<toml::Value>,
+    #[serde(default)]
+    providers: Vec<ProviderFile>,
 }
 
 #[derive(Default, Deserialize)]
@@ -342,6 +438,515 @@ fn model_catalog_from_file(
     Ok(ModelCatalogLoad { entries, warnings })
 }
 
+const CONNECTION_KEYS: &[&str] = &[
+    "api",
+    "base_url",
+    "api_key",
+    "auth_scheme",
+    "extra_headers",
+    "query_params",
+    "env_http_headers",
+    "model_discovery",
+    "models_url",
+    "models_inherit_request_config",
+    "include_stream_options",
+    "models",
+    "context_window",
+    "max_completion_tokens",
+];
+
+/// Parse `[[providers]]` plus the implicit `default` provider.
+/// An empty `providers` list is success. Invalid TOML fails the file.
+pub fn load_provider_catalog(
+    file_text: Option<&str>,
+    implicit_model_id: &str,
+) -> Result<ProviderCatalog, ConfigError> {
+    load_provider_catalog_with_key(
+        file_text,
+        implicit_model_id,
+        env_nonempty("NANOBUILD_API_KEY"),
+    )
+}
+
+fn load_provider_catalog_with_key(
+    file_text: Option<&str>,
+    implicit_model_id: &str,
+    implicit_env_key: Option<String>,
+) -> Result<ProviderCatalog, ConfigError> {
+    let (file, synthesize_default) = match file_text {
+        None => (CatalogFile::default(), true),
+        Some(text) => {
+            let doc: toml_edit::DocumentMut = text.parse().map_err(|_| ConfigError::InvalidToml)?;
+            let file: CatalogFile = toml::from_str(text).map_err(|_| ConfigError::InvalidToml)?;
+            // Typed fields reject a bad value. Startup still does not copy them onto models.
+            let _typed = (file.context_window, file.max_completion_tokens);
+            let synthesize_default = doc.get("providers").is_none() || has_connection_key(&doc);
+            (file, synthesize_default)
+        }
+    };
+    Ok(assemble_catalog(
+        file,
+        synthesize_default,
+        implicit_model_id,
+        implicit_env_key.as_deref(),
+    ))
+}
+
+fn has_connection_key(doc: &toml_edit::DocumentMut) -> bool {
+    CONNECTION_KEYS.iter().any(|key| doc.get(key).is_some())
+}
+
+fn assemble_catalog(
+    file: CatalogFile,
+    synthesize_default: bool,
+    implicit_model_id: &str,
+    implicit_env_key: Option<&str>,
+) -> ProviderCatalog {
+    let mut warnings = Vec::new();
+    let default_thinking_level =
+        parse_default_thinking_level(file.default_thinking_level.as_ref(), &mut warnings);
+    let mut providers = Vec::new();
+    if synthesize_default {
+        let parts = ProviderParts {
+            route_name: "default".to_string(),
+            implicit: true,
+            api: file.api,
+            base_url: file.base_url,
+            api_key: file.api_key,
+            api_key_env: None,
+            auth_scheme: file.auth_scheme,
+            extra_headers: file.extra_headers,
+            env_http_headers: file.env_http_headers,
+            query_params: file.query_params,
+            model_discovery: file.model_discovery,
+            models_url: file.models_url,
+            models_inherit_request_config: file.models_inherit_request_config,
+            include_stream_options: file.include_stream_options,
+            models: file.models,
+        };
+        if let Some(provider) =
+            assemble_provider(parts, implicit_model_id, implicit_env_key, &mut warnings)
+        {
+            providers.push(provider);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for provider in file.providers {
+        if !accept_provider_id(&provider.id, &mut seen, &mut warnings) {
+            continue;
+        }
+        let route_name = provider.id;
+        let parts = ProviderParts {
+            route_name,
+            implicit: false,
+            api: provider.api,
+            base_url: provider.base_url,
+            api_key: provider.api_key,
+            api_key_env: provider.api_key_env,
+            auth_scheme: provider.auth_scheme,
+            extra_headers: provider.extra_headers,
+            env_http_headers: provider.env_http_headers,
+            query_params: provider.query_params,
+            model_discovery: provider.model_discovery,
+            models_url: provider.models_url,
+            models_inherit_request_config: provider.models_inherit_request_config,
+            include_stream_options: provider.include_stream_options,
+            models: provider.models,
+        };
+        if let Some(built) = assemble_provider(parts, implicit_model_id, None, &mut warnings) {
+            providers.push(built);
+        }
+    }
+    ProviderCatalog {
+        providers,
+        warnings,
+        default_thinking_level,
+    }
+}
+
+struct ProviderParts {
+    route_name: String,
+    implicit: bool,
+    api: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    api_key_env: Option<String>,
+    auth_scheme: Option<String>,
+    extra_headers: BTreeMap<String, String>,
+    env_http_headers: BTreeMap<String, String>,
+    query_params: BTreeMap<String, String>,
+    model_discovery: Option<bool>,
+    models_url: Option<String>,
+    models_inherit_request_config: Option<bool>,
+    include_stream_options: Option<bool>,
+    models: Vec<ModelFileEntry>,
+}
+
+fn accept_provider_id(id: &str, seen: &mut BTreeSet<String>, warnings: &mut Vec<String>) -> bool {
+    if id.is_empty() {
+        warnings.push("provider id is empty".to_string());
+        return false;
+    }
+    if id.contains('/') || id.chars().any(char::is_whitespace) {
+        warnings.push(format!("invalid provider id: {id}"));
+        return false;
+    }
+    if id == "default" {
+        warnings.push("provider id default is reserved".to_string());
+        return false;
+    }
+    if !seen.insert(id.to_string()) {
+        warnings.push(format!("duplicate provider id: {id}"));
+        return false;
+    }
+    true
+}
+
+fn assemble_provider(
+    parts: ProviderParts,
+    implicit_model_id: &str,
+    implicit_env_key: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Option<ProviderDefinition> {
+    let route_name = parts.route_name;
+    let api = match parts.api.as_deref().and_then(|raw| nonempty(Some(raw))) {
+        Some(raw) => match raw.parse::<ApiBackend>() {
+            Ok(api) => api,
+            Err(_) => {
+                warnings.push(format!("unknown api: {raw}"));
+                return None;
+            }
+        },
+        None => ApiBackend::ChatCompletions,
+    };
+    let auth = match parts
+        .auth_scheme
+        .as_deref()
+        .and_then(|raw| nonempty(Some(raw)))
+    {
+        Some(raw) => match raw.parse::<AuthScheme>() {
+            Ok(auth) => auth,
+            Err(_) => {
+                warnings.push(format!("unknown auth_scheme: {raw}"));
+                return None;
+            }
+        },
+        None => default_auth_scheme(api),
+    };
+    let base_url = match nonempty(parts.base_url.as_deref()) {
+        Some(url) => {
+            if validate_http_url(&url).is_err() {
+                warnings.push(format!("invalid base_url: {url}"));
+                return None;
+            }
+            url
+        }
+        None if parts.implicit => DEFAULT_BASE_URL.to_string(),
+        None => {
+            warnings.push(format!("missing base_url for provider {route_name}"));
+            return None;
+        }
+    };
+    let models_url = match nonempty(parts.models_url.as_deref()) {
+        Some(url) => {
+            if validate_http_url(&url).is_err() {
+                warnings.push(format!("invalid models_url: {url}"));
+                return None;
+            }
+            Some(url)
+        }
+        None => None,
+    };
+    let api_key = resolved_api_key(
+        parts.api_key.as_deref(),
+        parts.api_key_env.as_deref(),
+        if parts.implicit {
+            implicit_env_key
+        } else {
+            None
+        },
+    );
+    if auth != AuthScheme::None && api_key.is_none() {
+        warnings.push(format!("missing api key for provider {route_name}"));
+        return None;
+    }
+    let headers = match resolve_header_maps(&parts.extra_headers, &parts.env_http_headers) {
+        Ok(headers) => headers,
+        Err(ConfigError::MissingEnvVar { var, .. }) => {
+            warnings.push(format!(
+                "missing env_http_headers variable {var} for provider {route_name}"
+            ));
+            return None;
+        }
+        Err(ConfigError::BadHeader(detail)) => {
+            warnings.push(format!(
+                "invalid header for provider {route_name}: {detail}"
+            ));
+            return None;
+        }
+        Err(err) => {
+            warnings.push(err.to_string());
+            return None;
+        }
+    };
+    let synthesize_when_empty = parts.implicit;
+    let images_when_input_omitted = parts.implicit;
+    let models = parse_provider_models(
+        parts.models,
+        &route_name,
+        images_when_input_omitted,
+        synthesize_when_empty,
+        implicit_model_id,
+        warnings,
+    );
+    if models.is_empty() {
+        warnings.push(format!("provider {route_name} has no valid models"));
+        return None;
+    }
+    Some(ProviderDefinition {
+        route_name,
+        api,
+        base_url,
+        auth,
+        api_key,
+        headers,
+        query_params: parts.query_params.into_iter().collect(),
+        model_discovery: parts.model_discovery.unwrap_or(true),
+        models_url,
+        models_inherit_request_config: parts.models_inherit_request_config.unwrap_or(false),
+        include_stream_options: parts.include_stream_options.unwrap_or(true),
+        models,
+    })
+}
+
+fn resolved_api_key(
+    inline: Option<&str>,
+    env_name: Option<&str>,
+    implicit_env_key: Option<&str>,
+) -> Option<String> {
+    if let Some(key) = nonempty(inline) {
+        return Some(key);
+    }
+    if let Some(var) = env_name.and_then(|name| nonempty(Some(name))) {
+        if let Some(value) = env_nonempty(&var) {
+            return Some(value);
+        }
+    }
+    nonempty(implicit_env_key)
+}
+
+fn parse_provider_models(
+    models: Vec<ModelFileEntry>,
+    provider_id: &str,
+    images_when_input_omitted: bool,
+    synthesize_when_empty: bool,
+    implicit_model_id: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<ModelCapabilities> {
+    if models.is_empty() && synthesize_when_empty {
+        return vec![synthetic_model(implicit_model_id)];
+    }
+    let mut entries: Vec<ModelCapabilities> = Vec::new();
+    let mut warned = BTreeSet::new();
+    for model in models {
+        let Some(built) = model_from_entry(model, images_when_input_omitted, warnings) else {
+            continue;
+        };
+        if let Some(existing) = entries.iter_mut().find(|item| item.id == built.id) {
+            if warned.insert(built.id.clone()) {
+                warnings.push(format!("duplicate model id: {provider_id}/{}", built.id));
+            }
+            *existing = built;
+        } else {
+            entries.push(built);
+        }
+    }
+    entries
+}
+
+fn synthetic_model(implicit_model_id: &str) -> ModelCapabilities {
+    ModelCapabilities {
+        id: implicit_model_id.to_string(),
+        name: implicit_model_id.to_string(),
+        context_window: None,
+        max_completion_tokens: None,
+        accepts_images: true,
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: BTreeMap::new(),
+    }
+}
+
+fn model_from_entry(
+    model: ModelFileEntry,
+    images_when_input_omitted: bool,
+    warnings: &mut Vec<String>,
+) -> Option<ModelCapabilities> {
+    let Some(id) = nonempty(Some(&model.id)) else {
+        warnings.push("empty model id".to_string());
+        return None;
+    };
+    let name = model
+        .name
+        .as_deref()
+        .and_then(|name| nonempty(Some(name)))
+        .unwrap_or_else(|| id.clone());
+    let accepts_images =
+        accepts_images(model.input.as_deref(), images_when_input_omitted, warnings);
+    let map_was_present = model.thinking_level_map.is_some();
+    let mut thinking_map = parse_thinking_map(model.thinking_level_map.as_ref(), warnings);
+    if !model.reasoning {
+        if map_was_present {
+            warnings.push("thinking_level_map ignored".to_string());
+        }
+        thinking_map.clear();
+        return Some(ModelCapabilities {
+            id,
+            name,
+            context_window: model.context_window,
+            max_completion_tokens: model.max_completion_tokens,
+            accepts_images,
+            reasoning: false,
+            startup_thinking: None,
+            thinking_map,
+        });
+    }
+    if thinking_map.is_empty() {
+        warnings.push("missing thinking_level_map".to_string());
+        return None;
+    }
+    let startup_thinking =
+        startup_thinking(model.thinking_level.as_deref(), &thinking_map, warnings);
+    Some(ModelCapabilities {
+        id,
+        name,
+        context_window: model.context_window,
+        max_completion_tokens: model.max_completion_tokens,
+        accepts_images,
+        reasoning: true,
+        startup_thinking,
+        thinking_map,
+    })
+}
+
+fn accepts_images(
+    input: Option<&[String]>,
+    images_when_input_omitted: bool,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let Some(input) = input else {
+        return images_when_input_omitted;
+    };
+    let mut images = false;
+    for token in input {
+        let trimmed = token.trim();
+        if trimmed == "text" {
+            continue;
+        }
+        if trimmed == "image" {
+            images = true;
+            continue;
+        }
+        warnings.push(format!("unknown input: {token}"));
+    }
+    images
+}
+
+fn parse_thinking_map(
+    raw: Option<&BTreeMap<String, String>>,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<ThinkingLevel, String> {
+    let mut map = BTreeMap::new();
+    let Some(raw) = raw else {
+        return map;
+    };
+    for (key, value) in raw {
+        let Some(level) = ThinkingLevel::parse(key) else {
+            warnings.push(format!("unknown thinking level: {key}"));
+            continue;
+        };
+        if value.is_empty() {
+            warnings.push(format!("empty thinking level: {key}"));
+            continue;
+        }
+        map.insert(level, value.clone());
+    }
+    map
+}
+
+fn startup_thinking(
+    raw: Option<&str>,
+    map: &BTreeMap<ThinkingLevel, String>,
+    warnings: &mut Vec<String>,
+) -> Option<ThinkingLevel> {
+    let Some(raw) = raw.and_then(|value| nonempty(Some(value))) else {
+        return None;
+    };
+    match ThinkingLevel::parse(&raw) {
+        Some(level) if map.contains_key(&level) => Some(level),
+        _ => {
+            warnings.push(format!("thinking_level not in map: {raw}"));
+            None
+        }
+    }
+}
+
+fn parse_default_thinking_level(
+    raw: Option<&toml::Value>,
+    warnings: &mut Vec<String>,
+) -> ThinkingLevel {
+    let Some(raw) = raw else {
+        return ThinkingLevel::Medium;
+    };
+    let text = match raw {
+        toml::Value::String(text) => text.trim(),
+        _ => "",
+    };
+    if let Some(level) = ThinkingLevel::parse(text) {
+        return level;
+    }
+    let shown = match raw {
+        toml::Value::String(text) => text.trim().to_string(),
+        other => other.to_string(),
+    };
+    warnings.push(format!("unknown default_thinking_level: {shown}"));
+    ThinkingLevel::Medium
+}
+
+fn startup_capabilities(
+    catalog: &ProviderCatalog,
+    model_id: &str,
+) -> (
+    String,
+    bool,
+    bool,
+    Option<ThinkingLevel>,
+    BTreeMap<ThinkingLevel, String>,
+) {
+    // Copy the parsed startup level only. Do not clamp or fill in the global default.
+    if catalog.providers.len() == 1 && catalog.providers[0].route_name == "default" {
+        let provider = &catalog.providers[0];
+        if let Some(model) = provider.models.iter().find(|model| model.id == model_id) {
+            return (
+                provider.route_name.clone(),
+                model.accepts_images,
+                model.reasoning,
+                model.startup_thinking,
+                model.thinking_map.clone(),
+            );
+        }
+        return (
+            provider.route_name.clone(),
+            true,
+            false,
+            None,
+            BTreeMap::new(),
+        );
+    }
+    // Named-provider startup selection is Task 3. Keep today's single endpoint.
+    ("default".to_string(), true, false, None, BTreeMap::new())
+}
+
 pub fn write_config_atomic(path: &Path, contents: &str, has_key: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -434,8 +1039,7 @@ pub fn write_skills_disabled(
             arr.push(key.as_str());
         }
     }
-    let has_key =
-        original.as_deref().is_some_and(|t| t.contains("api_key")) || doc.get("api_key").is_some();
+    let has_key = document_has_api_key(&doc);
     write_config_atomic(path, &doc.to_string(), has_key)
         .map_err(|err| ConfigWriteError::Io(err.to_string()))
 }
@@ -456,8 +1060,7 @@ pub fn write_follow_up_behavior(
             .map_err(|_| ConfigWriteError::InvalidToml)?,
     };
     doc["follow_up_behavior"] = toml_edit::value(behavior.as_str());
-    let has_key =
-        original.as_deref().is_some_and(|t| t.contains("api_key")) || doc.get("api_key").is_some();
+    let has_key = document_has_api_key(&doc);
     write_config_atomic(path, &doc.to_string(), has_key)
         .map_err(|err| ConfigWriteError::Io(err.to_string()))
 }
@@ -487,8 +1090,7 @@ fn write_top_level_item(
             .map_err(|_| ConfigWriteError::InvalidToml)?,
     };
     doc[key] = value;
-    let has_key =
-        original.as_deref().is_some_and(|t| t.contains("api_key")) || doc.get("api_key").is_some();
+    let has_key = document_has_api_key(&doc);
     write_config_atomic(path, &doc.to_string(), has_key)
         .map_err(|err| ConfigWriteError::Io(err.to_string()))
 }
@@ -526,7 +1128,8 @@ pub fn load_config_with_dir(
     file: Option<&str>,
     config_dir: Option<&Path>,
 ) -> Result<AppConfig, ConfigError> {
-    let file = parse_file(file)?;
+    let file_text = file;
+    let file = parse_file(file_text)?;
 
     let api_raw = first_nonempty([cli.api.as_deref(), file.api.as_deref()]);
     let api = match api_raw {
@@ -597,6 +1200,9 @@ pub fn load_config_with_dir(
         .unwrap_or(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT);
 
     let (mcp_servers, mcp_diagnostics) = parse_mcp_servers(file.mcp_servers, config_dir);
+    let catalog = load_provider_catalog_with_key(file_text, &model, env.api_key.clone())?;
+    let (route_name, accepts_images, reasoning, thinking_level, thinking_map) =
+        startup_capabilities(&catalog, &model);
 
     Ok(AppConfig {
         api,
@@ -626,6 +1232,12 @@ pub fn load_config_with_dir(
         follow_up_behavior: parse_follow_up_behavior(file.follow_up_behavior.as_ref()),
         theme: parse_theme(file.theme.as_ref()),
         run_edit_cards: parse_run_edit_cards(file.run_edit_cards.as_ref()),
+        catalog,
+        route_name,
+        accepts_images,
+        reasoning,
+        thinking_level,
+        thinking_map,
     })
 }
 
@@ -677,12 +1289,19 @@ fn resolve_writable_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>,
 /// Merge `extra_headers` with `env_http_headers` (header name -> env var
 /// name), validating every name and value. Nothing is silently dropped.
 fn resolve_headers(file: &FileConfig) -> Result<Vec<(String, String)>, ConfigError> {
+    resolve_header_maps(&file.extra_headers, &file.env_http_headers)
+}
+
+fn resolve_header_maps(
+    extra_headers: &BTreeMap<String, String>,
+    env_http_headers: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, ConfigError> {
     let mut headers = Vec::new();
-    for (name, value) in &file.extra_headers {
+    for (name, value) in extra_headers {
         validate_header(name, value).map_err(ConfigError::BadHeader)?;
         upsert_header(&mut headers, name.clone(), value.clone());
     }
-    for (name, env_var) in &file.env_http_headers {
+    for (name, env_var) in env_http_headers {
         let value = std::env::var(env_var)
             .ok()
             .and_then(|value| nonempty(Some(&value)))
@@ -743,6 +1362,9 @@ pub fn print_config_error(err: &ConfigError) {
         }
         ConfigError::BadWritableRoot(detail) => {
             eprintln!("invalid writable root: {detail}");
+        }
+        ConfigError::InvalidToml => {
+            eprintln!("invalid TOML");
         }
     }
     eprintln!();
@@ -1021,6 +1643,48 @@ fn first_nonempty<'a>(candidates: impl IntoIterator<Item = Option<&'a str>>) -> 
     candidates.into_iter().find_map(nonempty)
 }
 
+fn document_has_api_key(doc: &toml_edit::DocumentMut) -> bool {
+    table_has_api_key(doc.as_table())
+}
+
+fn table_has_api_key(table: &toml_edit::Table) -> bool {
+    table
+        .iter()
+        .any(|(key, item)| key == "api_key" || item_has_api_key(item))
+}
+
+fn item_has_api_key(item: &toml_edit::Item) -> bool {
+    if let Some(table) = item.as_table() {
+        return table_has_api_key(table);
+    }
+    if let Some(tables) = item.as_array_of_tables() {
+        return tables.iter().any(table_has_api_key);
+    }
+    if let Some(array) = item.as_array() {
+        return array.iter().any(value_has_api_key);
+    }
+    if let Some(table) = item.as_inline_table() {
+        return inline_table_has_api_key(table);
+    }
+    false
+}
+
+fn inline_table_has_api_key(table: &toml_edit::InlineTable) -> bool {
+    table
+        .iter()
+        .any(|(key, value)| key == "api_key" || value_has_api_key(value))
+}
+
+fn value_has_api_key(value: &toml_edit::Value) -> bool {
+    if let Some(table) = value.as_inline_table() {
+        return inline_table_has_api_key(table);
+    }
+    if let Some(array) = value.as_array() {
+        return array.iter().any(value_has_api_key);
+    }
+    false
+}
+
 fn nonempty(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
@@ -1176,5 +1840,770 @@ mod tests {
             read_startup_model(&path),
             Err(ConfigWriteError::InvalidToml)
         );
+    }
+
+    fn expect_catalog(text: &str) -> ProviderCatalog {
+        load_provider_catalog(Some(text), "grok-4").expect("provider catalog")
+    }
+
+    #[test]
+    fn provider_catalog_without_models_array_synthesizes_startup_model() {
+        let catalog = load_provider_catalog(Some("auth_scheme = \"none\"\n"), "grok-4.7").unwrap();
+        assert_eq!(catalog.providers.len(), 1);
+        let provider = &catalog.providers[0];
+        assert_eq!(provider.route_name, "default");
+        assert_eq!(provider.api, ApiBackend::ChatCompletions);
+        assert_eq!(provider.base_url, "https://api.x.ai/v1");
+        assert_eq!(provider.auth, AuthScheme::None);
+        assert_eq!(provider.models.len(), 1);
+        let model = &provider.models[0];
+        assert_eq!(model.id, "grok-4.7");
+        assert_eq!(model.name, "grok-4.7");
+        assert!(model.context_window.is_none());
+        assert!(model.max_completion_tokens.is_none());
+        assert!(model.accepts_images);
+        assert!(!model.reasoning);
+        assert!(model.startup_thinking.is_none());
+        assert!(model.thinking_map.is_empty());
+        assert_eq!(
+            catalog.default_thinking_level,
+            protocol::ThinkingLevel::Medium
+        );
+        assert!(catalog.warnings.is_empty());
+    }
+
+    #[test]
+    fn provider_catalog_selection_keys_do_not_synthesize_default() {
+        let catalog = expect_catalog(
+            r#"
+provider = "xai"
+model = "grok-4"
+default_thinking_level = "low"
+
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "named"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+        );
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|provider| provider.route_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["xai"]
+        );
+        assert_eq!(catalog.default_thinking_level, protocol::ThinkingLevel::Low);
+        assert!(catalog.warnings.is_empty());
+    }
+
+    #[test]
+    fn provider_catalog_top_level_base_url_synthesizes_default() {
+        let catalog = load_provider_catalog(
+            Some(
+                r#"
+base_url = "https://top.example/v1"
+api_key = "top-key"
+
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "named"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+            ),
+            "startup-model",
+        )
+        .unwrap();
+        assert_eq!(catalog.providers.len(), 2);
+        assert_eq!(catalog.providers[0].route_name, "default");
+        assert_eq!(catalog.providers[0].base_url, "https://top.example/v1");
+        assert_eq!(catalog.providers[0].api_key.as_deref(), Some("top-key"));
+        assert_eq!(catalog.providers[0].models.len(), 1);
+        assert_eq!(catalog.providers[0].models[0].id, "startup-model");
+        assert!(catalog.providers[0].models[0].accepts_images);
+        assert!(!catalog.providers[0].models[0].reasoning);
+        assert_eq!(catalog.providers[1].route_name, "xai");
+        assert_eq!(catalog.providers[1].api_key.as_deref(), Some("named"));
+    }
+
+    #[test]
+    fn provider_catalog_named_default_id_is_skipped() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "default"
+base_url = "https://api.x.ai/v1"
+api_key = "nope"
+
+[[providers.models]]
+id = "hidden"
+"#,
+        );
+        assert!(catalog.providers.is_empty());
+        assert_eq!(
+            catalog.warnings,
+            vec!["provider id default is reserved".to_string()]
+        );
+    }
+
+    #[test]
+    fn provider_catalog_reasoning_without_map_skips_model() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+reasoning = true
+"#,
+        );
+        assert!(catalog
+            .providers
+            .iter()
+            .all(|provider| provider.models.iter().all(|model| model.id != "grok-4")));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "missing thinking_level_map"));
+    }
+
+    #[test]
+    fn provider_catalog_named_model_without_input_rejects_images() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+        );
+        assert_eq!(catalog.providers.len(), 1);
+        assert!(!catalog.providers[0].models[0].accepts_images);
+    }
+
+    #[test]
+    fn provider_catalog_nanobuild_api_key_is_not_copied_to_named_provider() {
+        let old = std::env::var("NANOBUILD_API_KEY").ok();
+        std::env::set_var("NANOBUILD_API_KEY", "env-secret");
+        let catalog = load_provider_catalog(
+            Some(
+                r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+            ),
+            "grok-4",
+        );
+        match old {
+            Some(value) => std::env::set_var("NANOBUILD_API_KEY", value),
+            None => std::env::remove_var("NANOBUILD_API_KEY"),
+        }
+        let catalog = catalog.unwrap();
+        assert!(catalog
+            .providers
+            .iter()
+            .all(|provider| provider.api_key.as_deref() != Some("env-secret")));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("missing api key")));
+    }
+
+    #[test]
+    fn provider_catalog_nested_api_key_keeps_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[[providers]]\nid = \"xai\"\napi_key = \"secret\"\n").unwrap();
+        write_top_level_string(&path, "theme", "terminal").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("theme = \"terminal\""));
+        assert!(text.contains("api_key = \"secret\""));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn provider_catalog_nanobuild_api_key_fills_implicit_default() {
+        let old = std::env::var("NANOBUILD_API_KEY").ok();
+        std::env::set_var("NANOBUILD_API_KEY", "env-secret");
+        let catalog = load_provider_catalog(None, "grok-4");
+        match old {
+            Some(value) => std::env::set_var("NANOBUILD_API_KEY", value),
+            None => std::env::remove_var("NANOBUILD_API_KEY"),
+        }
+        let catalog = catalog.unwrap();
+        assert_eq!(catalog.providers.len(), 1);
+        assert_eq!(catalog.providers[0].route_name, "default");
+        assert_eq!(catalog.providers[0].api_key.as_deref(), Some("env-secret"));
+    }
+
+    #[test]
+    fn provider_catalog_inline_api_key_wins_over_env() {
+        let old = std::env::var("NANOBUILD_TEST_PROVIDER_KEY").ok();
+        std::env::set_var("NANOBUILD_TEST_PROVIDER_KEY", "from-env");
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "inline"
+api_key_env = "NANOBUILD_TEST_PROVIDER_KEY"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+        );
+        match old {
+            Some(value) => std::env::set_var("NANOBUILD_TEST_PROVIDER_KEY", value),
+            None => std::env::remove_var("NANOBUILD_TEST_PROVIDER_KEY"),
+        }
+        assert_eq!(catalog.providers[0].api_key.as_deref(), Some("inline"));
+    }
+
+    #[test]
+    fn provider_catalog_duplicate_provider_keeps_first() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://first.example/v1"
+api_key = "first"
+
+[[providers.models]]
+id = "grok-4"
+
+[[providers]]
+id = "xai"
+base_url = "https://second.example/v1"
+api_key = "second"
+
+[[providers.models]]
+id = "other"
+"#,
+        );
+        assert_eq!(catalog.providers.len(), 1);
+        assert_eq!(catalog.providers[0].base_url, "https://first.example/v1");
+        assert_eq!(
+            catalog.warnings,
+            vec!["duplicate provider id: xai".to_string()]
+        );
+    }
+
+    #[test]
+    fn provider_catalog_duplicate_model_keeps_later() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+name = "First"
+context_window = 10
+
+[[providers.models]]
+id = " grok-4 "
+name = "Second"
+"#,
+        );
+        assert_eq!(catalog.providers[0].models.len(), 1);
+        assert_eq!(catalog.providers[0].models[0].name, "Second");
+        assert!(catalog.providers[0].models[0].context_window.is_none());
+        assert_eq!(
+            catalog.warnings,
+            vec!["duplicate model id: xai/grok-4".to_string()]
+        );
+    }
+
+    #[test]
+    fn provider_catalog_unknown_input_and_thinking_level_are_dropped() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+input = ["audio", "image", "text"]
+reasoning = true
+thinking_level = "HIGH"
+thinking_level_map = { low = "l", turbo = "t", high = "h" }
+"#,
+        );
+        let model = &catalog.providers[0].models[0];
+        assert!(model.accepts_images);
+        assert_eq!(model.startup_thinking, Some(protocol::ThinkingLevel::High));
+        assert_eq!(
+            model
+                .thinking_map
+                .get(&protocol::ThinkingLevel::Low)
+                .map(String::as_str),
+            Some("l")
+        );
+        assert_eq!(
+            model
+                .thinking_map
+                .get(&protocol::ThinkingLevel::High)
+                .map(String::as_str),
+            Some("h")
+        );
+        assert_eq!(model.thinking_map.len(), 2);
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "unknown input: audio"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "unknown thinking level: turbo"));
+    }
+
+    #[test]
+    fn provider_catalog_dotted_thinking_map_is_read() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+name = "Grok 4"
+reasoning = true
+thinking_level = "high"
+
+[providers.models.thinking_level_map]
+low = "low"
+medium = "medium"
+high = "high"
+xhigh = "xhigh"
+"#,
+        );
+        let model = &catalog.providers[0].models[0];
+        assert_eq!(model.name, "Grok 4");
+        assert!(model.reasoning);
+        assert_eq!(model.startup_thinking, Some(protocol::ThinkingLevel::High));
+        assert_eq!(model.thinking_map.len(), 4);
+        assert!(catalog.warnings.is_empty());
+    }
+
+    #[test]
+    fn provider_catalog_empty_thinking_map_value_is_dropped() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+reasoning = true
+thinking_level_map = { low = "l", high = "" }
+"#,
+        );
+        let model = &catalog.providers[0].models[0];
+        assert_eq!(model.thinking_map.len(), 1);
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "empty thinking level: high"));
+    }
+
+    #[test]
+    fn provider_catalog_thinking_level_outside_map_is_none() {
+        let catalog = expect_catalog(
+            r#"
+default_thinking_level = "max"
+
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+reasoning = true
+thinking_level = "max"
+thinking_level_map = { low = "l", high = "h" }
+"#,
+        );
+        assert!(catalog.providers[0].models[0].startup_thinking.is_none());
+        assert_eq!(catalog.default_thinking_level, protocol::ThinkingLevel::Max);
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "thinking_level not in map: max"));
+        assert!(!catalog
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("clamp")));
+    }
+
+    #[test]
+    fn provider_catalog_invalid_default_thinking_level_is_medium() {
+        let catalog = expect_catalog(
+            r#"
+default_thinking_level = "x-high"
+auth_scheme = "none"
+"#,
+        );
+        assert_eq!(
+            catalog.default_thinking_level,
+            protocol::ThinkingLevel::Medium
+        );
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "unknown default_thinking_level: x-high"));
+    }
+
+    #[test]
+    fn provider_catalog_reasoning_false_ignores_map() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+reasoning = false
+thinking_level = "high"
+thinking_level_map = { high = "h" }
+"#,
+        );
+        let model = &catalog.providers[0].models[0];
+        assert!(!model.reasoning);
+        assert!(model.thinking_map.is_empty());
+        assert!(model.startup_thinking.is_none());
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "thinking_level_map ignored"));
+    }
+
+    #[test]
+    fn provider_catalog_invalid_toml_fails_file() {
+        let err = load_provider_catalog(Some("[[providers]\n"), "grok-4").unwrap_err();
+        assert_eq!(err, ConfigError::InvalidToml);
+    }
+
+    #[test]
+    fn provider_catalog_skipped_provider_keeps_the_rest() {
+        std::env::remove_var("NANOBUILD_TEST_PROVIDER_MISSING_HEADER");
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = ""
+
+[[providers]]
+id = "a/b"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "has space"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "bad-api"
+api = "nope"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "bad-url"
+base_url = "ftp://nope"
+api_key = "k"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "no-key"
+base_url = "https://api.x.ai/v1"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "bad-header"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+env_http_headers = { "x-token" = "NANOBUILD_TEST_PROVIDER_MISSING_HEADER" }
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "open"
+base_url = "https://open.example/v1"
+auth_scheme = "none"
+
+[[providers.models]]
+id = ""
+
+[[providers.models]]
+id = "kept"
+input = ["image"]
+
+[[providers]]
+id = "ok"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+        );
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|provider| provider.route_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["open", "ok"]
+        );
+        assert!(catalog.providers[0].api_key.is_none());
+        assert!(catalog.providers[0].models[0].accepts_images);
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "provider id is empty"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "invalid provider id: a/b"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "invalid provider id: has space"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "unknown api: nope"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "invalid base_url: ftp://nope"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("missing api key") && warning.contains("no-key")));
+        assert!(catalog.warnings.iter().any(|warning| {
+            warning.contains("NANOBUILD_TEST_PROVIDER_MISSING_HEADER")
+                && warning.contains("bad-header")
+        }));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "empty model id"));
+    }
+
+    #[test]
+    fn provider_catalog_empty_result_is_success() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+api = "nope"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "m"
+"#,
+        );
+        assert!(catalog.providers.is_empty());
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "unknown api: nope"));
+    }
+
+    #[test]
+    fn provider_catalog_implicit_omitted_input_accepts_images() {
+        let catalog = expect_catalog(
+            r#"
+auth_scheme = "none"
+
+[[models]]
+id = "grok-4"
+
+[[models]]
+id = "text-only"
+input = ["text"]
+"#,
+        );
+        assert!(catalog.providers[0].models[0].accepts_images);
+        assert!(!catalog.providers[0].models[1].accepts_images);
+    }
+
+    #[test]
+    fn provider_catalog_context_window_synthesizes_default_without_copying() {
+        let catalog = expect_catalog(
+            r#"
+context_window = 1000
+auth_scheme = "none"
+
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+        );
+        assert_eq!(catalog.providers[0].route_name, "default");
+        assert!(catalog.providers[0].models[0].context_window.is_none());
+        assert_eq!(catalog.providers[1].route_name, "xai");
+    }
+
+    #[test]
+    fn provider_catalog_only_implicit_fills_app_capabilities() {
+        let cfg = load_config(
+            &settings_cli(),
+            &settings_env(),
+            Some(
+                r#"
+auth_scheme = "none"
+model = "vision-off"
+
+[[models]]
+id = "vision-off"
+input = ["text"]
+reasoning = true
+thinking_level = "high"
+thinking_level_map = { low = "L", high = "H" }
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.model, "vision-off");
+        assert_eq!(cfg.route_name, "default");
+        assert!(!cfg.accepts_images);
+        assert!(cfg.reasoning);
+        assert_eq!(cfg.thinking_level, Some(protocol::ThinkingLevel::High));
+        assert_eq!(
+            cfg.thinking_map
+                .get(&protocol::ThinkingLevel::High)
+                .map(String::as_str),
+            Some("H")
+        );
+        assert_eq!(cfg.catalog.providers.len(), 1);
+        assert_eq!(
+            cfg.catalog.default_thinking_level,
+            protocol::ThinkingLevel::Medium
+        );
+    }
+
+    #[test]
+    fn provider_catalog_named_providers_keep_historical_startup() {
+        let missing = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+input = ["text"]
+"#,
+            ),
+        );
+        assert!(matches!(missing, Err(ConfigError::MissingApiKey)));
+
+        let cfg = load_config(
+            &settings_cli(),
+            &settings_env(),
+            Some(
+                r#"
+api_key = "file-key"
+model = "top-model"
+
+[[models]]
+id = "top-model"
+input = ["text"]
+
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+input = ["image"]
+reasoning = true
+thinking_level = "max"
+thinking_level_map = { max = "max" }
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.api_key.as_deref(), Some("test-key"));
+        assert_eq!(cfg.model, "top-model");
+        assert_eq!(cfg.route_name, "default");
+        assert!(cfg.accepts_images);
+        assert!(!cfg.reasoning);
+        assert!(cfg.thinking_level.is_none());
+        assert!(cfg.thinking_map.is_empty());
+        assert!(cfg
+            .catalog
+            .providers
+            .iter()
+            .any(|provider| provider.route_name == "default"));
+        assert!(cfg
+            .catalog
+            .providers
+            .iter()
+            .any(|provider| provider.route_name == "xai"));
+        let implicit = cfg
+            .catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "default")
+            .unwrap();
+        assert!(!implicit.models[0].accepts_images);
     }
 }
