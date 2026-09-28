@@ -23,8 +23,6 @@ pub(crate) struct RouteBind {
     pub state: RouteMemoryState,
     pub sampling_blocked: bool,
     pub notices: Vec<String>,
-    /// Confirmed route to store in the process live slot. `None` on a failed ack.
-    pub publish: Option<RouteSnapshot>,
 }
 
 pub fn route_snapshot_from_sampler(config: &SamplerConfig) -> RouteSnapshot {
@@ -179,7 +177,6 @@ fn bind_startup(
             state: current,
             sampling_blocked: false,
             notices,
-            publish: None,
         };
     };
     let thinking = thinking_for_snapshot(startup, default_thinking);
@@ -206,7 +203,6 @@ fn ack_snapshot(
                 state: current,
                 sampling_blocked: true,
                 notices,
-                publish: None,
             };
         }
     };
@@ -218,11 +214,8 @@ fn ack_snapshot(
             state: current,
             sampling_blocked: true,
             notices,
-            publish: None,
         };
     }
-    let mut published = snapshot.clone();
-    published.startup_thinking = thinking;
     RouteBind {
         state: memory_from_parts(
             snapshot.route_name.clone(),
@@ -234,7 +227,6 @@ fn ack_snapshot(
         ),
         sampling_blocked: false,
         notices,
-        publish: Some(published),
     }
 }
 

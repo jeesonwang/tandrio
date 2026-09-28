@@ -4,10 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::extensions::ExtensionRuntime;
 use crate::session::{
-    self, bind_recorded_route, last_route, memory_from_parts, publish_live,
-    sampler_config_from_route, session_event_channel, thinking_for_snapshot, CompactPolicy,
-    ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot, SessionEvent, SessionHandle,
-    TurnCtx,
+    self, bind_recorded_route, last_route, memory_from_parts, sampler_config_from_route,
+    session_event_channel, thinking_for_snapshot, CompactPolicy, ExtensionOps, RewindState,
+    RouteMemoryState, RouteSnapshot, SessionEvent, SessionHandle, TurnCtx,
 };
 use agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use chat::ChatStateHandle;
@@ -314,9 +313,6 @@ impl AgentHost {
                 wiring.default_thinking_level,
                 boot.state.clone(),
             );
-            if let Some(snapshot) = &bind.publish {
-                publish_live(&wiring.live_route, snapshot, snapshot.startup_thinking);
-            }
             boot.state = bind.state;
             boot.sampling_blocked = bind.sampling_blocked;
             boot.notices = bind.notices;

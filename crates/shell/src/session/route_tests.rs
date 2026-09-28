@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent::AgentDefinition;
@@ -701,6 +701,215 @@ async fn session_route_base_url_changes_provider_scope() {
     assert!(disk.contains("\"type\":\"route\""));
     assert!(disk.contains("hello-scope"));
     assert!(disk.contains("\"provider\":\"acme\""));
+}
+
+fn slot_model(slot: &Mutex<RouteSnapshot>) -> String {
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .model_id
+        .clone()
+}
+
+fn slot_startup_thinking(slot: &Mutex<RouteSnapshot>) -> Option<ThinkingLevel> {
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .startup_thinking
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_resume_and_rewind_do_not_replace_live_slot() {
+    let startup = route_snapshot(
+        "startup",
+        "startup-model",
+        "https://startup.example/v1",
+        ApiBackend::ChatCompletions,
+        100_000,
+        true,
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    let beta = route_snapshot(
+        "beta",
+        "beta-model",
+        "https://beta.example/v1",
+        ApiBackend::ChatCompletions,
+        200_000,
+        true,
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    let live = Arc::new(Mutex::new(startup.clone()));
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "startup-model",
+    ))
+    .with_route_catalog(vec![startup.clone(), beta.clone()], ThinkingLevel::Medium)
+    .with_route_slots(startup.clone(), live.clone())
+    .with_active_route(startup.clone());
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![completed("ok")]);
+    let watch = sampler.clone();
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring.clone(),
+    );
+
+    let outcome = prompt(&handle, "first", "before switch").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "ok".into()
+        }
+    );
+    handle
+        .set_route("beta".into(), "beta-model".into())
+        .await
+        .unwrap();
+    assert_eq!(slot_model(&live), "beta-model");
+
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target: None,
+        respond_to: tx,
+    });
+    let report = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("rewind finished")
+        .expect("rewind reply");
+    assert_eq!(report.message, "rewound");
+    assert_eq!(watch.model(), "startup-model");
+    assert_eq!(
+        slot_model(&live),
+        "beta-model",
+        "rewind fallback to startup must not replace the live slot"
+    );
+
+    let missing = ChatStateHandle::spawn(cwd.join("missing.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    missing
+        .append_route(RouteItem {
+            provider: "gone".into(),
+            model: "gone-model".into(),
+            thinking: None,
+        })
+        .await
+        .unwrap();
+    let missing_path = missing.path();
+    drop(missing);
+    let resumed = AgentHost::new_session_with_max_turns(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        crate::sampler_config_from_route(&startup, 85).unwrap(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(missing_path),
+        None,
+        wiring.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        slot_model(&live),
+        "beta-model",
+        "resume fallback to startup must not replace the live slot"
+    );
+    resumed.send(SessionCommand::Shutdown);
+
+    let catalogued = ChatStateHandle::spawn(cwd.join("catalogued.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    catalogued
+        .append_route(RouteItem {
+            provider: "startup".into(),
+            model: "startup-model".into(),
+            thinking: None,
+        })
+        .await
+        .unwrap();
+    let catalogued_path = catalogued.path();
+    drop(catalogued);
+    let resumed_catalog = AgentHost::new_session_with_max_turns(
+        cwd,
+        AgentDefinition::builtin(),
+        crate::sampler_config_from_route(&startup, 85).unwrap(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(catalogued_path),
+        None,
+        wiring,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        slot_model(&live),
+        "beta-model",
+        "resume rebind must not replace the live slot"
+    );
+    resumed_catalog.send(SessionCommand::Shutdown);
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_effort_does_not_rewrite_live_startup_thinking() {
+    let startup = route_snapshot(
+        "startup",
+        "startup-model",
+        "https://startup.example/v1",
+        ApiBackend::ChatCompletions,
+        100_000,
+        true,
+        true,
+        Some(ThinkingLevel::Low),
+        thinking_map(&[
+            (ThinkingLevel::Low, "low-wire"),
+            (ThinkingLevel::High, "high-wire"),
+        ]),
+    );
+    let live = Arc::new(Mutex::new(startup.clone()));
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "startup-model",
+    ))
+    .with_route_catalog(vec![startup.clone()], ThinkingLevel::Medium)
+    .with_route_slots(startup.clone(), live.clone())
+    .with_active_route(startup);
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    assert_eq!(slot_startup_thinking(&live), Some(ThinkingLevel::Low));
+    handle.set_effort(ThinkingLevel::High).await.unwrap();
+    assert_eq!(
+        slot_startup_thinking(&live),
+        Some(ThinkingLevel::Low),
+        "/effort must not rewrite the live snapshot startup thinking"
+    );
+    let routes = route_rows(&handle).await;
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].thinking, Some(ThinkingLevel::High));
+    handle.send(SessionCommand::Shutdown);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

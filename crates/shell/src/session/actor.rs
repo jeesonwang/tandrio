@@ -1508,11 +1508,6 @@ impl SessionActor {
             return;
         }
         self.store_thinking(Some(level));
-        if let Some(slot) = &self.turn_ctx.live_route {
-            slot.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .startup_thinking = Some(level);
-        }
         let _ = respond_to.send(Ok(()));
     }
 
@@ -1663,13 +1658,6 @@ impl SessionActor {
         self.turn_ctx.thinking_map = bind.state.thinking_map;
         self.store_thinking(bind.state.thinking);
         self.turn_ctx.sampling_blocked = bind.sampling_blocked;
-        if let Some(snapshot) = bind.publish {
-            publish_live(
-                &self.turn_ctx.live_route,
-                &snapshot,
-                snapshot.startup_thinking,
-            );
-        }
         for text in bind.notices {
             let _ = self.turn_ctx.events.send(SessionEvent::Notice { text });
         }

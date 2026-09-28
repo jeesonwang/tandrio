@@ -30,8 +30,7 @@ pub use events::{
 pub use handle::{SessionHandle, SubmittedOperation, SubmittedSkill};
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{
-    bind_recorded_route, last_route, memory_from_parts, publish_live, thinking_for_snapshot,
-    RouteMemoryState,
+    bind_recorded_route, last_route, memory_from_parts, thinking_for_snapshot, RouteMemoryState,
 };
 pub use route_bind::{route_snapshot_from_sampler, sampler_config_from_route};
 pub(crate) use spawn::spawn;
