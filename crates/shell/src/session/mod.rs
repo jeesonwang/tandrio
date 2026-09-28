@@ -7,6 +7,7 @@ mod handle;
 mod mentions;
 mod rewind_cmd;
 pub mod rewind_state;
+mod route_bind;
 #[cfg(test)]
 mod route_tests;
 mod spawn;
@@ -28,6 +29,11 @@ pub use events::{
 };
 pub use handle::{SessionHandle, SubmittedOperation, SubmittedSkill};
 pub use rewind_state::RewindState;
+pub(crate) use route_bind::{
+    bind_recorded_route, last_route, memory_from_parts, publish_live, thinking_for_snapshot,
+    RouteMemoryState,
+};
+pub use route_bind::{route_snapshot_from_sampler, sampler_config_from_route};
 pub(crate) use spawn::spawn;
 pub use steer::{
     interjection_reminder, InjectTestPause, INTERJECTION_NOTE, UNFINISHED_TASKS_REMINDER,
@@ -94,7 +100,7 @@ pub struct TurnCtx {
     pub cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     /// Per-session inject pause for tests. Production stays `None`.
     pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
-    /// Whether the active model route accepts image input. Production stays true.
+    /// Whether the active model route accepts image input.
     pub accepts_images: bool,
     /// Catalog the session may switch to. Does not retarget the sampler by itself.
     pub routes: Vec<RouteSnapshot>,
@@ -107,6 +113,10 @@ pub struct TurnCtx {
     pub thinking_map: BTreeMap<ThinkingLevel, String>,
     /// Sampler and the last route row disagree. `start_turn` must not sample.
     pub sampling_blocked: bool,
+    /// Process-start route. Rewind falls back here. `None` in sessions that never installed one.
+    pub startup_route: Option<RouteSnapshot>,
+    /// Process-wide slot `/new` reads. `set_route` updates it after a confirmed switch.
+    pub live_route: Option<Arc<Mutex<RouteSnapshot>>>,
     pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
 }
 

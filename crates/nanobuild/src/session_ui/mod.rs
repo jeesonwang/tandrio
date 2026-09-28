@@ -68,7 +68,7 @@ pub(crate) use overlay_build::{
 #[allow(unused_imports)]
 pub use overlay_build::{rewind_picks_from_items, rewind_preview};
 #[allow(unused_imports)]
-pub(crate) use runtime::{AfterCancel, CancelWait, SessionRuntime, StatusSnapshot};
+pub(crate) use runtime::{AfterCancel, CancelWait, RouteMemory, SessionRuntime, StatusSnapshot};
 #[allow(unused_imports)]
 pub(crate) use session_ops::{
     advance_cancelling_to_creating, apply_replaced_session_to_view, apply_restore_rows,
@@ -202,6 +202,8 @@ pub async fn run_session_ui_with_input_options(
         theme,
         run_edit_cards,
     } = options;
+    let mut wiring = wiring;
+    let route_memory = RouteMemory::install(&mut wiring, &sampler);
     let handle = match AgentHost::new_session_with_max_turns(
         cwd,
         definition.clone(),
@@ -234,7 +236,7 @@ pub async fn run_session_ui_with_input_options(
     let factory = host_session_factory(
         handle.cwd(),
         definition.clone(),
-        sampler.clone(),
+        route_memory.clone(),
         permission.clone(),
         max_turns,
         wiring.clone(),
@@ -264,6 +266,7 @@ pub async fn run_session_ui_with_input_options(
             live_auto_compact_threshold,
             theme,
             run_edit_cards,
+            route_memory.clone(),
             &mut view,
         )
         .await
@@ -300,6 +303,7 @@ pub async fn run_session_ui_with_input_options(
             live_auto_compact_threshold,
             theme,
             run_edit_cards,
+            route_memory,
             &mut view,
         )
         .await
@@ -1794,10 +1798,12 @@ id = "grok-3"
 
         let next_resume = dir.path().join("cleared.jsonl");
         write_resume_jsonl(&next_resume);
+        let sampler = unused_sampler_config();
+        let route_memory = RouteMemory::from_wiring(&wiring, &sampler);
         let factory = host_session_factory(
             handle.cwd(),
             AgentDefinition::builtin(),
-            unused_sampler_config(),
+            route_memory,
             permission.clone(),
             None,
             wiring.clone(),
@@ -1854,13 +1860,16 @@ id = "grok-3"
         write_resume_jsonl(&resume);
         let live = Arc::new(AtomicU8::new(85));
         let (permission, mut asks_rx) = InteractivePermission::pair();
+        let sampler = unused_sampler_config();
+        let wiring = empty_config_wiring(dir.path());
+        let route_memory = RouteMemory::from_wiring(&wiring, &sampler);
         let factory = host_session_factory(
             dir.path().to_path_buf(),
             AgentDefinition::builtin(),
-            unused_sampler_config(),
+            route_memory,
             permission,
             None,
-            empty_config_wiring(dir.path()),
+            wiring,
             live.clone(),
         );
         live.store(90, Ordering::SeqCst);

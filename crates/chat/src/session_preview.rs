@@ -347,14 +347,25 @@ mod tests {
     }
 
     #[test]
-    fn system_only_is_not_a_user_turn() {
+    fn conversation_has_user_turn_false_for_system_only() {
         assert!(!conversation_has_user_turn(&[ConversationItem::system(
             "sys"
         )]));
     }
 
     #[test]
-    fn route_schema_system_plus_route_is_not_a_user_turn() {
+    fn conversation_has_user_turn_is_false_for_route_only() {
+        assert!(!conversation_has_user_turn(&[ConversationItem::Route(
+            protocol::RouteItem {
+                provider: "openai".into(),
+                model: "gpt-5".into(),
+                thinking: None,
+            },
+        )]));
+    }
+
+    #[test]
+    fn conversation_has_user_turn_false_for_system_plus_route() {
         let items = [
             ConversationItem::system("sys"),
             ConversationItem::Route(protocol::RouteItem {
@@ -368,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn whitespace_user_is_not_a_user_turn() {
+    fn conversation_has_user_turn_false_for_whitespace() {
         assert!(!conversation_has_user_turn(&[
             ConversationItem::system("sys"),
             ConversationItem::user("   \n\t  "),
@@ -376,14 +387,14 @@ mod tests {
     }
 
     #[test]
-    fn text_user_counts() {
+    fn conversation_has_user_turn_true_for_text() {
         assert!(conversation_has_user_turn(&[ConversationItem::user(
             "  investigate   picker\nlayout  "
         )]));
     }
 
     #[test]
-    fn image_only_user_counts() {
+    fn conversation_has_user_turn_true_for_image_only() {
         assert!(conversation_has_user_turn(&[image_user()]));
         assert!(!conversation_is_unused(&[
             ConversationItem::system("sys"),
@@ -402,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_context_user_is_not_a_real_user_turn() {
+    fn conversation_has_user_turn_false_for_environment_context() {
         let env = ConversationItem::user(format!(
             "{}<cwd>/repo</cwd>{}",
             protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,

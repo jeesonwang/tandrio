@@ -14,7 +14,7 @@ use crate::events::SamplingEvent;
 
 /// Absolute endpoint replacement. Omitted model windows are already resolved to
 /// the built-in defaults with their override flags cleared.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointUpdate {
     pub base_url: String,
     pub api_key: Option<String>,
@@ -286,6 +286,15 @@ impl SamplerHandle {
 
     pub fn context_window(&self) -> u64 {
         self.runtime_config().context_window
+    }
+
+    /// Endpoint last confirmed by `spawn` or `update_endpoint`.
+    pub fn current_endpoint(&self) -> EndpointUpdate {
+        lock_endpoint(&self.endpoint).clone()
+    }
+
+    pub fn accepts_images(&self) -> bool {
+        lock_endpoint(&self.endpoint).accepts_images
     }
 
     /// Model id on the endpoint last confirmed by `update_endpoint`.

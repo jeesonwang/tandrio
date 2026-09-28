@@ -405,7 +405,7 @@ async fn compact_full_replace(
                 &mut new_items,
                 agent::render_current_environment_context(&ctx.cwd),
             );
-            new_items
+            splice_last_route(new_items, &items)
         }
         Err(CompactAssembleError::MissingSystem) => {
             return Ok(CompactOutcome::Failed {
@@ -608,6 +608,20 @@ fn agents_paths_to_restore(
     } else {
         Vec::new()
     }
+}
+
+fn splice_last_route(
+    mut compacted: Vec<ConversationItem>,
+    original: &[ConversationItem],
+) -> Vec<ConversationItem> {
+    let Some(route) = original.iter().rev().find_map(|item| match item {
+        ConversationItem::Route(_) => Some(item.clone()),
+        _ => None,
+    }) else {
+        return compacted;
+    };
+    compacted.push(route);
+    compacted
 }
 
 fn splice_session_meta(
@@ -1809,6 +1823,98 @@ mod tests {
             ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
         )));
         assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn compact_keeps_last_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        chat.push_user_message("hello".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a1".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+        chat.append_route(protocol::RouteItem {
+            provider: "alpha".into(),
+            model: "alpha-model".into(),
+            thinking: Some(protocol::ThinkingLevel::Low),
+        })
+        .await
+        .unwrap();
+        chat.push_user_message("u2".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a2".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+        chat.append_route(protocol::RouteItem {
+            provider: "beta".into(),
+            model: "beta-model".into(),
+            thinking: Some(protocol::ThinkingLevel::High),
+        })
+        .await
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+
+        let items = chat.items().await.unwrap();
+        let summary_at = items
+            .iter()
+            .position(|item| {
+                matches!(
+                    item,
+                    ConversationItem::SystemReminder(reminder)
+                        if reminder.content.starts_with(CONTINUATION_PREFIX)
+                            && reminder.content.contains("valid summary")
+                )
+            })
+            .expect("compaction summary");
+        let routes: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| match item {
+                ConversationItem::Route(route) => Some((index, route)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(routes.len(), 1, "only the pre-compact last route remains");
+        let (route_at, route) = routes[0];
+        assert!(
+            route_at > summary_at,
+            "route must follow the summary: summary {summary_at}, route {route_at}"
+        );
+        assert_eq!(route.provider, "beta");
+        assert_eq!(route.model, "beta-model");
+        assert_eq!(route.thinking, Some(protocol::ThinkingLevel::High));
+        let jsonl = std::fs::read_to_string(chat.path()).unwrap();
+        assert!(
+            jsonl.starts_with("{\"schema_version\":3}\n"),
+            "route in the compacted transcript must write header 3: {jsonl}"
+        );
     }
 
     #[tokio::test]

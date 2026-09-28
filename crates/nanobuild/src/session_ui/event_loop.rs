@@ -22,7 +22,7 @@ use super::overlay_build::{
     current_only_catalog, finish_skills_reload, mcp_tools_map, notify_user, refresh_mcps_overlay,
     refresh_skills_overlay, show_rewind_report,
 };
-use super::runtime::{AfterCancel, SessionRuntime, StatusSnapshot};
+use super::runtime::{AfterCancel, RouteMemory, SessionRuntime, StatusSnapshot};
 use super::session_ops::{
     apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui, delete_pending,
     dismiss_delete_overlay, finish_session_loop, handle_exit, host_session_factory,
@@ -54,10 +54,12 @@ pub async fn run_session_loop(
 ) -> i32 {
     let live_auto_compact_threshold =
         Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+    let mut wiring = wiring;
+    let route_memory = RouteMemory::install(&mut wiring, &sampler);
     let factory = host_session_factory(
         handle.cwd(),
         definition.clone(),
-        sampler.clone(),
+        route_memory.clone(),
         permission.clone(),
         None,
         wiring.clone(),
@@ -83,6 +85,7 @@ pub async fn run_session_loop(
         live_auto_compact_threshold,
         ThemePreference::Oscura,
         RunEditCards::Expanded,
+        route_memory,
         &mut view,
     )
     .await
@@ -107,6 +110,7 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
     let branch = git_branch(&handle.cwd());
     let live_auto_compact_threshold =
         Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+    let route_memory = RouteMemory::from_wiring(&wiring, &sampler);
     run_session_loop_with_max_turns(
         handle,
         events,
@@ -125,6 +129,7 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
         live_auto_compact_threshold,
         ThemePreference::Oscura,
         RunEditCards::Expanded,
+        route_memory,
         view,
     )
     .await
@@ -167,6 +172,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     live_auto_compact_threshold: Arc<AtomicU8>,
     theme: ThemePreference,
     run_edit: RunEditCards,
+    route_memory: RouteMemory,
     view: &mut V,
 ) -> i32 {
     let mcp_cache = handle.mcp_status();
@@ -219,12 +225,23 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         theme,
         run_edit,
         live_auto_compact_threshold,
+        route_memory,
     };
+    let live_model = rt
+        .route_memory
+        .live
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .model_id
+        .clone();
+    if !live_model.is_empty() && live_model != rt.status.model {
+        rt.status.model = live_model;
+    }
     // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
     let mut ticks = tokio::time::interval(view.frame_interval());
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    view.set_model(&sampler.model);
+    view.set_model(&rt.status.model);
     view.set_header(branch.as_deref(), &rt.handle.cwd());
     view.set_context_window(sampler.context_window);
     view.set_auto_compact_threshold_percent(sampler.auto_compact_threshold_percent);

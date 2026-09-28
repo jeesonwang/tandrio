@@ -1285,6 +1285,8 @@ mod tests {
             thinking_level: TurnCtx::idle_thinking_level(),
             thinking_map: std::collections::BTreeMap::new(),
             sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
             rewind_test_hold: TurnCtx::idle_rewind_hold(),
         };
         (ctx, chat)

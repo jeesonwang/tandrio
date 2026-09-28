@@ -1,10 +1,14 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU8;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mcp::McpServerInfo;
-use shell::{RestoredQueueItem, RewindReport, SessionHandle, TurnKey};
+use sampler::SamplerConfig;
+use shell::{
+    route_snapshot_from_sampler, RestoredQueueItem, RewindReport, RouteSnapshot, SessionHandle,
+    SessionWiring, TurnKey,
+};
 use skills::SkillInfo;
 use tokio::sync::oneshot;
 
@@ -37,6 +41,57 @@ pub(crate) enum AfterCancel {
     None,
     Exit(i32),
     Delete,
+}
+
+/// Process startup route, plus the live route `/new` and `/clear` read at call time.
+#[derive(Clone)]
+pub(crate) struct RouteMemory {
+    pub startup: RouteSnapshot,
+    pub live: Arc<Mutex<RouteSnapshot>>,
+}
+
+impl RouteMemory {
+    pub(crate) fn from_wiring(wiring: &SessionWiring, sampler: &SamplerConfig) -> Self {
+        if let Some(startup) = wiring.startup_route.clone() {
+            if let Some(live) = wiring.live_route.clone() {
+                return Self { startup, live };
+            }
+        }
+        let startup = match wiring.startup_route.clone() {
+            Some(startup) => startup,
+            None => route_snapshot_from_sampler(sampler),
+        };
+        let live = match wiring.live_route.clone() {
+            Some(live) => live,
+            None => Arc::new(Mutex::new(startup.clone())),
+        };
+        Self { startup, live }
+    }
+
+    /// Fill missing slots on `wiring` from `sampler` without replacing a slot already set.
+    pub(crate) fn install(wiring: &mut SessionWiring, sampler: &SamplerConfig) -> Self {
+        let memory = Self::from_wiring(wiring, sampler);
+        if wiring.startup_route.is_none() {
+            wiring.startup_route = Some(memory.startup.clone());
+        }
+        if wiring.live_route.is_none() {
+            wiring.live_route = Some(memory.live.clone());
+        }
+        if wiring.active_route.is_none() {
+            wiring.active_route = Some(memory.for_call(false));
+        }
+        memory
+    }
+
+    pub(crate) fn for_call(&self, resume: bool) -> RouteSnapshot {
+        if resume {
+            return self.startup.clone();
+        }
+        self.live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 pub(crate) struct SessionRuntime {
@@ -72,4 +127,5 @@ pub(crate) struct SessionRuntime {
     pub theme: ThemePreference,
     pub run_edit: RunEditCards,
     pub live_auto_compact_threshold: Arc<AtomicU8>,
+    pub route_memory: RouteMemory,
 }

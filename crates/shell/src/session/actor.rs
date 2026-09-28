@@ -15,6 +15,10 @@ use super::commands::{
 };
 use super::compact::{compact_chat, CompactFailKind, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
+use super::route_bind::{
+    bind_recorded_route, last_route, memory_from_parts, publish_live, thinking_for_snapshot,
+    RouteBind, RouteMemoryState,
+};
 use super::steer::await_inject_pause;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
@@ -1452,6 +1456,7 @@ impl SessionActor {
             self.finish_failed_switch(previous, respond_to).await;
             return;
         }
+        publish_live(&self.turn_ctx.live_route, &snapshot, thinking);
         self.turn_ctx.thinking_map = snapshot.thinking_map;
         self.turn_ctx.reasoning = snapshot.reasoning;
         self.turn_ctx.accepts_images = accepts_images;
@@ -1503,6 +1508,11 @@ impl SessionActor {
             return;
         }
         self.store_thinking(Some(level));
+        if let Some(slot) = &self.turn_ctx.live_route {
+            slot.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .startup_thinking = Some(level);
+        }
         let _ = respond_to.send(Ok(()));
     }
 
@@ -1634,11 +1644,60 @@ impl SessionActor {
         }
     }
 
+    fn current_route_memory(&self) -> RouteMemoryState {
+        memory_from_parts(
+            self.turn_ctx.route_name.clone(),
+            self.turn_ctx.provider_scope.clone(),
+            self.turn_ctx.accepts_images,
+            self.turn_ctx.reasoning,
+            self.stored_thinking(),
+            self.turn_ctx.thinking_map.clone(),
+        )
+    }
+
+    fn apply_route_bind(&mut self, bind: RouteBind) {
+        self.turn_ctx.route_name = bind.state.route_name;
+        self.turn_ctx.provider_scope = bind.state.provider_scope;
+        self.turn_ctx.accepts_images = bind.state.accepts_images;
+        self.turn_ctx.reasoning = bind.state.reasoning;
+        self.turn_ctx.thinking_map = bind.state.thinking_map;
+        self.store_thinking(bind.state.thinking);
+        self.turn_ctx.sampling_blocked = bind.sampling_blocked;
+        if let Some(snapshot) = bind.publish {
+            publish_live(
+                &self.turn_ctx.live_route,
+                &snapshot,
+                snapshot.startup_thinking,
+            );
+        }
+        for text in bind.notices {
+            let _ = self.turn_ctx.events.send(SessionEvent::Notice { text });
+        }
+    }
+
     async fn poll_rewind(&mut self, target: Option<u64>) -> (bool, RewindReport) {
         let ctx = self.turn_ctx.clone();
+        let current = self.current_route_memory();
         let work = async move {
             await_rewind_test_hold(&ctx).await;
-            run_rewind(&ctx, target).await
+            let report = run_rewind(&ctx, target).await;
+            let bind = if report.message == "rewound" {
+                let recorded = match ctx.chat.items().await {
+                    Ok(items) => last_route(&items),
+                    Err(_) => None,
+                };
+                Some(bind_recorded_route(
+                    &ctx.sampler,
+                    &ctx.routes,
+                    ctx.startup_route.as_ref(),
+                    recorded.as_ref(),
+                    ctx.default_thinking_level,
+                    current,
+                ))
+            } else {
+                None
+            };
+            (report, bind)
         };
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();
@@ -1646,9 +1705,9 @@ impl SessionActor {
         let mut shutting_down = false;
         let mut delete_reply = None;
 
-        let report = loop {
+        let (report, bind) = loop {
             tokio::select! {
-                report = &mut work => break report,
+                finished = &mut work => break finished,
                 cmd = self.mailbox.recv(), if !shutting_down => match cmd {
                     None | Some(SessionCommand::Shutdown) => {
                         shutting_down = true;
@@ -1810,6 +1869,9 @@ impl SessionActor {
                 },
             }
         };
+        if let Some(bind) = bind {
+            self.apply_route_bind(bind);
+        }
 
         let batch = quiet_cancel_batch.unwrap_or_default();
         for ack in cancel_acks {
@@ -2365,21 +2427,6 @@ impl SessionActor {
             }
         }
     }
-}
-
-fn thinking_for_snapshot(
-    snapshot: &super::RouteSnapshot,
-    default_level: protocol::ThinkingLevel,
-) -> Option<protocol::ThinkingLevel> {
-    if !snapshot.reasoning {
-        return None;
-    }
-    let requested = match snapshot.startup_thinking {
-        Some(level) => level,
-        None => default_level,
-    };
-    let available: Vec<protocol::ThinkingLevel> = snapshot.thinking_map.keys().copied().collect();
-    protocol::clamp_thinking_level(requested, &available)
 }
 
 async fn await_rewind_test_hold(ctx: &super::TurnCtx) {

@@ -704,6 +704,73 @@ async fn session_route_base_url_changes_provider_scope() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_rewind_before_second_route_restores_first_model() {
+    let kit = spawn_kit(vec![completed("ok")]).await;
+    kit.handle
+        .replace_routes(
+            vec![
+                route_snapshot(
+                    "alpha",
+                    "alpha-model",
+                    "https://alpha.example/v1",
+                    ApiBackend::ChatCompletions,
+                    111_000,
+                    true,
+                    false,
+                    None,
+                    BTreeMap::new(),
+                ),
+                route_snapshot(
+                    "beta",
+                    "beta-model",
+                    "https://beta.example/v1",
+                    ApiBackend::ChatCompletions,
+                    222_000,
+                    true,
+                    false,
+                    None,
+                    BTreeMap::new(),
+                ),
+            ],
+            ThinkingLevel::Medium,
+        )
+        .await;
+    kit.handle
+        .set_route("alpha".into(), "alpha-model".into())
+        .await
+        .unwrap();
+    let outcome = prompt(&kit.handle, "first", "before switch").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "ok".into()
+        }
+    );
+    kit.handle
+        .set_route("beta".into(), "beta-model".into())
+        .await
+        .unwrap();
+    assert_eq!(kit.sampler.model(), "beta-model");
+
+    let (tx, rx) = oneshot::channel();
+    kit.handle.send(SessionCommand::Rewind {
+        target: None,
+        respond_to: tx,
+    });
+    let report = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("rewind finished")
+        .expect("rewind reply");
+    assert_eq!(report.message, "rewound");
+
+    let routes = route_rows(&kit.handle).await;
+    assert_eq!(routes.len(), 1, "route after the cut must be dropped");
+    assert_eq!(routes[0].provider, "alpha");
+    assert_eq!(routes[0].model, "alpha-model");
+    assert_eq!(kit.sampler.model(), "alpha-model");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_route_set_model_during_rewind_returns_busy() {
     let kit = spawn_kit(vec![completed("ok")]).await;
     kit.handle

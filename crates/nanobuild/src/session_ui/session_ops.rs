@@ -7,10 +7,9 @@ use std::sync::Arc;
 use agent::AgentDefinition;
 use mcp::McpServerInfo;
 use protocol::ConversationItem;
-use sampler::SamplerConfig;
 use shell::{
-    AgentHost, HostError, RestoredQueueItem, RewindReport, SessionCommand, SessionEventReceiver,
-    SessionHandle, SessionWiring,
+    sampler_config_from_route, AgentHost, HostError, RestoredQueueItem, RewindReport,
+    SessionCommand, SessionEventReceiver, SessionHandle, SessionWiring,
 };
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
@@ -21,7 +20,7 @@ use crate::tui::{skill_slash_entries, SystemKind};
 use crate::ui::{OverlayCommand, OverlayKind, PromptQueueView, SessionView};
 
 use super::restore::{apply_planned_restore, plan_restore, RestoreCapture};
-use super::runtime::{AfterCancel, CancelWait};
+use super::runtime::{AfterCancel, CancelWait, RouteMemory};
 use super::UiOperation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -436,7 +435,7 @@ pub(crate) fn bind_view_session_images(view: &mut dyn SessionView, handle: &Sess
 pub(crate) fn host_session_factory(
     cwd: PathBuf,
     definition: AgentDefinition,
-    sampler: SamplerConfig,
+    memory: RouteMemory,
     permission: Arc<InteractivePermission>,
     max_turns: Option<u32>,
     wiring: SessionWiring,
@@ -445,13 +444,19 @@ pub(crate) fn host_session_factory(
     Arc::new(move |resume_path| {
         let cwd = cwd.clone();
         let definition = definition.clone();
-        let sampler = sampler.clone();
+        let memory = memory.clone();
         let permission = permission.clone();
         let wiring = wiring.clone();
         let live = live.clone();
         Box::pin(async move {
-            let mut sampler = sampler;
-            sampler.auto_compact_threshold_percent = live.load(Ordering::SeqCst);
+            let resume = resume_path.is_some();
+            let chosen = memory.for_call(resume);
+            let percent = live.load(Ordering::SeqCst);
+            let sampler = sampler_config_from_route(&chosen, percent)?;
+            let mut wiring = wiring;
+            wiring.startup_route = Some(memory.startup.clone());
+            wiring.live_route = Some(memory.live.clone());
+            wiring.active_route = Some(chosen);
             let handle = AgentHost::new_session_with_max_turns(
                 cwd,
                 definition,

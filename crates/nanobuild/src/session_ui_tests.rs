@@ -432,6 +432,10 @@ fn test_runtime() -> SessionRuntime {
         theme: ThemePreference::Oscura,
         run_edit: RunEditCards::Expanded,
         live_auto_compact_threshold: Arc::new(AtomicU8::new(85)),
+        route_memory: crate::session_ui::RouteMemory::from_wiring(
+            &test_wiring(),
+            &test_sampler_config(),
+        ),
     }
 }
 
@@ -547,7 +551,9 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -565,6 +571,9 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -653,7 +662,9 @@ fn spawn_latched_handle_at(
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -671,6 +682,9 @@ fn spawn_latched_handle_at(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -4076,6 +4090,40 @@ async fn new_on_empty_session_does_not_create_another_file() {
 }
 
 #[tokio::test]
+async fn session_exit_deletes_system_and_route_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = chat::create_session_file(dir.path()).unwrap();
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.append_route(protocol::RouteItem {
+        provider: "openai".into(),
+        model: "gpt-5".into(),
+        thinking: None,
+    })
+    .await
+    .unwrap();
+    drop(chat);
+
+    let handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(path.clone()),
+        None,
+        test_wiring(),
+    )
+    .await
+    .unwrap();
+    handle_exit(&handle, false).await;
+    assert!(
+        !path.exists(),
+        "system plus one route is still an unused session"
+    );
+}
+
+#[tokio::test]
 async fn exit_without_user_turn_deletes_session() {
     let dir = tempfile::tempdir().unwrap();
     let (_, path) = chat::create_session_file(dir.path()).unwrap();
@@ -4216,7 +4264,9 @@ fn spawn_latched_compact_handle(
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -4234,6 +4284,9 @@ fn spawn_latched_compact_handle(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -4511,7 +4564,9 @@ fn spawn_latched_rewind_handle_at(
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -4529,6 +4584,9 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -5296,7 +5354,9 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -5314,6 +5374,9 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -5382,7 +5445,9 @@ fn spawn_latched_counted_handle(
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -5400,6 +5465,9 @@ fn spawn_latched_counted_handle(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -5465,7 +5533,9 @@ fn spawn_gated_delete_handle(
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -5483,6 +5553,9 @@ fn spawn_gated_delete_handle(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -5536,7 +5609,9 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -5554,6 +5629,9 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -5611,7 +5689,9 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -5629,6 +5709,9 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -5994,7 +6077,9 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -6012,6 +6097,9 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -6163,7 +6251,9 @@ fn spawn_hanging_reconnect_handle() -> (
                     held = Some(respond_to);
                 }
                 SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -6181,6 +6271,9 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -6537,7 +6630,9 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -6555,6 +6650,9 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}

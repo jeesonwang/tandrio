@@ -7,13 +7,14 @@ pub use host::{AgentHost, HostError, SessionWiring};
 pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;
 pub use session::{
-    interjection_reminder, merge_pending_transition, session_event_channel, CompactPolicy,
-    ExtensionOperationKind, ExtensionOps, ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute,
-    InjectTestPause, PendingTurnTransition, QueuedKind, QueuedPromptView, RestoredQueueItem,
-    RewindReport, RewindState, RewindTestHold, RouteSnapshot, RunningTurn, SessionCommand,
-    SessionEvent, SessionEventReceiver, SessionEventSender, SessionHandle, SessionOperation,
-    SharedSamplerEvents, SteerLease, SteerPayload, SteerResolveReason, SubmittedOperation,
-    SubmittedSkill, SubscribeError, TurnCtx, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
-    INTERJECTION_NOTE, SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
+    interjection_reminder, merge_pending_transition, route_snapshot_from_sampler,
+    sampler_config_from_route, session_event_channel, CompactPolicy, ExtensionOperationKind,
+    ExtensionOps, ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute, InjectTestPause,
+    PendingTurnTransition, QueuedKind, QueuedPromptView, RestoredQueueItem, RewindReport,
+    RewindState, RewindTestHold, RouteSnapshot, RunningTurn, SessionCommand, SessionEvent,
+    SessionEventReceiver, SessionEventSender, SessionHandle, SessionOperation, SharedSamplerEvents,
+    SteerLease, SteerPayload, SteerResolveReason, SubmittedOperation, SubmittedSkill,
+    SubscribeError, TurnCtx, TurnKey, TurnOutcome, TurnPreparation, TurnRequest, INTERJECTION_NOTE,
+    SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
 };
 pub use skills::{SkillDiagnostic, SkillInfo, SkillsConfig};
