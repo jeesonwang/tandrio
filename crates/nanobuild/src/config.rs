@@ -694,9 +694,9 @@ fn assemble_provider(
     }
     let headers = match resolve_header_maps(&parts.extra_headers, &parts.env_http_headers) {
         Ok(headers) => headers,
-        Err(ConfigError::MissingEnvVar { var, .. }) => {
+        Err(ConfigError::MissingEnvVar { header, var }) => {
             warnings.push(format!(
-                "missing env_http_headers variable {var} for provider {route_name}"
+                "missing env_http_headers variable {var} for header {header} on provider {route_name}"
             ));
             return None;
         }
@@ -1431,13 +1431,17 @@ fn warning_suffix(warnings: &[String], prefix: &str) -> Option<String> {
         .find_map(|warning| warning.strip_prefix(prefix).map(str::to_string))
 }
 
-fn empty_catalog_error(warnings: &[String]) -> ConfigError {
-    if warnings
-        .iter()
-        .any(|warning| warning.contains("missing api key"))
-    {
-        return ConfigError::MissingApiKey;
+fn missing_env_from_warning(warning: &str) -> Option<(String, String)> {
+    let rest = warning.strip_prefix("missing env_http_headers variable ")?;
+    let (var, rest) = rest.split_once(" for header ")?;
+    let (header, _) = rest.split_once(" on provider ")?;
+    if var.is_empty() || header.is_empty() {
+        return None;
     }
+    Some((header.to_string(), var.to_string()))
+}
+
+fn empty_catalog_error(warnings: &[String]) -> ConfigError {
     if let Some(api) = warning_suffix(warnings, "unknown api: ") {
         return ConfigError::BadApi(api);
     }
@@ -1464,13 +1468,16 @@ fn empty_catalog_error(warnings: &[String]) -> ConfigError {
         .iter()
         .find(|warning| warning.starts_with("missing env_http_headers variable "))
     {
-        let rest = warning.trim_start_matches("missing env_http_headers variable ");
-        if let Some((var, provider)) = rest.split_once(" for provider ") {
-            return ConfigError::MissingEnvVar {
-                header: provider.to_string(),
-                var: var.to_string(),
-            };
+        if let Some((header, var)) = missing_env_from_warning(warning) {
+            return ConfigError::MissingEnvVar { header, var };
         }
+        return ConfigError::StartupFailed(warning.clone());
+    }
+    if warnings
+        .iter()
+        .any(|warning| warning.contains("missing api key"))
+    {
+        return ConfigError::MissingApiKey;
     }
     let message = warnings
         .iter()
@@ -1547,6 +1554,50 @@ fn align_legacy_default(
     provider.base_url = legacy.base_url.clone();
     provider.api_key = legacy.api_key.clone();
     Ok(())
+}
+
+/// Rebuild implicit `default` with the endpoint that won. A losing file `api` or
+/// `base_url` may already have dropped it and left a warning.
+fn rebuild_legacy_default(
+    catalog: &mut ProviderCatalog,
+    file: &FileConfig,
+    legacy: &LegacyEndpoint,
+    implicit_model_id: &str,
+) -> Result<(), ConfigError> {
+    let parts = ProviderParts {
+        route_name: "default".to_string(),
+        implicit: true,
+        api: Some(legacy.api.as_str().to_string()),
+        base_url: Some(legacy.base_url.clone()),
+        api_key: file.api_key.clone(),
+        api_key_env: None,
+        auth_scheme: file.auth_scheme.clone(),
+        extra_headers: file.extra_headers.clone(),
+        env_http_headers: file.env_http_headers.clone(),
+        query_params: file.query_params.clone(),
+        model_discovery: file.model_discovery,
+        models_url: file.models_url.clone(),
+        models_inherit_request_config: file.models_inherit_request_config,
+        include_stream_options: file.include_stream_options,
+        models: file.models.clone(),
+    };
+    let mut rebuild_warnings = Vec::new();
+    let built = assemble_provider(
+        parts,
+        implicit_model_id,
+        legacy.api_key.as_deref(),
+        &mut rebuild_warnings,
+    );
+    for warning in rebuild_warnings.iter() {
+        if !catalog.warnings.contains(warning) {
+            catalog.warnings.push(warning.clone());
+        }
+    }
+    if let Some(provider) = built {
+        catalog.providers.insert(0, provider);
+        return Ok(());
+    }
+    Err(empty_catalog_error(&rebuild_warnings))
 }
 
 fn apply_provider_endpoint_overrides(
@@ -1690,6 +1741,13 @@ pub fn load_config_with_dir(
     let applied = if has_providers {
         apply_provider_endpoint_overrides(&mut catalog, &file, cli, env, &implicit_model_id)?
     } else if let Some(legacy) = legacy.as_ref() {
+        let has_default = catalog
+            .providers
+            .iter()
+            .any(|provider| provider.route_name == "default");
+        if !has_default {
+            rebuild_legacy_default(&mut catalog, &file, legacy, &implicit_model_id)?;
+        }
         align_legacy_default(&mut catalog, legacy)?;
         false
     } else {
@@ -4069,6 +4127,81 @@ input = ["text"]
         assert_eq!(
             cfg.endpoint_override_notice,
             Some("endpoint override applies to provider default")
+        );
+    }
+
+    #[test]
+    fn resolve_model_token_winning_override_ignores_invalid_file_endpoint() {
+        let env = EnvSnapshot {
+            api_key: Some("env-key".into()),
+            base_url: Some("https://env.example/v1".into()),
+            ..Default::default()
+        };
+        let cfg = load_config(
+            &settings_cli(),
+            &env,
+            Some("base_url = \"ftp://x\"\napi_key = \"file-key\"\n"),
+        )
+        .unwrap();
+        assert_eq!(cfg.base_url, "https://env.example/v1");
+        assert_eq!(cfg.route_name, "default");
+        assert!(cfg
+            .catalog
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ftp://x")));
+
+        let mut cli = settings_cli();
+        cli.api = Some("messages".to_string());
+        let cfg = load_config(
+            &cli,
+            &EnvSnapshot {
+                api_key: Some("env-key".into()),
+                ..Default::default()
+            },
+            Some("api = \"nope\"\napi_key = \"file-key\"\n"),
+        )
+        .unwrap();
+        assert_eq!(cfg.api, ApiBackend::Messages);
+        assert_eq!(cfg.auth, AuthScheme::XApiKey);
+        assert!(cfg
+            .catalog
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unknown api: nope")));
+    }
+
+    #[test]
+    fn resolve_model_token_empty_catalog_keeps_named_failure() {
+        let err = super::empty_catalog_error(&[
+            "missing api key for provider a".to_string(),
+            "invalid base_url: ftp://x".to_string(),
+        ]);
+        assert_eq!(err, ConfigError::BadBaseUrl("ftp://x".to_string()));
+
+        let err = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "k"
+env_http_headers = { "x-token" = "NANOBUILD_TEST_UNSET_ROUTE_HEADER" }
+
+[[providers.models]]
+id = "m"
+"#,
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::MissingEnvVar {
+                header: "x-token".to_string(),
+                var: "NANOBUILD_TEST_UNSET_ROUTE_HEADER".to_string(),
+            }
         );
     }
 }
