@@ -224,8 +224,14 @@ impl SamplerHandle {
     }
 
     /// Replaces the live endpoint and waits until the actor has applied it.
-    /// `Err` leaves the previous endpoint current.
+    /// `Err` leaves the previous endpoint current. A current-thread runtime
+    /// cannot wait for the ack, so that case fails before the command is sent.
     pub fn update_endpoint(&self, update: EndpointUpdate) -> Result<(), String> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+                return Err("endpoint update requires the multi-thread runtime".to_string());
+            }
+        }
         let (ack_tx, ack_rx) = oneshot::channel();
         self.cmd_tx
             .send(SamplerCommand::UpdateEndpoint {
@@ -246,7 +252,7 @@ impl SamplerHandle {
         model: String,
         context_window: Option<u64>,
         max_completion_tokens: Option<u32>,
-    ) {
+    ) -> Result<(), String> {
         let mut update = lock_endpoint(&self.endpoint).clone();
         update.model = model;
         match context_window {
@@ -269,7 +275,7 @@ impl SamplerHandle {
                 update.max_completion_tokens_overridden = false;
             }
         }
-        let _ = self.update_endpoint(update);
+        self.update_endpoint(update)
     }
 
     /// Subscribes to sampler events and returns a broadcast receiver.

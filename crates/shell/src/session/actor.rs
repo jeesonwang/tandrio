@@ -1336,10 +1336,15 @@ impl SessionActor {
             let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
             return;
         }
-        self.turn_ctx.provider_scope.model = model.clone();
-        self.turn_ctx
-            .sampler
-            .update_model(model, context_window, max_completion_tokens);
+        if let Err(error) =
+            self.turn_ctx
+                .sampler
+                .update_model(model.clone(), context_window, max_completion_tokens)
+        {
+            let _ = respond_to.send(Err(error));
+            return;
+        }
+        self.turn_ctx.provider_scope.model = model;
         self.turn_ctx.compact.clear_sticky();
         let _ = respond_to.send(Ok(()));
     }

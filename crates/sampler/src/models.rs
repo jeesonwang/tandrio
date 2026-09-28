@@ -633,7 +633,9 @@ mod tests {
             .await;
 
         let handle = crate::SamplerHandle::spawn(config(&server));
-        handle.update_model("switched-model".into(), Some(12_345), Some(99));
+        handle
+            .update_model("switched-model".into(), Some(12_345), Some(99))
+            .expect("update model");
 
         tokio::time::timeout(Duration::from_secs(2), async {
             while handle.context_window() != 12_345 {
@@ -672,7 +674,9 @@ mod tests {
         .await
         .expect("model discovery must update the sampler runtime");
 
-        handle.update_model("switched-model".into(), Some(11_111), Some(22));
+        handle
+            .update_model("switched-model".into(), Some(11_111), Some(22))
+            .expect("update model");
         tokio::time::timeout(Duration::from_secs(1), async {
             while handle.context_window() != 11_111 {
                 tokio::task::yield_now().await;
@@ -884,5 +888,53 @@ mod tests {
         let err = handle.update_endpoint(rejected).unwrap_err();
         assert!(!err.contains("not a url"));
         assert_eq!(handle.context_window(), 12_345);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn endpoint_update_on_current_thread_rejects_before_the_endpoint_changes() {
+        let server = MockServer::start().await;
+        let mut initial = config(&server);
+        initial.model_discovery = false;
+        initial.context_window = 12_345;
+        initial.context_window_overridden = true;
+        let handle = crate::SamplerHandle::spawn(initial.clone());
+
+        let mut update = endpoint_for(&initial);
+        update.model = "other-model".into();
+        update.context_window = 99;
+        update.context_window_overridden = true;
+        update.max_completion_tokens = 7;
+        update.max_completion_tokens_overridden = true;
+        update.model_discovery = false;
+        let err = handle.update_endpoint(update).unwrap_err();
+        assert!(
+            err.contains("multi-thread"),
+            "current-thread update must fail before apply, got {err}"
+        );
+        assert_eq!(handle.context_window(), 12_345);
+        assert_eq!(
+            handle.max_completion_tokens(),
+            crate::config::DEFAULT_MAX_COMPLETION_TOKENS
+        );
+
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(handle.context_window(), 12_345);
+        assert_eq!(
+            handle.max_completion_tokens(),
+            crate::config::DEFAULT_MAX_COMPLETION_TOKENS
+        );
+
+        let model_err = handle
+            .update_model("other-model".into(), Some(77), Some(8))
+            .unwrap_err();
+        assert!(model_err.contains("multi-thread"));
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(handle.context_window(), 12_345);
+        assert_eq!(
+            handle.max_completion_tokens(),
+            crate::config::DEFAULT_MAX_COMPLETION_TOKENS
+        );
     }
 }
