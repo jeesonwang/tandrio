@@ -84,6 +84,8 @@ pub struct TurnCtx {
     pub cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     /// Per-session inject pause for tests. Production stays `None`.
     pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
+    /// Whether the active model route accepts image input. Production stays true.
+    pub accepts_images: bool,
 }
 
 pub struct RunningTurn {

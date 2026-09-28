@@ -55,6 +55,7 @@ async fn turn_ctx(
         extensions: shell::ExtensionOps::disabled(),
         cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
         inject_pause: TurnCtx::idle_inject_pause(),
+        accepts_images: true,
     };
     (ctx, chat, rx)
 }

@@ -138,6 +138,7 @@ pub enum SessionEvent {
         before_tokens: u64,
         after_tokens: u64,
     },
+    ImagesOmitted,
     ExtensionOperationUpdated {
         operation_id: String,
         epoch: u64,

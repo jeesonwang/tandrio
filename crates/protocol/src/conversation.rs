@@ -677,6 +677,62 @@ pub fn apply_environment_context(items: &mut Vec<ConversationItem>, environment:
     }
 }
 
+const USER_IMAGE_OMITTED: &str = "(image omitted: model does not support images)";
+const TOOL_IMAGE_OMITTED: &str = "(tool image omitted: model does not support images)";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageFilter {
+    pub items: Vec<ConversationItem>,
+    pub omitted: bool,
+}
+
+/// Capability snapshot for one model request. Does not mutate `items` or write JSONL.
+pub fn filter_images_for_model(items: &[ConversationItem], accepts_images: bool) -> ImageFilter {
+    if accepts_images {
+        return ImageFilter {
+            items: items.to_vec(),
+            omitted: false,
+        };
+    }
+    let mut omitted = false;
+    let mut filtered = Vec::with_capacity(items.len());
+    for item in items {
+        filtered.push(omit_unsupported_images(item, &mut omitted));
+    }
+    ImageFilter {
+        items: filtered,
+        omitted,
+    }
+}
+
+fn omit_unsupported_images(item: &ConversationItem, omitted: &mut bool) -> ConversationItem {
+    match item {
+        ConversationItem::User(user) if !user.images.is_empty() => {
+            *omitted = true;
+            let mut user = user.clone();
+            user.content = append_omission_line(&user.content, USER_IMAGE_OMITTED);
+            user.images.clear();
+            ConversationItem::User(user)
+        }
+        ConversationItem::ToolResult(result) if !result.images.is_empty() => {
+            *omitted = true;
+            let mut result = result.clone();
+            result.content = append_omission_line(&result.content, TOOL_IMAGE_OMITTED);
+            result.images.clear();
+            ConversationItem::ToolResult(result)
+        }
+        other => other.clone(),
+    }
+}
+
+fn append_omission_line(content: &str, line: &str) -> String {
+    if content.is_empty() {
+        line.to_string()
+    } else {
+        format!("{content}\n{line}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

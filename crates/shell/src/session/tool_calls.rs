@@ -1277,6 +1277,7 @@ mod tests {
             extensions: crate::session::ExtensionOps::disabled(),
             cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
             inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            accepts_images: true,
         };
         (ctx, chat)
     }

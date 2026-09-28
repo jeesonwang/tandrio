@@ -431,6 +431,16 @@ pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError)
     TurnOutcome::Error { message }
 }
 
+fn budget_filtered_request(
+    req: &mut protocol::ConversationRequest,
+    accepts_images: bool,
+) -> (sampler::RequestTokenEstimate, bool) {
+    let filtered = protocol::filter_images_for_model(&req.items, accepts_images);
+    let omitted = filtered.omitted;
+    req.items = filtered.items;
+    (estimate_request_token_budget(req), omitted)
+}
+
 fn apply_current_user_attachments(
     items: &mut [ConversationItem],
     prompt_index: u64,
@@ -541,6 +551,7 @@ pub(crate) async fn process_conversation_turn(
         last_before: 0,
         last_after: 0,
     };
+    let mut images_omitted_emitted = false;
     loop {
         match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
             Ok(_) => {}
@@ -577,8 +588,10 @@ pub(crate) async fn process_conversation_turn(
         };
         let mut req = chat_request.request;
         apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
-        let token_estimate = estimate_request_token_budget(&req);
-        let estimated_input_tokens = super::compact::compact_occupancy(
+        let (token_estimate, images_omitted) =
+            budget_filtered_request(&mut req, ctx.accepts_images);
+        let estimated_input_tokens = super::compact::compact_decision_tokens(
+            ctx.accepts_images,
             chat_request
                 .ledger
                 .effective_input_tokens(token_estimate.input_tokens()),
@@ -633,6 +646,10 @@ pub(crate) async fn process_conversation_turn(
         let _current = CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
+        }
+        if images_omitted && !images_omitted_emitted {
+            let _ = ctx.events.send(SessionEvent::ImagesOmitted);
+            images_omitted_emitted = true;
         }
         ctx.sampler
             .submit_with_token_estimate(request_id.clone(), req, token_estimate);
@@ -714,20 +731,23 @@ pub(crate) async fn process_conversation_turn(
             };
             let mut req = chat_request.request;
             apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
-            let token_estimate = estimate_request_token_budget(&req);
-            let occupancy = super::compact::compact_occupancy(
-                chat_request
-                    .ledger
-                    .effective_input_tokens(token_estimate.input_tokens()),
-                token_estimate,
-            );
-            let has_compaction_continuation = request_has_compaction_continuation(&req.items);
+            let (token_estimate, _images_omitted) =
+                budget_filtered_request(&mut req, ctx.accepts_images);
             let ledger_effective = chat_request
                 .ledger
                 .effective_input_tokens(token_estimate.input_tokens());
-            if ledger_effective > window
-                && turn.allow(CompactTrigger::Hard, ctx.compact.load(), occupancy)
-            {
+            let occupancy = super::compact::compact_decision_tokens(
+                ctx.accepts_images,
+                ledger_effective,
+                token_estimate,
+            );
+            let has_compaction_continuation = request_has_compaction_continuation(&req.items);
+            let over_window = if ctx.accepts_images {
+                ledger_effective > window
+            } else {
+                occupancy > window
+            };
+            if over_window && turn.allow(CompactTrigger::Hard, ctx.compact.load(), occupancy) {
                 match try_hard_compact(
                     &ctx,
                     &cancel,

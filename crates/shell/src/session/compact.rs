@@ -139,8 +139,13 @@ async fn estimated_context_tokens(
             extension_context.to_string(),
         )
         .await?;
-    let estimate = estimate_request_token_budget(&chat_request.request);
-    Ok(compact_occupancy(
+    let filtered =
+        protocol::filter_images_for_model(&chat_request.request.items, ctx.accepts_images);
+    let mut request = chat_request.request;
+    request.items = filtered.items;
+    let estimate = estimate_request_token_budget(&request);
+    Ok(compact_decision_tokens(
+        ctx.accepts_images,
         chat_request
             .ledger
             .effective_input_tokens(estimate.input_tokens()),
@@ -153,10 +158,13 @@ fn estimate_candidate_request_tokens(
     tools: &tools::ToolSnapshot,
     extension_context: &str,
     provider_scope: &ProviderScope,
+    accepts_images: bool,
 ) -> u64 {
     let mut items = items.to_vec();
     chat::attach_extension_context(&mut items, extension_context);
-    let request = ConversationRequest::new(provider_scope.clone(), items, tools.definitions());
+    let filtered = protocol::filter_images_for_model(&items, accepts_images);
+    let request =
+        ConversationRequest::new(provider_scope.clone(), filtered.items, tools.definitions());
     estimate_request_token_budget(&request).input_tokens()
 }
 
@@ -246,7 +254,11 @@ async fn compact_full_replace(
     }
     let context_window = ctx.sampler.context_window();
     let (quiet_events, _quiet_rx) = session_event_channel();
-    let history = prepare_compact_history(items.clone());
+    let summary_history = protocol::filter_images_for_model(
+        &prepare_compact_history(items.clone()),
+        ctx.accepts_images,
+    )
+    .items;
     let prompt = ConversationItem::user(build_summarizer_prompt(focus));
     let tool_defs = tools.definitions();
     let tool_tokens = estimate_compaction_tool_tokens(&ctx.provider_scope, &tool_defs);
@@ -259,8 +271,13 @@ async fn compact_full_replace(
         if cancel.is_cancelled() {
             return Ok(CompactOutcome::Cancelled);
         }
-        let request_items =
-            compact_stage_items(current, &history, &prompt, context_window, tool_tokens);
+        let request_items = compact_stage_items(
+            current,
+            &summary_history,
+            &prompt,
+            context_window,
+            tool_tokens,
+        );
         let mut request =
             compact_summarizer_request(&ctx.provider_scope, request_items, tool_defs.clone());
         if let Some(path) = ctx.chat.persistent_path() {
@@ -390,23 +407,38 @@ async fn compact_full_replace(
     };
     ctx.chat.capture_rewind_history(&items).await?;
     let mut fitted = new_items;
-    let assembled_request_tokens =
-        estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope);
+    let assembled_request_tokens = estimate_candidate_request_tokens(
+        &fitted,
+        tools,
+        extension_context,
+        &ctx.provider_scope,
+        ctx.accepts_images,
+    );
     if assembled_request_tokens > context_window {
         let item_budget = estimate_items_tokens(&fitted)
             .saturating_sub(assembled_request_tokens.saturating_sub(context_window));
         fitted = fit_skeleton_working_tail(fitted, item_budget);
     }
-    if estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope)
-        > context_window
+    if estimate_candidate_request_tokens(
+        &fitted,
+        tools,
+        extension_context,
+        &ctx.provider_scope,
+        ctx.accepts_images,
+    ) > context_window
     {
         fitted = drop_extra_compaction_reminders(
             fitted,
             &[AGENTS_MD_COMPACTION_PREFIX, RUNTIME_COMPACTION_PREFIX],
         );
     }
-    let request_tokens =
-        estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope);
+    let request_tokens = estimate_candidate_request_tokens(
+        &fitted,
+        tools,
+        extension_context,
+        &ctx.provider_scope,
+        ctx.accepts_images,
+    );
     ctx.chat.replace_items(fitted.clone()).await?;
     let compacted_items = ctx.chat.items().await?;
     ctx.chat.reseed_after_compaction(&compacted_items).await?;
@@ -617,6 +649,22 @@ pub(crate) fn compact_occupancy(
         .max(request.conservative_input_tokens())
 }
 
+/// Auto-compact occupancy for one sampling attempt.
+/// Text-only routes ignore ledger totals, which can still contain image tokens.
+pub(crate) fn compact_decision_tokens(
+    accepts_images: bool,
+    ledger_effective: u64,
+    request: sampler::RequestTokenEstimate,
+) -> u64 {
+    if accepts_images {
+        compact_occupancy(ledger_effective, request)
+    } else {
+        request
+            .input_tokens()
+            .max(request.conservative_input_tokens())
+    }
+}
+
 pub(crate) fn should_auto_compact(
     estimated_input_tokens: u64,
     context_window: u64,
@@ -775,6 +823,58 @@ mod tests {
     fn compact_occupancy_takes_max_of_ledger_and_conservative() {
         let request = sampler::RequestTokenEstimate::from_raw_for_test(8, 12);
         assert_eq!(compact_occupancy(10, request), 12);
+    }
+
+    #[test]
+    fn text_only_route_ignores_image_tokens_for_compact() {
+        let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "text-only");
+        let mut items = vec![ConversationItem::user("hello")];
+        match &mut items[0] {
+            ConversationItem::User(user) => {
+                user.images.push(protocol::ImageRef::path("/tmp/a.png"));
+                user.images.push(protocol::ImageRef::path("/tmp/b.png"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let unfiltered_request =
+            protocol::ConversationRequest::new(scope.clone(), items.clone(), vec![]);
+        let unfiltered = estimate_request_token_budget(&unfiltered_request);
+        let filtered = protocol::filter_images_for_model(&items, false);
+        assert!(filtered.omitted);
+        let filtered_request = protocol::ConversationRequest::new(scope, filtered.items, vec![]);
+        let filtered_estimate = estimate_request_token_budget(&filtered_request);
+
+        let ledger = chat::TokenLedger {
+            authoritative_total: Some(unfiltered.input_tokens()),
+            ..chat::TokenLedger::default()
+        };
+        let ledger_effective = ledger.effective_input_tokens(filtered_estimate.input_tokens());
+        assert!(
+            ledger_effective >= unfiltered.input_tokens(),
+            "authoritative total must still include the image tokens"
+        );
+
+        let image_route = compact_decision_tokens(true, ledger_effective, unfiltered);
+        let text_route = compact_decision_tokens(false, ledger_effective, filtered_estimate);
+        let window = unfiltered.input_tokens().max(1);
+        let threshold_percent = 80;
+        assert!(
+            should_auto_compact(image_route, window, threshold_percent),
+            "unfiltered total {image_route} must cross window {window}"
+        );
+        assert!(
+            should_auto_compact(
+                compact_occupancy(ledger_effective, filtered_estimate),
+                window,
+                threshold_percent
+            ),
+            "ledger max of the filtered estimate must still cross"
+        );
+        assert!(
+            !should_auto_compact(text_route, window, threshold_percent),
+            "text-only route {text_route} must stay under the threshold crossed by {image_route}"
+        );
+        assert!(text_route < ledger_effective);
     }
 
     #[test]

@@ -156,6 +156,7 @@ fn finish_session(
         extensions,
         cmd_tx: mpsc::unbounded_channel().0,
         inject_pause: TurnCtx::idle_inject_pause(),
+        accepts_images: true,
     };
     session::spawn(built.agent, turn_ctx, event_rx)
 }
