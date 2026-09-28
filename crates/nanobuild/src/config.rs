@@ -1994,13 +1994,48 @@ id = "grok-4"
         assert!(!catalog.providers[0].models[0].accepts_images);
     }
 
+    /// Lib tests share one process, so env edits must not overlap.
+    fn provider_catalog_env_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        &LOCK
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn with_provider_catalog_env<T>(key: &'static str, value: &str, body: impl FnOnce() -> T) -> T {
+        let _lock = provider_catalog_env_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = EnvVarGuard::set(key, value);
+        body()
+    }
+
     #[test]
     fn provider_catalog_nanobuild_api_key_is_not_copied_to_named_provider() {
-        let old = std::env::var("NANOBUILD_API_KEY").ok();
-        std::env::set_var("NANOBUILD_API_KEY", "env-secret");
-        let catalog = load_provider_catalog(
-            Some(
-                r#"
+        let catalog = with_provider_catalog_env("NANOBUILD_API_KEY", "env-secret", || {
+            load_provider_catalog(
+                Some(
+                    r#"
 [[providers]]
 id = "xai"
 base_url = "https://api.x.ai/v1"
@@ -2008,14 +2043,11 @@ base_url = "https://api.x.ai/v1"
 [[providers.models]]
 id = "grok-4"
 "#,
-            ),
-            "grok-4",
-        );
-        match old {
-            Some(value) => std::env::set_var("NANOBUILD_API_KEY", value),
-            None => std::env::remove_var("NANOBUILD_API_KEY"),
-        }
-        let catalog = catalog.unwrap();
+                ),
+                "grok-4",
+            )
+            .unwrap()
+        });
         assert!(catalog
             .providers
             .iter()
@@ -2043,14 +2075,9 @@ id = "grok-4"
 
     #[test]
     fn provider_catalog_nanobuild_api_key_fills_implicit_default() {
-        let old = std::env::var("NANOBUILD_API_KEY").ok();
-        std::env::set_var("NANOBUILD_API_KEY", "env-secret");
-        let catalog = load_provider_catalog(None, "grok-4");
-        match old {
-            Some(value) => std::env::set_var("NANOBUILD_API_KEY", value),
-            None => std::env::remove_var("NANOBUILD_API_KEY"),
-        }
-        let catalog = catalog.unwrap();
+        let catalog = with_provider_catalog_env("NANOBUILD_API_KEY", "env-secret", || {
+            load_provider_catalog(None, "grok-4").unwrap()
+        });
         assert_eq!(catalog.providers.len(), 1);
         assert_eq!(catalog.providers[0].route_name, "default");
         assert_eq!(catalog.providers[0].api_key.as_deref(), Some("env-secret"));
@@ -2058,10 +2085,9 @@ id = "grok-4"
 
     #[test]
     fn provider_catalog_inline_api_key_wins_over_env() {
-        let old = std::env::var("NANOBUILD_TEST_PROVIDER_KEY").ok();
-        std::env::set_var("NANOBUILD_TEST_PROVIDER_KEY", "from-env");
-        let catalog = expect_catalog(
-            r#"
+        let catalog = with_provider_catalog_env("NANOBUILD_TEST_PROVIDER_KEY", "from-env", || {
+            expect_catalog(
+                r#"
 [[providers]]
 id = "xai"
 base_url = "https://api.x.ai/v1"
@@ -2071,11 +2097,8 @@ api_key_env = "NANOBUILD_TEST_PROVIDER_KEY"
 [[providers.models]]
 id = "grok-4"
 "#,
-        );
-        match old {
-            Some(value) => std::env::set_var("NANOBUILD_TEST_PROVIDER_KEY", value),
-            None => std::env::remove_var("NANOBUILD_TEST_PROVIDER_KEY"),
-        }
+            )
+        });
         assert_eq!(catalog.providers[0].api_key.as_deref(), Some("inline"));
     }
 
