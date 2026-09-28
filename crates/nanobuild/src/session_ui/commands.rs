@@ -577,6 +577,7 @@ impl SessionRuntime {
                     &self.skills_rx,
                     self.config_path.as_deref(),
                     &mut self.catalog,
+                    &mut self.route_memory,
                     &mut self.status,
                     view,
                 )

@@ -58,13 +58,20 @@ pub(crate) enum AfterCancel {
 pub(crate) struct RouteMemory {
     pub startup: RouteSnapshot,
     pub live: Arc<Mutex<RouteSnapshot>>,
+    /// Snapshots last installed on the session. Status windows come from these.
+    pub routes: Vec<RouteSnapshot>,
 }
 
 impl RouteMemory {
     pub(crate) fn from_wiring(wiring: &SessionWiring, sampler: &SamplerConfig) -> Self {
+        let routes = wiring.routes.clone();
         if let Some(startup) = wiring.startup_route.clone() {
             if let Some(live) = wiring.live_route.clone() {
-                return Self { startup, live };
+                return Self {
+                    startup,
+                    live,
+                    routes,
+                };
             }
         }
         let startup = match wiring.startup_route.clone() {
@@ -75,7 +82,11 @@ impl RouteMemory {
             Some(live) => live,
             None => Arc::new(Mutex::new(startup.clone())),
         };
-        Self { startup, live }
+        Self {
+            startup,
+            live,
+            routes,
+        }
     }
 
     /// Fill missing slots on `wiring` from `sampler` without replacing a slot already set.

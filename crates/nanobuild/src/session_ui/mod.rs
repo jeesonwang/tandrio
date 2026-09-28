@@ -1155,6 +1155,30 @@ mod tests {
         provider_catalog(vec![bare_model(current, current, None, None)])
     }
 
+    fn bare_route_memory() -> RouteMemory {
+        let wiring = SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "grok-4",
+        ));
+        RouteMemory::from_wiring(&wiring, &unused_sampler_config())
+    }
+
+    fn windowed_route(
+        model_id: &str,
+        context_window: u64,
+        max_completion_tokens: u32,
+    ) -> shell::RouteSnapshot {
+        let catalog = provider_catalog(vec![bare_model(model_id, model_id, None, None)]);
+        let provider = &catalog.providers[0];
+        let mut route = crate::route_snapshot_for_model(provider, &provider.models[0]);
+        route.endpoint.context_window = context_window;
+        route.endpoint.max_completion_tokens = max_completion_tokens;
+        route.endpoint.context_window_overridden = true;
+        route.endpoint.max_completion_tokens_overridden = true;
+        route
+    }
+
     fn write_home_config(home: &Path, contents: &str) -> PathBuf {
         let path = crate::config::config_path(home);
         std::fs::create_dir_all(path.parent().expect("config dir")).expect("mkdir");
@@ -1223,6 +1247,7 @@ name = "Grok 3"
         let (handle, _cmd_rx) = dummy_session_handle();
         let mut catalog = fallback_catalog("grok-4");
         let mut status = sample_status("grok-4");
+        let mut memory = bare_route_memory();
         let mut view = ModelProbe::hosted();
         let queue = PromptQueueView::default();
         handle_model_command(
@@ -1234,6 +1259,7 @@ name = "Grok 3"
             &None,
             None,
             &mut catalog,
+            &mut memory,
             &mut status,
             &mut view,
         )
@@ -1251,6 +1277,7 @@ name = "Grok 3"
             bare_model("grok-3", "grok-3", None, None),
         ]);
         let mut status = sample_status("grok-4");
+        let mut memory = bare_route_memory();
         let mut view = ModelProbe::hosted();
         let queue = PromptQueueView {
             unconfirmed: Vec::new(),
@@ -1266,6 +1293,7 @@ name = "Grok 3"
             &None,
             None,
             &mut catalog,
+            &mut memory,
             &mut status,
             &mut view,
         )
@@ -1362,6 +1390,7 @@ name = "Grok 4 last"
             bare_model("grok-3", "Grok 3", Some(128_000), Some(4096)),
         ]);
         let mut status = sample_status("grok-4");
+        let mut memory = bare_route_memory();
         let mut view = ModelProbe::hosted();
         view.overlay = Some(model_overlay_from(&catalog, "default", "grok-4"));
         let queue = PromptQueueView::default();
@@ -1374,6 +1403,7 @@ name = "Grok 4 last"
             &None,
             None,
             &mut catalog,
+            &mut memory,
             &mut status,
             &mut view,
         )
@@ -1384,6 +1414,131 @@ name = "Grok 4 last"
         assert_eq!(view.context_window, Some(128_000));
         assert!(view.overlay.is_none(), "successful switch closes the card");
         assert!(view.toasts.is_empty(), "{:?}", view.toasts);
+    }
+
+    #[tokio::test]
+    async fn status_overlay_windows_follow_applied_route_snapshot() {
+        let (handle, mut cmd_rx) = dummy_session_handle();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let SessionCommand::SetRoute { respond_to, .. } = cmd {
+                    let _ = respond_to.send(Ok(()));
+                }
+            }
+        });
+        let mut catalog = provider_catalog(vec![
+            bare_model("grok-4", "grok-4", Some(50_000), Some(1000)),
+            bare_model("grok-3", "grok-3", Some(40_000), Some(900)),
+        ]);
+        let current = windowed_route("grok-4", 111_000, 2222);
+        let other = windowed_route("grok-3", 77_000, 3333);
+        let mut memory = bare_route_memory();
+        memory.routes = vec![current, other];
+        let mut status = sample_status("grok-4");
+        status.context_window = 1;
+        status.max_completion_tokens = 1;
+        let mut view = ModelProbe::hosted();
+        let queue = PromptQueueView::default();
+        handle_model_command(
+            &handle,
+            Some("grok-4".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            None,
+            &mut catalog,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert_eq!(status.context_window, 111_000);
+        assert_eq!(status.max_completion_tokens, 2222);
+        assert_eq!(view.context_window, Some(111_000));
+        assert_eq!(status.model, "grok-4");
+
+        handle_model_command(
+            &handle,
+            Some("grok-3".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            None,
+            &mut catalog,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert_eq!(status.context_window, 77_000);
+        assert_eq!(status.max_completion_tokens, 3333);
+        assert_eq!(view.context_window, Some(77_000));
+        assert_ne!(status.context_window, 40_000);
+    }
+
+    #[tokio::test]
+    async fn status_overlay_reload_keeps_startup_model_windows() {
+        let home = tempfile::tempdir().unwrap();
+        let path = write_home_config(
+            home.path(),
+            r#"
+api_key = "test-key"
+[[models]]
+id = "grok-4"
+[[models]]
+id = "grok-3"
+"#,
+        );
+        let (handle, mut cmd_rx) = dummy_session_handle();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let SessionCommand::ReplaceRoutes {
+                    routes, respond_to, ..
+                } = cmd
+                {
+                    *captured.lock().expect("routes") = routes;
+                    let _ = respond_to.send(());
+                }
+            }
+        });
+        let mut memory = bare_route_memory();
+        memory.startup = windowed_route("grok-4", 111_000, 2222);
+        let mut catalog = fallback_catalog("grok-4");
+        let mut status = sample_status("grok-4");
+        let mut view = ModelProbe::hosted();
+        let queue = PromptQueueView::default();
+        handle_model_command(
+            &handle,
+            None,
+            &queue,
+            &None,
+            &None,
+            &None,
+            Some(path.as_path()),
+            &mut catalog,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        let routes = seen.lock().expect("routes").clone();
+        let grok4 = routes
+            .iter()
+            .find(|route| route.model_id == "grok-4")
+            .expect("startup model");
+        let grok3 = routes
+            .iter()
+            .find(|route| route.model_id == "grok-3")
+            .expect("other model");
+        assert_eq!(grok4.endpoint.context_window, 111_000);
+        assert_eq!(grok4.endpoint.max_completion_tokens, 2222);
+        assert_ne!(grok3.endpoint.context_window, 111_000);
+        assert_ne!(grok3.endpoint.max_completion_tokens, 2222);
+        assert_eq!(memory.routes.len(), routes.len());
     }
 
     #[tokio::test]
@@ -1410,6 +1565,7 @@ id = "grok-3"
         });
         let mut catalog = fallback_catalog("grok-4");
         let mut status = sample_status("grok-4");
+        let mut memory = bare_route_memory();
         let mut view = ModelProbe::null();
         let queue = PromptQueueView::default();
         handle_model_command(
@@ -1421,6 +1577,7 @@ id = "grok-3"
             &None,
             Some(path.as_path()),
             &mut catalog,
+            &mut memory,
             &mut status,
             &mut view,
         )

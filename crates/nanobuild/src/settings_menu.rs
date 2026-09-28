@@ -143,6 +143,18 @@ pub fn startup_selection(
             });
         }
     }
+    if !implicit {
+        let mut matched_routes = Vec::new();
+        for provider in &catalog.providers {
+            if provider.models.iter().any(|model| model.id == file_model) {
+                matched_routes.push(provider.route_name.as_str());
+            }
+        }
+        if matched_routes.len() == 1 {
+            let selected = model_footer_label(matched_routes[0], file_model, false);
+            return (selected, labels, writes);
+        }
+    }
     let file_label = match file_provider {
         Some(provider) if !implicit && !provider.is_empty() => {
             format!("{provider}/{file_model}")
@@ -243,5 +255,70 @@ mod tests {
     fn settings_startup_choices_keep_unknown_file_model_first() {
         let choices = startup_choices("custom", &["grok-4".into(), "grok-3".into()]);
         assert_eq!(choices, vec!["custom", "grok-4", "grok-3"]);
+    }
+
+    #[test]
+    fn startup_model_unique_bare_id_selects_provider_route() {
+        let catalog = ProviderCatalog {
+            providers: vec![
+                startup_provider("default", "other"),
+                startup_provider("xai", "grok-4"),
+            ],
+            warnings: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+        };
+        let (selected, labels, writes) = startup_selection("grok-4", None, &catalog);
+        assert_eq!(selected, "xai/grok-4");
+        assert!(
+            !labels.iter().any(|label| label == "grok-4"),
+            "unique bare id must not be inserted as a missing row: {labels:?}"
+        );
+        let index = labels
+            .iter()
+            .position(|label| label == "xai/grok-4")
+            .expect("qualified row");
+        assert_eq!(writes[index].provider.as_deref(), Some("xai"));
+        assert_eq!(writes[index].model_id, "grok-4");
+        assert!(!writes[index].clear_provider);
+
+        let ambiguous = ProviderCatalog {
+            providers: vec![
+                startup_provider("xai", "grok-4"),
+                startup_provider("openai", "grok-4"),
+            ],
+            warnings: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+        };
+        let (selected, labels, _) = startup_selection("grok-4", None, &ambiguous);
+        assert_eq!(selected, "grok-4");
+        assert_eq!(labels[0], "grok-4");
+    }
+
+    fn startup_provider(route: &str, model_id: &str) -> crate::config::ProviderDefinition {
+        use crate::config::ModelCapabilities;
+        use protocol::{ApiBackend, AuthScheme};
+        crate::config::ProviderDefinition {
+            route_name: route.to_string(),
+            api: ApiBackend::ChatCompletions,
+            base_url: format!("https://{route}.example/v1"),
+            auth: AuthScheme::Bearer,
+            api_key: Some("k".to_string()),
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            models: vec![ModelCapabilities {
+                id: model_id.to_string(),
+                name: model_id.to_string(),
+                context_window: None,
+                max_completion_tokens: None,
+                accepts_images: true,
+                reasoning: false,
+                startup_thinking: None,
+                thinking_map: std::collections::BTreeMap::new(),
+            }],
+        }
     }
 }

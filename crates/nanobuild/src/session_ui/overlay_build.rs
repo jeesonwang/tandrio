@@ -32,7 +32,7 @@ use crate::ui::{
     SkillsOverlayItem,
 };
 
-use super::runtime::StatusSnapshot;
+use super::runtime::{RouteMemory, StatusSnapshot};
 use super::session_ops::{reject_rewind_message, session_busy};
 
 pub(crate) fn rename_overlay_from(path: &Path, items: &[ConversationItem]) -> String {
@@ -363,6 +363,38 @@ fn thinking_after_switch(
     clamp_thinking_level(requested, &available)
 }
 
+fn preserve_startup_windows(routes: &mut [shell::RouteSnapshot], startup: &shell::RouteSnapshot) {
+    let Some(route) = routes
+        .iter_mut()
+        .find(|route| route.route_name == startup.route_name && route.model_id == startup.model_id)
+    else {
+        return;
+    };
+    route.endpoint.context_window = startup.endpoint.context_window;
+    route.endpoint.max_completion_tokens = startup.endpoint.max_completion_tokens;
+    route.endpoint.context_window_overridden = startup.endpoint.context_window_overridden;
+    route.endpoint.max_completion_tokens_overridden =
+        startup.endpoint.max_completion_tokens_overridden;
+}
+
+fn refresh_status_windows(
+    routes: &[shell::RouteSnapshot],
+    status: &mut StatusSnapshot,
+    route_name: &str,
+    model_id: &str,
+) {
+    let Some(route) = routes
+        .iter()
+        .find(|route| route.route_name == route_name && route.model_id == model_id)
+    else {
+        return;
+    };
+    status.context_window = route.endpoint.context_window;
+    status.max_completion_tokens = route.endpoint.max_completion_tokens;
+    status.base_url = route.endpoint.base_url.clone();
+    status.accepts_images = route.endpoint.accepts_images;
+}
+
 fn catalog_has_model(catalog: &ProviderCatalog, route_name: &str, model_id: &str) -> bool {
     catalog.providers.iter().any(|provider| {
         provider.route_name == route_name
@@ -449,6 +481,7 @@ pub(crate) async fn handle_model_command(
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     config_path: Option<&Path>,
     catalog: &mut ProviderCatalog,
+    memory: &mut RouteMemory,
     status: &mut StatusSnapshot,
     view: &mut dyn SessionView,
 ) {
@@ -456,9 +489,11 @@ pub(crate) async fn handle_model_command(
         None => {
             let reloaded = reload_model_catalog(config_path, &status.model_id, catalog, view);
             if reloaded {
-                let routes = route_snapshots_from_catalog(catalog);
+                let mut routes = route_snapshots_from_catalog(catalog);
+                preserve_startup_windows(&mut routes, &memory.startup);
                 let default_level = catalog.default_thinking_level;
-                handle.replace_routes(routes, default_level).await;
+                handle.replace_routes(routes.clone(), default_level).await;
+                memory.routes = routes;
                 if !catalog_has_model(catalog, &status.route_name, &status.model_id) {
                     model_notice(view, "current model missing");
                 }
@@ -475,7 +510,16 @@ pub(crate) async fn handle_model_command(
         }
         Some(id) => {
             apply_model_id(
-                handle, &id, queue, compact_rx, rewind_rx, skills_rx, catalog, status, view,
+                handle,
+                &id,
+                queue,
+                compact_rx,
+                rewind_rx,
+                skills_rx,
+                catalog,
+                &memory.routes,
+                status,
+                view,
             )
             .await;
         }
@@ -491,6 +535,7 @@ pub(crate) async fn apply_model_id(
     rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     catalog: &ProviderCatalog,
+    routes: &[shell::RouteSnapshot],
     status: &mut StatusSnapshot,
     view: &mut dyn SessionView,
 ) {
@@ -527,12 +572,14 @@ pub(crate) async fn apply_model_id(
             let label_changed = status.model != label;
             if !same {
                 remember_resolved_model(catalog, status, &resolved);
-                view.set_model(&status.model);
-                view.set_context_window(status.context_window);
             } else if label_changed {
                 status.model = label;
+            }
+            refresh_status_windows(routes, status, &resolved.route_name, &resolved.model.id);
+            if !same || label_changed {
                 view.set_model(&status.model);
             }
+            view.set_context_window(status.context_window);
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
             if (!same || label_changed) && !view.hosts_overlays() {
                 view.system(&format!("model {}", status.model), SystemKind::Info);
