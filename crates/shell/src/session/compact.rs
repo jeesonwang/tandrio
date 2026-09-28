@@ -770,6 +770,12 @@ fn truncate_like_priced(
     if priced_before == priced_after {
         return stored;
     }
+    // Filter leaves reasoning and backend calls unchanged, so the fitted copy
+    // already has their truncation. Image users and tool results differ before
+    // the fit and must keep stored ImageRefs instead of the placeholder.
+    if &stored == priced_before {
+        return priced_after.clone();
+    }
     match (&mut stored, priced_before, priced_after) {
         (
             ConversationItem::Assistant(stored_item),
@@ -1227,6 +1233,72 @@ mod tests {
         let image_route = shrink_assembled_history(items.clone(), assembled, window, true);
         let today = fit_skeleton_working_tail(items, inflated_budget);
         assert_eq!(image_route, today);
+    }
+
+    #[test]
+    fn text_only_skeleton_shrink_projects_reasoning_truncation() {
+        let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "text-only");
+        let raw = protocol::ProviderRawItem::new(format!(r#"{{"data":"{}"}}"#, "r".repeat(8_000)))
+            .expect("reasoning raw");
+        let mut user = ConversationItem::user("ask");
+        match &mut user {
+            ConversationItem::User(item) => {
+                item.images.push(protocol::ImageRef::path("/tmp/ask.png"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let reasoning = ConversationItem::Reasoning(protocol::ReasoningItem {
+            scope,
+            text: Some("thought".into()),
+            encrypted: Some("enc".repeat(32)),
+            id: Some("r1".into()),
+            raw: Some(raw),
+        });
+        let items = vec![
+            ConversationItem::system("sys"),
+            user,
+            reasoning,
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}sum")),
+        ];
+        let filtered = protocol::filter_images_for_model(&items, false);
+        assert!(filtered.omitted);
+        let user_idx = 1usize;
+        let cont_idx = 3usize;
+        let protected_filtered: u64 = filtered.items[..=user_idx]
+            .iter()
+            .chain(filtered.items[cont_idx..].iter())
+            .map(|item| estimate_items_tokens(std::slice::from_ref(item)))
+            .sum();
+        let reasoning_tokens = estimate_items_tokens(std::slice::from_ref(&filtered.items[2]));
+        assert!(reasoning_tokens > protected_filtered);
+        let window = protected_filtered + reasoning_tokens / 4;
+        let assembled = estimate_items_tokens(&filtered.items);
+        assert!(assembled > window);
+
+        let shrunk = shrink_assembled_history(items, assembled, window, false);
+        let kept_user = shrunk.iter().find_map(|item| match item {
+            ConversationItem::User(user) => Some(user),
+            _ => None,
+        });
+        let kept_user = kept_user.expect("image user stays in the shrunk tail");
+        assert_eq!(kept_user.images.len(), 1);
+        assert_eq!(kept_user.content, "ask");
+        assert!(!kept_user
+            .content
+            .contains("(image omitted: model does not support images)"));
+        match shrunk
+            .iter()
+            .find(|item| matches!(item, ConversationItem::Reasoning(_)))
+        {
+            Some(ConversationItem::Reasoning(item)) => {
+                assert!(item.raw.is_none(), "truncated reasoning must clear raw");
+                assert!(
+                    item.encrypted.is_none(),
+                    "truncated reasoning must clear encrypted"
+                );
+            }
+            other => panic!("reasoning must stay in the tail, got {other:?}"),
+        }
     }
 
     #[test]
