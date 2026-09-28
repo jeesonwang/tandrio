@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chat::{rewind::CheckpointTaint, ChatError, CONTINUATION_PREFIX};
@@ -82,9 +83,17 @@ async fn try_hard_compact(
     turn: &mut CompactTurnState,
     window: u64,
     has_compaction_continuation: bool,
+    images_omitted_emitted: &AtomicBool,
 ) -> HardCompactAction {
-    match super::compact::compact_chat(ctx, cancel, None, &exec.tools, &exec.extension_context)
-        .await
+    match super::compact::compact_chat(
+        ctx,
+        cancel,
+        None,
+        &exec.tools,
+        &exec.extension_context,
+        images_omitted_emitted,
+    )
+    .await
     {
         Ok(CompactOutcome::Compacted {
             before_tokens,
@@ -551,7 +560,7 @@ pub(crate) async fn process_conversation_turn(
         last_before: 0,
         last_after: 0,
     };
-    let mut images_omitted_emitted = false;
+    let images_omitted_emitted = AtomicBool::new(false);
     loop {
         match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
             Ok(_) => {}
@@ -615,6 +624,7 @@ pub(crate) async fn process_conversation_turn(
                 None,
                 &exec.tools,
                 &exec.extension_context,
+                &images_omitted_emitted,
             )
             .await
             {
@@ -647,9 +657,8 @@ pub(crate) async fn process_conversation_turn(
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
-        if images_omitted && !images_omitted_emitted {
+        if images_omitted && !images_omitted_emitted.swap(true, Ordering::Relaxed) {
             let _ = ctx.events.send(SessionEvent::ImagesOmitted);
-            images_omitted_emitted = true;
         }
         ctx.sampler
             .submit_with_token_estimate(request_id.clone(), req, token_estimate);
@@ -679,6 +688,7 @@ pub(crate) async fn process_conversation_turn(
                         &mut turn,
                         window,
                         has_compaction_continuation,
+                        &images_omitted_emitted,
                     )
                     .await
                     {
@@ -755,6 +765,7 @@ pub(crate) async fn process_conversation_turn(
                     &mut turn,
                     window,
                     has_compaction_continuation,
+                    &images_omitted_emitted,
                 )
                 .await
                 {

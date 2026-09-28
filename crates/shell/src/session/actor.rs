@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use agent::Agent;
@@ -1479,12 +1480,14 @@ impl SessionActor {
         let cancel = CancellationToken::new();
         let ctx = self.turn_ctx.clone();
         let snapshot = ctx.extensions.turn_snapshot(&ctx.bridge);
+        let images_omitted_emitted = AtomicBool::new(false);
         let work = compact_chat(
             &ctx,
             &cancel,
             focus.as_deref(),
             &snapshot.tools,
             &snapshot.extension_context,
+            &images_omitted_emitted,
         );
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();
