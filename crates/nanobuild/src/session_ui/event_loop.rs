@@ -11,12 +11,11 @@ use shell::{SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring};
 use tokio::sync::mpsc;
 
 use crate::config::{
-    catalog_is_implicit_only, read_startup_model, FollowUpBehavior, ProviderCatalog, RunEditCards,
-    ThemePreference,
+    read_startup_model, FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
+use crate::tui::ToastKind;
 use crate::tui::{git_branch, skill_slash_entries, NullView, SessionView, SystemKind};
-use crate::tui::{model_footer_label, ToastKind};
 use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
 
 use super::commands::send_prompt;
@@ -34,36 +33,10 @@ use super::session_ops::{
 };
 use super::TerminalEvents;
 
-fn apply_live_route(rt: &mut SessionRuntime) {
-    let live = rt
-        .route_memory
-        .live
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    if live.model_id.is_empty() {
-        return;
-    }
-    let unnamed = live.route_name.is_empty();
-    rt.status.route_name = if unnamed {
-        "default".to_string()
-    } else {
-        live.route_name.clone()
-    };
-    rt.status.model_id = live.model_id.clone();
-    let implicit = catalog_is_implicit_only(&rt.catalog) || unnamed;
-    rt.status.model = model_footer_label(&rt.status.route_name, &rt.status.model_id, implicit);
-    rt.status.reasoning = live.reasoning;
-    rt.status.thinking = live.startup_thinking;
-    rt.status.thinking_map = live.thinking_map;
-    rt.status.accepts_images = live.endpoint.accepts_images;
-    rt.status.max_completion_tokens = live.endpoint.max_completion_tokens;
-    if live.endpoint.context_window > 0 {
-        rt.status.context_window = live.endpoint.context_window;
-    }
-    if !live.endpoint.base_url.is_empty() {
-        rt.status.base_url = live.endpoint.base_url;
-    }
+fn refresh_route_chrome(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
+    rt.sync_status_from_live();
+    view.set_model(&rt.status.model);
+    view.set_context_window(rt.status.context_window);
 }
 
 fn clear_unconfirmed_on_ack(queue: &mut PromptQueueView, view: &mut dyn SessionView, clear: bool) {
@@ -272,7 +245,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         live_auto_compact_threshold,
         route_memory,
     };
-    apply_live_route(&mut rt);
+    rt.sync_status_from_live();
     // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
     let mut ticks = tokio::time::interval(view.frame_interval());
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -587,6 +560,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
                             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
                             view.replace_items(&rt.handle.items().await.unwrap_or_default());
+                            refresh_route_chrome(&mut rt, view);
                             if let Some(prompt) = report.prompt_text.as_deref() {
                                 view.set_input(prompt);
                             }
@@ -656,6 +630,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         rt.echoed.clear();
                         rt.running_key = None;
                         rt.status.used_tokens = None;
+                        refresh_route_chrome(&mut rt, view);
                     }
                     Err(err) => {
                         view.system(&err, SystemKind::Error);

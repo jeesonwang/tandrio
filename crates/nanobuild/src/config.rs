@@ -495,23 +495,145 @@ fn load_provider_catalog_with_key(
     implicit_model_id: &str,
     implicit_env_key: Option<String>,
 ) -> Result<ProviderCatalog, ConfigError> {
-    let (file, synthesize_default) = match file_text {
-        None => (CatalogFile::default(), true),
+    let (file, synthesize_default, mut parse_warnings) = match file_text {
+        None => (CatalogFile::default(), true, Vec::new()),
         Some(text) => {
             let doc: toml_edit::DocumentMut = text.parse().map_err(|_| ConfigError::InvalidToml)?;
-            let file: CatalogFile = toml::from_str(text).map_err(|_| ConfigError::InvalidToml)?;
+            let synthesize_default = doc.get("providers").is_none() || has_connection_key(&doc);
+            let (file, warnings) = catalog_file_lenient(text)?;
             // Typed fields reject a bad value. Startup still does not copy them onto models.
             let _typed = (file.context_window, file.max_completion_tokens);
-            let synthesize_default = doc.get("providers").is_none() || has_connection_key(&doc);
-            (file, synthesize_default)
+            (file, synthesize_default, warnings)
         }
     };
-    Ok(assemble_catalog(
+    let mut catalog = assemble_catalog(
         file,
         synthesize_default,
         implicit_model_id,
         implicit_env_key.as_deref(),
-    ))
+    );
+    catalog.warnings.append(&mut parse_warnings);
+    Ok(catalog)
+}
+
+/// Syntax errors fail the file. A bad typed field drops that provider or model.
+fn catalog_file_lenient(text: &str) -> Result<(CatalogFile, Vec<String>), ConfigError> {
+    let mut warnings = Vec::new();
+    let root: toml::Value = toml::from_str(text).map_err(|_| ConfigError::InvalidToml)?;
+    let mut table = match root {
+        toml::Value::Table(table) => table,
+        _ => return Err(ConfigError::InvalidToml),
+    };
+    let providers = table.remove("providers");
+    let models = table.remove("models");
+    strip_bad_number(&mut table, "context_window", &mut warnings);
+    strip_bad_number(&mut table, "max_completion_tokens", &mut warnings);
+    strip_bad_number(&mut table, "auto_compact_threshold_percent", &mut warnings);
+    let mut file = CatalogFile::deserialize(toml::Value::Table(table))
+        .map_err(|_| ConfigError::InvalidToml)?;
+    file.models = model_entries(models, "", &mut warnings);
+    file.providers = provider_entries(providers, &mut warnings);
+    Ok((file, warnings))
+}
+
+fn strip_bad_number(
+    table: &mut toml::map::Map<String, toml::Value>,
+    key: &str,
+    warnings: &mut Vec<String>,
+) {
+    let Some(value) = table.get(key) else {
+        return;
+    };
+    let fits = match value.as_integer() {
+        Some(number) if number >= 0 => {
+            if key == "auto_compact_threshold_percent" {
+                u8::try_from(number).is_ok()
+            } else if key == "max_completion_tokens" {
+                u32::try_from(number).is_ok()
+            } else {
+                u64::try_from(number).is_ok()
+            }
+        }
+        _ => false,
+    };
+    if !fits {
+        table.remove(key);
+        warnings.push(format!("invalid {key}"));
+    }
+}
+
+fn provider_entries(value: Option<toml::Value>, warnings: &mut Vec<String>) -> Vec<ProviderFile> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let toml::Value::Array(entries) = value else {
+        warnings.push("invalid provider".to_string());
+        return Vec::new();
+    };
+    let mut providers = Vec::new();
+    for entry in entries {
+        let toml::Value::Table(mut table) = entry else {
+            warnings.push("invalid provider".to_string());
+            continue;
+        };
+        let models = table.remove("models");
+        let id = table
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut provider = match ProviderFile::deserialize(toml::Value::Table(table)) {
+            Ok(provider) => provider,
+            Err(_) => {
+                warnings.push(if id.is_empty() {
+                    "invalid provider".to_string()
+                } else {
+                    format!("invalid provider: {id}")
+                });
+                continue;
+            }
+        };
+        provider.models = model_entries(models, &provider.id, warnings);
+        providers.push(provider);
+    }
+    providers
+}
+
+fn model_entries(
+    value: Option<toml::Value>,
+    provider_id: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<ModelFileEntry> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let toml::Value::Array(entries) = value else {
+        warnings.push(invalid_model_warning(provider_id, ""));
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    for entry in entries {
+        let id = entry
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        match ModelFileEntry::deserialize(entry) {
+            Ok(model) => models.push(model),
+            Err(_) => warnings.push(invalid_model_warning(provider_id, &id)),
+        }
+    }
+    models
+}
+
+fn invalid_model_warning(provider_id: &str, id: &str) -> String {
+    if id.is_empty() {
+        "invalid model".to_string()
+    } else if provider_id.is_empty() {
+        format!("invalid model: {id}")
+    } else {
+        format!("invalid model: {provider_id}/{id}")
+    }
 }
 
 fn has_connection_key(doc: &toml_edit::DocumentMut) -> bool {
@@ -3009,6 +3131,48 @@ thinking_level_map = { high = "h" }
     fn provider_catalog_invalid_toml_fails_file() {
         let err = load_provider_catalog(Some("[[providers]\n"), "grok-4").unwrap_err();
         assert_eq!(err, ConfigError::InvalidToml);
+    }
+
+    #[test]
+    fn startup_model_string_context_window_drops_that_model() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "bad"
+base_url = "https://bad.example/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "broken"
+context_window = "huge"
+
+[[providers.models]]
+id = "kept"
+
+[[providers]]
+id = "ok"
+base_url = "https://ok.example/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+        );
+        let bad = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "bad")
+            .expect("good model on the bad provider must remain");
+        assert!(bad.models.iter().any(|model| model.id == "kept"));
+        assert!(bad.models.iter().all(|model| model.id != "broken"));
+        assert!(catalog
+            .providers
+            .iter()
+            .any(|provider| provider.route_name == "ok"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "invalid model: bad/broken"));
     }
 
     #[test]

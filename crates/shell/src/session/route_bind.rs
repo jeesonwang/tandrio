@@ -165,6 +165,88 @@ pub(crate) fn publish_live(
     *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = live;
 }
 
+/// Write the route just bound onto the process live slot. A failed ack must not call this.
+pub(crate) fn publish_in_effect(
+    slot: &Option<Arc<Mutex<RouteSnapshot>>>,
+    routes: &[RouteSnapshot],
+    startup: Option<&RouteSnapshot>,
+    state: &RouteMemoryState,
+    mut endpoint: EndpointUpdate,
+) {
+    let Some(slot) = slot else {
+        return;
+    };
+    let model = state.provider_scope.model.clone();
+    endpoint.accepts_images = state.accepts_images;
+    let mut live = routes
+        .iter()
+        .find(|route| route.route_name == state.route_name && route.model_id == model)
+        .cloned()
+        .or_else(|| {
+            startup
+                .filter(|route| route.route_name == state.route_name && route.model_id == model)
+                .cloned()
+        })
+        .unwrap_or_else(|| RouteSnapshot {
+            route_name: state.route_name.clone(),
+            model_id: model.clone(),
+            endpoint: endpoint.clone(),
+            reasoning: state.reasoning,
+            startup_thinking: state.thinking,
+            thinking_map: state.thinking_map.clone(),
+        });
+    live.route_name = state.route_name.clone();
+    live.model_id = model;
+    live.endpoint = endpoint;
+    live.reasoning = state.reasoning;
+    live.startup_thinking = state.thinking;
+    live.thinking_map = state.thinking_map.clone();
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = live;
+}
+
+/// `/effort` keeps the slot's endpoint when the sampler was never moved onto it.
+pub(crate) fn publish_effort_level(
+    slot: &Option<Arc<Mutex<RouteSnapshot>>>,
+    routes: &[RouteSnapshot],
+    startup: Option<&RouteSnapshot>,
+    state: &RouteMemoryState,
+    endpoint: EndpointUpdate,
+    sampler_model: &str,
+) {
+    let Some(live) = slot else {
+        return;
+    };
+    let model = state.provider_scope.model.clone();
+    let aligned = {
+        let mut guard = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.route_name == state.route_name && guard.model_id == model {
+            guard.startup_thinking = state.thinking;
+            guard.reasoning = state.reasoning;
+            guard.thinking_map = state.thinking_map.clone();
+            guard.endpoint.accepts_images = state.accepts_images;
+            if sampler_model == model {
+                guard.endpoint.context_window = endpoint.context_window;
+                guard.endpoint.max_completion_tokens = endpoint.max_completion_tokens;
+                guard.endpoint.accepts_images = endpoint.accepts_images;
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if !aligned {
+        publish_in_effect(slot, routes, startup, state, endpoint);
+    }
+}
+
+pub(crate) fn in_effect_endpoint(sampler: &SamplerHandle, accepts_images: bool) -> EndpointUpdate {
+    let mut endpoint = sampler.current_endpoint();
+    endpoint.context_window = sampler.context_window();
+    endpoint.max_completion_tokens = sampler.max_completion_tokens();
+    endpoint.accepts_images = accepts_images;
+    endpoint
+}
+
 fn bind_startup(
     sampler: &SamplerHandle,
     startup: Option<&RouteSnapshot>,

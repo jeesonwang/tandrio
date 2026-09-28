@@ -703,21 +703,22 @@ async fn session_route_base_url_changes_provider_scope() {
     assert!(disk.contains("\"provider\":\"acme\""));
 }
 
-fn slot_model(slot: &Mutex<RouteSnapshot>) -> String {
+fn slot_snapshot(slot: &Mutex<RouteSnapshot>) -> RouteSnapshot {
     slot.lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .model_id
         .clone()
 }
 
+fn slot_model(slot: &Mutex<RouteSnapshot>) -> String {
+    slot_snapshot(slot).model_id
+}
+
 fn slot_startup_thinking(slot: &Mutex<RouteSnapshot>) -> Option<ThinkingLevel> {
-    slot.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .startup_thinking
+    slot_snapshot(slot).startup_thinking
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_route_resume_and_rewind_do_not_replace_live_slot() {
+async fn session_route_resume_and_rewind_publish_live_slot() {
     let startup = route_snapshot(
         "startup",
         "startup-model",
@@ -735,10 +736,13 @@ async fn session_route_resume_and_rewind_do_not_replace_live_slot() {
         "https://beta.example/v1",
         ApiBackend::ChatCompletions,
         200_000,
-        true,
         false,
-        None,
-        BTreeMap::new(),
+        true,
+        Some(ThinkingLevel::Low),
+        thinking_map(&[
+            (ThinkingLevel::Low, "low-wire"),
+            (ThinkingLevel::High, "high-wire"),
+        ]),
     );
     let live = Arc::new(Mutex::new(startup.clone()));
     let wiring = SessionWiring::new(ProviderScope::new(
@@ -790,11 +794,12 @@ async fn session_route_resume_and_rewind_do_not_replace_live_slot() {
         .expect("rewind reply");
     assert_eq!(report.message, "rewound");
     assert_eq!(watch.model(), "startup-model");
-    assert_eq!(
-        slot_model(&live),
-        "beta-model",
-        "rewind fallback to startup must not replace the live slot"
-    );
+    let rewound = slot_snapshot(&live);
+    assert_eq!(rewound.model_id, "startup-model");
+    assert_eq!(rewound.route_name, "startup");
+    assert_eq!(rewound.endpoint.context_window, 100_000);
+    assert!(rewound.endpoint.accepts_images);
+    assert_eq!(rewound.startup_thinking, None);
 
     let missing = ChatStateHandle::spawn(cwd.join("missing.jsonl"), "sys".into())
         .await
@@ -820,11 +825,10 @@ async fn session_route_resume_and_rewind_do_not_replace_live_slot() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        slot_model(&live),
-        "beta-model",
-        "resume fallback to startup must not replace the live slot"
-    );
+    let missing_live = slot_snapshot(&live);
+    assert_eq!(missing_live.model_id, "startup-model");
+    assert_eq!(missing_live.endpoint.context_window, 100_000);
+    assert!(missing_live.endpoint.accepts_images);
     resumed.send(SessionCommand::Shutdown);
 
     let catalogued = ChatStateHandle::spawn(cwd.join("catalogued.jsonl"), "sys".into())
@@ -841,27 +845,61 @@ async fn session_route_resume_and_rewind_do_not_replace_live_slot() {
     let catalogued_path = catalogued.path();
     drop(catalogued);
     let resumed_catalog = AgentHost::new_session_with_max_turns(
-        cwd,
+        cwd.clone(),
         AgentDefinition::builtin(),
         crate::sampler_config_from_route(&startup, 85).unwrap(),
         Arc::new(AtomicPermission::deny_by_default()),
         Some(catalogued_path),
         None,
+        wiring.clone(),
+    )
+    .await
+    .unwrap();
+    let catalogued_live = slot_snapshot(&live);
+    assert_eq!(catalogued_live.model_id, "startup-model");
+    assert_eq!(catalogued_live.endpoint.context_window, 100_000);
+    resumed_catalog.send(SessionCommand::Shutdown);
+
+    let recorded_beta = ChatStateHandle::spawn(cwd.join("beta.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    recorded_beta
+        .append_route(RouteItem {
+            provider: "beta".into(),
+            model: "beta-model".into(),
+            thinking: Some(ThinkingLevel::High),
+        })
+        .await
+        .unwrap();
+    let beta_path = recorded_beta.path();
+    drop(recorded_beta);
+    let resumed_beta = AgentHost::new_session_with_max_turns(
+        cwd,
+        AgentDefinition::builtin(),
+        crate::sampler_config_from_route(&startup, 85).unwrap(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(beta_path),
+        None,
         wiring,
     )
     .await
     .unwrap();
+    let beta_live = slot_snapshot(&live);
+    assert_eq!(beta_live.route_name, "beta");
+    assert_eq!(beta_live.model_id, "beta-model");
+    assert_eq!(beta_live.endpoint.context_window, 200_000);
+    assert!(!beta_live.endpoint.accepts_images);
     assert_eq!(
-        slot_model(&live),
-        "beta-model",
-        "resume rebind must not replace the live slot"
+        beta_live.startup_thinking,
+        Some(ThinkingLevel::High),
+        "resume publishes the clamped in-effect level, not the catalog startup thinking"
     );
-    resumed_catalog.send(SessionCommand::Shutdown);
+    resumed_beta.send(SessionCommand::Shutdown);
     handle.send(SessionCommand::Shutdown);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_route_effort_does_not_rewrite_live_startup_thinking() {
+async fn session_route_effort_publishes_live_thinking() {
     let startup = route_snapshot(
         "startup",
         "startup-model",
@@ -900,16 +938,275 @@ async fn session_route_effort_does_not_rewrite_live_startup_thinking() {
         wiring,
     );
     assert_eq!(slot_startup_thinking(&live), Some(ThinkingLevel::Low));
+    let window_before = slot_snapshot(&live).endpoint.context_window;
     handle.set_effort(ThinkingLevel::High).await.unwrap();
-    assert_eq!(
-        slot_startup_thinking(&live),
-        Some(ThinkingLevel::Low),
-        "/effort must not rewrite the live snapshot startup thinking"
-    );
+    let after = slot_snapshot(&live);
+    assert_eq!(after.startup_thinking, Some(ThinkingLevel::High));
+    assert_eq!(after.model_id, "startup-model");
+    assert_eq!(after.route_name, "startup");
+    assert_eq!(after.endpoint.context_window, window_before);
+    assert!(after.endpoint.accepts_images);
     let routes = route_rows(&handle).await;
     assert_eq!(routes.len(), 1);
     assert_eq!(routes[0].thinking, Some(ThinkingLevel::High));
     handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_failed_rewind_bind_does_not_publish_live() {
+    let startup = route_snapshot(
+        "startup",
+        "startup-model",
+        "https://startup.example/v1",
+        ApiBackend::ChatCompletions,
+        100_000,
+        true,
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    let beta = route_snapshot(
+        "beta",
+        "beta-model",
+        "https://beta.example/v1",
+        ApiBackend::ChatCompletions,
+        222_000,
+        false,
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    let live = Arc::new(Mutex::new(startup.clone()));
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "startup-model",
+    ))
+    .with_route_catalog(vec![startup.clone(), beta.clone()], ThinkingLevel::Medium)
+    .with_route_slots(startup.clone(), live.clone())
+    .with_active_route(startup);
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(vec![completed("ok")]);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    let outcome = prompt(&handle, "first", "before switch").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    handle
+        .set_route("beta".into(), "beta-model".into())
+        .await
+        .unwrap();
+    assert_eq!(slot_model(&live), "beta-model");
+    probe.reject_endpoint_updates.store(true, Ordering::SeqCst);
+
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target: None,
+        respond_to: tx,
+    });
+    let report = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("rewind finished")
+        .unwrap();
+    assert_eq!(report.message, "rewound");
+    let kept = slot_snapshot(&live);
+    assert_eq!(kept.model_id, "beta-model");
+    assert_eq!(kept.endpoint.context_window, 222_000);
+    assert!(!kept.endpoint.accepts_images);
+    assert!(
+        route_rows(&handle).await.is_empty(),
+        "a failed ack must not append a compensating route"
+    );
+    let blocked = prompt(&handle, "blocked", "nope").await;
+    assert_eq!(
+        blocked,
+        TurnOutcome::Error {
+            message: "model switch failed".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_effort_align_clears_sampling_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn_with_writer(
+        cwd.join("session.jsonl"),
+        FailOnceAfterBeta {
+            armed: false,
+            tripped: false,
+        },
+        "sys".into(),
+    )
+    .await
+    .unwrap();
+    let (sampler, probe) = scripted_handle(vec![completed("after-effort")]);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "grok-4",
+        )),
+    );
+    handle
+        .replace_routes(
+            vec![
+                route_snapshot(
+                    "alpha",
+                    "alpha-model",
+                    "https://alpha.example/v1",
+                    ApiBackend::ChatCompletions,
+                    111_000,
+                    true,
+                    true,
+                    Some(ThinkingLevel::High),
+                    thinking_map(&[
+                        (ThinkingLevel::High, "high-wire"),
+                        (ThinkingLevel::Low, "low-wire"),
+                    ]),
+                ),
+                route_snapshot(
+                    "beta",
+                    "beta-model",
+                    "https://beta.example/v1",
+                    ApiBackend::ChatCompletions,
+                    222_000,
+                    true,
+                    true,
+                    Some(ThinkingLevel::Low),
+                    thinking_map(&[(ThinkingLevel::Low, "low-wire")]),
+                ),
+            ],
+            ThinkingLevel::Medium,
+        )
+        .await;
+    handle
+        .set_route("alpha".into(), "alpha-model".into())
+        .await
+        .unwrap();
+    probe.reject_endpoint_updates.store(true, Ordering::SeqCst);
+    assert_eq!(
+        handle.set_route("beta".into(), "beta-model".into()).await,
+        Err("route save failed".into())
+    );
+    probe.reject_endpoint_updates.store(false, Ordering::SeqCst);
+
+    handle.set_effort(ThinkingLevel::Low).await.unwrap();
+
+    let outcome = prompt(&handle, "again", "sample").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after-effort".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    let routes = route_rows(&handle).await;
+    assert_eq!(routes.last().unwrap().provider, "alpha");
+    assert_eq!(routes.last().unwrap().model, "alpha-model");
+    assert_eq!(routes.last().unwrap().thinking, Some(ThinkingLevel::Low));
+    let requests = probe.captured_requests();
+    assert_eq!(
+        requests[0].reasoning,
+        ReasoningRequest::Effort("low-wire".into())
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_effort_during_rewind_applies_after_bind() {
+    let kit = spawn_kit(vec![completed("ok"), completed("after")]).await;
+    kit.handle
+        .replace_routes(
+            vec![route_snapshot(
+                "alpha",
+                "alpha-model",
+                "https://alpha.example/v1",
+                ApiBackend::ChatCompletions,
+                111_000,
+                true,
+                true,
+                Some(ThinkingLevel::High),
+                thinking_map(&[
+                    (ThinkingLevel::High, "high-wire"),
+                    (ThinkingLevel::Low, "low-wire"),
+                ]),
+            )],
+            ThinkingLevel::Medium,
+        )
+        .await;
+    kit.handle
+        .set_route("alpha".into(), "alpha-model".into())
+        .await
+        .unwrap();
+    let outcome = prompt(&kit.handle, "first", "before").await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    kit.handle.set_rewind_test_hold(Some(RewindTestHold {
+        started: started.clone(),
+        release: release.clone(),
+    }));
+    let (tx, rx) = oneshot::channel();
+    kit.handle.send(SessionCommand::Rewind {
+        target: None,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("rewind hold");
+    let (effort_tx, effort_rx) = oneshot::channel();
+    kit.handle.send(SessionCommand::SetEffort {
+        level: ThinkingLevel::Low,
+        respond_to: effort_tx,
+    });
+    release.notify_one();
+
+    let report = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("rewind finished")
+        .unwrap();
+    assert_eq!(report.message, "rewound");
+    let effort = timeout(Duration::from_secs(2), effort_rx)
+        .await
+        .expect("effort finished")
+        .unwrap();
+    assert_eq!(effort, Ok(()));
+    let routes = route_rows(&kit.handle).await;
+    let last = routes.last().expect("route after rewind");
+    assert_eq!(last.provider, "alpha");
+    assert_eq!(last.model, "alpha-model");
+    assert_eq!(last.thinking, Some(ThinkingLevel::Low));
+    let outcome = prompt(&kit.handle, "next", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after".into()
+        }
+    );
+    let request = kit.probe.captured_requests().pop().unwrap();
+    assert_eq!(
+        request.reasoning,
+        ReasoningRequest::Effort("low-wire".into())
+    );
+    kit.handle.send(SessionCommand::Shutdown);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

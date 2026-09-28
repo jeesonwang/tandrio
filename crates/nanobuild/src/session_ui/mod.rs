@@ -1243,6 +1243,58 @@ name = "Grok 3"
     }
 
     #[tokio::test]
+    async fn startup_model_reselects_omitted_session_id() {
+        let (handle, mut cmd_rx) = dummy_session_handle();
+        let mut catalog = provider_catalog(vec![bare_model("listed", "listed", None, None)]);
+        let mut status = sample_status("not-listed");
+        let mut memory = bare_route_memory();
+        let mut view = ModelProbe::hosted();
+        view.overlay = Some(("listed".into(), Vec::new()));
+        let queue = PromptQueueView::default();
+        handle_model_command(
+            &handle,
+            Some("not-listed".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            None,
+            &mut catalog,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert!(
+            view.toasts.is_empty(),
+            "current omitted id must not toast unknown: {:?}",
+            view.toasts
+        );
+        assert!(view.overlay.is_none(), "reselect closes the card");
+        assert_eq!(status.model_id, "not-listed");
+        assert!(cmd_rx.try_recv().is_err(), "reselect must not switch");
+
+        view.overlay = Some(("listed".into(), Vec::new()));
+        handle_model_command(
+            &handle,
+            Some("default/not-listed".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            None,
+            &mut catalog,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert!(view.toasts.is_empty(), "{:?}", view.toasts);
+        assert!(view.overlay.is_none());
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn model_unknown_id_toasts_unknown_model() {
         let (handle, _cmd_rx) = dummy_session_handle();
         let mut catalog = fallback_catalog("grok-4");

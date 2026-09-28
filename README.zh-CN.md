@@ -193,7 +193,7 @@ auto_compact_threshold_percent = 85
 
 `--resume` 按 mtime（同毫秒再按文件名）取该目录最新一份**有 User 回合**的文件；`--resume <id>` 按完整 stem 或唯一前缀选会话，空文件也可以。加载时用**当前**渲染的 system prompt 替换历史第一条 `System`（日期、cwd、`AGENTS.md` 可能已变）。无头续最新会话：`nanobuild --resume -p "..."`。会话里 `/resume` 只列出该 cwd 里有 User 回合的会话（标题来自最后一次 `/rename`，否则第一句用户话，副标题是相对 mtime）。可用 ←/→ 展开会话详情。已经堆着的 Untitled 空文件仍留在磁盘上，但不进列表。叠层里打字按标题过滤；`d` 再 `y` 删除选中的列出会话及其 sidecar。启动后若从未发送 User 就 `/resume` 切走或退出，这份空 JSONL 会被删除；在空会话上 `/new`/`/clear` 会复用当前文件，不会再建一份。rewind sidecar（`*.jsonl.rewind_points`）不是会话。
 
-JSONL 会话与 usage meta sidecar 共用 `SCHEMA_VERSION = 2`。legacy v1（无 header）的 load/append 不改写文件；第一次原子 repair / replace / compact / rewind 才升级。未来 schema 版本会拒绝读取且不改写该文件。
+JSONL 会话在第一次写入 route 之前保持 header 1 或 2，然后原子写成 header 3。usage meta sidecar 仍是 schema 2。header 大于 3 会被拒绝，文件保持原样。
 
 Token usage：只有 **Complete** 的 provider 用量才建立权威上下文基线。**Partial** 或 **Missing**（包括全 0 的 Complete）回退本地估算。`/compact` 后仍保留按比例缩放的 Complete 基线（`Some`）；rewind 按剩余 items 重播种并丢掉基线。
 

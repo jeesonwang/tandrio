@@ -13,9 +13,12 @@ use shell::{
 use skills::SkillInfo;
 use tokio::sync::oneshot;
 
-use crate::config::{FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference};
+use crate::config::{
+    catalog_is_implicit_only, FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference,
+};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::settings_menu::StartupWrite;
+use crate::tui::model_footer_label;
 use crate::ui::PromptQueueView;
 
 use super::restore::RestoreCapture;
@@ -151,4 +154,39 @@ pub(crate) struct SessionRuntime {
     pub run_edit: RunEditCards,
     pub live_auto_compact_threshold: Arc<AtomicU8>,
     pub route_memory: RouteMemory,
+}
+
+impl SessionRuntime {
+    pub(crate) fn sync_status_from_live(&mut self) {
+        let live = self
+            .route_memory
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if live.model_id.is_empty() {
+            return;
+        }
+        let unnamed = live.route_name.is_empty();
+        self.status.route_name = if unnamed {
+            "default".to_string()
+        } else {
+            live.route_name.clone()
+        };
+        self.status.model_id = live.model_id.clone();
+        let implicit = catalog_is_implicit_only(&self.catalog) || unnamed;
+        self.status.model =
+            model_footer_label(&self.status.route_name, &self.status.model_id, implicit);
+        self.status.reasoning = live.reasoning;
+        self.status.thinking = live.startup_thinking;
+        self.status.thinking_map = live.thinking_map;
+        self.status.accepts_images = live.endpoint.accepts_images;
+        self.status.max_completion_tokens = live.endpoint.max_completion_tokens;
+        if live.endpoint.context_window > 0 {
+            self.status.context_window = live.endpoint.context_window;
+        }
+        if !live.endpoint.base_url.is_empty() {
+            self.status.base_url = live.endpoint.base_url;
+        }
+    }
 }

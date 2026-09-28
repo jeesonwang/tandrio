@@ -16,8 +16,8 @@ use super::commands::{
 use super::compact::{compact_chat, CompactFailKind, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
 use super::route_bind::{
-    bind_recorded_route, last_route, memory_from_parts, publish_live, thinking_for_snapshot,
-    RouteBind, RouteMemoryState,
+    bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_effort_level,
+    publish_in_effect, publish_live, thinking_for_snapshot, RouteBind, RouteMemoryState,
 };
 use super::steer::await_inject_pause;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
@@ -1508,6 +1508,10 @@ impl SessionActor {
             return;
         }
         self.store_thinking(Some(level));
+        // The new last row names this sampler's provider and model, so the
+        // disk route and the sampler are aligned again.
+        self.turn_ctx.sampling_blocked = false;
+        self.publish_effort_live();
         let _ = respond_to.send(Ok(()));
     }
 
@@ -1658,9 +1662,35 @@ impl SessionActor {
         self.turn_ctx.thinking_map = bind.state.thinking_map;
         self.store_thinking(bind.state.thinking);
         self.turn_ctx.sampling_blocked = bind.sampling_blocked;
+        if !bind.sampling_blocked {
+            self.publish_bound_live();
+        }
         for text in bind.notices {
             let _ = self.turn_ctx.events.send(SessionEvent::Notice { text });
         }
+    }
+
+    fn publish_bound_live(&self) {
+        let state = self.current_route_memory();
+        publish_in_effect(
+            &self.turn_ctx.live_route,
+            &self.turn_ctx.routes,
+            self.turn_ctx.startup_route.as_ref(),
+            &state,
+            in_effect_endpoint(&self.turn_ctx.sampler, state.accepts_images),
+        );
+    }
+
+    fn publish_effort_live(&self) {
+        let state = self.current_route_memory();
+        publish_effort_level(
+            &self.turn_ctx.live_route,
+            &self.turn_ctx.routes,
+            self.turn_ctx.startup_route.as_ref(),
+            &state,
+            in_effect_endpoint(&self.turn_ctx.sampler, state.accepts_images),
+            &self.turn_ctx.sampler.model(),
+        );
     }
 
     async fn poll_rewind(&mut self, target: Option<u64>) -> (bool, RewindReport) {
@@ -1692,6 +1722,7 @@ impl SessionActor {
         let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
         let mut shutting_down = false;
         let mut delete_reply = None;
+        let mut pending_efforts = Vec::new();
 
         let (report, bind) = loop {
             tokio::select! {
@@ -1814,7 +1845,8 @@ impl SessionActor {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                     }
                     Some(SessionCommand::SetEffort { level, respond_to }) => {
-                        self.apply_set_effort(level, respond_to).await;
+                        // Append is rejected while rewind holds the file. Apply after bind.
+                        pending_efforts.push((level, respond_to));
                     }
                     Some(SessionCommand::ReplaceRoutes {
                         routes,
@@ -1859,6 +1891,9 @@ impl SessionActor {
         };
         if let Some(bind) = bind {
             self.apply_route_bind(bind);
+        }
+        for (level, respond_to) in pending_efforts {
+            self.apply_set_effort(level, respond_to).await;
         }
 
         let batch = quiet_cancel_batch.unwrap_or_default();

@@ -55,6 +55,9 @@ pub(crate) enum ChatCommand {
     },
     Replace {
         items: Vec<ConversationItem>,
+        /// Compact installs the last route still on the actor, including ones
+        /// appended while the summary was running.
+        keep_last_route: bool,
         reply: oneshot::Sender<ChatResult<()>>,
     },
     RecordUsage {

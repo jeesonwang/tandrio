@@ -405,7 +405,7 @@ async fn compact_full_replace(
                 &mut new_items,
                 agent::render_current_environment_context(&ctx.cwd),
             );
-            splice_last_route(new_items, &items)
+            new_items
         }
         Err(CompactAssembleError::MissingSystem) => {
             return Ok(CompactOutcome::Failed {
@@ -451,7 +451,9 @@ async fn compact_full_replace(
         &ctx.provider_scope,
         ctx.accepts_images,
     );
-    ctx.chat.replace_items(fitted.clone()).await?;
+    ctx.chat
+        .replace_items_keeping_last_route(fitted.clone())
+        .await?;
     let compacted_items = ctx.chat.items().await?;
     ctx.chat.reseed_after_compaction(&compacted_items).await?;
     ctx.bridge.on_agents_md_compaction();
@@ -608,20 +610,6 @@ fn agents_paths_to_restore(
     } else {
         Vec::new()
     }
-}
-
-fn splice_last_route(
-    mut compacted: Vec<ConversationItem>,
-    original: &[ConversationItem],
-) -> Vec<ConversationItem> {
-    let Some(route) = original.iter().rev().find_map(|item| match item {
-        ConversationItem::Route(_) => Some(item.clone()),
-        _ => None,
-    }) else {
-        return compacted;
-    };
-    compacted.push(route);
-    compacted
 }
 
 fn splice_session_meta(
@@ -1007,6 +995,7 @@ pub(crate) fn is_degenerate_summary(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
@@ -1014,7 +1003,10 @@ mod tests {
 
     use agent::AgentDefinition;
     use chat::{ChatStateHandle, CONTINUATION_PREFIX};
-    use protocol::{ApiBackend, AssistantItem, ConversationResponse, ProviderScope};
+    use protocol::{
+        ApiBackend, AssistantItem, AuthScheme, ConversationItem, ConversationResponse,
+        ProviderScope, ThinkingLevel,
+    };
     use sampler::{
         scripted_handle, scripted_handle_with_limits, SamplingError, SamplingEvent,
         ScriptedResponse,
@@ -1915,6 +1907,129 @@ mod tests {
             jsonl.starts_with("{\"schema_version\":3}\n"),
             "route in the compacted transcript must write header 3: {jsonl}"
         );
+    }
+
+    #[tokio::test]
+    async fn compact_keeps_last_route_appended_by_effort_during_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("valid summary ".repeat(50), vec![]),
+            }],
+        }]);
+        let route = effort_route();
+        let wiring = crate::SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "alpha-model",
+        ))
+        .with_route_catalog(vec![route.clone()], ThinkingLevel::Medium)
+        .with_active_route(route);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            wiring,
+        );
+        chat.push_user_message("hello".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a1".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("summary should be in flight");
+        handle
+            .set_effort(ThinkingLevel::High)
+            .await
+            .expect("effort during compaction");
+        release.notify_one();
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+
+        let items = chat.items().await.unwrap();
+        let routes: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::Route(route) => Some(route),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            routes.len(),
+            1,
+            "in-compaction effort must replace the stale route"
+        );
+        assert_eq!(routes[0].provider, "alpha");
+        assert_eq!(routes[0].model, "alpha-model");
+        assert_eq!(routes[0].thinking, Some(ThinkingLevel::High));
+        let summary_at = items
+            .iter()
+            .position(|item| {
+                matches!(
+                    item,
+                    ConversationItem::SystemReminder(reminder)
+                        if reminder.content.starts_with(CONTINUATION_PREFIX)
+                )
+            })
+            .expect("summary");
+        let route_at = items
+            .iter()
+            .position(|item| matches!(item, ConversationItem::Route(_)))
+            .expect("route");
+        assert!(route_at > summary_at);
+    }
+
+    fn effort_route() -> crate::RouteSnapshot {
+        crate::RouteSnapshot {
+            route_name: "alpha".into(),
+            model_id: "alpha-model".into(),
+            endpoint: sampler::EndpointUpdate {
+                base_url: "https://alpha.example/v1".into(),
+                api_key: None,
+                api_backend: ApiBackend::ChatCompletions,
+                auth_scheme: AuthScheme::None,
+                headers: Vec::new(),
+                query_params: Vec::new(),
+                model: "alpha-model".into(),
+                context_window: 100_000,
+                max_completion_tokens: 1024,
+                context_window_overridden: true,
+                max_completion_tokens_overridden: true,
+                model_discovery: false,
+                models_url: None,
+                models_inherit_request_config: false,
+                include_stream_options: true,
+                accepts_images: true,
+            },
+            reasoning: true,
+            startup_thinking: Some(ThinkingLevel::Low),
+            thinking_map: BTreeMap::from([
+                (ThinkingLevel::Low, "low-wire".to_string()),
+                (ThinkingLevel::High, "high-wire".to_string()),
+            ]),
+        }
     }
 
     #[tokio::test]

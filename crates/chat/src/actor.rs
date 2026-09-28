@@ -47,11 +47,12 @@ impl ChatPersistence {
 
     async fn append(&mut self, item: &ConversationItem) -> ChatResult<()> {
         match self {
-            Self::File { writer, format, .. } => match *format {
-                persist::PersistenceFormat::LegacyV1
-                | persist::PersistenceFormat::SchemaV2
-                | persist::PersistenceFormat::SchemaV3 => persist::write_item(writer, item).await,
-            },
+            Self::File { path, writer, .. } => {
+                if persist::fault::take_short_append(path) {
+                    return short_append(writer, item).await;
+                }
+                persist::write_item(writer, item).await
+            }
             Self::Injected(writer) => persist::write_item(writer.as_mut(), item).await,
         }
     }
@@ -217,7 +218,16 @@ pub(crate) async fn run(
                 let _ = reply.send(result);
                 break;
             }
-            ChatCommand::Replace { items: next, reply } => {
+            ChatCommand::Replace {
+                items: next,
+                keep_last_route,
+                reply,
+            } => {
+                let next = if keep_last_route {
+                    install_last_recorded_route(next, &items)
+                } else {
+                    next
+                };
                 let _ = reply.send(
                     replace(
                         &mut persistence,
@@ -499,8 +509,49 @@ async fn append_route(
             items.push(route);
             Ok(())
         }
-        Err(err) => Err(err),
+        Err(err @ ChatError::OversizedJsonlItem { .. }) => Err(err),
+        Err(err) => {
+            // A short write on an existing v3 file can leave a partial line.
+            // The v1/v2 upgrade rewrites atomically and does not use this path.
+            if matches!(
+                persistence,
+                ChatPersistence::File {
+                    format: persist::PersistenceFormat::SchemaV3,
+                    ..
+                }
+            ) {
+                *failed = Some(err.to_string());
+            }
+            Err(err)
+        }
     }
+}
+
+fn install_last_recorded_route(
+    mut next: Vec<ConversationItem>,
+    current: &[ConversationItem],
+) -> Vec<ConversationItem> {
+    let route = current.iter().rev().find_map(|item| match item {
+        ConversationItem::Route(_) => Some(item.clone()),
+        _ => None,
+    });
+    next.retain(|item| !matches!(item, ConversationItem::Route(_)));
+    if let Some(route) = route {
+        next.push(route);
+    }
+    next
+}
+
+async fn short_append(writer: &mut tokio::fs::File, item: &ConversationItem) -> ChatResult<()> {
+    use tokio::io::AsyncWriteExt;
+    let bytes = serde_json::to_vec(item)?;
+    let n = bytes.len().min(4);
+    if n == 0 {
+        return Err(ChatError::PersistenceFailed("injected short write".into()));
+    }
+    writer.write_all(&bytes[..n]).await?;
+    writer.flush().await?;
+    Err(std::io::Error::other("injected short write").into())
 }
 
 async fn push(

@@ -582,6 +582,7 @@ pub mod fault {
 
     static FAIL_ATOMIC_REPLACE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
     static FAIL_REOPEN_AFTER_REWRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static SHORT_APPEND: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
     pub fn fail_atomic_replace_for(path: PathBuf) {
         fail_atomic_replace_after(path, 0);
@@ -609,6 +610,20 @@ pub mod fault {
             .lock()
             .expect("persist fault")
             .push((path, skip));
+    }
+
+    pub fn fail_short_append_for(path: PathBuf) {
+        SHORT_APPEND.lock().expect("persist fault").push(path);
+    }
+
+    pub fn take_short_append(path: &Path) -> bool {
+        let mut pending = SHORT_APPEND.lock().expect("persist fault");
+        if let Some(index) = pending.iter().position(|candidate| candidate == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn take_fail_atomic_replace(path: &Path) -> bool {
@@ -1263,6 +1278,51 @@ mod tests {
         let item: ConversationItem = serde_json::from_str(extra[0]).unwrap();
         assert_eq!(item, ConversationItem::Route(sample_route(None)));
         assert!(text.contains("extra_ignored"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn route_schema_v3_short_write_latches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let user = user_line("keep");
+        let original = format!("{{\"schema_version\":3}}\n{system}\n{user}\n");
+        std::fs::write(&path, &original).unwrap();
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        fault::fail_short_append_for(path.clone());
+
+        let err = chat.append_route(sample_route(None)).await.unwrap_err();
+        assert!(err.to_string().contains("injected short write"), "{err}");
+        let after_short = std::fs::read(&path).unwrap();
+        assert!(
+            after_short.starts_with(original.as_bytes()),
+            "short write must keep the existing bytes"
+        );
+        assert!(
+            after_short.len() > original.len(),
+            "short write must leave a partial line"
+        );
+        assert_ne!(
+            after_short.last().copied(),
+            Some(b'\n'),
+            "partial line must not be a complete record"
+        );
+
+        let err = chat
+            .append_route(sample_route(Some(protocol::ThinkingLevel::High)))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("chat state persistence failed"),
+            "later appends must stay latched: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            after_short,
+            "a latched append must not glue onto the partial line"
+        );
     }
 
     #[tokio::test]

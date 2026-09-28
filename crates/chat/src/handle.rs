@@ -326,9 +326,30 @@ impl ChatStateHandle {
     }
 
     pub async fn replace_items(&self, items: Vec<ConversationItem>) -> ChatResult<()> {
+        self.replace_items_inner(items, false).await
+    }
+
+    /// Replace the transcript, then append the last route that is already stored.
+    /// Compaction uses this so an `/effort` during the summary is not dropped.
+    pub async fn replace_items_keeping_last_route(
+        &self,
+        items: Vec<ConversationItem>,
+    ) -> ChatResult<()> {
+        self.replace_items_inner(items, true).await
+    }
+
+    async fn replace_items_inner(
+        &self,
+        items: Vec<ConversationItem>,
+        keep_last_route: bool,
+    ) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(ChatCommand::Replace { items, reply })
+            .send(ChatCommand::Replace {
+                items,
+                keep_last_route,
+                reply,
+            })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }

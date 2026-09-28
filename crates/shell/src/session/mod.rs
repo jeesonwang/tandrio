@@ -30,7 +30,8 @@ pub use events::{
 pub use handle::{SessionHandle, SubmittedOperation, SubmittedSkill};
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{
-    bind_recorded_route, last_route, memory_from_parts, thinking_for_snapshot, RouteMemoryState,
+    bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
+    thinking_for_snapshot, RouteMemoryState,
 };
 pub use route_bind::{route_snapshot_from_sampler, sampler_config_from_route};
 pub(crate) use spawn::spawn;
@@ -114,7 +115,7 @@ pub struct TurnCtx {
     pub sampling_blocked: bool,
     /// Process-start route. Rewind falls back here. `None` in sessions that never installed one.
     pub startup_route: Option<RouteSnapshot>,
-    /// Process-wide slot `/new` reads. `set_route` updates it after a confirmed switch.
+    /// Process-wide slot `/new` reads. Confirmed switches, resume, rewind, and `/effort` update it.
     pub live_route: Option<Arc<Mutex<RouteSnapshot>>>,
     pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
 }

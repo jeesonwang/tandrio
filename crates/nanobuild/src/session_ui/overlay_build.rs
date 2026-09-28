@@ -541,6 +541,10 @@ pub(crate) async fn apply_model_id(
 ) {
     let resolved = match resolve_model_token(catalog, id) {
         Ok(resolved) => resolved,
+        Err(ModelTokenError::Unknown { token }) if token_is_current_session(&token, status) => {
+            let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
+            return;
+        }
         Err(ModelTokenError::Unknown { .. }) => {
             model_notice(view, "unknown model");
             return;
@@ -589,6 +593,16 @@ pub(crate) async fn apply_model_id(
     }
 }
 
+fn token_is_current_session(token: &str, status: &StatusSnapshot) -> bool {
+    if token == status.model_id {
+        return true;
+    }
+    if status.route_name.is_empty() || status.model_id.is_empty() {
+        return false;
+    }
+    token == format!("{}/{}", status.route_name, status.model_id)
+}
+
 fn remember_resolved_model(
     catalog: &ProviderCatalog,
     status: &mut StatusSnapshot,
@@ -628,10 +642,10 @@ pub(crate) async fn handle_effort_command(
     level: Option<String>,
     status: &mut StatusSnapshot,
     view: &mut dyn SessionView,
-) {
+) -> bool {
     if !status.reasoning {
         model_notice(view, "does not support reasoning");
-        return;
+        return false;
     }
     let Some(raw) = level else {
         let levels = effort_levels(&status.thinking_map);
@@ -653,19 +667,19 @@ pub(crate) async fn handle_effort_command(
                 view.system(&line, SystemKind::Info);
             }
         }
-        return;
+        return false;
     };
     let Some(parsed) = ThinkingLevel::parse(&raw) else {
         model_notice(view, &unknown_effort_message(&raw, &status.thinking_map));
-        return;
+        return false;
     };
     if !status.thinking_map.contains_key(&parsed) {
         model_notice(view, &unknown_effort_message(&raw, &status.thinking_map));
-        return;
+        return false;
     }
     if status.thinking == Some(parsed) {
         let _ = view.overlay(OverlayCommand::Close(OverlayKind::Effort));
-        return;
+        return false;
     }
     match handle.set_effort(parsed).await {
         Ok(()) => {
@@ -674,11 +688,16 @@ pub(crate) async fn handle_effort_command(
             if !view.hosts_overlays() {
                 view.system(&format!("thinking {}", parsed.as_str()), SystemKind::Info);
             }
+            true
         }
         Err(err) if err == "unknown effort" => {
             model_notice(view, &unknown_effort_message(&raw, &status.thinking_map));
+            false
         }
-        Err(err) => model_notice(view, &err),
+        Err(err) => {
+            model_notice(view, &err);
+            false
+        }
     }
 }
 

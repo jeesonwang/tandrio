@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::extensions::ExtensionRuntime;
 use crate::session::{
-    self, bind_recorded_route, last_route, memory_from_parts, sampler_config_from_route,
-    session_event_channel, thinking_for_snapshot, CompactPolicy, ExtensionOps, RewindState,
-    RouteMemoryState, RouteSnapshot, SessionEvent, SessionHandle, TurnCtx,
+    self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
+    publish_in_effect, sampler_config_from_route, session_event_channel, thinking_for_snapshot,
+    CompactPolicy, ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot, SessionEvent,
+    SessionHandle, TurnCtx,
 };
 use agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use chat::ChatStateHandle;
@@ -316,6 +317,15 @@ impl AgentHost {
             boot.state = bind.state;
             boot.sampling_blocked = bind.sampling_blocked;
             boot.notices = bind.notices;
+            if !bind.sampling_blocked {
+                publish_in_effect(
+                    &wiring.live_route,
+                    &wiring.routes,
+                    wiring.startup_route.as_ref(),
+                    &boot.state,
+                    in_effect_endpoint(&sampler, boot.state.accepts_images),
+                );
+            }
         }
         Ok(finish_session(
             cwd, built, sampler, chat, permission, wiring, max_turns, boot,

@@ -144,6 +144,32 @@ pub fn startup_selection(
         }
     }
     if !implicit {
+        if let Some(provider) = file_provider
+            .map(str::trim)
+            .filter(|provider| !provider.is_empty())
+        {
+            let pair_in_catalog = catalog.providers.iter().any(|candidate| {
+                candidate.route_name == provider
+                    && candidate.models.iter().any(|model| model.id == file_model)
+            });
+            if !pair_in_catalog {
+                let file_label = format!("{provider}/{file_model}");
+                if !labels.iter().any(|label| label == &file_label) {
+                    labels.insert(0, file_label.clone());
+                    writes.insert(
+                        0,
+                        StartupWrite {
+                            model_id: file_model.to_string(),
+                            provider: Some(provider.to_string()),
+                            clear_provider: false,
+                        },
+                    );
+                }
+                return (file_label, labels, writes);
+            }
+            let selected = model_footer_label(provider, file_model, false);
+            return (selected, labels, writes);
+        }
         let mut matched_routes = Vec::new();
         for provider in &catalog.providers {
             if provider.models.iter().any(|model| model.id == file_model) {
@@ -292,6 +318,25 @@ mod tests {
         let (selected, labels, _) = startup_selection("grok-4", None, &ambiguous);
         assert_eq!(selected, "grok-4");
         assert_eq!(labels[0], "grok-4");
+    }
+
+    #[test]
+    fn startup_model_file_provider_missing_pair_stays_ahead_of_unique_bare_id() {
+        let catalog = ProviderCatalog {
+            providers: vec![
+                startup_provider("xai", "other"),
+                startup_provider("openai", "grok-4"),
+            ],
+            warnings: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+        };
+        let (selected, labels, writes) = startup_selection("grok-4", Some("xai"), &catalog);
+        assert_eq!(selected, "xai/grok-4");
+        assert_eq!(labels[0], "xai/grok-4");
+        assert_eq!(writes[0].provider.as_deref(), Some("xai"));
+        assert_eq!(writes[0].model_id, "grok-4");
+        assert!(!writes[0].clear_provider);
+        assert_ne!(selected, "openai/grok-4");
     }
 
     fn startup_provider(route: &str, model_id: &str) -> crate::config::ProviderDefinition {

@@ -584,7 +584,11 @@ impl SessionRuntime {
                 .await;
             }
             ParsedInput::Slash(SlashCommand::Effort { level }) => {
-                handle_effort_command(&self.handle, level, &mut self.status, view).await;
+                if handle_effort_command(&self.handle, level, &mut self.status, view).await {
+                    self.sync_status_from_live();
+                    view.set_model(&self.status.model);
+                    view.set_context_window(self.status.context_window);
+                }
             }
             ParsedInput::Slash(SlashCommand::Rename { title, reset }) => {
                 handle_rename_command(&self.handle, title, reset, view).await;
