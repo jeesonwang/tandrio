@@ -7276,9 +7276,12 @@ fn settings_write_failure_keeps_follow_up() {
 fn settings_catalog_error_inserts_new_model_so_cycle_advances() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, "model = \"custom\"\n\n[[models]]\nid = 1\n").unwrap();
+    std::fs::write(
+        &path,
+        "api_key = \"test-key\"\nmodel = \"custom\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-3\"\n\n[[models]]\nid = 1\n",
+    )
+    .unwrap();
     let mut rt = runtime_at(path.as_path());
-    rt.startup_choices = vec!["grok-4".into(), "grok-3".into()];
     let mut view = RecordingView::new();
     show_settings(&mut rt, &mut view);
     assert_eq!(rt.startup_model, "custom");
