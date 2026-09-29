@@ -274,6 +274,17 @@ fn turn_end_requests_a_branch_refresh_without_painting_a_guess() {
 }
 
 #[test]
+fn in_flight_branch_probe_keeps_the_frame_clock() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(None, Path::new("/tmp"));
+    v.tick(Instant::now());
+    let status = buffer_row(&v, status_footer_row(&v));
+    assert!(!status.contains('⎇'), "{status}");
+    assert!(!v.branch_refresh_requested());
+    assert!(v.needs_frame());
+}
+
+#[test]
 fn assistant_markdown_marks_are_visible() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.apply_event(&SessionEvent::TextDelta {

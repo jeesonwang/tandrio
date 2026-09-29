@@ -883,7 +883,12 @@ fn running_tool_returns_to_waiting_animation_until_turn_ends() {
             final_text: String::new(),
         },
     });
-    v.tick(started + TOOL_ANIMATION_INTERVAL * 3);
+    let settled = started + TOOL_ANIMATION_INTERVAL * 3;
+    v.tick(settled);
+    assert!(v.turn_status.line(settled, 80, None).is_none());
+    assert!(!v.branch_refresh_requested());
+    assert!(v.needs_frame());
+    v.tick(settled + crate::tui::BRANCH_PROBE_TIMEOUT + Duration::from_millis(1));
     assert!(!v.needs_frame());
 }
 

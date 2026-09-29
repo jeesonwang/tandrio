@@ -237,6 +237,10 @@ impl BranchCache {
         self.refresh_requested
     }
 
+    pub(crate) fn probe_in_flight(&self) -> bool {
+        self.inflight.is_some()
+    }
+
     pub(crate) fn poll(&mut self, now: Instant) -> Option<&BranchSegment> {
         if self.probe_timed_out(now) {
             self.abandon_inflight();
@@ -334,7 +338,12 @@ impl BranchCache {
             return true;
         }
         match self.last_start {
-            Some(started) => now.saturating_duration_since(started) >= BRANCH_REFRESH_INTERVAL,
+            // The idle interval is this same period. A wake can land a few
+            // milliseconds before `last_start + period`; still start the probe.
+            Some(started) => {
+                now.saturating_duration_since(started) + Duration::from_millis(50)
+                    >= BRANCH_REFRESH_INTERVAL
+            }
             None => false,
         }
     }

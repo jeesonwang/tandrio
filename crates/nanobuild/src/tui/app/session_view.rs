@@ -315,6 +315,10 @@ impl SessionView for TuiView {
         Duration::from_millis(16)
     }
 
+    fn branch_poll_interval(&self) -> Option<Duration> {
+        Some(crate::tui::BRANCH_REFRESH_INTERVAL)
+    }
+
     fn needs_frame(&self) -> bool {
         self.dirty
             || self.tool_animation_active()
@@ -322,6 +326,8 @@ impl SessionView for TuiView {
             || self.toast.as_ref().is_some_and(|toast| toast.visible)
             || self.copy_in_flight > 0
             || self.paste_in_flight > 0
+            || self.branch_cache.refresh_requested()
+            || self.branch_cache.probe_in_flight()
     }
 
     fn tick(&mut self, now: Instant) {
