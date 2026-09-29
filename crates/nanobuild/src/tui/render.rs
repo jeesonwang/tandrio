@@ -206,43 +206,6 @@ pub fn permission_cycle_kind(bypass: bool, accept_edits: bool) -> ToastKind {
     }
 }
 
-pub fn render_header(
-    branch: Option<&str>,
-    cwd_disp: &str,
-    used: Option<u64>,
-    window: u64,
-    width: usize,
-) -> String {
-    let prefix = match branch {
-        Some(b) => format!("[{b}]  "),
-        None => String::new(),
-    };
-    let tokens = used.map(|n| format!("{} / {}", fmt_tokens(n), fmt_tokens(window)));
-
-    if let Some(tok) = tokens.as_deref() {
-        let tok_w = display_cols(tok);
-        if tok_w >= width {
-            return truncate_middle(tok, width);
-        }
-        let left_budget = width - tok_w - 1;
-        let left = truncate_middle(&format!("{prefix}{cwd_disp}"), left_budget);
-        let left_w = display_cols(&left);
-        let pad = width - left_w - tok_w;
-        let mut line = left;
-        line.push_str(&" ".repeat(pad));
-        line.push_str(tok);
-        return line;
-    }
-
-    let cwd_budget = width.saturating_sub(display_cols(&prefix));
-    let cwd = truncate_middle(cwd_disp, cwd_budget);
-    let mut line = format!("{prefix}{cwd}");
-    if display_cols(&line) > width {
-        line = truncate_middle(&line, width);
-    }
-    line
-}
-
 /// `/model` submit token. Bare id only for a catalog that is implicit `default`.
 pub(crate) fn model_footer_label(route_name: &str, model_id: &str, implicit_only: bool) -> String {
     if implicit_only {
@@ -456,6 +419,7 @@ fn clipped_model(model_id: &str, width: usize) -> Line<'static> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_footer(
     model: &str,
     bypass: bool,
@@ -3017,31 +2981,66 @@ mod tests {
     fn fmt_tokens_and_header_omits_zero_usage() {
         assert_eq!(fmt_tokens(12), "12");
         assert_eq!(fmt_tokens(12_000), "12K");
-        let h = render_header(
-            Some("nanobuild-mvp"),
-            "~/work/ossp/nanobuild",
-            None,
-            256_000,
+        let branch = BranchSegment {
+            name: "nanobuild-mvp".into(),
+            glyphs: String::new(),
+        };
+        let hidden = compose_status_line(
+            &StatusLineInput {
+                model_id: "",
+                provider: "",
+                provider_count: 0,
+                effort: None,
+                used: None,
+                window: 256_000,
+                threshold: 85,
+                cwd: "~/work/ossp/nanobuild",
+                branch: Some(&branch),
+            },
             80,
         );
-        assert!(h.contains("nanobuild-mvp"));
-        assert!(!h.contains("0 /"));
-        let h2 = render_header(None, "~/x", Some(12_000), 256_000, 80);
-        assert!(h2.contains("12K / 256K"));
+        let hidden_text = status_text(&hidden);
+        assert!(hidden_text.contains("nanobuild-mvp"), "{hidden_text}");
+        assert!(!hidden_text.contains("0 /"), "{hidden_text}");
+        let shown = compose_status_line(
+            &StatusLineInput {
+                model_id: "",
+                provider: "",
+                provider_count: 0,
+                effort: None,
+                used: Some(12_000),
+                window: 256_000,
+                threshold: 85,
+                cwd: "~/x",
+                branch: None,
+            },
+            80,
+        );
+        assert!(status_text(&shown).contains("12K / 256K"));
     }
 
     #[test]
     fn header_keeps_context_when_left_side_needs_truncation() {
-        let h = render_header(
-            Some("nanobuild-mvp"),
-            "~/work/ossp/nanobuild/crates/nanobuild/src/tui",
-            Some(12_000),
-            256_000,
+        let cwd = "~/work/ossp/nanobuild/crates/nanobuild/src/tui";
+        let line = compose_status_line(
+            &StatusLineInput {
+                model_id: "",
+                provider: "",
+                provider_count: 0,
+                effort: None,
+                used: Some(12_000),
+                window: 256_000,
+                threshold: 85,
+                cwd,
+                branch: None,
+            },
             32,
         );
-        assert!(h.ends_with("12K / 256K"), "context disappeared: {h:?}");
-        assert!(h.contains('…'), "left side should be truncated: {h:?}");
-        assert_eq!(display_cols(&h), 32);
+        let text = status_text(&line);
+        assert!(text.contains("12K / 256K"), "context disappeared: {text:?}");
+        assert!(text.contains('…'), "cwd should be truncated: {text:?}");
+        assert!(!text.contains(cwd), "{text:?}");
+        assert!(line.width() <= 32, "{line:?}");
     }
 
     #[test]

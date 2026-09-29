@@ -1395,6 +1395,10 @@ fn slash_card_includes_skill_rows_after_builtins() {
 fn wide_layout_leaves_gutter_and_rounded_input() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
+    v.set_branch_segment(Some(BranchSegment {
+        name: "nanobuild-mvp".into(),
+        glyphs: String::new(),
+    }));
     v.echo_user("hello-gutter");
     let _ = v.draw();
 
@@ -1403,7 +1407,8 @@ fn wide_layout_leaves_gutter_and_rounded_input() {
     assert_eq!(v.geometry.transcript_area.x, 2);
     assert_eq!(cell_symbol(&v, 0, 0), " ");
     assert_eq!(cell_symbol(&v, 1, 0), " ");
-    assert!(buffer_row(&v, header_y(&v)).contains("nanobuild-mvp"));
+    assert!(!buffer_row(&v, header_y(&v)).contains("nanobuild-mvp"));
+    assert!(buffer_row(&v, status_footer_row(&v)).contains("⎇ nanobuild-mvp"));
 
     let user_y = find_row(&v, "hello-gutter").expect("user row");
     assert_eq!(cell_symbol(&v, 0, user_y), " ");

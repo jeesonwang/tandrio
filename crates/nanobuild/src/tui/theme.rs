@@ -169,8 +169,10 @@ pub const OSCURA: Palette = Palette {
     todo_in_progress: (0xA7, 0x8B, 0xFA),
 };
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub const TODO_IN_PROGRESS: (u8, u8, u8) = OSCURA.todo_in_progress;
 pub const BACKGROUND: (u8, u8, u8) = OSCURA.background;
+#[cfg_attr(not(test), allow(dead_code))]
 pub const BG_RESET: Option<(u8, u8, u8)> = Some(BACKGROUND);
 pub const USER_BG: (u8, u8, u8) = OSCURA.user_bg;
 pub const PERMISSION_BG: (u8, u8, u8) = OSCURA.permission_bg;
@@ -192,6 +194,7 @@ pub const ACCENT_PRIMARY: (u8, u8, u8) = OSCURA.accent_primary;
 pub const OK: (u8, u8, u8) = OSCURA.ok;
 pub const ACCENT_SUCCESS: (u8, u8, u8) = OSCURA.accent_success;
 pub const ACCENT_ERROR: (u8, u8, u8) = OSCURA.accent_error;
+#[cfg_attr(not(test), allow(dead_code))]
 pub const ACCENT_BLEND_BG: (u8, u8, u8) = OSCURA.accent_blend_bg;
 pub const RUNNING: (u8, u8, u8) = OSCURA.running;
 pub const WRITING: (u8, u8, u8) = OSCURA.writing;

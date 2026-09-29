@@ -20,60 +20,6 @@ pub(super) fn reset_bg() -> Color {
     }
 }
 
-pub(super) fn paint_header(
-    header: &str,
-    branch: Option<&str>,
-    used: Option<u64>,
-    window: u64,
-    threshold: u8,
-) -> Line<'static> {
-    let token_color = used.and_then(|used| token_usage_style(used, window, threshold));
-    let token_text = used.map(|n| format!("{} / {}", fmt_tokens(n), fmt_tokens(window)));
-
-    let mut spans = Vec::new();
-    let mut rest = header;
-    if let Some(name) = branch {
-        let prefix = format!("[{name}]  ");
-        if let Some(after) = rest.strip_prefix(&prefix) {
-            spans.push(Span::styled(
-                prefix,
-                Style::default().fg(rgb(ACCENT_PRIMARY)),
-            ));
-            rest = after;
-        }
-    }
-
-    if let Some(tok) = token_text.as_deref() {
-        if let Some(idx) = rest.rfind(tok) {
-            let before = &rest[..idx];
-            let token = &rest[idx..idx + tok.len()];
-            let after = &rest[idx + tok.len()..];
-            if !before.is_empty() {
-                spans.push(Span::styled(
-                    before.to_string(),
-                    Style::default().fg(rgb(FG)),
-                ));
-            }
-            spans.push(Span::styled(
-                token.to_string(),
-                Style::default().fg(rgb(token_color.unwrap_or(FG))),
-            ));
-            if !after.is_empty() {
-                spans.push(Span::styled(
-                    after.to_string(),
-                    Style::default().fg(rgb(FG)),
-                ));
-            }
-            return Line::from(spans);
-        }
-    }
-
-    if !rest.is_empty() || spans.is_empty() {
-        spans.push(Span::styled(rest.to_string(), Style::default().fg(rgb(FG))));
-    }
-    Line::from(spans)
-}
-
 pub(super) fn permission_label_style(bypass: bool, accept_edits: bool) -> Style {
     let color = if bypass {
         FAILED
@@ -83,25 +29,6 @@ pub(super) fn permission_label_style(bypass: bool, accept_edits: bool) -> Style 
         DIM
     };
     Style::default().fg(rgb(color))
-}
-
-pub(super) fn paint_footer(left: &str, right: &str, width: usize) -> Line<'static> {
-    let mut spans = Vec::new();
-    if !left.is_empty() {
-        spans.push(Span::styled(
-            left.to_string(),
-            Style::default().fg(rgb(MUTED)),
-        ));
-    }
-    if !right.is_empty() {
-        let gap = width.saturating_sub(left.width() + right.width());
-        spans.push(Span::raw(" ".repeat(gap)));
-        spans.push(Span::styled(
-            right.to_string(),
-            Style::default().fg(rgb(MUTED)),
-        ));
-    }
-    Line::from(spans)
 }
 
 pub(super) fn paint_toast(text: &str, kind: ToastKind) -> Line<'static> {

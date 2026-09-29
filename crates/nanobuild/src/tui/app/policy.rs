@@ -34,7 +34,7 @@ impl TuiView {
     }
 
     pub(super) fn can_show_follow_cue(&self) -> bool {
-        !self.card_slot_occupied() && !self.overlays.queue_painted()
+        !self.card_slot_occupied()
     }
 
     pub(super) fn composer_has_focus(&self) -> bool {

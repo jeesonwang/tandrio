@@ -53,14 +53,6 @@ impl TuiView {
                 if self.modal_is_open() {
                     return self.handle_modal_click(mouse.column, mouse.row);
                 }
-                if self.geometry.header_cue_area.height > 0
-                    && self.geometry.header_cue_area.contains(pos)
-                {
-                    self.return_to_bottom();
-                    self.overlays.unfocus_queue();
-                    self.dirty = true;
-                    return None;
-                }
                 if self.geometry.queue_list_area.height < 3
                     && self.geometry.queue_list_area.contains(pos)
                 {

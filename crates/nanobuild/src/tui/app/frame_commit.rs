@@ -53,6 +53,10 @@ impl TuiView {
         self.page = page;
         self.last_total = total;
         self.geometry.transcript_area = screen.transcript;
+        #[cfg(test)]
+        {
+            self.geometry.footer_area = screen.footer;
+        }
         self.geometry.confirmation_area = screen.confirmation;
         self.geometry.cue_area = if cue_visible {
             screen.cue

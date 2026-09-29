@@ -213,7 +213,7 @@ impl TuiView {
         self.anchor = None;
     }
 
-    /// The reader is off the latest row, so the jump cue (or its header fallback) applies.
+    /// The reader is off the latest row, so the jump cue applies.
     /// Selecting a block that still shows the tail does not count.
     pub(super) fn follow_cue_active(&self) -> bool {
         if self.follow {

@@ -1,3 +1,6 @@
+// The probe stays unwired until the paint path calls BranchCache.
+#![cfg_attr(not(test), allow(dead_code))]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};

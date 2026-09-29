@@ -119,7 +119,7 @@ impl TuiView {
                 .map(|_| model_overlay::NAME_FOOTER_ROWS)
                 .unwrap_or(0),
             confirmation: false,
-            cue: cue_active && !self.overlays.queue_painted(),
+            cue: cue_active && !self.card_slot_occupied(),
             toast: self.toast.is_some(),
             toast_urgent: self.toast.as_ref().is_some_and(Toast::urgent),
             status: status_line.is_some(),
@@ -141,19 +141,16 @@ impl TuiView {
         self.geometry.queue_list_area = screen.queue_list;
         self.geometry.todo_list_area = screen.todo_list;
         let cue_visible = screen.cue.height > 0 && cue_active && self.can_show_follow_cue();
-        let (header_line, header_cue_width) =
-            self.prepare_header(width, cue_active && !cue_visible);
-        let header_cue_area = if screen.header.height > 0 && header_cue_width > 0 {
-            Rect::new(
-                screen.header.right() - header_cue_width,
-                screen.header.y,
-                header_cue_width,
-                1,
-            )
+        let footer_status_line = if screen.footer.height >= 2 {
+            Some(self.prepare_status_line(width))
         } else {
-            Rect::default()
+            None
         };
-        let footer_line = self.prepare_footer(width, slash_open, mention_open);
+        let action_line = if screen.footer.height > 0 {
+            Some(self.prepare_action_line(width, slash_open, mention_open))
+        } else {
+            None
+        };
         let permission_text = super::super::permission_label(self.bypass, self.accept_edits);
         let permission_style = permission_label_style(self.bypass, self.accept_edits);
         let toast_line = self
@@ -324,7 +321,6 @@ impl TuiView {
                 };
                 let clear_style = Style::default().bg(clear_bg).fg(clear_fg);
                 f.render_widget(Block::default().style(clear_style), area);
-                let header_a = screen.header;
                 let trans_a = screen.transcript;
                 let overlay_a = screen.confirmation;
                 let cue_a = screen.cue;
@@ -333,9 +329,6 @@ impl TuiView {
                 let input_a = screen.input;
                 let footer_a = screen.footer;
 
-                if header_a.height > 0 {
-                    f.render_widget(Paragraph::new(header_line), header_a);
-                }
                 if trans_a.height > 0 {
                     f.render_widget(Paragraph::new(transcript_lines), trans_a);
                     render_text_selection(f, trans_a, &selection_highlights);
@@ -418,8 +411,32 @@ impl TuiView {
                         }
                     }
                 }
-                if footer_a.height > 0 {
-                    f.render_widget(Paragraph::new(footer_line), footer_a);
+                if let Some(footer_status_line) = footer_status_line {
+                    f.render_widget(
+                        Paragraph::new(footer_status_line),
+                        Rect {
+                            x: footer_a.x,
+                            y: footer_a.y,
+                            width: footer_a.width,
+                            height: 1,
+                        },
+                    );
+                }
+                if let Some(action_line) = action_line {
+                    let y = if footer_a.height >= 2 {
+                        footer_a.y.saturating_add(1)
+                    } else {
+                        footer_a.y
+                    };
+                    f.render_widget(
+                        Paragraph::new(action_line),
+                        Rect {
+                            x: footer_a.x,
+                            y,
+                            width: footer_a.width,
+                            height: 1,
+                        },
+                    );
                 }
                 if let Some(layout) = draw_card.as_ref() {
                     if card_is_permission {
@@ -535,7 +552,6 @@ impl TuiView {
             },
         );
         if result.is_ok() {
-            self.geometry.header_cue_area = header_cue_area;
             self.update_toast_visibility(toast_visible, now);
         }
         result

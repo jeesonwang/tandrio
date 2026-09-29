@@ -908,7 +908,7 @@ fn running_tool_animation_keeps_header_context_visible() {
     let started = Instant::now();
     for frame in 0..3 {
         v.tick(started + TOOL_ANIMATION_INTERVAL * frame);
-        let header = buffer_row(&v, header_y(&v));
+        let header = buffer_row(&v, status_footer_row(&v));
         assert!(
             header.contains("12K / 256K"),
             "context disappeared on animation frame {frame}: {header:?}"

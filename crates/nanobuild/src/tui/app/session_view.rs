@@ -1,5 +1,12 @@
 use super::*;
 
+impl TuiView {
+    pub(crate) fn set_branch_segment(&mut self, segment: Option<BranchSegment>) {
+        self.branch_segment = segment;
+        self.dirty = true;
+    }
+}
+
 impl SessionView for TuiView {
     fn echo_user(&mut self, text: &str) {
         self.return_to_bottom();
@@ -246,11 +253,11 @@ impl SessionView for TuiView {
     }
 
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
-        self.branch = branch.map(str::to_string);
+        let _ = branch;
         self.cwd = cwd.to_path_buf();
         self.transcript.set_cwd(cwd);
         self.cwd_disp = shorten_cwd(cwd, dirs::home_dir().as_deref());
-        self.dirty = true;
+        self.set_branch_segment(None);
     }
 
     fn set_context_window(&mut self, window: u64) {
