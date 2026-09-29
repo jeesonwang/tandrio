@@ -65,7 +65,7 @@ fn input_paint_style(paint: InputPaint) -> Style {
     match paint {
         InputPaint::Plain => Style::default(),
         InputPaint::Mention(part) => mention_span_style(Some(part)),
-        InputPaint::Slash => Style::default().fg(rgb(BRANCH)),
+        InputPaint::Slash => Style::default().fg(rgb(ACCENT_PRIMARY)),
         InputPaint::Image => Style::default().fg(rgb(FG)),
     }
 }

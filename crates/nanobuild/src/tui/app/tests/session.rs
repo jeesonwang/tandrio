@@ -26,7 +26,7 @@ fn completed_compact_keeps_compaction_instructions_ghost() {
     let command_x = text.find("/compact").expect("command column") as u16;
     let hint_x = text.find("compaction").expect("hint column") as u16;
     let buffer = v.test_backend().buffer();
-    assert_eq!(buffer[(command_x, row)].fg, rgb(BRANCH));
+    assert_eq!(buffer[(command_x, row)].fg, rgb(ACCENT_PRIMARY));
     assert_eq!(buffer[(hint_x, row)].fg, rgb(DIM));
 }
 
@@ -234,10 +234,10 @@ fn set_header_draws_branch_name() {
         "header missing branch: {header:?}"
     );
     let buf = v.test_backend().buffer();
-    let branch_fg = Color::Rgb(BRANCH.0, BRANCH.1, BRANCH.2);
+    let branch_fg = Color::Rgb(ACCENT_PRIMARY.0, ACCENT_PRIMARY.1, ACCENT_PRIMARY.2);
     assert!(
         (0..buf.area().width).any(|x| buf[(x, y)].fg == branch_fg),
-        "BRANCH color not painted: {header:?}"
+        "ACCENT_PRIMARY color not painted: {header:?}"
     );
 }
 
@@ -262,7 +262,7 @@ fn assistant_markdown_marks_are_visible() {
             if cell.modifier.contains(Modifier::ITALIC) && "em".contains(ch) && ch != " " {
                 saw_italic = true;
             }
-            if cell.fg == rgb(BRANCH) && "code".contains(ch) && ch != " " {
+            if cell.fg == rgb(ACCENT_PRIMARY) && "code".contains(ch) && ch != " " {
                 saw_code = true;
             }
             assert!(
@@ -348,7 +348,7 @@ fn mixed_markdown_preserves_styles_on_one_row() {
                     "bold must not be underlined"
                 );
             }
-            if cell.fg == rgb(BRANCH) && "code".contains(ch) {
+            if cell.fg == rgb(ACCENT_PRIMARY) && "code".contains(ch) {
                 saw_code = true;
                 assert!(
                     !cell.modifier.contains(Modifier::UNDERLINED),
@@ -409,7 +409,7 @@ fn only_links_are_underlined() {
         for x in 0..buf.area().width {
             let cell = &buf[(x, y)];
             let ch = cell.symbol();
-            if ch != " " && cell.fg == rgb(BRANCH) && row.contains("code") {
+            if ch != " " && cell.fg == rgb(ACCENT_PRIMARY) && row.contains("code") {
                 saw_code = true;
                 assert!(
                     !cell.modifier.contains(Modifier::UNDERLINED),

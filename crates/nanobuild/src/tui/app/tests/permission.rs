@@ -1208,10 +1208,10 @@ fn ux_fix_permission_requires_visible_context() {
     }
 }
 #[test]
-fn paint_toast_permission_off_uses_branch() {
+fn paint_toast_permission_off_uses_primary_accent() {
     let line = paint_toast("\u{2713} Always-approve: off", ToastKind::Info);
     assert_eq!(line.spans.len(), 1);
-    assert_fg_only(&line.spans[0], BRANCH);
+    assert_fg_only(&line.spans[0], ACCENT_PRIMARY);
 }
 
 #[test]

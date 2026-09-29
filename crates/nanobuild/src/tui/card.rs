@@ -8,8 +8,8 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    wrap_display, BACKGROUND, BRANCH, DIM, FG, INPUT_FOCUS, PERMISSION_BG, PERMISSION_HOVER,
-    SCROLLBAR_THUMB, SLASH_SEL, TOOL_NUMBER, TOOL_PATH,
+    wrap_display, ACCENT_PRIMARY, BACKGROUND, DIM, FG, INPUT_FOCUS, PERMISSION_BG,
+    PERMISSION_HOVER, SCROLLBAR_THUMB, SLASH_SEL, TOOL_NUMBER, TOOL_PATH,
 };
 
 pub(crate) const MAX_BODY_ROWS: usize = 8;
@@ -320,7 +320,7 @@ pub(crate) fn permission_option_line(
     let label = truncate_width(label, label_budget);
     let used = prefix_cols.saturating_add(UnicodeWidthStr::width(label.as_str()));
     let pad = " ".repeat(inner_width.saturating_sub(used));
-    let num_style = Style::default().fg(rgb(BRANCH)).bg(row_bg);
+    let num_style = Style::default().fg(rgb(ACCENT_PRIMARY)).bg(row_bg);
     let marker_style = if selected {
         Style::default()
             .fg(rgb(FG))
@@ -479,7 +479,7 @@ pub(crate) fn slash_row(
     let command_text = truncate_width(&format!("{marker}{command}"), inner_width);
     let mut spans = vec![Span::styled(
         command_text.clone(),
-        Style::default().fg(rgb(BRANCH)),
+        Style::default().fg(rgb(ACCENT_PRIMARY)),
     )];
     if show_help && !help.is_empty() {
         let used = UnicodeWidthStr::width(command_text.as_str());
@@ -574,7 +574,7 @@ pub(crate) fn selection_row(
                 Style::default().fg(rgb(DIM))
             },
         ),
-        Span::styled(label.clone(), Style::default().fg(rgb(BRANCH))),
+        Span::styled(label.clone(), Style::default().fg(rgb(ACCENT_PRIMARY))),
     ];
     if show_detail && !detail.is_empty() {
         let used = marker_width.saturating_add(UnicodeWidthStr::width(label.as_str()));
@@ -608,7 +608,7 @@ pub(crate) fn plain_selection_row_with_detail(
     let label = truncate_width(label, inner_width);
     let mut spans = vec![Span::styled(
         label.clone(),
-        Style::default().fg(rgb(BRANCH)),
+        Style::default().fg(rgb(ACCENT_PRIMARY)),
     )];
     if show_detail && !detail.is_empty() {
         let budget = inner_width.saturating_sub(UnicodeWidthStr::width(label.as_str()));
@@ -1409,7 +1409,11 @@ pub(crate) fn render_permission_card(
     for y in layout.outer.y..layout.outer.bottom() {
         if let Some(cell) = buf.cell_mut((layout.outer.x, y)) {
             cell.set_symbol(ACCENT_BAR);
-            cell.set_style(Style::default().fg(rgb(BRANCH)).bg(rgb(PERMISSION_BG)));
+            cell.set_style(
+                Style::default()
+                    .fg(rgb(ACCENT_PRIMARY))
+                    .bg(rgb(PERMISSION_BG)),
+            );
         }
     }
 
@@ -1428,7 +1432,9 @@ pub(crate) fn render_permission_card(
             let tool = header_lines.first().cloned().unwrap_or_default();
             rows.push(Line::from(Span::styled(
                 truncate_width(&tool, layout.header.width as usize),
-                Style::default().fg(rgb(BRANCH)).bg(rgb(PERMISSION_BG)),
+                Style::default()
+                    .fg(rgb(ACCENT_PRIMARY))
+                    .bg(rgb(PERMISSION_BG)),
             )));
         }
         while rows.len() < layout.header.height as usize {

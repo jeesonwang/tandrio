@@ -99,9 +99,9 @@ use super::{
     HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
     SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToastKind, ToolFrame,
     ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR,
-    ACCENT_SUCCESS, BACKGROUND, BRANCH, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT,
-    DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER, INPUT_FOCUS, MUTED, OK,
-    RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    ACCENT_PRIMARY, ACCENT_SUCCESS, BACKGROUND, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK,
+    DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER, INPUT_FOCUS,
+    MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};

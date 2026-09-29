@@ -14,7 +14,7 @@ use unicode_width::UnicodeWidthStr;
 use super::card::wrap_card_lines;
 use super::input_box::edit_window;
 use super::theme::BACKGROUND;
-use super::{shorten_cwd, BRANCH, DIM, FG, SELECT_BG};
+use super::{shorten_cwd, ACCENT_PRIMARY, DIM, FG, SELECT_BG};
 use crate::extensions_ui::{
     format_relative_time_long, format_resume_session_value, format_session_timestamp,
 };
@@ -466,7 +466,7 @@ pub fn modal_list_row_line_with(
         )
     } else if selected {
         let purple = Style::default()
-            .fg(rgb(BRANCH))
+            .fg(rgb(ACCENT_PRIMARY))
             .add_modifier(Modifier::BOLD);
         (purple, purple)
     } else {
@@ -1149,7 +1149,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_plain_leaf_uses_chevron_and_branch_purple() {
+    fn selected_plain_leaf_uses_chevron_and_primary_accent() {
         let line = modal_list_row_line(
             "Alpha one",
             "just now",
@@ -1172,8 +1172,8 @@ mod tests {
             .iter()
             .find(|span| span.content.contains("Alpha"))
             .expect("title");
-        assert_eq!(caret.style.fg, Some(rgb(BRANCH)), "{caret:?}");
-        assert_eq!(title.style.fg, Some(rgb(BRANCH)), "{title:?}");
+        assert_eq!(caret.style.fg, Some(rgb(ACCENT_PRIMARY)), "{caret:?}");
+        assert_eq!(title.style.fg, Some(rgb(ACCENT_PRIMARY)), "{title:?}");
         let meta = line
             .spans
             .iter()
@@ -1223,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_expandable_leaf_keeps_fold_glyph_in_branch_purple() {
+    fn selected_expandable_leaf_keeps_fold_glyph_in_primary_accent() {
         let line = modal_list_row_line(
             "docs",
             "ready · 2 tools",
@@ -1249,8 +1249,8 @@ mod tests {
             .iter()
             .find(|span| span.content.contains("docs"))
             .expect("title");
-        assert_eq!(caret.style.fg, Some(rgb(BRANCH)));
-        assert_eq!(title.style.fg, Some(rgb(BRANCH)));
+        assert_eq!(caret.style.fg, Some(rgb(ACCENT_PRIMARY)));
+        assert_eq!(title.style.fg, Some(rgb(ACCENT_PRIMARY)));
     }
 
     #[test]
@@ -1456,7 +1456,7 @@ mod tests {
             .iter()
             .find(|span| span.content.contains("catchup"))
             .expect("name");
-        assert_eq!(name.style.fg, Some(rgb(BRANCH)), "{name:?}");
+        assert_eq!(name.style.fg, Some(rgb(ACCENT_PRIMARY)), "{name:?}");
         let badge = line
             .spans
             .iter()

@@ -703,7 +703,7 @@ fn activity_copy_omits_gutter_and_keeps_error_reasons() {
 }
 
 #[test]
-fn mention_dropdown_paints_path_in_tool_path_not_branch() {
+fn mention_dropdown_paints_path_in_tool_path_not_primary_accent() {
     let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
     type_chars(&mut v, "@");
     let _ = v.draw();
@@ -716,8 +716,8 @@ fn mention_dropdown_paints_path_in_tool_path_not_branch() {
         if ch != " " && "src/main.rs".contains(ch) {
             assert_ne!(
                 cell.fg,
-                rgb(BRANCH),
-                "mention path {ch:?} must not use slash BRANCH\n{}",
+                rgb(ACCENT_PRIMARY),
+                "mention path {ch:?} must not use slash ACCENT_PRIMARY\n{}",
                 v.test_backend()
             );
             if cell.fg == rgb(TOOL_PATH) {

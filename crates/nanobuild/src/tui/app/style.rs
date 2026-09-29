@@ -35,7 +35,10 @@ pub(super) fn paint_header(
     if let Some(name) = branch {
         let prefix = format!("[{name}]  ");
         if let Some(after) = rest.strip_prefix(&prefix) {
-            spans.push(Span::styled(prefix, Style::default().fg(rgb(BRANCH))));
+            spans.push(Span::styled(
+                prefix,
+                Style::default().fg(rgb(ACCENT_PRIMARY)),
+            ));
             rest = after;
         }
     }
@@ -116,7 +119,7 @@ pub(super) fn paint_footer(footer: &str, bypass: bool, accept_edits: bool) -> Li
 
 pub(super) fn paint_toast(text: &str, kind: ToastKind) -> Line<'static> {
     let color = match kind {
-        ToastKind::Info => BRANCH,
+        ToastKind::Info => ACCENT_PRIMARY,
         ToastKind::Danger => FAILED,
         ToastKind::Permission => WRITING,
     };
@@ -246,7 +249,7 @@ pub(super) fn compose_body_style(
     };
     match span.role {
         SpanRole::InlineCode | SpanRole::CodeBlock => {
-            style = style.fg(rgb(BRANCH));
+            style = style.fg(rgb(ACCENT_PRIMARY));
         }
         SpanRole::ToolPath => {
             style = style.fg(rgb(TOOL_PATH));
@@ -276,7 +279,7 @@ pub(super) fn compose_body_style(
             style = style.fg(rgb(WRITING));
         }
         SpanRole::ToolVariable => {
-            style = style.fg(rgb(BRANCH));
+            style = style.fg(rgb(ACCENT_PRIMARY));
         }
         SpanRole::ToolRunning => {
             style = style.fg(rgb(RUNNING));

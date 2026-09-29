@@ -67,8 +67,8 @@ pub struct Palette {
     pub diff_delete_bg: (u8, u8, u8),
     /// Search line numbers and match counts.
     pub tool_number: (u8, u8, u8),
-    /// Git branch `#C4B5FD`.
-    pub branch: (u8, u8, u8),
+    /// Primary violet accent `#C4B5FD` for emphasis across the UI.
+    pub accent_primary: (u8, u8, u8),
     /// Tool `ok` `#7EE787`. Status line still uses this mint green.
     pub ok: (u8, u8, u8),
     /// Grok Oscura Midnight success accent `#50B48C` (softened teal). Bash Ok diamond.
@@ -95,7 +95,7 @@ pub struct Palette {
     pub input_border: (u8, u8, u8),
     /// Focused input box border `#5B4D82`.
     pub input_focus: (u8, u8, u8),
-    /// In-progress checklist row `#A78BFA`. Same violet as `BRANCH`, more saturated.
+    /// In-progress checklist row `#A78BFA`. Same violet as `ACCENT_PRIMARY`, more saturated.
     pub todo_in_progress: (u8, u8, u8),
 }
 
@@ -103,8 +103,8 @@ impl Palette {
     pub const fn todo(self) -> TodoPalette {
         TodoPalette {
             border: self.input_focus,
-            header_accent: self.branch,
-            header_title: self.branch,
+            header_accent: self.accent_primary,
+            header_title: self.accent_primary,
             pending: self.fg,
             in_progress: self.todo_in_progress,
             dim: self.dim,
@@ -114,8 +114,8 @@ impl Palette {
     pub const fn cue(self) -> CuePalette {
         CuePalette {
             bg: self.user_bg,
-            fg: self.running,
-            hover_bg: self.running,
+            fg: self.accent_primary,
+            hover_bg: self.accent_primary,
             hover_fg: self.background,
         }
     }
@@ -123,8 +123,8 @@ impl Palette {
     pub const fn queue(self) -> QueuePalette {
         QueuePalette {
             border: self.input_focus,
-            header_accent: self.branch,
-            header_title: self.branch,
+            header_accent: self.accent_primary,
+            header_title: self.accent_primary,
             prefix: self.dim,
             preview: self.fg,
             suffix: self.writing,
@@ -133,8 +133,6 @@ impl Palette {
         }
     }
 }
-
-pub const TODO_IN_PROGRESS: (u8, u8, u8) = (0xA7, 0x8B, 0xFA);
 
 pub const OSCURA: Palette = Palette {
     background: (0x03, 0x03, 0x04),
@@ -154,7 +152,7 @@ pub const OSCURA: Palette = Palette {
     diff_insert_bg: (0x10, 0x2A, 0x18),
     diff_delete_bg: (0x2A, 0x12, 0x14),
     tool_number: (0x7D, 0xD3, 0xFC),
-    branch: (0xC4, 0xB5, 0xFD),
+    accent_primary: (0xC4, 0xB5, 0xFD),
     ok: (0x7E, 0xE7, 0x87),
     accent_success: (0x50, 0xB4, 0x8C),
     accent_error: (0xDC, 0x5A, 0x64),
@@ -168,9 +166,10 @@ pub const OSCURA: Palette = Palette {
     permission_hover: (0x2A, 0x24, 0x38),
     input_border: (0x3A, 0x3A, 0x3A),
     input_focus: (0x5B, 0x4D, 0x82),
-    todo_in_progress: TODO_IN_PROGRESS,
+    todo_in_progress: (0xA7, 0x8B, 0xFA),
 };
 
+pub const TODO_IN_PROGRESS: (u8, u8, u8) = OSCURA.todo_in_progress;
 pub const BACKGROUND: (u8, u8, u8) = OSCURA.background;
 pub const BG_RESET: Option<(u8, u8, u8)> = Some(BACKGROUND);
 pub const USER_BG: (u8, u8, u8) = OSCURA.user_bg;
@@ -189,7 +188,7 @@ pub const DIFF_DELETE: (u8, u8, u8) = OSCURA.diff_delete;
 pub const DIFF_INSERT_BG: (u8, u8, u8) = OSCURA.diff_insert_bg;
 pub const DIFF_DELETE_BG: (u8, u8, u8) = OSCURA.diff_delete_bg;
 pub const TOOL_NUMBER: (u8, u8, u8) = OSCURA.tool_number;
-pub const BRANCH: (u8, u8, u8) = OSCURA.branch;
+pub const ACCENT_PRIMARY: (u8, u8, u8) = OSCURA.accent_primary;
 pub const OK: (u8, u8, u8) = OSCURA.ok;
 pub const ACCENT_SUCCESS: (u8, u8, u8) = OSCURA.accent_success;
 pub const ACCENT_ERROR: (u8, u8, u8) = OSCURA.accent_error;
@@ -224,9 +223,9 @@ pub fn theme_paint(theme: crate::config::ThemePreference) -> ThemePaint {
     match theme {
         crate::config::ThemePreference::Oscura => ThemePaint {
             palette: colors,
-            screen_bg: BG_RESET,
+            screen_bg: Some(colors.background),
             body_fg: Some(colors.fg),
-            blend_bg: ACCENT_BLEND_BG,
+            blend_bg: colors.accent_blend_bg,
             cursor_blends: true,
         },
         crate::config::ThemePreference::Terminal => ThemePaint {
@@ -264,9 +263,8 @@ pub fn queue_palette(theme: crate::config::ThemePreference) -> QueuePalette {
 mod tests {
     use super::{
         cue_palette, palette, queue_palette, theme_paint, todo_palette, CuePalette, Palette,
-        QueuePalette, TodoPalette, ACCENT_BLEND_BG, BACKGROUND, BG_RESET, BRANCH, DIM, FG,
-        INPUT_FOCUS, OSCURA, RUNNING, SCROLLBAR_THUMB, SLASH_SEL, TODO_IN_PROGRESS, USER_BG,
-        WRITING,
+        QueuePalette, TodoPalette, ACCENT_BLEND_BG, ACCENT_PRIMARY, BACKGROUND, BG_RESET, DIM, FG,
+        INPUT_FOCUS, OSCURA, SCROLLBAR_THUMB, SLASH_SEL, TODO_IN_PROGRESS, USER_BG, WRITING,
     };
     use crate::config::ThemePreference;
 
@@ -294,7 +292,7 @@ mod tests {
                 diff_insert_bg: (0x10, 0x2A, 0x18),
                 diff_delete_bg: (0x2A, 0x12, 0x14),
                 tool_number: (0x7D, 0xD3, 0xFC),
-                branch: (0xC4, 0xB5, 0xFD),
+                accent_primary: (0xC4, 0xB5, 0xFD),
                 ok: (0x7E, 0xE7, 0x87),
                 accent_success: (0x50, 0xB4, 0x8C),
                 accent_error: (0xDC, 0x5A, 0x64),
@@ -316,7 +314,7 @@ mod tests {
         assert_eq!(oscura.fg, FG);
         assert_eq!(oscura.dim, DIM);
         assert_eq!(oscura.scrollbar_thumb, SCROLLBAR_THUMB);
-        assert_eq!(oscura.branch, BRANCH);
+        assert_eq!(oscura.accent_primary, ACCENT_PRIMARY);
         assert_eq!(oscura.input_focus, INPUT_FOCUS);
         assert_eq!(oscura.todo_in_progress, TODO_IN_PROGRESS);
         assert_eq!(oscura.writing, WRITING);
@@ -349,8 +347,8 @@ mod tests {
     fn cue_palette_uses_existing_theme_roles() {
         let expected = CuePalette {
             bg: USER_BG,
-            fg: RUNNING,
-            hover_bg: RUNNING,
+            fg: ACCENT_PRIMARY,
+            hover_bg: ACCENT_PRIMARY,
             hover_fg: BACKGROUND,
         };
         assert_eq!(palette(ThemePreference::Oscura).cue(), expected);
@@ -366,8 +364,8 @@ mod tests {
             oscura,
             QueuePalette {
                 border: INPUT_FOCUS,
-                header_accent: BRANCH,
-                header_title: BRANCH,
+                header_accent: ACCENT_PRIMARY,
+                header_title: ACCENT_PRIMARY,
                 prefix: DIM,
                 preview: FG,
                 suffix: WRITING,
@@ -385,8 +383,8 @@ mod tests {
             oscura,
             TodoPalette {
                 border: INPUT_FOCUS,
-                header_accent: BRANCH,
-                header_title: BRANCH,
+                header_accent: ACCENT_PRIMARY,
+                header_title: ACCENT_PRIMARY,
                 pending: FG,
                 in_progress: TODO_IN_PROGRESS,
                 dim: DIM,

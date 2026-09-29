@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use shell::{SessionEvent, SessionOperation};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{fmt_tokens, theme_paint, BRANCH, DIM, FAILED, OK, RETRYING, RUNNING, WRITING};
+use super::{fmt_tokens, theme_paint, ACCENT_PRIMARY, DIM, FAILED, OK, RETRYING, RUNNING, WRITING};
 use crate::config::ThemePreference;
 use crate::ui::UiOperation;
 
@@ -368,8 +368,8 @@ impl TurnStatus {
         if let Some(started_at) = self.permission_started_at {
             return Some(VisibleLine {
                 spinner: "◆",
-                color: pulse_color(self.animation_tick, BRANCH),
-                accent: BRANCH,
+                color: pulse_color(self.animation_tick, ACCENT_PRIMARY),
+                accent: ACCENT_PRIMARY,
                 label: "Waiting for approval…".to_string(),
                 started_at,
                 show_stop: false,
@@ -476,7 +476,7 @@ impl TurnStatus {
 fn activity_style_and_label(kind: &ActivityKind) -> ((u8, u8, u8), String) {
     match kind {
         ActivityKind::WaitingForResponse => (DIM, "Waiting for response…".to_string()),
-        ActivityKind::Thinking => (BRANCH, "Thinking…".to_string()),
+        ActivityKind::Thinking => (ACCENT_PRIMARY, "Thinking…".to_string()),
         ActivityKind::Responding => (RUNNING, "Responding…".to_string()),
         ActivityKind::WritingToolCall { name, .. } => {
             (WRITING, writing_tool_label(name.as_deref()))
@@ -513,14 +513,14 @@ fn writing_tool_label(name: Option<&str>) -> String {
 
 fn ui_operation_style(kind: UiOperation) -> ((u8, u8, u8), String, bool) {
     match kind {
-        UiOperation::LoadingSession => (BRANCH, "Loading session…".to_string(), false),
+        UiOperation::LoadingSession => (ACCENT_PRIMARY, "Loading session…".to_string(), false),
         UiOperation::ClearingSession => (WRITING, "Clearing session…".to_string(), false),
     }
 }
 
 fn shell_operation_style(kind: SessionOperation) -> ((u8, u8, u8), String, bool) {
     match kind {
-        SessionOperation::Compacting => (BRANCH, "Compacting…".to_string(), true),
+        SessionOperation::Compacting => (ACCENT_PRIMARY, "Compacting…".to_string(), true),
         SessionOperation::Rewinding => (RETRYING, "Rewinding…".to_string(), false),
     }
 }
@@ -1087,7 +1087,7 @@ mod tests {
 
     #[test]
     fn sweep_spans_tick_zero_peaks_on_the_left() {
-        let spans = sweep_spans("Thinking…", BRANCH, 0, ThemePreference::Oscura);
+        let spans = sweep_spans("Thinking…", ACCENT_PRIMARY, 0, ThemePreference::Oscura);
         assert!(!spans.is_empty());
         let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(joined, "Thinking…");
@@ -1095,13 +1095,13 @@ mod tests {
         let first = span_rgb(&spans[0]);
         let last = span_rgb(spans.last().expect("last"));
         assert!(
-            dist2(first, BRANCH) < dist2(last, BRANCH),
+            dist2(first, ACCENT_PRIMARY) < dist2(last, ACCENT_PRIMARY),
             "tick 0 must peak on the left: first={first:?} last={last:?}"
         );
         for span in &spans {
             let rgb = span_rgb(span);
             assert!(
-                on_accent_segment(rgb, BRANCH),
+                on_accent_segment(rgb, ACCENT_PRIMARY),
                 "off-segment {rgb:?} for {span:?}"
             );
         }
@@ -1109,30 +1109,30 @@ mod tests {
 
     #[test]
     fn sweep_spans_band_moves_right() {
-        let zero = sweep_spans("Thinking…", BRANCH, 0, ThemePreference::Oscura);
-        let half = sweep_spans("Thinking…", BRANCH, 7, ThemePreference::Oscura);
-        let c0 = brightest_col(&zero, BRANCH);
-        let c7 = brightest_col(&half, BRANCH);
+        let zero = sweep_spans("Thinking…", ACCENT_PRIMARY, 0, ThemePreference::Oscura);
+        let half = sweep_spans("Thinking…", ACCENT_PRIMARY, 7, ThemePreference::Oscura);
+        let c0 = brightest_col(&zero, ACCENT_PRIMARY);
+        let c7 = brightest_col(&half, ACCENT_PRIMARY);
         assert!(c7 > c0, "band must travel right: tick0={c0} tick7={c7}");
     }
 
     #[test]
     fn sweep_spans_empty_is_empty() {
-        assert!(sweep_spans("", BRANCH, 0, ThemePreference::Oscura).is_empty());
+        assert!(sweep_spans("", ACCENT_PRIMARY, 0, ThemePreference::Oscura).is_empty());
     }
 
     #[test]
     fn sweep_spans_fullwidth_uses_column_centers() {
-        let spans = sweep_spans("中文", BRANCH, 0, ThemePreference::Oscura);
+        let spans = sweep_spans("中文", ACCENT_PRIMARY, 0, ThemePreference::Oscura);
         assert_eq!(spans.len(), 2);
         let left = span_rgb(&spans[0]);
         let right = span_rgb(&spans[1]);
         assert!(
-            dist2(left, BRANCH) < dist2(right, BRANCH),
+            dist2(left, ACCENT_PRIMARY) < dist2(right, ACCENT_PRIMARY),
             "tick 0 must light the left fullwidth char: left={left:?} right={right:?}"
         );
-        assert!(on_accent_segment(left, BRANCH));
-        assert!(on_accent_segment(right, BRANCH));
+        assert!(on_accent_segment(left, ACCENT_PRIMARY));
+        assert!(on_accent_segment(right, ACCENT_PRIMARY));
     }
 
     fn is_right_chrome(span: &Span<'_>) -> bool {
@@ -1151,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_line_sweeps_branch_keeps_spinner_and_stop_dim() {
+    fn thinking_line_sweeps_primary_accent_keeps_spinner_and_stop_dim() {
         let t0 = Instant::now();
         let mut status = TurnStatus::default();
         status.begin_turn(t0);
@@ -1159,7 +1159,7 @@ mod tests {
         let line = status.line(t0, 80, None).expect("thinking");
         let spinner = &line.spans[0];
         assert_eq!(spinner.content.as_ref(), "⠋ ");
-        assert_eq!(spinner.style.fg, Some(rgb(BRANCH)));
+        assert_eq!(spinner.style.fg, Some(rgb(ACCENT_PRIMARY)));
         assert!(spinner.style.add_modifier.contains(Modifier::BOLD));
         let stop = line
             .spans
@@ -1177,7 +1177,7 @@ mod tests {
         );
         for span in labels {
             assert!(
-                on_accent_segment(span_rgb(span), BRANCH),
+                on_accent_segment(span_rgb(span), ACCENT_PRIMARY),
                 "thinking label off-segment {span:?}"
             );
         }
@@ -1202,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn permission_line_pulses_spinner_sweeps_unpulsed_branch() {
+    fn permission_line_pulses_spinner_sweeps_unpulsed_primary_accent() {
         let t0 = Instant::now();
         let mut status = TurnStatus::default();
         status.set_permission_waiting(true, t0);
@@ -1210,7 +1210,7 @@ mod tests {
         assert!(line.spans[0].content.as_ref().contains('◆'));
         assert_eq!(
             line.spans[0].style.fg,
-            Some(pulse_color(0, BRANCH)),
+            Some(pulse_color(0, ACCENT_PRIMARY)),
             "spinner stays pulse_color at tick 0"
         );
         let labels = label_spans(&line);
@@ -1219,8 +1219,8 @@ mod tests {
         for span in labels {
             let rgb = span_rgb(span);
             assert!(
-                on_accent_segment(rgb, BRANCH),
-                "approval label must use unpulsed BRANCH, got {rgb:?}"
+                on_accent_segment(rgb, ACCENT_PRIMARY),
+                "approval label must use unpulsed ACCENT_PRIMARY, got {rgb:?}"
             );
         }
     }

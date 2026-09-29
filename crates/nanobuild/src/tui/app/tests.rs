@@ -1112,7 +1112,7 @@ fn assert_visible_rich_markdown(v: &TuiView) {
             if cell.modifier.contains(Modifier::UNDERLINED) {
                 underlined.push_str(ch);
             }
-            if cell.fg == rgb(BRANCH) && row.contains("code") && "code".contains(ch) {
+            if cell.fg == rgb(ACCENT_PRIMARY) && row.contains("code") && "code".contains(ch) {
                 saw_code = true;
                 assert!(
                     !cell.modifier.contains(Modifier::UNDERLINED),

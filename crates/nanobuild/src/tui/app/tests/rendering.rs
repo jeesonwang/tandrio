@@ -417,8 +417,8 @@ fn compacting_status_keeps_context_and_stop_hint() {
     assert!(status.contains("⇣12K"), "{status:?}");
     assert_eq!(
         v.test_backend().buffer()[(content_x(&v), status_y)].fg,
-        rgb(BRANCH),
-        "compacting spinner should reuse BRANCH"
+        rgb(ACCENT_PRIMARY),
+        "compacting spinner should reuse ACCENT_PRIMARY"
     );
 }
 
@@ -935,11 +935,11 @@ async fn ux_fix_status_copies_untruncated_value() {
 }
 
 #[test]
-fn paint_toast_info_uses_branch() {
+fn paint_toast_info_uses_primary_accent() {
     let line = paint_toast("Copied selection", ToastKind::Info);
     assert_eq!(line.spans.len(), 1);
     assert_eq!(line.spans[0].content.as_ref(), "Copied selection");
-    assert_fg_only(&line.spans[0], BRANCH);
+    assert_fg_only(&line.spans[0], ACCENT_PRIMARY);
 }
 
 #[test]
@@ -987,7 +987,7 @@ fn toast_paints_kind_colors() {
     v.toast("Copied selection", Duration::from_secs(2), ToastKind::Info);
     v.draw().unwrap();
     let y = find_row(&v, "Copied selection").expect("info toast");
-    assert_eq!(fg_of_text(&v, y, "Copied selection"), rgb(BRANCH));
+    assert_eq!(fg_of_text(&v, y, "Copied selection"), rgb(ACCENT_PRIMARY));
 
     v.toast(
         "rewind cannot be stopped",
@@ -1014,7 +1014,10 @@ fn toast_paints_kind_colors() {
     });
     v.draw().unwrap();
     let y = find_row(&v, "skipped binary: bin.dat").expect("notice toast");
-    assert_eq!(fg_of_text(&v, y, "skipped binary: bin.dat"), rgb(BRANCH));
+    assert_eq!(
+        fg_of_text(&v, y, "skipped binary: bin.dat"),
+        rgb(ACCENT_PRIMARY)
+    );
 
     v.toast(
         "\u{26A0} Always-approve ON: all tool actions auto-run",
@@ -1032,7 +1035,10 @@ fn toast_paints_kind_colors() {
     );
     v.draw().unwrap();
     let y = find_row(&v, "Always-approve: off").expect("always-approve off");
-    assert_eq!(fg_of_text(&v, y, "Always-approve: off"), rgb(BRANCH));
+    assert_eq!(
+        fg_of_text(&v, y, "Always-approve: off"),
+        rgb(ACCENT_PRIMARY)
+    );
 }
 
 #[test]

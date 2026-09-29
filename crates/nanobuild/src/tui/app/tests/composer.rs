@@ -669,13 +669,13 @@ fn input_layout_paints_completed_slash_command() {
         &[],
     );
     let line = &layout.lines[0];
-    assert_fg_only(span_containing(line, "/resume"), BRANCH);
+    assert_fg_only(span_containing(line, "/resume"), ACCENT_PRIMARY);
     let space = line
         .spans
         .iter()
         .find(|span| span.content == " ")
         .expect("trailing space after command");
-    assert_ne!(space.style.fg, Some(rgb(BRANCH)), "{space:?}");
+    assert_ne!(space.style.fg, Some(rgb(ACCENT_PRIMARY)), "{space:?}");
     assert_no_input_focus_bg(&layout);
 }
 
@@ -890,7 +890,7 @@ fn mention_right_with_no_matches_does_not_complete() {
 }
 
 #[test]
-fn completed_slash_command_paints_branch_in_composer() {
+fn completed_slash_command_paints_primary_accent_in_composer() {
     let mut v = TuiView::headless_for_test(80, 24);
     for ch in "/res".chars() {
         v.handle_crossterm(key(ch));
@@ -907,12 +907,12 @@ fn completed_slash_command_paints_branch_in_composer() {
     let text = buffer_row(&v, row);
     let command_x = text.find("/resume").expect("command column") as u16;
     let buffer = v.test_backend().buffer();
-    assert_eq!(buffer[(command_x, row)].fg, rgb(BRANCH));
-    assert_eq!(buffer[(command_x + 1, row)].fg, rgb(BRANCH));
+    assert_eq!(buffer[(command_x, row)].fg, rgb(ACCENT_PRIMARY));
+    assert_eq!(buffer[(command_x + 1, row)].fg, rgb(ACCENT_PRIMARY));
     let space_x = command_x + "/resume".len() as u16;
     assert_ne!(
         buffer[(space_x, row)].fg,
-        rgb(BRANCH),
+        rgb(ACCENT_PRIMARY),
         "trailing space must stay default: {:?}",
         buffer[(space_x, row)].fg
     );
@@ -1350,7 +1350,7 @@ fn slash_card_uses_theme_color_for_command_and_dim_color_for_help() {
     let help_x = text.find("Resume a previous session").expect("help column") as u16;
     let buffer = v.test_backend().buffer();
 
-    assert_eq!(buffer[(command_x, row)].fg, rgb(BRANCH));
+    assert_eq!(buffer[(command_x, row)].fg, rgb(ACCENT_PRIMARY));
     assert_eq!(buffer[(help_x, row)].fg, rgb(DIM));
     assert_eq!(
         buffer[(command_x, row)].bg,

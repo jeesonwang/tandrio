@@ -17,7 +17,7 @@ use crate::tui::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, SelectionJoiner,
     TextPoint, TextSelection,
 };
-use crate::tui::{tool_label, LineStyle, BRANCH, FG};
+use crate::tui::{tool_label, LineStyle, ACCENT_PRIMARY, FG};
 use crate::ui::{InputEvent, SessionView, ToastKind};
 
 #[derive(Clone, Debug)]
@@ -506,7 +506,7 @@ fn expand_hint(width: usize) -> Vec<(Line<'static>, SelectionJoiner)> {
         .into_iter()
         .map(|text| {
             (
-                Line::from(Span::styled(text, Style::default().fg(rgb(BRANCH)))),
+                Line::from(Span::styled(text, Style::default().fg(rgb(ACCENT_PRIMARY)))),
                 SelectionJoiner::Newline,
             )
         })
