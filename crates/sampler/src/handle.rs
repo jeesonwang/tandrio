@@ -94,8 +94,9 @@ pub struct SamplerHandle {
     pub(crate) subscriptions: Arc<AtomicU32>,
     pub(crate) runtime: Arc<Mutex<SamplerRuntimeConfig>>,
     pub(crate) endpoint: Arc<Mutex<EndpointUpdate>>,
+    /// Keeps the watch open for `model_windows` subscribers. The actor publishes
+    /// through its own clone of this sender.
     pub(crate) windows_tx: watch::Sender<(u64, u32)>,
-    pub(crate) windows_rx: watch::Receiver<(u64, u32)>,
 }
 
 pub(crate) fn publish_model_windows(
@@ -194,8 +195,7 @@ impl SamplerHandle {
             auto_compact_threshold_percent: config.auto_compact_threshold_percent,
         }));
         let endpoint = Arc::new(Mutex::new(EndpointUpdate::from_config(&config)));
-        let (windows_tx, windows_rx) =
-            watch::channel((config.context_window, config.max_completion_tokens));
+        let (windows_tx, _) = watch::channel((config.context_window, config.max_completion_tokens));
         let client = reqwest::Client::new();
         tokio::spawn(actor::run(
             cmd_rx,
@@ -213,7 +213,6 @@ impl SamplerHandle {
             runtime,
             endpoint,
             windows_tx,
-            windows_rx,
         }
     }
 
@@ -312,8 +311,11 @@ impl SamplerHandle {
 
     /// Runtime context window and max output. Discovery publishes here without
     /// rewriting the endpoint last confirmed by `update_endpoint`.
+    ///
+    /// The receiver starts at the current value (`borrow` sees it; `changed`
+    /// waits for the next publish).
     pub fn model_windows(&self) -> watch::Receiver<(u64, u32)> {
-        self.windows_rx.clone()
+        self.windows_tx.subscribe()
     }
 
     /// Test stand-in for a discovery merge: runtime windows only.
@@ -399,7 +401,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, _) = broadcast::channel(1);
         let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig::default()));
-        let (windows_tx, windows_rx) =
+        let (windows_tx, _) =
             watch::channel((DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS));
         let handle = SamplerHandle {
             cmd_tx,
@@ -410,7 +412,6 @@ mod tests {
                 ProviderScope::new(ApiBackend::Responses, "provider", "expected-model"),
             )))),
             windows_tx,
-            windows_rx,
         };
         let poisoned = std::panic::catch_unwind(move || {
             let _guard = runtime.lock().unwrap();

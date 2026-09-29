@@ -7138,8 +7138,8 @@ id = "grok-4"
     rt.status.model = "session-model".into();
     let mut view = RecordingView::new();
     show_settings(&mut rt, &mut view);
-    assert!(rt.startup_choices.iter().any(|id| id == "default/grok-4"));
-    assert!(rt.startup_choices.iter().any(|id| id == "xai/grok-4"));
+    assert!(rt.startup_choices.iter().any(|id| id == "grok-4 [default]"));
+    assert!(rt.startup_choices.iter().any(|id| id == "grok-4 [xai]"));
     assert_eq!(rt.startup_model, "grok-4");
     assert_eq!(rt.status.model, "session-model");
     assert!(!std::fs::read_to_string(&path).unwrap().contains("override"));

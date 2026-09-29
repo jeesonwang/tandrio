@@ -822,6 +822,68 @@ fn model_overlay_current_row_prefix() {
 }
 
 #[test]
+fn model_overlay_paints_id_provider_bracket_and_model_name() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Model {
+        current: "other/instruct_model".into(),
+        entries: vec![
+            crate::ui::ModelPickerEntry {
+                token: "xisoft/instruct_model".into(),
+                model_id: "instruct_model".into(),
+                provider: "xisoft".into(),
+                name: "Qwen3.6 35B A3B".into(),
+            },
+            crate::ui::ModelPickerEntry {
+                token: "other/instruct_model".into(),
+                model_id: "instruct_model".into(),
+                provider: "other".into(),
+                name: "Other Name".into(),
+            },
+        ],
+    }));
+    let _ = v.draw();
+    assert!(buffer_has(&v, "instruct_model"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "[xisoft]"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "[other]"), "{}", v.test_backend());
+    assert!(
+        buffer_has(&v, "Model Name: Other Name"),
+        "{}",
+        v.test_backend()
+    );
+    let name_y = (0..v.height)
+        .find(|y| buffer_row(&v, *y).contains("Model Name:"))
+        .expect("model name row");
+    let list_bottom = (0..name_y)
+        .filter(|y| {
+            let row = buffer_row(&v, *y);
+            row.contains("[xisoft]") || row.contains("[other]")
+        })
+        .max()
+        .expect("model row");
+    assert!(
+        name_y >= list_bottom + 2,
+        "Model Name needs a blank row under the list (name {name_y}, list {list_bottom})\n{}",
+        v.test_backend()
+    );
+    assert!(
+        !buffer_has(&v, "xisoft/instruct_model"),
+        "the row shows the id, not the slash token\n{}",
+        v.test_backend()
+    );
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    let _ = v.draw();
+    assert!(
+        buffer_has(&v, "Model Name: Qwen3.6 35B A3B"),
+        "{}",
+        v.test_backend()
+    );
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(ref line)) if line == "/model xisoft/instruct_model"
+    ));
+}
+
+#[test]
 fn effort_card_enter_on_current_closes_without_command() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Effort {
@@ -1132,22 +1194,35 @@ fn open_rename_closes_copy_status_model() {
 
 #[test]
 fn model_overlay_scrollbar_when_more_than_eight() {
-    let entries: Vec<ModelCatalogEntry> = (0..9)
-        .map(|i| ModelCatalogEntry {
-            id: format!("m{i}"),
+    let mut entries: Vec<crate::ui::ModelPickerEntry> = (0..9)
+        .map(|i| crate::ui::ModelPickerEntry {
+            token: format!("m{i}"),
+            model_id: format!("m{i}"),
+            provider: String::new(),
             name: format!("m{i}"),
-            context_window: None,
-            max_completion_tokens: None,
         })
         .collect();
+    entries[0].name = "N".repeat(200);
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {
         current: "m0".into(),
         entries,
     }));
     let _ = v.draw();
+    let layout = v.geometry.card_layout.as_ref().expect("card");
+    assert_eq!(layout.body.height, 8);
+    assert_eq!(layout.footer.height, 2);
     let gutter = card_body_gutter_cells(&v);
-    assert_eq!(gutter.len(), MAX_BODY_ROWS);
+    assert!(
+        gutter.len() < 9,
+        "the model name footer stays outside the scrolling rows"
+    );
+    let name_y = layout.footer.y.saturating_add(1);
+    let cell = v.test_backend().buffer()[(layout.body.right() - 1, name_y)].symbol();
+    assert_ne!(
+        cell, "N",
+        "the model name stops before the scrollbar column"
+    );
     assert!(
         gutter
             .iter()

@@ -14,13 +14,13 @@ use skills::SkillInfo;
 use tokio::sync::oneshot;
 
 use crate::config::{
-    catalog_is_implicit_only, FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog,
+    available_provider_count, FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog,
     RunEditCards, ThemePreference,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::settings_menu::StartupWrite;
-use crate::tui::model_footer_label;
-use crate::ui::PromptQueueView;
+use crate::tui::model_status_label;
+use crate::ui::{PromptQueueView, SessionView};
 
 use super::restore::RestoreCapture;
 use super::session_ops::{SessionFactory, SessionReplacePhase};
@@ -34,7 +34,8 @@ pub(crate) struct CancelWait {
 }
 
 pub(crate) struct StatusSnapshot {
-    /// Footer and `/status` model label.
+    /// `/status` model row and the unhosted `model {label}` line.
+    /// Bare id, or `(provider) id` when more than one provider has models.
     pub(crate) model: String,
     pub(crate) route_name: String,
     pub(crate) model_id: String,
@@ -225,9 +226,11 @@ impl SessionRuntime {
             live.route_name.clone()
         };
         self.status.model_id = live.model_id.clone();
-        let implicit = catalog_is_implicit_only(&self.catalog) || unnamed;
-        self.status.model =
-            model_footer_label(&self.status.route_name, &self.status.model_id, implicit);
+        self.status.model = model_status_label(
+            &self.status.model_id,
+            &self.status.route_name,
+            available_provider_count(&self.catalog),
+        );
         self.status.reasoning = live.reasoning;
         self.status.thinking = live.startup_thinking;
         self.status.thinking_map = live.thinking_map;
@@ -240,4 +243,17 @@ impl SessionRuntime {
             self.status.base_url = live.endpoint.base_url;
         }
     }
+}
+
+/// Paint the status bar from the live model id. One provider stays a bare id.
+pub(crate) fn publish_model_footer(
+    view: &mut dyn SessionView,
+    status: &StatusSnapshot,
+    catalog: &ProviderCatalog,
+) {
+    view.set_model_footer(
+        &status.model_id,
+        &status.route_name,
+        available_provider_count(catalog),
+    );
 }

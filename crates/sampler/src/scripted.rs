@@ -75,8 +75,7 @@ pub fn scripted_handle_with_limits(
         max_completion_tokens,
         ..SamplerRuntimeConfig::default()
     }));
-    let (windows_tx, windows_rx) =
-        tokio::sync::watch::channel((context_window, max_completion_tokens));
+    let (windows_tx, _) = tokio::sync::watch::channel((context_window, max_completion_tokens));
     let handle = SamplerHandle {
         cmd_tx: cmd_tx.clone(),
         event_tx: event_tx.clone(),
@@ -101,7 +100,6 @@ pub fn scripted_handle_with_limits(
             accepts_images: true,
         })),
         windows_tx: windows_tx.clone(),
-        windows_rx,
     };
     tokio::spawn(scripted_actor(
         cmd_rx,

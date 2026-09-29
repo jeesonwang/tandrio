@@ -891,7 +891,8 @@ fn short_model_card_pages_and_thumb_use_visible_height() {
     overlay.entries = (0..20)
         .map(|i| {
             let mut e = overlay.entries[0].clone();
-            e.id = format!("model-{i}");
+            e.token = format!("model-{i}");
+            e.model_id = e.token.clone();
             e
         })
         .collect();

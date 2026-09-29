@@ -1430,6 +1430,16 @@ pub(crate) fn catalog_is_implicit_only(catalog: &ProviderCatalog) -> bool {
             .is_some_and(|provider| provider.route_name == "default")
 }
 
+/// Providers that currently have at least one model. The status bar uses this
+/// the way Pi counts available providers: one provider stays a bare model id.
+pub(crate) fn available_provider_count(catalog: &ProviderCatalog) -> usize {
+    catalog
+        .providers
+        .iter()
+        .filter(|provider| !provider.models.is_empty())
+        .count()
+}
+
 pub fn write_top_level_u8(path: &Path, key: &str, value: u8) -> Result<(), ConfigWriteError> {
     write_top_level_item(path, key, toml_edit::value(i64::from(value)))
 }

@@ -65,12 +65,18 @@ pub(crate) fn row(label: &str, value: &str, inner_width: usize) -> Line<'static>
     if inner_width == 0 {
         return Line::default();
     }
+    let is_model = label == "model";
     let label = truncate_ellipsis(label, inner_width);
     let mut spans = vec![Span::styled(label.clone(), Style::default().fg(rgb(DIM)))];
     let used = UnicodeWidthStr::width(label.as_str());
     let budget = inner_width.saturating_sub(used.saturating_add(2));
+    let value = if is_model {
+        model_value_that_fits(value, budget)
+    } else {
+        value.to_string()
+    };
     if budget > 0 && !value.is_empty() {
-        let value = truncate_ellipsis(value, budget);
+        let value = truncate_ellipsis(&value, budget);
         if !value.is_empty() {
             spans.push(Span::styled(
                 format!("  {value}"),
@@ -81,10 +87,59 @@ pub(crate) fn row(label: &str, value: &str, inner_width: usize) -> Line<'static>
     Line::from(spans)
 }
 
+/// `(provider) id` falls back to the bare id when the value column is too narrow.
+fn model_value_that_fits(value: &str, budget: usize) -> String {
+    if UnicodeWidthStr::width(value) <= budget {
+        return value.to_string();
+    }
+    let Some(rest) = value.strip_prefix('(') else {
+        return value.to_string();
+    };
+    let Some((_, id)) = rest.split_once(") ") else {
+        return value.to_string();
+    };
+    if id.is_empty() || UnicodeWidthStr::width(id) >= UnicodeWidthStr::width(value) {
+        return value.to_string();
+    }
+    id.to_string()
+}
+
 pub(crate) fn render(state: &StatusState, content_w: usize) -> Vec<Line<'static>> {
     state
         .lines
         .iter()
         .map(|(label, value)| row(label, value, content_w))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row;
+    use ratatui::text::Line;
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn model_row_drops_provider_when_the_value_column_is_narrow() {
+        let wide = line_text(&row("model", "(xai) grok-4.7", 40));
+        assert!(wide.contains("(xai)"), "{wide}");
+        let fitted = line_text(&row("model", "(xai) grok-4", 16));
+        assert!(fitted.contains("grok-4"), "{fitted}");
+        assert!(
+            !fitted.contains("(xai)"),
+            "a narrow model row falls back to the bare id: {fitted}"
+        );
+        let narrow = line_text(&row("model", "(xai) grok-4.7", 12));
+        assert!(
+            !narrow.contains("(xai)"),
+            "a narrower model row still drops the provider: {narrow}"
+        );
+        let other = line_text(&row("endpoint", "(xai) grok-4.7", 40));
+        assert!(other.contains("(xai)"), "{other}");
+    }
 }

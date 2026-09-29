@@ -166,11 +166,11 @@ mod tests {
         assert_eq!(
             v.overlay(OverlayCommand::Open(OverlayOpen::Model {
                 current: "grok-4".into(),
-                entries: vec![crate::config::ModelCatalogEntry {
-                    id: "grok-4".into(),
+                entries: vec![crate::ui::ModelPickerEntry {
+                    token: "grok-4".into(),
+                    model_id: "grok-4".into(),
+                    provider: String::new(),
                     name: "grok-4".into(),
-                    context_window: None,
-                    max_completion_tokens: None,
                 }],
             })),
             OverlayAck::Unhosted

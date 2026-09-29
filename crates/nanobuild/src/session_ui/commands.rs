@@ -30,7 +30,7 @@ use super::overlay_build::{
     rewind_picks_from_items, show_help, start_mcp_reconnect, start_skills_reload, try_invoke_skill,
     unknown_skill_parts,
 };
-use super::runtime::SessionRuntime;
+use super::runtime::{publish_model_footer, SessionRuntime};
 use super::session_ops::{
     cancellable_busy, dismiss_delete_overlay, handle_exit, reject_compact_message,
     reject_rewind_message, remember_exit_after_cancel, request_cancel, request_session_replace,
@@ -590,7 +590,7 @@ impl SessionRuntime {
             ParsedInput::Slash(SlashCommand::Effort { level }) => {
                 if handle_effort_command(&self.handle, level, &mut self.status, view).await {
                     self.sync_status_from_live();
-                    view.set_model(&self.status.model);
+                    publish_model_footer(view, &self.status, &self.catalog);
                     view.set_context_window(self.status.context_window);
                 }
             }

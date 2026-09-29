@@ -23,7 +23,9 @@ use super::overlay_build::{
     current_only_catalog, ephemeral_info, finish_skills_reload, mcp_tools_map, model_notice,
     notify_user, refresh_mcps_overlay, refresh_skills_overlay, show_rewind_report,
 };
-use super::runtime::{AfterCancel, RouteMemory, SessionRuntime, StatusSnapshot};
+use super::runtime::{
+    publish_model_footer, AfterCancel, RouteMemory, SessionRuntime, StatusSnapshot,
+};
 use super::session_ops::{
     apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui, delete_pending,
     dismiss_delete_overlay, finish_session_loop, handle_exit, host_session_factory,
@@ -35,7 +37,7 @@ use super::TerminalEvents;
 
 fn refresh_route_chrome(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
     rt.sync_status_from_live();
-    view.set_model(&rt.status.model);
+    publish_model_footer(view, &rt.status, &rt.catalog);
     view.set_context_window(rt.status.context_window);
 }
 
@@ -257,7 +259,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         ephemeral_info(view, notice, ToastKind::Info);
     }
 
-    view.set_model(&rt.status.model);
+    publish_model_footer(view, &rt.status, &rt.catalog);
     view.set_header(branch.as_deref(), &rt.handle.cwd());
     view.set_context_window(rt.status.context_window);
     view.set_auto_compact_threshold_percent(sampler.auto_compact_threshold_percent);

@@ -4,12 +4,12 @@ use super::super::clipboard::{
 use super::super::modal_window::MODAL_CHEVRON;
 use super::super::text_selection::SelectionJoiner;
 use super::*;
-use crate::config::ModelCatalogEntry;
 use crate::extensions_ui::SkillModalGroup;
 use crate::input::{parse_input, ParsedInput, SlashCommand};
 use crate::settings_menu::SettingId;
 use crate::tui::overlays::settings::sample_snapshot;
 use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
+use crate::ui::ModelPickerEntry;
 use crate::ui::{
     McpsOverlayRow, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
     RewindPick, SessionPickerEntry, SkillsOverlayItem,
@@ -591,25 +591,24 @@ fn sample_status_lines() -> Vec<(String, String)> {
 
 struct SampleModel {
     current: String,
-    entries: Vec<ModelCatalogEntry>,
+    entries: Vec<ModelPickerEntry>,
+}
+
+fn model_picker_entry(id: &str, name: &str) -> ModelPickerEntry {
+    ModelPickerEntry {
+        token: id.into(),
+        model_id: id.into(),
+        provider: String::new(),
+        name: name.into(),
+    }
 }
 
 fn sample_model_overlay() -> SampleModel {
     SampleModel {
         current: "grok-4".into(),
         entries: vec![
-            ModelCatalogEntry {
-                id: "grok-4".into(),
-                name: "Grok 4".into(),
-                context_window: Some(256_000),
-                max_completion_tokens: Some(8192),
-            },
-            ModelCatalogEntry {
-                id: "grok-3".into(),
-                name: "grok-3".into(),
-                context_window: None,
-                max_completion_tokens: None,
-            },
+            model_picker_entry("grok-4", "Grok 4"),
+            model_picker_entry("grok-3", "grok-3"),
         ],
     }
 }

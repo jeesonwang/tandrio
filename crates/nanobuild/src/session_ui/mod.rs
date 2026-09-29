@@ -12,7 +12,7 @@ use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{git_branch, NullView, SessionView, TuiView};
 
 #[cfg(test)]
-use crate::config::{ModelCapabilities, ModelCatalogEntry, ProviderDefinition};
+use crate::config::{ModelCapabilities, ProviderDefinition};
 #[cfg(test)]
 use crate::extensions_ui::SkillModalGroup;
 #[cfg(test)]
@@ -989,8 +989,9 @@ mod tests {
         inner: NullView,
         toasts: Vec<String>,
         systems: Vec<String>,
-        overlay: Option<(String, Vec<ModelCatalogEntry>)>,
+        overlay: Option<(String, Vec<crate::ui::ModelPickerEntry>)>,
         model: Option<String>,
+        footer: Option<(String, String, usize)>,
         context_window: Option<u64>,
         hosted: bool,
     }
@@ -1003,6 +1004,7 @@ mod tests {
                 systems: Vec::new(),
                 overlay: None,
                 model: None,
+                footer: None,
                 context_window: None,
                 hosted: true,
             }
@@ -1050,6 +1052,10 @@ mod tests {
         fn set_model(&mut self, model: &str) {
             self.model = Some(model.to_string());
             self.inner.set_model(model);
+        }
+        fn set_model_footer(&mut self, model_id: &str, provider: &str, provider_count: usize) {
+            self.footer = Some((model_id.to_string(), provider.to_string(), provider_count));
+            self.set_model(model_id);
         }
         fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
             self.inner.set_header(branch, cwd);
@@ -1462,6 +1468,119 @@ name = "Grok 4 last"
         assert_eq!(
             view.toasts,
             vec!["duplicate model id: default/grok-4".to_string()]
+        );
+    }
+
+    #[test]
+    fn model_picker_uses_bare_id_and_brackets_a_named_provider() {
+        let mut catalog = provider_catalog(vec![bare_model(
+            "instruct_model",
+            "Qwen3.6 35B A3B",
+            None,
+            None,
+        )]);
+        catalog.providers[0].route_name = "xisoft".into();
+        let (current, entries) = model_overlay_from(&catalog, "xisoft", "instruct_model");
+        assert_eq!(current, "xisoft/instruct_model");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].token, "xisoft/instruct_model");
+        assert_eq!(entries[0].model_id, "instruct_model");
+        assert_eq!(entries[0].provider, "xisoft");
+        assert_eq!(entries[0].name, "Qwen3.6 35B A3B");
+
+        let implicit = provider_catalog(vec![bare_model("grok-4", "Grok 4", None, None)]);
+        let (current, entries) = model_overlay_from(&implicit, "default", "grok-4");
+        assert_eq!(current, "grok-4");
+        assert_eq!(entries[0].model_id, "grok-4");
+        assert!(entries[0].provider.is_empty());
+        assert_eq!(entries[0].name, "Grok 4");
+    }
+
+    #[tokio::test]
+    async fn model_footer_publishes_bare_id_and_provider_count() {
+        let (handle, mut cmd_rx) = dummy_session_handle();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let SessionCommand::SetRoute { respond_to, .. } = cmd {
+                    let _ = respond_to.send(Ok(()));
+                }
+            }
+        });
+        let mut catalog = provider_catalog(vec![bare_model(
+            "instruct_model",
+            "Qwen3.6 35B A3B",
+            None,
+            None,
+        )]);
+        catalog.providers[0].route_name = "xisoft".into();
+        let mut status = sample_status("other");
+        let mut memory = bare_route_memory();
+        let mut view = ModelProbe::null();
+        let queue = PromptQueueView::default();
+        handle_model_command(
+            &handle,
+            Some("instruct_model".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            None,
+            &mut catalog,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert_eq!(status.model, "instruct_model");
+        assert!(
+            view.systems
+                .iter()
+                .any(|line| line == "model instruct_model"),
+            "{:?}",
+            view.systems
+        );
+        assert_eq!(
+            view.footer.as_ref().map(|(id, provider, count)| (
+                id.as_str(),
+                provider.as_str(),
+                *count
+            )),
+            Some(("instruct_model", "xisoft", 1))
+        );
+
+        let mut other = catalog.providers[0].clone();
+        other.route_name = "other".into();
+        other.models[0].id = "other-model".into();
+        catalog.providers.push(other);
+        handle_model_command(
+            &handle,
+            Some("other-model".into()),
+            &queue,
+            &None,
+            &None,
+            &None,
+            None,
+            &mut catalog,
+            &mut memory,
+            &mut status,
+            &mut view,
+        )
+        .await;
+        assert_eq!(status.model, "(other) other-model");
+        assert!(
+            view.systems
+                .iter()
+                .any(|line| line == "model (other) other-model"),
+            "{:?}",
+            view.systems
+        );
+        assert_eq!(
+            view.footer.as_ref().map(|(id, provider, count)| (
+                id.as_str(),
+                provider.as_str(),
+                *count
+            )),
+            Some(("other-model", "other", 2))
         );
     }
 
@@ -1973,13 +2092,24 @@ id = "grok-3"
             &mut view,
         )
         .await;
+        let name_at = view
+            .systems
+            .iter()
+            .position(|line| line.contains("Model Name:"))
+            .expect("model name follows the list");
+        assert!(name_at >= 2, "{:?}", view.systems);
+        assert_eq!(view.systems[name_at - 1], "");
         assert!(
-            view.systems.iter().any(|line| line.contains("› grok-4")),
+            view.systems[..name_at]
+                .iter()
+                .any(|line| line.contains("› grok-4")),
             "{:?}",
             view.systems
         );
         assert!(
-            view.systems.iter().any(|line| line.contains("grok-3")),
+            view.systems[..name_at]
+                .iter()
+                .any(|line| line.contains("grok-3")),
             "{:?}",
             view.systems
         );

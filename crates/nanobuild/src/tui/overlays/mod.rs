@@ -161,7 +161,7 @@ impl OverlayHost {
             OverlayOpen::Model { current, entries } => {
                 let selected = entries
                     .iter()
-                    .position(|entry| entry.id == current)
+                    .position(|entry| entry.token == current)
                     .unwrap_or(0);
                 self.model = Some(ModelState {
                     current,

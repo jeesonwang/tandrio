@@ -111,6 +111,13 @@ impl TuiView {
                 .max(effort_rows)
                 .max(rename_rows)
                 .max(mention_rows),
+            card_footer_rows: self
+                .overlays
+                .model
+                .as_ref()
+                .filter(|state| !state.entries.is_empty())
+                .map(|_| model_overlay::NAME_FOOTER_ROWS)
+                .unwrap_or(0),
             confirmation: false,
             cue: cue_active && !self.overlays.queue_painted(),
             toast: self.toast.is_some(),

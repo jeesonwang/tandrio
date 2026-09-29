@@ -258,11 +258,11 @@ Messages 同时写思考开关和 effort，对齐 Pi 的 adaptive 路径，不�
 
 忙的范围与今天相同：队列忙、压缩进行中、rewind 进行中、skills reload 进行中。
 
-选择卡标题 `Model`。多家 provider 时行文是 `provider/id`；只有隐式一家时行文是裸 id。当前行前缀 `› `。`name` 与 id 不同时，名字用 DIM 放在右侧。Enter 选中并关闭，Esc 关闭。已是当前行则只关闭。
+选择卡标题 `Model`。行主文是模型 id，当前行前缀 `› `。不是隐式一家时，id 后面用 DIM 挂 `[provider]`。卡片底部与列表之间空一行，再画 DIM 的 `Model Name: {name}`，显示当前选中行的名字。高度不够时先去掉这行空白，名字仍留在底部。列表窗口仍是 8 行；空白和 `Model Name` 画在这 8 行之外，卡片因此增高。有滚动条时，名字行与模型行同宽，停在滚动条那一列之前。Enter 提交的仍是令牌：隐式一家是裸 id，否则是 `provider/id`。Enter 选中并关闭，Esc 关闭。已是当前行则只关闭。
 
-无叠层时，`/model` 逐行打印名单；直接切换成功时 system 一行 `model {标签}`。标签规则与卡片行文相同。
+无叠层时，`/model` 先逐行打印整份名单，再空一行，然后一行 `  Model Name: {name}`。当前模型不在名单里时不打印名字。直接切换成功时 system 一行 `model {标签}`。这一行的标签与底栏相同：一家是裸 id；多家是 `(provider) id`。
 
-确认成功后 footer 才改，见第 11.2 节。只有隐式一家时 footer 模型段仍是裸 id，例如 `grok-4 · default`。有多家时模型段是 `provider/id`，例如 `xai/grok-4.7 · default`。权限词、steer 和 `queued N` 的顺序与颜色不变。
+确认成功后 footer 才改，见第 11.2 节。底栏模型段始终是模型 id。可用模型来自多于一家 provider，且 `(provider) id` 放得进这一行时，才在 id 前面加上 `(provider)`；放不下就退回裸 id。只有一家时，即使路由名不是 `default`，底栏也是裸 id，例如 `instruct_model · default`。多家且放得下时是 `(xai) grok-4.7 · default`。权限词、steer 和 `queued N` 的顺序与颜色不变。
 
 打开卡时的重读失败：toast `config.toml: {错误}`，沿用上次成功的名单。重读成功但当前模型已不在名单里：不改变正在用的端点，toast `current model missing`。
 
@@ -282,7 +282,7 @@ TUI 成功时不 toast。无叠层时 system 一行 `thinking {level}`；不支�
 
 `/status` 在现有行之间插入三行。顺序为：
 
-1. `model`：与 footer 同一套标签
+1. `model`：与底栏相同。一家是裸 id；多家是 `(provider) id`。值列放不下 `(provider) id` 时退回裸 id。Enter 复制的是存下来的完整值。切换令牌仍由 `/model` 使用：隐式一家是裸 id，否则是 `provider/id`
 2. `thinking`：当前档；不支持时为 `unsupported`
 3. `input`：`text, image` 或 `text`
 4. `max output`：当前生效的最大输出 token 数
@@ -295,7 +295,7 @@ TUI 成功时不 toast。无叠层时 system 一行 `thinking {level}`；不支�
 
 超过 8 行时卡片照旧滚动。无叠层时按同样顺序打成 system 行。
 
-`/settings` 的 Startup model 候选项与 `/model` 是同一份有效名单。只有隐式一家时，右侧仍显示裸 id，Enter / Space 只写顶层 `model`，不新增 `provider` 键。有多家时，右侧显示 `provider/id`，写入顶层 `provider` 和裸 `model`。文件里的启动值已经不在名单中时，仍把该值插到名单最前，避免一循环就写丢。
+`/settings` 的 Startup model 候选项与 `/model` 是同一份有效名单。只有隐式一家时，右侧仍显示裸 id，Enter / Space 只写顶层 `model`，不新增 `provider` 键。除此之外，右侧显示 `id [provider]`，写入顶层 `provider` 和裸 `model`。文件里的启动值已经不在名单中时，仍把该值插到名单最前，避免一循环就写丢。同一个裸 id 落在多条路由、文件又没有 provider 时，当前值仍是这个裸 id。
 
 这一行不调用会话换模型，不写思考档、窗口或 `input`。下次启动的优先级仍是第 4 节。当前会话模型与这一行无关。
 

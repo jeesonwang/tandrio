@@ -1,3 +1,5 @@
+use ratatui::text::Line;
+
 use super::super::card::ScreenLayout;
 use super::super::slash::SlashEntryView;
 use super::*;
@@ -7,7 +9,7 @@ pub(super) struct CardPresentation {
     pub(super) title: String,
     pub(super) header_lines: Vec<String>,
     pub(super) body_lines: Vec<Line<'static>>,
-    pub(super) footer_lines: Vec<String>,
+    pub(super) footer_lines: Vec<Line<'static>>,
     pub(super) selected: Option<usize>,
     pub(super) hovered: Option<usize>,
     pub(super) is_permission: bool,
@@ -28,7 +30,7 @@ impl TuiView {
         let mut card_title = String::new();
         let mut card_header_lines = Vec::new();
         let mut card_body_lines = Vec::new();
-        let card_footer_lines = Vec::new();
+        let mut card_footer_lines = Vec::new();
         let mut card_selected = None;
         let mut card_hovered = None;
         let mut card_is_permission = false;
@@ -175,11 +177,17 @@ impl TuiView {
         {
             let selected = overlay.selected;
             let n = overlay.entries.len();
-            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
+            let footer_rows = if n == 0 {
+                0
+            } else {
+                model_overlay::NAME_FOOTER_ROWS
+            };
+            let vis = layout_card(screen.card, 0, n, footer_rows, 0).body.height as usize;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = "Model".to_string();
             card_body_lines = model_overlay::render(overlay, content_w);
-            let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
+            card_footer_lines = model_overlay::name_footer(overlay, content_w);
+            let probe = layout_card(screen.card, 0, n, footer_rows, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
                 selected.saturating_add(1).saturating_sub(vis)
@@ -187,13 +195,7 @@ impl TuiView {
                 0
             };
             card_scrollbar = scrollbar_thumb(scroll, n, vis);
-            card_layout = Some(layout_card(
-                screen.card,
-                0,
-                card_body_lines.len(),
-                0,
-                scroll,
-            ));
+            card_layout = Some(layout_card(screen.card, 0, n, footer_rows, scroll));
             card_selected = (!overlay.entries.is_empty()).then_some(selected);
         } else if let Some(overlay) = self
             .overlays

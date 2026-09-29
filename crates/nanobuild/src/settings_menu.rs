@@ -1,5 +1,5 @@
 use crate::config::{catalog_is_implicit_only, ProviderCatalog};
-use crate::tui::{cycle_permission_mode, model_footer_label};
+use crate::tui::cycle_permission_mode;
 use crate::{FollowUpBehavior, RunEditCards, ThemePreference};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +117,14 @@ pub struct StartupWrite {
     pub clear_provider: bool,
 }
 
+fn startup_choice_label(route_name: &str, model_id: &str, implicit: bool) -> String {
+    if implicit {
+        model_id.to_string()
+    } else {
+        format!("{model_id} [{route_name}]")
+    }
+}
+
 pub fn startup_selection(
     file_model: &str,
     file_provider: Option<&str>,
@@ -127,7 +135,7 @@ pub fn startup_selection(
     let mut writes = Vec::new();
     for provider in &catalog.providers {
         for model in &provider.models {
-            labels.push(model_footer_label(
+            labels.push(startup_choice_label(
                 &provider.route_name,
                 &model.id,
                 implicit,
@@ -153,7 +161,7 @@ pub fn startup_selection(
                     && candidate.models.iter().any(|model| model.id == file_model)
             });
             if !pair_in_catalog {
-                let file_label = format!("{provider}/{file_model}");
+                let file_label = startup_choice_label(provider, file_model, false);
                 if !labels.iter().any(|label| label == &file_label) {
                     labels.insert(0, file_label.clone());
                     writes.insert(
@@ -167,7 +175,7 @@ pub fn startup_selection(
                 }
                 return (file_label, labels, writes);
             }
-            let selected = model_footer_label(provider, file_model, false);
+            let selected = startup_choice_label(provider, file_model, false);
             return (selected, labels, writes);
         }
         let mut matched_routes = Vec::new();
@@ -177,13 +185,13 @@ pub fn startup_selection(
             }
         }
         if matched_routes.len() == 1 {
-            let selected = model_footer_label(matched_routes[0], file_model, false);
+            let selected = startup_choice_label(matched_routes[0], file_model, false);
             return (selected, labels, writes);
         }
     }
     let file_label = match file_provider {
         Some(provider) if !implicit && !provider.is_empty() => {
-            format!("{provider}/{file_model}")
+            startup_choice_label(provider, file_model, false)
         }
         _ => file_model.to_string(),
     };
@@ -296,14 +304,14 @@ mod tests {
             implicit_max_completion_tokens: None,
         };
         let (selected, labels, writes) = startup_selection("grok-4", None, &catalog);
-        assert_eq!(selected, "xai/grok-4");
+        assert_eq!(selected, "grok-4 [xai]");
         assert!(
             !labels.iter().any(|label| label == "grok-4"),
             "unique bare id must not be inserted as a missing row: {labels:?}"
         );
         let index = labels
             .iter()
-            .position(|label| label == "xai/grok-4")
+            .position(|label| label == "grok-4 [xai]")
             .expect("qualified row");
         assert_eq!(writes[index].provider.as_deref(), Some("xai"));
         assert_eq!(writes[index].model_id, "grok-4");
@@ -337,12 +345,12 @@ mod tests {
             implicit_max_completion_tokens: None,
         };
         let (selected, labels, writes) = startup_selection("grok-4", Some("xai"), &catalog);
-        assert_eq!(selected, "xai/grok-4");
-        assert_eq!(labels[0], "xai/grok-4");
+        assert_eq!(selected, "grok-4 [xai]");
+        assert_eq!(labels[0], "grok-4 [xai]");
         assert_eq!(writes[0].provider.as_deref(), Some("xai"));
         assert_eq!(writes[0].model_id, "grok-4");
         assert!(!writes[0].clear_provider);
-        assert_ne!(selected, "openai/grok-4");
+        assert_ne!(selected, "grok-4 [openai]");
     }
 
     fn startup_provider(route: &str, model_id: &str) -> crate::config::ProviderDefinition {

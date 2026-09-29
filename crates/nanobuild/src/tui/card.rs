@@ -194,6 +194,9 @@ pub(crate) struct LayoutRequest {
     pub permission_body_lines: usize,
     pub permission_footer_lines: u16,
     pub slash_rows: usize,
+    /// Rows drawn under the capped list, such as the model name. They do not
+    /// consume `MAX_BODY_ROWS`.
+    pub card_footer_rows: u16,
     pub confirmation: bool,
     pub cue: bool,
     pub toast: bool,
@@ -247,7 +250,7 @@ fn rgb(c: (u8, u8, u8)) -> Color {
     Color::Rgb(c.0, c.1, c.2)
 }
 
-fn truncate_width(text: &str, max: usize) -> String {
+pub(crate) fn truncate_width(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
@@ -658,6 +661,14 @@ pub(crate) fn layout_card(
             <= area.height
     };
 
+    // Keep one list row until extra footer lines are gone. The model card's
+    // second footer row is only the gap above `Model Name`.
+    while !fits(top, bottom, header_h, body_h, footer_h) && body_h > 1 {
+        body_h -= 1;
+    }
+    while !fits(top, bottom, header_h, body_h, footer_h) && footer_h > 1 {
+        footer_h -= 1;
+    }
     while !fits(top, bottom, header_h, body_h, footer_h) && body_h > 0 {
         body_h -= 1;
     }
@@ -758,6 +769,7 @@ fn preferred_card_height(req: &LayoutRequest) -> u16 {
             .saturating_add(foot)
     } else if req.slash_rows > 0 {
         2u16.saturating_add(req.slash_rows.min(MAX_BODY_ROWS) as u16)
+            .saturating_add(req.card_footer_rows)
     } else {
         0
     }
@@ -1282,7 +1294,7 @@ pub(crate) fn render_card(
     title: &str,
     header_lines: &[String],
     body_lines: &[Line<'static>],
-    footer_lines: &[String],
+    footer_lines: &[Line<'static>],
     selected: Option<usize>,
 ) {
     if layout.outer.width == 0 || layout.outer.height == 0 {
@@ -1383,7 +1395,24 @@ pub(crate) fn render_card(
         layout.visible_body.start,
         selected,
     );
-    paint_plain(frame, footer_lines, layout.footer, 0);
+    paint_footer(frame, footer_lines, layout.footer);
+}
+
+fn paint_footer(frame: &mut Frame<'_>, lines: &[Line<'static>], area: Rect) {
+    if area.height == 0 || area.width == 0 || lines.is_empty() {
+        return;
+    }
+    let count = area.height as usize;
+    let start = lines.len().saturating_sub(count);
+    let rows: Vec<Line> = (0..count)
+        .map(|row| {
+            lines
+                .get(start.saturating_add(row))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(rows), area);
 }
 
 pub(crate) fn render_permission_card(
@@ -1518,6 +1547,7 @@ mod tests {
             permission_body_lines: 0,
             permission_footer_lines: 1,
             slash_rows: 0,
+            card_footer_rows: 0,
             confirmation: false,
             cue: false,
             toast: false,
@@ -1858,6 +1888,30 @@ mod tests {
             layout.body.bottom() + 1,
             "gap before choices must stay when both body lines are visible"
         );
+    }
+
+    #[test]
+    fn model_card_keeps_eight_list_rows_and_the_name_footer() {
+        let mut r = req(80, 24);
+        r.slash_rows = 20;
+        r.card_footer_rows = 2;
+        let screen = allocate_screen(r);
+        assert_eq!(screen.card.height, 12);
+        let card = layout_card(screen.card, 0, 20, 2, 0);
+        assert_eq!(card.body.height, 8);
+        assert_eq!(card.footer.height, 2);
+    }
+
+    #[test]
+    fn short_card_keeps_a_list_row_before_the_model_name_gap() {
+        let tight = layout_card(area(40, 4), 0, 20, 2, 0);
+        assert_eq!(tight.body.height, 1);
+        assert_eq!(tight.footer.height, 1);
+
+        let roomy = layout_card(area(40, 5), 0, 1, 2, 0);
+        assert_eq!(roomy.body.height, 1);
+        assert_eq!(roomy.footer.height, 2);
+        assert_eq!(roomy.footer.y, roomy.body.bottom());
     }
 
     #[test]

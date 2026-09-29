@@ -12,27 +12,27 @@ use skills::{SkillDiagnostic, SkillInfo};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    catalog_is_implicit_only, load_process_catalog, resolve_model_token, write_skills_disabled,
-    FollowUpBehavior, ModelCapabilities, ModelCatalogEntry, ModelTokenError, ProcessEndpointInputs,
-    ProviderCatalog, ProviderDefinition,
+    available_provider_count, catalog_is_implicit_only, load_process_catalog, resolve_model_token,
+    write_skills_disabled, FollowUpBehavior, ModelCapabilities, ModelTokenError,
+    ProcessEndpointInputs, ProviderCatalog, ProviderDefinition,
 };
 use crate::extensions_ui::{
     classify_skill_source, format_mcp_status, format_skills_status, mcp_tools_by_server,
 };
 use crate::permission_ui::InteractivePermission;
 use crate::route_snapshots_from_catalog;
-use crate::tui::model_footer_label;
 use crate::tui::{
     fmt_tokens, permission_label, shorten_cwd, skill_slash_entries, slash_commands, SystemKind,
     ToastKind,
 };
+use crate::tui::{model_footer_label, model_status_label};
 use crate::ui::{
-    McpsOverlayRow, McpsServerSnapshot, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen,
-    OverlayRefresh, PromptQueueView, RewindPick, SessionPickerEntry, SessionView,
+    McpsOverlayRow, McpsServerSnapshot, ModelPickerEntry, OverlayAck, OverlayCommand, OverlayKind,
+    OverlayOpen, OverlayRefresh, PromptQueueView, RewindPick, SessionPickerEntry, SessionView,
     SkillsOverlayItem,
 };
 
-use super::runtime::{RouteMemory, StatusSnapshot};
+use super::runtime::{publish_model_footer, RouteMemory, StatusSnapshot};
 use super::session_ops::{reject_rewind_message, session_busy};
 
 pub(crate) fn rename_overlay_from(path: &Path, items: &[ConversationItem]) -> String {
@@ -73,27 +73,33 @@ pub(crate) fn model_overlay_from(
     catalog: &ProviderCatalog,
     route_name: &str,
     model_id: &str,
-) -> (String, Vec<ModelCatalogEntry>) {
+) -> (String, Vec<ModelPickerEntry>) {
     let implicit = catalog_is_implicit_only(catalog);
     let current = model_footer_label(route_name, model_id, implicit);
     let mut entries = Vec::new();
     for provider in &catalog.providers {
         for model in &provider.models {
-            let label = model_footer_label(&provider.route_name, &model.id, implicit);
-            let name = if model.name != model.id {
-                model.name.clone()
-            } else {
-                label.clone()
-            };
-            entries.push(ModelCatalogEntry {
-                id: label,
-                name,
-                context_window: model.context_window,
-                max_completion_tokens: model.max_completion_tokens,
+            entries.push(ModelPickerEntry {
+                token: model_footer_label(&provider.route_name, &model.id, implicit),
+                model_id: model.id.clone(),
+                provider: if implicit {
+                    String::new()
+                } else {
+                    provider.route_name.clone()
+                },
+                name: picker_name(model),
             });
         }
     }
     (current, entries)
+}
+
+fn picker_name(model: &ModelCapabilities) -> String {
+    if model.name.is_empty() {
+        model.id.clone()
+    } else {
+        model.name.clone()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -477,16 +483,28 @@ pub(crate) fn reload_model_catalog(
 pub(crate) fn dump_model_catalog(
     view: &mut dyn SessionView,
     current: &str,
-    entries: &[ModelCatalogEntry],
+    entries: &[ModelPickerEntry],
 ) {
+    let mut current_name = None;
     for entry in entries {
-        let line = if entry.id == current {
-            format!("› {}", entry.id)
-        } else {
-            entry.id.clone()
-        };
+        let marker = if entry.token == current { "› " } else { "  " };
+        let mut line = format!("{marker}{}", entry.model_id);
+        if !entry.provider.is_empty() {
+            line.push_str(&format!(" [{}]", entry.provider));
+        }
         view.system(&line, SystemKind::Info);
+        if entry.token == current {
+            current_name = Some(entry.name.clone());
+        }
     }
+    if let Some(name) = current_name {
+        view.system("", SystemKind::Info);
+        view.system(&format!("  Model Name: {name}"), SystemKind::Info);
+    }
+}
+
+fn display_model_label(catalog: &ProviderCatalog, route_name: &str, model_id: &str) -> String {
+    model_status_label(model_id, route_name, available_provider_count(catalog))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -517,6 +535,8 @@ pub(crate) async fn handle_model_command(
                 if !catalog_has_model(catalog, &status.route_name, &status.model_id) {
                     model_notice(view, "current model missing");
                 }
+                publish_model_footer(view, status, catalog);
+                status.model = display_model_label(catalog, &status.route_name, &status.model_id);
             }
             let (current, entries) =
                 model_overlay_from(catalog, &status.route_name, &status.model_id);
@@ -596,8 +616,7 @@ pub(crate) async fn apply_model_id(
         .await
     {
         Ok(()) => {
-            let implicit = catalog_is_implicit_only(catalog);
-            let label = model_footer_label(&resolved.route_name, &resolved.model.id, implicit);
+            let label = display_model_label(catalog, &resolved.route_name, &resolved.model.id);
             let label_changed = status.model != label;
             if !same {
                 remember_resolved_model(catalog, status, &resolved);
@@ -622,7 +641,7 @@ pub(crate) async fn apply_model_id(
                 refresh_status_windows(routes, status, &resolved.route_name, &resolved.model.id);
             }
             if !same || label_changed {
-                view.set_model(&status.model);
+                publish_model_footer(view, status, catalog);
             }
             view.set_context_window(status.context_window);
             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Model));
@@ -678,10 +697,9 @@ fn remember_resolved_model(
     status: &mut StatusSnapshot,
     resolved: &crate::config::ResolvedModel,
 ) {
-    let implicit = catalog_is_implicit_only(catalog);
     status.route_name = resolved.route_name.clone();
     status.model_id = resolved.model.id.clone();
-    status.model = model_footer_label(&resolved.route_name, &resolved.model.id, implicit);
+    status.model = display_model_label(catalog, &resolved.route_name, &resolved.model.id);
     status.reasoning = resolved.model.reasoning;
     status.thinking_map = resolved.model.thinking_map.clone();
     status.accepts_images = resolved.model.accepts_images;

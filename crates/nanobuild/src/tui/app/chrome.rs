@@ -104,8 +104,9 @@ impl TuiView {
         mention_open: bool,
     ) -> Line<'static> {
         if self.modal_is_open() {
+            let preferred = self.footer_model_text(usize::MAX);
             let footer = render_footer(
-                &self.model,
+                &preferred,
                 self.bypass,
                 self.accept_edits,
                 self.queued.len(),
@@ -113,6 +114,18 @@ impl TuiView {
             );
             if footer.width() <= width {
                 return paint_footer(&footer, self.bypass, self.accept_edits);
+            }
+            if preferred != self.model {
+                let bare = render_footer(
+                    &self.model,
+                    self.bypass,
+                    self.accept_edits,
+                    self.queued.len(),
+                    self.steer,
+                );
+                if bare.width() <= width {
+                    return paint_footer(&bare, self.bypass, self.accept_edits);
+                }
             }
         }
         let compact = self.compact_footer_hint(slash_open, mention_open);
@@ -175,9 +188,19 @@ impl TuiView {
         }
         let model_budget = width.saturating_sub(used + 3);
         if !self.model.is_empty() && model_budget >= 8 {
-            let model = truncate_ellipsis(&self.model, model_budget);
+            let model = truncate_ellipsis(&self.footer_model_text(model_budget), model_budget);
             parts.insert(usize::from(!hint.is_empty()), model);
         }
         paint_footer(&parts.join(" · "), self.bypass, self.accept_edits)
+    }
+
+    /// Bare model id, or `(provider) id` when several providers fit in `budget`.
+    fn footer_model_text(&self, budget: usize) -> String {
+        footer_model_segment(
+            &self.model,
+            &self.model_provider,
+            self.model_provider_count,
+            budget,
+        )
     }
 }

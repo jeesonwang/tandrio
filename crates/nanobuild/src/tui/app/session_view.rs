@@ -225,6 +225,15 @@ impl SessionView for TuiView {
 
     fn set_model(&mut self, model: &str) {
         self.model = model.to_string();
+        self.model_provider.clear();
+        self.model_provider_count = 0;
+        self.dirty = true;
+    }
+
+    fn set_model_footer(&mut self, model_id: &str, provider: &str, provider_count: usize) {
+        self.model = model_id.to_string();
+        self.model_provider = provider.to_string();
+        self.model_provider_count = provider_count;
         self.dirty = true;
     }
 

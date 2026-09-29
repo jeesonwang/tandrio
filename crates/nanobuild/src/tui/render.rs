@@ -238,13 +238,41 @@ pub fn render_header(
     line
 }
 
-/// Footer and `/model` row label. Bare id only for a catalog that is implicit `default`.
+/// `/model` submit token. Bare id only for a catalog that is implicit `default`.
 pub(crate) fn model_footer_label(route_name: &str, model_id: &str, implicit_only: bool) -> String {
     if implicit_only {
         model_id.to_string()
     } else {
         format!("{route_name}/{model_id}")
     }
+}
+
+/// `/status` model row and the `model {label}` system line, before a narrow row
+/// drops the provider. Bare id for one provider; `(provider) id` when several
+/// providers have models.
+pub(crate) fn model_status_label(
+    model_id: &str,
+    route_name: &str,
+    provider_count: usize,
+) -> String {
+    footer_model_segment(model_id, route_name, provider_count, usize::MAX)
+}
+
+/// Status-bar model segment. Bare id, unless more than one provider has models
+/// and `(provider) id` fits in `budget` columns.
+pub(crate) fn footer_model_segment(
+    model_id: &str,
+    provider: &str,
+    provider_count: usize,
+    budget: usize,
+) -> String {
+    if provider_count > 1 && !provider.is_empty() && !model_id.is_empty() {
+        let qualified = format!("({provider}) {model_id}");
+        if display_cols(&qualified) <= budget {
+            return qualified;
+        }
+    }
+    model_id.to_string()
 }
 
 pub fn render_footer(
@@ -2851,6 +2879,32 @@ mod tests {
     fn footer_model_label_qualifies_two_providers_and_keeps_implicit_bare() {
         assert_eq!(model_footer_label("xai", "grok-4.7", false), "xai/grok-4.7");
         assert_eq!(model_footer_label("default", "grok-4", true), "grok-4");
+        assert_eq!(
+            model_status_label("instruct_model", "xisoft", 1),
+            "instruct_model"
+        );
+        assert_eq!(model_status_label("grok-4.7", "xai", 2), "(xai) grok-4.7");
+    }
+
+    #[test]
+    fn footer_model_segment_prefixes_provider_only_when_it_fits() {
+        assert_eq!(
+            footer_model_segment("instruct_model", "xisoft", 1, 80),
+            "instruct_model"
+        );
+        assert_eq!(
+            footer_model_segment("instruct_model", "xisoft", 2, 80),
+            "(xisoft) instruct_model"
+        );
+        assert_eq!(
+            footer_model_segment("instruct_model", "xisoft", 2, 14),
+            "instruct_model"
+        );
+        assert_eq!(
+            footer_model_segment("Qwen/Qwen3-32B", "xai", 2, 80),
+            "(xai) Qwen/Qwen3-32B"
+        );
+        assert_eq!(footer_model_segment("grok-4", "", 2, 80), "grok-4");
     }
 
     #[test]

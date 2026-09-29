@@ -1,4 +1,3 @@
-use crate::config::ModelCatalogEntry;
 use crate::settings_menu::SettingsSnapshot;
 
 use super::snapshots::{McpsServerSnapshot, RewindPick, SessionPickerEntry, SkillsOverlayItem};
@@ -34,6 +33,16 @@ pub enum OverlayAck {
     Unhosted,
 }
 
+/// One row in the `/model` card. `token` is what Enter submits; the card paints `model_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelPickerEntry {
+    pub token: String,
+    pub model_id: String,
+    /// Empty omits the bracket. Otherwise the row ends with `[provider]`.
+    pub provider: String,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayOpen {
     Help {
@@ -56,7 +65,7 @@ pub enum OverlayOpen {
     },
     Model {
         current: String,
-        entries: Vec<ModelCatalogEntry>,
+        entries: Vec<ModelPickerEntry>,
     },
     Effort {
         current: String,

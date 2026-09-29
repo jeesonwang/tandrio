@@ -1227,6 +1227,48 @@ fn ux_fix_footer_preserves_approval_mode() {
 }
 
 #[test]
+fn footer_prefixes_provider_only_when_several_fit() {
+    let mut single = TuiView::headless_for_test(100, 24);
+    single.set_model_footer("instruct_model", "xisoft", 1);
+    single.draw().unwrap();
+    assert!(buffer_has(&single, "instruct_model"));
+    assert!(!buffer_has(&single, "(xisoft)"));
+    assert!(!buffer_has(&single, "xisoft/instruct_model"));
+
+    let mut wide = TuiView::headless_for_test(100, 24);
+    wide.set_model_footer("instruct_model", "xisoft", 2);
+    wide.draw().unwrap();
+    assert!(buffer_has(&wide, "(xisoft) instruct_model"));
+    assert!(!buffer_has(&wide, "xisoft/instruct_model"));
+
+    let mut narrow = TuiView::headless_for_test(48, 24);
+    narrow.set_model_footer("instruct_model", "xisoft", 2);
+    narrow.draw().unwrap();
+    let footer = buffer_row(&narrow, footer_row(&narrow));
+    assert!(
+        !footer.contains("(xisoft)"),
+        "narrow footer must drop the provider, got {footer:?}"
+    );
+    assert!(
+        footer.contains("instruct_model"),
+        "narrow footer must keep the model id, got {footer:?}"
+    );
+
+    let mut modal = TuiView::headless_for_test(30, 24);
+    modal.set_model_footer("instruct_model", "xisoft", 2);
+    modal.overlays.help = Some(super::super::super::overlays::HelpState {
+        session_id: String::new(),
+    });
+    let line: String = modal
+        .prepare_footer(30, false, false)
+        .spans
+        .iter()
+        .map(|span| span.content.clone())
+        .collect();
+    assert_eq!(line, "instruct_model · default");
+}
+
+#[test]
 fn footer_paints_permission_mode_colors() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_model("instruct_model");

@@ -94,14 +94,15 @@ use super::turn_status::TurnStatus;
 use super::BG_RESET;
 use super::{cue_palette, queue_palette, theme_paint, todo_palette};
 use super::{
-    fmt_tokens, render_footer, render_header, shorten_cwd, slash_argument_ghost, slash_ghost,
-    slash_matches_with, token_usage_style, tool_label, AnchorPoint, EntryId, Focus,
-    HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
-    SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToastKind, ToolFrame,
-    ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR,
-    ACCENT_PRIMARY, ACCENT_SUCCESS, BACKGROUND, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK,
-    DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER, INPUT_FOCUS,
-    MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    fmt_tokens, footer_model_segment, render_footer, render_header, shorten_cwd,
+    slash_argument_ghost, slash_ghost, slash_matches_with, token_usage_style, tool_label,
+    AnchorPoint, EntryId, Focus, HeaderPresentation, InputBox, LineStyle, PaintedLine,
+    ScrollAnchor, SessionView, SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor,
+    ToastKind, ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle,
+    ACCENT_ERROR, ACCENT_PRIMARY, ACCENT_SUCCESS, BACKGROUND, DIFF_DELETE, DIFF_DELETE_BG,
+    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER,
+    INPUT_FOCUS, MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG,
+    WRITING,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
@@ -251,6 +252,8 @@ pub struct TuiView {
     context_window: u64,
     auto_compact_threshold_percent: u8,
     model: String,
+    model_provider: String,
+    model_provider_count: usize,
     branch: Option<String>,
     cwd: PathBuf,
     cwd_disp: String,
@@ -375,6 +378,8 @@ impl TuiView {
             context_window: 0,
             auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
             model: String::new(),
+            model_provider: String::new(),
+            model_provider_count: 0,
             branch: None,
             cwd: PathBuf::new(),
             cwd_disp: String::new(),
