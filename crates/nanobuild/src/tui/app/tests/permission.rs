@@ -1245,6 +1245,8 @@ fn footer_prefixes_provider_only_when_several_fit() {
         .trim_start()
         .starts_with("(xisoft) instruct_model · high"));
     assert!(wide_footer.trim_end().ends_with("? Help"));
+    assert!(!wide_footer.contains("↵ Send"));
+    assert!(!wide_footer.contains("⇧↵ New line"));
 
     let mut narrow = TuiView::headless_for_test(32, 24);
     narrow.set_model_footer("instruct_model", "xisoft", 2, None);
@@ -1275,14 +1277,8 @@ fn footer_prefixes_provider_only_when_several_fit() {
 
 fn footer_plain(v: &TuiView, width: usize) -> String {
     let line = v.prepare_footer(width, false, false);
-    assert!(
-        line.width() <= width,
-        "footer wider than {width}: {line:?}"
-    );
-    line.spans
-        .iter()
-        .map(|span| span.content.clone())
-        .collect()
+    assert!(line.width() <= width, "footer wider than {width}: {line:?}");
+    line.spans.iter().map(|span| span.content.clone()).collect()
 }
 
 #[test]
@@ -1351,15 +1347,16 @@ fn footer_budget_counts_the_hint_gap_once_for_queued() {
 
     let mut no_model = TuiView::headless_for_test(80, 24);
     seed_two_queued(&mut no_model);
-    let shown = footer_plain(&no_model, 49);
+    let min_width = "↵ Send now   Ctrl+O Steer".width() + "queued 2".width() + 2;
+    let shown = footer_plain(&no_model, min_width);
     assert!(
         shown.contains("queued 2"),
         "queued count without a model still needs the two-column gap, got {shown:?}"
     );
-    let hidden = footer_plain(&no_model, 48);
+    let hidden = footer_plain(&no_model, min_width - 1);
     assert!(
         !hidden.contains("queued"),
-        "one column short of model text, gap, and hint must hide the count, got {hidden:?}"
+        "one column short of queue count, gap, and hint must hide the count, got {hidden:?}"
     );
 }
 

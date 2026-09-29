@@ -91,6 +91,8 @@ impl TuiView {
             "Enter fold · Tab input"
         } else if self.modal_is_open() {
             ""
+        } else if self.composer_action() == "↵ Send" {
+            "? Help"
         } else {
             self.composer_action()
         };
@@ -111,11 +113,13 @@ impl TuiView {
         } else if self.focus == Focus::Scrollback {
             "↑/↓ select · ←/→ fold · Tab input".into()
         } else if self.editing_queue.is_some() {
-            "↵ Save   Esc Cancel   ⇧↵ New line".into()
+            "↵ Save   Esc Cancel".into()
         } else if self.transcript.running_prompt_id().is_some() {
-            format!("{}   Ctrl+O Steer   ⇧↵ New line", self.composer_action())
+            format!("{}   Ctrl+O Steer", self.composer_action())
+        } else if self.composer_action() == "↵ Send" {
+            "? Help".into()
         } else {
-            format!("{}   ⇧↵ New line   ? Help", self.composer_action())
+            format!("{}   ? Help", self.composer_action())
         };
         let bare_width = self.model.width()
             + self
@@ -141,7 +145,11 @@ impl TuiView {
         if !self.queued.is_empty() {
             let queued = format!("queued {}", self.queued.len());
             let separator = if left.is_empty() { "" } else { " · " };
-            let gap = if hint.is_empty() || gap_reserved { 0 } else { 2 };
+            let gap = if hint.is_empty() || gap_reserved {
+                0
+            } else {
+                2
+            };
             if left.width() + separator.width() + queued.width() + gap <= left_budget {
                 left.push_str(separator);
                 left.push_str(&queued);

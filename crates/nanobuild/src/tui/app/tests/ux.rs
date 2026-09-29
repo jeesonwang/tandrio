@@ -268,15 +268,19 @@ fn ux_narrow_footer_keeps_actions_and_cancel_without_overflow() {
 }
 
 #[test]
-fn ux_footer_explains_enter_and_preserves_permission_mode() {
+fn ux_footer_keeps_context_actions_and_permission_mode() {
     let mut v = TuiView::headless_for_test(40, 12);
     v.set_model(&"long-model-name".repeat(12));
     v.input.set_text("draft");
     v.draw().unwrap();
-    assert!(buffer_has(&v, "↵ Send"));
+    let footer = buffer_row(&v, footer_row(&v));
+    assert!(footer.contains("? Help"), "{footer:?}");
+    assert!(!footer.contains("↵ Send"), "{footer:?}");
+    assert!(!footer.contains("⇧↵ New line"), "{footer:?}");
     seed_two_queued(&mut v);
     v.draw().unwrap();
     assert!(buffer_has(&v, "↵ Queue"), "{}", v.test_backend());
+    assert!(!buffer_row(&v, footer_row(&v)).contains("⇧↵ New line"));
     v.set_follow_up_behavior(FollowUpBehavior::Steer);
     v.draw().unwrap();
     assert!(buffer_has(&v, "↵ Steer"));
@@ -297,6 +301,7 @@ fn ux_footer_explains_enter_and_preserves_permission_mode() {
     assert!(v.begin_queue_edit("a".into()));
     v.draw().unwrap();
     assert!(buffer_has(&v, "↵ Save"));
+    assert!(!buffer_row(&v, footer_row(&v)).contains("⇧↵ New line"));
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.draw().unwrap();
     assert!(buffer_has(&v, "Enter send"), "{}", v.test_backend());
