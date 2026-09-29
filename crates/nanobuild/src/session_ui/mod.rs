@@ -991,7 +991,7 @@ mod tests {
         systems: Vec<String>,
         overlay: Option<(String, Vec<crate::ui::ModelPickerEntry>)>,
         model: Option<String>,
-        footer: Option<(String, String, usize)>,
+        footer: Option<(String, String, usize, Option<String>)>,
         context_window: Option<u64>,
         hosted: bool,
     }
@@ -1053,8 +1053,19 @@ mod tests {
             self.model = Some(model.to_string());
             self.inner.set_model(model);
         }
-        fn set_model_footer(&mut self, model_id: &str, provider: &str, provider_count: usize) {
-            self.footer = Some((model_id.to_string(), provider.to_string(), provider_count));
+        fn set_model_footer(
+            &mut self,
+            model_id: &str,
+            provider: &str,
+            provider_count: usize,
+            thinking: Option<&str>,
+        ) {
+            self.footer = Some((
+                model_id.to_string(),
+                provider.to_string(),
+                provider_count,
+                thinking.map(str::to_string),
+            ));
             self.set_model(model_id);
         }
         fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
@@ -1540,12 +1551,23 @@ name = "Grok 4 last"
             view.systems
         );
         assert_eq!(
-            view.footer.as_ref().map(|(id, provider, count)| (
+            view.footer.as_ref().map(|(id, provider, count, thinking)| (
                 id.as_str(),
                 provider.as_str(),
-                *count
+                *count,
+                thinking.as_deref(),
             )),
-            Some(("instruct_model", "xisoft", 1))
+            Some(("instruct_model", "xisoft", 1, None))
+        );
+
+        status.reasoning = true;
+        status.thinking = Some(ThinkingLevel::High);
+        super::runtime::publish_model_footer(&mut view, &status, &catalog);
+        assert_eq!(
+            view.footer
+                .as_ref()
+                .and_then(|(_, _, _, level)| level.as_deref()),
+            Some("high")
         );
 
         let mut other = catalog.providers[0].clone();
@@ -1575,12 +1597,13 @@ name = "Grok 4 last"
             view.systems
         );
         assert_eq!(
-            view.footer.as_ref().map(|(id, provider, count)| (
+            view.footer.as_ref().map(|(id, provider, count, thinking)| (
                 id.as_str(),
                 provider.as_str(),
-                *count
+                *count,
+                thinking.as_deref(),
             )),
-            Some(("other-model", "other", 2))
+            Some(("other-model", "other", 2, None))
         );
     }
 

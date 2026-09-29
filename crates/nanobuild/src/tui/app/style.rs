@@ -74,45 +74,32 @@ pub(super) fn paint_header(
     Line::from(spans)
 }
 
-pub(super) fn permission_mode_range(footer: &str, mode: &str) -> Option<(usize, usize)> {
-    if let Some(i) = footer.rfind(mode) {
-        return Some((i, i + mode.len()));
-    }
-    let segment = footer.rsplit_once(" · ").map(|(_, s)| s).unwrap_or(footer);
-    let stripped = segment.strip_suffix('\u{2026}')?;
-    if stripped.is_empty() || !mode.starts_with(stripped) {
-        return None;
-    }
-    let start = footer.len() - segment.len();
-    Some((start, footer.len()))
+pub(super) fn permission_label_style(bypass: bool, accept_edits: bool) -> Style {
+    let color = if bypass {
+        FAILED
+    } else if accept_edits {
+        WRITING
+    } else {
+        DIM
+    };
+    Style::default().fg(rgb(color))
 }
 
-pub(super) fn paint_footer(footer: &str, bypass: bool, accept_edits: bool) -> Line<'static> {
-    let dim = Style::default().fg(rgb(DIM));
-    let accent = if bypass {
-        Some(FAILED)
-    } else if accept_edits {
-        Some(WRITING)
-    } else {
-        None
-    };
-    let Some(accent) = accent else {
-        return Line::from(Span::styled(footer.to_string(), dim));
-    };
-    let mode = super::super::permission_label(bypass, accept_edits);
-    let Some((start, end)) = permission_mode_range(footer, mode) else {
-        return Line::from(Span::styled(footer.to_string(), dim));
-    };
+pub(super) fn paint_footer(left: &str, right: &str, width: usize) -> Line<'static> {
     let mut spans = Vec::new();
-    if start > 0 {
-        spans.push(Span::styled(footer[..start].to_string(), dim));
+    if !left.is_empty() {
+        spans.push(Span::styled(
+            left.to_string(),
+            Style::default().fg(rgb(MUTED)),
+        ));
     }
-    spans.push(Span::styled(
-        footer[start..end].to_string(),
-        Style::default().fg(rgb(accent)),
-    ));
-    if end < footer.len() {
-        spans.push(Span::styled(footer[end..].to_string(), dim));
+    if !right.is_empty() {
+        let gap = width.saturating_sub(left.width() + right.width());
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(
+            right.to_string(),
+            Style::default().fg(rgb(MUTED)),
+        ));
     }
     Line::from(spans)
 }

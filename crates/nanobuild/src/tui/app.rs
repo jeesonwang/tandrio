@@ -50,7 +50,7 @@ use protocol::ConversationItem;
 use ratatui::backend::CrosstermBackend;
 #[cfg(test)]
 use ratatui::backend::TestBackend;
-use ratatui::layout::{Alignment, Margin, Position, Rect};
+use ratatui::layout::{Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
@@ -94,15 +94,14 @@ use super::turn_status::TurnStatus;
 use super::BG_RESET;
 use super::{cue_palette, queue_palette, theme_paint, todo_palette};
 use super::{
-    fmt_tokens, footer_model_segment, render_footer, render_header, shorten_cwd,
-    slash_argument_ghost, slash_ghost, slash_matches_with, token_usage_style, tool_label,
-    AnchorPoint, EntryId, Focus, HeaderPresentation, InputBox, LineStyle, PaintedLine,
-    ScrollAnchor, SessionView, SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor,
-    ToastKind, ToolFrame, ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle,
-    ACCENT_ERROR, ACCENT_PRIMARY, ACCENT_SUCCESS, BACKGROUND, DIFF_DELETE, DIFF_DELETE_BG,
-    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER,
-    INPUT_FOCUS, MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG,
-    WRITING,
+    fmt_tokens, footer_model_segment, render_header, shorten_cwd, slash_argument_ghost,
+    slash_ghost, slash_matches_with, token_usage_style, tool_label, AnchorPoint, EntryId, Focus,
+    HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
+    SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToastKind, ToolFrame,
+    ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR,
+    ACCENT_PRIMARY, ACCENT_SUCCESS, BACKGROUND, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK,
+    DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER, INPUT_FOCUS,
+    MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
@@ -254,6 +253,7 @@ pub struct TuiView {
     model: String,
     model_provider: String,
     model_provider_count: usize,
+    thinking_level: Option<String>,
     branch: Option<String>,
     cwd: PathBuf,
     cwd_disp: String,
@@ -380,6 +380,7 @@ impl TuiView {
             model: String::new(),
             model_provider: String::new(),
             model_provider_count: 0,
+            thinking_level: None,
             branch: None,
             cwd: PathBuf::new(),
             cwd_disp: String::new(),

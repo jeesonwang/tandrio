@@ -44,23 +44,23 @@ impl TuiView {
 
     fn composer_action(&self) -> &'static str {
         if self.replace_pending {
-            "Enter unavailable"
+            "↵ Unavailable"
         } else if self.editing_queue.is_some() {
-            "Enter save"
+            "↵ Save"
         } else if self.input.buffer().trim().is_empty()
             && self.input.image_spans().is_empty()
             && !self.input.has_pending_continuation()
             && self.running_queue_head().is_some()
         {
-            "Enter send now"
+            "↵ Send now"
         } else if self.transcript.running_prompt_id().is_some() {
             if self.steer {
-                "Enter steer"
+                "↵ Steer"
             } else {
-                "Enter queue"
+                "↵ Queue"
             }
         } else {
-            "Enter send"
+            "↵ Send"
         }
     }
 
@@ -86,7 +86,7 @@ impl TuiView {
         } else if slash_open {
             "Enter submit · Esc"
         } else if self.editing_queue.is_some() {
-            "Enter save · Esc"
+            "↵ Save · Esc"
         } else if self.focus == Focus::Scrollback {
             "Enter fold · Tab input"
         } else if self.modal_is_open() {
@@ -103,41 +103,7 @@ impl TuiView {
         slash_open: bool,
         mention_open: bool,
     ) -> Line<'static> {
-        if self.modal_is_open() {
-            let preferred = self.footer_model_text(usize::MAX);
-            let footer = render_footer(
-                &preferred,
-                self.bypass,
-                self.accept_edits,
-                self.queued.len(),
-                self.steer,
-            );
-            if footer.width() <= width {
-                return paint_footer(&footer, self.bypass, self.accept_edits);
-            }
-            if preferred != self.model {
-                let bare = render_footer(
-                    &self.model,
-                    self.bypass,
-                    self.accept_edits,
-                    self.queued.len(),
-                    self.steer,
-                );
-                if bare.width() <= width {
-                    return paint_footer(&bare, self.bypass, self.accept_edits);
-                }
-            }
-        }
         let compact = self.compact_footer_hint(slash_open, mention_open);
-        let mode = super::super::permission_label(self.bypass, self.accept_edits);
-        // An elevated permission mode always stays visible. At narrow widths,
-        // the default mode yields to the action and its cancel key.
-        let mode =
-            if self.bypass || self.accept_edits || compact.width() + mode.width() + 3 <= width {
-                mode
-            } else {
-                ""
-            };
         let full = if let Some(hint) = self.footer_context_hint(slash_open) {
             hint.to_string()
         } else if self.modal_is_open() {
@@ -145,62 +111,69 @@ impl TuiView {
         } else if self.focus == Focus::Scrollback {
             "↑/↓ select · ←/→ fold · Tab input".into()
         } else if self.editing_queue.is_some() {
-            "Enter save · Esc cancel · Shift+Enter newline".into()
+            "↵ Save   Esc Cancel   ⇧↵ New line".into()
         } else if self.transcript.running_prompt_id().is_some() {
-            format!(
-                "{} · Ctrl+O steer · Shift+Enter newline",
-                self.composer_action()
-            )
+            format!("{}   Ctrl+O Steer   ⇧↵ New line", self.composer_action())
         } else {
-            format!("{} · Shift+Enter newline · ? help", self.composer_action())
+            format!("{}   ⇧↵ New line   ? Help", self.composer_action())
         };
-        let mode_width = mode.width();
-        if mode_width >= width {
-            return paint_footer(
-                &truncate_ellipsis(mode, width),
-                self.bypass,
-                self.accept_edits,
-            );
-        }
-        let hint_budget = width.saturating_sub(mode_width + if mode.is_empty() { 0 } else { 3 });
-        let hint = if full.width() <= hint_budget {
+        let bare_width = self.model.width()
+            + self
+                .thinking_level
+                .as_deref()
+                .map(|level| level.width() + 3)
+                .unwrap_or(0);
+        let fits_with_model = |hint: &str| {
+            hint.width() + bare_width + usize::from(!hint.is_empty() && !self.model.is_empty()) * 2
+                <= width
+        };
+        let hint = if fits_with_model(&full) {
             full
-        } else if compact.width() <= hint_budget {
+        } else if compact.width() <= width {
             compact
         } else {
-            // Keep the verb when dropping less important shortcut labels.
-            truncate_ellipsis(compact.split(" · ").next().unwrap_or(""), hint_budget)
+            truncate_ellipsis(compact.split(" · ").next().unwrap_or(""), width)
         };
-        let mut parts = Vec::new();
-        if !hint.is_empty() {
-            parts.push(hint.clone());
-        }
-        if !mode.is_empty() {
-            parts.push(mode.to_string());
-        }
-        let mut used = parts.join(" · ").width();
+        // left_budget already excludes the two-column gap when a model id and a hint are both present.
+        let gap_reserved = !hint.is_empty() && !self.model.is_empty();
+        let left_budget = width.saturating_sub(hint.width() + usize::from(gap_reserved) * 2);
+        let mut left = self.footer_model_text(left_budget);
         if !self.queued.is_empty() {
             let queued = format!("queued {}", self.queued.len());
-            if used + 3 + queued.width() <= width {
-                used += 3 + queued.width();
-                parts.push(queued);
+            let separator = if left.is_empty() { "" } else { " · " };
+            let gap = if hint.is_empty() || gap_reserved { 0 } else { 2 };
+            if left.width() + separator.width() + queued.width() + gap <= left_budget {
+                left.push_str(separator);
+                left.push_str(&queued);
             }
         }
-        let model_budget = width.saturating_sub(used + 3);
-        if !self.model.is_empty() && model_budget >= 8 {
-            let model = truncate_ellipsis(&self.footer_model_text(model_budget), model_budget);
-            parts.insert(usize::from(!hint.is_empty()), model);
-        }
-        paint_footer(&parts.join(" · "), self.bypass, self.accept_edits)
+        paint_footer(&left, &hint, width)
     }
 
-    /// Bare model id, or `(provider) id` when several providers fit in `budget`.
+    /// Show the model and active effort, with a provider prefix when it fits.
     fn footer_model_text(&self, budget: usize) -> String {
-        footer_model_segment(
+        if self.model.is_empty() || budget == 0 {
+            return String::new();
+        }
+        let suffix = self
+            .thinking_level
+            .as_deref()
+            .map(|level| format!(" · {level}"))
+            .unwrap_or_default();
+        // A long id keeps four columns for itself. A shorter id only needs its own width.
+        let model_floor = self.model.width().min(4);
+        let show_effort = !suffix.is_empty() && budget >= model_floor + suffix.width();
+        let model_budget = budget.saturating_sub(if show_effort { suffix.width() } else { 0 });
+        let model = footer_model_segment(
             &self.model,
             &self.model_provider,
             self.model_provider_count,
-            budget,
-        )
+            model_budget,
+        );
+        let mut text = truncate_ellipsis(&model, model_budget);
+        if show_effort {
+            text.push_str(&suffix);
+        }
+        text
     }
 }

@@ -255,7 +255,7 @@ fn ux_narrow_footer_keeps_actions_and_cancel_without_overflow() {
     v.draw().unwrap();
     let footer = buffer_row(&v, footer_row(&v));
     assert!(
-        footer.contains("Enter save") && footer.contains("Esc"),
+        footer.contains("↵ Save") && footer.contains("Esc"),
         "{footer:?}"
     );
     v.set_model("模型名称😀".repeat(20).as_str());
@@ -273,30 +273,30 @@ fn ux_footer_explains_enter_and_preserves_permission_mode() {
     v.set_model(&"long-model-name".repeat(12));
     v.input.set_text("draft");
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Enter send"));
+    assert!(buffer_has(&v, "↵ Send"));
     seed_two_queued(&mut v);
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Enter queue"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "↵ Queue"), "{}", v.test_backend());
     v.set_follow_up_behavior(FollowUpBehavior::Steer);
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Enter steer"));
+    assert!(buffer_has(&v, "↵ Steer"));
     v.set_permission_mode(true, false);
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Enter steer") && buffer_has(&v, "always-approve"));
+    assert!(buffer_has(&v, "↵ Steer") && buffer_has(&v, "always-approve"));
     v.set_permission_mode(false, false);
     v.clear_input();
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Enter send now"));
+    assert!(buffer_has(&v, "↵ Send now"));
     v.input.set_text("  \n \t");
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Enter send now"));
+    assert!(buffer_has(&v, "↵ Send now"));
     assert!(matches!(
         v.handle_crossterm(key_code(KeyCode::Enter)),
         Some(InputEvent::QueueSendNow(id)) if id == "a"
     ));
     assert!(v.begin_queue_edit("a".into()));
     v.draw().unwrap();
-    assert!(buffer_has(&v, "Enter save"));
+    assert!(buffer_has(&v, "↵ Save"));
     v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
     v.draw().unwrap();
     assert!(buffer_has(&v, "Enter send"), "{}", v.test_backend());

@@ -1229,20 +1229,25 @@ fn ux_fix_footer_preserves_approval_mode() {
 #[test]
 fn footer_prefixes_provider_only_when_several_fit() {
     let mut single = TuiView::headless_for_test(100, 24);
-    single.set_model_footer("instruct_model", "xisoft", 1);
+    single.set_model_footer("instruct_model", "xisoft", 1, None);
     single.draw().unwrap();
     assert!(buffer_has(&single, "instruct_model"));
     assert!(!buffer_has(&single, "(xisoft)"));
     assert!(!buffer_has(&single, "xisoft/instruct_model"));
 
     let mut wide = TuiView::headless_for_test(100, 24);
-    wide.set_model_footer("instruct_model", "xisoft", 2);
+    wide.set_model_footer("instruct_model", "xisoft", 2, Some("high"));
     wide.draw().unwrap();
-    assert!(buffer_has(&wide, "(xisoft) instruct_model"));
+    assert!(buffer_has(&wide, "(xisoft) instruct_model · high"));
     assert!(!buffer_has(&wide, "xisoft/instruct_model"));
+    let wide_footer = buffer_row(&wide, footer_row(&wide));
+    assert!(wide_footer
+        .trim_start()
+        .starts_with("(xisoft) instruct_model · high"));
+    assert!(wide_footer.trim_end().ends_with("? Help"));
 
-    let mut narrow = TuiView::headless_for_test(48, 24);
-    narrow.set_model_footer("instruct_model", "xisoft", 2);
+    let mut narrow = TuiView::headless_for_test(32, 24);
+    narrow.set_model_footer("instruct_model", "xisoft", 2, None);
     narrow.draw().unwrap();
     let footer = buffer_row(&narrow, footer_row(&narrow));
     assert!(
@@ -1255,7 +1260,7 @@ fn footer_prefixes_provider_only_when_several_fit() {
     );
 
     let mut modal = TuiView::headless_for_test(30, 24);
-    modal.set_model_footer("instruct_model", "xisoft", 2);
+    modal.set_model_footer("instruct_model", "xisoft", 2, None);
     modal.overlays.help = Some(super::super::super::overlays::HelpState {
         session_id: String::new(),
     });
@@ -1265,31 +1270,125 @@ fn footer_prefixes_provider_only_when_several_fit() {
         .iter()
         .map(|span| span.content.clone())
         .collect();
-    assert_eq!(line, "instruct_model · default");
+    assert_eq!(line, "(xisoft) instruct_model");
+}
+
+fn footer_plain(v: &TuiView, width: usize) -> String {
+    let line = v.prepare_footer(width, false, false);
+    assert!(
+        line.width() <= width,
+        "footer wider than {width}: {line:?}"
+    );
+    line.spans
+        .iter()
+        .map(|span| span.content.clone())
+        .collect()
 }
 
 #[test]
-fn footer_paints_permission_mode_colors() {
+fn footer_budget_shows_effort_beside_a_short_model_id() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_model_footer("o1", "", 1, Some("high"));
+    let line = footer_plain(&v, 40);
+    assert!(
+        line.contains("o1 · high") && line.contains("? Help"),
+        "short id must keep the level next to the long hint, got {line:?}"
+    );
+
+    v.set_model_footer("o1", "", 1, Some("minimal"));
+    let line = footer_plain(&v, 43);
+    assert!(
+        line.contains("o1 · minimal") && line.contains("? Help"),
+        "level must stay when the id is narrower than four columns, got {line:?}"
+    );
+}
+
+#[test]
+fn footer_budget_keeps_four_columns_for_a_long_model_id() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_model_footer("instruct_model", "", 1, Some("high"));
+    let with_level = footer_plain(&v, 19);
+    let truncated = truncate_ellipsis("instruct_model", 4);
+    assert!(
+        with_level.contains(&format!("{truncated} · high")),
+        "a wide id still yields four columns to the level, got {with_level:?}"
+    );
+    assert!(
+        !with_level.contains("instruct_model"),
+        "the id must be truncated before the level, got {with_level:?}"
+    );
+
+    let model_only = footer_plain(&v, 18);
+    assert!(
+        !model_only.contains("high"),
+        "one column short of the floor must keep the id and drop the level, got {model_only:?}"
+    );
+    assert!(
+        model_only.contains(&truncate_ellipsis("instruct_model", 10)),
+        "the whole leftover budget belongs to the id, got {model_only:?}"
+    );
+}
+
+#[test]
+fn footer_budget_counts_the_hint_gap_once_for_queued() {
+    let mut fits = TuiView::headless_for_test(80, 24);
+    fits.set_model("abcdefghijklmnopq");
+    seed_two_queued(&mut fits);
+    let line = footer_plain(&fits, 40);
+    assert!(
+        line.contains("abcdefghijklmnopq · queued 2") && line.contains("↵ Send now"),
+        "queued count must use the gap already reserved beside the hint, got {line:?}"
+    );
+
+    let mut tight = TuiView::headless_for_test(80, 24);
+    tight.set_model("abcdefghijklmnopqr");
+    seed_two_queued(&mut tight);
+    let line = footer_plain(&tight, 40);
+    assert!(
+        !line.contains("queued"),
+        "queued count must still drop when the model text leaves no room, got {line:?}"
+    );
+
+    let mut no_model = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut no_model);
+    let shown = footer_plain(&no_model, 49);
+    assert!(
+        shown.contains("queued 2"),
+        "queued count without a model still needs the two-column gap, got {shown:?}"
+    );
+    let hidden = footer_plain(&no_model, 48);
+    assert!(
+        !hidden.contains("queued"),
+        "one column short of model text, gap, and hint must hide the count, got {hidden:?}"
+    );
+}
+
+#[test]
+fn input_border_paints_permission_mode_colors() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_model("instruct_model");
 
     v.set_permission_mode(true, false);
     v.draw().unwrap();
-    let y = find_row(&v, "always-approve").expect("always-approve footer");
+    let y = v.geometry.input_area.bottom() - 1;
+    assert!(buffer_row(&v, y).contains("always-approve"));
     assert_eq!(fg_of_text(&v, y, "always-approve"), rgb(FAILED));
-    assert_eq!(fg_of_text(&v, y, "instruct_model"), rgb(DIM));
+    assert_eq!(fg_of_text(&v, footer_row(&v), "instruct_model"), rgb(MUTED));
+    assert!(!buffer_row(&v, footer_row(&v)).contains("always-approve"));
 
     v.set_permission_mode(false, true);
     v.draw().unwrap();
-    let y = find_row(&v, "accept-edits").expect("accept-edits footer");
+    let y = v.geometry.input_area.bottom() - 1;
+    assert!(buffer_row(&v, y).contains("accept-edits"));
     assert_eq!(fg_of_text(&v, y, "accept-edits"), rgb(WRITING));
-    assert_eq!(fg_of_text(&v, y, "instruct_model"), rgb(DIM));
+    assert_eq!(fg_of_text(&v, footer_row(&v), "instruct_model"), rgb(MUTED));
 
     v.set_permission_mode(false, false);
     v.draw().unwrap();
-    let y = find_row(&v, "instruct_model · default").expect("default footer");
+    let y = v.geometry.input_area.bottom() - 1;
+    assert!(buffer_row(&v, y).contains("default"));
     assert_eq!(fg_of_text(&v, y, "default"), rgb(DIM));
-    assert_eq!(fg_of_text(&v, y, "instruct_model"), rgb(DIM));
+    assert_eq!(fg_of_text(&v, footer_row(&v), "instruct_model"), rgb(MUTED));
 }
 
 #[test]

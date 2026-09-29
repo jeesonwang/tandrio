@@ -37,9 +37,16 @@ pub trait SessionView: Send {
     fn set_cancelling(&mut self);
     fn set_queue(&mut self, queue: &PromptQueueView);
     fn set_model(&mut self, model: &str);
-    /// Status-bar model. `provider_count` is how many providers currently have models.
-    fn set_model_footer(&mut self, model_id: &str, provider: &str, provider_count: usize) {
-        let _ = (provider, provider_count);
+    /// Status-bar model and active thinking level.
+    /// `provider_count` is how many providers currently have models.
+    fn set_model_footer(
+        &mut self,
+        model_id: &str,
+        provider: &str,
+        provider_count: usize,
+        thinking: Option<&str>,
+    ) {
+        let _ = (provider, provider_count, thinking);
         self.set_model(model_id);
     }
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path);

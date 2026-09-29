@@ -4000,7 +4000,11 @@ fn settings_terminal_theme_resets_bg_and_body_fg() {
         Color::Reset
     );
     assert_eq!(
-        fg_of_text(&v, footer_row(&v), "always-approve"),
+        fg_of_text(
+            &v,
+            find_row(&v, "always-approve").unwrap(),
+            "always-approve"
+        ),
         rgb(FAILED)
     );
     let blank = first_blank_cell(&v);

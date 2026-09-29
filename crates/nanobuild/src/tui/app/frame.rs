@@ -154,6 +154,8 @@ impl TuiView {
             Rect::default()
         };
         let footer_line = self.prepare_footer(width, slash_open, mention_open);
+        let permission_text = super::super::permission_label(self.bypass, self.accept_edits);
+        let permission_style = permission_label_style(self.bypass, self.accept_edits);
         let toast_line = self
             .toast
             .as_ref()
@@ -381,6 +383,19 @@ impl TuiView {
                     let mut block = Block::default().border_style(Style::default().fg(border));
                     if input_a.height >= 2 {
                         block = block.borders(Borders::ALL).border_type(BorderType::Rounded);
+                        let label_budget = (input_a.width as usize).saturating_sub(5);
+                        if label_budget > 0 {
+                            let label = truncate_ellipsis(permission_text, label_budget);
+                            let edge = Style::default().fg(border);
+                            block = block.title_bottom(
+                                Line::from(vec![
+                                    Span::styled(" ", edge),
+                                    Span::styled(label, permission_style),
+                                    Span::styled(" ─", edge),
+                                ])
+                                .right_aligned(),
+                            );
+                        }
                     }
                     f.render_widget(
                         Paragraph::new(input_lines)
@@ -404,10 +419,7 @@ impl TuiView {
                     }
                 }
                 if footer_a.height > 0 {
-                    f.render_widget(
-                        Paragraph::new(footer_line).alignment(Alignment::Right),
-                        footer_a,
-                    );
+                    f.render_widget(Paragraph::new(footer_line), footer_a);
                 }
                 if let Some(layout) = draw_card.as_ref() {
                     if card_is_permission {

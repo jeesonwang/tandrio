@@ -63,7 +63,7 @@ fn set_queue_auto_shows_unfocused() {
     assert!(!v.modal_overlay_open());
     let _ = v.draw();
     assert!(
-        buffer_has(&v, "Enter send now"),
+        buffer_has(&v, "↵ Send now"),
         "an empty composer can send the running queue head\n{}",
         v.test_backend()
     );
@@ -1751,10 +1751,10 @@ fn narrow_queue_keeps_confirm_and_cancel_hints() {
 }
 
 #[test]
-fn paint_footer_queued_and_steer_stay_dim() {
-    let line = paint_footer("model · accept-edits · steer · queued 2", false, true);
-    assert_fg_only(span_containing(&line, "accept-edits"), WRITING);
-    assert_fg_only(span_containing(&line, "model"), DIM);
-    assert_fg_only(span_containing(&line, "steer"), DIM);
-    assert_fg_only(span_containing(&line, "queued 2"), DIM);
+fn paint_footer_separates_queue_and_action() {
+    let line = paint_footer("model · queued 2", "↵ Send", 40);
+    assert_eq!(line.width(), 40);
+    assert_fg_only(span_containing(&line, "model"), MUTED);
+    assert_fg_only(span_containing(&line, "queued 2"), MUTED);
+    assert_fg_only(span_containing(&line, "↵ Send"), MUTED);
 }

@@ -255,5 +255,6 @@ pub(crate) fn publish_model_footer(
         &status.model_id,
         &status.route_name,
         available_provider_count(catalog),
+        status.thinking.map(|level| level.as_str()),
     );
 }
