@@ -454,6 +454,8 @@ pub(crate) fn host_session_factory(
             let percent = live.load(Ordering::SeqCst);
             let sampler = sampler_config_from_route(&chosen, percent)?;
             let mut wiring = wiring;
+            wiring.routes = memory.routes();
+            wiring.default_thinking_level = memory.default_thinking_level();
             wiring.startup_route = Some(memory.startup.clone());
             wiring.live_route = Some(memory.live.clone());
             wiring.active_route = Some(chosen);

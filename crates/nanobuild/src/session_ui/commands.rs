@@ -6,7 +6,7 @@ use shell::{FollowUpRoute, SessionCommand, SessionEvent, SessionHandle};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    load_provider_catalog, read_optional_top_level_string, read_startup_model,
+    load_process_catalog, read_optional_top_level_string, read_startup_model,
     write_follow_up_behavior, write_startup_selection, write_top_level_string, write_top_level_u8,
     ConfigWriteError, FollowUpBehavior,
 };
@@ -114,24 +114,28 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
                     .ok()
                     .flatten();
                 rt.startup_choices = match std::fs::read_to_string(&path) {
-                    Ok(text) => match load_provider_catalog(Some(&text), &model) {
-                        Ok(load) => {
-                            for warning in &load.warnings {
-                                model_notice(view, warning);
+                    Ok(text) => {
+                        let cli = rt.route_memory.endpoint_inputs.cli();
+                        let env = rt.route_memory.endpoint_inputs.env();
+                        match load_process_catalog(Some(&text), &cli, &env) {
+                            Ok(load) => {
+                                for warning in &load.warnings {
+                                    model_notice(view, warning);
+                                }
+                                let (selected, labels, writes) =
+                                    startup_selection(&model, provider.as_deref(), &load);
+                                rt.startup_model = selected;
+                                rt.startup_writes = writes;
+                                labels
                             }
-                            let (selected, labels, writes) =
-                                startup_selection(&model, provider.as_deref(), &load);
-                            rt.startup_model = selected;
-                            rt.startup_writes = writes;
-                            labels
+                            Err(err) => {
+                                model_notice(view, &format!("config.toml: {err}"));
+                                rt.startup_model = model;
+                                rt.startup_writes.clear();
+                                startup_choices(&rt.startup_model, &rt.startup_choices)
+                            }
                         }
-                        Err(err) => {
-                            model_notice(view, &format!("config.toml: {err}"));
-                            rt.startup_model = model;
-                            rt.startup_writes.clear();
-                            startup_choices(&rt.startup_model, &rt.startup_choices)
-                        }
-                    },
+                    }
                     Err(err) => {
                         model_notice(view, &format!("config.toml: {err}"));
                         rt.startup_model = model;

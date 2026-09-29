@@ -33,7 +33,9 @@ pub(crate) use route_bind::{
     bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
     thinking_for_snapshot, RouteMemoryState,
 };
-pub use route_bind::{route_snapshot_from_sampler, sampler_config_from_route};
+pub use route_bind::{
+    clamp_retained_thinking, route_snapshot_from_sampler, sampler_config_from_route,
+};
 pub(crate) use spawn::spawn;
 pub use steer::{
     interjection_reminder, InjectTestPause, INTERJECTION_NOTE, UNFINISHED_TASKS_REMINDER,

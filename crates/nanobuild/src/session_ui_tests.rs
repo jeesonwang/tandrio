@@ -431,6 +431,8 @@ fn test_runtime() -> SessionRuntime {
             providers: Vec::new(),
             warnings: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
+            implicit_context_window: None,
+            implicit_max_completion_tokens: None,
         },
         follow_up: FollowUpBehavior::Queue,
         running_key: None,
@@ -2759,6 +2761,7 @@ async fn session_ui_options_threads_initial_follow_up_behavior() {
         run_edit_cards: RunEditCards::Expanded,
         provider_catalog: None,
         endpoint_override_notice: None,
+        endpoint_inputs: crate::config::ProcessEndpointInputs::default(),
     };
     assert_eq!(options.follow_up_behavior, FollowUpBehavior::Steer);
 
@@ -7110,6 +7113,55 @@ async fn skill_command_prints_migration_hint() {
         .expect("ui should finish")
         .expect("ui task");
     assert_eq!(code, 0);
+}
+
+#[test]
+fn settings_process_catalog_includes_override_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+    )
+    .unwrap();
+    let mut rt = runtime_at(path.as_path());
+    rt.route_memory.endpoint_inputs.base_url = Some("https://override.example/v1".into());
+    rt.route_memory.endpoint_inputs.env_api_key = Some("snapshot-key".into());
+    rt.status.model = "session-model".into();
+    let mut view = RecordingView::new();
+    show_settings(&mut rt, &mut view);
+    assert!(rt.startup_choices.iter().any(|id| id == "default/grok-4"));
+    assert!(rt.startup_choices.iter().any(|id| id == "xai/grok-4"));
+    assert_eq!(rt.startup_model, "grok-4");
+    assert_eq!(rt.status.model, "session-model");
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("override"));
+}
+
+#[test]
+fn settings_process_catalog_uses_startup_model_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "api_key = \"file-key\"\nmodel = \"grok-4\"\n").unwrap();
+    let mut rt = runtime_at(path.as_path());
+    rt.route_memory.endpoint_inputs.model = Some("grok-3".into());
+    rt.status.model = "session-model".into();
+    let mut view = RecordingView::new();
+    show_settings(&mut rt, &mut view);
+    assert_eq!(rt.startup_choices, vec!["grok-4", "grok-3"]);
+    assert_eq!(rt.startup_model, "grok-4");
+    assert_eq!(rt.status.model, "session-model");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "api_key = \"file-key\"\nmodel = \"grok-4\"\n"
+    );
 }
 
 #[test]

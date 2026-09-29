@@ -20,10 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use agent::{AgentDefinition, PermissionMode};
 use protocol::ProviderScope;
-use sampler::{
-    derive_provider_scope, EndpointUpdate, SamplerConfig, DEFAULT_CONTEXT_WINDOW,
-    DEFAULT_MAX_COMPLETION_TOKENS,
-};
+use sampler::{derive_provider_scope, EndpointUpdate, SamplerConfig};
 use shell::{AgentHost, RouteSnapshot, SessionWiring};
 use tokio_util::sync::CancellationToken;
 use tools::PermissionHandle;
@@ -38,8 +35,8 @@ pub use config::{
     write_config_atomic, write_follow_up_behavior, write_skills_disabled, write_top_level_string,
     write_top_level_u8, AppConfig, ConfigDiagnostic, ConfigError, ConfigWriteError, EnvSnapshot,
     FollowUpBehavior, ModelCapabilities, ModelCatalogEntry, ModelCatalogLoad, ModelTokenError,
-    ProviderCatalog, ProviderDefinition, ResolvedModel, RunEditCards, SkillsDisabledError,
-    ThemePreference,
+    ProcessEndpointInputs, ProviderCatalog, ProviderDefinition, ResolvedModel, RunEditCards,
+    SkillsDisabledError, ThemePreference,
 };
 pub use headless::{merge_stdin_prompt, run_headless};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
@@ -100,18 +97,30 @@ pub(crate) fn route_snapshots_from_catalog(
     let mut routes = Vec::new();
     for provider in &catalog.providers {
         for model in &provider.models {
-            routes.push(route_snapshot_for_model(provider, model));
+            routes.push(route_snapshot_for_model(catalog, provider, model));
         }
     }
     routes
 }
 
 pub(crate) fn route_snapshot_for_model(
+    catalog: &config::ProviderCatalog,
     provider: &config::ProviderDefinition,
     model: &config::ModelCapabilities,
 ) -> RouteSnapshot {
-    let context = model.context_window.filter(|value| *value > 0);
-    let max_tokens = model.max_completion_tokens.filter(|value| *value > 0);
+    let implicit = provider.route_name == "default";
+    let (
+        context_window,
+        context_window_overridden,
+        max_completion_tokens,
+        max_completion_tokens_overridden,
+    ) = config::resolved_model_windows(
+        implicit,
+        model.context_window,
+        model.max_completion_tokens,
+        catalog.implicit_context_window,
+        catalog.implicit_max_completion_tokens,
+    );
     RouteSnapshot {
         route_name: provider.route_name.clone(),
         model_id: model.id.clone(),
@@ -123,10 +132,10 @@ pub(crate) fn route_snapshot_for_model(
             headers: provider.headers.clone(),
             query_params: provider.query_params.clone(),
             model: model.id.clone(),
-            context_window: context.unwrap_or(DEFAULT_CONTEXT_WINDOW),
-            max_completion_tokens: max_tokens.unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS),
-            context_window_overridden: context.is_some(),
-            max_completion_tokens_overridden: max_tokens.is_some(),
+            context_window,
+            max_completion_tokens,
+            context_window_overridden,
+            max_completion_tokens_overridden,
             model_discovery: provider.model_discovery,
             models_url: provider.models_url.clone(),
             models_inherit_request_config: provider.models_inherit_request_config,
@@ -145,27 +154,34 @@ fn catalog_route_snapshot(
     model: &config::ModelCapabilities,
     selected: bool,
 ) -> RouteSnapshot {
-    let context = model.context_window.filter(|value| *value > 0);
-    let max_tokens = model.max_completion_tokens.filter(|value| *value > 0);
+    let implicit = provider.route_name == "default";
+    let (resolved_context, resolved_context_overridden, resolved_max, resolved_max_overridden) =
+        config::resolved_model_windows(
+            implicit,
+            model.context_window,
+            model.max_completion_tokens,
+            cfg.catalog.implicit_context_window,
+            cfg.catalog.implicit_max_completion_tokens,
+        );
     let context_window = if selected {
         cfg.context_window
     } else {
-        context.unwrap_or(DEFAULT_CONTEXT_WINDOW)
+        resolved_context
     };
     let context_window_overridden = if selected {
         cfg.context_window_overridden
     } else {
-        context.is_some()
+        resolved_context_overridden
     };
     let max_completion_tokens = if selected {
         cfg.max_completion_tokens
     } else {
-        max_tokens.unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS)
+        resolved_max
     };
     let max_completion_tokens_overridden = if selected {
         cfg.max_completion_tokens_overridden
     } else {
-        max_tokens.is_some()
+        resolved_max_overridden
     };
     let accepts_images = if selected {
         cfg.accepts_images
@@ -355,6 +371,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         if cli.accept_edits {
             permission.set_accept_edits(true);
         }
+        let endpoint_inputs = config::ProcessEndpointInputs::from_startup(&cli, &env);
         return run_session_ui_with_options(
             cwd,
             definition,
@@ -372,6 +389,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
                 run_edit_cards: cfg.run_edit_cards,
                 provider_catalog: Some(cfg.catalog.clone()),
                 endpoint_override_notice: cfg.endpoint_override_notice,
+                endpoint_inputs,
             },
         )
         .await;

@@ -14,7 +14,8 @@ use skills::SkillInfo;
 use tokio::sync::oneshot;
 
 use crate::config::{
-    catalog_is_implicit_only, FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference,
+    catalog_is_implicit_only, FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog,
+    RunEditCards, ThemePreference,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::settings_menu::StartupWrite;
@@ -56,24 +57,42 @@ pub(crate) enum AfterCancel {
     Delete,
 }
 
+/// Route list and default thinking shared with the session factory.
+#[derive(Clone)]
+struct SharedRouteCatalog {
+    inner: Arc<Mutex<SharedRouteCatalogInner>>,
+}
+
+struct SharedRouteCatalogInner {
+    routes: Vec<RouteSnapshot>,
+    default_thinking_level: ThinkingLevel,
+}
+
 /// Process startup route, plus the live route `/new` and `/clear` read at call time.
 #[derive(Clone)]
 pub(crate) struct RouteMemory {
     pub startup: RouteSnapshot,
     pub live: Arc<Mutex<RouteSnapshot>>,
-    /// Snapshots last installed on the session. Status windows come from these.
-    pub routes: Vec<RouteSnapshot>,
+    catalog: SharedRouteCatalog,
+    /// Startup `--api` / `--base-url` / env overrides reapplied on `/model` reload.
+    pub endpoint_inputs: ProcessEndpointInputs,
 }
 
 impl RouteMemory {
     pub(crate) fn from_wiring(wiring: &SessionWiring, sampler: &SamplerConfig) -> Self {
-        let routes = wiring.routes.clone();
+        let catalog = SharedRouteCatalog {
+            inner: Arc::new(Mutex::new(SharedRouteCatalogInner {
+                routes: wiring.routes.clone(),
+                default_thinking_level: wiring.default_thinking_level,
+            })),
+        };
         if let Some(startup) = wiring.startup_route.clone() {
             if let Some(live) = wiring.live_route.clone() {
                 return Self {
                     startup,
                     live,
-                    routes,
+                    catalog,
+                    endpoint_inputs: ProcessEndpointInputs::default(),
                 };
             }
         }
@@ -88,8 +107,40 @@ impl RouteMemory {
         Self {
             startup,
             live,
-            routes,
+            catalog,
+            endpoint_inputs: ProcessEndpointInputs::default(),
         }
+    }
+
+    pub(crate) fn routes(&self) -> Vec<RouteSnapshot> {
+        self.catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .routes
+            .clone()
+    }
+
+    pub(crate) fn default_thinking_level(&self) -> ThinkingLevel {
+        self.catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .default_thinking_level
+    }
+
+    pub(crate) fn set_routes(
+        &self,
+        routes: Vec<RouteSnapshot>,
+        default_thinking_level: ThinkingLevel,
+    ) {
+        let mut guard = self
+            .catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.routes = routes;
+        guard.default_thinking_level = default_thinking_level;
     }
 
     /// Fill missing slots on `wiring` from `sampler` without replacing a slot already set.

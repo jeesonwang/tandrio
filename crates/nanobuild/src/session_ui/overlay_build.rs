@@ -7,13 +7,13 @@ use mcp::McpServerInfo;
 use protocol::{
     clamp_thinking_level, ApiBackend, AuthScheme, ConversationItem, SessionMetaItem, ThinkingLevel,
 };
-use shell::{RewindReport, SessionHandle};
+use shell::{clamp_retained_thinking, RewindReport, SessionHandle};
 use skills::{SkillDiagnostic, SkillInfo};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    catalog_is_implicit_only, load_provider_catalog, read_startup_model, resolve_model_token,
-    write_skills_disabled, FollowUpBehavior, ModelCapabilities, ModelCatalogEntry, ModelTokenError,
+    catalog_is_implicit_only, load_process_catalog, resolve_model_token, write_skills_disabled,
+    FollowUpBehavior, ModelCapabilities, ModelCatalogEntry, ModelTokenError, ProcessEndpointInputs,
     ProviderCatalog, ProviderDefinition,
 };
 use crate::extensions_ui::{
@@ -307,6 +307,8 @@ pub(crate) fn current_only_catalog(current_model: &str) -> ProviderCatalog {
         }],
         warnings: Vec::new(),
         default_thinking_level: ThinkingLevel::Medium,
+        implicit_context_window: None,
+        implicit_max_completion_tokens: None,
     }
 }
 
@@ -363,18 +365,33 @@ fn thinking_after_switch(
     clamp_thinking_level(requested, &available)
 }
 
-fn preserve_startup_windows(routes: &mut [shell::RouteSnapshot], startup: &shell::RouteSnapshot) {
+fn preserve_startup_windows(
+    routes: &mut [shell::RouteSnapshot],
+    startup: &shell::RouteSnapshot,
+    inputs: &ProcessEndpointInputs,
+) {
     let Some(route) = routes
         .iter_mut()
         .find(|route| route.route_name == startup.route_name && route.model_id == startup.model_id)
     else {
         return;
     };
-    route.endpoint.context_window = startup.endpoint.context_window;
-    route.endpoint.max_completion_tokens = startup.endpoint.max_completion_tokens;
-    route.endpoint.context_window_overridden = startup.endpoint.context_window_overridden;
-    route.endpoint.max_completion_tokens_overridden =
-        startup.endpoint.max_completion_tokens_overridden;
+    if let Some(context) = inputs
+        .cli_context_window
+        .filter(|value| *value > 0)
+        .or(inputs.env_context_window.filter(|value| *value > 0))
+    {
+        route.endpoint.context_window = context;
+        route.endpoint.context_window_overridden = true;
+    }
+    if let Some(max_tokens) = inputs
+        .cli_max_completion_tokens
+        .filter(|value| *value > 0)
+        .or(inputs.env_max_completion_tokens.filter(|value| *value > 0))
+    {
+        route.endpoint.max_completion_tokens = max_tokens;
+        route.endpoint.max_completion_tokens_overridden = true;
+    }
 }
 
 fn refresh_status_windows(
@@ -422,6 +439,7 @@ pub(crate) fn reload_model_catalog(
     path: Option<&Path>,
     current_model: &str,
     catalog: &mut ProviderCatalog,
+    inputs: &ProcessEndpointInputs,
     view: &mut dyn SessionView,
 ) -> bool {
     let loaded = match path {
@@ -432,9 +450,9 @@ pub(crate) fn reload_model_catalog(
             }
             Err(err) => Err(err.to_string()),
             Ok(text) => {
-                let implicit =
-                    read_startup_model(path).unwrap_or_else(|_| current_model.to_string());
-                load_provider_catalog(Some(&text), &implicit).map_err(|err| err.to_string())
+                let cli = inputs.cli();
+                let env = inputs.env();
+                load_process_catalog(Some(&text), &cli, &env).map_err(|err| err.to_string())
             }
         },
     };
@@ -487,13 +505,15 @@ pub(crate) async fn handle_model_command(
 ) {
     match id {
         None => {
-            let reloaded = reload_model_catalog(config_path, &status.model_id, catalog, view);
+            let inputs = memory.endpoint_inputs.clone();
+            let reloaded =
+                reload_model_catalog(config_path, &status.model_id, catalog, &inputs, view);
             if reloaded {
                 let mut routes = route_snapshots_from_catalog(catalog);
-                preserve_startup_windows(&mut routes, &memory.startup);
+                preserve_startup_windows(&mut routes, &memory.startup, &inputs);
                 let default_level = catalog.default_thinking_level;
                 handle.replace_routes(routes.clone(), default_level).await;
-                memory.routes = routes;
+                memory.set_routes(routes, default_level);
                 if !catalog_has_model(catalog, &status.route_name, &status.model_id) {
                     model_notice(view, "current model missing");
                 }
@@ -509,17 +529,10 @@ pub(crate) async fn handle_model_command(
             }
         }
         Some(id) => {
+            let routes = memory.routes();
             apply_model_id(
-                handle,
-                &id,
-                queue,
-                compact_rx,
-                rewind_rx,
-                skills_rx,
-                catalog,
-                &memory.routes,
-                status,
-                view,
+                handle, &id, queue, compact_rx, rewind_rx, skills_rx, catalog, &routes, memory,
+                status, view,
             )
             .await;
         }
@@ -536,6 +549,7 @@ pub(crate) async fn apply_model_id(
     skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
     catalog: &ProviderCatalog,
     routes: &[shell::RouteSnapshot],
+    memory: &RouteMemory,
     status: &mut StatusSnapshot,
     view: &mut dyn SessionView,
 ) {
@@ -566,6 +580,17 @@ pub(crate) async fn apply_model_id(
         }
         return;
     }
+    let current_endpoint = memory
+        .live
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .endpoint
+        .clone();
+    let matched = routes.iter().find(|route| {
+        route.route_name == resolved.route_name && route.model_id == resolved.model.id
+    });
+    let endpoint_changed =
+        matched.is_some_and(|route| session_endpoint_changed(&current_endpoint, &route.endpoint));
     match handle
         .set_route(resolved.route_name.clone(), resolved.model.id.clone())
         .await
@@ -576,10 +601,26 @@ pub(crate) async fn apply_model_id(
             let label_changed = status.model != label;
             if !same {
                 remember_resolved_model(catalog, status, &resolved);
+            } else if endpoint_changed {
+                if let Some(route) = matched {
+                    status.reasoning = route.reasoning;
+                    status.thinking_map = route.thinking_map.clone();
+                    status.accepts_images = route.endpoint.accepts_images;
+                    status.thinking = clamp_retained_thinking(
+                        route.reasoning,
+                        &route.thinking_map,
+                        status.thinking,
+                    );
+                }
+                if label_changed {
+                    status.model = label;
+                }
             } else if label_changed {
                 status.model = label;
             }
-            refresh_status_windows(routes, status, &resolved.route_name, &resolved.model.id);
+            if !same || endpoint_changed {
+                refresh_status_windows(routes, status, &resolved.route_name, &resolved.model.id);
+            }
             if !same || label_changed {
                 view.set_model(&status.model);
             }
@@ -591,6 +632,35 @@ pub(crate) async fn apply_model_id(
         }
         Err(err) => model_notice(view, &err),
     }
+}
+
+/// Discoverable windows can change on the live slot without an endpoint edit.
+fn session_endpoint_changed(
+    live: &sampler::EndpointUpdate,
+    target: &sampler::EndpointUpdate,
+) -> bool {
+    if live.base_url != target.base_url
+        || live.api_key != target.api_key
+        || live.api_backend != target.api_backend
+        || live.auth_scheme != target.auth_scheme
+        || live.headers != target.headers
+        || live.query_params != target.query_params
+        || live.model != target.model
+        || live.model_discovery != target.model_discovery
+        || live.models_url != target.models_url
+        || live.models_inherit_request_config != target.models_inherit_request_config
+        || live.include_stream_options != target.include_stream_options
+        || live.accepts_images != target.accepts_images
+        || live.context_window_overridden != target.context_window_overridden
+        || live.max_completion_tokens_overridden != target.max_completion_tokens_overridden
+    {
+        return true;
+    }
+    if target.context_window_overridden && live.context_window != target.context_window {
+        return true;
+    }
+    target.max_completion_tokens_overridden
+        && live.max_completion_tokens != target.max_completion_tokens
 }
 
 fn token_is_current_session(token: &str, status: &StatusSnapshot) -> bool {

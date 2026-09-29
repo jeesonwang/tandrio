@@ -348,7 +348,8 @@ impl TranscriptModel {
             | SessionEvent::OperationFinished { .. }
             | SessionEvent::Notice { .. }
             | SessionEvent::TodosUpdated { .. }
-            | SessionEvent::ImagesOmitted => {}
+            | SessionEvent::ImagesOmitted
+            | SessionEvent::ModelWindows { .. } => {}
             SessionEvent::CompactionCompleted {
                 elapsed,
                 before_tokens,

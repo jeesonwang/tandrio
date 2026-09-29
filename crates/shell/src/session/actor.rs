@@ -16,8 +16,9 @@ use super::commands::{
 use super::compact::{compact_chat, CompactFailKind, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
 use super::route_bind::{
-    bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_effort_level,
-    publish_in_effect, publish_live, thinking_for_snapshot, RouteBind, RouteMemoryState,
+    bind_recorded_route, clamp_retained_thinking, in_effect_endpoint, last_route,
+    memory_from_parts, publish_effort_level, publish_in_effect, publish_live,
+    thinking_for_snapshot, RouteBind, RouteMemoryState,
 };
 use super::steer::await_inject_pause;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
@@ -1410,6 +1411,46 @@ impl SessionActor {
         let same = self.turn_ctx.route_name == route_name
             && self.turn_ctx.provider_scope.model == model_id;
         if same && !self.turn_ctx.sampling_blocked {
+            if self.turn_ctx.sampler.current_endpoint() == snapshot.endpoint {
+                let _ = respond_to.send(Ok(()));
+                return;
+            }
+            // The route row only stores provider, model, and thinking. An
+            // address change still has to move the sampler and the request scope.
+            let scope = match sampler::derive_provider_scope(
+                snapshot.endpoint.api_backend,
+                None,
+                snapshot.model_id.clone(),
+                &snapshot.endpoint.base_url,
+            ) {
+                Ok(scope) => scope,
+                Err(_) => {
+                    let _ = respond_to.send(Err("model switch failed".into()));
+                    return;
+                }
+            };
+            let thinking = clamp_retained_thinking(
+                snapshot.reasoning,
+                &snapshot.thinking_map,
+                self.stored_thinking(),
+            );
+            if self
+                .turn_ctx
+                .sampler
+                .update_endpoint(snapshot.endpoint.clone())
+                .is_err()
+            {
+                let _ = respond_to.send(Err("model switch failed".into()));
+                return;
+            }
+            self.store_thinking(thinking);
+            publish_live(&self.turn_ctx.live_route, &snapshot, thinking);
+            self.turn_ctx.thinking_map = snapshot.thinking_map;
+            self.turn_ctx.reasoning = snapshot.reasoning;
+            self.turn_ctx.accepts_images = snapshot.endpoint.accepts_images;
+            self.turn_ctx.provider_scope = scope;
+            self.turn_ctx.compact.clear_sticky();
+            self.note_runtime_windows();
             let _ = respond_to.send(Ok(()));
             return;
         }
@@ -1465,7 +1506,38 @@ impl SessionActor {
         self.turn_ctx.provider_scope = scope;
         self.turn_ctx.sampling_blocked = false;
         self.turn_ctx.compact.clear_sticky();
+        self.note_runtime_windows();
         let _ = respond_to.send(Ok(()));
+    }
+
+    fn note_runtime_windows(&mut self) {
+        let context_window = self.turn_ctx.sampler.context_window();
+        let max_completion_tokens = self.turn_ctx.sampler.max_completion_tokens();
+        let sampler_model = self.turn_ctx.sampler.model();
+        let Some(slot) = self.turn_ctx.live_route.clone() else {
+            return;
+        };
+        let changed = {
+            let mut live = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if live.endpoint.model != sampler_model || live.model_id != sampler_model {
+                return;
+            }
+            if live.endpoint.context_window == context_window
+                && live.endpoint.max_completion_tokens == max_completion_tokens
+            {
+                false
+            } else {
+                live.endpoint.context_window = context_window;
+                live.endpoint.max_completion_tokens = max_completion_tokens;
+                true
+            }
+        };
+        if changed {
+            let _ = self.turn_ctx.events.send(SessionEvent::ModelWindows {
+                context_window,
+                max_completion_tokens,
+            });
+        }
     }
 
     async fn finish_failed_switch(
@@ -2161,6 +2233,10 @@ impl SessionActor {
     pub(crate) async fn run(mut self) {
         // Resume restores the ledger from sidecar; header/status only paint after Usage.
         self.turn_ctx.emit_usage().await;
+        let mut windows = self.turn_ctx.sampler.model_windows();
+        windows.borrow_and_update();
+        self.note_runtime_windows();
+        let mut windows_open = true;
         let mut stop = false;
         loop {
             let cmd = if let Some(cmd) = self.deferred.pop_front() {
@@ -2179,6 +2255,13 @@ impl SessionActor {
                         };
                         if self.handle_turn_finished(prompt_id, outcome).await {
                             stop = true;
+                        }
+                        continue;
+                    }
+                    changed = windows.changed(), if windows_open => {
+                        match changed {
+                            Ok(()) => self.note_runtime_windows(),
+                            Err(_) => windows_open = false,
                         }
                         continue;
                     }

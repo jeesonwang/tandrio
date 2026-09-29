@@ -292,6 +292,8 @@ mod tests {
             ],
             warnings: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
+            implicit_context_window: None,
+            implicit_max_completion_tokens: None,
         };
         let (selected, labels, writes) = startup_selection("grok-4", None, &catalog);
         assert_eq!(selected, "xai/grok-4");
@@ -314,6 +316,8 @@ mod tests {
             ],
             warnings: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
+            implicit_context_window: None,
+            implicit_max_completion_tokens: None,
         };
         let (selected, labels, _) = startup_selection("grok-4", None, &ambiguous);
         assert_eq!(selected, "grok-4");
@@ -329,6 +333,8 @@ mod tests {
             ],
             warnings: Vec::new(),
             default_thinking_level: protocol::ThinkingLevel::Medium,
+            implicit_context_window: None,
+            implicit_max_completion_tokens: None,
         };
         let (selected, labels, writes) = startup_selection("grok-4", Some("xai"), &catalog);
         assert_eq!(selected, "xai/grok-4");

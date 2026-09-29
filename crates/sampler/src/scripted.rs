@@ -8,7 +8,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::events::{SamplingError, SamplingEvent};
 use crate::handle::{
-    lock_runtime, EndpointUpdate, SamplerCommand, SamplerHandle, SamplerRuntimeConfig,
+    lock_runtime, publish_model_windows, EndpointUpdate, SamplerCommand, SamplerHandle,
+    SamplerRuntimeConfig,
 };
 
 pub enum ScriptedResponse {
@@ -74,6 +75,8 @@ pub fn scripted_handle_with_limits(
         max_completion_tokens,
         ..SamplerRuntimeConfig::default()
     }));
+    let (windows_tx, windows_rx) =
+        tokio::sync::watch::channel((context_window, max_completion_tokens));
     let handle = SamplerHandle {
         cmd_tx: cmd_tx.clone(),
         event_tx: event_tx.clone(),
@@ -97,12 +100,15 @@ pub fn scripted_handle_with_limits(
             include_stream_options: true,
             accepts_images: true,
         })),
+        windows_tx: windows_tx.clone(),
+        windows_rx,
     };
     tokio::spawn(scripted_actor(
         cmd_rx,
         cmd_tx,
         event_tx,
         runtime,
+        windows_tx,
         scripts,
         submits,
         active_requests,
@@ -117,6 +123,7 @@ async fn scripted_actor(
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     event_tx: broadcast::Sender<SamplingEvent>,
     runtime: Arc<Mutex<SamplerRuntimeConfig>>,
+    windows_tx: tokio::sync::watch::Sender<(u64, u32)>,
     scripts: Vec<ScriptedResponse>,
     submits: Arc<AtomicU32>,
     active_requests: Arc<AtomicU32>,
@@ -175,9 +182,16 @@ async fn scripted_actor(
                     let _ = ack.send(Err("sampler channel closed".to_string()));
                     continue;
                 }
-                let mut runtime = lock_runtime(&runtime);
-                runtime.context_window = update.context_window;
-                runtime.max_completion_tokens = update.max_completion_tokens;
+                {
+                    let mut runtime = lock_runtime(&runtime);
+                    runtime.context_window = update.context_window;
+                    runtime.max_completion_tokens = update.max_completion_tokens;
+                }
+                publish_model_windows(
+                    &windows_tx,
+                    update.context_window,
+                    update.max_completion_tokens,
+                );
                 let _ = ack.send(Ok(()));
             }
         }

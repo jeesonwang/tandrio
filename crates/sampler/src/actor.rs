@@ -15,7 +15,8 @@ use crate::client::{apply_auth, apply_headers, endpoint_url};
 use crate::config::{derive_provider_scope, SamplerConfig};
 use crate::events::{SamplingError, SamplingEvent};
 use crate::handle::{
-    lock_runtime, spawn_model_discovery, EndpointUpdate, SamplerCommand, SamplerRuntimeConfig,
+    lock_runtime, publish_model_windows, spawn_model_discovery, EndpointUpdate, SamplerCommand,
+    SamplerRuntimeConfig,
 };
 use crate::provider_error::normalize_provider_error;
 use crate::retry::{backoff_ms, classify_with_retry_hint, to_error, RetryClass, MAX_RETRIES};
@@ -29,6 +30,7 @@ pub async fn run(
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     event_tx: broadcast::Sender<SamplingEvent>,
     runtime: Arc<Mutex<SamplerRuntimeConfig>>,
+    windows_tx: tokio::sync::watch::Sender<(u64, u32)>,
     client: reqwest::Client,
 ) {
     let mut config = None;
@@ -99,7 +101,7 @@ pub async fn run(
                     }
                 };
                 let installing_first = config.is_none();
-                sync_runtime(&runtime, &built);
+                sync_runtime(&runtime, &windows_tx, &built);
                 if installing_first {
                     flush_pending(
                         &built,
@@ -132,11 +134,11 @@ pub async fn run(
                         discovered.context_window,
                         discovered.max_completion_tokens,
                     ) {
-                        sync_runtime(&runtime, current);
+                        sync_runtime(&runtime, &windows_tx, current);
                     }
                     continue;
                 }
-                sync_runtime(&runtime, &discovered);
+                sync_runtime(&runtime, &windows_tx, &discovered);
                 flush_pending(
                     &discovered,
                     &client,
@@ -187,10 +189,19 @@ fn config_from_endpoint_update(
     })
 }
 
-fn sync_runtime(runtime: &Mutex<SamplerRuntimeConfig>, config: &SamplerConfig) {
+fn sync_runtime(
+    runtime: &Mutex<SamplerRuntimeConfig>,
+    windows_tx: &tokio::sync::watch::Sender<(u64, u32)>,
+    config: &SamplerConfig,
+) {
     let mut runtime = lock_runtime(runtime);
     runtime.context_window = config.context_window;
     runtime.max_completion_tokens = config.max_completion_tokens;
+    publish_model_windows(
+        windows_tx,
+        config.context_window,
+        config.max_completion_tokens,
+    );
 }
 
 fn merge_discovered_windows(

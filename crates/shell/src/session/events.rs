@@ -127,6 +127,10 @@ pub enum SessionEvent {
     Usage {
         used_tokens: u64,
     },
+    ModelWindows {
+        context_window: u64,
+        max_completion_tokens: u32,
+    },
     OperationStarted {
         operation: SessionOperation,
     },

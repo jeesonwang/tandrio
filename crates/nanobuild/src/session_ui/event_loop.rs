@@ -309,6 +309,15 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     if let SessionEvent::Usage { used_tokens } = &event {
                         rt.status.used_tokens = Some(*used_tokens);
                     }
+                    if let SessionEvent::ModelWindows {
+                        context_window,
+                        max_completion_tokens,
+                    } = &event
+                    {
+                        rt.status.context_window = *context_window;
+                        rt.status.max_completion_tokens = *max_completion_tokens;
+                        view.set_context_window(*context_window);
+                    }
                     if let SessionEvent::McpServersUpdated {
                         epoch,
                         servers,

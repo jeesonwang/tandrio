@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use protocol::{ApiBackend, AuthScheme, ConversationRequest};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::actor;
 use crate::budget::{estimate_request_token_budget, RequestTokenEstimate};
@@ -94,6 +94,23 @@ pub struct SamplerHandle {
     pub(crate) subscriptions: Arc<AtomicU32>,
     pub(crate) runtime: Arc<Mutex<SamplerRuntimeConfig>>,
     pub(crate) endpoint: Arc<Mutex<EndpointUpdate>>,
+    pub(crate) windows_tx: watch::Sender<(u64, u32)>,
+    pub(crate) windows_rx: watch::Receiver<(u64, u32)>,
+}
+
+pub(crate) fn publish_model_windows(
+    windows_tx: &watch::Sender<(u64, u32)>,
+    context_window: u64,
+    max_completion_tokens: u32,
+) {
+    let pair = (context_window, max_completion_tokens);
+    windows_tx.send_if_modified(|current| {
+        if *current == pair {
+            return false;
+        }
+        *current = pair;
+        true
+    });
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -177,12 +194,15 @@ impl SamplerHandle {
             auto_compact_threshold_percent: config.auto_compact_threshold_percent,
         }));
         let endpoint = Arc::new(Mutex::new(EndpointUpdate::from_config(&config)));
+        let (windows_tx, windows_rx) =
+            watch::channel((config.context_window, config.max_completion_tokens));
         let client = reqwest::Client::new();
         tokio::spawn(actor::run(
             cmd_rx,
             cmd_tx.clone(),
             event_tx.clone(),
             runtime.clone(),
+            windows_tx.clone(),
             client.clone(),
         ));
         spawn_model_discovery(config, client, cmd_tx.clone());
@@ -192,6 +212,8 @@ impl SamplerHandle {
             subscriptions,
             runtime,
             endpoint,
+            windows_tx,
+            windows_rx,
         }
     }
 
@@ -288,6 +310,23 @@ impl SamplerHandle {
         self.runtime_config().context_window
     }
 
+    /// Runtime context window and max output. Discovery publishes here without
+    /// rewriting the endpoint last confirmed by `update_endpoint`.
+    pub fn model_windows(&self) -> watch::Receiver<(u64, u32)> {
+        self.windows_rx.clone()
+    }
+
+    /// Test stand-in for a discovery merge: runtime windows only.
+    #[cfg(feature = "test-util")]
+    pub fn test_set_runtime_windows(&self, context_window: u64, max_completion_tokens: u32) {
+        {
+            let mut runtime = lock_runtime(&self.runtime);
+            runtime.context_window = context_window;
+            runtime.max_completion_tokens = max_completion_tokens;
+        }
+        publish_model_windows(&self.windows_tx, context_window, max_completion_tokens);
+    }
+
     /// Endpoint last confirmed by `spawn` or `update_endpoint`.
     pub fn current_endpoint(&self) -> EndpointUpdate {
         lock_endpoint(&self.endpoint).clone()
@@ -360,6 +399,8 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, _) = broadcast::channel(1);
         let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig::default()));
+        let (windows_tx, windows_rx) =
+            watch::channel((DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS));
         let handle = SamplerHandle {
             cmd_tx,
             event_tx,
@@ -368,6 +409,8 @@ mod tests {
             endpoint: Arc::new(Mutex::new(EndpointUpdate::from_config(&sampler_config(
                 ProviderScope::new(ApiBackend::Responses, "provider", "expected-model"),
             )))),
+            windows_tx,
+            windows_rx,
         };
         let poisoned = std::panic::catch_unwind(move || {
             let _guard = runtime.lock().unwrap();

@@ -1,7 +1,7 @@
 # 多 provider、模型能力与 `/effort`
 
 日期：2026-09-28  
-状态：待审核  
+状态：已实现  
 范围：`config.toml` 可以登记多家 provider；每个模型声明上下文、最大输出、输入模态和思考档；`/model` 与 `/effort` 只改当前会话。  
 参考：Pi 的 `models.json` provider、`Model.contextWindow` / `maxTokens` / `input` / `reasoning` / `thinkingLevelMap`，以及 `getSupportedThinkingLevels` 的夹档。Grok `/effort` 的「不支持就不发请求」。nanobuild 现有的三套 API 编码。  
 姊妹 spec：`2026-09-11-tui-copy-status-model-design.md`、`2026-09-23-tui-settings-design.md`、`2026-09-24-image-input-design.md`、`2026-08-23-session-tui-design.md`、`2026-09-11-empty-session-discard-design.md`、`2026-09-24-rewind-picker-only-design.md`、`2026-09-18-compaction-strategy-design.md`。  
@@ -184,11 +184,11 @@ xhigh = "xhigh"
 
 ## 5. 能力如何跟着模型走
 
-`/model` 成功后，sampler 改到目标 provider 的整份端点：`api`、`base_url`、鉴权、请求头、query、模型发现相关项、`include_stream_options`、模型 id，以及按第 4 节窗口顺序的第 3 到第 6 步算出的窗口和最大输出。命令行和环境变量不参加这次计算。目标是隐式 provider 且模型自己没写窗口时，顶层同名字段仍算第 4 步。确认顺序见第 11.2 节。
+`/model` 成功后，sampler 改到目标 provider 的整份端点：`api`、`base_url`、鉴权、请求头、query、模型发现相关项、`include_stream_options`、模型 id，以及按第 4 节窗口顺序的第 3 到第 6 步算出的窗口和最大输出。窗口的命令行和环境变量不参加这次计算。第 4.1 节的 `--api`、`--base-url`、`NANOBUILD_BASE_URL` 和 `NANOBUILD_API_KEY` 仍覆盖本进程的隐式 `default`，包括 `/model` 重读目录之后。目标是隐式 provider 且模型自己没写窗口时，顶层同名字段仍算第 4 步。确认顺序见第 11.2 节。
 
 从下一轮采样起用新端点。当前 turn 不会被改写；忙时根本不切换，见第 8 节。
 
-路由名和重放作用域分开。`/model`、footer、`/settings` 和 route 里的 `provider` 是配置 id，例如 `xai` 或 `default`。`ProviderScope` 不使用这个名字。它的 `provider_id` 仍是端点指纹：`endpoint-` 加上 backend、换行、以及去掉 userinfo、query 和 fragment 之后的 `base_url` 的 SHA-256 前 8 字节的十六进制。`backend` 与 `model` 仍在 scope 里。因此只改 `base_url` 或 `api`、却沿用原来的 provider id 时，新请求的指纹会变，旧的 reasoning signature 和 Responses opaque state 不会重放到新端点。scope 对不上时沿用现在的规则，不放进请求。已经写在旧会话里的 `endpoint-…` 不回溯改写。
+路由名和重放作用域分开。`/model`、footer、`/settings` 和 route 里的 `provider` 是配置 id，例如 `xai` 或 `default`。`ProviderScope` 不使用这个名字。它的 `provider_id` 仍是端点指纹：`endpoint-` 加上 backend、换行、以及去掉 userinfo、query 和 fragment 之后的 `base_url` 的 SHA-256 前 8 字节的十六进制。`backend` 与 `model` 仍在 scope 里。因此只改 `base_url` 或 `api`、却沿用原来的 provider id 时，新请求的指纹会变，旧的 reasoning signature 和 Responses opaque state 不会重放到新端点。scope 对不上时沿用现在的规则，不放进请求。已经写在旧会话里的 `endpoint-…` 不回溯改写。同一 backend 和同一规范化 `base_url` 的两家 provider 共用这枚指纹。路由名、密钥和请求头都不进入指纹：路由名一变就会让旧 reasoning 对不上，密钥也不能写进会话。
 
 ### 5.1 输入模态
 
@@ -244,7 +244,7 @@ Messages 同时写思考开关和 effort，对齐 Pi 的 adaptive 路径，不�
 
 ## 8. `/model`
 
-斜杠帮助仍是 `Switch model for this session`。幽灵字改为 ` [provider/id]`。无参数打开卡，先按第 3 节重读文件。带一个令牌则用上次成功读到的名单直接切换，不打开卡。多于一个令牌是 `InvalidUsage`，usage 为 `/model [provider/id]`。
+斜杠帮助仍是 `Switch model for this session`。幽灵字改为 ` [provider/id]`。无参数打开卡，先按第 3 节重读文件。重读套用本进程启动时的端点覆盖，仍只改隐式 `default`。重读得到的目录替换当前会话的名单，并供这次进程之后的 `/new`、`/clear` 和 `/resume` 使用。启动选中模型的命令行与环境变量窗口仍留在该模型上。带一个令牌则用上次成功读到的名单直接切换，不打开卡。多于一个令牌是 `InvalidUsage`，usage 为 `/model [provider/id]`。
 
 令牌规则与第 4 节相同。`default/grok-4` 在隐式 provider 上始终合法。只有隐式这一家时，裸 id 也合法。
 
@@ -253,7 +253,8 @@ Messages 同时写思考开关和 effort，对齐 Pi 的 adaptive 路径，不�
 | 找不到 | toast `unknown model` |
 | 多家同名 | toast `ambiguous model: {id} ({provider/id, ...})`，不切换 |
 | 忙 | toast `busy`，不切换 |
-| 已是当前 provider 和模型 | 只关卡，不 toast，不追加路由 |
+| 已是当前 provider 和模型，端点也没变 | 只关卡，不 toast，不追加路由 |
+| 已是当前 provider 和模型，但目录里的端点已变 | 不 toast，不追加路由；按第 11.2 节确认新端点。确认失败则 sampler 与 footer 都保持旧端点，也不拒绝采样 |
 
 忙的范围与今天相同：队列忙、压缩进行中、rewind 进行中、skills reload 进行中。
 
@@ -317,7 +318,7 @@ TUI 成功时不 toast。无叠层时 system 一行 `thinking {level}`；不支�
 
 1. 先按第 4 节得到本次进程的启动路由。
 2. 文件里没有 route 时，使用启动路由，不 toast。
-3. 有 route 时取最后一条。provider 与模型仍在当前配置里则采用该 provider 现在的端点，按第 5 节重新计算指纹，思考档按当前映射夹好。夹完与文件里的值不同也不回写。端点相对当初写入时已经变化时，不重放旧的 opaque state。
+3. 有 route 时取最后一条。当前配置是最近一次成功的 `/model` 重读；还没重读过则是启动目录。provider 与模型仍在这份目录里则采用该 provider 现在的端点，按第 5 节重新计算指纹，思考档按当前映射夹好。夹完与文件里的值不同也不回写。端点相对当初写入时已经变化时，不重放旧的 opaque state。
 4. 最后一条的 provider 或模型已经不在配置里时，toast `route not in config: {provider}/{model}`，改用启动路由。
 
 `/rewind` 截断时去掉切点之后的 route。截断后的当前路由是剩余的最后一条；一家或模型已经不在配置里则改用本进程启动路由，并使用上面的 toast。sampler 跟着这条路由重绑。没有剩余 route 的旧文件使用本进程启动路由。rewind 本身不追加 route。
@@ -363,7 +364,8 @@ TUI 成功时不 toast。无叠层时 system 一行 `thinking {level}`；不支�
 - 零 `[[models]]` 的旧文件能启动，目录只有启动模型那一条。`[[models]]` 非空且不含启动模型时仍能启动，目录不自动加入它。
 - 跨源 `models_url` 在 `models_inherit_request_config` 未打开时不收到鉴权头、推理请求头和推理 query。同源目录仍继承。每家 provider 各自判断。
 - Messages 在选中非 `off` 档时同时发送 adaptive thinking 和 `output_config.effort`。选中 `off` 时只发送 `thinking: disabled`。`reasoning = false` 时两者都省略。
-- 只修改 provider 的 `base_url` 后，新请求的 `ProviderScope.provider_id` 变化，旧 reasoning 不重放。route 里的 provider 名可以不变。
+- 只修改 provider 的 `base_url` 后，新请求的 `ProviderScope.provider_id` 变化，旧 reasoning 不重放。route 里的 provider 名可以不变。再次选择当前模型时不追加 route，sampler 仍换到新地址。
+- `/model` 重读后，`--base-url` 仍作用在隐式 `default` 的每个模型上，具名 provider 不变。之后的 `/new` 和 `/resume` 使用这份目录。同一 backend 与同一规范化地址的两家 provider 仍共用 `ProviderScope` 指纹。
 - 纯文本模型的图片不进入压缩判定和输出预算。过滤快照与编码使用同一份 items。JSONL 仍保留原图片。
 - provider A 的发现迟到时，不覆盖已经切换到的 provider B，即使两边模型 id 相同。generation 或端点指纹不同的完成事件被丢弃。
 - v1 无 route 仍可读。v2 在写出 route 之前版本不变。首次 route 后头为 3，原条目还在。原子替换失败时原文件仍在。支持版本为 2 的读取拒绝 v3 头。

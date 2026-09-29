@@ -17,6 +17,8 @@ use tools::{
     PermissionRule, SessionPolicy,
 };
 
+use clap::Parser;
+
 use crate::cli::Cli;
 
 const DEFAULT_BASE_URL: &str = "https://api.x.ai/v1";
@@ -188,6 +190,10 @@ pub struct ProviderCatalog {
     pub providers: Vec<ProviderDefinition>,
     pub warnings: Vec<String>,
     pub default_thinking_level: ThinkingLevel,
+    /// Positive top-level `context_window`. Step 4 for implicit models that omit the field.
+    pub implicit_context_window: Option<u64>,
+    /// Positive top-level `max_completion_tokens`. Same step-4 rule as the context window.
+    pub implicit_max_completion_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +238,62 @@ pub enum ConfigError {
     AmbiguousModel { token: String, choices: String },
     #[error("{0}")]
     StartupFailed(String),
+}
+
+/// Endpoint overrides captured at process start. `/model` reload applies these
+/// again so a later model on implicit `default` keeps the startup URL.
+/// Window fields are the process-start CLI and env values. Reload keeps only
+/// those sides on the startup-selected model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessEndpointInputs {
+    pub api: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub env_api_key: Option<String>,
+    pub env_base_url: Option<String>,
+    pub env_model: Option<String>,
+    pub cli_context_window: Option<u64>,
+    pub cli_max_completion_tokens: Option<u32>,
+    pub env_context_window: Option<u64>,
+    pub env_max_completion_tokens: Option<u32>,
+}
+
+impl ProcessEndpointInputs {
+    pub fn from_startup(cli: &Cli, env: &EnvSnapshot) -> Self {
+        Self {
+            api: cli.api.clone(),
+            base_url: cli.base_url.clone(),
+            model: cli.model.clone(),
+            env_api_key: env.api_key.clone(),
+            env_base_url: env.base_url.clone(),
+            env_model: env.model.clone(),
+            cli_context_window: cli.context_window,
+            cli_max_completion_tokens: cli.max_completion_tokens,
+            env_context_window: env.context_window,
+            env_max_completion_tokens: env.max_completion_tokens,
+        }
+    }
+
+    pub(crate) fn cli(&self) -> Cli {
+        let mut cli = Cli::try_parse_from(["nanobuild"]).expect("empty cli");
+        cli.api = self.api.clone();
+        cli.base_url = self.base_url.clone();
+        cli.model = self.model.clone();
+        cli.context_window = self.cli_context_window;
+        cli.max_completion_tokens = self.cli_max_completion_tokens;
+        cli
+    }
+
+    pub(crate) fn env(&self) -> EnvSnapshot {
+        EnvSnapshot {
+            api_key: self.env_api_key.clone(),
+            base_url: self.env_base_url.clone(),
+            model: self.env_model.clone(),
+            context_window: self.env_context_window,
+            max_completion_tokens: self.env_max_completion_tokens,
+            ..EnvSnapshot::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -490,6 +552,63 @@ pub fn load_provider_catalog(
     )
 }
 
+/// Catalog a `/model` reload installs. Startup endpoint overrides stay on
+/// implicit `default`; named providers come from the file.
+pub fn load_process_catalog(
+    file_text: Option<&str>,
+    cli: &Cli,
+    env: &EnvSnapshot,
+) -> Result<ProviderCatalog, ConfigError> {
+    let doc = match file_text {
+        Some(text) => Some(
+            text.parse::<toml_edit::DocumentMut>()
+                .map_err(|_| ConfigError::InvalidToml)?,
+        ),
+        None => None,
+    };
+    let has_providers = doc.as_ref().and_then(|doc| doc.get("providers")).is_some();
+    let configured_ids = match doc.as_ref() {
+        Some(doc) => configured_provider_ids(doc),
+        None => Vec::new(),
+    };
+    let file_synthesizes_default = match doc.as_ref() {
+        None => true,
+        Some(doc) => doc.get("providers").is_none() || has_connection_key(doc),
+    };
+    let endpoint_override_requested = nonempty(cli.api.as_deref()).is_some()
+        || nonempty(cli.base_url.as_deref()).is_some()
+        || nonempty(env.base_url.as_deref()).is_some();
+    let mut route_names = Vec::new();
+    if !has_providers || file_synthesizes_default || endpoint_override_requested {
+        route_names.push("default".to_string());
+    }
+    route_names.extend(configured_ids);
+    let (catalog_file, _warnings) = match file_text {
+        Some(text) => catalog_file_lenient(text)?,
+        None => (CatalogFile::default(), Vec::new()),
+    };
+    let mut file = file_config_from_catalog(&catalog_file);
+    if let Some(doc) = doc.as_ref() {
+        file.provider = top_level_text(doc, "provider");
+        file.model = top_level_text(doc, "model");
+    }
+    let implicit_model_id = synthesis_model_id(cli, env, &file, &route_names);
+    let mut catalog =
+        load_provider_catalog_with_key(file_text, &implicit_model_id, env.api_key.clone())?;
+    apply_process_endpoint(
+        &mut catalog,
+        &file,
+        cli,
+        env,
+        has_providers,
+        &implicit_model_id,
+    )?;
+    if catalog.providers.is_empty() {
+        return Err(empty_catalog_error(&catalog.warnings));
+    }
+    Ok(catalog)
+}
+
 fn load_provider_catalog_with_key(
     file_text: Option<&str>,
     implicit_model_id: &str,
@@ -501,8 +620,6 @@ fn load_provider_catalog_with_key(
             let doc: toml_edit::DocumentMut = text.parse().map_err(|_| ConfigError::InvalidToml)?;
             let synthesize_default = doc.get("providers").is_none() || has_connection_key(&doc);
             let (file, warnings) = catalog_file_lenient(text)?;
-            // Typed fields reject a bad value. Startup still does not copy them onto models.
-            let _typed = (file.context_window, file.max_completion_tokens);
             (file, synthesize_default, warnings)
         }
     };
@@ -705,7 +822,30 @@ fn assemble_catalog(
         providers,
         warnings,
         default_thinking_level,
+        implicit_context_window: file.context_window.filter(|value| *value > 0),
+        implicit_max_completion_tokens: file.max_completion_tokens.filter(|value| *value > 0),
     }
+}
+
+/// Steps 3–4 for one model. A positive model field wins. An implicit model that
+/// omitted the field takes the positive top-level value and is then not discovered.
+pub(crate) fn resolved_model_windows(
+    implicit: bool,
+    model_context: Option<u64>,
+    model_max: Option<u32>,
+    top_context: Option<u64>,
+    top_max: Option<u32>,
+) -> (u64, bool, u32, bool) {
+    let top_context = if implicit { top_context } else { None };
+    let top_max = if implicit { top_max } else { None };
+    let context = positive_u64(model_context).or(positive_u64(top_context));
+    let max_tokens = positive_u32(model_max).or(positive_u32(top_max));
+    (
+        context.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+        context.is_some(),
+        max_tokens.unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS),
+        max_tokens.is_some(),
+    )
 }
 
 struct ProviderParts {
@@ -1667,6 +1807,59 @@ fn empty_catalog_error(warnings: &[String]) -> ConfigError {
     ConfigError::StartupFailed(message)
 }
 
+fn top_level_text(doc: &toml_edit::DocumentMut, key: &str) -> Option<String> {
+    let raw = doc.get(key).and_then(toml_edit::Item::as_str)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn file_config_from_catalog(file: &CatalogFile) -> FileConfig {
+    FileConfig {
+        api: file.api.clone(),
+        auth_scheme: file.auth_scheme.clone(),
+        base_url: file.base_url.clone(),
+        api_key: file.api_key.clone(),
+        models: file.models.clone(),
+        extra_headers: file.extra_headers.clone(),
+        env_http_headers: file.env_http_headers.clone(),
+        query_params: file.query_params.clone(),
+        model_discovery: file.model_discovery,
+        models_url: file.models_url.clone(),
+        models_inherit_request_config: file.models_inherit_request_config,
+        include_stream_options: file.include_stream_options,
+        context_window: file.context_window,
+        max_completion_tokens: file.max_completion_tokens,
+        ..FileConfig::default()
+    }
+}
+
+fn apply_process_endpoint(
+    catalog: &mut ProviderCatalog,
+    file: &FileConfig,
+    cli: &Cli,
+    env: &EnvSnapshot,
+    has_providers: bool,
+    implicit_model_id: &str,
+) -> Result<bool, ConfigError> {
+    if has_providers {
+        return apply_provider_endpoint_overrides(catalog, file, cli, env, implicit_model_id);
+    }
+    let legacy = resolve_legacy_endpoint(cli, env, file)?;
+    let has_default = catalog
+        .providers
+        .iter()
+        .any(|provider| provider.route_name == "default");
+    if !has_default {
+        rebuild_legacy_default(catalog, file, &legacy, implicit_model_id)?;
+    }
+    align_legacy_default(catalog, &legacy)?;
+    Ok(false)
+}
+
 fn resolve_legacy_endpoint(
     cli: &Cli,
     env: &EnvSnapshot,
@@ -1911,28 +2104,16 @@ pub fn load_config_with_dir(
     route_names.extend(configured_ids.iter().cloned());
     let implicit_model_id = synthesis_model_id(cli, env, &file, &route_names);
 
-    let legacy = if has_providers {
-        None
-    } else {
-        Some(resolve_legacy_endpoint(cli, env, &file)?)
-    };
     let mut catalog =
         load_provider_catalog_with_key(file_text, &implicit_model_id, env.api_key.clone())?;
-    let applied = if has_providers {
-        apply_provider_endpoint_overrides(&mut catalog, &file, cli, env, &implicit_model_id)?
-    } else if let Some(legacy) = legacy.as_ref() {
-        let has_default = catalog
-            .providers
-            .iter()
-            .any(|provider| provider.route_name == "default");
-        if !has_default {
-            rebuild_legacy_default(&mut catalog, &file, legacy, &implicit_model_id)?;
-        }
-        align_legacy_default(&mut catalog, legacy)?;
-        false
-    } else {
-        false
-    };
+    let applied = apply_process_endpoint(
+        &mut catalog,
+        &file,
+        cli,
+        env,
+        has_providers,
+        &implicit_model_id,
+    )?;
     if catalog.providers.is_empty() {
         return Err(empty_catalog_error(&catalog.warnings));
     }
@@ -3477,6 +3658,8 @@ thinking_level_map = { max = "max" }
             providers,
             warnings: Vec::new(),
             default_thinking_level: ThinkingLevel::Medium,
+            implicit_context_window: None,
+            implicit_max_completion_tokens: None,
         }
     }
 
@@ -3842,6 +4025,140 @@ id = "grok-4"
         assert!(cfg.context_window_overridden);
         assert_eq!(cfg.max_completion_tokens, 60);
         assert!(cfg.max_completion_tokens_overridden);
+    }
+
+    #[test]
+    fn implicit_top_level_windows_apply_to_omitted_models() {
+        let file = r#"
+auth_scheme = "none"
+context_window = 4242
+max_completion_tokens = 100
+
+[[models]]
+id = "grok-4"
+
+[[models]]
+id = "grok-3"
+context_window = 50
+
+[[providers]]
+id = "named"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "plain"
+"#;
+        let catalog =
+            load_process_catalog(Some(file), &settings_cli(), &EnvSnapshot::default()).unwrap();
+        let implicit = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "default")
+            .unwrap();
+        let grok4 = implicit
+            .models
+            .iter()
+            .find(|model| model.id == "grok-4")
+            .unwrap();
+        let named = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "named")
+            .unwrap();
+        assert!(grok4.context_window.is_none());
+        assert!(named.models[0].context_window.is_none());
+        assert_eq!(catalog.implicit_context_window, Some(4242));
+        assert_eq!(catalog.implicit_max_completion_tokens, Some(100));
+
+        let routes = crate::route_snapshots_from_catalog(&catalog);
+        let window = |route_name: &str, model_id: &str| {
+            let route = routes
+                .iter()
+                .find(|route| route.route_name == route_name && route.model_id == model_id)
+                .unwrap_or_else(|| panic!("missing {route_name}/{model_id}"));
+            (
+                route.endpoint.context_window,
+                route.endpoint.context_window_overridden,
+                route.endpoint.max_completion_tokens,
+                route.endpoint.max_completion_tokens_overridden,
+            )
+        };
+        assert_eq!(window("default", "grok-4"), (4242, true, 100, true));
+        assert_eq!(window("default", "grok-3"), (50, true, 100, true));
+        assert_eq!(
+            window("named", "plain"),
+            (
+                DEFAULT_CONTEXT_WINDOW,
+                false,
+                DEFAULT_MAX_COMPLETION_TOKENS,
+                false
+            )
+        );
+
+        let mut cli = settings_cli();
+        cli.context_window = Some(7);
+        let cfg = load_config(&cli, &EnvSnapshot::default(), Some(file)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let wiring = crate::session_wiring_from_app_config(
+            &cfg,
+            dir.path(),
+            protocol::ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+        )
+        .unwrap();
+        let startup = |route_name: &str, model_id: &str| {
+            let route = wiring
+                .routes
+                .iter()
+                .find(|route| route.route_name == route_name && route.model_id == model_id)
+                .unwrap_or_else(|| panic!("missing {route_name}/{model_id}"));
+            (
+                route.endpoint.context_window,
+                route.endpoint.context_window_overridden,
+                route.endpoint.max_completion_tokens,
+                route.endpoint.max_completion_tokens_overridden,
+            )
+        };
+        assert_eq!(startup("default", "grok-4"), (7, true, 100, true));
+        assert_eq!(startup("default", "grok-3"), (50, true, 100, true));
+        assert_eq!(
+            startup("named", "plain"),
+            (
+                DEFAULT_CONTEXT_WINDOW,
+                false,
+                DEFAULT_MAX_COMPLETION_TOKENS,
+                false
+            )
+        );
+
+        let zero = load_process_catalog(
+            Some(
+                r#"
+auth_scheme = "none"
+context_window = 0
+max_completion_tokens = 0
+
+[[models]]
+id = "grok-4"
+"#,
+            ),
+            &settings_cli(),
+            &EnvSnapshot::default(),
+        )
+        .unwrap();
+        assert!(zero.implicit_context_window.is_none());
+        assert!(zero.implicit_max_completion_tokens.is_none());
+        let zero_routes = crate::route_snapshots_from_catalog(&zero);
+        assert_eq!(
+            zero_routes[0].endpoint.context_window,
+            DEFAULT_CONTEXT_WINDOW
+        );
+        assert!(!zero_routes[0].endpoint.context_window_overridden);
+        assert_eq!(
+            zero_routes[0].endpoint.max_completion_tokens,
+            DEFAULT_MAX_COMPLETION_TOKENS
+        );
+        assert!(!zero_routes[0].endpoint.max_completion_tokens_overridden);
     }
 
     #[test]
@@ -4350,6 +4667,55 @@ input = ["text"]
             cfg.endpoint_override_notice,
             Some("endpoint override applies to provider default")
         );
+    }
+
+    #[test]
+    fn process_catalog_reload_keeps_endpoint_override_on_every_default_model() {
+        let mut cli = settings_cli();
+        cli.base_url = Some("https://override.example/v1".to_string());
+        let env = EnvSnapshot {
+            api_key: Some("env-secret".into()),
+            ..Default::default()
+        };
+        let text = r#"
+base_url = "https://file.example/v1"
+api_key = "file-key"
+
+[[models]]
+id = "grok-4"
+
+[[models]]
+id = "grok-3"
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+"#;
+        let catalog = load_process_catalog(Some(text), &cli, &env).unwrap();
+        let implicit = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "default")
+            .unwrap();
+        assert_eq!(implicit.base_url, "https://override.example/v1");
+        assert_eq!(implicit.api_key.as_deref(), Some("file-key"));
+        let ids: Vec<_> = implicit
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(ids, ["grok-4", "grok-3"]);
+        let named = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "xai")
+            .unwrap();
+        assert_eq!(named.base_url, "https://named.example/v1");
+        assert_eq!(named.api_key.as_deref(), Some("named-key"));
     }
 
     #[test]

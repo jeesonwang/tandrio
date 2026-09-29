@@ -410,6 +410,7 @@ async fn interactive_new_wires_mcp_and_spawns_fixture() {
             run_edit_cards: RunEditCards::Expanded,
             provider_catalog: None,
             endpoint_override_notice: None,
+            endpoint_inputs: nanobuild::ProcessEndpointInputs::default(),
         },
         Some(input_rx),
     ));
@@ -448,6 +449,7 @@ async fn interactive_resume_wires_mcp_and_spawns_fixture() {
             run_edit_cards: RunEditCards::Expanded,
             provider_catalog: None,
             endpoint_override_notice: None,
+            endpoint_inputs: nanobuild::ProcessEndpointInputs::default(),
         },
         Some(input_rx),
     ));

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use protocol::{ConversationItem, RouteItem, ThinkingLevel};
+use protocol::{clamp_thinking_level, ConversationItem, RouteItem, ThinkingLevel};
 use sampler::{derive_provider_scope, EndpointUpdate, SamplerConfig, SamplerHandle};
 
 use super::RouteSnapshot;
@@ -90,6 +90,21 @@ pub(crate) fn endpoint_from_sampler(config: &SamplerConfig) -> EndpointUpdate {
         include_stream_options: config.include_stream_options,
         accepts_images: config.accepts_images,
     }
+}
+
+pub fn clamp_retained_thinking(
+    reasoning: bool,
+    map: &BTreeMap<ThinkingLevel, String>,
+    current: Option<ThinkingLevel>,
+) -> Option<ThinkingLevel> {
+    if !reasoning {
+        return None;
+    }
+    let Some(current) = current else {
+        return None;
+    };
+    let available: Vec<ThinkingLevel> = map.keys().copied().collect();
+    clamp_thinking_level(current, &available)
 }
 
 pub(crate) fn thinking_for_snapshot(

@@ -181,7 +181,8 @@ impl TurnStatus {
             | SessionEvent::TurnPreparing { .. }
             | SessionEvent::Notice { .. }
             | SessionEvent::TodosUpdated { .. }
-            | SessionEvent::ImagesOmitted => {}
+            | SessionEvent::ImagesOmitted
+            | SessionEvent::ModelWindows { .. } => {}
         }
     }
 

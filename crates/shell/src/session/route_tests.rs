@@ -1635,3 +1635,296 @@ async fn wait_queued(events: &mut super::SessionEventReceiver, count: usize) {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_same_model_applies_changed_endpoint() {
+    let startup = route_snapshot(
+        "alpha",
+        "alpha-model",
+        "https://old.example/v1",
+        ApiBackend::ChatCompletions,
+        100_000,
+        true,
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    let live = Arc::new(Mutex::new(startup.clone()));
+    let scope = sampler::derive_provider_scope(
+        ApiBackend::ChatCompletions,
+        None,
+        "alpha-model",
+        "https://old.example/v1",
+    )
+    .unwrap();
+    let wiring = SessionWiring::new(scope)
+        .with_route_catalog(vec![startup.clone()], ThinkingLevel::Medium)
+        .with_route_slots(startup.clone(), live.clone())
+        .with_active_route(startup.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(vec![completed("ok")]);
+    let watch = sampler.clone();
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    let mut moved = startup.clone();
+    moved.endpoint.base_url = "https://new.example/v1".into();
+    handle
+        .replace_routes(vec![moved], ThinkingLevel::Medium)
+        .await;
+    let rows_before = route_rows(&handle).await.len();
+    handle
+        .set_route("alpha".into(), "alpha-model".into())
+        .await
+        .unwrap();
+    assert_eq!(watch.current_endpoint().base_url, "https://new.example/v1");
+    assert_eq!(
+        slot_snapshot(&live).endpoint.base_url,
+        "https://new.example/v1"
+    );
+    assert_eq!(route_rows(&handle).await.len(), rows_before);
+    let outcome = prompt(&handle, "after", "hi").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "ok".into()
+        }
+    );
+    let expected = sampler::derive_provider_scope(
+        ApiBackend::ChatCompletions,
+        None,
+        "alpha-model",
+        "https://new.example/v1",
+    )
+    .unwrap();
+    let previous = sampler::derive_provider_scope(
+        ApiBackend::ChatCompletions,
+        None,
+        "alpha-model",
+        "https://old.example/v1",
+    )
+    .unwrap();
+    let captured = probe.captured_requests();
+    let request = captured.last().expect("sampled request");
+    assert_eq!(request.provider_scope.provider_id, expected.provider_id);
+    assert_ne!(request.provider_scope.provider_id, previous.provider_id);
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_same_model_endpoint_change_clamps_retained_thinking() {
+    let startup = route_snapshot(
+        "alpha",
+        "alpha-model",
+        "https://a.example/v1",
+        ApiBackend::ChatCompletions,
+        100_000,
+        true,
+        true,
+        Some(ThinkingLevel::Medium),
+        thinking_map(&[(ThinkingLevel::Medium, "med-wire")]),
+    );
+    let live = Arc::new(Mutex::new(startup.clone()));
+    let scope = sampler::derive_provider_scope(
+        ApiBackend::ChatCompletions,
+        None,
+        "alpha-model",
+        "https://a.example/v1",
+    )
+    .unwrap();
+    let wiring = SessionWiring::new(scope)
+        .with_route_catalog(vec![startup.clone()], ThinkingLevel::Medium)
+        .with_route_slots(startup.clone(), live.clone())
+        .with_active_route(startup.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) =
+        scripted_handle(vec![completed("one"), completed("two"), completed("three")]);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring,
+    );
+
+    let mut moved = startup.clone();
+    moved.endpoint.base_url = "https://b.example/v1".into();
+    moved.thinking_map = thinking_map(&[(ThinkingLevel::Low, "low-wire")]);
+    handle
+        .replace_routes(vec![moved.clone()], ThinkingLevel::Medium)
+        .await;
+    let rows_before = route_rows(&handle).await.len();
+    handle
+        .set_route("alpha".into(), "alpha-model".into())
+        .await
+        .unwrap();
+    assert_eq!(slot_startup_thinking(&live), Some(ThinkingLevel::Low));
+    assert!(slot_snapshot(&live)
+        .thinking_map
+        .contains_key(&ThinkingLevel::Low));
+    assert_eq!(route_rows(&handle).await.len(), rows_before);
+    let outcome = prompt(&handle, "low", "hi").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "one".into()
+        }
+    );
+    assert_eq!(
+        probe.captured_requests().last().unwrap().reasoning,
+        ReasoningRequest::Effort("low-wire".into())
+    );
+
+    let mut same_url = moved;
+    same_url.thinking_map = thinking_map(&[(ThinkingLevel::High, "high-wire")]);
+    handle
+        .replace_routes(vec![same_url], ThinkingLevel::Medium)
+        .await;
+    handle
+        .set_route("alpha".into(), "alpha-model".into())
+        .await
+        .unwrap();
+    assert_eq!(slot_startup_thinking(&live), Some(ThinkingLevel::Low));
+    assert_eq!(
+        slot_snapshot(&live)
+            .thinking_map
+            .get(&ThinkingLevel::Low)
+            .map(String::as_str),
+        Some("low-wire")
+    );
+    let outcome = prompt(&handle, "still-low", "hi").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "two".into()
+        }
+    );
+    assert_eq!(
+        probe.captured_requests().last().unwrap().reasoning,
+        ReasoningRequest::Effort("low-wire".into())
+    );
+
+    let mut off = startup.clone();
+    off.endpoint.base_url = "https://c.example/v1".into();
+    off.reasoning = false;
+    off.thinking_map.clear();
+    handle
+        .replace_routes(vec![off], ThinkingLevel::Medium)
+        .await;
+    handle
+        .set_route("alpha".into(), "alpha-model".into())
+        .await
+        .unwrap();
+    assert_eq!(slot_startup_thinking(&live), None);
+    assert!(!slot_snapshot(&live).reasoning);
+    assert_eq!(route_rows(&handle).await.len(), rows_before);
+    let outcome = prompt(&handle, "off", "hi").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "three".into()
+        }
+    );
+    assert_eq!(
+        probe.captured_requests().last().unwrap().reasoning,
+        ReasoningRequest::Omit
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovered_windows_patch_live_slot_without_resetting_on_reselect() {
+    let mut startup = route_snapshot(
+        "alpha",
+        "alpha-model",
+        "https://old.example/v1",
+        ApiBackend::ChatCompletions,
+        100_000,
+        true,
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    startup.endpoint.context_window_overridden = false;
+    startup.endpoint.max_completion_tokens_overridden = false;
+    let live = Arc::new(Mutex::new(startup.clone()));
+    let scope = sampler::derive_provider_scope(
+        ApiBackend::ChatCompletions,
+        None,
+        "alpha-model",
+        "https://old.example/v1",
+    )
+    .unwrap();
+    let wiring = SessionWiring::new(scope)
+        .with_route_catalog(vec![startup.clone()], ThinkingLevel::Medium)
+        .with_route_slots(startup.clone(), live.clone())
+        .with_active_route(startup.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _probe) = scripted_handle(vec![completed("ok")]);
+    let watch = sampler.clone();
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    let mut events = handle.subscribe().unwrap();
+    handle
+        .set_route("alpha".into(), "alpha-model".into())
+        .await
+        .unwrap();
+    while events.try_recv().is_ok() {}
+    watch.test_set_runtime_windows(12_345, 67);
+    let found = timeout(Duration::from_secs(2), async {
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::ModelWindows {
+                    context_window,
+                    max_completion_tokens,
+                }) => return (context_window, max_completion_tokens),
+                Some(_) => {}
+                None => panic!("session events closed"),
+            }
+        }
+    })
+    .await
+    .expect("discovered windows");
+    assert_eq!(found, (12_345, 67));
+    let patched = slot_snapshot(&live);
+    assert_eq!(patched.endpoint.context_window, 12_345);
+    assert_eq!(patched.endpoint.max_completion_tokens, 67);
+    assert!(patched.endpoint.accepts_images);
+    assert!(!patched.endpoint.context_window_overridden);
+    assert!(!patched.endpoint.max_completion_tokens_overridden);
+    assert_eq!(watch.current_endpoint().context_window, 100_000);
+    assert_eq!(watch.current_endpoint().max_completion_tokens, 1024);
+
+    handle
+        .set_route("alpha".into(), "alpha-model".into())
+        .await
+        .unwrap();
+    let kept = slot_snapshot(&live);
+    assert_eq!(kept.endpoint.context_window, 12_345);
+    assert_eq!(kept.endpoint.max_completion_tokens, 67);
+    handle.send(SessionCommand::Shutdown);
+}

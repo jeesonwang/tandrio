@@ -746,6 +746,16 @@ mod tests {
         .expect("discovery fills the non-overridden max completion window");
         assert_eq!(handle.context_window(), 64_000);
         assert_eq!(handle.max_completion_tokens(), 4_096);
+        assert_eq!(*handle.model_windows().borrow(), (64_000, 4_096));
+        let endpoint = handle.current_endpoint();
+        assert_eq!(endpoint.context_window, 64_000);
+        assert!(endpoint.context_window_overridden);
+        assert_eq!(
+            endpoint.max_completion_tokens,
+            crate::config::DEFAULT_MAX_COMPLETION_TOKENS
+        );
+        assert!(!endpoint.max_completion_tokens_overridden);
+        assert!(endpoint.accepts_images);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -864,6 +874,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(handle.context_window(), 222_000);
         assert_eq!(handle.max_completion_tokens(), 222);
+        assert_eq!(*handle.model_windows().borrow(), (222_000, 222));
+        assert!(!handle.current_endpoint().accepts_images);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
