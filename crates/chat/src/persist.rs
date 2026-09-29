@@ -2,32 +2,60 @@ use std::fmt;
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 
-use protocol::ConversationItem;
+use protocol::{ConversationItem, RouteItem};
 use serde::Serialize;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::{ChatError, ChatResult};
 
-pub(crate) const SCHEMA_VERSION: u32 = 2;
+/// Highest JSONL header this binary accepts. Route rows require this version.
+pub(crate) const JSONL_SCHEMA_VERSION: u32 = 3;
+/// Header emitted by route-free spawn and rewrite. Older route-free files stay here.
+pub(crate) const ROUTE_FREE_SCHEMA_VERSION: u32 = 2;
+/// Usage sidecar. Independent of the transcript header.
+pub(crate) const META_SCHEMA_VERSION: u32 = 2;
 pub(crate) const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
 const UNIX_FILE_MODE: u32 = 0o600;
 const UNIX_DIR_MODE: u32 = 0o700;
 
-/// On-disk JSONL layout. Append never writes a schema header; only spawn and
-/// atomic rewrite emit `{"schema_version":2}`.
+/// On-disk JSONL layout. Append never writes a schema header. Route-free
+/// spawn and atomic rewrite emit `{"schema_version":2}`. A write whose items
+/// contain a route emits `{"schema_version":3}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PersistenceFormat {
     LegacyV1,
     SchemaV2,
+    SchemaV3,
 }
 
 impl PersistenceFormat {
     pub(crate) fn from_schema_version(version: u32) -> Self {
         if version <= 1 {
             Self::LegacyV1
-        } else {
+        } else if version == ROUTE_FREE_SCHEMA_VERSION {
             Self::SchemaV2
+        } else {
+            Self::SchemaV3
         }
+    }
+}
+
+pub(crate) fn jsonl_header_for_items(items: &[ConversationItem]) -> u32 {
+    if items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::Route(_)))
+    {
+        JSONL_SCHEMA_VERSION
+    } else {
+        ROUTE_FREE_SCHEMA_VERSION
+    }
+}
+
+pub(crate) fn unsupported_schema(found: u32, supported: u32) -> ChatResult<()> {
+    if found > supported {
+        Err(ChatError::UnsupportedSchema { found, supported })
+    } else {
+        Ok(())
     }
 }
 
@@ -175,10 +203,11 @@ fn tighten_dir_mode(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) async fn write_header<W: AsyncWrite + Unpin + ?Sized>(writer: &mut W) -> ChatResult<()> {
-    let mut line = serde_json::to_vec(&SchemaHeader {
-        schema_version: SCHEMA_VERSION,
-    })?;
+pub(crate) async fn write_header<W: AsyncWrite + Unpin + ?Sized>(
+    writer: &mut W,
+    schema_version: u32,
+) -> ChatResult<()> {
+    let mut line = serde_json::to_vec(&SchemaHeader { schema_version })?;
     line.push(b'\n');
     writer.write_all(&line).await?;
     writer.flush().await?;
@@ -304,12 +333,7 @@ pub(crate) fn read_jsonl(path: &Path) -> ChatResult<(u32, Vec<ConversationItem>)
         if !seen_nonempty {
             seen_nonempty = true;
             if let Some(found) = parse_schema_header(trimmed) {
-                if found > SCHEMA_VERSION {
-                    return Err(ChatError::UnsupportedSchema {
-                        found,
-                        supported: SCHEMA_VERSION,
-                    });
-                }
+                unsupported_schema(found, JSONL_SCHEMA_VERSION)?;
                 version = found;
                 continue;
             }
@@ -376,7 +400,8 @@ pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> us
                 Some(
                     ConversationItem::Reasoning(_)
                     | ConversationItem::BackendToolCall(_)
-                    | ConversationItem::SessionMeta(_),
+                    | ConversationItem::SessionMeta(_)
+                    | ConversationItem::Route(_),
                 ) => {
                     insert_at += 1;
                 }
@@ -442,6 +467,21 @@ pub(crate) async fn rewrite_jsonl(
     Ok(open_private_append(path).await?)
 }
 
+/// Upgrade a v1/v2 transcript by rewriting it with the new route under header 3.
+/// An existing v3 file appends one JSON line. A failed upgrade leaves the old bytes.
+pub async fn append_route_item(path: &Path, item: RouteItem) -> ChatResult<()> {
+    let (version, mut items) = read_jsonl(path)?;
+    let route = ConversationItem::Route(item);
+    if version >= JSONL_SCHEMA_VERSION {
+        let mut file = open_private_append(path).await?;
+        write_item(&mut file, &route).await?;
+        file.sync_data().await?;
+        return Ok(());
+    }
+    items.push(route);
+    write_jsonl_file_atomic(path, &items).await
+}
+
 /// Write JSONL via a sibling `.tmp` file then `rename`, so a crash cannot leave
 /// a truncated destination. `write_jsonl_file` still truncates in place and is
 /// only for brand-new tmp paths.
@@ -477,7 +517,7 @@ pub(crate) async fn write_jsonl_file_atomic(
 
 pub(crate) async fn write_jsonl_file(path: &Path, items: &[ConversationItem]) -> ChatResult<()> {
     let mut file = open_private_create(path).await?;
-    write_header(&mut file).await?;
+    write_header(&mut file, jsonl_header_for_items(items)).await?;
     for item in items {
         write_item(&mut file, item).await?;
     }
@@ -542,6 +582,7 @@ pub mod fault {
 
     static FAIL_ATOMIC_REPLACE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
     static FAIL_REOPEN_AFTER_REWRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static SHORT_APPEND: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
     pub fn fail_atomic_replace_for(path: PathBuf) {
         fail_atomic_replace_after(path, 0);
@@ -569,6 +610,20 @@ pub mod fault {
             .lock()
             .expect("persist fault")
             .push((path, skip));
+    }
+
+    pub fn fail_short_append_for(path: PathBuf) {
+        SHORT_APPEND.lock().expect("persist fault").push(path);
+    }
+
+    pub fn take_short_append(path: &Path) -> bool {
+        let mut pending = SHORT_APPEND.lock().expect("persist fault");
+        if let Some(index) = pending.iter().position(|candidate| candidate == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn take_fail_atomic_replace(path: &Path) -> bool {
@@ -813,7 +868,7 @@ mod tests {
         let path = dir.path().join("s.jsonl");
         let original = format!(
             "{{\"schema_version\":{}}}\n{{\"type\":\"user\",\"content\":\"hi\"}}\n",
-            SCHEMA_VERSION + 1
+            JSONL_SCHEMA_VERSION + 1
         );
         std::fs::write(&path, &original).unwrap();
         let error = crate::handle::ChatStateHandle::load(path.clone(), "sys".into())
@@ -1045,5 +1100,477 @@ mod tests {
         };
         assert_eq!(user.content, "hi");
         assert_eq!(user.created_at, None);
+    }
+
+    fn sample_route(thinking: Option<protocol::ThinkingLevel>) -> protocol::RouteItem {
+        protocol::RouteItem {
+            provider: "openai".into(),
+            model: "gpt-5".into(),
+            thinking,
+        }
+    }
+
+    fn user_line(content: &str) -> String {
+        serde_json::to_string(&ConversationItem::user(content)).unwrap()
+    }
+
+    #[test]
+    fn route_schema_v1_bytes_without_route_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let user = user_line("hi");
+        std::fs::write(
+            &path,
+            format!("{{\"schema_version\":1}}\n{system}\n{user}\n"),
+        )
+        .unwrap();
+
+        let (version, items) = read_jsonl(&path).unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(
+            items,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("hi"),
+            ]
+        );
+    }
+
+    #[test]
+    fn route_schema_header_check_is_found_greater_than_supported() {
+        assert!(matches!(
+            unsupported_schema(3, 2),
+            Err(ChatError::UnsupportedSchema {
+                found: 3,
+                supported: 2
+            })
+        ));
+        assert!(matches!(
+            unsupported_schema(4, 3),
+            Err(ChatError::UnsupportedSchema {
+                found: 4,
+                supported: 3
+            })
+        ));
+        assert!(unsupported_schema(3, 3).is_ok());
+        assert!(unsupported_schema(2, 3).is_ok());
+        assert!(unsupported_schema(2, 2).is_ok());
+    }
+
+    #[test]
+    fn route_schema_v3_route_deserializes_and_is_not_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let route = serde_json::to_string(&ConversationItem::Route(sample_route(Some(
+            protocol::ThinkingLevel::Xhigh,
+        ))))
+        .unwrap();
+        let user = user_line("keep");
+        std::fs::write(
+            &path,
+            format!("{{\"schema_version\":3}}\n{route}\n{user}\n"),
+        )
+        .unwrap();
+
+        let (version, items) = read_jsonl(&path).unwrap();
+        assert_eq!(version, 3);
+        assert_eq!(
+            items,
+            vec![
+                ConversationItem::Route(sample_route(Some(protocol::ThinkingLevel::Xhigh))),
+                ConversationItem::user("keep"),
+            ]
+        );
+    }
+
+    #[test]
+    fn route_schema_route_omits_thinking_when_none() {
+        let item = ConversationItem::Route(sample_route(None));
+        let line = serde_json::to_string(&item).unwrap();
+        assert_eq!(
+            line,
+            r#"{"type":"route","provider":"openai","model":"gpt-5"}"#
+        );
+        let back: ConversationItem = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, item);
+
+        let high = ConversationItem::Route(sample_route(Some(protocol::ThinkingLevel::High)));
+        let encoded = serde_json::to_string(&high).unwrap();
+        assert!(encoded.contains(r#""thinking":"high""#), "{encoded}");
+        let xhigh = ConversationItem::Route(sample_route(Some(protocol::ThinkingLevel::Xhigh)));
+        let encoded = serde_json::to_string(&xhigh).unwrap();
+        assert!(encoded.contains(r#""thinking":"xhigh""#), "{encoded}");
+    }
+
+    #[test]
+    fn route_schema_corrupt_route_line_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let user = user_line("keep");
+        std::fs::write(
+            &path,
+            format!("{{\"schema_version\":3}}\n{{\"type\":\"route\"}}\n{user}\n"),
+        )
+        .unwrap();
+
+        let (version, items) = read_jsonl(&path).unwrap();
+        assert_eq!(version, 3);
+        assert_eq!(items, vec![ConversationItem::user("keep")]);
+    }
+
+    #[tokio::test]
+    async fn route_schema_v2_unchanged_until_append_route_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let user = user_line("keep-me");
+        let original = format!("{{\"schema_version\":2}}\n{user}\n");
+        std::fs::write(&path, &original).unwrap();
+
+        let (version, items) = read_jsonl(&path).unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(items, vec![ConversationItem::user("keep-me")]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        append_route_item(&path, sample_route(Some(protocol::ThinkingLevel::Low)))
+            .await
+            .unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines = text.lines().filter(|line| !line.is_empty());
+        assert_eq!(lines.next().unwrap(), r#"{"schema_version":3}"#);
+        let body: Vec<ConversationItem> = lines
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(body.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "keep-me"
+        )));
+        assert!(body.iter().any(|item| matches!(
+            item,
+            ConversationItem::Route(route)
+                if route.provider == "openai"
+                    && route.model == "gpt-5"
+                    && route.thinking == Some(protocol::ThinkingLevel::Low)
+        )));
+    }
+
+    #[tokio::test]
+    async fn route_schema_v3_appends_one_json_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let user = r#"{"type":"user","content":"keep","extra_ignored":1}"#;
+        let original = format!("{{\"schema_version\":3}}\n{user}\n");
+        std::fs::write(&path, &original).unwrap();
+
+        append_route_item(&path, sample_route(None)).await.unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with(&original),
+            "v3 append must not rewrite existing bytes: {text}"
+        );
+        let extra: Vec<&str> = text[original.len()..]
+            .lines()
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(extra.len(), 1, "{text}");
+        let item: ConversationItem = serde_json::from_str(extra[0]).unwrap();
+        assert_eq!(item, ConversationItem::Route(sample_route(None)));
+        assert!(text.contains("extra_ignored"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn route_schema_v3_short_write_latches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let user = user_line("keep");
+        let original = format!("{{\"schema_version\":3}}\n{system}\n{user}\n");
+        std::fs::write(&path, &original).unwrap();
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        fault::fail_short_append_for(path.clone());
+
+        let err = chat.append_route(sample_route(None)).await.unwrap_err();
+        assert!(err.to_string().contains("injected short write"), "{err}");
+        let after_short = std::fs::read(&path).unwrap();
+        assert!(
+            after_short.starts_with(original.as_bytes()),
+            "short write must keep the existing bytes"
+        );
+        assert!(
+            after_short.len() > original.len(),
+            "short write must leave a partial line"
+        );
+        assert_ne!(
+            after_short.last().copied(),
+            Some(b'\n'),
+            "partial line must not be a complete record"
+        );
+
+        let err = chat
+            .append_route(sample_route(Some(protocol::ThinkingLevel::High)))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("chat state persistence failed"),
+            "later appends must stay latched: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            after_short,
+            "a latched append must not glue onto the partial line"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_schema_failed_upgrade_leaves_original_v2_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let user = user_line("keep");
+        let original = format!("{{\"schema_version\":2}}\n{user}\n");
+        std::fs::write(&path, &original).unwrap();
+        fault::fail_atomic_replace_for(path.clone());
+
+        let err = append_route_item(&path, sample_route(None))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("injected atomic replace failure"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(!dir.path().join("s.jsonl.tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn route_schema_opening_route_free_file_does_not_bump_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let user = user_line("hi");
+        let original = format!("{{\"schema_version\":2}}\n{system}\n{user}\n");
+        std::fs::write(&path, &original).unwrap();
+
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        drop(chat);
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn route_schema_system_prompt_refresh_stays_header_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let system = serde_json::to_string(&ConversationItem::system("old")).unwrap();
+        let user = user_line("hi");
+        std::fs::write(&path, format!("{system}\n{user}\n")).unwrap();
+
+        let chat = ChatStateHandle::load(path.clone(), "new-sys".into())
+            .await
+            .unwrap();
+        drop(chat);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().next().unwrap(), r#"{"schema_version":2}"#);
+        assert!(text.contains("new-sys"), "{text}");
+        assert!(!text.contains("\"type\":\"route\""), "{text}");
+    }
+
+    #[tokio::test]
+    async fn route_schema_tool_result_repair_stays_header_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let assistant = serde_json::to_string(&ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        ))
+        .unwrap();
+        std::fs::write(
+            &path,
+            format!("{{\"schema_version\":2}}\n{system}\n{assistant}\n"),
+        )
+        .unwrap();
+
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        drop(chat);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().next().unwrap(), r#"{"schema_version":2}"#);
+        assert!(text.contains("interrupted"), "{text}");
+        assert!(!text.contains("\"type\":\"route\""), "{text}");
+    }
+
+    #[tokio::test]
+    async fn route_schema_spawn_with_environment_stays_header_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let env = format!(
+            "{}<os>macos</os>{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG
+        );
+        let chat = ChatStateHandle::spawn_with_environment(path.clone(), "sys".into(), Some(env))
+            .await
+            .unwrap();
+        drop(chat);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().next().unwrap(), r#"{"schema_version":2}"#);
+        assert!(text.contains("\"type\":\"system\""), "{text}");
+        assert!(text.contains("environment_context"), "{text}");
+        assert!(!text.contains("\"type\":\"route\""), "{text}");
+    }
+
+    #[tokio::test]
+    async fn route_schema_rewrite_with_route_writes_header_three() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.replace_items(vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("hi"),
+            ConversationItem::Route(sample_route(Some(protocol::ThinkingLevel::Medium))),
+        ])
+        .await
+        .unwrap();
+        drop(chat);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().next().unwrap(), r#"{"schema_version":3}"#);
+        let (version, items) = read_jsonl(&path).unwrap();
+        assert_eq!(version, 3);
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::Route(route)
+                if route.thinking == Some(protocol::ThinkingLevel::Medium)
+        )));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content == "hi"
+        )));
+    }
+
+    #[tokio::test]
+    async fn route_schema_v2_sidecar_restores_ledger_for_v3_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::Route(sample_route(None)),
+            ConversationItem::user("hi"),
+        ];
+        let mut body = String::from("{\"schema_version\":3}\n");
+        for item in &items {
+            body.push_str(&serde_json::to_string(item).unwrap());
+            body.push('\n');
+        }
+        std::fs::write(&path, &body).unwrap();
+
+        let mut usage = crate::usage::TokenLedger::default();
+        usage.authoritative_total = Some(4_200);
+        usage.last_usage_completeness = protocol::UsageCompleteness::Complete;
+        usage.usage_anchor_item_count = items.len() as u64;
+        crate::usage::write_meta_atomic(
+            &crate::usage::meta_path_for(&path),
+            &crate::usage::SessionMeta::new(1, items.len() as u64, usage),
+        )
+        .unwrap();
+
+        let loaded = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let ledger = loaded.usage_snapshot().await.unwrap();
+        assert_eq!(ledger.authoritative_total, Some(4_200));
+        drop(loaded);
+        assert_eq!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+            r#"{"schema_version":3}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn route_schema_route_between_tool_call_and_result_is_not_a_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let assistant = serde_json::to_string(&ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        ))
+        .unwrap();
+        let route = serde_json::to_string(&ConversationItem::Route(sample_route(None))).unwrap();
+        let result = serde_json::to_string(&ConversationItem::tool_result("c1", "ok")).unwrap();
+        let original =
+            format!("{{\"schema_version\":3}}\n{system}\n{assistant}\n{route}\n{result}\n");
+        std::fs::write(&path, &original).unwrap();
+
+        let chat = ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let items = chat.items().await.unwrap();
+        assert!(
+            !items.iter().any(|item| matches!(
+                item,
+                ConversationItem::ToolResult(result) if result.content == "interrupted"
+            )),
+            "{items:?}"
+        );
+        drop(chat);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn route_schema_refresh_with_route_keeps_header_three() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let system = serde_json::to_string(&ConversationItem::system("old")).unwrap();
+        let route = serde_json::to_string(&ConversationItem::Route(sample_route(None))).unwrap();
+        let user = user_line("hi");
+        std::fs::write(
+            &path,
+            format!("{{\"schema_version\":3}}\n{system}\n{route}\n{user}\n"),
+        )
+        .unwrap();
+
+        let chat = ChatStateHandle::load(path.clone(), "new-sys".into())
+            .await
+            .unwrap();
+        drop(chat);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().next().unwrap(), r#"{"schema_version":3}"#);
+        assert!(text.contains("new-sys"), "{text}");
+        assert!(text.contains("\"type\":\"route\""), "{text}");
+        let (version, items) = read_jsonl(&path).unwrap();
+        assert_eq!(version, 3);
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::System(system) if system.content == "new-sys"
+        )));
+        assert!(items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Route(_))));
     }
 }

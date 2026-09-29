@@ -5,7 +5,7 @@ use mcp::{
     resolve_http_config, McpServerConfig, DEFAULT_STARTUP_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC,
     MAX_TIMEOUT_SEC, MIN_TIMEOUT_SEC,
 };
-use protocol::{default_auth_scheme, ApiBackend, AuthScheme};
+use protocol::{clamp_thinking_level, default_auth_scheme, ApiBackend, AuthScheme, ThinkingLevel};
 use sampler::{
     validate_header, validate_http_url, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
     DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
@@ -17,10 +17,13 @@ use tools::{
     PermissionRule, SessionPolicy,
 };
 
+use clap::Parser;
+
 use crate::cli::Cli;
 
 const DEFAULT_BASE_URL: &str = "https://api.x.ai/v1";
 const DEFAULT_MODEL: &str = "grok-4";
+const ENDPOINT_OVERRIDE_NOTICE: &str = "endpoint override applies to provider default";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
@@ -51,6 +54,14 @@ pub struct AppConfig {
     pub follow_up_behavior: FollowUpBehavior,
     pub theme: ThemePreference,
     pub run_edit_cards: RunEditCards,
+    pub catalog: ProviderCatalog,
+    pub route_name: String,
+    pub accepts_images: bool,
+    pub reasoning: bool,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub thinking_map: BTreeMap<ThinkingLevel, String>,
+    /// Set when an endpoint override touched `default` but startup selected another route.
+    pub endpoint_override_notice: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -146,6 +157,57 @@ pub struct ModelCatalogLoad {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    pub id: String,
+    pub name: String,
+    pub context_window: Option<u64>,
+    pub max_completion_tokens: Option<u32>,
+    pub accepts_images: bool,
+    pub reasoning: bool,
+    pub startup_thinking: Option<ThinkingLevel>,
+    pub thinking_map: BTreeMap<ThinkingLevel, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderDefinition {
+    pub route_name: String,
+    pub api: ApiBackend,
+    pub base_url: String,
+    pub auth: AuthScheme,
+    pub api_key: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub query_params: Vec<(String, String)>,
+    pub model_discovery: bool,
+    pub models_url: Option<String>,
+    pub models_inherit_request_config: bool,
+    pub include_stream_options: bool,
+    pub models: Vec<ModelCapabilities>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderCatalog {
+    pub providers: Vec<ProviderDefinition>,
+    pub warnings: Vec<String>,
+    pub default_thinking_level: ThinkingLevel,
+    /// Positive top-level `context_window`. Step 4 for implicit models that omit the field.
+    pub implicit_context_window: Option<u64>,
+    /// Positive top-level `max_completion_tokens`. Same step-4 rule as the context window.
+    pub implicit_max_completion_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelTokenError {
+    Unknown { token: String },
+    Ambiguous { token: String, choices: Vec<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedModel {
+    pub route_name: String,
+    pub model: ModelCapabilities,
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigError {
     #[error("missing API key")]
@@ -168,6 +230,70 @@ pub enum ConfigError {
     BadPermissionRule(String),
     #[error("invalid writable root: {0}")]
     BadWritableRoot(String),
+    #[error("invalid TOML")]
+    InvalidToml,
+    #[error("unknown model: {0}")]
+    UnknownModel(String),
+    #[error("ambiguous model: {token} ({choices})")]
+    AmbiguousModel { token: String, choices: String },
+    #[error("{0}")]
+    StartupFailed(String),
+}
+
+/// Endpoint overrides captured at process start. `/model` reload applies these
+/// again so a later model on implicit `default` keeps the startup URL.
+/// Window fields are the process-start CLI and env values. Reload keeps only
+/// those sides on the startup-selected model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessEndpointInputs {
+    pub api: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub env_api_key: Option<String>,
+    pub env_base_url: Option<String>,
+    pub env_model: Option<String>,
+    pub cli_context_window: Option<u64>,
+    pub cli_max_completion_tokens: Option<u32>,
+    pub env_context_window: Option<u64>,
+    pub env_max_completion_tokens: Option<u32>,
+}
+
+impl ProcessEndpointInputs {
+    pub fn from_startup(cli: &Cli, env: &EnvSnapshot) -> Self {
+        Self {
+            api: cli.api.clone(),
+            base_url: cli.base_url.clone(),
+            model: cli.model.clone(),
+            env_api_key: env.api_key.clone(),
+            env_base_url: env.base_url.clone(),
+            env_model: env.model.clone(),
+            cli_context_window: cli.context_window,
+            cli_max_completion_tokens: cli.max_completion_tokens,
+            env_context_window: env.context_window,
+            env_max_completion_tokens: env.max_completion_tokens,
+        }
+    }
+
+    pub(crate) fn cli(&self) -> Cli {
+        let mut cli = Cli::try_parse_from(["nanobuild"]).expect("empty cli");
+        cli.api = self.api.clone();
+        cli.base_url = self.base_url.clone();
+        cli.model = self.model.clone();
+        cli.context_window = self.cli_context_window;
+        cli.max_completion_tokens = self.cli_max_completion_tokens;
+        cli
+    }
+
+    pub(crate) fn env(&self) -> EnvSnapshot {
+        EnvSnapshot {
+            api_key: self.env_api_key.clone(),
+            base_url: self.env_base_url.clone(),
+            model: self.env_model.clone(),
+            context_window: self.env_context_window,
+            max_completion_tokens: self.env_max_completion_tokens,
+            ..EnvSnapshot::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -199,6 +325,7 @@ struct FileConfig {
     auth_scheme: Option<String>,
     base_url: Option<String>,
     api_key: Option<String>,
+    provider: Option<String>,
     model: Option<String>,
     #[serde(default)]
     models: Vec<ModelFileEntry>,
@@ -231,13 +358,66 @@ struct FileConfig {
     run_edit_cards: Option<toml::Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 struct ModelFileEntry {
     #[serde(default)]
     id: String,
     name: Option<String>,
     context_window: Option<u64>,
     max_completion_tokens: Option<u32>,
+    input: Option<Vec<String>>,
+    #[serde(default)]
+    reasoning: bool,
+    thinking_level: Option<String>,
+    thinking_level_map: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Default, Deserialize)]
+struct ProviderFile {
+    #[serde(default)]
+    id: String,
+    api: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    api_key_env: Option<String>,
+    auth_scheme: Option<String>,
+    #[serde(default)]
+    extra_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    env_http_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    query_params: BTreeMap<String, String>,
+    model_discovery: Option<bool>,
+    models_url: Option<String>,
+    models_inherit_request_config: Option<bool>,
+    include_stream_options: Option<bool>,
+    #[serde(default)]
+    models: Vec<ModelFileEntry>,
+}
+
+#[derive(Default, Deserialize)]
+struct CatalogFile {
+    api: Option<String>,
+    auth_scheme: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    #[serde(default)]
+    models: Vec<ModelFileEntry>,
+    #[serde(default)]
+    extra_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    env_http_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    query_params: BTreeMap<String, String>,
+    model_discovery: Option<bool>,
+    models_url: Option<String>,
+    models_inherit_request_config: Option<bool>,
+    include_stream_options: Option<bool>,
+    context_window: Option<u64>,
+    max_completion_tokens: Option<u32>,
+    default_thinking_level: Option<toml::Value>,
+    #[serde(default)]
+    providers: Vec<ProviderFile>,
 }
 
 #[derive(Default, Deserialize)]
@@ -342,6 +522,734 @@ fn model_catalog_from_file(
     Ok(ModelCatalogLoad { entries, warnings })
 }
 
+const CONNECTION_KEYS: &[&str] = &[
+    "api",
+    "base_url",
+    "api_key",
+    "auth_scheme",
+    "extra_headers",
+    "query_params",
+    "env_http_headers",
+    "model_discovery",
+    "models_url",
+    "models_inherit_request_config",
+    "include_stream_options",
+    "models",
+    "context_window",
+    "max_completion_tokens",
+];
+
+/// Parse `[[providers]]` plus the implicit `default` provider.
+/// An empty `providers` list is success. Invalid TOML fails the file.
+pub fn load_provider_catalog(
+    file_text: Option<&str>,
+    implicit_model_id: &str,
+) -> Result<ProviderCatalog, ConfigError> {
+    load_provider_catalog_with_key(
+        file_text,
+        implicit_model_id,
+        env_nonempty("NANOBUILD_API_KEY"),
+    )
+}
+
+/// Catalog a `/model` reload installs. Startup endpoint overrides stay on
+/// implicit `default`; named providers come from the file.
+pub fn load_process_catalog(
+    file_text: Option<&str>,
+    cli: &Cli,
+    env: &EnvSnapshot,
+) -> Result<ProviderCatalog, ConfigError> {
+    let doc = match file_text {
+        Some(text) => Some(
+            text.parse::<toml_edit::DocumentMut>()
+                .map_err(|_| ConfigError::InvalidToml)?,
+        ),
+        None => None,
+    };
+    let has_providers = doc.as_ref().and_then(|doc| doc.get("providers")).is_some();
+    let configured_ids = match doc.as_ref() {
+        Some(doc) => configured_provider_ids(doc),
+        None => Vec::new(),
+    };
+    let file_synthesizes_default = match doc.as_ref() {
+        None => true,
+        Some(doc) => doc.get("providers").is_none() || has_connection_key(doc),
+    };
+    let endpoint_override_requested = nonempty(cli.api.as_deref()).is_some()
+        || nonempty(cli.base_url.as_deref()).is_some()
+        || nonempty(env.base_url.as_deref()).is_some();
+    let mut route_names = Vec::new();
+    if !has_providers || file_synthesizes_default || endpoint_override_requested {
+        route_names.push("default".to_string());
+    }
+    route_names.extend(configured_ids);
+    let (catalog_file, _warnings) = match file_text {
+        Some(text) => catalog_file_lenient(text)?,
+        None => (CatalogFile::default(), Vec::new()),
+    };
+    let mut file = file_config_from_catalog(&catalog_file);
+    if let Some(doc) = doc.as_ref() {
+        file.provider = top_level_text(doc, "provider");
+        file.model = top_level_text(doc, "model");
+    }
+    let implicit_model_id = synthesis_model_id(cli, env, &file, &route_names);
+    let mut catalog =
+        load_provider_catalog_with_key(file_text, &implicit_model_id, env.api_key.clone())?;
+    apply_process_endpoint(
+        &mut catalog,
+        &file,
+        cli,
+        env,
+        has_providers,
+        &implicit_model_id,
+    )?;
+    if catalog.providers.is_empty() {
+        return Err(empty_catalog_error(&catalog.warnings));
+    }
+    Ok(catalog)
+}
+
+fn load_provider_catalog_with_key(
+    file_text: Option<&str>,
+    implicit_model_id: &str,
+    implicit_env_key: Option<String>,
+) -> Result<ProviderCatalog, ConfigError> {
+    let (file, synthesize_default, mut parse_warnings) = match file_text {
+        None => (CatalogFile::default(), true, Vec::new()),
+        Some(text) => {
+            let doc: toml_edit::DocumentMut = text.parse().map_err(|_| ConfigError::InvalidToml)?;
+            let synthesize_default = doc.get("providers").is_none() || has_connection_key(&doc);
+            let (file, warnings) = catalog_file_lenient(text)?;
+            (file, synthesize_default, warnings)
+        }
+    };
+    let mut catalog = assemble_catalog(
+        file,
+        synthesize_default,
+        implicit_model_id,
+        implicit_env_key.as_deref(),
+    );
+    catalog.warnings.append(&mut parse_warnings);
+    Ok(catalog)
+}
+
+/// Syntax errors fail the file. A bad typed field drops that provider or model.
+fn catalog_file_lenient(text: &str) -> Result<(CatalogFile, Vec<String>), ConfigError> {
+    let mut warnings = Vec::new();
+    let root: toml::Value = toml::from_str(text).map_err(|_| ConfigError::InvalidToml)?;
+    let mut table = match root {
+        toml::Value::Table(table) => table,
+        _ => return Err(ConfigError::InvalidToml),
+    };
+    let providers = table.remove("providers");
+    let models = table.remove("models");
+    strip_bad_number(&mut table, "context_window", &mut warnings);
+    strip_bad_number(&mut table, "max_completion_tokens", &mut warnings);
+    strip_bad_number(&mut table, "auto_compact_threshold_percent", &mut warnings);
+    let mut file = CatalogFile::deserialize(toml::Value::Table(table))
+        .map_err(|_| ConfigError::InvalidToml)?;
+    file.models = model_entries(models, "", &mut warnings);
+    file.providers = provider_entries(providers, &mut warnings);
+    Ok((file, warnings))
+}
+
+fn strip_bad_number(
+    table: &mut toml::map::Map<String, toml::Value>,
+    key: &str,
+    warnings: &mut Vec<String>,
+) {
+    let Some(value) = table.get(key) else {
+        return;
+    };
+    let fits = match value.as_integer() {
+        Some(number) if number >= 0 => {
+            if key == "auto_compact_threshold_percent" {
+                u8::try_from(number).is_ok()
+            } else if key == "max_completion_tokens" {
+                u32::try_from(number).is_ok()
+            } else {
+                u64::try_from(number).is_ok()
+            }
+        }
+        _ => false,
+    };
+    if !fits {
+        table.remove(key);
+        warnings.push(format!("invalid {key}"));
+    }
+}
+
+fn provider_entries(value: Option<toml::Value>, warnings: &mut Vec<String>) -> Vec<ProviderFile> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let toml::Value::Array(entries) = value else {
+        warnings.push("invalid provider".to_string());
+        return Vec::new();
+    };
+    let mut providers = Vec::new();
+    for entry in entries {
+        let toml::Value::Table(mut table) = entry else {
+            warnings.push("invalid provider".to_string());
+            continue;
+        };
+        let models = table.remove("models");
+        let id = table
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut provider = match ProviderFile::deserialize(toml::Value::Table(table)) {
+            Ok(provider) => provider,
+            Err(_) => {
+                warnings.push(if id.is_empty() {
+                    "invalid provider".to_string()
+                } else {
+                    format!("invalid provider: {id}")
+                });
+                continue;
+            }
+        };
+        provider.models = model_entries(models, &provider.id, warnings);
+        providers.push(provider);
+    }
+    providers
+}
+
+fn model_entries(
+    value: Option<toml::Value>,
+    provider_id: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<ModelFileEntry> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let toml::Value::Array(entries) = value else {
+        warnings.push(invalid_model_warning(provider_id, ""));
+        return Vec::new();
+    };
+    let mut models = Vec::new();
+    for entry in entries {
+        let id = entry
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        match ModelFileEntry::deserialize(entry) {
+            Ok(model) => models.push(model),
+            Err(_) => warnings.push(invalid_model_warning(provider_id, &id)),
+        }
+    }
+    models
+}
+
+fn invalid_model_warning(provider_id: &str, id: &str) -> String {
+    if id.is_empty() {
+        "invalid model".to_string()
+    } else if provider_id.is_empty() {
+        format!("invalid model: {id}")
+    } else {
+        format!("invalid model: {provider_id}/{id}")
+    }
+}
+
+fn has_connection_key(doc: &toml_edit::DocumentMut) -> bool {
+    CONNECTION_KEYS.iter().any(|key| doc.get(key).is_some())
+}
+
+fn assemble_catalog(
+    file: CatalogFile,
+    synthesize_default: bool,
+    implicit_model_id: &str,
+    implicit_env_key: Option<&str>,
+) -> ProviderCatalog {
+    let mut warnings = Vec::new();
+    let default_thinking_level =
+        parse_default_thinking_level(file.default_thinking_level.as_ref(), &mut warnings);
+    let mut providers = Vec::new();
+    if synthesize_default {
+        let parts = ProviderParts {
+            route_name: "default".to_string(),
+            implicit: true,
+            api: file.api,
+            base_url: file.base_url,
+            api_key: file.api_key,
+            api_key_env: None,
+            auth_scheme: file.auth_scheme,
+            extra_headers: file.extra_headers,
+            env_http_headers: file.env_http_headers,
+            query_params: file.query_params,
+            model_discovery: file.model_discovery,
+            models_url: file.models_url,
+            models_inherit_request_config: file.models_inherit_request_config,
+            include_stream_options: file.include_stream_options,
+            models: file.models,
+        };
+        if let Some(provider) =
+            assemble_provider(parts, implicit_model_id, implicit_env_key, &mut warnings)
+        {
+            providers.push(provider);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for provider in file.providers {
+        if !accept_provider_id(&provider.id, &mut seen, &mut warnings) {
+            continue;
+        }
+        let route_name = provider.id;
+        let parts = ProviderParts {
+            route_name,
+            implicit: false,
+            api: provider.api,
+            base_url: provider.base_url,
+            api_key: provider.api_key,
+            api_key_env: provider.api_key_env,
+            auth_scheme: provider.auth_scheme,
+            extra_headers: provider.extra_headers,
+            env_http_headers: provider.env_http_headers,
+            query_params: provider.query_params,
+            model_discovery: provider.model_discovery,
+            models_url: provider.models_url,
+            models_inherit_request_config: provider.models_inherit_request_config,
+            include_stream_options: provider.include_stream_options,
+            models: provider.models,
+        };
+        if let Some(built) = assemble_provider(parts, implicit_model_id, None, &mut warnings) {
+            providers.push(built);
+        }
+    }
+    ProviderCatalog {
+        providers,
+        warnings,
+        default_thinking_level,
+        implicit_context_window: file.context_window.filter(|value| *value > 0),
+        implicit_max_completion_tokens: file.max_completion_tokens.filter(|value| *value > 0),
+    }
+}
+
+/// Steps 3–4 for one model. A positive model field wins. An implicit model that
+/// omitted the field takes the positive top-level value and is then not discovered.
+pub(crate) fn resolved_model_windows(
+    implicit: bool,
+    model_context: Option<u64>,
+    model_max: Option<u32>,
+    top_context: Option<u64>,
+    top_max: Option<u32>,
+) -> (u64, bool, u32, bool) {
+    let top_context = if implicit { top_context } else { None };
+    let top_max = if implicit { top_max } else { None };
+    let context = positive_u64(model_context).or(positive_u64(top_context));
+    let max_tokens = positive_u32(model_max).or(positive_u32(top_max));
+    (
+        context.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+        context.is_some(),
+        max_tokens.unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS),
+        max_tokens.is_some(),
+    )
+}
+
+struct ProviderParts {
+    route_name: String,
+    implicit: bool,
+    api: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    api_key_env: Option<String>,
+    auth_scheme: Option<String>,
+    extra_headers: BTreeMap<String, String>,
+    env_http_headers: BTreeMap<String, String>,
+    query_params: BTreeMap<String, String>,
+    model_discovery: Option<bool>,
+    models_url: Option<String>,
+    models_inherit_request_config: Option<bool>,
+    include_stream_options: Option<bool>,
+    models: Vec<ModelFileEntry>,
+}
+
+fn accept_provider_id(id: &str, seen: &mut BTreeSet<String>, warnings: &mut Vec<String>) -> bool {
+    if id.is_empty() {
+        warnings.push("provider id is empty".to_string());
+        return false;
+    }
+    if id.contains('/') || id.chars().any(char::is_whitespace) {
+        warnings.push(format!("invalid provider id: {id}"));
+        return false;
+    }
+    if id == "default" {
+        warnings.push("provider id default is reserved".to_string());
+        return false;
+    }
+    if !seen.insert(id.to_string()) {
+        warnings.push(format!("duplicate provider id: {id}"));
+        return false;
+    }
+    true
+}
+
+fn assemble_provider(
+    parts: ProviderParts,
+    implicit_model_id: &str,
+    implicit_env_key: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Option<ProviderDefinition> {
+    let route_name = parts.route_name;
+    let api = match parts.api.as_deref().and_then(|raw| nonempty(Some(raw))) {
+        Some(raw) => match raw.parse::<ApiBackend>() {
+            Ok(api) => api,
+            Err(_) => {
+                warnings.push(format!("unknown api: {raw}"));
+                return None;
+            }
+        },
+        None => ApiBackend::ChatCompletions,
+    };
+    let auth = match parts
+        .auth_scheme
+        .as_deref()
+        .and_then(|raw| nonempty(Some(raw)))
+    {
+        Some(raw) => match raw.parse::<AuthScheme>() {
+            Ok(auth) => auth,
+            Err(_) => {
+                warnings.push(format!("unknown auth_scheme: {raw}"));
+                return None;
+            }
+        },
+        None => default_auth_scheme(api),
+    };
+    let base_url = match nonempty(parts.base_url.as_deref()) {
+        Some(url) => {
+            if validate_http_url(&url).is_err() {
+                warnings.push(format!("invalid base_url: {url}"));
+                return None;
+            }
+            url
+        }
+        None if parts.implicit => DEFAULT_BASE_URL.to_string(),
+        None => {
+            warnings.push(format!("missing base_url for provider {route_name}"));
+            return None;
+        }
+    };
+    let models_url = match nonempty(parts.models_url.as_deref()) {
+        Some(url) => {
+            if validate_http_url(&url).is_err() {
+                warnings.push(format!("invalid models_url: {url}"));
+                return None;
+            }
+            Some(url)
+        }
+        None => None,
+    };
+    let api_key = resolved_api_key(
+        parts.api_key.as_deref(),
+        parts.api_key_env.as_deref(),
+        if parts.implicit {
+            implicit_env_key
+        } else {
+            None
+        },
+    );
+    if auth != AuthScheme::None && api_key.is_none() {
+        warnings.push(format!("missing api key for provider {route_name}"));
+        return None;
+    }
+    let headers = match resolve_header_maps(&parts.extra_headers, &parts.env_http_headers) {
+        Ok(headers) => headers,
+        Err(ConfigError::MissingEnvVar { header, var }) => {
+            warnings.push(format!(
+                "missing env_http_headers variable {var} for header {header} on provider {route_name}"
+            ));
+            return None;
+        }
+        Err(ConfigError::BadHeader(detail)) => {
+            warnings.push(format!(
+                "invalid header for provider {route_name}: {detail}"
+            ));
+            return None;
+        }
+        Err(err) => {
+            warnings.push(err.to_string());
+            return None;
+        }
+    };
+    let synthesize_when_empty = parts.implicit;
+    let images_when_input_omitted = parts.implicit;
+    let models = parse_provider_models(
+        parts.models,
+        &route_name,
+        images_when_input_omitted,
+        synthesize_when_empty,
+        implicit_model_id,
+        warnings,
+    );
+    if models.is_empty() {
+        warnings.push(format!("provider {route_name} has no valid models"));
+        return None;
+    }
+    Some(ProviderDefinition {
+        route_name,
+        api,
+        base_url,
+        auth,
+        api_key,
+        headers,
+        query_params: parts.query_params.into_iter().collect(),
+        model_discovery: parts.model_discovery.unwrap_or(true),
+        models_url,
+        models_inherit_request_config: parts.models_inherit_request_config.unwrap_or(false),
+        include_stream_options: parts.include_stream_options.unwrap_or(true),
+        models,
+    })
+}
+
+fn resolved_api_key(
+    inline: Option<&str>,
+    env_name: Option<&str>,
+    implicit_env_key: Option<&str>,
+) -> Option<String> {
+    if let Some(key) = nonempty(inline) {
+        return Some(key);
+    }
+    if let Some(var) = env_name.and_then(|name| nonempty(Some(name))) {
+        if let Some(value) = env_nonempty(&var) {
+            return Some(value);
+        }
+    }
+    nonempty(implicit_env_key)
+}
+
+fn parse_provider_models(
+    models: Vec<ModelFileEntry>,
+    provider_id: &str,
+    images_when_input_omitted: bool,
+    synthesize_when_empty: bool,
+    implicit_model_id: &str,
+    warnings: &mut Vec<String>,
+) -> Vec<ModelCapabilities> {
+    if models.is_empty() && synthesize_when_empty {
+        return vec![synthetic_model(implicit_model_id)];
+    }
+    let mut entries: Vec<ModelCapabilities> = Vec::new();
+    let mut warned = BTreeSet::new();
+    for model in models {
+        let Some(built) = model_from_entry(model, images_when_input_omitted, warnings) else {
+            continue;
+        };
+        if let Some(existing) = entries.iter_mut().find(|item| item.id == built.id) {
+            if warned.insert(built.id.clone()) {
+                warnings.push(format!("duplicate model id: {provider_id}/{}", built.id));
+            }
+            *existing = built;
+        } else {
+            entries.push(built);
+        }
+    }
+    entries
+}
+
+fn synthetic_model(implicit_model_id: &str) -> ModelCapabilities {
+    ModelCapabilities {
+        id: implicit_model_id.to_string(),
+        name: implicit_model_id.to_string(),
+        context_window: None,
+        max_completion_tokens: None,
+        accepts_images: true,
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: BTreeMap::new(),
+    }
+}
+
+fn model_from_entry(
+    model: ModelFileEntry,
+    images_when_input_omitted: bool,
+    warnings: &mut Vec<String>,
+) -> Option<ModelCapabilities> {
+    let Some(id) = nonempty(Some(&model.id)) else {
+        warnings.push("empty model id".to_string());
+        return None;
+    };
+    let name = model
+        .name
+        .as_deref()
+        .and_then(|name| nonempty(Some(name)))
+        .unwrap_or_else(|| id.clone());
+    let accepts_images =
+        accepts_images(model.input.as_deref(), images_when_input_omitted, warnings);
+    let map_was_present = model.thinking_level_map.is_some();
+    let mut thinking_map = parse_thinking_map(model.thinking_level_map.as_ref(), warnings);
+    if !model.reasoning {
+        if map_was_present {
+            warnings.push("thinking_level_map ignored".to_string());
+        }
+        thinking_map.clear();
+        return Some(ModelCapabilities {
+            id,
+            name,
+            context_window: model.context_window,
+            max_completion_tokens: model.max_completion_tokens,
+            accepts_images,
+            reasoning: false,
+            startup_thinking: None,
+            thinking_map,
+        });
+    }
+    if thinking_map.is_empty() {
+        warnings.push("missing thinking_level_map".to_string());
+        return None;
+    }
+    let startup_thinking =
+        startup_thinking(model.thinking_level.as_deref(), &thinking_map, warnings);
+    Some(ModelCapabilities {
+        id,
+        name,
+        context_window: model.context_window,
+        max_completion_tokens: model.max_completion_tokens,
+        accepts_images,
+        reasoning: true,
+        startup_thinking,
+        thinking_map,
+    })
+}
+
+fn accepts_images(
+    input: Option<&[String]>,
+    images_when_input_omitted: bool,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let Some(input) = input else {
+        return images_when_input_omitted;
+    };
+    let mut images = false;
+    for token in input {
+        let trimmed = token.trim();
+        if trimmed == "text" {
+            continue;
+        }
+        if trimmed == "image" {
+            images = true;
+            continue;
+        }
+        warnings.push(format!("unknown input: {token}"));
+    }
+    images
+}
+
+fn parse_thinking_map(
+    raw: Option<&BTreeMap<String, String>>,
+    warnings: &mut Vec<String>,
+) -> BTreeMap<ThinkingLevel, String> {
+    let mut map = BTreeMap::new();
+    let Some(raw) = raw else {
+        return map;
+    };
+    for (key, value) in raw {
+        let Some(level) = ThinkingLevel::parse(key) else {
+            warnings.push(format!("unknown thinking level: {key}"));
+            continue;
+        };
+        if value.is_empty() {
+            warnings.push(format!("empty thinking level: {key}"));
+            continue;
+        }
+        map.insert(level, value.clone());
+    }
+    map
+}
+
+fn startup_thinking(
+    raw: Option<&str>,
+    map: &BTreeMap<ThinkingLevel, String>,
+    warnings: &mut Vec<String>,
+) -> Option<ThinkingLevel> {
+    let Some(raw) = raw.and_then(|value| nonempty(Some(value))) else {
+        return None;
+    };
+    match ThinkingLevel::parse(&raw) {
+        Some(level) if map.contains_key(&level) => Some(level),
+        _ => {
+            warnings.push(format!("thinking_level not in map: {raw}"));
+            None
+        }
+    }
+}
+
+fn parse_default_thinking_level(
+    raw: Option<&toml::Value>,
+    warnings: &mut Vec<String>,
+) -> ThinkingLevel {
+    let Some(raw) = raw else {
+        return ThinkingLevel::Medium;
+    };
+    let text = match raw {
+        toml::Value::String(text) => text.trim(),
+        _ => "",
+    };
+    if let Some(level) = ThinkingLevel::parse(text) {
+        return level;
+    }
+    let shown = match raw {
+        toml::Value::String(text) => text.trim().to_string(),
+        other => other.to_string(),
+    };
+    warnings.push(format!("unknown default_thinking_level: {shown}"));
+    ThinkingLevel::Medium
+}
+
+/// Resolve `token` against `catalog`. A provider prefix wins and does not fall through.
+pub fn resolve_model_token(
+    catalog: &ProviderCatalog,
+    token: &str,
+) -> Result<ResolvedModel, ModelTokenError> {
+    if let Some((prefix, model_id)) = token.split_once('/') {
+        if let Some(provider) = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == prefix)
+        {
+            if let Some(model) = provider.models.iter().find(|model| model.id == model_id) {
+                return Ok(ResolvedModel {
+                    route_name: provider.route_name.clone(),
+                    model: model.clone(),
+                });
+            }
+            return Err(ModelTokenError::Unknown {
+                token: token.to_string(),
+            });
+        }
+    }
+
+    let mut matches = Vec::new();
+    for provider in &catalog.providers {
+        for model in &provider.models {
+            if model.id == token {
+                matches.push(ResolvedModel {
+                    route_name: provider.route_name.clone(),
+                    model: model.clone(),
+                });
+            }
+        }
+    }
+    match matches.len() {
+        0 => Err(ModelTokenError::Unknown {
+            token: token.to_string(),
+        }),
+        1 => Ok(matches.remove(0)),
+        _ => {
+            let choices = matches.iter().map(resolved_model_choice).collect();
+            Err(ModelTokenError::Ambiguous {
+                token: token.to_string(),
+                choices,
+            })
+        }
+    }
+}
+
+fn resolved_model_choice(resolved: &ResolvedModel) -> String {
+    format!("{}/{}", resolved.route_name, resolved.model.id)
+}
+
 pub fn write_config_atomic(path: &Path, contents: &str, has_key: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -434,8 +1342,7 @@ pub fn write_skills_disabled(
             arr.push(key.as_str());
         }
     }
-    let has_key =
-        original.as_deref().is_some_and(|t| t.contains("api_key")) || doc.get("api_key").is_some();
+    let has_key = document_has_api_key(&doc);
     write_config_atomic(path, &doc.to_string(), has_key)
         .map_err(|err| ConfigWriteError::Io(err.to_string()))
 }
@@ -456,14 +1363,71 @@ pub fn write_follow_up_behavior(
             .map_err(|_| ConfigWriteError::InvalidToml)?,
     };
     doc["follow_up_behavior"] = toml_edit::value(behavior.as_str());
-    let has_key =
-        original.as_deref().is_some_and(|t| t.contains("api_key")) || doc.get("api_key").is_some();
+    let has_key = document_has_api_key(&doc);
     write_config_atomic(path, &doc.to_string(), has_key)
         .map_err(|err| ConfigWriteError::Io(err.to_string()))
 }
 
 pub fn write_top_level_string(path: &Path, key: &str, value: &str) -> Result<(), ConfigWriteError> {
     write_top_level_item(path, key, toml_edit::value(value))
+}
+
+/// Write the startup model. `provider = None` with `clear_provider` removes a
+/// `provider` key so the next launch does not look the model up inside it.
+pub fn write_startup_selection(
+    path: &Path,
+    provider: Option<&str>,
+    model: &str,
+    clear_provider: bool,
+) -> Result<(), ConfigWriteError> {
+    let original = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+    };
+    let mut doc = match original.as_deref() {
+        None => toml_edit::DocumentMut::new(),
+        Some(text) => text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| ConfigWriteError::InvalidToml)?,
+    };
+    doc["model"] = toml_edit::value(model);
+    if let Some(provider) = provider {
+        doc["provider"] = toml_edit::value(provider);
+    } else if clear_provider {
+        doc.remove("provider");
+    }
+    let has_key = document_has_api_key(&doc);
+    write_config_atomic(path, &doc.to_string(), has_key)
+        .map_err(|err| ConfigWriteError::Io(err.to_string()))
+}
+
+pub fn read_optional_top_level_string(
+    path: &Path,
+    key: &str,
+) -> Result<Option<String>, ConfigWriteError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+    };
+    let doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| ConfigWriteError::InvalidToml)?;
+    Ok(doc
+        .get(key)
+        .and_then(toml_edit::Item::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string))
+}
+
+pub(crate) fn catalog_is_implicit_only(catalog: &ProviderCatalog) -> bool {
+    catalog.providers.len() == 1
+        && catalog
+            .providers
+            .first()
+            .is_some_and(|provider| provider.route_name == "default")
 }
 
 pub fn write_top_level_u8(path: &Path, key: &str, value: u8) -> Result<(), ConfigWriteError> {
@@ -487,8 +1451,7 @@ fn write_top_level_item(
             .map_err(|_| ConfigWriteError::InvalidToml)?,
     };
     doc[key] = value;
-    let has_key =
-        original.as_deref().is_some_and(|t| t.contains("api_key")) || doc.get("api_key").is_some();
+    let has_key = document_has_api_key(&doc);
     write_config_atomic(path, &doc.to_string(), has_key)
         .map_err(|err| ConfigWriteError::Io(err.to_string()))
 }
@@ -510,6 +1473,596 @@ pub fn read_startup_model(path: &Path) -> Result<String, ConfigWriteError> {
     })
 }
 
+struct LegacyEndpoint {
+    api: ApiBackend,
+    auth: AuthScheme,
+    base_url: String,
+    api_key: Option<String>,
+}
+
+struct StartupWindows {
+    context_window: u64,
+    context_window_overridden: bool,
+    max_completion_tokens: u32,
+    max_completion_tokens_overridden: bool,
+}
+
+fn configured_provider_ids(doc: &toml_edit::DocumentMut) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    let Some(item) = doc.get("providers") else {
+        return ids;
+    };
+    if let Some(tables) = item.as_array_of_tables() {
+        for table in tables.iter() {
+            let id = table
+                .get("id")
+                .and_then(toml_edit::Item::as_str)
+                .unwrap_or("");
+            push_configured_provider_id(id, &mut ids, &mut seen);
+        }
+        return ids;
+    }
+    if let Some(array) = item.as_array() {
+        for value in array.iter() {
+            let id = value
+                .as_inline_table()
+                .and_then(|table| table.get("id"))
+                .and_then(toml_edit::Value::as_str)
+                .unwrap_or("");
+            push_configured_provider_id(id, &mut ids, &mut seen);
+        }
+    }
+    ids
+}
+
+fn push_configured_provider_id(id: &str, ids: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+    if id.is_empty() || id.contains('/') || id.chars().any(char::is_whitespace) || id == "default" {
+        return;
+    }
+    if seen.insert(id.to_string()) {
+        ids.push(id.to_string());
+    }
+}
+
+fn bare_model_id(token: &str, route_names: &[String]) -> String {
+    if let Some((prefix, rest)) = token.split_once('/') {
+        if route_names.iter().any(|name| name == prefix) {
+            return rest.to_string();
+        }
+    }
+    token.to_string()
+}
+
+fn synthesis_model_id(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    file: &FileConfig,
+    route_names: &[String],
+) -> String {
+    if let Some(token) = first_nonempty([cli.model.as_deref(), env.model.as_deref()]) {
+        return bare_model_id(&token, route_names);
+    }
+    let provider_key = nonempty(file.provider.as_deref());
+    let model_key = nonempty(file.model.as_deref());
+    match (provider_key, model_key) {
+        (Some(_), Some(model)) => model,
+        (None, Some(model)) => bare_model_id(&model, route_names),
+        _ => DEFAULT_MODEL.to_string(),
+    }
+}
+
+fn startup_thinking_level(
+    model: &ModelCapabilities,
+    default_level: ThinkingLevel,
+) -> Option<ThinkingLevel> {
+    if !model.reasoning {
+        return None;
+    }
+    let requested = model.startup_thinking.unwrap_or(default_level);
+    let available: Vec<ThinkingLevel> = model.thinking_map.keys().copied().collect();
+    clamp_thinking_level(requested, &available)
+}
+
+fn positive_u64(value: Option<u64>) -> Option<u64> {
+    value.filter(|value| *value > 0)
+}
+
+fn positive_u32(value: Option<u32>) -> Option<u32> {
+    value.filter(|value| *value > 0)
+}
+
+fn startup_windows(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    model: &ModelCapabilities,
+    implicit: bool,
+    file: &FileConfig,
+) -> StartupWindows {
+    let top_context = if implicit { file.context_window } else { None };
+    let top_max = if implicit {
+        file.max_completion_tokens
+    } else {
+        None
+    };
+    let context_window_override = positive_u64(cli.context_window)
+        .or(positive_u64(env.context_window))
+        .or(positive_u64(model.context_window))
+        .or(positive_u64(top_context));
+    let max_override = positive_u32(cli.max_completion_tokens)
+        .or(positive_u32(env.max_completion_tokens))
+        .or(positive_u32(model.max_completion_tokens))
+        .or(positive_u32(top_max));
+    StartupWindows {
+        context_window: context_window_override.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+        context_window_overridden: context_window_override.is_some(),
+        max_completion_tokens: max_override.unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS),
+        max_completion_tokens_overridden: max_override.is_some(),
+    }
+}
+
+fn config_error_from_token(err: ModelTokenError) -> ConfigError {
+    match err {
+        ModelTokenError::Unknown { token } => ConfigError::UnknownModel(token),
+        ModelTokenError::Ambiguous { token, choices } => ConfigError::AmbiguousModel {
+            token,
+            choices: choices.join(", "),
+        },
+    }
+}
+
+fn select_model_in_provider(
+    catalog: &ProviderCatalog,
+    provider_name: &str,
+    model_id: &str,
+    allow_implicit_omission: bool,
+) -> Result<ResolvedModel, ConfigError> {
+    if let Some(provider) = catalog
+        .providers
+        .iter()
+        .find(|provider| provider.route_name == provider_name)
+    {
+        if let Some(model) = provider.models.iter().find(|model| model.id == model_id) {
+            return Ok(ResolvedModel {
+                route_name: provider.route_name.clone(),
+                model: model.clone(),
+            });
+        }
+        // A non-empty implicit model list may omit the startup id. Do not insert it.
+        if allow_implicit_omission && provider_name == "default" {
+            return Ok(ResolvedModel {
+                route_name: "default".to_string(),
+                model: synthetic_model(model_id),
+            });
+        }
+        return Err(ConfigError::UnknownModel(model_id.to_string()));
+    }
+    Err(ConfigError::UnknownModel(model_id.to_string()))
+}
+
+fn select_first_model(
+    catalog: &ProviderCatalog,
+    provider_name: &str,
+) -> Result<ResolvedModel, ConfigError> {
+    let Some(provider) = catalog
+        .providers
+        .iter()
+        .find(|provider| provider.route_name == provider_name)
+    else {
+        return Err(ConfigError::UnknownModel(provider_name.to_string()));
+    };
+    let Some(model) = provider.models.first() else {
+        return Err(ConfigError::UnknownModel(provider_name.to_string()));
+    };
+    Ok(ResolvedModel {
+        route_name: provider.route_name.clone(),
+        model: model.clone(),
+    })
+}
+
+fn select_unspecified(
+    catalog: &ProviderCatalog,
+    implicit_model_id: &str,
+) -> Result<ResolvedModel, ConfigError> {
+    if catalog
+        .providers
+        .iter()
+        .any(|provider| provider.route_name == "default")
+    {
+        return select_model_in_provider(catalog, "default", implicit_model_id, true);
+    }
+    let Some(provider) = catalog.providers.first() else {
+        return Err(ConfigError::MissingApiKey);
+    };
+    let route_name = provider.route_name.clone();
+    select_first_model(catalog, &route_name)
+}
+
+fn resolve_startup_token(
+    catalog: &ProviderCatalog,
+    token: &str,
+    configured_ids: &[String],
+) -> Result<ResolvedModel, ConfigError> {
+    if let Some((prefix, model_id)) = token.split_once('/') {
+        let in_catalog = catalog
+            .providers
+            .iter()
+            .any(|provider| provider.route_name == prefix);
+        let configured = configured_ids.iter().any(|id| id == prefix);
+        if !in_catalog && configured {
+            return Err(ConfigError::UnknownModel(token.to_string()));
+        }
+        if in_catalog && prefix == "default" {
+            return select_model_in_provider(catalog, prefix, model_id, true);
+        }
+        if in_catalog {
+            return resolve_model_token(catalog, token).map_err(config_error_from_token);
+        }
+    }
+    match resolve_model_token(catalog, token) {
+        Ok(resolved) => Ok(resolved),
+        Err(ModelTokenError::Ambiguous { token, choices }) => Err(ConfigError::AmbiguousModel {
+            token,
+            choices: choices.join(", "),
+        }),
+        Err(ModelTokenError::Unknown { token }) => {
+            if catalog
+                .providers
+                .iter()
+                .any(|provider| provider.route_name == "default")
+            {
+                Ok(ResolvedModel {
+                    route_name: "default".to_string(),
+                    model: synthetic_model(&token),
+                })
+            } else {
+                Err(ConfigError::UnknownModel(token))
+            }
+        }
+    }
+}
+
+fn resolve_startup(
+    catalog: &ProviderCatalog,
+    cli: &Cli,
+    env: &EnvSnapshot,
+    file: &FileConfig,
+    configured_ids: &[String],
+    implicit_model_id: &str,
+) -> Result<ResolvedModel, ConfigError> {
+    if let Some(token) = first_nonempty([cli.model.as_deref(), env.model.as_deref()]) {
+        return resolve_startup_token(catalog, &token, configured_ids);
+    }
+    let provider_key = nonempty(file.provider.as_deref());
+    let model_key = nonempty(file.model.as_deref());
+    match (provider_key, model_key) {
+        (Some(provider), Some(model)) => {
+            select_model_in_provider(catalog, &provider, &model, provider == "default")
+        }
+        (Some(provider), None) => select_first_model(catalog, &provider),
+        (None, Some(model)) => resolve_startup_token(catalog, &model, configured_ids),
+        (None, None) => select_unspecified(catalog, implicit_model_id),
+    }
+}
+
+fn warning_suffix(warnings: &[String], prefix: &str) -> Option<String> {
+    warnings
+        .iter()
+        .find_map(|warning| warning.strip_prefix(prefix).map(str::to_string))
+}
+
+fn missing_env_from_warning(warning: &str) -> Option<(String, String)> {
+    let rest = warning.strip_prefix("missing env_http_headers variable ")?;
+    let (var, rest) = rest.split_once(" for header ")?;
+    let (header, _) = rest.split_once(" on provider ")?;
+    if var.is_empty() || header.is_empty() {
+        return None;
+    }
+    Some((header.to_string(), var.to_string()))
+}
+
+fn empty_catalog_error(warnings: &[String]) -> ConfigError {
+    if let Some(api) = warning_suffix(warnings, "unknown api: ") {
+        return ConfigError::BadApi(api);
+    }
+    if let Some(scheme) = warning_suffix(warnings, "unknown auth_scheme: ") {
+        return ConfigError::BadAuthScheme(scheme);
+    }
+    if let Some(url) = warning_suffix(warnings, "invalid base_url: ") {
+        return ConfigError::BadBaseUrl(url);
+    }
+    if let Some(url) = warning_suffix(warnings, "invalid models_url: ") {
+        return ConfigError::BadModelsUrl(url);
+    }
+    if let Some(warning) = warnings
+        .iter()
+        .find(|warning| warning.starts_with("invalid header for provider "))
+    {
+        let detail = warning
+            .split_once(": ")
+            .map(|(_, detail)| detail.to_string())
+            .unwrap_or_else(|| warning.clone());
+        return ConfigError::BadHeader(detail);
+    }
+    if let Some(warning) = warnings
+        .iter()
+        .find(|warning| warning.starts_with("missing env_http_headers variable "))
+    {
+        if let Some((header, var)) = missing_env_from_warning(warning) {
+            return ConfigError::MissingEnvVar { header, var };
+        }
+        return ConfigError::StartupFailed(warning.clone());
+    }
+    if warnings
+        .iter()
+        .any(|warning| warning.contains("missing api key"))
+    {
+        return ConfigError::MissingApiKey;
+    }
+    let message = warnings
+        .iter()
+        .find(|warning| warning.contains("no valid models") || warning.contains("missing base_url"))
+        .cloned()
+        .unwrap_or_else(|| "no usable model".to_string());
+    ConfigError::StartupFailed(message)
+}
+
+fn top_level_text(doc: &toml_edit::DocumentMut, key: &str) -> Option<String> {
+    let raw = doc.get(key).and_then(toml_edit::Item::as_str)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn file_config_from_catalog(file: &CatalogFile) -> FileConfig {
+    FileConfig {
+        api: file.api.clone(),
+        auth_scheme: file.auth_scheme.clone(),
+        base_url: file.base_url.clone(),
+        api_key: file.api_key.clone(),
+        models: file.models.clone(),
+        extra_headers: file.extra_headers.clone(),
+        env_http_headers: file.env_http_headers.clone(),
+        query_params: file.query_params.clone(),
+        model_discovery: file.model_discovery,
+        models_url: file.models_url.clone(),
+        models_inherit_request_config: file.models_inherit_request_config,
+        include_stream_options: file.include_stream_options,
+        context_window: file.context_window,
+        max_completion_tokens: file.max_completion_tokens,
+        ..FileConfig::default()
+    }
+}
+
+fn apply_process_endpoint(
+    catalog: &mut ProviderCatalog,
+    file: &FileConfig,
+    cli: &Cli,
+    env: &EnvSnapshot,
+    has_providers: bool,
+    implicit_model_id: &str,
+) -> Result<bool, ConfigError> {
+    if has_providers {
+        return apply_provider_endpoint_overrides(catalog, file, cli, env, implicit_model_id);
+    }
+    let legacy = resolve_legacy_endpoint(cli, env, file)?;
+    let has_default = catalog
+        .providers
+        .iter()
+        .any(|provider| provider.route_name == "default");
+    if !has_default {
+        rebuild_legacy_default(catalog, file, &legacy, implicit_model_id)?;
+    }
+    align_legacy_default(catalog, &legacy)?;
+    Ok(false)
+}
+
+fn resolve_legacy_endpoint(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    file: &FileConfig,
+) -> Result<LegacyEndpoint, ConfigError> {
+    let api_raw = first_nonempty([cli.api.as_deref(), file.api.as_deref()]);
+    let api = match api_raw {
+        Some(raw) => raw
+            .parse()
+            .map_err(|_| ConfigError::BadApi(raw.to_string()))?,
+        None => ApiBackend::ChatCompletions,
+    };
+    let auth = match file.auth_scheme.as_deref() {
+        Some(raw) => raw
+            .parse()
+            .map_err(|_| ConfigError::BadAuthScheme(raw.to_string()))?,
+        None => default_auth_scheme(api),
+    };
+    let base_url = first_nonempty([
+        cli.base_url.as_deref(),
+        env.base_url.as_deref(),
+        file.base_url.as_deref(),
+    ])
+    .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+    if validate_http_url(&base_url).is_err() {
+        return Err(ConfigError::BadBaseUrl(base_url));
+    }
+    let api_key = first_nonempty([env.api_key.as_deref(), file.api_key.as_deref()]);
+    if auth != AuthScheme::None && api_key.is_none() {
+        return Err(ConfigError::MissingApiKey);
+    }
+    let _headers = resolve_headers(file)?;
+    if let Some(models_url) = file
+        .models_url
+        .as_deref()
+        .and_then(|url| nonempty(Some(url)))
+    {
+        if validate_http_url(&models_url).is_err() {
+            return Err(ConfigError::BadModelsUrl(models_url));
+        }
+    }
+    Ok(LegacyEndpoint {
+        api,
+        auth,
+        base_url,
+        api_key,
+    })
+}
+
+fn align_legacy_default(
+    catalog: &mut ProviderCatalog,
+    legacy: &LegacyEndpoint,
+) -> Result<(), ConfigError> {
+    let Some(index) = catalog
+        .providers
+        .iter()
+        .position(|provider| provider.route_name == "default")
+    else {
+        return Err(empty_catalog_error(&catalog.warnings));
+    };
+    let provider = &mut catalog.providers[index];
+    // Catalog keys prefer an inline file key. Without [[providers]], env still wins.
+    provider.api = legacy.api;
+    provider.auth = legacy.auth;
+    provider.base_url = legacy.base_url.clone();
+    provider.api_key = legacy.api_key.clone();
+    Ok(())
+}
+
+/// Rebuild implicit `default` with the endpoint that won. A losing file `api` or
+/// `base_url` may already have dropped it and left a warning.
+fn rebuild_legacy_default(
+    catalog: &mut ProviderCatalog,
+    file: &FileConfig,
+    legacy: &LegacyEndpoint,
+    implicit_model_id: &str,
+) -> Result<(), ConfigError> {
+    let parts = ProviderParts {
+        route_name: "default".to_string(),
+        implicit: true,
+        api: Some(legacy.api.as_str().to_string()),
+        base_url: Some(legacy.base_url.clone()),
+        api_key: file.api_key.clone(),
+        api_key_env: None,
+        auth_scheme: file.auth_scheme.clone(),
+        extra_headers: file.extra_headers.clone(),
+        env_http_headers: file.env_http_headers.clone(),
+        query_params: file.query_params.clone(),
+        model_discovery: file.model_discovery,
+        models_url: file.models_url.clone(),
+        models_inherit_request_config: file.models_inherit_request_config,
+        include_stream_options: file.include_stream_options,
+        models: file.models.clone(),
+    };
+    let mut rebuild_warnings = Vec::new();
+    let built = assemble_provider(
+        parts,
+        implicit_model_id,
+        legacy.api_key.as_deref(),
+        &mut rebuild_warnings,
+    );
+    for warning in rebuild_warnings.iter() {
+        if !catalog.warnings.contains(warning) {
+            catalog.warnings.push(warning.clone());
+        }
+    }
+    if let Some(provider) = built {
+        catalog.providers.insert(0, provider);
+        return Ok(());
+    }
+    Err(empty_catalog_error(&rebuild_warnings))
+}
+
+fn apply_provider_endpoint_overrides(
+    catalog: &mut ProviderCatalog,
+    file: &FileConfig,
+    cli: &Cli,
+    env: &EnvSnapshot,
+    implicit_model_id: &str,
+) -> Result<bool, ConfigError> {
+    let api_override = match nonempty(cli.api.as_deref()) {
+        Some(raw) => {
+            let api = raw
+                .parse::<ApiBackend>()
+                .map_err(|_| ConfigError::BadApi(raw))?;
+            Some(api)
+        }
+        None => None,
+    };
+    let base_override = first_nonempty([cli.base_url.as_deref(), env.base_url.as_deref()]);
+    if let Some(url) = base_override.as_deref() {
+        if validate_http_url(url).is_err() {
+            return Err(ConfigError::BadBaseUrl(url.to_string()));
+        }
+    }
+    let wants_endpoint = api_override.is_some() || base_override.is_some();
+    if let Some(index) = catalog
+        .providers
+        .iter()
+        .position(|provider| provider.route_name == "default")
+    {
+        let unusable = {
+            let provider = &mut catalog.providers[index];
+            if let Some(api) = api_override {
+                provider.api = api;
+                if nonempty(file.auth_scheme.as_deref()).is_none() {
+                    provider.auth = default_auth_scheme(api);
+                }
+            }
+            if let Some(url) = base_override.clone() {
+                provider.base_url = url;
+            }
+            if provider.api_key.is_none() {
+                if let Some(key) = nonempty(env.api_key.as_deref()) {
+                    provider.api_key = Some(key);
+                }
+            }
+            provider.auth != AuthScheme::None && provider.api_key.is_none()
+        };
+        if unusable {
+            catalog.providers.remove(index);
+            catalog
+                .warnings
+                .push("missing api key for provider default".to_string());
+            return Ok(false);
+        }
+        return Ok(wants_endpoint);
+    }
+    if !wants_endpoint {
+        return Ok(false);
+    }
+    let api = match api_override {
+        Some(api) => Some(api.as_str().to_string()),
+        None => file.api.clone(),
+    };
+    let parts = ProviderParts {
+        route_name: "default".to_string(),
+        implicit: true,
+        api,
+        base_url: base_override.or_else(|| file.base_url.clone()),
+        api_key: file.api_key.clone(),
+        api_key_env: None,
+        auth_scheme: file.auth_scheme.clone(),
+        extra_headers: file.extra_headers.clone(),
+        env_http_headers: file.env_http_headers.clone(),
+        query_params: file.query_params.clone(),
+        model_discovery: file.model_discovery,
+        models_url: file.models_url.clone(),
+        models_inherit_request_config: file.models_inherit_request_config,
+        include_stream_options: file.include_stream_options,
+        models: file.models.clone(),
+    };
+    let env_key = nonempty(env.api_key.as_deref());
+    let mut warnings = std::mem::take(&mut catalog.warnings);
+    let built = assemble_provider(parts, implicit_model_id, env_key.as_deref(), &mut warnings);
+    catalog.warnings = warnings;
+    if let Some(provider) = built {
+        catalog.providers.insert(0, provider);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Priority: CLI flags > `NANOBUILD_*` env > toml > built-in defaults.
 pub fn load_config(
     cli: &Cli,
@@ -526,76 +2079,96 @@ pub fn load_config_with_dir(
     file: Option<&str>,
     config_dir: Option<&Path>,
 ) -> Result<AppConfig, ConfigError> {
-    let file = parse_file(file)?;
-
-    let api_raw = first_nonempty([cli.api.as_deref(), file.api.as_deref()]);
-    let api = match api_raw {
-        Some(raw) => raw
-            .parse()
-            .map_err(|_| ConfigError::BadApi(raw.to_string()))?,
-        None => ApiBackend::ChatCompletions,
+    let file_text = file;
+    let file = parse_file(file_text)?;
+    let doc = match file_text {
+        Some(text) => text.parse::<toml_edit::DocumentMut>().ok(),
+        None => None,
     };
-
-    let auth = match file.auth_scheme.as_deref() {
-        Some(raw) => raw
-            .parse()
-            .map_err(|_| ConfigError::BadAuthScheme(raw.to_string()))?,
-        None => default_auth_scheme(api),
+    let has_providers = doc.as_ref().and_then(|doc| doc.get("providers")).is_some();
+    let configured_ids = match doc.as_ref() {
+        Some(doc) => configured_provider_ids(doc),
+        None => Vec::new(),
     };
+    let file_synthesizes_default = match doc.as_ref() {
+        None => true,
+        Some(doc) => doc.get("providers").is_none() || has_connection_key(doc),
+    };
+    let endpoint_override_requested = nonempty(cli.api.as_deref()).is_some()
+        || nonempty(cli.base_url.as_deref()).is_some()
+        || nonempty(env.base_url.as_deref()).is_some();
+    let mut route_names = Vec::new();
+    if !has_providers || file_synthesizes_default || endpoint_override_requested {
+        route_names.push("default".to_string());
+    }
+    route_names.extend(configured_ids.iter().cloned());
+    let implicit_model_id = synthesis_model_id(cli, env, &file, &route_names);
 
-    let base_url = first_nonempty([
-        cli.base_url.as_deref(),
-        env.base_url.as_deref(),
-        file.base_url.as_deref(),
-    ])
-    .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-    if validate_http_url(&base_url).is_err() {
-        return Err(ConfigError::BadBaseUrl(base_url));
+    let mut catalog =
+        load_provider_catalog_with_key(file_text, &implicit_model_id, env.api_key.clone())?;
+    let applied = apply_process_endpoint(
+        &mut catalog,
+        &file,
+        cli,
+        env,
+        has_providers,
+        &implicit_model_id,
+    )?;
+    if catalog.providers.is_empty() {
+        return Err(empty_catalog_error(&catalog.warnings));
     }
 
-    let api_key = first_nonempty([env.api_key.as_deref(), file.api_key.as_deref()]);
-    if auth != AuthScheme::None && api_key.is_none() {
-        return Err(ConfigError::MissingApiKey);
-    }
+    let selection = resolve_startup(
+        &catalog,
+        cli,
+        env,
+        &file,
+        &configured_ids,
+        &implicit_model_id,
+    )?;
+    let provider = catalog
+        .providers
+        .iter()
+        .find(|provider| provider.route_name == selection.route_name)
+        .ok_or_else(|| ConfigError::UnknownModel(selection.route_name.clone()))?;
+    let windows = startup_windows(
+        cli,
+        env,
+        &selection.model,
+        selection.route_name == "default",
+        &file,
+    );
+    let thinking_level = startup_thinking_level(&selection.model, catalog.default_thinking_level);
+    let notice = if has_providers && applied && selection.route_name != "default" {
+        Some(ENDPOINT_OVERRIDE_NOTICE)
+    } else {
+        None
+    };
+    let api = provider.api;
+    let auth = provider.auth;
+    let base_url = provider.base_url.clone();
+    let api_key = provider.api_key.clone();
+    let headers = provider.headers.clone();
+    let query_params = provider.query_params.clone();
+    let model_discovery = provider.model_discovery;
+    let models_url = provider.models_url.clone();
+    let models_inherit_request_config = provider.models_inherit_request_config;
+    let include_stream_options = provider.include_stream_options;
+    let model = selection.model.id.clone();
+    let route_name = selection.route_name.clone();
+    let accepts_images = selection.model.accepts_images;
+    let reasoning = selection.model.reasoning;
+    let thinking_map = selection.model.thinking_map.clone();
 
-    let model = first_nonempty([
-        cli.model.as_deref(),
-        env.model.as_deref(),
-        file.model.as_deref(),
-    ])
-    .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-
-    let headers = resolve_headers(&file)?;
-
-    let query_params: Vec<(String, String)> = file.query_params.into_iter().collect();
-
-    let models_url = file.models_url.and_then(|url| nonempty(Some(&url)));
-    if let Some(models_url) = &models_url {
-        if validate_http_url(models_url).is_err() {
-            return Err(ConfigError::BadModelsUrl(models_url.clone()));
-        }
-    }
-
-    let context_window_override = cli
-        .context_window
-        .or(env.context_window)
-        .or(file.context_window)
-        .filter(|value| *value > 0);
-    let context_window = context_window_override.unwrap_or(DEFAULT_CONTEXT_WINDOW);
-    let max_completion_tokens_override = cli
-        .max_completion_tokens
-        .or(env.max_completion_tokens)
-        .or(file.max_completion_tokens)
-        .filter(|value| *value > 0);
-    let max_completion_tokens =
-        max_completion_tokens_override.unwrap_or(DEFAULT_MAX_COMPLETION_TOKENS);
     let auto_compact_threshold_percent = cli
         .auto_compact_threshold_percent
         .or(env.auto_compact_threshold_percent)
         .or(file.auto_compact_threshold_percent)
         .filter(|value| (1..=100).contains(value))
         .unwrap_or(DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT);
-
+    let follow_up_behavior = parse_follow_up_behavior(file.follow_up_behavior.as_ref());
+    let theme = parse_theme(file.theme.as_ref());
+    let run_edit_cards = parse_run_edit_cards(file.run_edit_cards.as_ref());
     let (mcp_servers, mcp_diagnostics) = parse_mcp_servers(file.mcp_servers, config_dir);
 
     Ok(AppConfig {
@@ -606,15 +2179,15 @@ pub fn load_config_with_dir(
         model,
         headers,
         query_params,
-        context_window,
-        context_window_overridden: context_window_override.is_some(),
-        max_completion_tokens,
-        max_completion_tokens_overridden: max_completion_tokens_override.is_some(),
+        context_window: windows.context_window,
+        context_window_overridden: windows.context_window_overridden,
+        max_completion_tokens: windows.max_completion_tokens,
+        max_completion_tokens_overridden: windows.max_completion_tokens_overridden,
         auto_compact_threshold_percent,
-        model_discovery: file.model_discovery.unwrap_or(true),
+        model_discovery,
         models_url,
-        models_inherit_request_config: file.models_inherit_request_config.unwrap_or(false),
-        include_stream_options: file.include_stream_options.unwrap_or(true),
+        models_inherit_request_config,
+        include_stream_options,
         permission_rules: file.permission.rules,
         disable_default_deny: file.permission.disable_default_deny,
         writable_roots: file.workspace.writable_roots,
@@ -623,9 +2196,16 @@ pub fn load_config_with_dir(
         mcp_servers,
         mcp_diagnostics,
         skills: file.skills,
-        follow_up_behavior: parse_follow_up_behavior(file.follow_up_behavior.as_ref()),
-        theme: parse_theme(file.theme.as_ref()),
-        run_edit_cards: parse_run_edit_cards(file.run_edit_cards.as_ref()),
+        follow_up_behavior,
+        theme,
+        run_edit_cards,
+        catalog,
+        route_name,
+        accepts_images,
+        reasoning,
+        thinking_level,
+        thinking_map,
+        endpoint_override_notice: notice,
     })
 }
 
@@ -677,12 +2257,19 @@ fn resolve_writable_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>,
 /// Merge `extra_headers` with `env_http_headers` (header name -> env var
 /// name), validating every name and value. Nothing is silently dropped.
 fn resolve_headers(file: &FileConfig) -> Result<Vec<(String, String)>, ConfigError> {
+    resolve_header_maps(&file.extra_headers, &file.env_http_headers)
+}
+
+fn resolve_header_maps(
+    extra_headers: &BTreeMap<String, String>,
+    env_http_headers: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, ConfigError> {
     let mut headers = Vec::new();
-    for (name, value) in &file.extra_headers {
+    for (name, value) in extra_headers {
         validate_header(name, value).map_err(ConfigError::BadHeader)?;
         upsert_header(&mut headers, name.clone(), value.clone());
     }
-    for (name, env_var) in &file.env_http_headers {
+    for (name, env_var) in env_http_headers {
         let value = std::env::var(env_var)
             .ok()
             .and_then(|value| nonempty(Some(&value)))
@@ -743,6 +2330,18 @@ pub fn print_config_error(err: &ConfigError) {
         }
         ConfigError::BadWritableRoot(detail) => {
             eprintln!("invalid writable root: {detail}");
+        }
+        ConfigError::InvalidToml => {
+            eprintln!("invalid TOML");
+        }
+        ConfigError::UnknownModel(id) => {
+            eprintln!("unknown model: {id}");
+        }
+        ConfigError::AmbiguousModel { token, choices } => {
+            eprintln!("ambiguous model: {token} ({choices})");
+        }
+        ConfigError::StartupFailed(message) => {
+            eprintln!("{message}");
         }
     }
     eprintln!();
@@ -1021,6 +2620,48 @@ fn first_nonempty<'a>(candidates: impl IntoIterator<Item = Option<&'a str>>) -> 
     candidates.into_iter().find_map(nonempty)
 }
 
+fn document_has_api_key(doc: &toml_edit::DocumentMut) -> bool {
+    table_has_api_key(doc.as_table())
+}
+
+fn table_has_api_key(table: &toml_edit::Table) -> bool {
+    table
+        .iter()
+        .any(|(key, item)| key == "api_key" || item_has_api_key(item))
+}
+
+fn item_has_api_key(item: &toml_edit::Item) -> bool {
+    if let Some(table) = item.as_table() {
+        return table_has_api_key(table);
+    }
+    if let Some(tables) = item.as_array_of_tables() {
+        return tables.iter().any(table_has_api_key);
+    }
+    if let Some(array) = item.as_array() {
+        return array.iter().any(value_has_api_key);
+    }
+    if let Some(table) = item.as_inline_table() {
+        return inline_table_has_api_key(table);
+    }
+    false
+}
+
+fn inline_table_has_api_key(table: &toml_edit::InlineTable) -> bool {
+    table
+        .iter()
+        .any(|(key, value)| key == "api_key" || value_has_api_key(value))
+}
+
+fn value_has_api_key(value: &toml_edit::Value) -> bool {
+    if let Some(table) = value.as_inline_table() {
+        return inline_table_has_api_key(table);
+    }
+    if let Some(array) = value.as_array() {
+        return array.iter().any(value_has_api_key);
+    }
+    false
+}
+
 fn nonempty(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
@@ -1175,6 +2816,1980 @@ mod tests {
         assert_eq!(
             read_startup_model(&path),
             Err(ConfigWriteError::InvalidToml)
+        );
+    }
+
+    fn expect_catalog(text: &str) -> ProviderCatalog {
+        load_provider_catalog(Some(text), "grok-4").expect("provider catalog")
+    }
+
+    #[test]
+    fn provider_catalog_without_models_array_synthesizes_startup_model() {
+        let catalog = load_provider_catalog(Some("auth_scheme = \"none\"\n"), "grok-4.7").unwrap();
+        assert_eq!(catalog.providers.len(), 1);
+        let provider = &catalog.providers[0];
+        assert_eq!(provider.route_name, "default");
+        assert_eq!(provider.api, ApiBackend::ChatCompletions);
+        assert_eq!(provider.base_url, "https://api.x.ai/v1");
+        assert_eq!(provider.auth, AuthScheme::None);
+        assert_eq!(provider.models.len(), 1);
+        let model = &provider.models[0];
+        assert_eq!(model.id, "grok-4.7");
+        assert_eq!(model.name, "grok-4.7");
+        assert!(model.context_window.is_none());
+        assert!(model.max_completion_tokens.is_none());
+        assert!(model.accepts_images);
+        assert!(!model.reasoning);
+        assert!(model.startup_thinking.is_none());
+        assert!(model.thinking_map.is_empty());
+        assert_eq!(
+            catalog.default_thinking_level,
+            protocol::ThinkingLevel::Medium
+        );
+        assert!(catalog.warnings.is_empty());
+    }
+
+    #[test]
+    fn provider_catalog_selection_keys_do_not_synthesize_default() {
+        let catalog = expect_catalog(
+            r#"
+provider = "xai"
+model = "grok-4"
+default_thinking_level = "low"
+
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "named"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+        );
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|provider| provider.route_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["xai"]
+        );
+        assert_eq!(catalog.default_thinking_level, protocol::ThinkingLevel::Low);
+        assert!(catalog.warnings.is_empty());
+    }
+
+    #[test]
+    fn provider_catalog_top_level_base_url_synthesizes_default() {
+        let catalog = load_provider_catalog(
+            Some(
+                r#"
+base_url = "https://top.example/v1"
+api_key = "top-key"
+
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "named"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+            ),
+            "startup-model",
+        )
+        .unwrap();
+        assert_eq!(catalog.providers.len(), 2);
+        assert_eq!(catalog.providers[0].route_name, "default");
+        assert_eq!(catalog.providers[0].base_url, "https://top.example/v1");
+        assert_eq!(catalog.providers[0].api_key.as_deref(), Some("top-key"));
+        assert_eq!(catalog.providers[0].models.len(), 1);
+        assert_eq!(catalog.providers[0].models[0].id, "startup-model");
+        assert!(catalog.providers[0].models[0].accepts_images);
+        assert!(!catalog.providers[0].models[0].reasoning);
+        assert_eq!(catalog.providers[1].route_name, "xai");
+        assert_eq!(catalog.providers[1].api_key.as_deref(), Some("named"));
+    }
+
+    #[test]
+    fn provider_catalog_named_default_id_is_skipped() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "default"
+base_url = "https://api.x.ai/v1"
+api_key = "nope"
+
+[[providers.models]]
+id = "hidden"
+"#,
+        );
+        assert!(catalog.providers.is_empty());
+        assert_eq!(
+            catalog.warnings,
+            vec!["provider id default is reserved".to_string()]
+        );
+    }
+
+    #[test]
+    fn provider_catalog_reasoning_without_map_skips_model() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+reasoning = true
+"#,
+        );
+        assert!(catalog
+            .providers
+            .iter()
+            .all(|provider| provider.models.iter().all(|model| model.id != "grok-4")));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "missing thinking_level_map"));
+    }
+
+    #[test]
+    fn provider_catalog_named_model_without_input_rejects_images() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+        );
+        assert_eq!(catalog.providers.len(), 1);
+        assert!(!catalog.providers[0].models[0].accepts_images);
+    }
+
+    /// Lib tests share one process, so env edits must not overlap.
+    fn provider_catalog_env_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        &LOCK
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn with_provider_catalog_env<T>(key: &'static str, value: &str, body: impl FnOnce() -> T) -> T {
+        let _lock = provider_catalog_env_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = EnvVarGuard::set(key, value);
+        body()
+    }
+
+    #[test]
+    fn provider_catalog_nanobuild_api_key_is_not_copied_to_named_provider() {
+        let catalog = with_provider_catalog_env("NANOBUILD_API_KEY", "env-secret", || {
+            load_provider_catalog(
+                Some(
+                    r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+                ),
+                "grok-4",
+            )
+            .unwrap()
+        });
+        assert!(catalog
+            .providers
+            .iter()
+            .all(|provider| provider.api_key.as_deref() != Some("env-secret")));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("missing api key")));
+    }
+
+    #[test]
+    fn provider_catalog_nested_api_key_keeps_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[[providers]]\nid = \"xai\"\napi_key = \"secret\"\n").unwrap();
+        write_top_level_string(&path, "theme", "terminal").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("theme = \"terminal\""));
+        assert!(text.contains("api_key = \"secret\""));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn provider_catalog_nanobuild_api_key_fills_implicit_default() {
+        let catalog = with_provider_catalog_env("NANOBUILD_API_KEY", "env-secret", || {
+            load_provider_catalog(None, "grok-4").unwrap()
+        });
+        assert_eq!(catalog.providers.len(), 1);
+        assert_eq!(catalog.providers[0].route_name, "default");
+        assert_eq!(catalog.providers[0].api_key.as_deref(), Some("env-secret"));
+    }
+
+    #[test]
+    fn provider_catalog_inline_api_key_wins_over_env() {
+        let catalog = with_provider_catalog_env("NANOBUILD_TEST_PROVIDER_KEY", "from-env", || {
+            expect_catalog(
+                r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "inline"
+api_key_env = "NANOBUILD_TEST_PROVIDER_KEY"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+            )
+        });
+        assert_eq!(catalog.providers[0].api_key.as_deref(), Some("inline"));
+    }
+
+    #[test]
+    fn provider_catalog_duplicate_provider_keeps_first() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://first.example/v1"
+api_key = "first"
+
+[[providers.models]]
+id = "grok-4"
+
+[[providers]]
+id = "xai"
+base_url = "https://second.example/v1"
+api_key = "second"
+
+[[providers.models]]
+id = "other"
+"#,
+        );
+        assert_eq!(catalog.providers.len(), 1);
+        assert_eq!(catalog.providers[0].base_url, "https://first.example/v1");
+        assert_eq!(
+            catalog.warnings,
+            vec!["duplicate provider id: xai".to_string()]
+        );
+    }
+
+    #[test]
+    fn provider_catalog_duplicate_model_keeps_later() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+name = "First"
+context_window = 10
+
+[[providers.models]]
+id = " grok-4 "
+name = "Second"
+"#,
+        );
+        assert_eq!(catalog.providers[0].models.len(), 1);
+        assert_eq!(catalog.providers[0].models[0].name, "Second");
+        assert!(catalog.providers[0].models[0].context_window.is_none());
+        assert_eq!(
+            catalog.warnings,
+            vec!["duplicate model id: xai/grok-4".to_string()]
+        );
+    }
+
+    #[test]
+    fn provider_catalog_unknown_input_and_thinking_level_are_dropped() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+input = ["audio", "image", "text"]
+reasoning = true
+thinking_level = "HIGH"
+thinking_level_map = { low = "l", turbo = "t", high = "h" }
+"#,
+        );
+        let model = &catalog.providers[0].models[0];
+        assert!(model.accepts_images);
+        assert_eq!(model.startup_thinking, Some(protocol::ThinkingLevel::High));
+        assert_eq!(
+            model
+                .thinking_map
+                .get(&protocol::ThinkingLevel::Low)
+                .map(String::as_str),
+            Some("l")
+        );
+        assert_eq!(
+            model
+                .thinking_map
+                .get(&protocol::ThinkingLevel::High)
+                .map(String::as_str),
+            Some("h")
+        );
+        assert_eq!(model.thinking_map.len(), 2);
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "unknown input: audio"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "unknown thinking level: turbo"));
+    }
+
+    #[test]
+    fn provider_catalog_dotted_thinking_map_is_read() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+name = "Grok 4"
+reasoning = true
+thinking_level = "high"
+
+[providers.models.thinking_level_map]
+low = "low"
+medium = "medium"
+high = "high"
+xhigh = "xhigh"
+"#,
+        );
+        let model = &catalog.providers[0].models[0];
+        assert_eq!(model.name, "Grok 4");
+        assert!(model.reasoning);
+        assert_eq!(model.startup_thinking, Some(protocol::ThinkingLevel::High));
+        assert_eq!(model.thinking_map.len(), 4);
+        assert!(catalog.warnings.is_empty());
+    }
+
+    #[test]
+    fn provider_catalog_empty_thinking_map_value_is_dropped() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+reasoning = true
+thinking_level_map = { low = "l", high = "" }
+"#,
+        );
+        let model = &catalog.providers[0].models[0];
+        assert_eq!(model.thinking_map.len(), 1);
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "empty thinking level: high"));
+    }
+
+    #[test]
+    fn provider_catalog_thinking_level_outside_map_is_none() {
+        let catalog = expect_catalog(
+            r#"
+default_thinking_level = "max"
+
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+reasoning = true
+thinking_level = "max"
+thinking_level_map = { low = "l", high = "h" }
+"#,
+        );
+        assert!(catalog.providers[0].models[0].startup_thinking.is_none());
+        assert_eq!(catalog.default_thinking_level, protocol::ThinkingLevel::Max);
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "thinking_level not in map: max"));
+        assert!(!catalog
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("clamp")));
+    }
+
+    #[test]
+    fn provider_catalog_invalid_default_thinking_level_is_medium() {
+        let catalog = expect_catalog(
+            r#"
+default_thinking_level = "x-high"
+auth_scheme = "none"
+"#,
+        );
+        assert_eq!(
+            catalog.default_thinking_level,
+            protocol::ThinkingLevel::Medium
+        );
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "unknown default_thinking_level: x-high"));
+    }
+
+    #[test]
+    fn provider_catalog_reasoning_false_ignores_map() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+reasoning = false
+thinking_level = "high"
+thinking_level_map = { high = "h" }
+"#,
+        );
+        let model = &catalog.providers[0].models[0];
+        assert!(!model.reasoning);
+        assert!(model.thinking_map.is_empty());
+        assert!(model.startup_thinking.is_none());
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "thinking_level_map ignored"));
+    }
+
+    #[test]
+    fn provider_catalog_invalid_toml_fails_file() {
+        let err = load_provider_catalog(Some("[[providers]\n"), "grok-4").unwrap_err();
+        assert_eq!(err, ConfigError::InvalidToml);
+    }
+
+    #[test]
+    fn startup_model_string_context_window_drops_that_model() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "bad"
+base_url = "https://bad.example/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "broken"
+context_window = "huge"
+
+[[providers.models]]
+id = "kept"
+
+[[providers]]
+id = "ok"
+base_url = "https://ok.example/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+        );
+        let bad = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "bad")
+            .expect("good model on the bad provider must remain");
+        assert!(bad.models.iter().any(|model| model.id == "kept"));
+        assert!(bad.models.iter().all(|model| model.id != "broken"));
+        assert!(catalog
+            .providers
+            .iter()
+            .any(|provider| provider.route_name == "ok"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "invalid model: bad/broken"));
+    }
+
+    #[test]
+    fn provider_catalog_skipped_provider_keeps_the_rest() {
+        std::env::remove_var("NANOBUILD_TEST_PROVIDER_MISSING_HEADER");
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = ""
+
+[[providers]]
+id = "a/b"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "has space"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "bad-api"
+api = "nope"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "bad-url"
+base_url = "ftp://nope"
+api_key = "k"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "no-key"
+base_url = "https://api.x.ai/v1"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "bad-header"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+env_http_headers = { "x-token" = "NANOBUILD_TEST_PROVIDER_MISSING_HEADER" }
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "open"
+base_url = "https://open.example/v1"
+auth_scheme = "none"
+
+[[providers.models]]
+id = ""
+
+[[providers.models]]
+id = "kept"
+input = ["image"]
+
+[[providers]]
+id = "ok"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+        );
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|provider| provider.route_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["open", "ok"]
+        );
+        assert!(catalog.providers[0].api_key.is_none());
+        assert!(catalog.providers[0].models[0].accepts_images);
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "provider id is empty"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "invalid provider id: a/b"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "invalid provider id: has space"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "unknown api: nope"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "invalid base_url: ftp://nope"));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("missing api key") && warning.contains("no-key")));
+        assert!(catalog.warnings.iter().any(|warning| {
+            warning.contains("NANOBUILD_TEST_PROVIDER_MISSING_HEADER")
+                && warning.contains("bad-header")
+        }));
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "empty model id"));
+    }
+
+    #[test]
+    fn provider_catalog_empty_result_is_success() {
+        let catalog = expect_catalog(
+            r#"
+[[providers]]
+id = "xai"
+api = "nope"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "m"
+"#,
+        );
+        assert!(catalog.providers.is_empty());
+        assert!(catalog
+            .warnings
+            .iter()
+            .any(|warning| warning == "unknown api: nope"));
+    }
+
+    #[test]
+    fn provider_catalog_implicit_omitted_input_accepts_images() {
+        let catalog = expect_catalog(
+            r#"
+auth_scheme = "none"
+
+[[models]]
+id = "grok-4"
+
+[[models]]
+id = "text-only"
+input = ["text"]
+"#,
+        );
+        assert!(catalog.providers[0].models[0].accepts_images);
+        assert!(!catalog.providers[0].models[1].accepts_images);
+    }
+
+    #[test]
+    fn provider_catalog_context_window_synthesizes_default_without_copying() {
+        let catalog = expect_catalog(
+            r#"
+context_window = 1000
+auth_scheme = "none"
+
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "k"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+        );
+        assert_eq!(catalog.providers[0].route_name, "default");
+        assert!(catalog.providers[0].models[0].context_window.is_none());
+        assert_eq!(catalog.providers[1].route_name, "xai");
+    }
+
+    #[test]
+    fn provider_catalog_only_implicit_fills_app_capabilities() {
+        let cfg = load_config(
+            &settings_cli(),
+            &settings_env(),
+            Some(
+                r#"
+auth_scheme = "none"
+model = "vision-off"
+
+[[models]]
+id = "vision-off"
+input = ["text"]
+reasoning = true
+thinking_level = "high"
+thinking_level_map = { low = "L", high = "H" }
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.model, "vision-off");
+        assert_eq!(cfg.route_name, "default");
+        assert!(!cfg.accepts_images);
+        assert!(cfg.reasoning);
+        assert_eq!(cfg.thinking_level, Some(protocol::ThinkingLevel::High));
+        assert_eq!(
+            cfg.thinking_map
+                .get(&protocol::ThinkingLevel::High)
+                .map(String::as_str),
+            Some("H")
+        );
+        assert_eq!(cfg.catalog.providers.len(), 1);
+        assert_eq!(
+            cfg.catalog.default_thinking_level,
+            protocol::ThinkingLevel::Medium
+        );
+    }
+
+    #[test]
+    fn provider_catalog_named_startup_uses_resolved_route() {
+        let cfg = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+input = ["text"]
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.model, "grok-4");
+        assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
+        assert!(!cfg.accepts_images);
+
+        let cfg = load_config(
+            &settings_cli(),
+            &settings_env(),
+            Some(
+                r#"
+api_key = "file-key"
+model = "top-model"
+
+[[models]]
+id = "top-model"
+input = ["text"]
+
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+input = ["image"]
+reasoning = true
+thinking_level = "max"
+thinking_level_map = { max = "max" }
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.api_key.as_deref(), Some("file-key"));
+        assert_eq!(cfg.model, "top-model");
+        assert_eq!(cfg.route_name, "default");
+        assert!(!cfg.accepts_images);
+        assert!(!cfg.reasoning);
+        assert!(cfg.thinking_level.is_none());
+        assert!(cfg.thinking_map.is_empty());
+        assert!(cfg
+            .catalog
+            .providers
+            .iter()
+            .any(|provider| provider.route_name == "default"));
+        assert!(cfg
+            .catalog
+            .providers
+            .iter()
+            .any(|provider| provider.route_name == "xai"));
+        let implicit = cfg
+            .catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "default")
+            .unwrap();
+        assert!(!implicit.models[0].accepts_images);
+    }
+
+    fn token_catalog(providers: Vec<ProviderDefinition>) -> ProviderCatalog {
+        ProviderCatalog {
+            providers,
+            warnings: Vec::new(),
+            default_thinking_level: ThinkingLevel::Medium,
+            implicit_context_window: None,
+            implicit_max_completion_tokens: None,
+        }
+    }
+
+    fn token_provider(route: &str, model_ids: &[&str]) -> ProviderDefinition {
+        ProviderDefinition {
+            route_name: route.to_string(),
+            api: ApiBackend::ChatCompletions,
+            base_url: format!("https://{route}.example/v1"),
+            auth: AuthScheme::Bearer,
+            api_key: Some("k".to_string()),
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model_discovery: true,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            models: model_ids.iter().copied().map(synthetic_model).collect(),
+        }
+    }
+
+    #[test]
+    fn resolve_model_token_qwen_slash_without_provider_is_full_id() {
+        let catalog = token_catalog(vec![token_provider("default", &["Qwen/Qwen3-32B"])]);
+        let resolved = resolve_model_token(&catalog, "Qwen/Qwen3-32B").unwrap();
+        assert_eq!(resolved.route_name, "default");
+        assert_eq!(resolved.model.id, "Qwen/Qwen3-32B");
+
+        let resolved = resolve_model_token(&catalog, "default/Qwen/Qwen3-32B").unwrap();
+        assert_eq!(resolved.route_name, "default");
+        assert_eq!(resolved.model.id, "Qwen/Qwen3-32B");
+    }
+
+    #[test]
+    fn resolve_model_token_qwen_prefix_selects_provider_model() {
+        let catalog = token_catalog(vec![
+            token_provider("default", &["Qwen/Qwen3-32B"]),
+            token_provider("Qwen", &["Qwen3-32B"]),
+        ]);
+        let resolved = resolve_model_token(&catalog, "Qwen/Qwen3-32B").unwrap();
+        assert_eq!(resolved.route_name, "Qwen");
+        assert_eq!(resolved.model.id, "Qwen3-32B");
+    }
+
+    #[test]
+    fn resolve_model_token_named_prefix_miss_does_not_fall_through() {
+        let catalog = token_catalog(vec![
+            token_provider("default", &["Qwen/Qwen3-32B"]),
+            token_provider("Qwen", &["other"]),
+        ]);
+        let err = resolve_model_token(&catalog, "Qwen/Qwen3-32B").unwrap_err();
+        assert_eq!(
+            err,
+            ModelTokenError::Unknown {
+                token: "Qwen/Qwen3-32B".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_model_token_prefix_is_case_sensitive() {
+        let catalog = token_catalog(vec![token_provider("Qwen", &["Qwen3-32B"])]);
+        let lower = resolve_model_token(&catalog, "qwen/Qwen3-32B").unwrap_err();
+        assert_eq!(
+            lower,
+            ModelTokenError::Unknown {
+                token: "qwen/Qwen3-32B".to_string(),
+            }
+        );
+        let mismatch = resolve_model_token(&catalog, "Qwen/qwen3-32b").unwrap_err();
+        assert_eq!(
+            mismatch,
+            ModelTokenError::Unknown {
+                token: "Qwen/qwen3-32b".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_model_token_ambiguous_lists_catalog_order() {
+        let catalog = token_catalog(vec![
+            token_provider("a", &["shared"]),
+            token_provider("b", &["shared"]),
+        ]);
+        let err = resolve_model_token(&catalog, "shared").unwrap_err();
+        assert_eq!(
+            err,
+            ModelTokenError::Ambiguous {
+                token: "shared".to_string(),
+                choices: vec!["a/shared".to_string(), "b/shared".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_model_token_named_only_provider_starts() {
+        let cfg = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+input = ["text"]
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.model, "grok-4");
+        assert_eq!(cfg.base_url, "https://named.example/v1");
+        assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
+        assert!(!cfg.accepts_images);
+        assert!(cfg.endpoint_override_notice.is_none());
+        assert_ne!(cfg.base_url, "https://api.x.ai/v1");
+    }
+
+    #[test]
+    fn resolve_model_token_flat_fields_follow_named_provider() {
+        let cfg = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+provider = "xai"
+
+[[providers]]
+id = "xai"
+api = "messages"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+auth_scheme = "bearer"
+extra_headers = { "x-tenant" = "acme" }
+query_params = { "api-version" = "2024-05-01" }
+model_discovery = false
+models_url = "https://catalog.example/v1/models"
+models_inherit_request_config = true
+include_stream_options = false
+
+[[providers.models]]
+id = "grok-named"
+input = ["text"]
+context_window = 1111
+max_completion_tokens = 222
+reasoning = true
+thinking_level = "low"
+thinking_level_map = { low = "L", high = "H" }
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.api, ApiBackend::Messages);
+        assert_eq!(cfg.auth, AuthScheme::Bearer);
+        assert_eq!(cfg.base_url, "https://named.example/v1");
+        assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
+        assert_eq!(cfg.model, "grok-named");
+        assert_eq!(
+            cfg.headers,
+            vec![("x-tenant".to_string(), "acme".to_string())]
+        );
+        assert_eq!(
+            cfg.query_params,
+            vec![("api-version".to_string(), "2024-05-01".to_string())]
+        );
+        assert!(!cfg.model_discovery);
+        assert_eq!(
+            cfg.models_url.as_deref(),
+            Some("https://catalog.example/v1/models")
+        );
+        assert!(cfg.models_inherit_request_config);
+        assert!(!cfg.include_stream_options);
+        assert_eq!(cfg.context_window, 1111);
+        assert!(cfg.context_window_overridden);
+        assert_eq!(cfg.max_completion_tokens, 222);
+        assert!(cfg.max_completion_tokens_overridden);
+        assert!(!cfg.accepts_images);
+        assert!(cfg.reasoning);
+        assert_eq!(cfg.thinking_level, Some(ThinkingLevel::Low));
+        assert_eq!(
+            cfg.thinking_map
+                .get(&ThinkingLevel::Low)
+                .map(String::as_str),
+            Some("L")
+        );
+        assert!(cfg.endpoint_override_notice.is_none());
+    }
+
+    #[test]
+    fn resolve_model_token_omitted_implicit_model_still_starts() {
+        let env = EnvSnapshot {
+            api_key: Some("env-key".into()),
+            ..Default::default()
+        };
+        let cfg = load_config(
+            &settings_cli(),
+            &env,
+            Some(
+                r#"
+api_key = "file-key"
+model = "not-listed"
+context_window = 4242
+
+[[models]]
+id = "listed"
+input = ["text"]
+reasoning = true
+thinking_level = "low"
+thinking_level_map = { low = "L" }
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "named-model"
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.model, "not-listed");
+        assert_eq!(cfg.route_name, "default");
+        assert!(cfg.accepts_images);
+        assert!(!cfg.reasoning);
+        assert!(cfg.thinking_level.is_none());
+        assert!(cfg.thinking_map.is_empty());
+        assert_eq!(cfg.context_window, 4242);
+        assert!(cfg.context_window_overridden);
+        assert!(!cfg.max_completion_tokens_overridden);
+        assert_eq!(cfg.max_completion_tokens, DEFAULT_MAX_COMPLETION_TOKENS);
+        assert_eq!(cfg.api_key.as_deref(), Some("file-key"));
+        assert!(cfg.catalog.providers.iter().any(|provider| {
+            provider.route_name == "default"
+                && provider.models.iter().all(|model| model.id != "not-listed")
+        }));
+        assert!(cfg
+            .catalog
+            .providers
+            .iter()
+            .any(|provider| provider.route_name == "xai"));
+    }
+
+    #[test]
+    fn resolve_model_token_skipped_provider_is_config_error() {
+        let file = r#"
+[[providers]]
+id = "gone"
+base_url = "https://gone.example/v1"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "gone/m"
+"#;
+        let mut cli = settings_cli();
+        cli.model = Some("gone/m".to_string());
+        let err = load_config(&cli, &EnvSnapshot::default(), Some(file)).unwrap_err();
+        assert_eq!(err.to_string(), "unknown model: gone/m");
+
+        let mut cli = settings_cli();
+        cli.model = None;
+        let file = r#"
+provider = "gone"
+
+[[providers]]
+id = "gone"
+base_url = "https://gone.example/v1"
+
+[[providers.models]]
+id = "m"
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+"#;
+        let err = load_config(&cli, &EnvSnapshot::default(), Some(file)).unwrap_err();
+        assert_eq!(err.to_string(), "unknown model: gone");
+    }
+
+    #[test]
+    fn resolve_model_token_all_providers_skipped_is_config_error() {
+        let err = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+            ),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::MissingApiKey), "{err}");
+        assert!(!err.to_string().contains("api.x.ai"));
+    }
+
+    #[test]
+    fn resolve_model_token_named_windows_ignore_top_level() {
+        let file = r#"
+provider = "xai"
+context_window = 99999
+max_completion_tokens = 111
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+context_window = 3333
+"#;
+        let cfg = load_config(&settings_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.context_window, 3333);
+        assert!(cfg.context_window_overridden);
+        assert_eq!(cfg.max_completion_tokens, DEFAULT_MAX_COMPLETION_TOKENS);
+        assert!(!cfg.max_completion_tokens_overridden);
+
+        let file = r#"
+provider = "xai"
+context_window = 99999
+max_completion_tokens = 111
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+"#;
+        let cfg = load_config(&settings_cli(), &EnvSnapshot::default(), Some(file)).unwrap();
+        assert_eq!(cfg.context_window, DEFAULT_CONTEXT_WINDOW);
+        assert!(!cfg.context_window_overridden);
+        assert_eq!(cfg.max_completion_tokens, DEFAULT_MAX_COMPLETION_TOKENS);
+        assert!(!cfg.max_completion_tokens_overridden);
+
+        let mut cli = settings_cli();
+        cli.context_window = Some(50);
+        cli.max_completion_tokens = Some(60);
+        let cfg = load_config(&cli, &EnvSnapshot::default(), Some(file)).unwrap();
+        assert_eq!(cfg.context_window, 50);
+        assert!(cfg.context_window_overridden);
+        assert_eq!(cfg.max_completion_tokens, 60);
+        assert!(cfg.max_completion_tokens_overridden);
+    }
+
+    #[test]
+    fn implicit_top_level_windows_apply_to_omitted_models() {
+        let file = r#"
+auth_scheme = "none"
+context_window = 4242
+max_completion_tokens = 100
+
+[[models]]
+id = "grok-4"
+
+[[models]]
+id = "grok-3"
+context_window = 50
+
+[[providers]]
+id = "named"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "plain"
+"#;
+        let catalog =
+            load_process_catalog(Some(file), &settings_cli(), &EnvSnapshot::default()).unwrap();
+        let implicit = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "default")
+            .unwrap();
+        let grok4 = implicit
+            .models
+            .iter()
+            .find(|model| model.id == "grok-4")
+            .unwrap();
+        let named = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "named")
+            .unwrap();
+        assert!(grok4.context_window.is_none());
+        assert!(named.models[0].context_window.is_none());
+        assert_eq!(catalog.implicit_context_window, Some(4242));
+        assert_eq!(catalog.implicit_max_completion_tokens, Some(100));
+
+        let routes = crate::route_snapshots_from_catalog(&catalog);
+        let window = |route_name: &str, model_id: &str| {
+            let route = routes
+                .iter()
+                .find(|route| route.route_name == route_name && route.model_id == model_id)
+                .unwrap_or_else(|| panic!("missing {route_name}/{model_id}"));
+            (
+                route.endpoint.context_window,
+                route.endpoint.context_window_overridden,
+                route.endpoint.max_completion_tokens,
+                route.endpoint.max_completion_tokens_overridden,
+            )
+        };
+        assert_eq!(window("default", "grok-4"), (4242, true, 100, true));
+        assert_eq!(window("default", "grok-3"), (50, true, 100, true));
+        assert_eq!(
+            window("named", "plain"),
+            (
+                DEFAULT_CONTEXT_WINDOW,
+                false,
+                DEFAULT_MAX_COMPLETION_TOKENS,
+                false
+            )
+        );
+
+        let mut cli = settings_cli();
+        cli.context_window = Some(7);
+        let cfg = load_config(&cli, &EnvSnapshot::default(), Some(file)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let wiring = crate::session_wiring_from_app_config(
+            &cfg,
+            dir.path(),
+            protocol::ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+        )
+        .unwrap();
+        let startup = |route_name: &str, model_id: &str| {
+            let route = wiring
+                .routes
+                .iter()
+                .find(|route| route.route_name == route_name && route.model_id == model_id)
+                .unwrap_or_else(|| panic!("missing {route_name}/{model_id}"));
+            (
+                route.endpoint.context_window,
+                route.endpoint.context_window_overridden,
+                route.endpoint.max_completion_tokens,
+                route.endpoint.max_completion_tokens_overridden,
+            )
+        };
+        assert_eq!(startup("default", "grok-4"), (7, true, 100, true));
+        assert_eq!(startup("default", "grok-3"), (50, true, 100, true));
+        assert_eq!(
+            startup("named", "plain"),
+            (
+                DEFAULT_CONTEXT_WINDOW,
+                false,
+                DEFAULT_MAX_COMPLETION_TOKENS,
+                false
+            )
+        );
+
+        let zero = load_process_catalog(
+            Some(
+                r#"
+auth_scheme = "none"
+context_window = 0
+max_completion_tokens = 0
+
+[[models]]
+id = "grok-4"
+"#,
+            ),
+            &settings_cli(),
+            &EnvSnapshot::default(),
+        )
+        .unwrap();
+        assert!(zero.implicit_context_window.is_none());
+        assert!(zero.implicit_max_completion_tokens.is_none());
+        let zero_routes = crate::route_snapshots_from_catalog(&zero);
+        assert_eq!(
+            zero_routes[0].endpoint.context_window,
+            DEFAULT_CONTEXT_WINDOW
+        );
+        assert!(!zero_routes[0].endpoint.context_window_overridden);
+        assert_eq!(
+            zero_routes[0].endpoint.max_completion_tokens,
+            DEFAULT_MAX_COMPLETION_TOKENS
+        );
+        assert!(!zero_routes[0].endpoint.max_completion_tokens_overridden);
+    }
+
+    #[test]
+    fn resolve_model_token_clamps_default_thinking_level() {
+        let cfg = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+provider = "xai"
+default_thinking_level = "medium"
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "thinker"
+reasoning = true
+thinking_level_map = { low = "L", high = "H" }
+
+[[providers.models]]
+id = "other"
+reasoning = true
+thinking_level = "low"
+thinking_level_map = { low = "L" }
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.model, "thinker");
+        assert_eq!(cfg.thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(
+            cfg.thinking_map
+                .get(&ThinkingLevel::High)
+                .map(String::as_str),
+            Some("H")
+        );
+    }
+
+    #[test]
+    fn resolve_model_token_reasoning_false_stores_no_thinking_level() {
+        let cfg = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+provider = "xai"
+default_thinking_level = "high"
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "plain"
+reasoning = false
+thinking_level = "high"
+thinking_level_map = { high = "H" }
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.model, "plain");
+        assert!(!cfg.reasoning);
+        assert!(cfg.thinking_level.is_none());
+        assert!(cfg.thinking_map.is_empty());
+    }
+
+    #[test]
+    fn resolve_model_token_provider_and_model_do_not_split() {
+        let cfg = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+provider = "xai"
+model = "Qwen/Qwen3-32B"
+
+[[providers]]
+id = "xai"
+base_url = "https://xai.example/v1"
+api_key = "x"
+
+[[providers.models]]
+id = "Qwen/Qwen3-32B"
+
+[[providers]]
+id = "Qwen"
+base_url = "https://qwen.example/v1"
+api_key = "q"
+
+[[providers.models]]
+id = "Qwen3-32B"
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.model, "Qwen/Qwen3-32B");
+        assert_eq!(cfg.base_url, "https://xai.example/v1");
+    }
+
+    #[test]
+    fn resolve_model_token_cli_and_env_model_override_file_keys() {
+        let file = r#"
+provider = "xai"
+model = "grok-4"
+
+[[providers]]
+id = "xai"
+base_url = "https://xai.example/v1"
+api_key = "x"
+
+[[providers.models]]
+id = "grok-4"
+
+[[providers]]
+id = "Qwen"
+base_url = "https://qwen.example/v1"
+api_key = "q"
+
+[[providers.models]]
+id = "Qwen3-32B"
+"#;
+        let mut cli = settings_cli();
+        cli.model = Some("Qwen/Qwen3-32B".to_string());
+        let cfg = load_config(&cli, &EnvSnapshot::default(), Some(file)).unwrap();
+        assert_eq!(cfg.route_name, "Qwen");
+        assert_eq!(cfg.model, "Qwen3-32B");
+        assert_eq!(cfg.base_url, "https://qwen.example/v1");
+
+        let env = EnvSnapshot {
+            model: Some("Qwen/Qwen3-32B".to_string()),
+            ..Default::default()
+        };
+        let cfg = load_config(&settings_cli(), &env, Some(file)).unwrap();
+        assert_eq!(cfg.route_name, "Qwen");
+        assert_eq!(cfg.model, "Qwen3-32B");
+    }
+
+    #[test]
+    fn resolve_model_token_ambiguous_model_fails_startup() {
+        let mut cli = settings_cli();
+        cli.model = Some("shared".to_string());
+        let err = load_config(
+            &cli,
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+[[providers]]
+id = "a"
+base_url = "https://a.example/v1"
+api_key = "a"
+
+[[providers.models]]
+id = "shared"
+
+[[providers]]
+id = "b"
+base_url = "https://b.example/v1"
+api_key = "b"
+
+[[providers.models]]
+id = "shared"
+"#,
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "ambiguous model: shared (a/shared, b/shared)"
+        );
+    }
+
+    #[test]
+    fn resolve_model_token_prefix_split_synthesizes_bare_id() {
+        let cfg = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+auth_scheme = "none"
+model = "default/grok-custom"
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.model, "grok-custom");
+        assert_eq!(cfg.route_name, "default");
+        assert_eq!(cfg.catalog.providers[0].models[0].id, "grok-custom");
+
+        let cfg = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+auth_scheme = "none"
+model = "Qwen/Qwen3-32B"
+
+[[providers]]
+id = "Qwen"
+base_url = "https://qwen.example/v1"
+api_key = "q"
+
+[[providers.models]]
+id = "Qwen3-32B"
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "Qwen");
+        assert_eq!(cfg.model, "Qwen3-32B");
+        let default_provider = cfg
+            .catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "default")
+            .unwrap();
+        assert_eq!(default_provider.models[0].id, "Qwen3-32B");
+    }
+
+    #[test]
+    fn resolve_model_token_unspecified_default_wins_over_named() {
+        let env = EnvSnapshot {
+            api_key: Some("env-key".into()),
+            ..Default::default()
+        };
+        let cfg = load_config(
+            &settings_cli(),
+            &env,
+            Some(
+                r#"
+api_key = "file-key"
+
+[[models]]
+id = "grok-4"
+input = ["text"]
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "from-named"
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "default");
+        assert_eq!(cfg.model, "grok-4");
+        assert!(!cfg.accepts_images);
+        assert_eq!(cfg.api_key.as_deref(), Some("file-key"));
+        assert_ne!(cfg.base_url, "https://named.example/v1");
+
+        let cfg = load_config(
+            &settings_cli(),
+            &env,
+            Some(
+                r#"
+api_key = "file-key"
+
+[[models]]
+id = "from-default"
+input = ["text"]
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "from-named"
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "default");
+        assert_eq!(cfg.model, "grok-4");
+        assert!(cfg.accepts_images);
+        assert!(cfg.catalog.providers.iter().any(|provider| {
+            provider.route_name == "default"
+                && provider.models.iter().all(|model| model.id != "grok-4")
+                && provider
+                    .models
+                    .iter()
+                    .any(|model| model.id == "from-default")
+        }));
+    }
+
+    #[test]
+    fn resolve_model_token_unspecified_uses_first_named_model() {
+        let cfg = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "first"
+
+[[providers.models]]
+id = "second"
+
+[[providers]]
+id = "other"
+base_url = "https://other.example/v1"
+api_key = "other-key"
+
+[[providers.models]]
+id = "other-model"
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.model, "first");
+        assert_eq!(cfg.base_url, "https://named.example/v1");
+    }
+
+    #[test]
+    fn resolve_model_token_env_api_key_does_not_replace_inline_provider_key() {
+        let env = EnvSnapshot {
+            api_key: Some("env-secret".into()),
+            ..Default::default()
+        };
+        let cfg = load_config(
+            &settings_cli(),
+            &env,
+            Some(
+                r#"
+api_key = "inline"
+model = "top"
+
+[[models]]
+id = "top"
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "default");
+        assert_eq!(cfg.model, "top");
+        assert_eq!(cfg.api_key.as_deref(), Some("inline"));
+        let named = cfg
+            .catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "xai")
+            .unwrap();
+        assert_eq!(named.api_key.as_deref(), Some("named-key"));
+        assert!(cfg.endpoint_override_notice.is_none());
+    }
+
+    #[test]
+    fn resolve_model_token_env_api_key_does_not_synthesize_default() {
+        let env = EnvSnapshot {
+            api_key: Some("env-secret".into()),
+            ..Default::default()
+        };
+        let cfg = load_config(
+            &settings_cli(),
+            &env,
+            Some(
+                r#"
+provider = "xai"
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
+        assert!(cfg
+            .catalog
+            .providers
+            .iter()
+            .all(|provider| provider.route_name != "default"));
+        assert!(cfg.endpoint_override_notice.is_none());
+    }
+
+    #[test]
+    fn resolve_model_token_env_base_url_sets_notice_without_rewriting_named() {
+        let env = EnvSnapshot {
+            api_key: Some("env-secret".into()),
+            base_url: Some("https://env.example/v1".into()),
+            ..Default::default()
+        };
+        let cfg = load_config(
+            &settings_cli(),
+            &env,
+            Some(
+                r#"
+provider = "xai"
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+            ),
+        )
+        .unwrap();
+        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.base_url, "https://named.example/v1");
+        assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
+        let named = cfg
+            .catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "xai")
+            .unwrap();
+        assert_eq!(named.base_url, "https://named.example/v1");
+        let implicit = cfg
+            .catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "default")
+            .unwrap();
+        assert_eq!(implicit.base_url, "https://env.example/v1");
+        assert_eq!(implicit.api_key.as_deref(), Some("env-secret"));
+        assert_eq!(
+            cfg.endpoint_override_notice,
+            Some("endpoint override applies to provider default")
+        );
+    }
+
+    #[test]
+    fn endpoint_override_does_not_rewrite_named_provider() {
+        let mut cli = settings_cli();
+        cli.api = Some("messages".to_string());
+        cli.base_url = Some("https://override.example/v1".to_string());
+        let env = EnvSnapshot {
+            api_key: Some("env-secret".into()),
+            ..Default::default()
+        };
+        let cfg = load_config(
+            &cli,
+            &env,
+            Some(
+                r#"
+provider = "xai"
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+input = ["text"]
+"#,
+            ),
+        )
+        .unwrap();
+        let named = cfg
+            .catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "xai")
+            .unwrap();
+        assert_eq!(named.base_url, "https://named.example/v1");
+        assert_eq!(named.api, ApiBackend::ChatCompletions);
+        assert_eq!(named.api_key.as_deref(), Some("named-key"));
+        let implicit = cfg
+            .catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "default")
+            .unwrap();
+        assert_eq!(implicit.base_url, "https://override.example/v1");
+        assert_eq!(implicit.api, ApiBackend::Messages);
+        assert_eq!(cfg.route_name, "xai");
+        assert_eq!(cfg.base_url, "https://named.example/v1");
+        assert_eq!(cfg.api, ApiBackend::ChatCompletions);
+        assert_eq!(cfg.api_key.as_deref(), Some("named-key"));
+        assert_eq!(cfg.model, "grok-4");
+        assert!(!cfg.accepts_images);
+        assert_eq!(
+            cfg.endpoint_override_notice,
+            Some("endpoint override applies to provider default")
+        );
+    }
+
+    #[test]
+    fn process_catalog_reload_keeps_endpoint_override_on_every_default_model() {
+        let mut cli = settings_cli();
+        cli.base_url = Some("https://override.example/v1".to_string());
+        let env = EnvSnapshot {
+            api_key: Some("env-secret".into()),
+            ..Default::default()
+        };
+        let text = r#"
+base_url = "https://file.example/v1"
+api_key = "file-key"
+
+[[models]]
+id = "grok-4"
+
+[[models]]
+id = "grok-3"
+
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+"#;
+        let catalog = load_process_catalog(Some(text), &cli, &env).unwrap();
+        let implicit = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "default")
+            .unwrap();
+        assert_eq!(implicit.base_url, "https://override.example/v1");
+        assert_eq!(implicit.api_key.as_deref(), Some("file-key"));
+        let ids: Vec<_> = implicit
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(ids, ["grok-4", "grok-3"]);
+        let named = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "xai")
+            .unwrap();
+        assert_eq!(named.base_url, "https://named.example/v1");
+        assert_eq!(named.api_key.as_deref(), Some("named-key"));
+    }
+
+    #[test]
+    fn resolve_model_token_winning_override_ignores_invalid_file_endpoint() {
+        let env = EnvSnapshot {
+            api_key: Some("env-key".into()),
+            base_url: Some("https://env.example/v1".into()),
+            ..Default::default()
+        };
+        let cfg = load_config(
+            &settings_cli(),
+            &env,
+            Some("base_url = \"ftp://x\"\napi_key = \"file-key\"\n"),
+        )
+        .unwrap();
+        assert_eq!(cfg.base_url, "https://env.example/v1");
+        assert_eq!(cfg.route_name, "default");
+        assert!(cfg
+            .catalog
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("ftp://x")));
+
+        let mut cli = settings_cli();
+        cli.api = Some("messages".to_string());
+        let cfg = load_config(
+            &cli,
+            &EnvSnapshot {
+                api_key: Some("env-key".into()),
+                ..Default::default()
+            },
+            Some("api = \"nope\"\napi_key = \"file-key\"\n"),
+        )
+        .unwrap();
+        assert_eq!(cfg.api, ApiBackend::Messages);
+        assert_eq!(cfg.auth, AuthScheme::XApiKey);
+        assert!(cfg
+            .catalog
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unknown api: nope")));
+    }
+
+    #[test]
+    fn resolve_model_token_empty_catalog_keeps_named_failure() {
+        let err = super::empty_catalog_error(&[
+            "missing api key for provider a".to_string(),
+            "invalid base_url: ftp://x".to_string(),
+        ]);
+        assert_eq!(err, ConfigError::BadBaseUrl("ftp://x".to_string()));
+
+        let err = load_config(
+            &settings_cli(),
+            &EnvSnapshot::default(),
+            Some(
+                r#"
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "k"
+env_http_headers = { "x-token" = "NANOBUILD_TEST_UNSET_ROUTE_HEADER" }
+
+[[providers.models]]
+id = "m"
+"#,
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::MissingEnvVar {
+                header: "x-token".to_string(),
+                var: "NANOBUILD_TEST_UNSET_ROUTE_HEADER".to_string(),
+            }
         );
     }
 }

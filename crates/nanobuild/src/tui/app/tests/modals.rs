@@ -822,6 +822,41 @@ fn model_overlay_current_row_prefix() {
 }
 
 #[test]
+fn effort_card_enter_on_current_closes_without_command() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Effort {
+        current: "medium".into(),
+        levels: vec!["low".into(), "medium".into(), "high".into()],
+    }));
+    let _ = v.draw();
+    assert!(buffer_has(&v, "Effort"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "› medium"), "{}", v.test_backend());
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert!(
+        v.overlays.effort.is_none(),
+        "Enter on the current effort closes the card"
+    );
+}
+
+#[test]
+fn effort_card_enter_on_other_emits_level() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Effort {
+        current: "medium".into(),
+        levels: vec!["low".into(), "medium".into(), "high".into()],
+    }));
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(ref line)) if line == "/effort high"
+    ));
+    assert!(
+        v.overlays.effort.is_some(),
+        "Enter on another level leaves the card open until the command finishes"
+    );
+}
+
+#[test]
 fn model_overlay_enter_on_current_closes() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.overlay(OverlayCommand::Open(OverlayOpen::Model {

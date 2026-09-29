@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use chat::{
@@ -86,6 +87,7 @@ pub async fn compact_chat(
     focus: Option<&str>,
     tools: &tools::ToolSnapshot,
     extension_context: &str,
+    images_omitted_emitted: &AtomicBool,
 ) -> Result<CompactOutcome, ChatError> {
     let items = ctx.chat.items().await?;
     if !is_compactable(&items) {
@@ -108,6 +110,7 @@ pub async fn compact_chat(
         before_tokens,
         tools,
         extension_context,
+        images_omitted_emitted,
     )
     .await;
     drop(guard);
@@ -139,8 +142,13 @@ async fn estimated_context_tokens(
             extension_context.to_string(),
         )
         .await?;
-    let estimate = estimate_request_token_budget(&chat_request.request);
-    Ok(compact_occupancy(
+    let filtered =
+        protocol::filter_images_for_model(&chat_request.request.items, ctx.accepts_images);
+    let mut request = chat_request.request;
+    request.items = filtered.items;
+    let estimate = estimate_request_token_budget(&request);
+    Ok(compact_decision_tokens(
+        ctx.accepts_images,
         chat_request
             .ledger
             .effective_input_tokens(estimate.input_tokens()),
@@ -153,10 +161,13 @@ fn estimate_candidate_request_tokens(
     tools: &tools::ToolSnapshot,
     extension_context: &str,
     provider_scope: &ProviderScope,
+    accepts_images: bool,
 ) -> u64 {
     let mut items = items.to_vec();
     chat::attach_extension_context(&mut items, extension_context);
-    let request = ConversationRequest::new(provider_scope.clone(), items, tools.definitions());
+    let filtered = protocol::filter_images_for_model(&items, accepts_images);
+    let request =
+        ConversationRequest::new(provider_scope.clone(), filtered.items, tools.definitions());
     estimate_request_token_budget(&request).input_tokens()
 }
 
@@ -240,13 +251,19 @@ async fn compact_full_replace(
     before_tokens: u64,
     tools: &tools::ToolSnapshot,
     extension_context: &str,
+    images_omitted_emitted: &AtomicBool,
 ) -> Result<CompactOutcome, ChatError> {
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
     }
     let context_window = ctx.sampler.context_window();
     let (quiet_events, _quiet_rx) = session_event_channel();
-    let history = prepare_compact_history(items.clone());
+    let summary_filter = protocol::filter_images_for_model(
+        &prepare_compact_history(items.clone()),
+        ctx.accepts_images,
+    );
+    let summary_omitted = summary_filter.omitted;
+    let summary_history = summary_filter.items;
     let prompt = ConversationItem::user(build_summarizer_prompt(focus));
     let tool_defs = tools.definitions();
     let tool_tokens = estimate_compaction_tool_tokens(&ctx.provider_scope, &tool_defs);
@@ -259,8 +276,13 @@ async fn compact_full_replace(
         if cancel.is_cancelled() {
             return Ok(CompactOutcome::Cancelled);
         }
-        let request_items =
-            compact_stage_items(current, &history, &prompt, context_window, tool_tokens);
+        let request_items = compact_stage_items(
+            current,
+            &summary_history,
+            &prompt,
+            context_window,
+            tool_tokens,
+        );
         let mut request =
             compact_summarizer_request(&ctx.provider_scope, request_items, tool_defs.clone());
         if let Some(path) = ctx.chat.persistent_path() {
@@ -291,6 +313,10 @@ async fn compact_full_replace(
             let request_id = uuid::Uuid::now_v7().to_string();
             let current_guard =
                 CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
+            if summary_omitted {
+                emit_images_omitted_once(&ctx.events, images_omitted_emitted);
+            }
+            super::turn::stamp_reasoning(&mut request, ctx);
             ctx.sampler.submit(request_id.clone(), request.clone());
             let sampled = drain_sample(
                 ctx.sampler.clone(),
@@ -390,24 +416,44 @@ async fn compact_full_replace(
     };
     ctx.chat.capture_rewind_history(&items).await?;
     let mut fitted = new_items;
-    let assembled_request_tokens =
-        estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope);
+    let assembled_request_tokens = estimate_candidate_request_tokens(
+        &fitted,
+        tools,
+        extension_context,
+        &ctx.provider_scope,
+        ctx.accepts_images,
+    );
     if assembled_request_tokens > context_window {
-        let item_budget = estimate_items_tokens(&fitted)
-            .saturating_sub(assembled_request_tokens.saturating_sub(context_window));
-        fitted = fit_skeleton_working_tail(fitted, item_budget);
+        fitted = shrink_assembled_history(
+            fitted,
+            assembled_request_tokens,
+            context_window,
+            ctx.accepts_images,
+        );
     }
-    if estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope)
-        > context_window
+    if estimate_candidate_request_tokens(
+        &fitted,
+        tools,
+        extension_context,
+        &ctx.provider_scope,
+        ctx.accepts_images,
+    ) > context_window
     {
         fitted = drop_extra_compaction_reminders(
             fitted,
             &[AGENTS_MD_COMPACTION_PREFIX, RUNTIME_COMPACTION_PREFIX],
         );
     }
-    let request_tokens =
-        estimate_candidate_request_tokens(&fitted, tools, extension_context, &ctx.provider_scope);
-    ctx.chat.replace_items(fitted.clone()).await?;
+    let request_tokens = estimate_candidate_request_tokens(
+        &fitted,
+        tools,
+        extension_context,
+        &ctx.provider_scope,
+        ctx.accepts_images,
+    );
+    ctx.chat
+        .replace_items_keeping_last_route(fitted.clone())
+        .await?;
     let compacted_items = ctx.chat.items().await?;
     ctx.chat.reseed_after_compaction(&compacted_items).await?;
     ctx.bridge.on_agents_md_compaction();
@@ -608,6 +654,251 @@ fn lossy_input_budget(context_window: u64, tool_tokens: u64) -> u64 {
         .max(1)
 }
 
+fn shrink_assembled_history(
+    fitted: Vec<ConversationItem>,
+    assembled_request_tokens: u64,
+    context_window: u64,
+    accepts_images: bool,
+) -> Vec<ConversationItem> {
+    if assembled_request_tokens <= context_window {
+        return fitted;
+    }
+    let overflow = assembled_request_tokens.saturating_sub(context_window);
+    if accepts_images {
+        let item_budget = estimate_items_tokens(&fitted).saturating_sub(overflow);
+        return fit_skeleton_working_tail(fitted, item_budget);
+    }
+    let priced = protocol::filter_images_for_model(&fitted, false).items;
+    let item_budget = estimate_items_tokens(&priced).saturating_sub(overflow);
+    project_priced_skeleton_shrink(fitted, priced, item_budget)
+}
+
+fn emit_images_omitted_once(events: &SessionEventSender, emitted: &AtomicBool) {
+    if emitted.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = events.send(SessionEvent::ImagesOmitted);
+}
+
+fn project_priced_skeleton_shrink(
+    stored: Vec<ConversationItem>,
+    priced: Vec<ConversationItem>,
+    item_budget: u64,
+) -> Vec<ConversationItem> {
+    let Some(user_idx) = chat::last_user_index(&priced) else {
+        return stored;
+    };
+    let Some(cont_idx) = priced.iter().position(is_continuation_reminder) else {
+        return stored;
+    };
+    if cont_idx <= user_idx || estimate_items_tokens(&priced) <= item_budget {
+        return stored;
+    }
+
+    let priced_out = fit_skeleton_working_tail(priced.clone(), item_budget);
+    let suffix_len = priced.len() - cont_idx;
+    if priced_out.len() < user_idx + 1 + suffix_len {
+        return stored;
+    }
+    let middle_end = priced_out.len() - suffix_len;
+    let middle_out = &priced_out[user_idx + 1..middle_end];
+    let non_keepable: Vec<usize> = (user_idx + 1..cont_idx)
+        .filter(|index| !is_skeleton_keepable(&stored[*index]))
+        .collect();
+    let keepable: Vec<usize> = (user_idx + 1..cont_idx)
+        .filter(|index| is_skeleton_keepable(&stored[*index]))
+        .collect();
+    if middle_out.len() < non_keepable.len() {
+        return stored;
+    }
+
+    let mut out = stored[..=user_idx].to_vec();
+    for index in &non_keepable {
+        out.push(stored[*index].clone());
+    }
+    let stored_keepable: Vec<ConversationItem> = keepable
+        .iter()
+        .map(|index| stored[*index].clone())
+        .collect();
+    let priced_keepable: Vec<ConversationItem> = keepable
+        .iter()
+        .map(|index| priced[*index].clone())
+        .collect();
+    out.extend(project_fitted_keepable(
+        &stored_keepable,
+        &priced_keepable,
+        &middle_out[non_keepable.len()..],
+    ));
+    out.extend(stored[cont_idx..].iter().cloned());
+    out
+}
+
+fn project_fitted_keepable(
+    stored: &[ConversationItem],
+    priced: &[ConversationItem],
+    fitted: &[ConversationItem],
+) -> Vec<ConversationItem> {
+    if fitted.is_empty() || fitted.len() > priced.len() {
+        return Vec::new();
+    }
+    let mut tail_equal = 0usize;
+    while tail_equal < fitted.len() {
+        let priced_index = priced.len() - 1 - tail_equal;
+        let fitted_index = fitted.len() - 1 - tail_equal;
+        if priced[priced_index] != fitted[fitted_index] {
+            break;
+        }
+        tail_equal += 1;
+    }
+    let head_len = fitted.len() - tail_equal;
+    let priced_start = priced.len() - tail_equal - head_len;
+    let mut out = Vec::with_capacity(fitted.len());
+    for offset in 0..head_len {
+        out.push(truncate_like_priced(
+            stored[priced_start + offset].clone(),
+            &priced[priced_start + offset],
+            &fitted[offset],
+        ));
+    }
+    let stored_tail = priced.len() - tail_equal;
+    out.extend(stored[stored_tail..].iter().cloned());
+    out
+}
+
+fn truncate_like_priced(
+    mut stored: ConversationItem,
+    priced_before: &ConversationItem,
+    priced_after: &ConversationItem,
+) -> ConversationItem {
+    if priced_before == priced_after {
+        return stored;
+    }
+    // Filter leaves reasoning and backend calls unchanged, so the fitted copy
+    // already has their truncation. Image users and tool results differ before
+    // the fit and must keep stored ImageRefs instead of the placeholder.
+    if &stored == priced_before {
+        return priced_after.clone();
+    }
+    match (&mut stored, priced_before, priced_after) {
+        (
+            ConversationItem::Assistant(stored_item),
+            ConversationItem::Assistant(before),
+            ConversationItem::Assistant(after),
+        ) => {
+            apply_truncated_text(&mut stored_item.content, &before.content, &after.content);
+            let count = stored_item
+                .tool_calls
+                .len()
+                .min(before.tool_calls.len())
+                .min(after.tool_calls.len());
+            for index in 0..count {
+                apply_truncated_text(
+                    &mut stored_item.tool_calls[index].arguments,
+                    &before.tool_calls[index].arguments,
+                    &after.tool_calls[index].arguments,
+                );
+            }
+        }
+        (
+            ConversationItem::ToolResult(stored_item),
+            ConversationItem::ToolResult(before),
+            ConversationItem::ToolResult(after),
+        ) => {
+            apply_truncated_text(&mut stored_item.content, &before.content, &after.content);
+        }
+        (
+            ConversationItem::User(stored_item),
+            ConversationItem::User(before),
+            ConversationItem::User(after),
+        ) => {
+            apply_truncated_text(&mut stored_item.content, &before.content, &after.content);
+        }
+        (
+            ConversationItem::SystemReminder(stored_item),
+            ConversationItem::SystemReminder(before),
+            ConversationItem::SystemReminder(after),
+        ) => {
+            apply_truncated_text(&mut stored_item.content, &before.content, &after.content);
+        }
+        _ => {}
+    }
+    stored
+}
+
+fn apply_truncated_text(stored: &mut String, before: &str, after: &str) {
+    if before == after {
+        return;
+    }
+    if stored == before {
+        *stored = after.to_string();
+        return;
+    }
+    let Some(max_bytes) = truncation_max_bytes(before, after) else {
+        return;
+    };
+    if let Some(content) = truncate_text_to_bytes(stored, max_bytes) {
+        *stored = content;
+    }
+}
+
+fn truncation_max_bytes(original: &str, truncated: &str) -> Option<usize> {
+    let marker_at = truncated.rfind("\n[... truncated ")?;
+    let marker = &truncated[marker_at..];
+    let dropped = marker
+        .strip_prefix("\n[... truncated ")?
+        .strip_suffix(" bytes ...]")?
+        .parse::<usize>()
+        .ok()?;
+    let end = original.len().checked_sub(dropped)?;
+    if !original.is_char_boundary(end) || &truncated[..marker_at] != &original[..end] {
+        return None;
+    }
+    Some(end.saturating_add(64))
+}
+
+fn truncate_text_to_bytes(text: &str, max_bytes: usize) -> Option<String> {
+    if text.len() <= max_bytes {
+        return None;
+    }
+    const MARKER_RESERVE: usize = 64;
+    let keep = max_bytes.saturating_sub(MARKER_RESERVE);
+    let mut end = keep.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let dropped = text.len() - end;
+    Some(format!(
+        "{}\n[... truncated {dropped} bytes ...]",
+        &text[..end]
+    ))
+}
+
+fn is_continuation_reminder(item: &ConversationItem) -> bool {
+    matches!(
+        item,
+        ConversationItem::SystemReminder(reminder)
+            if reminder.content.starts_with(chat::CONTINUATION_PREFIX)
+    )
+}
+
+fn is_skeleton_keepable(item: &ConversationItem) -> bool {
+    match item {
+        ConversationItem::Assistant(_)
+        | ConversationItem::ToolResult(_)
+        | ConversationItem::Reasoning(_)
+        | ConversationItem::BackendToolCall(_) => true,
+        ConversationItem::User(user) if user.interjection && !item.is_environment_context() => true,
+        ConversationItem::SystemReminder(reminder)
+            if reminder
+                .content
+                .starts_with("The user sent a message while you were working:") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn compact_occupancy(
     ledger_effective: u64,
     request: sampler::RequestTokenEstimate,
@@ -615,6 +906,22 @@ pub(crate) fn compact_occupancy(
     ledger_effective
         .max(request.input_tokens())
         .max(request.conservative_input_tokens())
+}
+
+/// Auto-compact occupancy for one sampling attempt.
+/// Text-only routes ignore ledger totals, which can still contain image tokens.
+pub(crate) fn compact_decision_tokens(
+    accepts_images: bool,
+    ledger_effective: u64,
+    request: sampler::RequestTokenEstimate,
+) -> u64 {
+    if accepts_images {
+        compact_occupancy(ledger_effective, request)
+    } else {
+        request
+            .input_tokens()
+            .max(request.conservative_input_tokens())
+    }
 }
 
 pub(crate) fn should_auto_compact(
@@ -688,6 +995,7 @@ pub(crate) fn is_degenerate_summary(raw: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
@@ -695,7 +1003,10 @@ mod tests {
 
     use agent::AgentDefinition;
     use chat::{ChatStateHandle, CONTINUATION_PREFIX};
-    use protocol::{ApiBackend, AssistantItem, ConversationResponse, ProviderScope};
+    use protocol::{
+        ApiBackend, AssistantItem, AuthScheme, ConversationItem, ConversationResponse,
+        ProviderScope, ThinkingLevel,
+    };
     use sampler::{
         scripted_handle, scripted_handle_with_limits, SamplingError, SamplingEvent,
         ScriptedResponse,
@@ -775,6 +1086,226 @@ mod tests {
     fn compact_occupancy_takes_max_of_ledger_and_conservative() {
         let request = sampler::RequestTokenEstimate::from_raw_for_test(8, 12);
         assert_eq!(compact_occupancy(10, request), 12);
+    }
+
+    #[test]
+    fn text_only_route_ignores_image_tokens_for_compact() {
+        let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "text-only");
+        let mut items = vec![ConversationItem::user("hello")];
+        match &mut items[0] {
+            ConversationItem::User(user) => {
+                user.images.push(protocol::ImageRef::path("/tmp/a.png"));
+                user.images.push(protocol::ImageRef::path("/tmp/b.png"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let unfiltered_request =
+            protocol::ConversationRequest::new(scope.clone(), items.clone(), vec![]);
+        let unfiltered = estimate_request_token_budget(&unfiltered_request);
+        let filtered = protocol::filter_images_for_model(&items, false);
+        assert!(filtered.omitted);
+        let filtered_request = protocol::ConversationRequest::new(scope, filtered.items, vec![]);
+        let filtered_estimate = estimate_request_token_budget(&filtered_request);
+
+        let ledger = chat::TokenLedger {
+            authoritative_total: Some(unfiltered.input_tokens()),
+            ..chat::TokenLedger::default()
+        };
+        let ledger_effective = ledger.effective_input_tokens(filtered_estimate.input_tokens());
+        assert!(
+            ledger_effective >= unfiltered.input_tokens(),
+            "authoritative total must still include the image tokens"
+        );
+
+        let image_route = compact_decision_tokens(true, ledger_effective, unfiltered);
+        let text_route = compact_decision_tokens(false, ledger_effective, filtered_estimate);
+        let window = unfiltered.input_tokens().max(1);
+        let threshold_percent = 80;
+        assert!(
+            should_auto_compact(image_route, window, threshold_percent),
+            "unfiltered total {image_route} must cross window {window}"
+        );
+        assert!(
+            should_auto_compact(
+                compact_occupancy(ledger_effective, filtered_estimate),
+                window,
+                threshold_percent
+            ),
+            "ledger max of the filtered estimate must still cross"
+        );
+        assert!(
+            !should_auto_compact(text_route, window, threshold_percent),
+            "text-only route {text_route} must stay under the threshold crossed by {image_route}"
+        );
+        assert!(text_route < ledger_effective);
+    }
+
+    #[test]
+    fn text_only_skeleton_shrink_ignores_stored_image_tokens() {
+        let recent = "R".repeat(8_000);
+        let mut user = ConversationItem::user("ask");
+        match &mut user {
+            ConversationItem::User(item) => {
+                item.images.push(protocol::ImageRef::path("/tmp/ask.png"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut old = ConversationItem::tool_result("call-old", "old");
+        match &mut old {
+            ConversationItem::ToolResult(item) => {
+                for index in 0..40 {
+                    item.images
+                        .push(protocol::ImageRef::path(format!("/tmp/old-{index}.png")));
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        let items = vec![
+            ConversationItem::system("sys"),
+            user,
+            old,
+            ConversationItem::assistant(recent.clone(), vec![]),
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}sum")),
+        ];
+        let filtered = protocol::filter_images_for_model(&items, false);
+        assert!(filtered.omitted);
+        let user_idx = 1usize;
+        let cont_idx = 4usize;
+        let protected_filtered: u64 = filtered.items[..=user_idx]
+            .iter()
+            .chain(filtered.items[cont_idx..].iter())
+            .map(|item| estimate_items_tokens(std::slice::from_ref(item)))
+            .sum();
+        let recent_tokens = estimate_items_tokens(std::slice::from_ref(&filtered.items[3]));
+        let window = protected_filtered + recent_tokens / 2;
+        let assembled = estimate_items_tokens(&filtered.items);
+        assert!(
+            assembled > window,
+            "filtered request must overflow the text-only window"
+        );
+
+        let overflow = assembled - window;
+        let inflated_budget = estimate_items_tokens(&items).saturating_sub(overflow);
+        let inflated = fit_skeleton_working_tail(items.clone(), inflated_budget);
+        let shrunk = shrink_assembled_history(items.clone(), assembled, window, false);
+
+        let assistant_len = |history: &[ConversationItem]| {
+            history.iter().find_map(|item| match item {
+                ConversationItem::Assistant(assistant) => Some(assistant.content.len()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            assistant_len(&inflated),
+            Some(recent.len()),
+            "stored image tokens keep a working tail the text-only budget cannot afford"
+        );
+        let shrunk_assistant = shrunk.iter().find_map(|item| match item {
+            ConversationItem::Assistant(assistant) => Some(assistant.content.as_str()),
+            _ => None,
+        });
+        let shrunk_text = shrunk_assistant.expect("recent assistant must stay in the working tail");
+        assert!(
+            shrunk_text.len() < recent.len(),
+            "text-only shrink kept {} tail bytes; budget allows fewer than {}",
+            shrunk_text.len(),
+            recent.len()
+        );
+        assert!(
+            shrunk_text.starts_with('R') && shrunk_text.contains("[... truncated "),
+            "text-only budget must truncate the tail instead of dropping it: {shrunk_text}"
+        );
+        match shrunk
+            .iter()
+            .find(|item| matches!(item, ConversationItem::User(_)))
+        {
+            Some(ConversationItem::User(kept)) => {
+                assert_eq!(kept.content, "ask");
+                assert_eq!(kept.images.len(), 1);
+            }
+            other => panic!("stored user image must survive, got {other:?}"),
+        }
+        assert!(
+            shrunk.iter().all(|item| match item {
+                ConversationItem::User(user) => !user.content.contains("image omitted"),
+                ConversationItem::ToolResult(result) => !result.content.contains("image omitted"),
+                ConversationItem::Assistant(assistant) => {
+                    !assistant.content.contains("image omitted")
+                }
+                _ => true,
+            }),
+            "stored history must keep ImageRefs, not omission placeholders"
+        );
+
+        let image_route = shrink_assembled_history(items.clone(), assembled, window, true);
+        let today = fit_skeleton_working_tail(items, inflated_budget);
+        assert_eq!(image_route, today);
+    }
+
+    #[test]
+    fn text_only_skeleton_shrink_projects_reasoning_truncation() {
+        let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "text-only");
+        let raw = protocol::ProviderRawItem::new(format!(r#"{{"data":"{}"}}"#, "r".repeat(8_000)))
+            .expect("reasoning raw");
+        let mut user = ConversationItem::user("ask");
+        match &mut user {
+            ConversationItem::User(item) => {
+                item.images.push(protocol::ImageRef::path("/tmp/ask.png"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let reasoning = ConversationItem::Reasoning(protocol::ReasoningItem {
+            scope,
+            text: Some("thought".into()),
+            encrypted: Some("enc".repeat(32)),
+            id: Some("r1".into()),
+            raw: Some(raw),
+        });
+        let items = vec![
+            ConversationItem::system("sys"),
+            user,
+            reasoning,
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}sum")),
+        ];
+        let filtered = protocol::filter_images_for_model(&items, false);
+        assert!(filtered.omitted);
+        let user_idx = 1usize;
+        let cont_idx = 3usize;
+        let protected_filtered: u64 = filtered.items[..=user_idx]
+            .iter()
+            .chain(filtered.items[cont_idx..].iter())
+            .map(|item| estimate_items_tokens(std::slice::from_ref(item)))
+            .sum();
+        let reasoning_tokens = estimate_items_tokens(std::slice::from_ref(&filtered.items[2]));
+        assert!(reasoning_tokens > protected_filtered);
+        let window = protected_filtered + reasoning_tokens / 4;
+        let assembled = estimate_items_tokens(&filtered.items);
+        assert!(assembled > window);
+
+        let shrunk = shrink_assembled_history(items, assembled, window, false);
+        let kept_user = shrunk.iter().find_map(|item| match item {
+            ConversationItem::User(user) => Some(user),
+            _ => None,
+        });
+        let kept_user = kept_user.expect("image user stays in the shrunk tail");
+        assert_eq!(kept_user.images.len(), 1);
+        assert_eq!(kept_user.content, "ask");
+        assert!(!kept_user
+            .content
+            .contains("(image omitted: model does not support images)"));
+        match shrunk
+            .iter()
+            .find(|item| matches!(item, ConversationItem::Reasoning(_)))
+        {
+            Some(ConversationItem::Reasoning(item)) => {
+                assert!(item.raw.is_none(), "truncated reasoning must clear raw");
+                assert!(
+                    item.encrypted.is_none(),
+                    "truncated reasoning must clear encrypted"
+                );
+            }
+            other => panic!("reasoning must stay in the tail, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1284,6 +1815,221 @@ mod tests {
             ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
         )));
         assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn compact_keeps_last_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(vec![completed_text(&"valid summary ".repeat(50))]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(),
+        );
+        chat.push_user_message("hello".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a1".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+        chat.append_route(protocol::RouteItem {
+            provider: "alpha".into(),
+            model: "alpha-model".into(),
+            thinking: Some(protocol::ThinkingLevel::Low),
+        })
+        .await
+        .unwrap();
+        chat.push_user_message("u2".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a2".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+        chat.append_route(protocol::RouteItem {
+            provider: "beta".into(),
+            model: "beta-model".into(),
+            thinking: Some(protocol::ThinkingLevel::High),
+        })
+        .await
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+
+        let items = chat.items().await.unwrap();
+        let summary_at = items
+            .iter()
+            .position(|item| {
+                matches!(
+                    item,
+                    ConversationItem::SystemReminder(reminder)
+                        if reminder.content.starts_with(CONTINUATION_PREFIX)
+                            && reminder.content.contains("valid summary")
+                )
+            })
+            .expect("compaction summary");
+        let routes: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| match item {
+                ConversationItem::Route(route) => Some((index, route)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(routes.len(), 1, "only the pre-compact last route remains");
+        let (route_at, route) = routes[0];
+        assert!(
+            route_at > summary_at,
+            "route must follow the summary: summary {summary_at}, route {route_at}"
+        );
+        assert_eq!(route.provider, "beta");
+        assert_eq!(route.model, "beta-model");
+        assert_eq!(route.thinking, Some(protocol::ThinkingLevel::High));
+        let jsonl = std::fs::read_to_string(chat.path()).unwrap();
+        assert!(
+            jsonl.starts_with("{\"schema_version\":3}\n"),
+            "route in the compacted transcript must write header 3: {jsonl}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_keeps_last_route_appended_by_effort_during_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("valid summary ".repeat(50), vec![]),
+            }],
+        }]);
+        let route = effort_route();
+        let wiring = crate::SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "alpha-model",
+        ))
+        .with_route_catalog(vec![route.clone()], ThinkingLevel::Medium)
+        .with_active_route(route);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(AtomicPermission::deny_by_default()),
+            wiring,
+        );
+        chat.push_user_message("hello".into()).await.unwrap();
+        chat.push_assistant(AssistantItem {
+            content: "a1".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("summary should be in flight");
+        handle
+            .set_effort(ThinkingLevel::High)
+            .await
+            .expect("effort during compaction");
+        release.notify_one();
+        assert_eq!(
+            timeout(Duration::from_secs(2), rx).await.unwrap().unwrap(),
+            Ok(true)
+        );
+
+        let items = chat.items().await.unwrap();
+        let routes: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::Route(route) => Some(route),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            routes.len(),
+            1,
+            "in-compaction effort must replace the stale route"
+        );
+        assert_eq!(routes[0].provider, "alpha");
+        assert_eq!(routes[0].model, "alpha-model");
+        assert_eq!(routes[0].thinking, Some(ThinkingLevel::High));
+        let summary_at = items
+            .iter()
+            .position(|item| {
+                matches!(
+                    item,
+                    ConversationItem::SystemReminder(reminder)
+                        if reminder.content.starts_with(CONTINUATION_PREFIX)
+                )
+            })
+            .expect("summary");
+        let route_at = items
+            .iter()
+            .position(|item| matches!(item, ConversationItem::Route(_)))
+            .expect("route");
+        assert!(route_at > summary_at);
+    }
+
+    fn effort_route() -> crate::RouteSnapshot {
+        crate::RouteSnapshot {
+            route_name: "alpha".into(),
+            model_id: "alpha-model".into(),
+            endpoint: sampler::EndpointUpdate {
+                base_url: "https://alpha.example/v1".into(),
+                api_key: None,
+                api_backend: ApiBackend::ChatCompletions,
+                auth_scheme: AuthScheme::None,
+                headers: Vec::new(),
+                query_params: Vec::new(),
+                model: "alpha-model".into(),
+                context_window: 100_000,
+                max_completion_tokens: 1024,
+                context_window_overridden: true,
+                max_completion_tokens_overridden: true,
+                model_discovery: false,
+                models_url: None,
+                models_inherit_request_config: false,
+                include_stream_options: true,
+                accepts_images: true,
+            },
+            reasoning: true,
+            startup_thinking: Some(ThinkingLevel::Low),
+            thinking_map: BTreeMap::from([
+                (ThinkingLevel::Low, "low-wire".to_string()),
+                (ThinkingLevel::High, "high-wire".to_string()),
+            ]),
+        }
     }
 
     #[tokio::test]

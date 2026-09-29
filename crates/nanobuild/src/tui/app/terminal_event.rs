@@ -38,6 +38,7 @@ impl TuiView {
                 self.overlays.copy = None;
                 self.overlays.status = None;
                 self.overlays.model = None;
+                self.overlays.effort = None;
                 self.overlays.rename = None;
                 self.overlays.unfocus_queue();
                 Some(InputEvent::CtrlC {
@@ -128,6 +129,7 @@ impl TuiView {
                     || self.overlays.copy.is_some()
                     || self.overlays.status.is_some()
                     || self.overlays.model.is_some()
+                    || self.overlays.effort.is_some()
                     || self.overlays.queue_focused() =>
             {
                 None

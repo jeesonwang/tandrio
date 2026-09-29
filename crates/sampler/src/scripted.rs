@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use protocol::ConversationRequest;
@@ -7,7 +7,10 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::events::{SamplingError, SamplingEvent};
-use crate::handle::{SamplerCommand, SamplerHandle, SamplerRuntimeConfig};
+use crate::handle::{
+    lock_runtime, publish_model_windows, EndpointUpdate, SamplerCommand, SamplerHandle,
+    SamplerRuntimeConfig,
+};
 
 pub enum ScriptedResponse {
     Events(Vec<SamplingEvent>),
@@ -30,6 +33,8 @@ pub struct ScriptedProbe {
     pub subscriptions: Arc<AtomicU32>,
     pub active_requests: Arc<AtomicU32>,
     pub requests: Arc<Mutex<Vec<ConversationRequest>>>,
+    /// When set, `UpdateEndpoint` acks `sampler channel closed` and does not apply.
+    pub reject_endpoint_updates: Arc<AtomicBool>,
 }
 
 impl ScriptedProbe {
@@ -57,30 +62,58 @@ pub fn scripted_handle_with_limits(
     let subscriptions = Arc::new(AtomicU32::new(0));
     let active_requests = Arc::new(AtomicU32::new(0));
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let reject_endpoint_updates = Arc::new(AtomicBool::new(false));
     let probe = ScriptedProbe {
         submits: submits.clone(),
         subscriptions: subscriptions.clone(),
         active_requests: active_requests.clone(),
         requests: requests.clone(),
+        reject_endpoint_updates: reject_endpoint_updates.clone(),
     };
+    let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig {
+        context_window,
+        max_completion_tokens,
+        ..SamplerRuntimeConfig::default()
+    }));
+    let (windows_tx, windows_rx) =
+        tokio::sync::watch::channel((context_window, max_completion_tokens));
     let handle = SamplerHandle {
         cmd_tx: cmd_tx.clone(),
         event_tx: event_tx.clone(),
         subscriptions,
-        runtime: Arc::new(Mutex::new(SamplerRuntimeConfig {
+        runtime: runtime.clone(),
+        endpoint: Arc::new(Mutex::new(EndpointUpdate {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: None,
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "scripted".into(),
             context_window,
             max_completion_tokens,
-            ..SamplerRuntimeConfig::default()
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: true,
         })),
+        windows_tx: windows_tx.clone(),
+        windows_rx,
     };
     tokio::spawn(scripted_actor(
         cmd_rx,
         cmd_tx,
         event_tx,
+        runtime,
+        windows_tx,
         scripts,
         submits,
         active_requests,
         requests,
+        reject_endpoint_updates,
     ));
     (handle, probe)
 }
@@ -89,10 +122,13 @@ async fn scripted_actor(
     mut cmd_rx: mpsc::UnboundedReceiver<SamplerCommand>,
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     event_tx: broadcast::Sender<SamplingEvent>,
+    runtime: Arc<Mutex<SamplerRuntimeConfig>>,
+    windows_tx: tokio::sync::watch::Sender<(u64, u32)>,
     scripts: Vec<ScriptedResponse>,
     submits: Arc<AtomicU32>,
     active_requests: Arc<AtomicU32>,
     requests: Arc<Mutex<Vec<ConversationRequest>>>,
+    reject_endpoint_updates: Arc<AtomicBool>,
 ) {
     let mut scripts: VecDeque<ScriptedResponse> = scripts.into();
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
@@ -140,7 +176,24 @@ async fn scripted_actor(
                 tokens.remove(&request_id);
                 pending_cancels.remove(&request_id);
             }
-            SamplerCommand::DiscoveryFinished { .. } | SamplerCommand::UpdateModel { .. } => {}
+            SamplerCommand::DiscoveryFinished { .. } => {}
+            SamplerCommand::UpdateEndpoint { update, ack } => {
+                if reject_endpoint_updates.load(Ordering::SeqCst) {
+                    let _ = ack.send(Err("sampler channel closed".to_string()));
+                    continue;
+                }
+                {
+                    let mut runtime = lock_runtime(&runtime);
+                    runtime.context_window = update.context_window;
+                    runtime.max_completion_tokens = update.max_completion_tokens;
+                }
+                publish_model_windows(
+                    &windows_tx,
+                    update.context_window,
+                    update.max_completion_tokens,
+                );
+                let _ = ack.send(Ok(()));
+            }
         }
     }
 }

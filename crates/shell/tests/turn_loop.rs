@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,18 +14,19 @@ use tokio::time::timeout;
 use agent::{AgentDefinition, PermissionMode};
 use chat::{ChatStateHandle, CONTINUATION_PREFIX};
 use protocol::{
-    ApiBackend, AssistantItem, ConversationItem, ConversationRequest, ConversationResponse,
-    InvocationOutcome, ProviderScope, ReasoningItem, ToolCall, ToolChoice, MAX_PROVIDER_ITEM_BYTES,
+    ApiBackend, AssistantItem, AuthScheme, ConversationItem, ConversationRequest,
+    ConversationResponse, InvocationOutcome, ProviderScope, ReasoningItem, ThinkingLevel, ToolCall,
+    ToolChoice, MAX_PROVIDER_ITEM_BYTES,
 };
 use sampler::{
-    scripted_handle, scripted_handle_with_limits, SamplingError, SamplingEvent, ScriptedProbe,
-    ScriptedResponse,
+    scripted_handle, scripted_handle_with_limits, EndpointUpdate, SamplingError, SamplingEvent,
+    ScriptedProbe, ScriptedResponse,
 };
 use shell::{
     merge_pending_transition, AgentHost, FollowUpRoute, InjectTestPause, PendingTurnTransition,
-    QueuedKind, QueuedPromptView, RestoredQueueItem, RewindReport, SessionCommand, SessionEvent,
-    SessionEventReceiver, SessionHandle, SessionWiring, SteerResolveReason, TurnKey, TurnOutcome,
-    TurnPreparation, INTERJECTION_NOTE,
+    QueuedKind, QueuedPromptView, RestoredQueueItem, RewindReport, RouteSnapshot, SessionCommand,
+    SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring, SteerResolveReason, TurnKey,
+    TurnOutcome, TurnPreparation, INTERJECTION_NOTE,
 };
 use tools::{
     AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, ToolDisplayData,
@@ -1351,7 +1352,7 @@ async fn manual_compact_ignores_suppress_and_resets_or_resticks() {
     assert_eq!(summarizer_submit_count(&probe), 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_model_clears_compact_sticky() {
     let mut scripts = overflow_ladder();
     scripts.extend([
@@ -1366,9 +1367,15 @@ async fn set_model_clears_compact_sticky() {
     let _ = recv_until_ended(&mut ev).await;
     assert_eq!(summarizer_submit_count(&probe), 2);
     handle
-        .set_model("grok-3".into(), Some(3000), None)
+        .replace_routes(
+            vec![route_snapshot("grok-3", 3000, 8)],
+            ThinkingLevel::Medium,
+        )
+        .await;
+    handle
+        .set_route("switched".into(), "grok-3".into())
         .await
-        .expect("idle set_model");
+        .expect("idle set_route");
     while ev.try_recv().is_ok() {}
     let p2 = prompt_and_wait(&handle, "p2", "again").await;
     assert_eq!(
@@ -4356,12 +4363,21 @@ async fn structured_display_on_background_bash_tool_finished() {
     h.send(SessionCommand::Shutdown);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_model_updates_next_prompt_model_id() {
     let (h, probe, _) = spawn_session(vec![completed_text("ok")]).await;
-    h.set_model("grok-3".into(), None, None)
+    h.replace_routes(
+        vec![route_snapshot(
+            "grok-3",
+            sampler::DEFAULT_CONTEXT_WINDOW,
+            sampler::DEFAULT_MAX_COMPLETION_TOKENS,
+        )],
+        ThinkingLevel::Medium,
+    )
+    .await;
+    h.set_route("switched".into(), "grok-3".into())
         .await
-        .expect("idle set_model");
+        .expect("idle set_route");
     let outcome = prompt_and_wait(&h, "p-model", "hi").await;
     assert_eq!(
         outcome,
@@ -4373,7 +4389,16 @@ async fn set_model_updates_next_prompt_model_id() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].model, "grok-3");
     assert_eq!(requests[0].provider_scope.model, "grok-3");
-    assert_eq!(requests[0].provider_scope.provider_id, "test");
+    let expected = sampler::derive_provider_scope(
+        ApiBackend::ChatCompletions,
+        None,
+        "grok-3",
+        "https://example.invalid/v1",
+    )
+    .unwrap();
+    assert_eq!(requests[0].provider_scope.provider_id, expected.provider_id);
+    assert_ne!(requests[0].provider_scope.provider_id, "test");
+    assert_ne!(requests[0].provider_scope.provider_id, "switched");
     assert_eq!(
         requests[0].provider_scope.backend,
         ApiBackend::ChatCompletions
@@ -4413,6 +4438,10 @@ async fn set_model_returns_busy_while_turn_is_running() {
         .await
         .expect("prompt oneshot timed out")
         .unwrap();
+    assert_eq!(
+        h.set_model("grok-3".into(), None, None).await,
+        Err("unknown model".into())
+    );
     let outcome = prompt_and_wait(&h, "p-after", "again").await;
     assert_eq!(
         outcome,
@@ -4425,6 +4454,34 @@ async fn set_model_returns_busy_while_turn_is_running() {
     assert!(requests
         .iter()
         .all(|request| request.model == "grok-4" && request.provider_scope.model == "grok-4"));
+}
+
+fn route_snapshot(model: &str, context_window: u64, max_completion_tokens: u32) -> RouteSnapshot {
+    RouteSnapshot {
+        route_name: "switched".into(),
+        model_id: model.into(),
+        endpoint: EndpointUpdate {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: None,
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: model.into(),
+            context_window,
+            max_completion_tokens,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: true,
+        },
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: BTreeMap::new(),
+    }
 }
 
 fn send_prompt(

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use protocol::{ConversationItem, TokenUsage};
+use protocol::{ConversationItem, RouteItem, TokenUsage};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -47,11 +47,12 @@ impl ChatPersistence {
 
     async fn append(&mut self, item: &ConversationItem) -> ChatResult<()> {
         match self {
-            Self::File { writer, format, .. } => match *format {
-                persist::PersistenceFormat::LegacyV1 | persist::PersistenceFormat::SchemaV2 => {
-                    persist::write_item(writer, item).await
+            Self::File { path, writer, .. } => {
+                if persist::fault::take_short_append(path) {
+                    return short_append(writer, item).await;
                 }
-            },
+                persist::write_item(writer, item).await
+            }
             Self::Injected(writer) => persist::write_item(writer.as_mut(), item).await,
         }
     }
@@ -66,7 +67,9 @@ impl ChatPersistence {
                 persist::write_jsonl_file_atomic(path, items)
                     .await
                     .map_err(BatchRewriteError::Uncommitted)?;
-                *format = persist::PersistenceFormat::SchemaV2;
+                *format = persist::PersistenceFormat::from_schema_version(
+                    persist::jsonl_header_for_items(items),
+                );
                 if persist::fault::take_fail_reopen_after_rewrite(path) {
                     return Err(BatchRewriteError::Committed(ChatError::PersistenceFailed(
                         "injected reopen after rewrite".into(),
@@ -130,6 +133,18 @@ pub(crate) async fn run(
                         &mut persistence,
                         &mut items,
                         &mut ledger,
+                        &mut failed,
+                        &rewind_pause,
+                        item,
+                    )
+                    .await,
+                );
+            }
+            ChatCommand::AppendRoute { item, reply } => {
+                let _ = reply.send(
+                    append_route(
+                        &mut persistence,
+                        &mut items,
                         &mut failed,
                         &rewind_pause,
                         item,
@@ -203,7 +218,16 @@ pub(crate) async fn run(
                 let _ = reply.send(result);
                 break;
             }
-            ChatCommand::Replace { items: next, reply } => {
+            ChatCommand::Replace {
+                items: next,
+                keep_last_route,
+                reply,
+            } => {
+                let next = if keep_last_route {
+                    install_last_recorded_route(next, &items)
+                } else {
+                    next
+                };
                 let _ = reply.send(
                     replace(
                         &mut persistence,
@@ -449,6 +473,85 @@ async fn push_batch(
 
 fn starts_prompt_user(item: &ConversationItem) -> bool {
     matches!(item, ConversationItem::User(_)) && !item.is_environment_context()
+}
+
+fn route_file_needs_upgrade(persistence: &ChatPersistence) -> bool {
+    match persistence {
+        ChatPersistence::File { format, .. } => matches!(
+            format,
+            persist::PersistenceFormat::LegacyV1 | persist::PersistenceFormat::SchemaV2
+        ),
+        ChatPersistence::Injected(_) => false,
+    }
+}
+
+async fn append_route(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    failed: &mut Option<String>,
+    rewind_pause: &Option<RewindPause>,
+    item: RouteItem,
+) -> ChatResult<()> {
+    rewind_blocked(rewind_pause)?;
+    snapshot(failed, || ())?;
+    let route = ConversationItem::Route(item);
+    if route_file_needs_upgrade(persistence) {
+        let mut next = items.clone();
+        next.push(route);
+        let rewrite = persistence.rewrite(&next).await;
+        if recover_committed_rewrite(persistence, rewrite, failed).await? {
+            *items = next;
+        }
+        return Ok(());
+    }
+    match persistence.append(&route).await {
+        Ok(()) => {
+            items.push(route);
+            Ok(())
+        }
+        Err(err @ ChatError::OversizedJsonlItem { .. }) => Err(err),
+        Err(err) => {
+            // A short write on an existing v3 file can leave a partial line.
+            // The v1/v2 upgrade rewrites atomically and does not use this path.
+            if matches!(
+                persistence,
+                ChatPersistence::File {
+                    format: persist::PersistenceFormat::SchemaV3,
+                    ..
+                }
+            ) {
+                *failed = Some(err.to_string());
+            }
+            Err(err)
+        }
+    }
+}
+
+fn install_last_recorded_route(
+    mut next: Vec<ConversationItem>,
+    current: &[ConversationItem],
+) -> Vec<ConversationItem> {
+    let route = current.iter().rev().find_map(|item| match item {
+        ConversationItem::Route(_) => Some(item.clone()),
+        _ => None,
+    });
+    next.retain(|item| !matches!(item, ConversationItem::Route(_)));
+    if let Some(route) = route {
+        next.push(route);
+    }
+    next
+}
+
+async fn short_append(writer: &mut tokio::fs::File, item: &ConversationItem) -> ChatResult<()> {
+    use tokio::io::AsyncWriteExt;
+    let bytes = serde_json::to_vec(item)?;
+    let n = bytes.len().min(4);
+    if n == 0 {
+        return Err(ChatError::PersistenceFailed("injected short write".into()));
+    }
+    writer.write_all(&bytes[..n]).await?;
+    writer.flush().await?;
+    Err(std::io::Error::other("injected short write").into())
 }
 
 async fn push(
@@ -767,7 +870,9 @@ async fn commit_rewind(
     match persist::open_private_append(&session_path).await {
         Ok(new_writer) => {
             *writer = new_writer;
-            *format = persist::PersistenceFormat::SchemaV2;
+            *format = persist::PersistenceFormat::from_schema_version(
+                persist::jsonl_header_for_items(&pause.new_items),
+            );
         }
         Err(error) => {
             *failed = Some(error.to_string());
@@ -869,7 +974,7 @@ async fn restore_after_rewind_rollback(
 
 fn ledger_from_disk(path: &std::path::Path, items: &[ConversationItem]) -> TokenLedger {
     match read_meta(&meta_path_for(path)) {
-        Ok(Some(meta)) if meta.schema_version == persist::SCHEMA_VERSION => {
+        Ok(Some(meta)) if meta.schema_version == persist::META_SCHEMA_VERSION => {
             let mut restored = meta.usage;
             restored.restore_against_items(items);
             restored

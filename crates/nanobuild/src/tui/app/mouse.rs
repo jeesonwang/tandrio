@@ -267,6 +267,7 @@ impl TuiView {
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
             || self.overlays.model.is_some()
+            || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()
             || self.overlays.queue_focused()
         {
@@ -362,6 +363,15 @@ impl TuiView {
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
                         if !overlay.entries.is_empty() && idx < overlay.entries.len() {
+                            overlay.selected = idx;
+                            self.dirty = true;
+                        }
+                    }
+                } else if let Some(overlay) = self.overlays.effort.as_mut() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        if !overlay.levels.is_empty() && idx < overlay.levels.len() {
                             overlay.selected = idx;
                             self.dirty = true;
                         }

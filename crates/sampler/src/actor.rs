@@ -12,9 +12,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::budget::{effective_max_completion_tokens, RequestTokenEstimate};
 use crate::client::{apply_auth, apply_headers, endpoint_url};
-use crate::config::SamplerConfig;
+use crate::config::{derive_provider_scope, SamplerConfig};
 use crate::events::{SamplingError, SamplingEvent};
-use crate::handle::{lock_runtime, spawn_model_discovery, SamplerCommand, SamplerRuntimeConfig};
+use crate::handle::{
+    lock_runtime, publish_model_windows, spawn_model_discovery, EndpointUpdate, SamplerCommand,
+    SamplerRuntimeConfig,
+};
 use crate::provider_error::normalize_provider_error;
 use crate::retry::{backoff_ms, classify_with_retry_hint, to_error, RetryClass, MAX_RETRIES};
 use crate::stream::chat_completions::{push_sse_line, ChatCompletionsAccumulator};
@@ -27,12 +30,11 @@ pub async fn run(
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     event_tx: broadcast::Sender<SamplingEvent>,
     runtime: Arc<Mutex<SamplerRuntimeConfig>>,
+    windows_tx: tokio::sync::watch::Sender<(u64, u32)>,
     client: reqwest::Client,
 ) {
     let mut config = None;
     let mut pending_requests = VecDeque::new();
-    // Queued until DiscoveryFinished so startup discovery cannot revert a user switch.
-    let mut pending_model_update = None;
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
     let mut pending_cancels: HashSet<String> = HashSet::new();
 
@@ -78,108 +80,160 @@ pub async fn run(
                 tokens.remove(&request_id);
                 pending_cancels.remove(&request_id);
             }
-            SamplerCommand::UpdateModel {
-                model,
-                context_window,
-                max_completion_tokens,
-            } => {
-                let update = ModelUpdate {
-                    model,
-                    context_window,
-                    max_completion_tokens,
+            SamplerCommand::UpdateEndpoint { update, ack } => {
+                let auto_compact = match config.as_ref() {
+                    Some(current) => current.auto_compact_threshold_percent,
+                    None => lock_runtime(&runtime).auto_compact_threshold_percent,
                 };
-                match config.as_mut() {
-                    Some(current) => {
-                        apply_model_update(current, &update);
-                        sync_runtime(&runtime, current);
-                        maybe_spawn_rediscovery(current, &update, &client, &cmd_tx);
+                let generation = match config.as_ref() {
+                    Some(current) => current.generation,
+                    None => 0,
+                };
+                let built = match config_from_endpoint_update(
+                    &update,
+                    auto_compact,
+                    generation.saturating_add(1),
+                ) {
+                    Ok(built) => built,
+                    Err(error) => {
+                        let _ = ack.send(Err(error));
+                        continue;
                     }
-                    None => pending_model_update = Some(update),
-                }
-            }
-            SamplerCommand::DiscoveryFinished { config: discovered } => {
-                if let Some(current) = config.as_mut() {
-                    if merge_discovered_windows(current, &discovered) {
-                        sync_runtime(&runtime, current);
-                    }
-                    continue;
-                }
-                let mut discovered = discovered;
-                let pending = pending_model_update.take();
-                if let Some(update) = pending.as_ref() {
-                    apply_model_update(&mut discovered, update);
-                }
-                sync_runtime(&runtime, &discovered);
-                while let Some((request_id, request, token_estimate)) = pending_requests.pop_front()
-                {
-                    spawn_request(
-                        &discovered,
+                };
+                let installing_first = config.is_none();
+                sync_runtime(&runtime, &windows_tx, &built);
+                if installing_first {
+                    flush_pending(
+                        &built,
                         &client,
-                        request_id,
-                        request,
-                        token_estimate,
+                        &mut pending_requests,
                         &mut tokens,
                         &mut pending_cancels,
                         &cmd_tx,
                         &event_tx,
                     );
                 }
-                config = Some(discovered);
-                if let (Some(update), Some(current)) = (pending.as_ref(), config.as_ref()) {
-                    maybe_spawn_rediscovery(current, update, &client, &cmd_tx);
+                maybe_spawn_rediscovery(&built, &client, &cmd_tx);
+                config = Some(built);
+                let _ = ack.send(Ok(()));
+            }
+            SamplerCommand::DiscoveryFinished {
+                generation,
+                backend,
+                provider_id,
+                model,
+                discovered,
+            } => {
+                if let Some(current) = config.as_mut() {
+                    if merge_discovered_windows(
+                        current,
+                        generation,
+                        backend,
+                        &provider_id,
+                        &model,
+                        discovered.context_window,
+                        discovered.max_completion_tokens,
+                    ) {
+                        sync_runtime(&runtime, &windows_tx, current);
+                    }
+                    continue;
                 }
+                sync_runtime(&runtime, &windows_tx, &discovered);
+                flush_pending(
+                    &discovered,
+                    &client,
+                    &mut pending_requests,
+                    &mut tokens,
+                    &mut pending_cancels,
+                    &cmd_tx,
+                    &event_tx,
+                );
+                config = Some(discovered);
             }
         }
     }
 }
 
-struct ModelUpdate {
-    model: String,
-    context_window: Option<u64>,
-    max_completion_tokens: Option<u32>,
+fn config_from_endpoint_update(
+    update: &EndpointUpdate,
+    auto_compact_threshold_percent: u8,
+    generation: u64,
+) -> Result<SamplerConfig, String> {
+    let provider_scope = derive_provider_scope(
+        update.api_backend,
+        None,
+        update.model.clone(),
+        &update.base_url,
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(SamplerConfig {
+        base_url: update.base_url.clone(),
+        api_key: update.api_key.clone(),
+        model: update.model.clone(),
+        api_backend: update.api_backend,
+        auth_scheme: update.auth_scheme,
+        headers: update.headers.clone(),
+        query_params: update.query_params.clone(),
+        context_window: update.context_window,
+        context_window_overridden: update.context_window_overridden,
+        max_completion_tokens: update.max_completion_tokens,
+        max_completion_tokens_overridden: update.max_completion_tokens_overridden,
+        auto_compact_threshold_percent,
+        model_discovery: update.model_discovery,
+        models_url: update.models_url.clone(),
+        models_inherit_request_config: update.models_inherit_request_config,
+        include_stream_options: update.include_stream_options,
+        accepts_images: update.accepts_images,
+        generation,
+        provider_scope,
+    })
 }
 
-fn apply_model_update(config: &mut SamplerConfig, update: &ModelUpdate) {
-    config.model = update.model.clone();
-    config.provider_scope.model = update.model.clone();
-    if let Some(context_window) = update.context_window {
-        config.context_window = context_window;
-        config.context_window_overridden = true;
-    }
-    if let Some(max_completion_tokens) = update.max_completion_tokens {
-        config.max_completion_tokens = max_completion_tokens;
-        config.max_completion_tokens_overridden = true;
-    }
-}
-
-fn sync_runtime(runtime: &Mutex<SamplerRuntimeConfig>, config: &SamplerConfig) {
+fn sync_runtime(
+    runtime: &Mutex<SamplerRuntimeConfig>,
+    windows_tx: &tokio::sync::watch::Sender<(u64, u32)>,
+    config: &SamplerConfig,
+) {
     let mut runtime = lock_runtime(runtime);
     runtime.context_window = config.context_window;
     runtime.max_completion_tokens = config.max_completion_tokens;
+    publish_model_windows(
+        windows_tx,
+        config.context_window,
+        config.max_completion_tokens,
+    );
 }
 
-fn merge_discovered_windows(current: &mut SamplerConfig, discovered: &SamplerConfig) -> bool {
-    if current.model != discovered.model {
+fn merge_discovered_windows(
+    current: &mut SamplerConfig,
+    generation: u64,
+    backend: ApiBackend,
+    provider_id: &str,
+    model: &str,
+    context_window: u64,
+    max_completion_tokens: u32,
+) -> bool {
+    if current.generation != generation
+        || current.api_backend != backend
+        || current.provider_scope.provider_id != provider_id
+        || current.model != model
+    {
         return false;
     }
     if !current.context_window_overridden {
-        current.context_window = discovered.context_window;
+        current.context_window = context_window;
     }
     if !current.max_completion_tokens_overridden {
-        current.max_completion_tokens = discovered.max_completion_tokens;
+        current.max_completion_tokens = max_completion_tokens;
     }
     true
 }
 
 fn maybe_spawn_rediscovery(
     config: &SamplerConfig,
-    update: &ModelUpdate,
     client: &reqwest::Client,
     cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
 ) {
-    if update.context_window.is_some() || update.max_completion_tokens.is_some() {
-        return;
-    }
     if !config.model_discovery {
         return;
     }
@@ -187,6 +241,30 @@ fn maybe_spawn_rediscovery(
         return;
     }
     spawn_model_discovery(config.clone(), client.clone(), cmd_tx.clone());
+}
+
+fn flush_pending(
+    config: &SamplerConfig,
+    client: &reqwest::Client,
+    pending_requests: &mut VecDeque<(String, ConversationRequest, RequestTokenEstimate)>,
+    tokens: &mut HashMap<String, CancellationToken>,
+    pending_cancels: &mut HashSet<String>,
+    cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
+    event_tx: &broadcast::Sender<SamplingEvent>,
+) {
+    while let Some((request_id, request, token_estimate)) = pending_requests.pop_front() {
+        spawn_request(
+            config,
+            client,
+            request_id,
+            request,
+            token_estimate,
+            tokens,
+            pending_cancels,
+            cmd_tx,
+            event_tx,
+        );
+    }
 }
 
 fn emit_cancelled(event_tx: &broadcast::Sender<SamplingEvent>, request_id: String) {
@@ -783,8 +861,101 @@ mod tests {
 
     use tokio_util::sync::CancellationToken;
 
-    use super::{select_blocking, AttemptOutcome};
+    use protocol::{ApiBackend, AuthScheme};
+
+    use super::{merge_discovered_windows, select_blocking, AttemptOutcome};
+
+    fn merge(current: &mut SamplerConfig, discovered: &SamplerConfig) -> bool {
+        merge_discovered_windows(
+            current,
+            discovered.generation,
+            discovered.api_backend,
+            &discovered.provider_scope.provider_id,
+            &discovered.model,
+            discovered.context_window,
+            discovered.max_completion_tokens,
+        )
+    }
+    use crate::config::{
+        derive_provider_scope, SamplerConfig, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+        DEFAULT_MAX_COMPLETION_TOKENS,
+    };
     use crate::SamplingError;
+
+    fn scoped(url: &str, generation: u64, context_window: u64) -> SamplerConfig {
+        let model = "shared-model";
+        SamplerConfig {
+            base_url: url.into(),
+            api_key: None,
+            model: model.into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            context_window,
+            context_window_overridden: false,
+            max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
+            max_completion_tokens_overridden: false,
+            auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+            model_discovery: true,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: false,
+            generation,
+            provider_scope: derive_provider_scope(ApiBackend::ChatCompletions, None, model, url)
+                .unwrap(),
+        }
+    }
+
+    #[test]
+    fn discovery_generation_mismatch_drops_windows() {
+        let mut current = scoped("https://b.example/v1", 2, 50_000);
+        current.accepts_images = true;
+        let stale = scoped("https://b.example/v1", 1, 111_000);
+        let merged = merge(&mut current, &stale);
+        assert_eq!(
+            current.context_window, 50_000,
+            "stale generation must leave context_window unchanged"
+        );
+        assert!(!merged);
+        assert!(current.accepts_images);
+
+        let mut current = scoped("https://b.example/v1", 2, 50_000);
+        let other = scoped("https://a.example/v1", 2, 111_000);
+        assert_ne!(
+            current.provider_scope.provider_id,
+            other.provider_scope.provider_id
+        );
+        assert!(current.provider_scope.provider_id.starts_with("endpoint-"));
+        assert!(other.provider_scope.provider_id.starts_with("endpoint-"));
+        let merged = merge(&mut current, &other);
+        assert_eq!(
+            current.context_window, 50_000,
+            "other endpoint fingerprint must leave context_window unchanged"
+        );
+        assert!(!merged);
+
+        let mut current = scoped("https://b.example/v1", 2, 50_000);
+        current.context_window = 64_000;
+        current.context_window_overridden = true;
+        current.accepts_images = false;
+        let mut matched = scoped("https://b.example/v1", 2, 222_000);
+        matched.max_completion_tokens = 333;
+        matched.accepts_images = true;
+        assert!(merge(&mut current, &matched));
+        assert_eq!(current.context_window, 64_000);
+        assert_eq!(current.max_completion_tokens, 333);
+        assert!(!current.accepts_images);
+
+        let mut current = scoped("https://b.example/v1", 2, 50_000);
+        let mut other_backend = scoped("https://b.example/v1", 2, 111_000);
+        other_backend.api_backend = ApiBackend::Messages;
+        other_backend.provider_scope.provider_id = current.provider_scope.provider_id.clone();
+        let merged = merge(&mut current, &other_backend);
+        assert_eq!(current.context_window, 50_000);
+        assert!(!merged);
+    }
 
     #[tokio::test]
     async fn cancelling_during_image_prepare_does_not_wait_for_it() {

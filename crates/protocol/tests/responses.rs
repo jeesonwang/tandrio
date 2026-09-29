@@ -127,6 +127,7 @@ fn reasoning_and_backend_tool_items_persist_raw_and_sanitize_only_wire_copy() {
         prompt_cache_key: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
     };
     let body = encode_responses(&req).unwrap();
     let input = body["input"].as_array().unwrap();
@@ -177,6 +178,7 @@ fn same_backend_different_provider_or_model_is_not_replayed() {
         prompt_cache_key: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
     };
     let body = encode_responses(&req).unwrap();
     let rendered = body["input"].to_string();
@@ -207,6 +209,7 @@ fn empty_id_only_reasoning_is_skipped() {
         prompt_cache_key: None,
         image_root: None,
         tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
     };
     let body = encode_responses(&req).unwrap();
     let rendered = body["input"].to_string();
@@ -385,4 +388,33 @@ fn responses_tool_image_is_input_image() {
     .unwrap_err();
     assert_eq!(err.to_string(), "unsupported image URL");
     assert!(!err.to_string().contains("secret-response"));
+}
+
+#[test]
+fn reasoning_effort() {
+    let body = encode_responses(
+        &sample_req("{}", "").with_reasoning(ReasoningRequest::Effort("xhigh".into())),
+    )
+    .unwrap();
+    assert_eq!(body["reasoning"]["effort"], "xhigh");
+
+    let none = encode_responses(
+        &sample_req("{}", "").with_reasoning(ReasoningRequest::Effort("none".into())),
+    )
+    .unwrap();
+    assert_eq!(none["reasoning"]["effort"], "none");
+
+    for reasoning in [
+        ReasoningRequest::Omit,
+        ReasoningRequest::MessagesAdaptive {
+            effort: "xhigh".into(),
+        },
+        ReasoningRequest::MessagesDisabled,
+    ] {
+        let body = encode_responses(&sample_req("{}", "").with_reasoning(reasoning)).unwrap();
+        assert!(
+            body.get("reasoning").is_none(),
+            "responses must omit reasoning: {body}"
+        );
+    }
 }

@@ -6,11 +6,14 @@ use shell::{FollowUpRoute, SessionCommand, SessionEvent, SessionHandle};
 use tokio::sync::oneshot;
 
 use crate::config::{
-    load_model_catalog, read_startup_model, write_follow_up_behavior, write_top_level_string,
-    write_top_level_u8, ConfigWriteError, FollowUpBehavior,
+    load_process_catalog, read_optional_top_level_string, read_startup_model,
+    write_follow_up_behavior, write_startup_selection, write_top_level_string, write_top_level_u8,
+    ConfigWriteError, FollowUpBehavior,
 };
 use crate::input::{parse_input, split_continuation, ParsedInput, SlashCommand, SKILL_GONE};
-use crate::settings_menu::{cycle, startup_choices, SettingId, SettingsSnapshot};
+use crate::settings_menu::{
+    cycle, startup_choices, startup_selection, SettingId, SettingsSnapshot,
+};
 use crate::tui::{
     permission_cycle_kind, permission_cycle_notice, permission_toggle_kind,
     permission_toggle_notice, SystemKind, ToastKind,
@@ -21,9 +24,9 @@ use crate::ui::{
 use tools::PermissionDecision;
 
 use super::overlay_build::{
-    cached_skill, ephemeral_info, handle_copy_command, handle_model_command, handle_queue_command,
-    handle_rename_command, handle_status_command, is_removed_skill_slash, mcp_tools_map,
-    model_notice, open_mcps_overlay, open_session_picker, open_skills_overlay,
+    cached_skill, ephemeral_info, handle_copy_command, handle_effort_command, handle_model_command,
+    handle_queue_command, handle_rename_command, handle_status_command, is_removed_skill_slash,
+    mcp_tools_map, model_notice, open_mcps_overlay, open_session_picker, open_skills_overlay,
     rewind_picks_from_items, show_help, start_mcp_reconnect, start_skills_reload, try_invoke_skill,
     unknown_skill_parts,
 };
@@ -107,23 +110,36 @@ pub(crate) fn show_settings(rt: &mut SessionRuntime, view: &mut dyn SessionView)
     if let Some(path) = rt.config_path.clone() {
         match read_startup_model(&path) {
             Ok(model) => {
-                rt.startup_model = model;
-                rt.startup_choices = match load_model_catalog(&path, &rt.startup_model) {
-                    Ok(load) => {
-                        for warning in &load.warnings {
-                            model_notice(view, warning);
+                let provider = read_optional_top_level_string(&path, "provider")
+                    .ok()
+                    .flatten();
+                rt.startup_choices = match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let cli = rt.route_memory.endpoint_inputs.cli();
+                        let env = rt.route_memory.endpoint_inputs.env();
+                        match load_process_catalog(Some(&text), &cli, &env) {
+                            Ok(load) => {
+                                for warning in &load.warnings {
+                                    model_notice(view, warning);
+                                }
+                                let (selected, labels, writes) =
+                                    startup_selection(&model, provider.as_deref(), &load);
+                                rt.startup_model = selected;
+                                rt.startup_writes = writes;
+                                labels
+                            }
+                            Err(err) => {
+                                model_notice(view, &format!("config.toml: {err}"));
+                                rt.startup_model = model;
+                                rt.startup_writes.clear();
+                                startup_choices(&rt.startup_model, &rt.startup_choices)
+                            }
                         }
-                        startup_choices(
-                            &rt.startup_model,
-                            &load
-                                .entries
-                                .iter()
-                                .map(|entry| entry.id.clone())
-                                .collect::<Vec<_>>(),
-                        )
                     }
                     Err(err) => {
                         model_notice(view, &format!("config.toml: {err}"));
+                        rt.startup_model = model;
+                        rt.startup_writes.clear();
                         startup_choices(&rt.startup_model, &rt.startup_choices)
                     }
                 };
@@ -188,7 +204,22 @@ pub(crate) fn apply_setting_cycle(
                 false
             }
             Some(path) => {
-                if let Err(err) = write_top_level_string(&path, "model", &next.startup_model) {
+                let index = rt
+                    .startup_choices
+                    .iter()
+                    .position(|choice| choice == &next.startup_model);
+                let write = index.and_then(|index| rt.startup_writes.get(index));
+                let saved = if let Some(write) = write {
+                    write_startup_selection(
+                        &path,
+                        write.provider.as_deref(),
+                        &write.model_id,
+                        write.clear_provider,
+                    )
+                } else {
+                    write_top_level_string(&path, "model", &next.startup_model)
+                };
+                if let Err(err) = saved {
                     toast_config(view, &format!("config.toml: {err}"));
                     false
                 } else {
@@ -550,10 +581,18 @@ impl SessionRuntime {
                     &self.skills_rx,
                     self.config_path.as_deref(),
                     &mut self.catalog,
+                    &mut self.route_memory,
                     &mut self.status,
                     view,
                 )
                 .await;
+            }
+            ParsedInput::Slash(SlashCommand::Effort { level }) => {
+                if handle_effort_command(&self.handle, level, &mut self.status, view).await {
+                    self.sync_status_from_live();
+                    view.set_model(&self.status.model);
+                    view.set_context_window(self.status.context_window);
+                }
             }
             ParsedInput::Slash(SlashCommand::Rename { title, reset }) => {
                 handle_rename_command(&self.handle, title, reset, view).await;

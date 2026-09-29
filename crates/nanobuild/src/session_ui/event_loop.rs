@@ -11,18 +11,19 @@ use shell::{SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring};
 use tokio::sync::mpsc;
 
 use crate::config::{
-    load_model_catalog, read_startup_model, FollowUpBehavior, RunEditCards, ThemePreference,
+    read_startup_model, FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
+use crate::tui::ToastKind;
 use crate::tui::{git_branch, skill_slash_entries, NullView, SessionView, SystemKind};
 use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
 
 use super::commands::send_prompt;
 use super::overlay_build::{
-    current_only_catalog, finish_skills_reload, mcp_tools_map, notify_user, refresh_mcps_overlay,
-    refresh_skills_overlay, show_rewind_report,
+    current_only_catalog, ephemeral_info, finish_skills_reload, mcp_tools_map, model_notice,
+    notify_user, refresh_mcps_overlay, refresh_skills_overlay, show_rewind_report,
 };
-use super::runtime::{AfterCancel, SessionRuntime, StatusSnapshot};
+use super::runtime::{AfterCancel, RouteMemory, SessionRuntime, StatusSnapshot};
 use super::session_ops::{
     apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui, delete_pending,
     dismiss_delete_overlay, finish_session_loop, handle_exit, host_session_factory,
@@ -31,6 +32,12 @@ use super::session_ops::{
     TurnEndedRestore,
 };
 use super::TerminalEvents;
+
+fn refresh_route_chrome(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
+    rt.sync_status_from_live();
+    view.set_model(&rt.status.model);
+    view.set_context_window(rt.status.context_window);
+}
 
 fn clear_unconfirmed_on_ack(queue: &mut PromptQueueView, view: &mut dyn SessionView, clear: bool) {
     if !clear {
@@ -54,10 +61,12 @@ pub async fn run_session_loop(
 ) -> i32 {
     let live_auto_compact_threshold =
         Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+    let mut wiring = wiring;
+    let route_memory = RouteMemory::install(&mut wiring, &sampler);
     let factory = host_session_factory(
         handle.cwd(),
         definition.clone(),
-        sampler.clone(),
+        route_memory.clone(),
         permission.clone(),
         None,
         wiring.clone(),
@@ -83,6 +92,9 @@ pub async fn run_session_loop(
         live_auto_compact_threshold,
         ThemePreference::Oscura,
         RunEditCards::Expanded,
+        route_memory,
+        None,
+        None,
         &mut view,
     )
     .await
@@ -107,6 +119,7 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
     let branch = git_branch(&handle.cwd());
     let live_auto_compact_threshold =
         Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
+    let route_memory = RouteMemory::from_wiring(&wiring, &sampler);
     run_session_loop_with_max_turns(
         handle,
         events,
@@ -125,6 +138,9 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
         live_auto_compact_threshold,
         ThemePreference::Oscura,
         RunEditCards::Expanded,
+        route_memory,
+        None,
+        None,
         view,
     )
     .await
@@ -167,15 +183,14 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     live_auto_compact_threshold: Arc<AtomicU8>,
     theme: ThemePreference,
     run_edit: RunEditCards,
+    route_memory: RouteMemory,
+    provider_catalog: Option<ProviderCatalog>,
+    endpoint_override_notice: Option<&'static str>,
     view: &mut V,
 ) -> i32 {
     let mcp_cache = handle.mcp_status();
     let skills_cache = handle.skills_status();
-    let catalog = match config_path.as_deref() {
-        Some(path) => load_model_catalog(path, &sampler.model)
-            .unwrap_or_else(|_| current_only_catalog(&sampler.model)),
-        None => current_only_catalog(&sampler.model),
-    };
+    let catalog = provider_catalog.unwrap_or_else(|| current_only_catalog(&sampler.model));
     let startup_model = match config_path.as_deref() {
         Some(path) => read_startup_model(path).unwrap_or_else(|_| "grok-4".into()),
         None => "grok-4".into(),
@@ -205,6 +220,13 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         replace_phase: None,
         status: StatusSnapshot {
             model: sampler.model.clone(),
+            route_name: "default".into(),
+            model_id: sampler.model.clone(),
+            reasoning: false,
+            thinking: None,
+            thinking_map: std::collections::BTreeMap::new(),
+            accepts_images: sampler.accepts_images,
+            max_completion_tokens: sampler.max_completion_tokens,
             used_tokens: None,
             context_window: sampler.context_window,
             auto_compact_threshold_percent: sampler.auto_compact_threshold_percent,
@@ -216,17 +238,28 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         echoed: HashSet::new(),
         startup_choices: vec![startup_model.clone()],
         startup_model,
+        startup_writes: Vec::new(),
+        images_omitted_noted: false,
         theme,
         run_edit,
         live_auto_compact_threshold,
+        route_memory,
     };
+    rt.sync_status_from_live();
     // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
     let mut ticks = tokio::time::interval(view.frame_interval());
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    view.set_model(&sampler.model);
+    for warning in &rt.catalog.warnings {
+        model_notice(view, warning);
+    }
+    if let Some(notice) = endpoint_override_notice {
+        ephemeral_info(view, notice, ToastKind::Info);
+    }
+
+    view.set_model(&rt.status.model);
     view.set_header(branch.as_deref(), &rt.handle.cwd());
-    view.set_context_window(sampler.context_window);
+    view.set_context_window(rt.status.context_window);
     view.set_auto_compact_threshold_percent(sampler.auto_compact_threshold_percent);
     view.set_permission_mode(rt.permission.bypass(), rt.permission.accept_edits());
     view.set_follow_up_behavior(rt.follow_up);
@@ -266,8 +299,24 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 Some(event) => {
                     view.apply_event(&event);
                     rt.apply_prompt_lifecycle(&event, view);
+                    if matches!(event, SessionEvent::PromptStarted { .. }) {
+                        rt.images_omitted_noted = false;
+                    }
+                    if matches!(event, SessionEvent::ImagesOmitted) && !rt.images_omitted_noted {
+                        rt.images_omitted_noted = true;
+                        ephemeral_info(view, "images omitted for this model", ToastKind::Info);
+                    }
                     if let SessionEvent::Usage { used_tokens } = &event {
                         rt.status.used_tokens = Some(*used_tokens);
+                    }
+                    if let SessionEvent::ModelWindows {
+                        context_window,
+                        max_completion_tokens,
+                    } = &event
+                    {
+                        rt.status.context_window = *context_window;
+                        rt.status.max_completion_tokens = *max_completion_tokens;
+                        view.set_context_window(*context_window);
                     }
                     if let SessionEvent::McpServersUpdated {
                         epoch,
@@ -520,6 +569,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Mcps));
                             let _ = view.overlay(OverlayCommand::Close(OverlayKind::Skills));
                             view.replace_items(&rt.handle.items().await.unwrap_or_default());
+                            refresh_route_chrome(&mut rt, view);
                             if let Some(prompt) = report.prompt_text.as_deref() {
                                 view.set_input(prompt);
                             }
@@ -589,6 +639,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         rt.echoed.clear();
                         rt.running_key = None;
                         rt.status.used_tokens = None;
+                        refresh_route_chrome(&mut rt, view);
                     }
                     Err(err) => {
                         view.system(&err, SystemKind::Error);

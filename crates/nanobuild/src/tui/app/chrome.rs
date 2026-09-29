@@ -77,7 +77,7 @@ impl TuiView {
             "Enter save · Esc"
         } else if self.overlays.copy.is_some() || self.overlays.status.is_some() {
             "Enter copy · Esc"
-        } else if self.overlays.model.is_some() {
+        } else if self.overlays.model.is_some() || self.overlays.effort.is_some() {
             "Enter select · Esc"
         } else if self.overlays.queue_focused() {
             "Enter send · Esc"

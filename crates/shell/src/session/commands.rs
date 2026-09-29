@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use chat::rewind::{CheckpointTaint, Conflict};
-use protocol::{ImageRef, ImageSpan};
+use protocol::{ImageRef, ImageSpan, ThinkingLevel};
+use sampler::EndpointUpdate;
 use tokio::sync::oneshot;
 
 use super::ExtensionServerStatus;
@@ -120,6 +122,18 @@ pub fn merge_pending_transition(
     }
 }
 
+/// One configured model the session can switch to. Nanobuild fills this from
+/// the provider catalog. Shell does not import `nanobuild`.
+#[derive(Clone, Debug)]
+pub struct RouteSnapshot {
+    pub route_name: String,
+    pub model_id: String,
+    pub endpoint: EndpointUpdate,
+    pub reasoning: bool,
+    pub startup_thinking: Option<ThinkingLevel>,
+    pub thinking_map: BTreeMap<ThinkingLevel, String>,
+}
+
 pub enum SessionCommand {
     Prompt {
         prompt_id: String,
@@ -217,6 +231,20 @@ pub enum SessionCommand {
         context_window: Option<u64>,
         max_completion_tokens: Option<u32>,
         respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    SetRoute {
+        route_name: String,
+        model_id: String,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    SetEffort {
+        level: ThinkingLevel,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    ReplaceRoutes {
+        routes: Vec<RouteSnapshot>,
+        default_thinking_level: ThinkingLevel,
+        respond_to: oneshot::Sender<()>,
     },
     SetAutoCompactThreshold {
         percent: u8,

@@ -1,9 +1,11 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chat::{rewind::CheckpointTaint, ChatError, CONTINUATION_PREFIX};
 use protocol::{
-    validate_provider_state_limits, ConversationItem, ConversationResponse, ImageRef,
-    InvocationOutcome, InvocationPhase, SkillInvocationDisplay, UserItem,
+    validate_provider_state_limits, ApiBackend, ConversationItem, ConversationRequest,
+    ConversationResponse, ImageRef, InvocationOutcome, InvocationPhase, ReasoningRequest,
+    SkillInvocationDisplay, ThinkingLevel, UserItem,
 };
 use sampler::{estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent};
 use skills::{
@@ -82,9 +84,17 @@ async fn try_hard_compact(
     turn: &mut CompactTurnState,
     window: u64,
     has_compaction_continuation: bool,
+    images_omitted_emitted: &AtomicBool,
 ) -> HardCompactAction {
-    match super::compact::compact_chat(ctx, cancel, None, &exec.tools, &exec.extension_context)
-        .await
+    match super::compact::compact_chat(
+        ctx,
+        cancel,
+        None,
+        &exec.tools,
+        &exec.extension_context,
+        images_omitted_emitted,
+    )
+    .await
     {
         Ok(CompactOutcome::Compacted {
             before_tokens,
@@ -431,6 +441,48 @@ pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError)
     TurnOutcome::Error { message }
 }
 
+pub(crate) fn stamp_reasoning(request: &mut ConversationRequest, ctx: &TurnCtx) {
+    request.reasoning = reasoning_request(ctx);
+}
+
+fn reasoning_request(ctx: &TurnCtx) -> ReasoningRequest {
+    if !ctx.reasoning {
+        return ReasoningRequest::Omit;
+    }
+    let level = *ctx
+        .thinking_level
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let level = match level {
+        Some(level) => level,
+        None => return ReasoningRequest::Omit,
+    };
+    let effort = match ctx.thinking_map.get(&level) {
+        Some(effort) => effort.clone(),
+        None => return ReasoningRequest::Omit,
+    };
+    match ctx.provider_scope.backend {
+        ApiBackend::Messages => {
+            if level == ThinkingLevel::Off {
+                ReasoningRequest::MessagesDisabled
+            } else {
+                ReasoningRequest::MessagesAdaptive { effort }
+            }
+        }
+        ApiBackend::ChatCompletions | ApiBackend::Responses => ReasoningRequest::Effort(effort),
+    }
+}
+
+fn budget_filtered_request(
+    req: &mut protocol::ConversationRequest,
+    accepts_images: bool,
+) -> (sampler::RequestTokenEstimate, bool) {
+    let filtered = protocol::filter_images_for_model(&req.items, accepts_images);
+    let omitted = filtered.omitted;
+    req.items = filtered.items;
+    (estimate_request_token_budget(req), omitted)
+}
+
 fn apply_current_user_attachments(
     items: &mut [ConversationItem],
     prompt_index: u64,
@@ -541,6 +593,7 @@ pub(crate) async fn process_conversation_turn(
         last_before: 0,
         last_after: 0,
     };
+    let images_omitted_emitted = AtomicBool::new(false);
     loop {
         match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
             Ok(_) => {}
@@ -577,8 +630,10 @@ pub(crate) async fn process_conversation_turn(
         };
         let mut req = chat_request.request;
         apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
-        let token_estimate = estimate_request_token_budget(&req);
-        let estimated_input_tokens = super::compact::compact_occupancy(
+        let (token_estimate, images_omitted) =
+            budget_filtered_request(&mut req, ctx.accepts_images);
+        let estimated_input_tokens = super::compact::compact_decision_tokens(
+            ctx.accepts_images,
             chat_request
                 .ledger
                 .effective_input_tokens(token_estimate.input_tokens()),
@@ -602,6 +657,7 @@ pub(crate) async fn process_conversation_turn(
                 None,
                 &exec.tools,
                 &exec.extension_context,
+                &images_omitted_emitted,
             )
             .await
             {
@@ -634,6 +690,10 @@ pub(crate) async fn process_conversation_turn(
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
+        if images_omitted && !images_omitted_emitted.swap(true, Ordering::Relaxed) {
+            let _ = ctx.events.send(SessionEvent::ImagesOmitted);
+        }
+        stamp_reasoning(&mut req, &ctx);
         ctx.sampler
             .submit_with_token_estimate(request_id.clone(), req, token_estimate);
         let response = match drain_sample(
@@ -662,6 +722,7 @@ pub(crate) async fn process_conversation_turn(
                         &mut turn,
                         window,
                         has_compaction_continuation,
+                        &images_omitted_emitted,
                     )
                     .await
                     {
@@ -714,20 +775,23 @@ pub(crate) async fn process_conversation_turn(
             };
             let mut req = chat_request.request;
             apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
-            let token_estimate = estimate_request_token_budget(&req);
-            let occupancy = super::compact::compact_occupancy(
-                chat_request
-                    .ledger
-                    .effective_input_tokens(token_estimate.input_tokens()),
-                token_estimate,
-            );
-            let has_compaction_continuation = request_has_compaction_continuation(&req.items);
+            let (token_estimate, _images_omitted) =
+                budget_filtered_request(&mut req, ctx.accepts_images);
             let ledger_effective = chat_request
                 .ledger
                 .effective_input_tokens(token_estimate.input_tokens());
-            if ledger_effective > window
-                && turn.allow(CompactTrigger::Hard, ctx.compact.load(), occupancy)
-            {
+            let occupancy = super::compact::compact_decision_tokens(
+                ctx.accepts_images,
+                ledger_effective,
+                token_estimate,
+            );
+            let has_compaction_continuation = request_has_compaction_continuation(&req.items);
+            let over_window = if ctx.accepts_images {
+                ledger_effective > window
+            } else {
+                occupancy > window
+            };
+            if over_window && turn.allow(CompactTrigger::Hard, ctx.compact.load(), occupancy) {
                 match try_hard_compact(
                     &ctx,
                     &cancel,
@@ -735,6 +799,7 @@ pub(crate) async fn process_conversation_turn(
                     &mut turn,
                     window,
                     has_compaction_continuation,
+                    &images_omitted_emitted,
                 )
                 .await
                 {

@@ -145,7 +145,13 @@ const COMMANDS: &[SlashEntry] = &[
         command: "/model",
         help: "Switch model for this session",
         tab: "/model ",
-        ghost: " [id]",
+        ghost: " [provider/id]",
+    },
+    SlashEntry {
+        command: "/effort",
+        help: "Set reasoning effort for this session",
+        tab: "/effort ",
+        ghost: " [level]",
     },
     SlashEntry {
         command: "/rename",
@@ -421,7 +427,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 18);
+        assert_eq!(slash_matches("/").len(), 19);
     }
 
     #[test]
@@ -448,6 +454,7 @@ mod tests {
         let copy = names.iter().position(|c| *c == "/copy").expect("/copy");
         let status = names.iter().position(|c| *c == "/status").expect("/status");
         let model = names.iter().position(|c| *c == "/model").expect("/model");
+        let effort = names.iter().position(|c| *c == "/effort").expect("/effort");
         let rename = names.iter().position(|c| *c == "/rename").expect("/rename");
         let queue = names.iter().position(|c| *c == "/queue").expect("/queue");
         let steer = names.iter().position(|c| *c == "/steer").expect("/steer");
@@ -460,14 +467,15 @@ mod tests {
             skills < copy
                 && copy < status
                 && status < model
-                && model < rename
+                && model < effort
+                && effort < rename
                 && rename < queue
                 && queue < steer
                 && steer < settings
                 && settings < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 19);
     }
 
     #[test]
@@ -651,7 +659,13 @@ mod tests {
                     "/model",
                     "Switch model for this session",
                     "/model ",
-                    " [id]"
+                    " [provider/id]"
+                ),
+                (
+                    "/effort",
+                    "Set reasoning effort for this session",
+                    "/effort ",
+                    " [level]"
                 ),
                 (
                     "/rename",
@@ -803,6 +817,9 @@ mod tests {
         assert!(rows
             .iter()
             .any(|row| row.label == "/model" && row.detail.contains("Switch model")));
+        assert!(rows
+            .iter()
+            .any(|row| { row.label == "/effort" && row.detail.contains("Set reasoning effort") }));
         assert!(rows
             .iter()
             .any(|row| row.label == "/rename" && row.detail.contains("Rename this session")));

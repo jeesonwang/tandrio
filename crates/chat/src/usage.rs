@@ -153,7 +153,7 @@ pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
             ConversationItem::BackendToolCall(i) => {
                 bytes += i.raw.byte_len();
             }
-            ConversationItem::SessionMeta(_) => {}
+            ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
         }
     }
     bytes.div_ceil(4) as u64
@@ -189,7 +189,7 @@ pub struct SessionMeta {
 impl SessionMeta {
     pub fn new(next_prompt_index: u64, jsonl_item_count: u64, usage: TokenLedger) -> Self {
         Self {
-            schema_version: persist::SCHEMA_VERSION,
+            schema_version: persist::META_SCHEMA_VERSION,
             next_prompt_index,
             jsonl_item_count,
             usage,
@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn session_meta_new_writes_schema_version_constant() {
         let meta = SessionMeta::new(3, 7, TokenLedger::default());
-        assert_eq!(meta.schema_version, persist::SCHEMA_VERSION);
+        assert_eq!(meta.schema_version, persist::META_SCHEMA_VERSION);
         assert_ne!(meta.schema_version, 0);
         let encoded = serde_json::to_string(&meta).unwrap();
         assert!(encoded.contains("\"schema_version\":2"));

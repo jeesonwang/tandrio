@@ -347,7 +347,9 @@ impl TranscriptModel {
             | SessionEvent::OperationStarted { .. }
             | SessionEvent::OperationFinished { .. }
             | SessionEvent::Notice { .. }
-            | SessionEvent::TodosUpdated { .. } => {}
+            | SessionEvent::TodosUpdated { .. }
+            | SessionEvent::ImagesOmitted
+            | SessionEvent::ModelWindows { .. } => {}
             SessionEvent::CompactionCompleted {
                 elapsed,
                 before_tokens,
@@ -526,7 +528,8 @@ impl TranscriptModel {
                 | ConversationItem::SystemReminder(_)
                 | ConversationItem::BackendToolCall(_)
                 | ConversationItem::ToolResult(_)
-                | ConversationItem::SessionMeta(_) => {}
+                | ConversationItem::SessionMeta(_)
+                | ConversationItem::Route(_) => {}
                 ConversationItem::User(user) if item.is_environment_context() => {}
                 ConversationItem::User(user) => {
                     push_user_item(&mut entries, || self.alloc_id(), user, now_local);

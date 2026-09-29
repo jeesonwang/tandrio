@@ -149,6 +149,7 @@ impl TuiView {
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
             || self.overlays.model.is_some()
+            || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()
             || queue_was_focused
         {
@@ -390,6 +391,7 @@ impl TuiView {
         self.overlays.copy = None;
         self.overlays.status = None;
         self.overlays.model = None;
+        self.overlays.effort = None;
         self.overlays.rename = None;
         self.overlays.settings = None;
         self.overlays.yield_queue();

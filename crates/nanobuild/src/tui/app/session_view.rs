@@ -70,6 +70,7 @@ impl SessionView for TuiView {
             self.overlays.copy = None;
             self.overlays.status = None;
             self.overlays.model = None;
+            self.overlays.effort = None;
             self.overlays.rename = None;
             self.overlays.yield_queue();
         }
@@ -99,6 +100,7 @@ impl SessionView for TuiView {
         self.overlays.copy = None;
         self.overlays.status = None;
         self.overlays.model = None;
+        self.overlays.effort = None;
         self.overlays.rename = None;
         self.overlays.yield_queue();
         permission_overlay::clear_state(self);

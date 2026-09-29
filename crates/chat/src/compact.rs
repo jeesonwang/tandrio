@@ -46,7 +46,8 @@ pub fn is_compactable(items: &[ConversationItem]) -> bool {
         | ConversationItem::BackendToolCall(_) => true,
         ConversationItem::System(_)
         | ConversationItem::SystemReminder(_)
-        | ConversationItem::SessionMeta(_) => false,
+        | ConversationItem::SessionMeta(_)
+        | ConversationItem::Route(_) => false,
     })
 }
 

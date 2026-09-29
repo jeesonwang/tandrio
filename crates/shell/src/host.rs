@@ -1,15 +1,18 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::extensions::ExtensionRuntime;
 use crate::session::{
-    self, session_event_channel, CompactPolicy, ExtensionOps, RewindState, SessionHandle, TurnCtx,
+    self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
+    publish_in_effect, sampler_config_from_route, session_event_channel, thinking_for_snapshot,
+    CompactPolicy, ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot, SessionEvent,
+    SessionHandle, TurnCtx,
 };
 use agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use chat::ChatStateHandle;
 use mcp::McpServerConfig;
-use protocol::ProviderScope;
+use protocol::{ProviderScope, RouteItem, ThinkingLevel};
 use sampler::{SamplerConfig, SamplerHandle};
 use skills::SkillsConfig;
 use tokio::sync::mpsc;
@@ -35,6 +38,17 @@ pub struct SessionWiring {
     pub skill_user_dir: Option<PathBuf>,
     pub skill_home: Option<PathBuf>,
     pub skill_config_dir: Option<PathBuf>,
+    /// Catalog consulted when a stored route is restored. Empty in tests.
+    pub routes: Vec<RouteSnapshot>,
+    pub default_thinking_level: ThinkingLevel,
+    /// Process-start route. Resume builds the sampler from this snapshot.
+    pub startup_route: Option<RouteSnapshot>,
+    /// Slot `/model` updates. `/new` and `/clear` read it at call time.
+    pub live_route: Option<Arc<Mutex<RouteSnapshot>>>,
+    /// Snapshot used to build this session's sampler.
+    pub active_route: Option<RouteSnapshot>,
+    /// New files append `active_route`. Resume never does.
+    pub persist_new_route: bool,
 }
 
 impl SessionWiring {
@@ -48,7 +62,43 @@ impl SessionWiring {
             skill_user_dir: None,
             skill_home: None,
             skill_config_dir: None,
+            routes: Vec::new(),
+            default_thinking_level: ThinkingLevel::Medium,
+            startup_route: None,
+            live_route: None,
+            active_route: None,
+            persist_new_route: false,
         }
+    }
+
+    pub fn with_route_catalog(
+        mut self,
+        routes: Vec<RouteSnapshot>,
+        default_thinking_level: ThinkingLevel,
+    ) -> Self {
+        self.routes = routes;
+        self.default_thinking_level = default_thinking_level;
+        self
+    }
+
+    pub fn with_route_slots(
+        mut self,
+        startup: RouteSnapshot,
+        live: Arc<Mutex<RouteSnapshot>>,
+    ) -> Self {
+        self.startup_route = Some(startup);
+        self.live_route = Some(live);
+        self
+    }
+
+    pub fn with_active_route(mut self, route: RouteSnapshot) -> Self {
+        self.active_route = Some(route);
+        self
+    }
+
+    pub fn with_persisted_routes(mut self, persist: bool) -> Self {
+        self.persist_new_route = persist;
+        self
     }
 
     pub fn with_policy(mut self, policy: SessionPolicy) -> Self {
@@ -99,6 +149,16 @@ fn build_agent_and_bridge(cwd: PathBuf, definition: AgentDefinition) -> BuiltToo
     BuiltTools { agent, bridge }
 }
 
+struct SessionBoot {
+    state: RouteMemoryState,
+    routes: Vec<RouteSnapshot>,
+    default_thinking_level: ThinkingLevel,
+    startup_route: Option<RouteSnapshot>,
+    live_route: Option<Arc<Mutex<RouteSnapshot>>>,
+    sampling_blocked: bool,
+    notices: Vec<String>,
+}
+
 fn finish_session(
     cwd: PathBuf,
     built: BuiltTools,
@@ -107,6 +167,7 @@ fn finish_session(
     permission: Arc<dyn PermissionHandle>,
     wiring: SessionWiring,
     max_turns: Option<u32>,
+    boot: SessionBoot,
 ) -> SessionHandle {
     match built.agent.definition.permission_mode {
         PermissionMode::BypassPermissions => permission.set_bypass(true),
@@ -115,6 +176,9 @@ fn finish_session(
     }
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
     let (event_tx, event_rx) = session_event_channel();
+    for text in boot.notices {
+        let _ = event_tx.send(SessionEvent::Notice { text });
+    }
     let rewind = Arc::new(
         RewindState::new(chat.path()).with_writable_roots(wiring.policy.writable_roots.clone()),
     );
@@ -147,7 +211,7 @@ fn finish_session(
         bridge: built.bridge,
         permission,
         cwd,
-        provider_scope: wiring.provider_scope,
+        provider_scope: boot.state.provider_scope,
         policy: wiring.policy,
         events: event_tx,
         max_turns,
@@ -156,6 +220,17 @@ fn finish_session(
         extensions,
         cmd_tx: mpsc::unbounded_channel().0,
         inject_pause: TurnCtx::idle_inject_pause(),
+        accepts_images: boot.state.accepts_images,
+        routes: boot.routes,
+        default_thinking_level: boot.default_thinking_level,
+        route_name: boot.state.route_name,
+        reasoning: boot.state.reasoning,
+        thinking_level: Arc::new(Mutex::new(boot.state.thinking)),
+        thinking_map: boot.state.thinking_map,
+        sampling_blocked: boot.sampling_blocked,
+        startup_route: boot.startup_route,
+        live_route: boot.live_route,
+        rewind_test_hold: TurnCtx::idle_rewind_hold(),
     };
     session::spawn(built.agent, turn_ctx, event_rx)
 }
@@ -190,9 +265,16 @@ impl AgentHost {
         max_turns: Option<u32>,
         mut wiring: SessionWiring,
     ) -> Result<SessionHandle, HostError> {
+        let auto_compact = sampler.auto_compact_threshold_percent;
+        let sampler = match &wiring.active_route {
+            Some(active) => sampler_config_from_route(active, auto_compact)
+                .map_err(|err| HostError::Resume(err))?,
+            None => sampler,
+        };
         wiring.provider_scope = sampler.provider_scope.clone();
         let cwd = tokio::fs::canonicalize(cwd).await?;
         let built = build_agent_and_bridge(cwd.clone(), definition);
+        let resuming = resume_path.is_some();
         let chat = match resume_path {
             Some(path) => ChatStateHandle::load_with_environment(
                 path,
@@ -216,9 +298,37 @@ impl AgentHost {
                 .await?
             }
         };
+        if !resuming {
+            write_new_session_route(&chat, &wiring).await?;
+        }
         let sampler = SamplerHandle::spawn(sampler);
+        let mut boot = session_boot(&sampler, &wiring);
+        if resuming {
+            let items = chat.items().await?;
+            let recorded = last_route(&items);
+            let bind = bind_recorded_route(
+                &sampler,
+                &wiring.routes,
+                wiring.startup_route.as_ref(),
+                recorded.as_ref(),
+                wiring.default_thinking_level,
+                boot.state.clone(),
+            );
+            boot.state = bind.state;
+            boot.sampling_blocked = bind.sampling_blocked;
+            boot.notices = bind.notices;
+            if !bind.sampling_blocked {
+                publish_in_effect(
+                    &wiring.live_route,
+                    &wiring.routes,
+                    wiring.startup_route.as_ref(),
+                    &boot.state,
+                    in_effect_endpoint(&sampler, boot.state.accepts_images),
+                );
+            }
+        }
         Ok(finish_session(
-            cwd, built, sampler, chat, permission, wiring, max_turns,
+            cwd, built, sampler, chat, permission, wiring, max_turns, boot,
         ))
     }
 
@@ -245,8 +355,64 @@ impl AgentHost {
         max_turns: Option<u32>,
     ) -> SessionHandle {
         let built = build_agent_and_bridge(cwd.clone(), definition);
-        finish_session(cwd, built, sampler, chat, permission, wiring, max_turns)
+        let boot = session_boot(&sampler, &wiring);
+        finish_session(
+            cwd, built, sampler, chat, permission, wiring, max_turns, boot,
+        )
     }
+}
+
+fn session_boot(sampler: &SamplerHandle, wiring: &SessionWiring) -> SessionBoot {
+    let state = match &wiring.active_route {
+        Some(route) => memory_from_parts(
+            route.route_name.clone(),
+            wiring.provider_scope.clone(),
+            route.endpoint.accepts_images,
+            route.reasoning,
+            thinking_for_snapshot(route, wiring.default_thinking_level),
+            route.thinking_map.clone(),
+        ),
+        None => memory_from_parts(
+            String::new(),
+            wiring.provider_scope.clone(),
+            sampler.accepts_images(),
+            false,
+            None,
+            BTreeMap::new(),
+        ),
+    };
+    SessionBoot {
+        state,
+        routes: wiring.routes.clone(),
+        default_thinking_level: wiring.default_thinking_level,
+        startup_route: wiring.startup_route.clone(),
+        live_route: wiring.live_route.clone(),
+        sampling_blocked: false,
+        notices: Vec::new(),
+    }
+}
+
+async fn write_new_session_route(
+    chat: &ChatStateHandle,
+    wiring: &SessionWiring,
+) -> Result<(), HostError> {
+    if !wiring.persist_new_route {
+        return Ok(());
+    }
+    let Some(active) = &wiring.active_route else {
+        return Ok(());
+    };
+    if active.route_name.is_empty() || active.model_id.is_empty() {
+        return Ok(());
+    }
+    let thinking = thinking_for_snapshot(active, wiring.default_thinking_level);
+    chat.append_route(RouteItem {
+        provider: active.route_name.clone(),
+        model: active.model_id.clone(),
+        thinking,
+    })
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -275,6 +441,8 @@ mod tests {
             models_url: None,
             models_inherit_request_config: false,
             include_stream_options: true,
+            accepts_images: true,
+            generation: 0,
             provider_scope,
         }
     }

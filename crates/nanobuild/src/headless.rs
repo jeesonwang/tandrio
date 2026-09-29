@@ -26,6 +26,7 @@ pub async fn run_headless(
 
     let mut outcome = None;
     let mut latest_todo_generation = 0u64;
+    let mut images_omitted_noted = false;
     let mut saw_turn_end = false;
     let mut cancel_ack = None::<oneshot::Receiver<Vec<RestoredQueueItem>>>;
     let mut sent_cancel = false;
@@ -56,8 +57,13 @@ pub async fn run_headless(
             }
             event = events.recv(), if !saw_turn_end => match event {
                 Some(event) => {
-                    if write_headless_event(stderr, &event, &mut latest_todo_generation)
-                        .unwrap_or(false)
+                    if write_headless_event(
+                        stderr,
+                        &event,
+                        &mut latest_todo_generation,
+                        &mut images_omitted_noted,
+                    )
+                    .unwrap_or(false)
                     {
                         saw_turn_end = true;
                     }
@@ -104,6 +110,7 @@ fn write_headless_event(
     stderr: &mut impl Write,
     event: &SessionEvent,
     latest_todo_generation: &mut u64,
+    images_omitted_noted: &mut bool,
 ) -> io::Result<bool> {
     match event {
         SessionEvent::ToolStarted { name, summary, .. } => {
@@ -136,6 +143,15 @@ fn write_headless_event(
         }
         SessionEvent::Notice { text } => {
             writeln!(stderr, "{text}")?;
+        }
+        SessionEvent::PromptStarted { .. } => {
+            *images_omitted_noted = false;
+        }
+        SessionEvent::ImagesOmitted => {
+            if !*images_omitted_noted {
+                *images_omitted_noted = true;
+                writeln!(stderr, "images omitted for this model")?;
+            }
         }
         SessionEvent::TurnEnded { .. } => return Ok(true),
         _ => {}
@@ -180,6 +196,7 @@ mod tests {
     fn todo_write_headless_prints_prompt_and_failure_body() {
         let mut out = Vec::new();
         let mut generation = 0;
+        let mut noted = false;
         write_headless_event(
             &mut out,
             &SessionEvent::ToolStarted {
@@ -189,6 +206,7 @@ mod tests {
                 display: None,
             },
             &mut generation,
+            &mut noted,
         )
         .unwrap();
         write_headless_event(
@@ -199,6 +217,7 @@ mod tests {
                 generation: 1,
             },
             &mut generation,
+            &mut noted,
         )
         .unwrap();
         write_headless_event(
@@ -214,6 +233,7 @@ mod tests {
                 display: None,
             },
             &mut generation,
+            &mut noted,
         )
         .unwrap();
         assert_eq!(
@@ -238,6 +258,7 @@ mod tests {
                 display: None,
             },
             &mut failed_generation,
+            &mut noted,
         )
         .unwrap();
         let text = String::from_utf8(failed).unwrap();
@@ -249,6 +270,7 @@ mod tests {
     fn headless_skips_an_older_todo_snapshot() {
         let mut out = Vec::new();
         let mut generation = 0;
+        let mut noted = false;
         write_headless_event(
             &mut out,
             &SessionEvent::TodosUpdated {
@@ -257,6 +279,7 @@ mod tests {
                 generation: 2,
             },
             &mut generation,
+            &mut noted,
         )
         .unwrap();
         write_headless_event(
@@ -267,6 +290,7 @@ mod tests {
                 generation: 1,
             },
             &mut generation,
+            &mut noted,
         )
         .unwrap();
         let text = String::from_utf8(out).unwrap();

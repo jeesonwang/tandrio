@@ -25,6 +25,9 @@ pub enum SlashCommand {
     Model {
         id: Option<String>,
     },
+    Effort {
+        level: Option<String>,
+    },
     Rename {
         title: Option<String>,
         reset: bool,
@@ -110,7 +113,17 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 },
                 _ => SlashCommand::InvalidUsage {
                     command: "/model",
-                    usage: "/model [id]",
+                    usage: MODEL_USAGE,
+                },
+            },
+            "/effort" => match (parts.next(), parts.next()) {
+                (None, _) => SlashCommand::Effort { level: None },
+                (Some(level), None) => SlashCommand::Effort {
+                    level: Some(level.to_string()),
+                },
+                _ => SlashCommand::InvalidUsage {
+                    command: "/effort",
+                    usage: EFFORT_USAGE,
                 },
             },
             "/rename" => parse_rename_command(line),
@@ -139,6 +152,8 @@ pub fn parse_input(line: &str) -> ParsedInput {
 const MCP_USAGE: &str = "/mcps [reconnect <server>]";
 const SKILLS_USAGE: &str = "/skills [reload | <name> [args]]";
 pub(crate) const RENAME_USAGE: &str = "/rename [title | --reset]";
+pub(crate) const MODEL_USAGE: &str = "/model [provider/id]";
+pub(crate) const EFFORT_USAGE: &str = "/effort [level]";
 pub(crate) const SKILL_GONE: &str = "unknown command: /skill; use /skills <name> [args] or /<name>";
 
 pub const BUILTIN_SLASH_NAMES: &[&str] = &[
@@ -159,6 +174,7 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "copy",
     "status",
     "model",
+    "effort",
     "rename",
     "queue",
     "steer",
@@ -335,6 +351,7 @@ mod tests {
                 "copy",
                 "status",
                 "model",
+                "effort",
                 "rename",
                 "queue",
                 "steer",
@@ -473,7 +490,7 @@ mod tests {
             parse_input("/model grok-3 extra"),
             ParsedInput::Slash(SlashCommand::InvalidUsage {
                 command: "/model",
-                usage: "/model [id]"
+                usage: "/model [provider/id]"
             })
         ));
     }
@@ -588,5 +605,32 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_effort_high_is_slash_variant() {
+        assert!(matches!(
+            parse_input("/effort"),
+            ParsedInput::Slash(SlashCommand::Effort { level: None })
+        ));
+        assert!(matches!(
+            parse_input("/effort high"),
+            ParsedInput::Slash(SlashCommand::Effort { level: Some(ref level) }) if level == "high"
+        ));
+        assert!(matches!(
+            parse_input("/effort HIGH"),
+            ParsedInput::Slash(SlashCommand::Effort { level: Some(ref level) }) if level == "HIGH"
+        ));
+    }
+
+    #[test]
+    fn parse_effort_extra_token_is_invalid_usage() {
+        assert!(matches!(
+            parse_input("/effort high extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/effort",
+                usage: "/effort [level]",
+            })
+        ));
     }
 }

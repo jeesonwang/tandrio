@@ -13,6 +13,7 @@ impl TuiView {
             && self.overlays.copy.is_none()
             && self.overlays.status.is_none()
             && self.overlays.model.is_none()
+            && self.overlays.effort.is_none()
             && self.overlays.rename.is_none()
             && !self.overlays.queue_focused()
             && self.input.overlay_open()

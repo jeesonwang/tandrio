@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
-use protocol::{ConversationItem, ConversationRequest, ProviderScope, TokenUsage, ToolSpec};
+use protocol::{
+    ConversationItem, ConversationRequest, ProviderScope, RouteItem, TokenUsage, ToolSpec,
+};
 use tokio::sync::oneshot;
 
 use crate::usage::TokenLedger;
@@ -22,6 +24,10 @@ pub struct RewindPrepareInfo {
 pub(crate) enum ChatCommand {
     Push {
         item: ConversationItem,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
+    AppendRoute {
+        item: RouteItem,
         reply: oneshot::Sender<ChatResult<()>>,
     },
     PushBatch {
@@ -49,6 +55,9 @@ pub(crate) enum ChatCommand {
     },
     Replace {
         items: Vec<ConversationItem>,
+        /// Compact installs the last route still on the actor, including ones
+        /// appended while the summary was running.
+        keep_last_route: bool,
         reply: oneshot::Sender<ChatResult<()>>,
     },
     RecordUsage {

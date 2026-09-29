@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use protocol::{
-    AssistantItem, ConversationItem, ProviderScope, TokenUsage, ToolResultItem, ToolSpec,
+    AssistantItem, ConversationItem, ProviderScope, RouteItem, TokenUsage, ToolResultItem, ToolSpec,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
@@ -104,7 +104,7 @@ impl ChatStateHandle {
         environment: Option<String>,
     ) -> ChatResult<Self> {
         let mut file = persist::open_private_create(&path).await?;
-        persist::write_header(&mut file).await?;
+        persist::write_header(&mut file, persist::ROUTE_FREE_SCHEMA_VERSION).await?;
         let system = ConversationItem::system(initial_system);
         persist::write_item(&mut file, &system).await?;
         let mut items = vec![system];
@@ -115,7 +115,9 @@ impl ChatStateHandle {
         let persistence = actor::ChatPersistence::File {
             path: path.clone(),
             writer: file,
-            format: persist::PersistenceFormat::SchemaV2,
+            format: persist::PersistenceFormat::from_schema_version(
+                persist::ROUTE_FREE_SCHEMA_VERSION,
+            ),
         };
         Ok(Self::start(
             path.clone(),
@@ -147,7 +149,9 @@ impl ChatStateHandle {
         let (file, format) = if system_changed || env_changed || repaired > 0 {
             (
                 persist::rewrite_jsonl(&path, &items).await?,
-                persist::PersistenceFormat::SchemaV2,
+                persist::PersistenceFormat::from_schema_version(persist::jsonl_header_for_items(
+                    &items,
+                )),
             )
         } else {
             (
@@ -233,6 +237,16 @@ impl ChatStateHandle {
         self.push(item).await
     }
 
+    /// Append one route through the open writer. v1/v2 files are rewritten to header 3
+    /// and reopened so later appends do not keep the pre-rename inode.
+    pub async fn append_route(&self, item: RouteItem) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::AppendRoute { item, reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn push_items_batch(&self, items: Vec<ConversationItem>) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -312,9 +326,30 @@ impl ChatStateHandle {
     }
 
     pub async fn replace_items(&self, items: Vec<ConversationItem>) -> ChatResult<()> {
+        self.replace_items_inner(items, false).await
+    }
+
+    /// Replace the transcript, then append the last route that is already stored.
+    /// Compaction uses this so an `/effort` during the summary is not dropped.
+    pub async fn replace_items_keeping_last_route(
+        &self,
+        items: Vec<ConversationItem>,
+    ) -> ChatResult<()> {
+        self.replace_items_inner(items, true).await
+    }
+
+    async fn replace_items_inner(
+        &self,
+        items: Vec<ConversationItem>,
+        keep_last_route: bool,
+    ) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(ChatCommand::Replace { items, reply })
+            .send(ChatCommand::Replace {
+                items,
+                keep_last_route,
+                reply,
+            })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
@@ -455,10 +490,10 @@ fn load_validated_ledger(path: &Path, items: &[ConversationItem]) -> (TokenLedge
             (TokenLedger::default(), 1)
         }
         Ok(Some(meta)) => {
-            if meta.schema_version != persist::SCHEMA_VERSION {
+            if meta.schema_version != persist::META_SCHEMA_VERSION {
                 tracing::warn!(
                     schema_version = meta.schema_version,
-                    expected = persist::SCHEMA_VERSION,
+                    expected = persist::META_SCHEMA_VERSION,
                     "unsupported session meta schema; recomputing usage"
                 );
                 return (TokenLedger::default(), 1);
@@ -919,7 +954,7 @@ mod tests {
         let mut usage = TokenLedger::default();
         usage.authoritative_total = Some(1_000);
         let mut future = SessionMeta::new(0, 1, usage);
-        future.schema_version = persist::SCHEMA_VERSION + 1;
+        future.schema_version = persist::META_SCHEMA_VERSION + 1;
         usage::write_meta_atomic(&meta_path, &future).unwrap();
         let loaded = ChatStateHandle::load(path.clone(), "sys".into())
             .await

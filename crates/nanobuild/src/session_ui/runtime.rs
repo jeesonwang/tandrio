@@ -1,15 +1,25 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU8;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mcp::McpServerInfo;
-use shell::{RestoredQueueItem, RewindReport, SessionHandle, TurnKey};
+use protocol::ThinkingLevel;
+use sampler::SamplerConfig;
+use shell::{
+    route_snapshot_from_sampler, RestoredQueueItem, RewindReport, RouteSnapshot, SessionHandle,
+    SessionWiring, TurnKey,
+};
 use skills::SkillInfo;
 use tokio::sync::oneshot;
 
-use crate::config::{FollowUpBehavior, ModelCatalogLoad, RunEditCards, ThemePreference};
+use crate::config::{
+    catalog_is_implicit_only, FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog,
+    RunEditCards, ThemePreference,
+};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
+use crate::settings_menu::StartupWrite;
+use crate::tui::model_footer_label;
 use crate::ui::PromptQueueView;
 
 use super::restore::RestoreCapture;
@@ -24,7 +34,15 @@ pub(crate) struct CancelWait {
 }
 
 pub(crate) struct StatusSnapshot {
+    /// Footer and `/status` model label.
     pub(crate) model: String,
+    pub(crate) route_name: String,
+    pub(crate) model_id: String,
+    pub(crate) reasoning: bool,
+    pub(crate) thinking: Option<ThinkingLevel>,
+    pub(crate) thinking_map: BTreeMap<ThinkingLevel, String>,
+    pub(crate) accepts_images: bool,
+    pub(crate) max_completion_tokens: u32,
     pub(crate) used_tokens: Option<u64>,
     pub(crate) context_window: u64,
     pub(crate) auto_compact_threshold_percent: u8,
@@ -37,6 +55,118 @@ pub(crate) enum AfterCancel {
     None,
     Exit(i32),
     Delete,
+}
+
+/// Route list and default thinking shared with the session factory.
+#[derive(Clone)]
+struct SharedRouteCatalog {
+    inner: Arc<Mutex<SharedRouteCatalogInner>>,
+}
+
+struct SharedRouteCatalogInner {
+    routes: Vec<RouteSnapshot>,
+    default_thinking_level: ThinkingLevel,
+}
+
+/// Process startup route, plus the live route `/new` and `/clear` read at call time.
+#[derive(Clone)]
+pub(crate) struct RouteMemory {
+    pub startup: RouteSnapshot,
+    pub live: Arc<Mutex<RouteSnapshot>>,
+    catalog: SharedRouteCatalog,
+    /// Startup `--api` / `--base-url` / env overrides reapplied on `/model` reload.
+    pub endpoint_inputs: ProcessEndpointInputs,
+}
+
+impl RouteMemory {
+    pub(crate) fn from_wiring(wiring: &SessionWiring, sampler: &SamplerConfig) -> Self {
+        let catalog = SharedRouteCatalog {
+            inner: Arc::new(Mutex::new(SharedRouteCatalogInner {
+                routes: wiring.routes.clone(),
+                default_thinking_level: wiring.default_thinking_level,
+            })),
+        };
+        if let Some(startup) = wiring.startup_route.clone() {
+            if let Some(live) = wiring.live_route.clone() {
+                return Self {
+                    startup,
+                    live,
+                    catalog,
+                    endpoint_inputs: ProcessEndpointInputs::default(),
+                };
+            }
+        }
+        let startup = match wiring.startup_route.clone() {
+            Some(startup) => startup,
+            None => route_snapshot_from_sampler(sampler),
+        };
+        let live = match wiring.live_route.clone() {
+            Some(live) => live,
+            None => Arc::new(Mutex::new(startup.clone())),
+        };
+        Self {
+            startup,
+            live,
+            catalog,
+            endpoint_inputs: ProcessEndpointInputs::default(),
+        }
+    }
+
+    pub(crate) fn routes(&self) -> Vec<RouteSnapshot> {
+        self.catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .routes
+            .clone()
+    }
+
+    pub(crate) fn default_thinking_level(&self) -> ThinkingLevel {
+        self.catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .default_thinking_level
+    }
+
+    pub(crate) fn set_routes(
+        &self,
+        routes: Vec<RouteSnapshot>,
+        default_thinking_level: ThinkingLevel,
+    ) {
+        let mut guard = self
+            .catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.routes = routes;
+        guard.default_thinking_level = default_thinking_level;
+    }
+
+    /// Fill missing slots on `wiring` from `sampler` without replacing a slot already set.
+    pub(crate) fn install(wiring: &mut SessionWiring, sampler: &SamplerConfig) -> Self {
+        let memory = Self::from_wiring(wiring, sampler);
+        if wiring.startup_route.is_none() {
+            wiring.startup_route = Some(memory.startup.clone());
+        }
+        if wiring.live_route.is_none() {
+            wiring.live_route = Some(memory.live.clone());
+        }
+        if wiring.active_route.is_none() {
+            wiring.active_route = Some(memory.for_call(false));
+        }
+        memory
+    }
+
+    pub(crate) fn for_call(&self, resume: bool) -> RouteSnapshot {
+        if resume {
+            return self.startup.clone();
+        }
+        self.live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 pub(crate) struct SessionRuntime {
@@ -63,13 +193,51 @@ pub(crate) struct SessionRuntime {
     pub pending_line: Option<String>,
     pub replace_phase: Option<SessionReplacePhase>,
     pub status: StatusSnapshot,
-    pub catalog: ModelCatalogLoad,
+    pub catalog: ProviderCatalog,
     pub follow_up: FollowUpBehavior,
     pub running_key: Option<TurnKey>,
     pub echoed: HashSet<String>,
     pub startup_model: String,
     pub startup_choices: Vec<String>,
+    pub startup_writes: Vec<StartupWrite>,
+    pub images_omitted_noted: bool,
     pub theme: ThemePreference,
     pub run_edit: RunEditCards,
     pub live_auto_compact_threshold: Arc<AtomicU8>,
+    pub route_memory: RouteMemory,
+}
+
+impl SessionRuntime {
+    pub(crate) fn sync_status_from_live(&mut self) {
+        let live = self
+            .route_memory
+            .live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if live.model_id.is_empty() {
+            return;
+        }
+        let unnamed = live.route_name.is_empty();
+        self.status.route_name = if unnamed {
+            "default".to_string()
+        } else {
+            live.route_name.clone()
+        };
+        self.status.model_id = live.model_id.clone();
+        let implicit = catalog_is_implicit_only(&self.catalog) || unnamed;
+        self.status.model =
+            model_footer_label(&self.status.route_name, &self.status.model_id, implicit);
+        self.status.reasoning = live.reasoning;
+        self.status.thinking = live.startup_thinking;
+        self.status.thinking_map = live.thinking_map;
+        self.status.accepts_images = live.endpoint.accepts_images;
+        self.status.max_completion_tokens = live.endpoint.max_completion_tokens;
+        if live.endpoint.context_window > 0 {
+            self.status.context_window = live.endpoint.context_window;
+        }
+        if !live.endpoint.base_url.is_empty() {
+            self.status.base_url = live.endpoint.base_url;
+        }
+    }
 }

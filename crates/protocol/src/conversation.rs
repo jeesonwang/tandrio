@@ -26,6 +26,7 @@ pub enum ConversationItem {
     Reasoning(ReasoningItem),
     BackendToolCall(BackendToolCallItem),
     SessionMeta(SessionMetaItem),
+    Route(RouteItem),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -261,6 +262,15 @@ pub struct SessionMetaItem {
     pub manual: bool,
 }
 
+/// Session route. Not a model message and not a user turn.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteItem {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<crate::thinking::ThinkingLevel>,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum UsageCompleteness {
@@ -307,6 +317,18 @@ pub enum ToolChoice {
     None,
 }
 
+/// Caller-resolved wire value. Encoders write it and do not choose a level.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ReasoningRequest {
+    #[default]
+    Omit,
+    Effort(String),
+    MessagesAdaptive {
+        effort: String,
+    },
+    MessagesDisabled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationRequest {
     pub items: Vec<ConversationItem>,
@@ -322,6 +344,9 @@ pub struct ConversationRequest {
     /// Directory of on-disk image bytes for this session. Not part of the provider body.
     #[serde(default, skip_serializing, skip_deserializing)]
     pub image_root: Option<PathBuf>,
+    /// Caller-resolved wire value. Not part of persisted JSONL.
+    #[serde(default, skip_serializing)]
+    pub reasoning: ReasoningRequest,
 }
 
 impl ConversationRequest {
@@ -342,12 +367,18 @@ impl ConversationRequest {
             prompt_cache_key: None,
             tool_choice: ToolChoice::Auto,
             image_root: None,
+            reasoning: ReasoningRequest::Omit,
         }
     }
 
     pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
         let key = key.into();
         self.prompt_cache_key = (!key.is_empty()).then_some(key);
+        self
+    }
+
+    pub fn with_reasoning(mut self, reasoning: ReasoningRequest) -> Self {
+        self.reasoning = reasoning;
         self
     }
 }
@@ -653,6 +684,62 @@ pub fn apply_environment_context(items: &mut Vec<ConversationItem>, environment:
     } else {
         items.insert(insert_at, ConversationItem::user(environment));
         true
+    }
+}
+
+const USER_IMAGE_OMITTED: &str = "(image omitted: model does not support images)";
+const TOOL_IMAGE_OMITTED: &str = "(tool image omitted: model does not support images)";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageFilter {
+    pub items: Vec<ConversationItem>,
+    pub omitted: bool,
+}
+
+/// Capability snapshot for one model request. Does not mutate `items` or write JSONL.
+pub fn filter_images_for_model(items: &[ConversationItem], accepts_images: bool) -> ImageFilter {
+    if accepts_images {
+        return ImageFilter {
+            items: items.to_vec(),
+            omitted: false,
+        };
+    }
+    let mut omitted = false;
+    let mut filtered = Vec::with_capacity(items.len());
+    for item in items {
+        filtered.push(omit_unsupported_images(item, &mut omitted));
+    }
+    ImageFilter {
+        items: filtered,
+        omitted,
+    }
+}
+
+fn omit_unsupported_images(item: &ConversationItem, omitted: &mut bool) -> ConversationItem {
+    match item {
+        ConversationItem::User(user) if !user.images.is_empty() => {
+            *omitted = true;
+            let mut user = user.clone();
+            user.content = append_omission_line(&user.content, USER_IMAGE_OMITTED);
+            user.images.clear();
+            ConversationItem::User(user)
+        }
+        ConversationItem::ToolResult(result) if !result.images.is_empty() => {
+            *omitted = true;
+            let mut result = result.clone();
+            result.content = append_omission_line(&result.content, TOOL_IMAGE_OMITTED);
+            result.images.clear();
+            ConversationItem::ToolResult(result)
+        }
+        other => other.clone(),
+    }
+}
+
+fn append_omission_line(content: &str, line: &str) -> String {
+    if content.is_empty() {
+        line.to_string()
+    } else {
+        format!("{content}\n{line}")
     }
 }
 
@@ -1104,5 +1191,17 @@ mod tests {
         let req = ConversationRequest::new(provider_scope.clone(), vec![], vec![]);
         assert_eq!(req.model, provider_scope.model);
         assert_eq!(req.provider_scope, provider_scope);
+    }
+
+    #[test]
+    fn conversation_request_reasoning_defaults_and_is_not_serialized() {
+        let line = r#"{"items":[],"tools":[],"model":"m","provider_scope":{"backend":"messages","provider_id":"anthropic","model":"m"}}"#;
+        let req: ConversationRequest = serde_json::from_str(line).unwrap();
+        assert_eq!(req.reasoning, ReasoningRequest::Omit);
+
+        let encoded =
+            serde_json::to_value(req.with_reasoning(ReasoningRequest::Effort("low".into())))
+                .unwrap();
+        assert!(encoded.get("reasoning").is_none());
     }
 }

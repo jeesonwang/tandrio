@@ -20,7 +20,7 @@ pub use config::{
     DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
 };
 pub use events::{SamplingError, SamplingEvent};
-pub use handle::SamplerHandle;
+pub use handle::{EndpointUpdate, SamplerHandle};
 pub use stream::chat_completions::ChatCompletionsAccumulator;
 pub use stream::messages::MessagesAccumulator;
 pub use stream::responses::ResponsesAccumulator;

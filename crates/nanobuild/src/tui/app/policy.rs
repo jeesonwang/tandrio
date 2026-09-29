@@ -13,6 +13,7 @@ impl TuiView {
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
             || self.overlays.model.is_some()
+            || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()
     }
 
@@ -101,7 +102,7 @@ impl TuiView {
             Some("↑/↓ · Enter copy · Esc close")
         } else if self.overlays.status.is_some() {
             Some("↑/↓ · Enter copy value · Esc")
-        } else if self.overlays.model.is_some() {
+        } else if self.overlays.model.is_some() || self.overlays.effort.is_some() {
             Some("↑/↓ · Enter select · Esc close")
         } else if self.overlays.rename.is_some() {
             Some("Enter save · Esc close")

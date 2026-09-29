@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::cli::resolve_resume_path;
-use crate::config::{FollowUpBehavior, ModelCatalogLoad, RunEditCards, ThemePreference};
+use crate::config::{FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference};
 use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
@@ -65,6 +65,8 @@ fn test_sampler_config() -> SamplerConfig {
         models_url: None,
         models_inherit_request_config: false,
         include_stream_options: true,
+        accepts_images: true,
+        generation: 0,
         provider_scope: derive_provider_scope(
             ApiBackend::ChatCompletions,
             None,
@@ -413,23 +415,39 @@ fn test_runtime() -> SessionRuntime {
         replace_phase: None,
         status: StatusSnapshot {
             model: "grok-4".into(),
+            route_name: "default".into(),
+            model_id: "grok-4".into(),
+            reasoning: false,
+            thinking: None,
+            thinking_map: std::collections::BTreeMap::new(),
+            accepts_images: true,
+            max_completion_tokens: 8_192,
             used_tokens: None,
             context_window: 256_000,
             auto_compact_threshold_percent: 85,
             base_url: "https://example.invalid/v1".into(),
         },
-        catalog: ModelCatalogLoad {
-            entries: Vec::new(),
+        catalog: ProviderCatalog {
+            providers: Vec::new(),
             warnings: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            implicit_context_window: None,
+            implicit_max_completion_tokens: None,
         },
         follow_up: FollowUpBehavior::Queue,
         running_key: None,
         echoed: HashSet::new(),
         startup_model: "grok-4".into(),
         startup_choices: vec!["grok-4".into()],
+        startup_writes: Vec::new(),
+        images_omitted_noted: false,
         theme: ThemePreference::Oscura,
         run_edit: RunEditCards::Expanded,
         live_auto_compact_threshold: Arc::new(AtomicU8::new(85)),
+        route_memory: crate::session_ui::RouteMemory::from_wiring(
+            &test_wiring(),
+            &test_sampler_config(),
+        ),
     }
 }
 
@@ -545,7 +563,9 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -563,6 +583,9 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -651,7 +674,9 @@ fn spawn_latched_handle_at(
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -669,6 +694,9 @@ fn spawn_latched_handle_at(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -871,7 +899,7 @@ fn parse_slash_commands() {
         parse_input("/model grok-3 extra"),
         ParsedInput::Slash(SlashCommand::InvalidUsage {
             command: "/model",
-            usage: "/model [id]"
+            usage: "/model [provider/id]"
         })
     ));
     assert!(matches!(
@@ -2731,6 +2759,9 @@ async fn session_ui_options_threads_initial_follow_up_behavior() {
         follow_up_behavior: FollowUpBehavior::Steer,
         theme: ThemePreference::Oscura,
         run_edit_cards: RunEditCards::Expanded,
+        provider_catalog: None,
+        endpoint_override_notice: None,
+        endpoint_inputs: crate::config::ProcessEndpointInputs::default(),
     };
     assert_eq!(options.follow_up_behavior, FollowUpBehavior::Steer);
 
@@ -4074,6 +4105,40 @@ async fn new_on_empty_session_does_not_create_another_file() {
 }
 
 #[tokio::test]
+async fn session_exit_deletes_system_and_route_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = chat::create_session_file(dir.path()).unwrap();
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.append_route(protocol::RouteItem {
+        provider: "openai".into(),
+        model: "gpt-5".into(),
+        thinking: None,
+    })
+    .await
+    .unwrap();
+    drop(chat);
+
+    let handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(path.clone()),
+        None,
+        test_wiring(),
+    )
+    .await
+    .unwrap();
+    handle_exit(&handle, false).await;
+    assert!(
+        !path.exists(),
+        "system plus one route is still an unused session"
+    );
+}
+
+#[tokio::test]
 async fn exit_without_user_turn_deletes_session() {
     let dir = tempfile::tempdir().unwrap();
     let (_, path) = chat::create_session_file(dir.path()).unwrap();
@@ -4214,7 +4279,9 @@ fn spawn_latched_compact_handle(
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -4232,6 +4299,9 @@ fn spawn_latched_compact_handle(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -4509,7 +4579,9 @@ fn spawn_latched_rewind_handle_at(
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -4527,6 +4599,9 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -5294,7 +5369,9 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -5312,6 +5389,9 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -5380,7 +5460,9 @@ fn spawn_latched_counted_handle(
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -5398,6 +5480,9 @@ fn spawn_latched_counted_handle(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -5463,7 +5548,9 @@ fn spawn_gated_delete_handle(
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -5481,6 +5568,9 @@ fn spawn_gated_delete_handle(
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -5534,7 +5624,9 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -5552,6 +5644,9 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -5609,7 +5704,9 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -5627,6 +5724,9 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -5992,7 +6092,9 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -6010,6 +6112,9 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -6161,7 +6266,9 @@ fn spawn_hanging_reconnect_handle() -> (
                     held = Some(respond_to);
                 }
                 SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -6179,6 +6286,9 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -6535,7 +6645,9 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 | SessionCommand::Reload { respond_to, .. }
                 | SessionCommand::SkillsReload { respond_to, .. }
                 | SessionCommand::SetSkillEnabled { respond_to, .. }
-                | SessionCommand::SetModel { respond_to, .. } => {
+                | SessionCommand::SetModel { respond_to, .. }
+                | SessionCommand::SetRoute { respond_to, .. }
+                | SessionCommand::SetEffort { respond_to, .. } => {
                     let _ = respond_to.send(Err("busy".into()));
                 }
                 SessionCommand::QueueRemove { .. }
@@ -6553,6 +6665,9 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = respond_to.send(None);
                 }
                 SessionCommand::SetAutoCompactThreshold { .. } => {}
+                SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                    let _ = respond_to.send(());
+                }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
@@ -7001,6 +7116,55 @@ async fn skill_command_prints_migration_hint() {
 }
 
 #[test]
+fn settings_process_catalog_includes_override_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"
+[[providers]]
+id = "xai"
+base_url = "https://named.example/v1"
+api_key = "named-key"
+
+[[providers.models]]
+id = "grok-4"
+"#,
+    )
+    .unwrap();
+    let mut rt = runtime_at(path.as_path());
+    rt.route_memory.endpoint_inputs.base_url = Some("https://override.example/v1".into());
+    rt.route_memory.endpoint_inputs.env_api_key = Some("snapshot-key".into());
+    rt.status.model = "session-model".into();
+    let mut view = RecordingView::new();
+    show_settings(&mut rt, &mut view);
+    assert!(rt.startup_choices.iter().any(|id| id == "default/grok-4"));
+    assert!(rt.startup_choices.iter().any(|id| id == "xai/grok-4"));
+    assert_eq!(rt.startup_model, "grok-4");
+    assert_eq!(rt.status.model, "session-model");
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("override"));
+}
+
+#[test]
+fn settings_process_catalog_uses_startup_model_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "api_key = \"file-key\"\nmodel = \"grok-4\"\n").unwrap();
+    let mut rt = runtime_at(path.as_path());
+    rt.route_memory.endpoint_inputs.model = Some("grok-3".into());
+    rt.status.model = "session-model".into();
+    let mut view = RecordingView::new();
+    show_settings(&mut rt, &mut view);
+    assert_eq!(rt.startup_choices, vec!["grok-4", "grok-3"]);
+    assert_eq!(rt.startup_model, "grok-4");
+    assert_eq!(rt.status.model, "session-model");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "api_key = \"file-key\"\nmodel = \"grok-4\"\n"
+    );
+}
+
+#[test]
 fn settings_null_view_does_not_write() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -7057,6 +7221,32 @@ fn settings_follow_up_persists_and_updates_live_route() {
 }
 
 #[test]
+fn settings_implicit_only_startup_model_removes_provider_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "provider = \"xai\"\nmodel = \"grok-4\"\napi_key = \"test-key\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-3\"\n",
+    )
+    .unwrap();
+    let mut rt = runtime_at(path.as_path());
+    rt.status.model = "session-model".into();
+    let mut view = RecordingView::new();
+    show_settings(&mut rt, &mut view);
+    apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
+    assert_eq!(rt.status.model, "session-model");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("model = \"grok-3\""),
+        "cycle must write the next bare model: {text}"
+    );
+    assert!(
+        !text.contains("provider"),
+        "implicit-only startup model must remove provider: {text}"
+    );
+}
+
+#[test]
 fn settings_startup_model_writes_file_and_leaves_session_model() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -7083,7 +7273,7 @@ fn settings_startup_model_toasts_duplicate_id() {
     let path = dir.path().join("config.toml");
     std::fs::write(
         &path,
-        "model = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n",
+        "api_key = \"test-key\"\nmodel = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-4\"\n",
     )
     .unwrap();
     let mut rt = runtime_at(path.as_path());
@@ -7094,7 +7284,7 @@ fn settings_startup_model_toasts_duplicate_id() {
     assert!(
         texts
             .iter()
-            .any(|text| text == "duplicate model id: grok-4"),
+            .any(|text| text == "duplicate model id: default/grok-4"),
         "{texts:?}"
     );
 }
@@ -7138,9 +7328,12 @@ fn settings_write_failure_keeps_follow_up() {
 fn settings_catalog_error_inserts_new_model_so_cycle_advances() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    std::fs::write(&path, "model = \"custom\"\n\n[[models]]\nid = 1\n").unwrap();
+    std::fs::write(
+        &path,
+        "api_key = \"test-key\"\nmodel = \"custom\"\n\n[[models]]\nid = \"grok-4\"\n\n[[models]]\nid = \"grok-3\"\n\n[[models]]\nid = 1\n",
+    )
+    .unwrap();
     let mut rt = runtime_at(path.as_path());
-    rt.startup_choices = vec!["grok-4".into(), "grok-3".into()];
     let mut view = RecordingView::new();
     show_settings(&mut rt, &mut view);
     assert_eq!(rt.startup_model, "custom");

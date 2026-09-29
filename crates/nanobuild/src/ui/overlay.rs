@@ -20,6 +20,7 @@ pub enum OverlayKind {
     Copy,
     Status,
     Model,
+    Effort,
     Rename,
     Queue,
     Rewind,
@@ -56,6 +57,10 @@ pub enum OverlayOpen {
     Model {
         current: String,
         entries: Vec<ModelCatalogEntry>,
+    },
+    Effort {
+        current: String,
+        levels: Vec<String>,
     },
     Rename {
         initial: String,

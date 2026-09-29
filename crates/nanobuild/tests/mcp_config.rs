@@ -77,6 +77,8 @@ fn unused_sampler_config() -> SamplerConfig {
         models_url: None,
         models_inherit_request_config: false,
         include_stream_options: true,
+        accepts_images: true,
+        generation: 0,
         provider_scope: derive_provider_scope(
             ApiBackend::ChatCompletions,
             None,
@@ -406,6 +408,9 @@ async fn interactive_new_wires_mcp_and_spawns_fixture() {
             follow_up_behavior: FollowUpBehavior::Queue,
             theme: ThemePreference::Oscura,
             run_edit_cards: RunEditCards::Expanded,
+            provider_catalog: None,
+            endpoint_override_notice: None,
+            endpoint_inputs: nanobuild::ProcessEndpointInputs::default(),
         },
         Some(input_rx),
     ));
@@ -442,6 +447,9 @@ async fn interactive_resume_wires_mcp_and_spawns_fixture() {
             follow_up_behavior: FollowUpBehavior::Queue,
             theme: ThemePreference::Oscura,
             run_edit_cards: RunEditCards::Expanded,
+            provider_catalog: None,
+            endpoint_override_notice: None,
+            endpoint_inputs: nanobuild::ProcessEndpointInputs::default(),
         },
         Some(input_rx),
     ));

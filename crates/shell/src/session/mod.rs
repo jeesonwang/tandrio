@@ -7,6 +7,9 @@ mod handle;
 mod mentions;
 mod rewind_cmd;
 pub mod rewind_state;
+mod route_bind;
+#[cfg(test)]
+mod route_tests;
 mod spawn;
 mod stationarity;
 mod steer;
@@ -15,8 +18,8 @@ pub mod turn;
 
 pub use commands::{
     merge_pending_transition, ExtensionOperationKind, FollowUpRoute, PendingTurnTransition,
-    RestoredQueueItem, RewindReport, SessionCommand, SteerLease, SteerPayload, SteerResolveReason,
-    TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
+    RestoredQueueItem, RewindReport, RouteSnapshot, SessionCommand, SteerLease, SteerPayload,
+    SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
 };
 pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
 pub use compact_policy::CompactPolicy;
@@ -26,18 +29,26 @@ pub use events::{
 };
 pub use handle::{SessionHandle, SubmittedOperation, SubmittedSkill};
 pub use rewind_state::RewindState;
+pub(crate) use route_bind::{
+    bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
+    thinking_for_snapshot, RouteMemoryState,
+};
+pub use route_bind::{
+    clamp_retained_thinking, route_snapshot_from_sampler, sampler_config_from_route,
+};
 pub(crate) use spawn::spawn;
 pub use steer::{
     interjection_reminder, InjectTestPause, INTERJECTION_NOTE, UNFINISHED_TASKS_REMINDER,
 };
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use chat::ChatStateHandle;
 use mcp::{redact_status_error, McpRuntime, McpServerStatus};
-use protocol::ProviderScope;
+use protocol::{ProviderScope, ThinkingLevel};
 use sampler::{SamplerHandle, SamplingEvent};
 use skills::{
     discover, normalize_skill_name, DiscoveryRoots, SkillCatalog, SkillInfo, SkillsConfig,
@@ -49,6 +60,13 @@ use tools::{PermissionHandle, SessionPolicy, ToolBridge};
 
 pub type SharedSamplerEvents =
     Arc<tokio::sync::Mutex<tokio::sync::broadcast::Receiver<SamplingEvent>>>;
+
+/// Test gate observed at the start of a rewind, before the rewind transaction runs.
+#[derive(Clone)]
+pub struct RewindTestHold {
+    pub started: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
 
 #[derive(Clone)]
 pub struct TurnCtx {
@@ -84,6 +102,24 @@ pub struct TurnCtx {
     pub cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     /// Per-session inject pause for tests. Production stays `None`.
     pub inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
+    /// Whether the active model route accepts image input.
+    pub accepts_images: bool,
+    /// Catalog the session may switch to. Does not retarget the sampler by itself.
+    pub routes: Vec<RouteSnapshot>,
+    pub default_thinking_level: ThinkingLevel,
+    /// Config provider id of the live route. Empty until the first successful switch.
+    pub route_name: String,
+    pub reasoning: bool,
+    /// Shared so a turn already in flight sees `/effort` on its next sample.
+    pub thinking_level: Arc<Mutex<Option<ThinkingLevel>>>,
+    pub thinking_map: BTreeMap<ThinkingLevel, String>,
+    /// Sampler and the last route row disagree. `start_turn` must not sample.
+    pub sampling_blocked: bool,
+    /// Process-start route. Rewind falls back here. `None` in sessions that never installed one.
+    pub startup_route: Option<RouteSnapshot>,
+    /// Process-wide slot `/new` reads. Confirmed switches, resume, rewind, and `/effort` update it.
+    pub live_route: Option<Arc<Mutex<RouteSnapshot>>>,
+    pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
 }
 
 pub struct RunningTurn {
@@ -101,6 +137,14 @@ pub struct RunningTurn {
 
 impl TurnCtx {
     pub fn idle_inject_pause() -> Arc<Mutex<Option<InjectTestPause>>> {
+        Arc::new(Mutex::new(None))
+    }
+
+    pub fn idle_thinking_level() -> Arc<Mutex<Option<ThinkingLevel>>> {
+        Arc::new(Mutex::new(None))
+    }
+
+    pub fn idle_rewind_hold() -> Arc<Mutex<Option<RewindTestHold>>> {
         Arc::new(Mutex::new(None))
     }
 

@@ -220,6 +220,8 @@ mod tests {
             models_url: None,
             models_inherit_request_config: false,
             include_stream_options: true,
+            accepts_images: true,
+            generation: 0,
             provider_scope: crate::derive_provider_scope(
                 ApiBackend::ChatCompletions,
                 None,
@@ -611,7 +613,7 @@ mod tests {
         assert_eq!(config.context_window, 4_096);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn update_model_during_discovery_is_not_reverted_by_startup_discovery() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -631,7 +633,9 @@ mod tests {
             .await;
 
         let handle = crate::SamplerHandle::spawn(config(&server));
-        handle.update_model("switched-model".into(), Some(12_345), Some(99));
+        handle
+            .update_model("switched-model".into(), Some(12_345), Some(99))
+            .expect("update model");
 
         tokio::time::timeout(Duration::from_secs(2), async {
             while handle.context_window() != 12_345 {
@@ -646,7 +650,7 @@ mod tests {
         assert_eq!(handle.max_completion_tokens(), 99);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn update_model_after_discovery_overrides_runtime_windows() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -670,7 +674,9 @@ mod tests {
         .await
         .expect("model discovery must update the sampler runtime");
 
-        handle.update_model("switched-model".into(), Some(11_111), Some(22));
+        handle
+            .update_model("switched-model".into(), Some(11_111), Some(22))
+            .expect("update model");
         tokio::time::timeout(Duration::from_secs(1), async {
             while handle.context_window() != 11_111 {
                 tokio::task::yield_now().await;
@@ -679,5 +685,268 @@ mod tests {
         .await
         .expect("UpdateModel should update runtime windows");
         assert_eq!(handle.max_completion_tokens(), 22);
+    }
+
+    fn endpoint_for(config: &SamplerConfig) -> crate::EndpointUpdate {
+        crate::EndpointUpdate {
+            base_url: config.base_url.clone(),
+            api_key: config.api_key.clone(),
+            api_backend: config.api_backend,
+            auth_scheme: config.auth_scheme,
+            headers: config.headers.clone(),
+            query_params: config.query_params.clone(),
+            model: config.model.clone(),
+            context_window: config.context_window,
+            max_completion_tokens: config.max_completion_tokens,
+            context_window_overridden: config.context_window_overridden,
+            max_completion_tokens_overridden: config.max_completion_tokens_overridden,
+            model_discovery: config.model_discovery,
+            models_url: config.models_url.clone(),
+            models_inherit_request_config: config.models_inherit_request_config,
+            include_stream_options: config.include_stream_options,
+            accepts_images: config.accepts_images,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn endpoint_update_one_override_still_fills_the_other_window() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "Qwen/Qwen3-32B",
+                    "max_model_len": 99_999,
+                    "max_output_tokens": 4_096
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut initial = config(&server);
+        initial.model_discovery = false;
+        let handle = crate::SamplerHandle::spawn(initial.clone());
+        let mut update = endpoint_for(&initial);
+        update.context_window = 64_000;
+        update.context_window_overridden = true;
+        update.max_completion_tokens = crate::config::DEFAULT_MAX_COMPLETION_TOKENS;
+        update.max_completion_tokens_overridden = false;
+        update.model_discovery = true;
+        handle
+            .update_endpoint(update)
+            .expect("endpoint update applies");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle.max_completion_tokens() != 4_096 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("discovery fills the non-overridden max completion window");
+        assert_eq!(handle.context_window(), 64_000);
+        assert_eq!(handle.max_completion_tokens(), 4_096);
+        assert_eq!(*handle.model_windows().borrow(), (64_000, 4_096));
+        let endpoint = handle.current_endpoint();
+        assert_eq!(endpoint.context_window, 64_000);
+        assert!(endpoint.context_window_overridden);
+        assert_eq!(
+            endpoint.max_completion_tokens,
+            crate::config::DEFAULT_MAX_COMPLETION_TOKENS
+        );
+        assert!(!endpoint.max_completion_tokens_overridden);
+        assert!(endpoint.accepts_images);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn endpoint_update_clears_previous_model_window() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(300))
+                    .set_body_json(json!({
+                        "data": [{
+                            "id": "next-model",
+                            "max_model_len": 77_777
+                        }]
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut initial = config(&server);
+        initial.model_discovery = false;
+        initial.context_window = 12_345;
+        initial.context_window_overridden = true;
+        let handle = crate::SamplerHandle::spawn(initial.clone());
+
+        let mut previous = endpoint_for(&initial);
+        previous.model_discovery = false;
+        previous.max_completion_tokens_overridden = true;
+        handle
+            .update_endpoint(previous)
+            .expect("previous endpoint applies");
+        assert_eq!(handle.context_window(), 12_345);
+
+        let mut next = endpoint_for(&initial);
+        next.model = "next-model".into();
+        next.context_window = crate::config::DEFAULT_CONTEXT_WINDOW;
+        next.context_window_overridden = false;
+        next.max_completion_tokens = 99;
+        next.max_completion_tokens_overridden = true;
+        next.model_discovery = true;
+        handle
+            .update_endpoint(next)
+            .expect("omitted window clears the previous model window");
+        assert_eq!(
+            handle.context_window(),
+            crate::config::DEFAULT_CONTEXT_WINDOW
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle.context_window() != 77_777 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cleared context_window stays discoverable");
+        assert_eq!(handle.max_completion_tokens(), 99);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_provider_discovery_does_not_change_the_other_providers_window() {
+        let server_a = MockServer::start().await;
+        let server_b = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(400))
+                    .set_body_json(json!({
+                        "data": [{
+                            "id": "Qwen/Qwen3-32B",
+                            "max_model_len": 111_000,
+                            "max_output_tokens": 111
+                        }]
+                    })),
+            )
+            .expect(1)
+            .mount(&server_a)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "Qwen/Qwen3-32B",
+                    "max_model_len": 222_000,
+                    "max_output_tokens": 222
+                }]
+            })))
+            .expect(1)
+            .mount(&server_b)
+            .await;
+
+        let initial = config(&server_a);
+        let handle = crate::SamplerHandle::spawn(initial.clone());
+        let mut update = endpoint_for(&initial);
+        update.base_url = format!("{}/v1", server_b.uri());
+        update.context_window = crate::config::DEFAULT_CONTEXT_WINDOW;
+        update.max_completion_tokens = crate::config::DEFAULT_MAX_COMPLETION_TOKENS;
+        update.context_window_overridden = false;
+        update.max_completion_tokens_overridden = false;
+        update.model_discovery = true;
+        update.models_inherit_request_config = false;
+        update.accepts_images = false;
+        handle
+            .update_endpoint(update)
+            .expect("provider switch applies");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle.context_window() != 222_000 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("provider B discovers its own window");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(handle.context_window(), 222_000);
+        assert_eq!(handle.max_completion_tokens(), 222);
+        assert_eq!(*handle.model_windows().borrow(), (222_000, 222));
+        assert!(!handle.current_endpoint().accepts_images);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn endpoint_update_reject_keeps_previous_window() {
+        let server = MockServer::start().await;
+        let mut initial = config(&server);
+        initial.model_discovery = false;
+        initial.context_window = 12_345;
+        initial.context_window_overridden = true;
+        let handle = crate::SamplerHandle::spawn(initial.clone());
+        let mut applied = endpoint_for(&initial);
+        applied.model_discovery = false;
+        handle
+            .update_endpoint(applied)
+            .expect("valid endpoint applies");
+        assert_eq!(handle.context_window(), 12_345);
+
+        let mut rejected = endpoint_for(&initial);
+        rejected.base_url = "not a url".into();
+        rejected.context_window = 99;
+        rejected.model_discovery = false;
+        let err = handle.update_endpoint(rejected).unwrap_err();
+        assert!(!err.contains("not a url"));
+        assert_eq!(handle.context_window(), 12_345);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn endpoint_update_on_current_thread_rejects_before_the_endpoint_changes() {
+        let server = MockServer::start().await;
+        let mut initial = config(&server);
+        initial.model_discovery = false;
+        initial.context_window = 12_345;
+        initial.context_window_overridden = true;
+        let handle = crate::SamplerHandle::spawn(initial.clone());
+
+        let mut update = endpoint_for(&initial);
+        update.model = "other-model".into();
+        update.context_window = 99;
+        update.context_window_overridden = true;
+        update.max_completion_tokens = 7;
+        update.max_completion_tokens_overridden = true;
+        update.model_discovery = false;
+        let err = handle.update_endpoint(update).unwrap_err();
+        assert!(
+            err.contains("multi-thread"),
+            "current-thread update must fail before apply, got {err}"
+        );
+        assert_eq!(handle.context_window(), 12_345);
+        assert_eq!(
+            handle.max_completion_tokens(),
+            crate::config::DEFAULT_MAX_COMPLETION_TOKENS
+        );
+
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(handle.context_window(), 12_345);
+        assert_eq!(
+            handle.max_completion_tokens(),
+            crate::config::DEFAULT_MAX_COMPLETION_TOKENS
+        );
+
+        let model_err = handle
+            .update_model("other-model".into(), Some(77), Some(8))
+            .unwrap_err();
+        assert!(model_err.contains("multi-thread"));
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(handle.context_window(), 12_345);
+        assert_eq!(
+            handle.max_completion_tokens(),
+            crate::config::DEFAULT_MAX_COMPLETION_TOKENS
+        );
     }
 }

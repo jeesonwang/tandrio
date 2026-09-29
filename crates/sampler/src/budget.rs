@@ -105,7 +105,7 @@ impl TokenEstimateBuilder {
             ConversationItem::BackendToolCall(item) => {
                 self.add_text(item.raw.as_json_str());
             }
-            ConversationItem::SessionMeta(_) => {}
+            ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
         }
     }
 

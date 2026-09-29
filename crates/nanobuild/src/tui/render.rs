@@ -238,6 +238,15 @@ pub fn render_header(
     line
 }
 
+/// Footer and `/model` row label. Bare id only for a catalog that is implicit `default`.
+pub(crate) fn model_footer_label(route_name: &str, model_id: &str, implicit_only: bool) -> String {
+    if implicit_only {
+        model_id.to_string()
+    } else {
+        format!("{route_name}/{model_id}")
+    }
+}
+
 pub fn render_footer(
     model: &str,
     bypass: bool,
@@ -2836,6 +2845,12 @@ mod tests {
             "split emoji cluster: {truncated:?}"
         );
         assert!(display_cols(&truncated) <= 6, "{truncated:?}");
+    }
+
+    #[test]
+    fn footer_model_label_qualifies_two_providers_and_keeps_implicit_bare() {
+        assert_eq!(model_footer_label("xai", "grok-4.7", false), "xai/grok-4.7");
+        assert_eq!(model_footer_label("default", "grok-4", true), "grok-4");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use agent::Agent;
@@ -14,6 +15,11 @@ use super::commands::{
 };
 use super::compact::{compact_chat, CompactFailKind, CompactOutcome, SessionOperationGuard};
 use super::rewind_cmd::run_rewind;
+use super::route_bind::{
+    bind_recorded_route, clamp_retained_thinking, in_effect_endpoint, last_route,
+    memory_from_parts, publish_effort_level, publish_in_effect, publish_live,
+    thinking_for_snapshot, RouteBind, RouteMemoryState,
+};
 use super::steer::await_inject_pause;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
@@ -433,6 +439,16 @@ impl SessionActor {
         }
     }
 
+    fn fail_blocked_queue(&mut self) {
+        if self.queued.is_empty() {
+            return;
+        }
+        self.fail_queue(TurnOutcome::Error {
+            message: "model switch failed".into(),
+        });
+        self.publish_queue_state();
+    }
+
     fn begin_cancel_episode(&mut self, quiet: bool) {
         if self.cancel_episode.is_none() {
             self.cancel_episode = Some(CancelEpisode {
@@ -558,6 +574,13 @@ impl SessionActor {
         request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) -> bool {
+        if self.turn_ctx.sampling_blocked {
+            let _ = respond_to.send(TurnOutcome::Error {
+                message: "model switch failed".into(),
+            });
+            self.fail_blocked_queue();
+            return false;
+        }
         if !turn_request_spans_ok(&request) {
             let _ = respond_to.send(TurnOutcome::Error {
                 message: "image attachment state invalid".into(),
@@ -612,6 +635,10 @@ impl SessionActor {
     }
 
     fn start_next_queued(&mut self) {
+        if self.turn_ctx.sampling_blocked {
+            self.fail_blocked_queue();
+            return;
+        }
         let next = match self.queued.pop_front() {
             Some(next) => next,
             None => return,
@@ -1326,20 +1353,237 @@ impl SessionActor {
 
     fn apply_set_model(
         &mut self,
-        model: String,
-        context_window: Option<u64>,
-        max_completion_tokens: Option<u32>,
+        _model: String,
+        _context_window: Option<u64>,
+        _max_completion_tokens: Option<u32>,
         respond_to: oneshot::Sender<Result<(), String>>,
     ) {
-        if self.running.is_some() || !self.queued.is_empty() || self.skills_reload.is_some() {
+        if self.route_switch_busy() {
             let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
             return;
         }
-        self.turn_ctx.provider_scope.model = model.clone();
-        self.turn_ctx
+        let _ = respond_to.send(Err("unknown model".into()));
+    }
+
+    fn route_switch_busy(&self) -> bool {
+        self.running.is_some() || !self.queued.is_empty() || self.skills_reload.is_some()
+    }
+
+    fn stored_thinking(&self) -> Option<protocol::ThinkingLevel> {
+        *self
+            .turn_ctx
+            .thinking_level
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn store_thinking(&mut self, level: Option<protocol::ThinkingLevel>) {
+        *self
+            .turn_ctx
+            .thinking_level
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = level;
+    }
+
+    async fn apply_set_route(
+        &mut self,
+        route_name: String,
+        model_id: String,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    ) {
+        if self.route_switch_busy() {
+            let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+            return;
+        }
+        let snapshot = match self
+            .turn_ctx
+            .routes
+            .iter()
+            .find(|route| route.route_name == route_name && route.model_id == model_id)
+            .cloned()
+        {
+            Some(snapshot) => snapshot,
+            None => {
+                let _ = respond_to.send(Err("unknown model".into()));
+                return;
+            }
+        };
+        let same = self.turn_ctx.route_name == route_name
+            && self.turn_ctx.provider_scope.model == model_id;
+        if same && !self.turn_ctx.sampling_blocked {
+            if self.turn_ctx.sampler.current_endpoint() == snapshot.endpoint {
+                let _ = respond_to.send(Ok(()));
+                return;
+            }
+            // The route row only stores provider, model, and thinking. An
+            // address change still has to move the sampler and the request scope.
+            let scope = match sampler::derive_provider_scope(
+                snapshot.endpoint.api_backend,
+                None,
+                snapshot.model_id.clone(),
+                &snapshot.endpoint.base_url,
+            ) {
+                Ok(scope) => scope,
+                Err(_) => {
+                    let _ = respond_to.send(Err("model switch failed".into()));
+                    return;
+                }
+            };
+            let thinking = clamp_retained_thinking(
+                snapshot.reasoning,
+                &snapshot.thinking_map,
+                self.stored_thinking(),
+            );
+            if self
+                .turn_ctx
+                .sampler
+                .update_endpoint(snapshot.endpoint.clone())
+                .is_err()
+            {
+                let _ = respond_to.send(Err("model switch failed".into()));
+                return;
+            }
+            self.store_thinking(thinking);
+            publish_live(&self.turn_ctx.live_route, &snapshot, thinking);
+            self.turn_ctx.thinking_map = snapshot.thinking_map;
+            self.turn_ctx.reasoning = snapshot.reasoning;
+            self.turn_ctx.accepts_images = snapshot.endpoint.accepts_images;
+            self.turn_ctx.provider_scope = scope;
+            self.turn_ctx.compact.clear_sticky();
+            self.note_runtime_windows();
+            let _ = respond_to.send(Ok(()));
+            return;
+        }
+        // A blocked session must append again so the last route row matches the
+        // sampler. The same model keeps the level already chosen with /effort.
+        let thinking = if same {
+            self.stored_thinking()
+        } else {
+            thinking_for_snapshot(&snapshot, self.turn_ctx.default_thinking_level)
+        };
+        let previous = protocol::RouteItem {
+            provider: self.turn_ctx.route_name.clone(),
+            model: self.turn_ctx.provider_scope.model.clone(),
+            thinking: self.stored_thinking(),
+        };
+        let saved = protocol::RouteItem {
+            provider: snapshot.route_name.clone(),
+            model: snapshot.model_id.clone(),
+            thinking,
+        };
+        if self.turn_ctx.chat.append_route(saved).await.is_err() {
+            let _ = respond_to.send(Err("route save failed".into()));
+            return;
+        }
+        let scope = match sampler::derive_provider_scope(
+            snapshot.endpoint.api_backend,
+            None,
+            snapshot.model_id.clone(),
+            &snapshot.endpoint.base_url,
+        ) {
+            Ok(scope) => scope,
+            Err(_) => {
+                self.finish_failed_switch(previous, respond_to).await;
+                return;
+            }
+        };
+        let accepts_images = snapshot.endpoint.accepts_images;
+        if self
+            .turn_ctx
             .sampler
-            .update_model(model, context_window, max_completion_tokens);
+            .update_endpoint(snapshot.endpoint.clone())
+            .is_err()
+        {
+            self.finish_failed_switch(previous, respond_to).await;
+            return;
+        }
+        publish_live(&self.turn_ctx.live_route, &snapshot, thinking);
+        self.turn_ctx.thinking_map = snapshot.thinking_map;
+        self.turn_ctx.reasoning = snapshot.reasoning;
+        self.turn_ctx.accepts_images = accepts_images;
+        self.store_thinking(thinking);
+        self.turn_ctx.route_name = snapshot.route_name;
+        self.turn_ctx.provider_scope = scope;
+        self.turn_ctx.sampling_blocked = false;
         self.turn_ctx.compact.clear_sticky();
+        self.note_runtime_windows();
+        let _ = respond_to.send(Ok(()));
+    }
+
+    fn note_runtime_windows(&mut self) {
+        let context_window = self.turn_ctx.sampler.context_window();
+        let max_completion_tokens = self.turn_ctx.sampler.max_completion_tokens();
+        let sampler_model = self.turn_ctx.sampler.model();
+        let Some(slot) = self.turn_ctx.live_route.clone() else {
+            return;
+        };
+        let changed = {
+            let mut live = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if live.endpoint.model != sampler_model || live.model_id != sampler_model {
+                return;
+            }
+            if live.endpoint.context_window == context_window
+                && live.endpoint.max_completion_tokens == max_completion_tokens
+            {
+                false
+            } else {
+                live.endpoint.context_window = context_window;
+                live.endpoint.max_completion_tokens = max_completion_tokens;
+                true
+            }
+        };
+        if changed {
+            let _ = self.turn_ctx.events.send(SessionEvent::ModelWindows {
+                context_window,
+                max_completion_tokens,
+            });
+        }
+    }
+
+    async fn finish_failed_switch(
+        &mut self,
+        previous: protocol::RouteItem,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    ) {
+        if self.turn_ctx.chat.append_route(previous).await.is_err() {
+            self.turn_ctx.sampling_blocked = true;
+            let _ = respond_to.send(Err("route save failed".into()));
+            return;
+        }
+        let _ = respond_to.send(Err("model switch failed".into()));
+    }
+
+    async fn apply_set_effort(
+        &mut self,
+        level: protocol::ThinkingLevel,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    ) {
+        if !self.turn_ctx.reasoning {
+            let _ = respond_to.send(Err("does not support reasoning".into()));
+            return;
+        }
+        if self.stored_thinking() == Some(level) {
+            let _ = respond_to.send(Ok(()));
+            return;
+        }
+        if !self.turn_ctx.thinking_map.contains_key(&level) {
+            let _ = respond_to.send(Err("unknown effort".into()));
+            return;
+        }
+        let saved = protocol::RouteItem {
+            provider: self.turn_ctx.route_name.clone(),
+            model: self.turn_ctx.provider_scope.model.clone(),
+            thinking: Some(level),
+        };
+        if self.turn_ctx.chat.append_route(saved).await.is_err() {
+            let _ = respond_to.send(Err("route save failed".into()));
+            return;
+        }
+        self.store_thinking(Some(level));
+        // The new last row names this sampler's provider and model, so the
+        // disk route and the sampler are aligned again.
+        self.turn_ctx.sampling_blocked = false;
+        self.publish_effort_live();
         let _ = respond_to.send(Ok(()));
     }
 
@@ -1471,6 +1715,282 @@ impl SessionActor {
         }
     }
 
+    fn current_route_memory(&self) -> RouteMemoryState {
+        memory_from_parts(
+            self.turn_ctx.route_name.clone(),
+            self.turn_ctx.provider_scope.clone(),
+            self.turn_ctx.accepts_images,
+            self.turn_ctx.reasoning,
+            self.stored_thinking(),
+            self.turn_ctx.thinking_map.clone(),
+        )
+    }
+
+    fn apply_route_bind(&mut self, bind: RouteBind) {
+        self.turn_ctx.route_name = bind.state.route_name;
+        self.turn_ctx.provider_scope = bind.state.provider_scope;
+        self.turn_ctx.accepts_images = bind.state.accepts_images;
+        self.turn_ctx.reasoning = bind.state.reasoning;
+        self.turn_ctx.thinking_map = bind.state.thinking_map;
+        self.store_thinking(bind.state.thinking);
+        self.turn_ctx.sampling_blocked = bind.sampling_blocked;
+        if !bind.sampling_blocked {
+            self.publish_bound_live();
+        }
+        for text in bind.notices {
+            let _ = self.turn_ctx.events.send(SessionEvent::Notice { text });
+        }
+    }
+
+    fn publish_bound_live(&self) {
+        let state = self.current_route_memory();
+        publish_in_effect(
+            &self.turn_ctx.live_route,
+            &self.turn_ctx.routes,
+            self.turn_ctx.startup_route.as_ref(),
+            &state,
+            in_effect_endpoint(&self.turn_ctx.sampler, state.accepts_images),
+        );
+    }
+
+    fn publish_effort_live(&self) {
+        let state = self.current_route_memory();
+        publish_effort_level(
+            &self.turn_ctx.live_route,
+            &self.turn_ctx.routes,
+            self.turn_ctx.startup_route.as_ref(),
+            &state,
+            in_effect_endpoint(&self.turn_ctx.sampler, state.accepts_images),
+            &self.turn_ctx.sampler.model(),
+        );
+    }
+
+    async fn poll_rewind(&mut self, target: Option<u64>) -> (bool, RewindReport) {
+        let ctx = self.turn_ctx.clone();
+        let current = self.current_route_memory();
+        let work = async move {
+            await_rewind_test_hold(&ctx).await;
+            let report = run_rewind(&ctx, target).await;
+            let bind = if report.message == "rewound" {
+                let recorded = match ctx.chat.items().await {
+                    Ok(items) => last_route(&items),
+                    Err(_) => None,
+                };
+                Some(bind_recorded_route(
+                    &ctx.sampler,
+                    &ctx.routes,
+                    ctx.startup_route.as_ref(),
+                    recorded.as_ref(),
+                    ctx.default_thinking_level,
+                    current,
+                ))
+            } else {
+                None
+            };
+            (report, bind)
+        };
+        tokio::pin!(work);
+        let mut cancel_acks = Vec::new();
+        let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
+        let mut shutting_down = false;
+        let mut delete_reply = None;
+        let mut pending_efforts = Vec::new();
+
+        let (report, bind) = loop {
+            tokio::select! {
+                finished = &mut work => break finished,
+                cmd = self.mailbox.recv(), if !shutting_down => match cmd {
+                    None | Some(SessionCommand::Shutdown) => {
+                        shutting_down = true;
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                    }
+                    Some(SessionCommand::Cancel {
+                        drop_queue,
+                        quiet_drop,
+                        respond_to,
+                    }) => {
+                        if drop_queue {
+                            if quiet_drop {
+                                quiet_cancel_batch = Some(self.quiet_drop_queue());
+                            } else {
+                                self.fail_queue(TurnOutcome::Cancelled);
+                                quiet_cancel_batch = None;
+                            }
+                            self.publish_queue_state();
+                        }
+                        self.cancel_extension_op();
+                        cancel_acks.push(respond_to);
+                    }
+                    Some(SessionCommand::QueueRemove { prompt_id }) => {
+                        self.queue_remove(prompt_id);
+                    }
+                    Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
+                        self.queue_reorder(prompt_id, delta);
+                    }
+                    Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
+                        self.queue_take(prompt_id, respond_to);
+                    }
+                    Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
+                        self.queue_begin_edit(prompt_id);
+                    }
+                    Some(SessionCommand::QueueAbortEdit { drain }) => {
+                        self.queue_abort_edit(drain);
+                    }
+                    Some(SessionCommand::QueueEdit {
+                        prompt_id,
+                        text,
+                        image_spans,
+                        drain,
+                    }) => {
+                        self.queue_edit(prompt_id, text, image_spans, drain);
+                    }
+                    Some(SessionCommand::QueueSendNow { prompt_id }) => {
+                        self.queue_send_now(prompt_id, false);
+                    }
+                    Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
+                        self.queue_steer(prompt_id, expected_target);
+                    }
+                    Some(SessionCommand::LeasePendingSteers { target, respond_to }) => {
+                        self.lease_pending_steers(target, respond_to, false);
+                    }
+                    Some(SessionCommand::ResolveSteerLease {
+                        lease_id,
+                        persisted_prompt_ids,
+                        reason,
+                    }) => {
+                        if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
+                            shutting_down = true;
+                        }
+                    }
+                    Some(SessionCommand::Prompt {
+                        prompt_id,
+                        text,
+                        image_spans,
+                        route,
+                        respond_to,
+                    }) => {
+                        self.handle_prompt(prompt_id, text, image_spans, route, respond_to, false);
+                    }
+                    Some(SessionCommand::SkillPrompt {
+                        prompt_id,
+                        name,
+                        args,
+                        original_input,
+                        image_spans,
+                        respond_to,
+                    }) => {
+                        self.enqueue_prompt(
+                            prompt_id,
+                            TurnRequest::Skill {
+                                name,
+                                args,
+                                original_input,
+                                image_spans,
+                            },
+                            respond_to,
+                            None,
+                        );
+                    }
+                    Some(SessionCommand::Compact { respond_to, .. }) => {
+                        let _ = respond_to.send(Err("rewind is already running".into()));
+                    }
+                    Some(SessionCommand::Rewind { respond_to, .. }) => {
+                        let _ = respond_to.send(RewindReport::error("rewind is already running"));
+                    }
+                    Some(SessionCommand::GetItems { respond_to }) => {
+                        let result = self.turn_ctx.chat.items().await.map_err(|err| err.to_string());
+                        let _ = respond_to.send(result);
+                    }
+                    Some(SessionCommand::Delete { respond_to }) => {
+                        shutting_down = true;
+                        delete_reply = Some(respond_to);
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                    }
+                    Some(SessionCommand::Reconnect { respond_to, .. })
+                    | Some(SessionCommand::Reload { respond_to, .. })
+                    | Some(SessionCommand::SkillsReload { respond_to, .. })
+                    | Some(SessionCommand::SetSkillEnabled { respond_to, .. })
+                    | Some(SessionCommand::SetModel { respond_to, .. })
+                    | Some(SessionCommand::SetRoute { respond_to, .. }) => {
+                        let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                    }
+                    Some(SessionCommand::SetEffort { level, respond_to }) => {
+                        // Append is rejected while rewind holds the file. Apply after bind.
+                        pending_efforts.push((level, respond_to));
+                    }
+                    Some(SessionCommand::ReplaceRoutes {
+                        routes,
+                        default_thinking_level,
+                        respond_to,
+                    }) => {
+                        self.turn_ctx.routes = routes;
+                        self.turn_ctx.default_thinking_level = default_thinking_level;
+                        let _ = respond_to.send(());
+                    }
+                    Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
+                        self.turn_ctx
+                            .sampler
+                            .set_auto_compact_threshold_percent(percent);
+                    }
+                    Some(SessionCommand::ReadAutoCompactThreshold { respond_to }) => {
+                        let _ = respond_to
+                            .send(self.turn_ctx.sampler.auto_compact_threshold_percent());
+                    }
+                    Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
+                    Some(SessionCommand::ExtensionCompleted {
+                        operation_id,
+                        epoch,
+                        generation,
+                        kind,
+                        result,
+                        status,
+                        next_generation,
+                    }) => {
+                        self.apply_extension_completed(
+                            operation_id,
+                            epoch,
+                            generation,
+                            kind,
+                            result,
+                            status,
+                            next_generation,
+                        );
+                    }
+                },
+            }
+        };
+        if let Some(bind) = bind {
+            self.apply_route_bind(bind);
+        }
+        for (level, respond_to) in pending_efforts {
+            self.apply_set_effort(level, respond_to).await;
+        }
+
+        let batch = quiet_cancel_batch.unwrap_or_default();
+        for ack in cancel_acks {
+            let _ = ack.send(batch.clone());
+        }
+        if shutting_down {
+            self.shutdown_extension_op().await;
+            self.turn_ctx.bridge.kill_all_background().await;
+            if let Some(reply) = delete_reply {
+                let result = self
+                    .turn_ctx
+                    .chat
+                    .delete()
+                    .await
+                    .map_err(|err| err.to_string());
+                let _ = reply.send(result);
+            }
+            return (true, report);
+        }
+        self.maybe_start_next();
+        self.publish_queue_state();
+        (false, report)
+    }
+
     async fn run_manual_compact(
         &mut self,
         focus: Option<String>,
@@ -1479,12 +1999,14 @@ impl SessionActor {
         let cancel = CancellationToken::new();
         let ctx = self.turn_ctx.clone();
         let snapshot = ctx.extensions.turn_snapshot(&ctx.bridge);
+        let images_omitted_emitted = AtomicBool::new(false);
         let work = compact_chat(
             &ctx,
             &cancel,
             focus.as_deref(),
             &snapshot.tools,
             &snapshot.extension_context,
+            &images_omitted_emitted,
         );
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();
@@ -1612,8 +2134,21 @@ impl SessionActor {
                     | Some(SessionCommand::Reload { respond_to, .. })
                     | Some(SessionCommand::SkillsReload { respond_to, .. })
                     | Some(SessionCommand::SetSkillEnabled { respond_to, .. })
-                    | Some(SessionCommand::SetModel { respond_to, .. }) => {
+                    | Some(SessionCommand::SetModel { respond_to, .. })
+                    | Some(SessionCommand::SetRoute { respond_to, .. }) => {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
+                    }
+                    Some(SessionCommand::SetEffort { level, respond_to }) => {
+                        self.apply_set_effort(level, respond_to).await;
+                    }
+                    Some(SessionCommand::ReplaceRoutes {
+                        routes,
+                        default_thinking_level,
+                        respond_to,
+                    }) => {
+                        self.turn_ctx.routes = routes;
+                        self.turn_ctx.default_thinking_level = default_thinking_level;
+                        let _ = respond_to.send(());
                     }
                     Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
                         self.turn_ctx
@@ -1698,6 +2233,10 @@ impl SessionActor {
     pub(crate) async fn run(mut self) {
         // Resume restores the ledger from sidecar; header/status only paint after Usage.
         self.turn_ctx.emit_usage().await;
+        let mut windows = self.turn_ctx.sampler.model_windows();
+        windows.borrow_and_update();
+        self.note_runtime_windows();
+        let mut windows_open = true;
         let mut stop = false;
         loop {
             let cmd = if let Some(cmd) = self.deferred.pop_front() {
@@ -1716,6 +2255,13 @@ impl SessionActor {
                         };
                         if self.handle_turn_finished(prompt_id, outcome).await {
                             stop = true;
+                        }
+                        continue;
+                    }
+                    changed = windows.changed(), if windows_open => {
+                        match changed {
+                            Ok(()) => self.note_runtime_windows(),
+                            Err(_) => windows_open = false,
                         }
                         continue;
                     }
@@ -1795,13 +2341,16 @@ impl SessionActor {
                         self.turn_ctx.events.clone(),
                         SessionOperation::Rewinding,
                     );
-                    let report = run_rewind(&self.turn_ctx, target).await;
+                    let (stop_after, report) = self.poll_rewind(target).await;
                     if report.message == "rewound" {
                         self.turn_ctx.emit_usage().await;
                         self.turn_ctx.compact.clear_sticky();
                     }
                     drop(guard);
                     let _ = respond_to.send(report);
+                    if stop_after {
+                        stop = true;
+                    }
                 }
                 Some(SessionCommand::GetItems { respond_to }) => {
                     let result = self
@@ -1923,6 +2472,25 @@ impl SessionActor {
                 }) => {
                     self.apply_set_model(model, context_window, max_completion_tokens, respond_to);
                 }
+                Some(SessionCommand::SetRoute {
+                    route_name,
+                    model_id,
+                    respond_to,
+                }) => {
+                    self.apply_set_route(route_name, model_id, respond_to).await;
+                }
+                Some(SessionCommand::SetEffort { level, respond_to }) => {
+                    self.apply_set_effort(level, respond_to).await;
+                }
+                Some(SessionCommand::ReplaceRoutes {
+                    routes,
+                    default_thinking_level,
+                    respond_to,
+                }) => {
+                    self.turn_ctx.routes = routes;
+                    self.turn_ctx.default_thinking_level = default_thinking_level;
+                    let _ = respond_to.send(());
+                }
                 Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
                     self.turn_ctx
                         .sampler
@@ -1964,6 +2532,18 @@ impl SessionActor {
                 }
             }
         }
+    }
+}
+
+async fn await_rewind_test_hold(ctx: &super::TurnCtx) {
+    let hold = ctx
+        .rewind_test_hold
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(hold) = hold {
+        hold.started.notify_one();
+        hold.release.notified().await;
     }
 }
 
