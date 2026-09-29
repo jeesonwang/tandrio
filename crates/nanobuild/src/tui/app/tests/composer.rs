@@ -956,7 +956,7 @@ fn focused_esc_unfocuses_and_keeps_list() {
     assert!(!pane.focused);
     assert!(!v.modal_overlay_open());
     let _ = v.draw();
-    assert!(buffer_has(&v, "≡ Queue 2 queued"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "≡ Queue 2"), "{}", v.test_backend());
     assert!(buffer_has(&v, "↑ to review"), "{}", v.test_backend());
     assert!(v.handle_crossterm(key('x')).is_none());
     assert_eq!(v.input.buffer(), "x");

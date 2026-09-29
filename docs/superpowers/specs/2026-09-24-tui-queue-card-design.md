@@ -7,6 +7,7 @@
 参考：待办卡片（`2026-09-23-todo-write-design.md` §5 的圆角、嵌在边框上的标题、`todo_palette`）；今日 `crates/nanobuild/src/tui/overlays/queue.rs` 的 `render_list` 与 `row_detail`。  
 姊妹 spec：`2026-09-20-queue-inline-list-design.md`（位置、Hidden / Unfocused / Focused、不占底卡槽）；`2026-09-21-tui-queue-list-color-design.md`（正文斜体、旁注集合、不画 `skill`）；`2026-09-11-tui-queue-pane-design.md`（`e` / `d` / `j` / `k` / Send now 与 footer）；`2026-09-23-tui-settings-design.md` §5.6（`theme` 下一帧重绘）；`2026-09-23-todo-write-design.md`（todo 带仍在队列带上面）。  
 修订：新主题加一个 `Palette` 常量，并在 `palette()` 里加一支。队列颜色由 `Palette::queue()` 从基础色派生。绘制仍调用 `queue_palette(theme)`。见 `2026-09-26-tui-theme-palette.md`。  
+修订：标题改为 `≡ Queue {n}`，不再写 `queued`。  
 本文覆盖 **画成什么样、占几行、滚轮如何滚卡片、颜色从哪来**。路由、lease、延迟 echo、抢键、footer 文案不动。
 
 ## 1. 目标与非目标
@@ -18,7 +19,7 @@
 未聚焦时：
 
 ```text
-╭─ ≡ Queue 2 queued ────────────╮
+╭─ ≡ Queue 2 ───────────────────╮
 │   ↳ rewrite the loader        │
 │   ↳ check the themes   steer  │
 ╰─ ↑ to review ─────────────────╯
@@ -27,7 +28,7 @@
 聚焦后下边框不带提示。选中底色只铺在两条竖线之间：
 
 ```text
-╭─ ≡ Queue 2 queued ────────────╮
+╭─ ≡ Queue 2 ───────────────────╮
 │   ↳ rewrite the loader        │
 │   ↳ check the themes   steer  │
 ╰───────────────────────────────╯
@@ -48,8 +49,8 @@
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
 | 外形 | 与待办相同的圆角卡片 | 两块区域叠在输入框上方，用同一套框 |
-| 标题 | 嵌在上边框：`≡ Queue {n} queued` | 不单独占一行；`{n}` 是队列总条数，不是窗口里可见的条数 |
-| 文案 | 英文 `Queue`、`{n} queued`、`↑ to review` | 界面文字用英文。1 条也写 `1 queued`，不做单复数切换 |
+| 标题 | 嵌在上边框：`≡ Queue {n}` | 不单独占一行；`{n}` 是队列总条数，不是窗口里可见的条数 |
+| 文案 | 英文 `Queue`、数字 `{n}`、`↑ to review` | 界面文字用英文。1 条也写 `1`，标题里不再出现 `queued` |
 | 标记 | `≡` | 与待办标题、参考卡片的列表符号相同 |
 | 提示 | 未聚焦时嵌在下边框；聚焦时下边框是纯边线 | 提示不再多占一行，聚焦不会让卡片突然变矮 |
 | 条目 | 保持 `  ↳ `、斜体正文、金色旁注 | 队列不是第二份勾选清单 |
@@ -67,9 +68,9 @@
 
 1. 空格、`≡`、空格，颜色 `header_accent`
 2. `Queue` 和它后面的一个空格，颜色 `header_title`。放不下时从 5 个字母逐字缩短到 0；缩短到 0 就不再画这个词，也不留它后面的空格
-3. `{n} queued` 和它后面的一个空格，颜色 `header_accent`
+3. `{n}` 和它后面的一个空格，颜色 `header_accent`
 
-第 2 步已经缩到 0 仍放不下时，把 `≡ {n} queued` 按列裁剪，裁掉的末尾用 `…`，整段用 `header_accent`。宽度为 1 时这一行只画 `╭`。宽度为 0 不画。
+第 2 步已经缩到 0 仍放不下时，把 `≡ {n}` 按列裁剪，裁掉的末尾用 `…`，整段用 `header_accent`。宽度为 1 时这一行只画 `╭`。宽度为 0 不画。
 
 条目在两条 `│` 之间。宽度为 0 时这一行不画，宽度为 1 时只画左侧的 `│`，宽度为 2 时画 `││`；这三种宽度没有内文或选中底。宽度至少为 3 时，内宽为总宽减 2。前缀是两个空格、`↳`、一个空格，颜色 `prefix`，正体。前缀之后的列交给现有 `plain_selection_row_with_detail`：它继续负责截断 preview 和旁注。绘制前把 preview 里的换行和制表符换成空格，一条消息只占一行。返回的第一个 span 是正文，斜体，颜色 `preview`；其后的 span 是旁注，正体，颜色 `suffix`。旁注仍只有 `steer`、`steering`、`editing`，优先级仍是编辑中、然后 `leased`、然后 `inject`。`QueuedKind::Skill` 在没有这三项时行尾无旁注。前缀本身放不下时，只裁前缀，不换行。每条绘制行的显示宽度不超过分配宽度。
 
@@ -88,7 +89,7 @@
 | 字段 | 画在哪 | Oscura 值 |
 | --- | --- | --- |
 | `border` | 圆角、横线、竖线 | `INPUT_FOCUS` `#5B4D82` |
-| `header_accent` | `≡` 和 `{n} queued` | `BRANCH` `#C4B5FD` |
+| `header_accent` | `≡` 和 `{n}` | `BRANCH` `#C4B5FD` |
 | `header_title` | `Queue` | `BRANCH` `#C4B5FD` |
 | `prefix` | `↳` | `DIM` `#6A6A6A` |
 | `preview` | 消息正文 | `FG` `#E6E6E6` |
@@ -131,7 +132,7 @@
 
 ## 6. 测试
 
-- 未聚焦卡片的上边框含 `≡ Queue 2 queued`，下边框含 `↑ to review`。画面上没有 `Queued follow-up inputs`，也没有 `•`。
+- 未聚焦卡片的上边框含 `≡ Queue 2`，下边框含 `↑ to review`。画面上没有 `queued`，也没有 `Queued follow-up inputs` 或 `•`。
 - 聚焦时下边框没有 `↑ to review`。选中行的内文有 `selected_bg`，竖线没有这块底色。未聚焦的同一行没有选中底。
 - 传入一套与 Oscura 不同的 `QueuePalette` 时，边框、`Queue`、`≡`、进度、`↳`、正文、旁注、提示、选中底各自使用对应字段。
 - `queue_palette(Oscura)` 与 `queue_palette(Terminal)` 相等，且等于 §4 的 Oscura 值。

@@ -68,7 +68,7 @@ fn set_queue_auto_shows_unfocused() {
         v.test_backend()
     );
     assert!(buffer_has(&v, "queued 2"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "≡ Queue 2 queued"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "≡ Queue 2"), "{}", v.test_backend());
     assert!(buffer_has(&v, "↳"), "{}", v.test_backend());
     assert!(buffer_has(&v, "↑ to review"), "{}", v.test_backend());
 }
@@ -181,7 +181,7 @@ fn empty_input_up_opens_queue_pane_when_queued() {
         "opening the queue pane must not load input history"
     );
     let _ = v.draw();
-    assert!(buffer_has(&v, "≡ Queue 2 queued"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "≡ Queue 2"), "{}", v.test_backend());
     assert!(buffer_has(&v, "↳"), "{}", v.test_backend());
     assert!(
         !buffer_has(&v, "↑ to review"),
@@ -1144,7 +1144,7 @@ fn ctrl_c_keeps_queue_list_unfocused() {
     );
     assert!(!v.queued.is_empty());
     let _ = v.draw();
-    assert!(buffer_has(&v, "≡ Queue 2 queued"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "≡ Queue 2"), "{}", v.test_backend());
 }
 
 #[test]

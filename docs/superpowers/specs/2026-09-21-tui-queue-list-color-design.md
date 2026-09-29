@@ -8,7 +8,7 @@
 
 不抄：正文整行 `BRANCH` 紫、给 `↳` / 标题 / hint 换色、新 theme 色值、队列行扫光、给 `QueuedKind` 改语义。
 
-修订：正文、旁注和选中底改由 `queue_palette(theme)` 提供。标题改为上边框上的 `≡ Queue {n} queued`，不再用白色的 `Queued follow-up inputs` 和圆点。见 `2026-09-24-tui-queue-card-design.md`。旁注集合、斜体正文、不画 `skill` 仍以本文为准。
+修订：正文、旁注和选中底改由 `queue_palette(theme)` 提供。标题改为上边框上的 `≡ Queue {n}`，不再用白色的 `Queued follow-up inputs` 和圆点。见 `2026-09-24-tui-queue-card-design.md`。旁注集合、斜体正文、不画 `skill` 仍以本文为准。
 
 ## 1. 目标
 

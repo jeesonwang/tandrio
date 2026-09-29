@@ -188,7 +188,7 @@ pub(crate) fn render_list_in(
     if area.height < 3 {
         return vec![Line::from(Span::styled(
             clip_body(
-                &format!("≡ Queue {} queued · ↑ to review", queued.len()),
+                &format!("≡ Queue {} · ↑ to review", queued.len()),
                 width,
             ),
             title_style(palette.header_title),
@@ -261,7 +261,7 @@ fn title_spans(max_cols: usize, queued_len: usize, palette: QueuePalette) -> Vec
     if max_cols == 0 {
         return Vec::new();
     }
-    let progress = format!("{queued_len} queued");
+    let progress = queued_len.to_string();
     for keep in (0..=LIST_TITLE.chars().count()).rev() {
         let title: String = LIST_TITLE.chars().take(keep).collect();
         let styled = paint_title(&title, &progress, palette);
@@ -554,7 +554,8 @@ mod tests {
         let lines = render_list(&queued, 40, false, 1, 0, None, palette);
         let header = line_text(&lines[0]);
         let hint = line_text(lines.last().unwrap());
-        assert!(header.contains("≡ Queue 2 queued"), "{header}");
+        assert!(header.contains("≡ Queue 2"), "{header}");
+        assert!(!header.contains("queued"), "{header}");
         assert!(hint.contains("↑ to review"), "{hint}");
         for line in [&header, &hint] {
             assert!(!line.contains("Queued follow-up inputs"), "{line}");
@@ -893,7 +894,7 @@ mod tests {
         assert_span_fg(top, "╭", palette.border);
         assert_span_fg(top, "≡", palette.header_accent);
         assert_span_fg(top, "Queue", palette.header_title);
-        assert_span_fg(top, "1 queued", palette.header_accent);
+        assert_span_fg(top, "1", palette.header_accent);
         let row = &lines[1];
         assert_span_fg(row, "↳", palette.prefix);
         assert_span_fg(row, "alpha", palette.preview);
