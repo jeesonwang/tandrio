@@ -424,7 +424,7 @@ fn probe_git_with(cwd: &Path, cancel: &AtomicBool) -> Result<Option<(String, Git
             "--porcelain=v2",
             "--branch",
             "--untracked-files=normal",
-            "--ignore-submodules=all",
+            "--ignore-submodules=dirty",
             "-z",
         ],
         true,
@@ -468,16 +468,13 @@ fn stash_exists(cwd: &Path, cancel: &AtomicBool) -> Option<bool> {
     if cancelled(cancel) {
         return None;
     }
-    match run_git(
+    output_if_git_started(run_git(
         cwd,
         &["rev-parse", "--verify", "--quiet", "refs/stash"],
         false,
         cancel,
-    ) {
-        Ok(output) => Some(output.status.success()),
-        Err(_) if cancelled(cancel) => None,
-        Err(_) => Some(false),
-    }
+    ))
+    .map(|output| output.status.success())
 }
 
 fn in_progress_exists(cwd: &Path, cancel: &AtomicBool) -> Option<bool> {
@@ -490,10 +487,9 @@ fn in_progress_exists(cwd: &Path, cancel: &AtomicBool) -> Option<bool> {
         args.push("--git-path");
         args.push(marker);
     }
-    let output = match run_git(cwd, &args, false, cancel) {
-        Ok(output) => output,
-        Err(_) if cancelled(cancel) => return None,
-        Err(_) => return Some(false),
+    let output = match output_if_git_started(run_git(cwd, &args, false, cancel)) {
+        Some(output) => output,
+        None => return None,
     };
     if !output.status.success() {
         return Some(false);
@@ -551,6 +547,10 @@ fn run_git(
 
 fn cancelled(cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::Acquire)
+}
+
+fn output_if_git_started(result: std::io::Result<Output>) -> Option<Output> {
+    result.ok()
 }
 
 fn cancelled_error() -> std::io::Error {
@@ -1022,6 +1022,143 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc ddd path/conflict\0\
     fn probe_git_outside_a_repo_returns_none() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(probe_git(dir.path()).ok(), Some(None));
+    }
+
+    #[test]
+    fn auxiliary_git_start_failure_is_not_absence() {
+        let failed = std::io::Error::other("git failed to start");
+        assert!(output_if_git_started(Err(failed)).is_none());
+    }
+
+    #[test]
+    fn probe_git_sees_a_staged_submodule_pointer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sub = root.join("sub");
+        let top = root.join("top");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::create_dir(&top).unwrap();
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&sub)
+            .args(["init"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&sub)
+            .args([
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "one",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&top)
+            .args(["init"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&top)
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub.to_str().unwrap(),
+                "mod",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&top)
+            .args([
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-m",
+                "base",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&sub)
+            .args([
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "two",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(top.join("mod"))
+            .args(["fetch"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(top.join("mod"))
+            .args(["checkout", "FETCH_HEAD"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&top)
+            .args(["add", "mod"])
+            .status()
+            .unwrap()
+            .success());
+        let (_, staged) = probe_git(&top).unwrap().expect("repo");
+        assert!(staged.staged, "{staged:?}");
+        assert!(!staged.unstaged && !staged.untracked, "{staged:?}");
+
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&top)
+            .args([
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-m",
+                "bump",
+            ])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(top.join("mod").join("inside"), b"x").unwrap();
+        let (_, dirty_inside) = probe_git(&top).unwrap().expect("repo");
+        assert!(
+            !dirty_inside.staged && !dirty_inside.unstaged && !dirty_inside.untracked,
+            "{dirty_inside:?}"
+        );
     }
 
     #[test]
