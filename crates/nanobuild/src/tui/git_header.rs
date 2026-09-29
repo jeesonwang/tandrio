@@ -1,6 +1,10 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub fn shorten_cwd(cwd: &Path, home: Option<&Path>) -> String {
@@ -186,6 +190,23 @@ struct ProbeMsg {
 struct Inflight {
     generation: u64,
     started: Instant,
+    cancel: Arc<AtomicBool>,
+}
+
+struct ProbeDone {
+    tx: Sender<ProbeMsg>,
+    generation: u64,
+    result: Option<Result<Option<(String, GitProbe)>, ()>>,
+}
+
+impl Drop for ProbeDone {
+    fn drop(&mut self) {
+        let result = self.result.take().unwrap_or(Err(()));
+        let _ = self.tx.send(ProbeMsg {
+            generation: self.generation,
+            result,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -201,6 +222,7 @@ pub(crate) struct BranchCache {
     last_start: Option<Instant>,
     generation: u64,
     inflight: Option<Inflight>,
+    outstanding: u32,
     tx: Sender<ProbeMsg>,
     rx: Receiver<ProbeMsg>,
 }
@@ -215,6 +237,7 @@ impl BranchCache {
             last_start: None,
             generation: 0,
             inflight: None,
+            outstanding: 0,
             tx,
             rx,
         }
@@ -268,6 +291,7 @@ impl BranchCache {
         self.inflight = Some(Inflight {
             generation: self.generation,
             started: now,
+            cancel: Arc::new(AtomicBool::new(false)),
         });
         self.last_start = Some(now);
     }
@@ -287,16 +311,18 @@ impl BranchCache {
     }
 
     fn abandon_inflight(&mut self) {
-        if self.inflight.is_none() {
-            return;
-        }
-        // A late send from this probe must not match the next one.
+        let inflight = match self.inflight.take() {
+            Some(inflight) => inflight,
+            None => return,
+        };
+        // The worker kills its child. A late result must not match the next probe.
+        inflight.cancel.store(true, Ordering::Release);
         self.generation = self.generation.wrapping_add(1);
-        self.inflight = None;
     }
 
     fn drain_probe_messages(&mut self) {
         while let Ok(message) = self.rx.try_recv() {
+            self.outstanding = self.outstanding.saturating_sub(1);
             self.accept_probe_message(message);
         }
     }
@@ -327,7 +353,8 @@ impl BranchCache {
     }
 
     fn maybe_start(&mut self, now: Instant) {
-        if self.inflight.is_some() || !self.refresh_due(now) {
+        // A timed-out git can still be exiting. Another start would stack workers.
+        if self.inflight.is_some() || self.outstanding > 0 || !self.refresh_due(now) {
             return;
         }
         self.spawn_probe(now);
@@ -352,20 +379,43 @@ impl BranchCache {
         let generation = self.generation;
         let cwd = self.cwd.clone();
         let tx = self.tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        self.outstanding = self.outstanding.saturating_add(1);
         std::thread::spawn(move || {
-            let result = probe_git(&cwd);
-            let _ = tx.send(ProbeMsg { generation, result });
+            let mut done = ProbeDone {
+                tx,
+                generation,
+                result: None,
+            };
+            done.result = Some(probe_git_with(&cwd, cancel_worker.as_ref()));
         });
         self.refresh_requested = false;
         self.last_start = Some(now);
         self.inflight = Some(Inflight {
             generation,
             started: now,
+            cancel,
         });
     }
 }
 
-pub(crate) fn probe_git(cwd: &Path) -> Result<Option<(String, GitProbe)>, ()> {
+impl Drop for BranchCache {
+    fn drop(&mut self) {
+        self.abandon_inflight();
+    }
+}
+
+#[cfg(test)]
+fn probe_git(cwd: &Path) -> Result<Option<(String, GitProbe)>, ()> {
+    static CANCEL: AtomicBool = AtomicBool::new(false);
+    probe_git_with(cwd, &CANCEL)
+}
+
+fn probe_git_with(cwd: &Path, cancel: &AtomicBool) -> Result<Option<(String, GitProbe)>, ()> {
+    if cancelled(cancel) {
+        return Err(());
+    }
     let output = match run_git(
         cwd,
         &[
@@ -378,6 +428,7 @@ pub(crate) fn probe_git(cwd: &Path) -> Result<Option<(String, GitProbe)>, ()> {
             "-z",
         ],
         true,
+        cancel,
     ) {
         Ok(output) => output,
         Err(_) => return Err(()),
@@ -393,47 +444,67 @@ pub(crate) fn probe_git(cwd: &Path) -> Result<Option<(String, GitProbe)>, ()> {
         Some(parsed) => parsed,
         None => return Err(()),
     };
-    Ok(Some((name, finish_probe(cwd, probe))))
+    match finish_probe(cwd, probe, cancel) {
+        Some(probe) => Ok(Some((name, probe))),
+        None => Err(()),
+    }
 }
 
-fn finish_probe(cwd: &Path, mut probe: GitProbe) -> GitProbe {
-    apply_stash(&mut probe, stash_exists(cwd));
-    apply_in_progress(&mut probe, in_progress_exists(cwd));
-    probe
+fn finish_probe(cwd: &Path, mut probe: GitProbe, cancel: &AtomicBool) -> Option<GitProbe> {
+    let stashed = match stash_exists(cwd, cancel) {
+        Some(stashed) => stashed,
+        None => return None,
+    };
+    apply_stash(&mut probe, stashed);
+    let in_progress = match in_progress_exists(cwd, cancel) {
+        Some(in_progress) => in_progress,
+        None => return None,
+    };
+    apply_in_progress(&mut probe, in_progress);
+    Some(probe)
 }
 
-fn stash_exists(cwd: &Path) -> bool {
+fn stash_exists(cwd: &Path, cancel: &AtomicBool) -> Option<bool> {
+    if cancelled(cancel) {
+        return None;
+    }
     match run_git(
         cwd,
         &["rev-parse", "--verify", "--quiet", "refs/stash"],
         false,
+        cancel,
     ) {
-        Ok(output) => output.status.success(),
-        Err(_) => false,
+        Ok(output) => Some(output.status.success()),
+        Err(_) if cancelled(cancel) => None,
+        Err(_) => Some(false),
     }
 }
 
-fn in_progress_exists(cwd: &Path) -> bool {
+fn in_progress_exists(cwd: &Path, cancel: &AtomicBool) -> Option<bool> {
+    if cancelled(cancel) {
+        return None;
+    }
     let mut args = Vec::with_capacity(1 + IN_PROGRESS_GIT_PATHS.len() * 2);
     args.push("rev-parse");
     for marker in IN_PROGRESS_GIT_PATHS {
         args.push("--git-path");
         args.push(marker);
     }
-    let output = match run_git(cwd, &args, false) {
+    let output = match run_git(cwd, &args, false, cancel) {
         Ok(output) => output,
-        Err(_) => return false,
+        Err(_) if cancelled(cancel) => return None,
+        Err(_) => return Some(false),
     };
     if !output.status.success() {
-        return false;
+        return Some(false);
     }
     let text = String::from_utf8_lossy(&output.stdout);
     for line in text.lines() {
         if git_path_exists(cwd, line.trim()) {
-            return true;
+            return Some(true);
         }
     }
-    false
+    Some(false)
 }
 
 fn git_path_exists(cwd: &Path, printed: &str) -> bool {
@@ -453,7 +524,12 @@ fn not_a_git_repository(bytes: &[u8]) -> bool {
     String::from_utf8_lossy(bytes).contains("not a git repository")
 }
 
-fn run_git(cwd: &Path, args: &[&str], capture_stderr: bool) -> std::io::Result<Output> {
+fn run_git(
+    cwd: &Path,
+    args: &[&str],
+    capture_stderr: bool,
+    cancel: &AtomicBool,
+) -> std::io::Result<Output> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -470,11 +546,78 @@ fn run_git(cwd: &Path, args: &[&str], capture_stderr: bool) -> std::io::Result<O
     } else {
         command.stderr(Stdio::null());
     }
-    command.output()
+    command_output(&mut command, cancel)
+}
+
+fn cancelled(cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::Acquire)
+}
+
+fn cancelled_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "git probe cancelled")
+}
+
+fn command_output(command: &mut Command, cancel: &AtomicBool) -> std::io::Result<Output> {
+    if cancelled(cancel) {
+        return Err(cancelled_error());
+    }
+    let mut child = command.spawn()?;
+    let stdout = spawn_reader(child.stdout.take());
+    let stderr = spawn_reader(child.stderr.take());
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if cancelled(cancel) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = join_reader(stdout);
+                    let _ = join_reader(stderr);
+                    return Err(cancelled_error());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = join_reader(stdout);
+                let _ = join_reader(stderr);
+                return Err(err);
+            }
+        }
+    };
+    let _ = child.wait();
+    Ok(Output {
+        status,
+        stdout: join_reader(stdout),
+        stderr: join_reader(stderr),
+    })
+}
+
+fn spawn_reader<R>(pipe: Option<R>) -> Option<JoinHandle<Vec<u8>>>
+where
+    R: Read + Send + 'static,
+{
+    pipe.map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    })
+}
+
+fn join_reader(handle: Option<JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    match handle {
+        Some(handle) => handle.join().unwrap_or_default(),
+        None => Vec::new(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
     use std::time::Instant;
 
     use super::*;
@@ -746,6 +889,59 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc ddd path/conflict\0\
             Some("⎇ main")
         );
         assert!(cache.inflight_is_none());
+    }
+
+    #[test]
+    fn branch_probe_does_not_stack_while_a_worker_is_unfinished() {
+        let mut cache = BranchCache::new();
+        let now = Instant::now();
+        cache.begin_for_test(now);
+        cache.outstanding = 1;
+        cache.request_refresh();
+        cache.poll(now + BRANCH_REFRESH_INTERVAL + Duration::from_secs(1));
+        assert!(
+            cache.inflight_is_none(),
+            "a live worker must block the next git probe"
+        );
+        assert_eq!(cache.outstanding, 1);
+
+        cache
+            .tx
+            .send(ProbeMsg {
+                generation: 0,
+                result: Err(()),
+            })
+            .unwrap();
+        cache.poll(now + BRANCH_REFRESH_INTERVAL + Duration::from_secs(1));
+        assert!(
+            !cache.inflight_is_none(),
+            "a finished worker must allow the next probe"
+        );
+        assert_eq!(cache.outstanding, 1);
+    }
+
+    #[test]
+    fn branch_probe_stops_a_cancelled_child() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            flag.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let mut command = Command::new("sleep");
+        command
+            .arg("2")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let result = command_output(&mut command, &cancel);
+        assert!(result.is_err(), "cancelled sleep should not report success");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "child ran for {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
