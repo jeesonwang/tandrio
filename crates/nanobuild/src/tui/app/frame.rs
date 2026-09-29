@@ -18,6 +18,11 @@ impl TuiView {
     }
 
     pub(super) fn draw_at(&mut self, now: Instant) -> io::Result<()> {
+        self.poll_branch(now);
+        self.draw_frame(now)
+    }
+
+    pub(super) fn draw_frame(&mut self, now: Instant) -> io::Result<()> {
         if let Ok(size) = self.terminal.size() {
             self.width = size.width;
             self.height = size.height;

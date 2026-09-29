@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use crate::config::{FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
-use crate::tui::{git_branch, NullView, SessionView, TuiView};
+use crate::tui::{NullView, SessionView, TuiView};
 
 #[cfg(test)]
 use crate::config::{ModelCapabilities, ProviderDefinition};
@@ -242,8 +242,7 @@ pub async fn run_session_ui_with_input_options(
         }
     };
     let items = handle.items().await.unwrap_or_default();
-    // spec §9: GetItems → git branch (500ms) → then alt-screen.
-    let branch = git_branch(&handle.cwd());
+    // Footer branch is probed on the frame clock; do not block alt-screen on git.
     let live_auto_compact_threshold =
         Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let factory = host_session_factory(
@@ -270,7 +269,7 @@ pub async fn run_session_ui_with_input_options(
             None,
             first_prompt,
             sampler,
-            branch,
+            None,
             factory,
             config_path,
             follow_up_behavior,
@@ -294,7 +293,7 @@ pub async fn run_session_ui_with_input_options(
                 return 2;
             }
         };
-        view.set_header(branch.as_deref(), &cwd);
+        view.set_header(None, &cwd);
         view.set_theme(theme);
         view.set_run_edit_cards(run_edit_cards);
         view.replace_items(&items);
@@ -309,7 +308,7 @@ pub async fn run_session_ui_with_input_options(
             Some(term_rx),
             first_prompt,
             sampler,
-            branch,
+            None,
             factory,
             config_path,
             follow_up_behavior,

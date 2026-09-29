@@ -258,6 +258,22 @@ fn set_header_draws_branch_name() {
 }
 
 #[test]
+fn turn_end_requests_a_branch_refresh_without_painting_a_guess() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(Some("ignored"), Path::new("/tmp"));
+    v.tick(Instant::now());
+    let status = buffer_row(&v, status_footer_row(&v));
+    assert!(!status.contains('⎇'), "{status}");
+    v.apply_event(&SessionEvent::TurnEnded {
+        prompt_id: "p".into(),
+        outcome: shell::TurnOutcome::Completed {
+            final_text: String::new(),
+        },
+    });
+    assert!(v.branch_refresh_requested());
+}
+
+#[test]
 fn assistant_markdown_marks_are_visible() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.apply_event(&SessionEvent::TextDelta {

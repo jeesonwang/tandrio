@@ -1,6 +1,3 @@
-// The probe stays unwired until the paint path calls BranchCache.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -16,34 +13,6 @@ pub fn shorten_cwd(cwd: &Path, home: Option<&Path>) -> String {
         }
     }
     cwd.display().to_string()
-}
-
-pub fn git_branch(cwd: &Path) -> Option<String> {
-    let cwd = cwd.to_path_buf();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&cwd)
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output();
-        let _ = tx.send(output);
-    });
-    match rx.recv_timeout(Duration::from_millis(500)) {
-        Ok(Ok(out)) if out.status.success() => {
-            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if name.is_empty() {
-                None
-            } else {
-                Some(name)
-            }
-        }
-        _ => None,
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,6 +233,10 @@ impl BranchCache {
         self.refresh_requested = true;
     }
 
+    pub(crate) fn refresh_requested(&self) -> bool {
+        self.refresh_requested
+    }
+
     pub(crate) fn poll(&mut self, now: Instant) -> Option<&BranchSegment> {
         if self.probe_timed_out(now) {
             self.abandon_inflight();
@@ -357,7 +330,7 @@ impl BranchCache {
     }
 
     fn refresh_due(&self, now: Instant) -> bool {
-        if self.refresh_requested {
+        if self.refresh_requested() {
             return true;
         }
         match self.last_start {
@@ -496,12 +469,6 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-
-    #[test]
-    fn git_branch_none_outside_repo() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(git_branch(dir.path()), None);
-    }
 
     #[test]
     fn shorten_cwd_replaces_home_prefix() {

@@ -94,13 +94,13 @@ use super::turn_status::TurnStatus;
 use super::BG_RESET;
 use super::{
     compose_status_line, shorten_cwd, slash_argument_ghost, slash_ghost, slash_matches_with,
-    tool_label, AnchorPoint, BranchSegment, EntryId, Focus, HeaderPresentation, InputBox,
-    LineStyle, PaintedLine, ScrollAnchor, SessionView, SkillSlashEntry, SpanRole, SpanStyle,
-    StatusLineInput, SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg, ToolStatus,
-    TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR, ACCENT_PRIMARY, ACCENT_SUCCESS,
-    BACKGROUND, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META,
-    DIM, FAILED, FG, FRAME, INPUT_BORDER, INPUT_FOCUS, MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER,
-    TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    tool_label, AnchorPoint, BranchCache, BranchSegment, EntryId, Focus, HeaderPresentation,
+    InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView, SkillSlashEntry, SpanRole,
+    SpanStyle, StatusLineInput, SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg,
+    ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR, ACCENT_PRIMARY,
+    ACCENT_SUCCESS, BACKGROUND, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT,
+    DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER, INPUT_FOCUS, MUTED, OK,
+    RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 use super::{cue_palette, queue_palette, theme_paint, todo_palette};
 #[cfg(test)]
@@ -256,6 +256,7 @@ pub struct TuiView {
     model_provider_count: usize,
     thinking_level: Option<String>,
     branch_segment: Option<BranchSegment>,
+    branch_cache: BranchCache,
     cwd: PathBuf,
     cwd_disp: String,
     bypass: bool,
@@ -383,6 +384,7 @@ impl TuiView {
             model_provider_count: 0,
             thinking_level: None,
             branch_segment: None,
+            branch_cache: BranchCache::new(),
             cwd: PathBuf::new(),
             cwd_disp: String::new(),
             bypass: false,

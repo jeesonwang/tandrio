@@ -15,7 +15,7 @@ use crate::config::{
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::ToastKind;
-use crate::tui::{git_branch, skill_slash_entries, NullView, SessionView, SystemKind};
+use crate::tui::{skill_slash_entries, NullView, SessionView, SystemKind};
 use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
 
 use super::commands::send_prompt;
@@ -75,7 +75,6 @@ pub async fn run_session_loop(
         live_auto_compact_threshold.clone(),
     );
     let mut view = NullView::default();
-    let branch = git_branch(&handle.cwd());
     run_session_loop_with_max_turns(
         handle,
         events,
@@ -85,7 +84,7 @@ pub async fn run_session_loop(
         None,
         first_prompt,
         sampler,
-        branch,
+        None,
         factory,
         None,
         FollowUpBehavior::Queue,
@@ -118,7 +117,6 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
     factory: SessionFactory,
     view: &mut V,
 ) -> i32 {
-    let branch = git_branch(&handle.cwd());
     let live_auto_compact_threshold =
         Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let route_memory = RouteMemory::from_wiring(&wiring, &sampler);
@@ -131,7 +129,7 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
         term_rx,
         first_prompt,
         sampler,
-        branch,
+        None,
         factory,
         None,
         FollowUpBehavior::Queue,
