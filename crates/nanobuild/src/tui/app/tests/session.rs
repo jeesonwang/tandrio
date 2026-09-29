@@ -96,7 +96,7 @@ fn replace_items_keeps_usage_in_header() {
     });
     v.replace_items(&[]);
     v.tick(Instant::now());
-    let header = buffer_row(&v, header_y(&v));
+    let header = buffer_row(&v, status_footer_row(&v));
     assert!(
         header.contains("12K") || header.contains(&fmt_tokens(12_000)),
         "rewind usage should survive replace_items: {header:?}"
@@ -113,7 +113,7 @@ fn reset_usage_clears_header_tokens() {
     v.replace_items(&[]);
     v.reset_usage();
     v.tick(Instant::now());
-    let header = buffer_row(&v, header_y(&v));
+    let header = buffer_row(&v, status_footer_row(&v));
     assert!(
         !header.contains("12K"),
         "reset_usage should hide used tokens: {header:?}"
@@ -162,7 +162,7 @@ fn header_token_span_warns_at_threshold_not_cwd() {
         used_tokens: 217_600,
     });
     v.tick(Instant::now());
-    let y = header_y(&v);
+    let y = status_footer_row(&v);
     let header = buffer_row(&v, y);
     let token = format!("{} / {}", fmt_tokens(217_600), fmt_tokens(256_000));
     assert!(
@@ -191,7 +191,7 @@ fn header_token_span_uses_session_auto_compact_threshold() {
     v.set_auto_compact_threshold_percent(80);
     v.apply_event(&SessionEvent::Usage { used_tokens: 80 });
     v.tick(Instant::now());
-    let y = header_y(&v);
+    let y = status_footer_row(&v);
     let token = format!("{} / {}", fmt_tokens(80), fmt_tokens(100));
     assert!(
         buffer_row(&v, y).contains(&token),
@@ -227,18 +227,61 @@ fn set_header_draws_branch_name() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
     v.tick(Instant::now());
-    let y = header_y(&v);
+    let absent = buffer_row(&v, status_footer_row(&v));
+    assert!(
+        !absent.contains("nanobuild-mvp"),
+        "set_header ignores the branch argument: {absent:?}"
+    );
+    v.set_branch_segment(Some(BranchSegment {
+        name: "nanobuild-mvp".into(),
+        glyphs: String::new(),
+    }));
+    v.tick(Instant::now());
+    let y = status_footer_row(&v);
     let header = buffer_row(&v, y);
     assert!(
-        header.contains("nanobuild-mvp"),
-        "header missing branch: {header:?}"
+        header.contains("⎇ nanobuild-mvp"),
+        "status row missing branch: {header:?}"
     );
-    let buf = v.test_backend().buffer();
-    let branch_fg = Color::Rgb(ACCENT_PRIMARY.0, ACCENT_PRIMARY.1, ACCENT_PRIMARY.2);
-    assert!(
-        (0..buf.area().width).any(|x| buf[(x, y)].fg == branch_fg),
-        "ACCENT_PRIMARY color not painted: {header:?}"
+    assert_eq!(
+        fg_of_text(&v, y, "⎇ nanobuild-mvp"),
+        rgb(ACCENT_PRIMARY),
+        "branch should use ACCENT_PRIMARY\n{}",
+        v.test_backend()
     );
+    assert_eq!(
+        fg_of_text(&v, y, "/tmp"),
+        rgb(FG),
+        "cwd should stay FG\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn turn_end_requests_a_branch_refresh_without_painting_a_guess() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(Some("ignored"), Path::new("/tmp"));
+    v.tick(Instant::now());
+    let status = buffer_row(&v, status_footer_row(&v));
+    assert!(!status.contains('⎇'), "{status}");
+    v.apply_event(&SessionEvent::TurnEnded {
+        prompt_id: "p".into(),
+        outcome: shell::TurnOutcome::Completed {
+            final_text: String::new(),
+        },
+    });
+    assert!(v.branch_refresh_requested());
+}
+
+#[test]
+fn in_flight_branch_probe_keeps_the_frame_clock() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(None, Path::new("/tmp"));
+    v.tick(Instant::now());
+    let status = buffer_row(&v, status_footer_row(&v));
+    assert!(!status.contains('⎇'), "{status}");
+    assert!(!v.branch_refresh_requested());
+    assert!(v.needs_frame());
 }
 
 #[test]
@@ -547,7 +590,8 @@ fn expanded_search_uses_relative_paths_without_premature_truncation() {
     v.transcript.set_collapsed(id, false);
     v.draw().expect("draw search output");
 
-    let visible = (v.geometry.transcript_area.y..v.test_backend().buffer().area().height)
+    let transcript = v.geometry.transcript_area;
+    let visible = (transcript.y..transcript.bottom())
         .map(|y| buffer_row(&v, y))
         .collect::<Vec<_>>()
         .join("\n");

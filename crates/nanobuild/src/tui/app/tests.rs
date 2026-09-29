@@ -8,7 +8,7 @@ use crate::extensions_ui::SkillModalGroup;
 use crate::input::{parse_input, ParsedInput, SlashCommand};
 use crate::settings_menu::SettingId;
 use crate::tui::overlays::settings::sample_snapshot;
-use crate::tui::{can_start_interactive_tui, fmt_tokens, AnchorPoint};
+use crate::tui::{can_start_interactive_tui, fmt_tokens, token_usage_style, AnchorPoint};
 use crate::ui::ModelPickerEntry;
 use crate::ui::{
     McpsOverlayRow, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
@@ -713,6 +713,15 @@ fn content_x(v: &TuiView) -> u16 {
 
 fn header_y(v: &TuiView) -> u16 {
     super::super::card::outer_vpad(v.height)
+}
+
+fn status_footer_row(v: &TuiView) -> u16 {
+    let footer = v.geometry.footer_area;
+    assert!(
+        footer.height >= 2,
+        "status footer row requires a two-row footer, got {footer:?}"
+    );
+    footer.y
 }
 
 fn row_above_input(v: &TuiView) -> (u16, String) {

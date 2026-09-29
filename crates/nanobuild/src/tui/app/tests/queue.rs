@@ -67,7 +67,6 @@ fn set_queue_auto_shows_unfocused() {
         "an empty composer can send the running queue head\n{}",
         v.test_backend()
     );
-    assert!(buffer_has(&v, "queued 2"), "{}", v.test_backend());
     assert!(buffer_has(&v, "≡ Queue 2"), "{}", v.test_backend());
     assert!(buffer_has(&v, "↳"), "{}", v.test_backend());
     assert!(buffer_has(&v, "↑ to review"), "{}", v.test_backend());
@@ -1209,7 +1208,7 @@ fn hidden_open_queue_selects_last_row() {
 }
 
 #[test]
-fn painted_queue_does_not_reserve_follow_cue_row() {
+fn painted_queue_keeps_the_follow_cue() {
     let mut v = TuiView::headless_for_test(80, 24);
     fill_users(&mut v, 40);
     let _ = v.draw();
@@ -1221,26 +1220,12 @@ fn painted_queue_does_not_reserve_follow_cue_row() {
         !v.follow,
         "scrolled-up transcript must still be off the bottom"
     );
-    let gap = v
-        .geometry
-        .queue_list_area
-        .y
-        .saturating_sub(v.geometry.transcript_area.bottom());
-    assert!(
-        gap <= 1,
-        "at most turn status may sit between transcript and the list (gap {gap})\n{}",
-        v.test_backend()
-    );
-    if gap == 1 {
-        let chrome = buffer_row(&v, v.geometry.transcript_area.bottom());
-        assert!(
-            !chrome.trim().is_empty() && !chrome.contains("Jump"),
-            "the chrome row must be status, not a blank follow-cue\n{chrome}\n{}",
-            v.test_backend()
-        );
-    }
-    assert_eq!(v.geometry.cue_area.height, 0);
-    assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE), "{}", v.test_backend());
+    assert!(v.geometry.cue_area.height > 0);
+    assert!(buffer_has(&v, JUMP_TO_BOTTOM_CUE), "{}", v.test_backend());
+    let status = buffer_row(&v, status_footer_row(&v));
+    let action = buffer_row(&v, footer_row(&v));
+    assert!(!status.contains('↓'), "{status:?}");
+    assert!(!action.contains('↓'), "{action:?}");
 }
 
 #[test]
@@ -1751,10 +1736,25 @@ fn narrow_queue_keeps_confirm_and_cancel_hints() {
 }
 
 #[test]
-fn paint_footer_separates_queue_and_action() {
-    let line = paint_footer("model · queued 2", "↵ Send", 40);
-    assert_eq!(line.width(), 40);
-    assert_fg_only(span_containing(&line, "model"), MUTED);
-    assert_fg_only(span_containing(&line, "queued 2"), MUTED);
-    assert_fg_only(span_containing(&line, "↵ Send"), MUTED);
+fn status_line_omits_queued_and_action_starts_at_column_zero() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_model("model");
+    seed_two_queued(&mut v);
+    let status: String = v
+        .prepare_status_line(40)
+        .spans
+        .iter()
+        .map(|span| span.content.clone())
+        .collect();
+    assert!(!status.contains("queued"), "{status}");
+    let action = v.prepare_action_line(40, false, false);
+    let text: String = action
+        .spans
+        .iter()
+        .map(|span| span.content.clone())
+        .collect();
+    assert_eq!(text, "↵ Send now   Ctrl+O Steer");
+    assert_eq!(action.spans.len(), 1);
+    assert!(!text.starts_with(' '));
+    assert_eq!(action.spans[0].style.fg, Some(rgb(MUTED)));
 }

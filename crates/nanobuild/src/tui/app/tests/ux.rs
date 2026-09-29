@@ -97,25 +97,17 @@ fn ux_new_output_has_a_header_entry_with_queue_visible() {
     });
     v.draw().unwrap();
     assert!(v.geometry.cue_area.height > 0);
-    assert_eq!(v.geometry.header_cue_area.height, 0, "avoid duplicate cues");
     seed_two_queued(&mut v);
     v.draw().unwrap();
-    let y = header_y(&v);
-    assert!(
-        buffer_row(&v, y).contains("New output"),
-        "{}",
-        v.test_backend()
-    );
-    assert!(
-        !buffer_row(&v, y).contains("esc"),
-        "header fallback stays short\n{}",
-        v.test_backend()
-    );
-    let x = (0..40).find(|&x| cell_symbol(&v, x, y) == "↓").unwrap();
+    assert!(v.overlays.queue_painted());
+    assert!(v.geometry.cue_area.height > 0);
+    assert!(buffer_has(&v, NEW_MESSAGES_CUE), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "↓ New output"), "{}", v.test_backend());
+    let button = v.geometry.cue_button;
     v.handle_crossterm(Event::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: x,
-        row: y,
+        column: button.x,
+        row: button.y,
         modifiers: KeyModifiers::NONE,
     }));
     v.draw().unwrap();
@@ -262,7 +254,8 @@ fn ux_narrow_footer_keeps_actions_and_cancel_without_overflow() {
     for width in 0..=80 {
         for (bypass, accept_edits) in [(false, false), (true, false), (false, true)] {
             v.set_permission_mode(bypass, accept_edits);
-            assert!(v.prepare_footer(width, false, false).width() <= width);
+            assert!(v.prepare_status_line(width).width() <= width);
+            assert!(v.prepare_action_line(width, false, false).width() <= width);
         }
     }
 }
@@ -274,8 +267,13 @@ fn ux_footer_keeps_context_actions_and_permission_mode() {
     v.input.set_text("draft");
     v.draw().unwrap();
     let footer = buffer_row(&v, footer_row(&v));
+    let status = buffer_row(&v, status_footer_row(&v));
     assert!(footer.contains("? Help"), "{footer:?}");
     assert!(!footer.contains("↵ Send"), "{footer:?}");
+    assert!(
+        status.contains("long-model-name") || status.contains('…'),
+        "status row should hold the model: {status:?}"
+    );
     assert!(!footer.contains("⇧↵ New line"), "{footer:?}");
     seed_two_queued(&mut v);
     v.draw().unwrap();

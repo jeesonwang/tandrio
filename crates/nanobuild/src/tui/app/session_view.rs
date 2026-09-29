@@ -1,5 +1,25 @@
 use super::*;
 
+impl TuiView {
+    pub(crate) fn set_branch_segment(&mut self, segment: Option<BranchSegment>) {
+        self.branch_segment = segment;
+        self.dirty = true;
+    }
+
+    pub(super) fn poll_branch(&mut self, now: Instant) {
+        let before = self.branch_cache.shown().cloned();
+        let after = self.branch_cache.poll(now).cloned();
+        if before != after {
+            self.set_branch_segment(after);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn branch_refresh_requested(&self) -> bool {
+        self.branch_cache.refresh_requested()
+    }
+}
+
 impl SessionView for TuiView {
     fn echo_user(&mut self, text: &str) {
         self.return_to_bottom();
@@ -25,6 +45,9 @@ impl SessionView for TuiView {
         if let SessionEvent::Notice { text } = event {
             self.toast(text, Duration::from_secs(2), ToastKind::Info);
             return;
+        }
+        if matches!(event, SessionEvent::TurnEnded { .. }) {
+            self.branch_cache.request_refresh();
         }
         if let SessionEvent::TodosUpdated {
             items, generation, ..
@@ -246,11 +269,13 @@ impl SessionView for TuiView {
     }
 
     fn set_header(&mut self, branch: Option<&str>, cwd: &Path) {
-        self.branch = branch.map(str::to_string);
+        let _ = branch;
         self.cwd = cwd.to_path_buf();
         self.transcript.set_cwd(cwd);
         self.cwd_disp = shorten_cwd(cwd, dirs::home_dir().as_deref());
-        self.dirty = true;
+        self.branch_cache.set_cwd(cwd);
+        self.branch_cache.request_refresh();
+        self.set_branch_segment(self.branch_cache.shown().cloned());
     }
 
     fn set_context_window(&mut self, window: u64) {
@@ -290,6 +315,10 @@ impl SessionView for TuiView {
         Duration::from_millis(16)
     }
 
+    fn branch_poll_interval(&self) -> Option<Duration> {
+        Some(crate::tui::BRANCH_REFRESH_INTERVAL)
+    }
+
     fn needs_frame(&self) -> bool {
         self.dirty
             || self.tool_animation_active()
@@ -297,9 +326,12 @@ impl SessionView for TuiView {
             || self.toast.as_ref().is_some_and(|toast| toast.visible)
             || self.copy_in_flight > 0
             || self.paste_in_flight > 0
+            || self.branch_cache.refresh_requested()
+            || self.branch_cache.probe_in_flight()
     }
 
     fn tick(&mut self, now: Instant) {
+        self.poll_branch(now);
         self.drain_copy_results();
         self.drain_paste_results();
         if self
@@ -318,7 +350,7 @@ impl SessionView for TuiView {
         }
         let status_animate = self.turn_status.advance(now);
         if self.dirty || tool_animate || status_animate {
-            let _ = self.draw_at(now);
+            let _ = self.draw_frame(now);
         }
     }
 

@@ -1190,7 +1190,7 @@ fn allocate_stacked_screen_inner(req: LayoutRequest) -> ScreenLayout {
     }
     trans = trans.saturating_add(extra);
 
-    with_header_transcript_gap(stack_screen(
+    fold_header_into_status_row(stack_screen(
         LayoutMode::Normal,
         w,
         h,
@@ -1210,18 +1210,33 @@ fn allocate_stacked_screen_inner(req: LayoutRequest) -> ScreenLayout {
     ))
 }
 
-fn with_header_transcript_gap(mut screen: ScreenLayout) -> ScreenLayout {
-    if screen.mode != LayoutMode::Normal {
-        return screen;
-    }
-    if screen.header.height == 0 || screen.transcript.height <= 1 {
+fn fold_header_into_status_row(mut screen: ScreenLayout) -> ScreenLayout {
+    if screen.mode != LayoutMode::Normal || screen.header.height == 0 {
         return screen;
     }
     if screen.transcript.y != screen.header.bottom() {
         return screen;
     }
-    screen.transcript.y = screen.transcript.y.saturating_add(1);
-    screen.transcript.height = screen.transcript.height.saturating_sub(1);
+    let lift = screen.header.height;
+    let header_bottom = screen.header.bottom();
+    for band in [
+        &mut screen.transcript,
+        &mut screen.card,
+        &mut screen.confirmation,
+        &mut screen.cue,
+        &mut screen.toast,
+        &mut screen.status,
+        &mut screen.todo_list,
+        &mut screen.queue_list,
+        &mut screen.input,
+        &mut screen.footer,
+    ] {
+        if band.y >= header_bottom {
+            band.y = band.y.saturating_sub(lift);
+        }
+    }
+    screen.header.height = 0;
+    screen.footer.height = screen.footer.height.saturating_add(lift);
     screen
 }
 
@@ -1598,30 +1613,69 @@ mod tests {
         assert_eq!(outer_vpad(6), 0);
     }
 
+    fn next_band_y(screen: &ScreenLayout) -> u16 {
+        for band in [
+            screen.status,
+            screen.todo_list,
+            screen.queue_list,
+            screen.input,
+            screen.footer,
+        ] {
+            if band.height > 0 {
+                return band.y;
+            }
+        }
+        panic!("no band after the transcript: {screen:?}");
+    }
+
     #[test]
-    fn allocate_screen_gaps_header_from_transcript_when_tall() {
+    fn allocate_screen_folds_the_header_into_a_second_footer_row() {
         let wide = allocate_screen(req(80, 24));
-        assert_eq!(wide.header.height, 1);
-        assert!(wide.transcript.height > 1);
-        assert_eq!(
-            wide.transcript.y,
-            wide.header.bottom().saturating_add(1),
-            "Grok leaves one row between the status/header bar and scrollback"
-        );
+        assert_eq!(wide.header.height, 0);
+        assert_eq!(wide.footer.height, 2);
+        assert_eq!(wide.transcript.y, 1);
+        assert_eq!(wide.footer.bottom(), 23);
+        assert_eq!(next_band_y(&wide), wide.transcript.bottom());
+
         let short = allocate_screen(req(20, 12));
-        assert_eq!(short.header.height, 1);
-        assert!(short.transcript.height >= 1);
-        assert_eq!(
-            short.transcript.y,
-            short.header.bottom().saturating_add(1),
-            "short terminals still leave a row so the selection box misses branch/cwd"
-        );
+        assert_eq!(short.header.height, 0);
+        assert_eq!(short.footer.height, 2);
+        assert_eq!(next_band_y(&short), short.transcript.bottom());
+    }
+
+    #[test]
+    fn allocate_screen_keeps_only_the_action_row_when_the_header_would_drop() {
+        let screen = allocate_screen(req(20, 5));
+        assert_eq!(screen.mode, LayoutMode::Normal);
+        assert_eq!(screen.header.height, 0);
+        assert_eq!(screen.footer.height, 1);
+        assert_eq!(screen.transcript.height, 1);
+        assert_eq!(screen.input.height, 3);
+    }
+
+    #[test]
+    fn tiny_permission_and_slash_still_have_no_footer() {
+        let mut perm = req(20, 6);
+        perm.permission = true;
+        perm.permission_body_lines = 8;
+        perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
+        let screen = allocate_screen(perm);
+        assert_eq!(screen.mode, LayoutMode::PermissionTiny);
+        assert_eq!(screen.header.height, 0);
+        assert_eq!(screen.footer.height, 0);
+
+        let mut slash = req(20, 6);
+        slash.slash_rows = 8;
+        let screen = allocate_screen(slash);
+        assert_eq!(screen.mode, LayoutMode::SlashTiny);
+        assert_eq!(screen.header.height, 0);
+        assert_eq!(screen.footer.height, 0);
     }
 
     #[test]
     fn allocate_screen_adds_vertical_pad_when_tall() {
         let wide = allocate_screen(req(80, 24));
-        assert_eq!(wide.header.y, 1);
+        assert_eq!(wide.transcript.y, 1);
         assert_eq!(wide.footer.bottom(), 23);
         let above_input = if wide.status.height > 0 {
             wide.status.bottom()
@@ -1633,7 +1687,11 @@ mod tests {
             "status sits on the input top border like Grok, not a blank row"
         );
         let short = allocate_screen(req(20, 6));
-        assert_eq!(short.header.y, 0);
+        let first = [short.transcript, short.input, short.footer]
+            .into_iter()
+            .find(|part| part.height > 0)
+            .expect("short screen has a content band");
+        assert_eq!(first.y, 0);
     }
 
     #[test]

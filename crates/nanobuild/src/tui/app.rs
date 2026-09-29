@@ -92,17 +92,17 @@ use super::todo_list::{
 use super::turn_status::TurnStatus;
 #[cfg(test)]
 use super::BG_RESET;
-use super::{cue_palette, queue_palette, theme_paint, todo_palette};
 use super::{
-    fmt_tokens, footer_model_segment, render_header, shorten_cwd, slash_argument_ghost,
-    slash_ghost, slash_matches_with, token_usage_style, tool_label, AnchorPoint, EntryId, Focus,
-    HeaderPresentation, InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView,
-    SkillSlashEntry, SpanRole, SpanStyle, SystemKind, TerminalColor, ToastKind, ToolFrame,
-    ToolLineBg, ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR,
-    ACCENT_PRIMARY, ACCENT_SUCCESS, BACKGROUND, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK,
-    DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER, INPUT_FOCUS,
-    MUTED, OK, RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    compose_status_line, shorten_cwd, slash_argument_ghost, slash_ghost, slash_matches_with,
+    tool_label, AnchorPoint, BranchCache, BranchSegment, EntryId, Focus, HeaderPresentation,
+    InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView, SkillSlashEntry, SpanRole,
+    SpanStyle, StatusLineInput, SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg,
+    ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR, ACCENT_PRIMARY,
+    ACCENT_SUCCESS, BACKGROUND, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT,
+    DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER, INPUT_FOCUS, MUTED, OK,
+    RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
+use super::{cue_palette, queue_palette, theme_paint, todo_palette};
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::config::{FollowUpBehavior, RunEditCards, ThemePreference};
@@ -193,7 +193,8 @@ pub(crate) struct FrameGeometry {
     confirmation_area: Rect,
     cue_area: Rect,
     cue_button: Rect,
-    header_cue_area: Rect,
+    #[cfg(test)]
+    footer_area: Rect,
     pub(crate) card_layout: Option<CardLayout>,
     modal_row_hits: Vec<(usize, Rect, Option<String>)>,
 }
@@ -254,7 +255,8 @@ pub struct TuiView {
     model_provider: String,
     model_provider_count: usize,
     thinking_level: Option<String>,
-    branch: Option<String>,
+    branch_segment: Option<BranchSegment>,
+    branch_cache: BranchCache,
     cwd: PathBuf,
     cwd_disp: String,
     bypass: bool,
@@ -381,7 +383,8 @@ impl TuiView {
             model_provider: String::new(),
             model_provider_count: 0,
             thinking_level: None,
-            branch: None,
+            branch_segment: None,
+            branch_cache: BranchCache::new(),
             cwd: PathBuf::new(),
             cwd_disp: String::new(),
             bypass: false,

@@ -2,9 +2,13 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
+use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
 use tools::{workspace_display_path, EditDisplay, EditKind, ToolDisplayData, SKILL_STATUS_LOADING};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+use crate::extensions_ui::truncate_ellipsis;
 
 use super::activity::InteractionTarget;
 use super::activity_header::ActivityHeader;
@@ -15,8 +19,9 @@ use super::transcript::sanitize_user_visible;
 use super::wrap::{wrap_spans_with_options, WrapOptions};
 use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
-    ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SystemKind, ToastKind, ToolStatus,
-    TranscriptEntry, TranscriptModel, WrappedRow, ACCENT_ERROR, TIMESTAMP_COLS, WRITING,
+    BranchSegment, ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SystemKind, ToastKind,
+    ToolStatus, TranscriptEntry, TranscriptModel, WrappedRow, ACCENT_ERROR, ACCENT_PRIMARY, FG,
+    MUTED, TIMESTAMP_COLS, WRITING,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
@@ -201,43 +206,6 @@ pub fn permission_cycle_kind(bypass: bool, accept_edits: bool) -> ToastKind {
     }
 }
 
-pub fn render_header(
-    branch: Option<&str>,
-    cwd_disp: &str,
-    used: Option<u64>,
-    window: u64,
-    width: usize,
-) -> String {
-    let prefix = match branch {
-        Some(b) => format!("[{b}]  "),
-        None => String::new(),
-    };
-    let tokens = used.map(|n| format!("{} / {}", fmt_tokens(n), fmt_tokens(window)));
-
-    if let Some(tok) = tokens.as_deref() {
-        let tok_w = display_cols(tok);
-        if tok_w >= width {
-            return truncate_middle(tok, width);
-        }
-        let left_budget = width - tok_w - 1;
-        let left = truncate_middle(&format!("{prefix}{cwd_disp}"), left_budget);
-        let left_w = display_cols(&left);
-        let pad = width - left_w - tok_w;
-        let mut line = left;
-        line.push_str(&" ".repeat(pad));
-        line.push_str(tok);
-        return line;
-    }
-
-    let cwd_budget = width.saturating_sub(display_cols(&prefix));
-    let cwd = truncate_middle(cwd_disp, cwd_budget);
-    let mut line = format!("{prefix}{cwd}");
-    if display_cols(&line) > width {
-        line = truncate_middle(&line, width);
-    }
-    line
-}
-
 /// `/model` submit token. Bare id only for a catalog that is implicit `default`.
 pub(crate) fn model_footer_label(route_name: &str, model_id: &str, implicit_only: bool) -> String {
     if implicit_only {
@@ -275,6 +243,183 @@ pub(crate) fn footer_model_segment(
     model_id.to_string()
 }
 
+pub(crate) struct StatusLineInput<'a> {
+    pub model_id: &'a str,
+    pub provider: &'a str,
+    pub provider_count: usize,
+    pub effort: Option<&'a str>,
+    pub used: Option<u64>,
+    pub window: u64,
+    pub threshold: u8,
+    pub cwd: &'a str,
+    pub branch: Option<&'a BranchSegment>,
+}
+
+struct StatusPiece {
+    text: String,
+    color: (u8, u8, u8),
+}
+
+/// Footer segments that fit in `width`, dropping branch, effort, provider prefix,
+/// cwd, then the bare id down to four columns, then tokens.
+pub(crate) fn compose_status_line(input: &StatusLineInput<'_>, width: usize) -> Line<'static> {
+    let bare = input.model_id;
+    let qualified = footer_model_segment(bare, input.provider, input.provider_count, usize::MAX);
+    let effort = input
+        .effort
+        .filter(|effort| !effort.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let (tokens, token_color) = match input.used {
+        Some(used) => (
+            format!("{} / {}", fmt_tokens(used), fmt_tokens(input.window)),
+            token_usage_style(used, input.window, input.threshold).unwrap_or(FG),
+        ),
+        None => (String::new(), FG),
+    };
+    let branch = match input.branch {
+        Some(segment) => segment.text(),
+        None => String::new(),
+    };
+    let mut pieces = [
+        StatusPiece {
+            text: qualified,
+            color: MUTED,
+        },
+        StatusPiece {
+            text: effort,
+            color: MUTED,
+        },
+        StatusPiece {
+            text: tokens.clone(),
+            color: token_color,
+        },
+        StatusPiece {
+            text: input.cwd.to_string(),
+            color: FG,
+        },
+        StatusPiece {
+            text: branch,
+            color: ACCENT_PRIMARY,
+        },
+    ];
+
+    if status_fits(&pieces, width) {
+        return status_line(&pieces);
+    }
+
+    // Whole branch, then whole effort, before any segment is shortened.
+    pieces[4].text.clear();
+    if status_fits(&pieces, width) {
+        return status_line(&pieces);
+    }
+    pieces[1].text.clear();
+    if status_fits(&pieces, width) {
+        return status_line(&pieces);
+    }
+
+    if pieces[0].text != bare {
+        pieces[0].text = bare.to_string();
+        if status_fits(&pieces, width) {
+            return status_line(&pieces);
+        }
+    }
+
+    if !input.cwd.is_empty() {
+        for budget in (0..display_cols(input.cwd)).rev() {
+            let next = truncate_middle(input.cwd, budget);
+            if next.is_empty() {
+                continue;
+            }
+            pieces[3].text = next;
+            if status_fits(&pieces, width) {
+                return status_line(&pieces);
+            }
+        }
+        pieces[3].text.clear();
+        if status_fits(&pieces, width) {
+            return status_line(&pieces);
+        }
+    }
+
+    let floor = bare.width().min(4);
+    let natural = bare.width();
+    if natural > floor {
+        for budget in (floor..natural).rev() {
+            pieces[0].text = truncate_ellipsis(bare, budget);
+            if status_fits(&pieces, width) {
+                return status_line(&pieces);
+            }
+        }
+    }
+
+    if !tokens.is_empty() {
+        for budget in (0..display_cols(&tokens)).rev() {
+            let next = truncate_middle(&tokens, budget);
+            if next.is_empty() {
+                continue;
+            }
+            pieces[2].text = next;
+            if status_fits(&pieces, width) {
+                return status_line(&pieces);
+            }
+        }
+        pieces[2].text.clear();
+        if status_fits(&pieces, width) {
+            return status_line(&pieces);
+        }
+    }
+
+    // Floor wider than the row: end-ellipsis the bare id and drop every other piece.
+    if floor > width || display_cols(&pieces[0].text) > width {
+        return clipped_model(bare, width);
+    }
+    status_line(&pieces)
+}
+
+fn status_joined(pieces: &[StatusPiece]) -> String {
+    let mut text = String::new();
+    for piece in pieces.iter().filter(|piece| !piece.text.is_empty()) {
+        if !text.is_empty() {
+            text.push_str(" · ");
+        }
+        text.push_str(&piece.text);
+    }
+    text
+}
+
+fn status_fits(pieces: &[StatusPiece], width: usize) -> bool {
+    display_cols(&status_joined(pieces)) <= width
+}
+
+fn status_span(text: impl Into<String>, color: (u8, u8, u8)) -> Span<'static> {
+    Span::styled(
+        text.into(),
+        Style::default().fg(Color::Rgb(color.0, color.1, color.2)),
+    )
+}
+
+fn status_line(pieces: &[StatusPiece]) -> Line<'static> {
+    let mut spans = Vec::new();
+    for piece in pieces.iter().filter(|piece| !piece.text.is_empty()) {
+        if !spans.is_empty() {
+            spans.push(status_span(" · ", MUTED));
+        }
+        spans.push(status_span(piece.text.clone(), piece.color));
+    }
+    Line::from(spans)
+}
+
+fn clipped_model(model_id: &str, width: usize) -> Line<'static> {
+    let text = truncate_ellipsis(model_id, width);
+    if text.is_empty() {
+        Line::default()
+    } else {
+        Line::from(status_span(text, MUTED))
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_footer(
     model: &str,
     bypass: bool,
@@ -2836,31 +2981,66 @@ mod tests {
     fn fmt_tokens_and_header_omits_zero_usage() {
         assert_eq!(fmt_tokens(12), "12");
         assert_eq!(fmt_tokens(12_000), "12K");
-        let h = render_header(
-            Some("nanobuild-mvp"),
-            "~/work/ossp/nanobuild",
-            None,
-            256_000,
+        let branch = BranchSegment {
+            name: "nanobuild-mvp".into(),
+            glyphs: String::new(),
+        };
+        let hidden = compose_status_line(
+            &StatusLineInput {
+                model_id: "",
+                provider: "",
+                provider_count: 0,
+                effort: None,
+                used: None,
+                window: 256_000,
+                threshold: 85,
+                cwd: "~/work/ossp/nanobuild",
+                branch: Some(&branch),
+            },
             80,
         );
-        assert!(h.contains("nanobuild-mvp"));
-        assert!(!h.contains("0 /"));
-        let h2 = render_header(None, "~/x", Some(12_000), 256_000, 80);
-        assert!(h2.contains("12K / 256K"));
+        let hidden_text = status_text(&hidden);
+        assert!(hidden_text.contains("nanobuild-mvp"), "{hidden_text}");
+        assert!(!hidden_text.contains("0 /"), "{hidden_text}");
+        let shown = compose_status_line(
+            &StatusLineInput {
+                model_id: "",
+                provider: "",
+                provider_count: 0,
+                effort: None,
+                used: Some(12_000),
+                window: 256_000,
+                threshold: 85,
+                cwd: "~/x",
+                branch: None,
+            },
+            80,
+        );
+        assert!(status_text(&shown).contains("12K / 256K"));
     }
 
     #[test]
     fn header_keeps_context_when_left_side_needs_truncation() {
-        let h = render_header(
-            Some("nanobuild-mvp"),
-            "~/work/ossp/nanobuild/crates/nanobuild/src/tui",
-            Some(12_000),
-            256_000,
+        let cwd = "~/work/ossp/nanobuild/crates/nanobuild/src/tui";
+        let line = compose_status_line(
+            &StatusLineInput {
+                model_id: "",
+                provider: "",
+                provider_count: 0,
+                effort: None,
+                used: Some(12_000),
+                window: 256_000,
+                threshold: 85,
+                cwd,
+                branch: None,
+            },
             32,
         );
-        assert!(h.ends_with("12K / 256K"), "context disappeared: {h:?}");
-        assert!(h.contains('…'), "left side should be truncated: {h:?}");
-        assert_eq!(display_cols(&h), 32);
+        let text = status_text(&line);
+        assert!(text.contains("12K / 256K"), "context disappeared: {text:?}");
+        assert!(text.contains('…'), "cwd should be truncated: {text:?}");
+        assert!(!text.contains(cwd), "{text:?}");
+        assert!(line.width() <= 32, "{line:?}");
     }
 
     #[test]
@@ -2905,6 +3085,400 @@ mod tests {
             "(xai) Qwen/Qwen3-32B"
         );
         assert_eq!(footer_model_segment("grok-4", "", 2, 80), "grok-4");
+    }
+
+    fn rgb(color: (u8, u8, u8)) -> ratatui::style::Color {
+        ratatui::style::Color::Rgb(color.0, color.1, color.2)
+    }
+
+    fn span_fg(line: &ratatui::text::Line<'_>, needle: &str) -> ratatui::style::Color {
+        line.spans
+            .iter()
+            .find(|span| span.content.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle:?} in {line:?}"))
+            .style
+            .fg
+            .unwrap_or_else(|| panic!("no foreground for {needle:?} in {line:?}"))
+    }
+
+    fn status_text(line: &ratatui::text::Line<'_>) -> String {
+        line.spans.iter().map(|span| span.content.clone()).collect()
+    }
+
+    fn sample(width: usize) -> String {
+        let branch = BranchSegment {
+            name: "main".into(),
+            glyphs: "*".into(),
+        };
+        let line = compose_status_line(
+            &StatusLineInput {
+                model_id: "instruct_model",
+                provider: "xisoft",
+                provider_count: 2,
+                effort: Some("high"),
+                used: Some(12_000),
+                window: 256_000,
+                threshold: 85,
+                cwd: "~/work/ossp/nanobuild",
+                branch: Some(&branch),
+            },
+            width,
+        );
+        assert!(line.width() <= width, "{line:?}");
+        status_text(&line)
+    }
+
+    fn piece_texts(line: &ratatui::text::Line<'_>) -> Vec<String> {
+        line.spans
+            .iter()
+            .filter(|span| span.content.as_ref() != " · ")
+            .map(|span| span.content.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn status_line_orders_segments_and_skips_empty_ones() {
+        let text = sample(120);
+        assert_eq!(
+            text,
+            "(xisoft) instruct_model · high · 12K / 256K · ~/work/ossp/nanobuild · ⎇ main*"
+        );
+        let branch = BranchSegment {
+            name: "main".into(),
+            glyphs: "*".into(),
+        };
+        let line = compose_status_line(
+            &StatusLineInput {
+                model_id: "instruct_model",
+                provider: "xisoft",
+                provider_count: 2,
+                effort: Some("high"),
+                used: Some(12_000),
+                window: 256_000,
+                threshold: 85,
+                cwd: "~/work/ossp/nanobuild",
+                branch: Some(&branch),
+            },
+            120,
+        );
+        let spans: Vec<&str> = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                "(xisoft) instruct_model",
+                " · ",
+                "high",
+                " · ",
+                "12K / 256K",
+                " · ",
+                "~/work/ossp/nanobuild",
+                " · ",
+                "⎇ main*",
+            ]
+        );
+        let branch = BranchSegment {
+            name: "main".into(),
+            glyphs: "*".into(),
+        };
+        let line = compose_status_line(
+            &StatusLineInput {
+                model_id: "instruct_model",
+                provider: "xisoft",
+                provider_count: 1,
+                effort: None,
+                used: None,
+                window: 256_000,
+                threshold: 85,
+                cwd: "~/work",
+                branch: Some(&branch),
+            },
+            80,
+        );
+        let text = status_text(&line);
+        assert_eq!(text, "instruct_model · ~/work · ⎇ main*");
+        assert!(!text.contains("queued"));
+        assert!(!text.contains("0 /"));
+        assert!(line.width() <= 80, "{line:?}");
+    }
+
+    #[test]
+    fn status_line_colors_each_segment() {
+        let branch = BranchSegment {
+            name: "main".into(),
+            glyphs: String::new(),
+        };
+        let line = compose_status_line(
+            &StatusLineInput {
+                model_id: "m",
+                provider: "",
+                provider_count: 1,
+                effort: Some("high"),
+                used: Some(12),
+                window: 100,
+                threshold: 85,
+                cwd: "~/x",
+                branch: Some(&branch),
+            },
+            80,
+        );
+        assert_eq!(span_fg(&line, "m"), rgb(MUTED));
+        assert_eq!(span_fg(&line, "high"), rgb(MUTED));
+        assert_eq!(span_fg(&line, " · "), rgb(MUTED));
+        assert_eq!(span_fg(&line, "12 / 100"), rgb(FG));
+        assert_eq!(span_fg(&line, "~/x"), rgb(FG));
+        assert_eq!(span_fg(&line, "⎇ main"), rgb(ACCENT_PRIMARY));
+        assert!(
+            line.spans.iter().any(|span| span.content.as_ref() == " · "),
+            "separator must be its own span: {line:?}"
+        );
+        assert!(line.width() <= 80, "{line:?}");
+    }
+
+    #[test]
+    fn status_line_drops_in_spec_order() {
+        let full = sample(120);
+        let full_cols = display_cols(&full);
+        assert_eq!(full_cols, 77, "full sample columns");
+
+        let without_branch = sample(full_cols - 1);
+        assert_eq!(
+            without_branch,
+            "(xisoft) instruct_model · high · 12K / 256K · ~/work/ossp/nanobuild"
+        );
+        assert!(!without_branch.contains('⎇'));
+        assert!(!without_branch.contains("main"));
+
+        let without_effort = sample(display_cols(&without_branch) - 1);
+        assert_eq!(
+            without_effort,
+            "(xisoft) instruct_model · 12K / 256K · ~/work/ossp/nanobuild"
+        );
+        assert!(!without_effort.contains("high"));
+        assert!(!without_effort.contains("hi"));
+
+        let bare = sample(display_cols(&without_effort) - 1);
+        assert_eq!(bare, "instruct_model · 12K / 256K · ~/work/ossp/nanobuild");
+        assert!(!bare.contains("xisoft"));
+        assert!(!bare.contains('…'));
+
+        let cwd_width = display_cols(&bare) - 1;
+        let branch = BranchSegment {
+            name: "main".into(),
+            glyphs: "*".into(),
+        };
+        let cwd_line = compose_status_line(
+            &StatusLineInput {
+                model_id: "instruct_model",
+                provider: "xisoft",
+                provider_count: 2,
+                effort: Some("high"),
+                used: Some(12_000),
+                window: 256_000,
+                threshold: 85,
+                cwd: "~/work/ossp/nanobuild",
+                branch: Some(&branch),
+            },
+            cwd_width,
+        );
+        assert!(cwd_line.width() <= cwd_width, "{cwd_line:?}");
+        let cwd_parts = piece_texts(&cwd_line);
+        assert_eq!(cwd_parts[0], "instruct_model");
+        assert_eq!(cwd_parts[1], "12K / 256K");
+        assert!(cwd_parts[2].contains('…'), "{cwd_parts:?}");
+        assert_ne!(cwd_parts[2], "~/work/ossp/nanobuild");
+        assert!(!status_text(&cwd_line).contains("high"));
+        assert!(!status_text(&cwd_line).contains("xisoft"));
+        assert!(!status_text(&cwd_line).contains('⎇'));
+        let cwd_budget = cwd_width - display_cols("instruct_model · 12K / 256K · ");
+        assert_eq!(
+            cwd_parts[2],
+            truncate_middle("~/work/ossp/nanobuild", cwd_budget)
+        );
+
+        let bare_tokens_cols = display_cols("instruct_model · 12K / 256K");
+        let model_width = bare_tokens_cols - 1;
+        let model_line = compose_status_line(
+            &StatusLineInput {
+                model_id: "instruct_model",
+                provider: "xisoft",
+                provider_count: 2,
+                effort: Some("high"),
+                used: Some(12_000),
+                window: 256_000,
+                threshold: 85,
+                cwd: "~/work/ossp/nanobuild",
+                branch: Some(&branch),
+            },
+            model_width,
+        );
+        assert!(model_line.width() <= model_width, "{model_line:?}");
+        let model_parts = piece_texts(&model_line);
+        assert_eq!(model_parts.len(), 2, "{model_parts:?}");
+        let model_budget = model_width - display_cols(" · 12K / 256K");
+        assert_eq!(
+            model_parts[0],
+            crate::extensions_ui::truncate_ellipsis("instruct_model", model_budget)
+        );
+        assert!(model_parts[0].contains('…'), "{model_parts:?}");
+        assert_ne!(model_parts[0], "instruct_model");
+        assert_eq!(model_parts[1], "12K / 256K");
+        assert!(!status_text(&model_line).contains("~/"));
+        assert!(!status_text(&model_line).contains("high"));
+        assert!(!status_text(&model_line).contains("xisoft"));
+
+        let token_width = 4 + display_cols(" · ") + display_cols("12K / 256K") - 1;
+        let token_line = compose_status_line(
+            &StatusLineInput {
+                model_id: "instruct_model",
+                provider: "xisoft",
+                provider_count: 2,
+                effort: Some("high"),
+                used: Some(12_000),
+                window: 256_000,
+                threshold: 85,
+                cwd: "~/work/ossp/nanobuild",
+                branch: Some(&branch),
+            },
+            token_width,
+        );
+        assert!(token_line.width() <= token_width, "{token_line:?}");
+        let token_parts = piece_texts(&token_line);
+        assert_eq!(token_parts.len(), 2, "{token_parts:?}");
+        assert_eq!(display_cols(&token_parts[0]), 4, "{token_parts:?}");
+        assert_eq!(
+            token_parts[0],
+            crate::extensions_ui::truncate_ellipsis("instruct_model", 4)
+        );
+        assert!(token_parts[1].contains('…'), "{token_parts:?}");
+        assert_ne!(token_parts[1], "12K / 256K");
+        assert!(!status_text(&token_line).contains("high"));
+        assert!(!status_text(&token_line).contains("~/"));
+        assert_eq!(token_line.spans[2].style.fg, Some(rgb(FG)));
+
+        let clipped = compose_status_line(
+            &StatusLineInput {
+                model_id: "instruct_model",
+                provider: "xisoft",
+                provider_count: 2,
+                effort: Some("high"),
+                used: Some(12_000),
+                window: 256_000,
+                threshold: 85,
+                cwd: "~/work/ossp/nanobuild",
+                branch: Some(&branch),
+            },
+            3,
+        );
+        assert!(clipped.width() <= 3, "{clipped:?}");
+        assert_eq!(clipped.spans.len(), 1, "{clipped:?}");
+        assert_eq!(
+            clipped.spans[0].content.as_ref(),
+            crate::extensions_ui::truncate_ellipsis("instruct_model", 3)
+        );
+        assert!(!status_text(&clipped).contains("12K"));
+        assert!(!status_text(&clipped).contains("high"));
+        assert!(!status_text(&clipped).contains("~/"));
+        assert!(!status_text(&clipped).contains("xisoft"));
+
+        let branch = BranchSegment {
+            name: "main".into(),
+            glyphs: "*".into(),
+        };
+        let no_tokens = compose_status_line(
+            &StatusLineInput {
+                model_id: "instruct_model",
+                provider: "xisoft",
+                provider_count: 2,
+                effort: Some("high"),
+                used: None,
+                window: 256_000,
+                threshold: 85,
+                cwd: "~/work/ossp/nanobuild",
+                branch: Some(&branch),
+            },
+            120,
+        );
+        let no_token_text = status_text(&no_tokens);
+        assert!(!no_token_text.contains(" / "));
+        assert!(!no_token_text.contains("12K"));
+        assert!(!no_token_text.contains("256"));
+        assert!(no_token_text.contains("high"));
+        assert!(no_tokens.width() <= 120);
+
+        let zero_window = compose_status_line(
+            &StatusLineInput {
+                model_id: "m",
+                provider: "",
+                provider_count: 1,
+                effort: None,
+                used: Some(12),
+                window: 0,
+                threshold: 85,
+                cwd: "",
+                branch: None,
+            },
+            40,
+        );
+        assert!(status_text(&zero_window).contains("12 / 0"));
+        assert_eq!(span_fg(&zero_window, "12 / 0"), rgb(FG));
+        assert!(zero_window.width() <= 40);
+
+        // 95% exactly, and the window stays under the summary reserve.
+        let hot = compose_status_line(
+            &StatusLineInput {
+                model_id: "m",
+                provider: "",
+                provider_count: 1,
+                effort: None,
+                used: Some(95),
+                window: 100,
+                threshold: 85,
+                cwd: "",
+                branch: None,
+            },
+            40,
+        );
+        assert!(status_text(&hot).contains("95 / 100"));
+        assert_eq!(span_fg(&hot, "95 / 100"), rgb(ACCENT_ERROR));
+
+        // At the threshold and below 95%, still under the summary reserve.
+        let warm = compose_status_line(
+            &StatusLineInput {
+                model_id: "m",
+                provider: "",
+                provider_count: 1,
+                effort: None,
+                used: Some(85),
+                window: 100,
+                threshold: 85,
+                cwd: "",
+                branch: None,
+            },
+            40,
+        );
+        assert!(status_text(&warm).contains("85 / 100"));
+        assert_eq!(span_fg(&warm, "85 / 100"), rgb(WRITING));
+
+        let empty = compose_status_line(
+            &StatusLineInput {
+                model_id: "",
+                provider: "xisoft",
+                provider_count: 2,
+                effort: None,
+                used: None,
+                window: 256_000,
+                threshold: 85,
+                cwd: "",
+                branch: None,
+            },
+            80,
+        );
+        assert_eq!(empty.width(), 0);
+        assert!(empty.spans.is_empty(), "{empty:?}");
     }
 
     #[test]

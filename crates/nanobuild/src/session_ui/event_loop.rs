@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agent::AgentDefinition;
 use futures::StreamExt;
@@ -15,7 +15,7 @@ use crate::config::{
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::ToastKind;
-use crate::tui::{git_branch, skill_slash_entries, NullView, SessionView, SystemKind};
+use crate::tui::{skill_slash_entries, NullView, SessionView, SystemKind};
 use crate::ui::{InputEvent, OverlayCommand, OverlayKind, PromptQueueView};
 
 use super::commands::send_prompt;
@@ -75,7 +75,6 @@ pub async fn run_session_loop(
         live_auto_compact_threshold.clone(),
     );
     let mut view = NullView::default();
-    let branch = git_branch(&handle.cwd());
     run_session_loop_with_max_turns(
         handle,
         events,
@@ -85,7 +84,7 @@ pub async fn run_session_loop(
         None,
         first_prompt,
         sampler,
-        branch,
+        None,
         factory,
         None,
         FollowUpBehavior::Queue,
@@ -118,7 +117,6 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
     factory: SessionFactory,
     view: &mut V,
 ) -> i32 {
-    let branch = git_branch(&handle.cwd());
     let live_auto_compact_threshold =
         Arc::new(AtomicU8::new(sampler.auto_compact_threshold_percent));
     let route_memory = RouteMemory::from_wiring(&wiring, &sampler);
@@ -131,7 +129,7 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
         term_rx,
         first_prompt,
         sampler,
-        branch,
+        None,
         factory,
         None,
         FollowUpBehavior::Queue,
@@ -251,6 +249,13 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
     let mut ticks = tokio::time::interval(view.frame_interval());
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // First fire is one period later, so an idle session is not polled at startup.
+    let branch_period = view
+        .branch_poll_interval()
+        .unwrap_or(Duration::from_secs(3));
+    let mut branch_polls =
+        tokio::time::interval_at(tokio::time::Instant::now() + branch_period, branch_period);
+    branch_polls.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     for warning in &rt.catalog.warnings {
         model_notice(view, warning);
@@ -694,6 +699,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
             },
             _ = ticks.tick(), if view.needs_frame() => view.tick(Instant::now()),
+            _ = branch_polls.tick(), if view.branch_poll_interval().is_some() => {
+                view.tick(Instant::now())
+            },
         }
     }
 }

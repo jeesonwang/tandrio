@@ -883,7 +883,12 @@ fn running_tool_returns_to_waiting_animation_until_turn_ends() {
             final_text: String::new(),
         },
     });
-    v.tick(started + TOOL_ANIMATION_INTERVAL * 3);
+    let settled = started + TOOL_ANIMATION_INTERVAL * 3;
+    v.tick(settled);
+    assert!(v.turn_status.line(settled, 80, None).is_none());
+    assert!(!v.branch_refresh_requested());
+    assert!(v.needs_frame());
+    v.tick(settled + crate::tui::BRANCH_PROBE_TIMEOUT + Duration::from_millis(1));
     assert!(!v.needs_frame());
 }
 
@@ -908,7 +913,7 @@ fn running_tool_animation_keeps_header_context_visible() {
     let started = Instant::now();
     for frame in 0..3 {
         v.tick(started + TOOL_ANIMATION_INTERVAL * frame);
-        let header = buffer_row(&v, header_y(&v));
+        let header = buffer_row(&v, status_footer_row(&v));
         assert!(
             header.contains("12K / 256K"),
             "context disappeared on animation frame {frame}: {header:?}"

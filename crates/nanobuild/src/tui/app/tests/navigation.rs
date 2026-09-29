@@ -472,11 +472,14 @@ fn esc_returns_when_the_queue_hides_the_pill() {
     v.handle_crossterm(key_code(KeyCode::PageUp));
     seed_two_queued(&mut v);
     let _ = v.draw();
-    assert_eq!(v.geometry.cue_area.height, 0);
-    assert!(buffer_has(&v, "↓ Latest"), "{}", v.test_backend());
+    assert!(v.overlays.queue_painted());
+    assert!(v.geometry.cue_area.height > 0);
+    assert!(buffer_has(&v, JUMP_TO_BOTTOM_CUE), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "↓ Latest"), "{}", v.test_backend());
     assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
     assert!(v.follow);
     let _ = v.draw();
+    assert!(!buffer_has(&v, JUMP_TO_BOTTOM_CUE));
     assert!(!buffer_has(&v, "↓ Latest"));
 }
 
@@ -555,6 +558,10 @@ fn help_right_expands_the_focused_shortcut() {
 fn selected_user_draws_box_in_insets() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
+    v.set_branch_segment(Some(BranchSegment {
+        name: "nanobuild-mvp".into(),
+        glyphs: String::new(),
+    }));
     v.echo_user("hello-gutter");
     v.draw().expect("draw");
     let user_y = find_row(&v, "hello-gutter").expect("user");
@@ -581,20 +588,21 @@ fn selected_user_draws_box_in_insets() {
     );
     assert_eq!(cell_symbol(&v, 0, user_y - 1), "┌");
     assert_eq!(cell_symbol(&v, right, user_y - 1), "┐");
+    let status = status_footer_row(&v);
     assert!(
-        buffer_row(&v, header_y(&v)).contains("nanobuild-mvp"),
-        "header stays on its own row\n{}",
+        buffer_row(&v, status).contains("⎇ nanobuild-mvp"),
+        "branch stays on the status row\n{}",
+        v.test_backend()
+    );
+    assert!(
+        !buffer_row(&v, header_y(&v)).contains("nanobuild-mvp"),
+        "branch is not on the first transcript row\n{}",
         v.test_backend()
     );
     assert_ne!(
-        cell_symbol(&v, 0, header_y(&v)),
+        cell_symbol(&v, 0, status),
         "┌",
-        "selection box must not wrap the branch/cwd header\n{}",
-        v.test_backend()
-    );
-    assert!(
-        user_y > header_y(&v) + 1,
-        "one blank row between header and first query\n{}",
+        "selection box must not wrap the status row\n{}",
         v.test_backend()
     );
     let below = user_y + 1;
@@ -607,20 +615,43 @@ fn selected_user_draws_box_in_insets() {
 fn short_selected_user_does_not_box_header() {
     let mut v = TuiView::headless_for_test(20, 12);
     v.set_header(Some("nanobuild-mvp"), Path::new("/tmp"));
+    v.set_branch_segment(Some(BranchSegment {
+        name: "nanobuild-mvp".into(),
+        glyphs: String::new(),
+    }));
     v.echo_user("short-user");
     v.handle_crossterm(key_code(KeyCode::Tab));
     v.draw().expect("draw");
     let user_y = find_row(&v, "short-user").expect("user");
-    let header = header_y(&v);
+    let status = status_footer_row(&v);
+    let status_text = buffer_row(&v, status);
+    assert_eq!(cell_symbol(&v, 0, user_y), "│");
+    if user_y > 0 {
+        assert_eq!(cell_symbol(&v, 0, user_y - 1), "┌");
+    }
+    // Content width is 18. `/tmp · ⎇ nanobuild-mvp` is wider, so the branch drops.
     assert!(
-        user_y > header + 1,
-        "short terminals still gap header from the first query\n{}",
+        status_text.contains("/tmp"),
+        "cwd stays on the status row\n{}",
         v.test_backend()
     );
-    assert_ne!(cell_symbol(&v, 0, header), "┌");
-    assert_eq!(cell_symbol(&v, 0, user_y - 1), "┌");
-    assert_eq!(cell_symbol(&v, 0, user_y), "│");
-    assert!(buffer_row(&v, header).contains("nanobuild-mvp"));
+    let height = v.test_backend().buffer().area().height;
+    for y in 0..height {
+        if y == status {
+            continue;
+        }
+        assert!(
+            !buffer_row(&v, y).contains("nanobuild-mvp"),
+            "branch text stays off non-status rows\n{}",
+            v.test_backend()
+        );
+    }
+    assert_ne!(
+        cell_symbol(&v, 0, status),
+        "┌",
+        "selection box must not wrap the status row\n{}",
+        v.test_backend()
+    );
 }
 
 #[test]

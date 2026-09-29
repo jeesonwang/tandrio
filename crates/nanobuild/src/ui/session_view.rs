@@ -60,6 +60,9 @@ pub trait SessionView: Send {
     fn frame_interval(&self) -> Duration {
         Duration::from_millis(100)
     }
+    fn branch_poll_interval(&self) -> Option<Duration> {
+        None
+    }
     fn needs_frame(&self) -> bool {
         false
     }

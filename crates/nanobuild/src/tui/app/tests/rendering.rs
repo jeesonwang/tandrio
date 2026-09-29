@@ -406,7 +406,7 @@ fn compacting_status_keeps_context_and_stop_hint() {
     });
     let now = Instant::now();
     v.tick(now);
-    let header = buffer_row(&v, header_y(&v));
+    let header = buffer_row(&v, status_footer_row(&v));
     assert!(
         header.contains("12K / 256K"),
         "header context must stay visible during compact: {header:?}"
@@ -696,11 +696,8 @@ fn layout_40x10_and_80x24_keep_required_rows() {
         !buffer_has(&wide, NEW_MESSAGES_CUE) && !buffer_has(&wide, JUMP_TO_BOTTOM_CUE),
         "cue stays hidden while the card is open"
     );
-    assert!(
-        buffer_row(&wide, header_y(&wide)).contains('[')
-            || !buffer_row(&wide, header_y(&wide)).contains("Permission"),
-        "80x24 keeps the screen header above the card"
-    );
+    assert!(!buffer_has(&wide, "↓ Latest"));
+    assert!(!buffer_has(&wide, "↓ New output"));
 }
 
 #[test]
