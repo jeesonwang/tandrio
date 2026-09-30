@@ -576,11 +576,136 @@ pub fn wrap_system_reminder(content: &str) -> String {
 }
 
 /// Providers that validate `function.arguments` reject the whole request.
-/// Execution still sees the original text and writes an error ToolResult.
+/// Control characters inside strings are escaped first. Text that is still
+/// not a JSON object becomes `{}` on the wire.
 pub fn sanitize_tool_arguments(_id: &str, _name: &str, arguments: &str) -> String {
-    match serde_json::from_str::<serde_json::Value>(arguments) {
-        Ok(value) if value.is_object() => arguments.to_string(),
-        _ => "{}".to_string(),
+    repaired_tool_arguments(arguments).unwrap_or_else(|| "{}".to_string())
+}
+
+/// Argument text to run and replay when it is a JSON object.
+///
+/// Valid text is returned unchanged. Repair only escapes raw control
+/// characters and invalid backslashes inside strings. It does not close a
+/// truncated value or turn a non-object into an object.
+pub fn repaired_tool_arguments(arguments: &str) -> Option<String> {
+    if json_text_is_object(arguments) {
+        return Some(arguments.to_string());
+    }
+    let repaired = repair_json(arguments);
+    if repaired != arguments && json_text_is_object(&repaired) {
+        Some(repaired)
+    } else {
+        None
+    }
+}
+
+/// Rewrite assistant tool-call arguments that repair into a JSON object.
+/// Truncated and non-object arguments stay as stored.
+pub fn repair_assistant_tool_arguments(items: &mut [ConversationItem]) {
+    for item in items {
+        let ConversationItem::Assistant(assistant) = item else {
+            continue;
+        };
+        for call in &mut assistant.tool_calls {
+            if let Some(repaired) = repaired_tool_arguments(&call.arguments) {
+                if repaired != call.arguments {
+                    call.arguments = repaired;
+                }
+            }
+        }
+    }
+}
+
+fn json_text_is_object(arguments: &str) -> bool {
+    matches!(
+        serde_json::from_str::<serde_json::Value>(arguments),
+        Ok(value) if value.is_object()
+    )
+}
+
+fn is_json_escape(ch: char) -> bool {
+    matches!(ch, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u')
+}
+
+fn is_json_control(ch: char) -> bool {
+    (ch as u32) <= 0x1F
+}
+
+fn escape_json_control(ch: char) -> String {
+    match ch {
+        '\u{0008}' => "\\b".to_string(),
+        '\u{000c}' => "\\f".to_string(),
+        '\n' => "\\n".to_string(),
+        '\r' => "\\r".to_string(),
+        '\t' => "\\t".to_string(),
+        other => format!("\\u{code:04x}", code = other as u32),
+    }
+}
+
+/// Escape raw controls and invalid backslash escapes inside JSON strings.
+fn repair_json(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut repaired = String::with_capacity(input.len());
+    let mut changed = false;
+    let mut in_string = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if !in_string {
+            repaired.push(ch);
+            if ch == '"' {
+                in_string = true;
+            }
+            index += 1;
+            continue;
+        }
+        if ch == '"' {
+            repaired.push(ch);
+            in_string = false;
+            index += 1;
+            continue;
+        }
+        if ch == '\\' {
+            let Some(next) = chars.get(index + 1).copied() else {
+                repaired.push_str("\\\\");
+                changed = true;
+                index += 1;
+                continue;
+            };
+            if next == 'u' {
+                let digits: String = chars.iter().skip(index + 2).take(4).collect();
+                if digits.len() == 4 && digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
+                    repaired.push('\\');
+                    repaired.push('u');
+                    repaired.push_str(&digits);
+                    index += 6;
+                    continue;
+                }
+            }
+            if is_json_escape(next) {
+                repaired.push('\\');
+                repaired.push(next);
+                index += 2;
+                continue;
+            }
+            repaired.push_str("\\\\");
+            changed = true;
+            index += 1;
+            continue;
+        }
+        if is_json_control(ch) {
+            repaired.push_str(&escape_json_control(ch));
+            changed = true;
+            index += 1;
+            continue;
+        }
+        repaired.push(ch);
+        index += 1;
+    }
+    if changed {
+        repaired
+    } else {
+        input.to_string()
     }
 }
 
@@ -923,6 +1048,72 @@ mod tests {
         for non_object in ["null", "[]", "\"text\"", "42"] {
             assert_eq!(sanitize_tool_arguments("c1", "bash", non_object), "{}");
         }
+    }
+
+    #[test]
+    fn repaired_tool_arguments_escape_controls_and_leave_truncated_text() {
+        let pretty = "{\n  \"command\": \"ls\"\n}";
+        assert_eq!(repaired_tool_arguments(pretty).as_deref(), Some(pretty));
+
+        let mut raw_newline = r#"{"command":"echo hello"#.to_string();
+        raw_newline.push('\n');
+        raw_newline.push_str(r#"world"}"#);
+        let repaired = repaired_tool_arguments(&raw_newline).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(value["command"], "echo hello\nworld");
+        assert_eq!(
+            sanitize_tool_arguments("c1", "bash", &raw_newline),
+            repaired
+        );
+
+        let mut raw_controls = r#"{"command":"a"#.to_string();
+        raw_controls.push('\t');
+        raw_controls.push('\r');
+        raw_controls.push('\u{0001}');
+        raw_controls.push_str(r#"b"}"#);
+        let repaired = repaired_tool_arguments(&raw_controls).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(value["command"], "a\t\r\u{0001}b");
+        assert!(repaired.contains(r"\u0001"));
+
+        let invalid_escape = r#"{"command":"foo\x"}"#;
+        let repaired = repaired_tool_arguments(invalid_escape).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(value["command"], r"foo\x");
+
+        let truncated = r#"{"command":"echo hello"#;
+        assert!(repaired_tool_arguments(truncated).is_none());
+        assert_eq!(sanitize_tool_arguments("c1", "bash", truncated), "{}");
+
+        let mut items = vec![ConversationItem::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: raw_newline,
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "bash".into(),
+                    arguments: truncated.into(),
+                },
+                ToolCall {
+                    id: "c3".into(),
+                    name: "bash".into(),
+                    arguments: "[]".into(),
+                },
+            ],
+        )];
+        repair_assistant_tool_arguments(&mut items);
+        let ConversationItem::Assistant(assistant) = &items[0] else {
+            panic!("assistant");
+        };
+        let kept: serde_json::Value =
+            serde_json::from_str(&assistant.tool_calls[0].arguments).unwrap();
+        assert_eq!(kept["command"], "echo hello\nworld");
+        assert_eq!(assistant.tool_calls[1].arguments, truncated);
+        assert_eq!(assistant.tool_calls[2].arguments, "[]");
     }
 
     #[test]

@@ -49,6 +49,19 @@ fn encode_system_user_assistant_tool_roundtrip() {
 }
 
 #[test]
+fn raw_newline_inside_arguments_is_escaped_on_the_wire() {
+    let mut arguments = r#"{"target_file":"a"#.to_string();
+    arguments.push('\n');
+    arguments.push_str(r#"b.rs"}"#);
+    let got = encode_chat_completions(&sample_req(&arguments)).unwrap();
+    let args = got["messages"][2]["tool_calls"][0]["function"]["arguments"]
+        .as_str()
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(args).unwrap();
+    assert_eq!(parsed["target_file"], "a\nb.rs");
+}
+
+#[test]
 fn illegal_arguments_become_empty_object_on_the_wire() {
     let got = encode_chat_completions(&sample_req("not-json{{{")).unwrap();
     let args = got["messages"][2]["tool_calls"][0]["function"]["arguments"]

@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 
 use chat::{rewind::CheckpointTaint, ChatError, CONTINUATION_PREFIX};
 use protocol::{
-    validate_provider_state_limits, ApiBackend, ConversationItem, ConversationRequest,
-    ConversationResponse, ImageRef, InvocationOutcome, InvocationPhase, ReasoningRequest,
-    SkillInvocationDisplay, StopReason, ThinkingLevel, UsageCompleteness, UserItem,
+    repair_assistant_tool_arguments, validate_provider_state_limits, ApiBackend, ConversationItem,
+    ConversationRequest, ConversationResponse, ImageRef, InvocationOutcome, InvocationPhase,
+    ReasoningRequest, SkillInvocationDisplay, StopReason, ThinkingLevel, UsageCompleteness,
+    UserItem,
 };
 use sampler::{estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent};
 use skills::{
@@ -696,7 +697,7 @@ pub(crate) async fn process_conversation_turn(
         stamp_reasoning(&mut req, &ctx);
         ctx.sampler
             .submit_with_token_estimate(request_id.clone(), req, token_estimate);
-        let response = match drain_sample(
+        let mut response = match drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
             &ctx.events,
@@ -739,6 +740,7 @@ pub(crate) async fn process_conversation_turn(
         drop(_current);
 
         let final_text = response.text();
+        repair_assistant_tool_arguments(&mut response.items);
         let tool_calls = response.tool_calls();
         let stop_reason = response.stop_reason;
         if let Err(error) = validate_provider_state_limits(&response.items) {

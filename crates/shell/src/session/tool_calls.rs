@@ -1,5 +1,6 @@
 use protocol::{
-    ConversationItem, ImageRef, InvocationOutcome, InvocationPhase, ToolCall, ToolResultItem,
+    repaired_tool_arguments, ConversationItem, ImageRef, InvocationOutcome, InvocationPhase,
+    ToolCall, ToolResultItem,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -657,19 +658,30 @@ fn skipped_after_rejection_message(tool_name: &str) -> String {
     format!("Tool execution cancelled due to earlier permission rejection for tool `{tool_name}`")
 }
 
+fn parse_tool_arguments(arguments: &str) -> Result<serde_json::Value, String> {
+    if let Some(text) = repaired_tool_arguments(arguments) {
+        return serde_json::from_str(&text)
+            .map_err(|error| format!("invalid tool arguments: {error}"));
+    }
+    match serde_json::from_str(arguments) {
+        Ok(args) => Ok(args),
+        Err(error) => Err(format!("invalid tool arguments: {error}")),
+    }
+}
+
 async fn preflight_one(
     call: &ToolCall,
     ctx: &TurnCtx,
     cancel: &CancellationToken,
     tools: &tools::ToolSnapshot,
 ) -> Preflight {
-    let args: serde_json::Value = match serde_json::from_str(&call.arguments) {
+    let args: serde_json::Value = match parse_tool_arguments(&call.arguments) {
         Ok(args) => args,
-        Err(error) => {
+        Err(message) => {
             return Preflight::Ready(ExecutedCall::terminal(
                 &call.name,
                 InvocationOutcome::Failed,
-                format!("invalid tool arguments: {error}"),
+                message,
             ));
         }
     };
@@ -1102,6 +1114,19 @@ mod tests {
     ) -> ToolBatch {
         let tools = ctx.bridge.snapshot();
         execute_tool_calls(calls, ctx, cancel, &tools).await
+    }
+
+    #[test]
+    fn repaired_newline_arguments_parse_and_truncated_arguments_fail() {
+        let mut arguments = r#"{"command":"echo hello"#.to_string();
+        arguments.push('\n');
+        arguments.push_str(r#"world"}"#);
+        let args = super::parse_tool_arguments(&arguments).unwrap();
+        assert_eq!(args["command"], "echo hello\nworld");
+        let error = super::parse_tool_arguments(r#"{"command":"echo hello"#).unwrap_err();
+        assert!(error.starts_with("invalid tool arguments:"));
+        let array = super::parse_tool_arguments("[]").unwrap();
+        assert!(array.is_array());
     }
 
     #[test]
