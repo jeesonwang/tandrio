@@ -519,8 +519,12 @@ pub(crate) fn render(
                     paint_modal_header(&format!("{label} ({count})"), *collapsed, selected, inner_w)
                 }
                 VisibleRow::Leaf { item_id, group_id } => {
-                    let detail = help_detail(&keyboard, &commands, group_id, item_id);
                     let expanded = list.expanded.contains(item_id);
+                    let detail = if expanded {
+                        ""
+                    } else {
+                        help_detail(&keyboard, &commands, group_id, item_id)
+                    };
                     paint_modal_leaf(
                         item_id,
                         detail,

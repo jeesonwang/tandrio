@@ -541,6 +541,12 @@ fn help_right_expands_the_focused_shortcut() {
         "collapsed help keeps the tail hidden\n{}",
         v.test_backend()
     );
+    let collapsed_y = find_row(&v, "Esc").expect("esc row");
+    assert!(
+        buffer_row(&v, collapsed_y).contains("dismiss"),
+        "collapsed title keeps the shortcut preview\n{}",
+        buffer_row(&v, collapsed_y)
+    );
     assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
     let _ = v.draw();
     assert!(
@@ -549,9 +555,26 @@ fn help_right_expands_the_focused_shortcut() {
         v.test_backend()
     );
     assert!(v.overlays.modal_list.expanded.contains("Esc"));
+    let expanded_y = find_row(&v, "Esc").expect("esc row");
+    let expanded = buffer_row(&v, expanded_y);
+    assert!(
+        !expanded.contains("dismiss"),
+        "expanded title drops the shortcut preview\n{expanded:?}"
+    );
+    let body_y = find_row(&v, "dismiss").expect("shortcut body");
+    assert!(
+        body_y > expanded_y,
+        "shortcut text is only under the title\n{}",
+        v.test_backend()
+    );
     v.handle_crossterm(key_code(KeyCode::Left));
     let _ = v.draw();
     assert!(!popup_has(&v, "arms rewind"));
+    assert!(
+        buffer_row(&v, find_row(&v, "Esc").expect("esc row")).contains("dismiss"),
+        "collapsing restores the shortcut preview\n{}",
+        v.test_backend()
+    );
 }
 
 #[test]

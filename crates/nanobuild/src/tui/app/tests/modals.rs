@@ -2874,6 +2874,7 @@ fn skills_expanded_description_scrolls_to_the_tail() {
 #[test]
 fn skills_right_expands_the_description() {
     let mut skill = overlay_skill(true, true);
+    skill.source = "/s".into();
     skill.description = format!(
         "Review the diff. {} unique-skill-tail.",
         "detail ".repeat(12)
@@ -2891,6 +2892,12 @@ fn skills_right_expands_the_description() {
         "collapsed skill keeps the description tail hidden\n{}",
         v.test_backend()
     );
+    let collapsed_y = find_row(&v, "review").expect("skill title");
+    assert!(
+        buffer_row(&v, collapsed_y).contains("Review the diff"),
+        "collapsed title keeps the description preview\n{}",
+        buffer_row(&v, collapsed_y)
+    );
     assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
     let _ = v.draw();
     assert!(
@@ -2898,9 +2905,30 @@ fn skills_right_expands_the_description() {
         "right arrow must expand the focused skill\n{}",
         v.test_backend()
     );
+    let expanded_y = find_row(&v, "review").expect("skill title");
+    let expanded = buffer_row(&v, expanded_y);
+    assert!(
+        !expanded.contains("Review"),
+        "expanded title drops the description preview\n{expanded:?}"
+    );
+    assert!(
+        expanded.contains("/s"),
+        "expanded title keeps the source\n{expanded:?}"
+    );
+    let body_y = find_row(&v, "Review the diff").expect("description body");
+    assert!(
+        body_y > expanded_y,
+        "description is only under the title\n{}",
+        v.test_backend()
+    );
     v.handle_crossterm(key_code(KeyCode::Left));
     let _ = v.draw();
     assert!(!popup_has(&v, "unique-skill-tail"));
+    assert!(
+        buffer_row(&v, find_row(&v, "review").expect("skill title")).contains("Review the diff"),
+        "collapsing restores the description preview\n{}",
+        v.test_backend()
+    );
 }
 
 #[test]
@@ -3239,7 +3267,7 @@ fn skills_modal_esc_after_slash_unfocuses_search_without_closing() {
 }
 
 #[test]
-fn skills_overlay_enter_invokes_and_space_toggles() {
+fn skills_overlay_enter_does_not_invoke_and_space_toggles() {
     let mut v = TuiView::headless_for_test(80, 24);
     assert_eq!(
         v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
@@ -3255,13 +3283,21 @@ fn skills_overlay_enter_invokes_and_space_toggles() {
         Some(InputEvent::SkillsToggle { ref name }) if name == "review"
     ));
     assert!(v.overlay_open(OverlayKind::Skills));
-    assert!(matches!(
-        v.handle_crossterm(key_enter()),
-        Some(InputEvent::Line(ref s)) if s == "/skills review"
-    ));
     assert!(
-        v.overlay_open(OverlayKind::Skills),
-        "Enter must leave the overlay open so session_ui can preview first"
+        v.handle_crossterm(key_enter()).is_none(),
+        "Enter on a skill must not run it"
+    );
+    assert!(v.overlay_open(OverlayKind::Skills));
+    let _ = v.draw();
+    assert!(
+        !buffer_has(&v, "Enter run"),
+        "skills footer must not offer Enter to run\n{}",
+        v.test_backend()
+    );
+    assert!(
+        buffer_has(&v, "space toggle"),
+        "{}",
+        v.test_backend()
     );
 }
 
@@ -3277,13 +3313,61 @@ fn skills_overlay_enter_on_disabled_skill_keeps_overlay_open() {
         })),
         OverlayAck::Hosted
     );
-    assert!(matches!(
-        v.handle_crossterm(key_enter()),
-        Some(InputEvent::Line(ref s)) if s == "/skills review"
-    ));
     assert!(
-        v.overlay_open(OverlayKind::Skills),
-        "disabled skill Enter still emits Line and must not close the overlay"
+        v.handle_crossterm(key_enter()).is_none(),
+        "Enter on a disabled skill must not run it"
+    );
+    assert!(v.overlay_open(OverlayKind::Skills));
+}
+
+#[test]
+fn skills_expanded_diagnostic_drops_the_message_preview() {
+    let mut v = TuiView::headless_for_test(100, 40);
+    assert_eq!(
+        v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+            items: vec![SkillsOverlayItem::Diagnostic(SkillDiagnostic {
+                path: PathBuf::from("/repo/.nanobuild/skills/bad/SKILL.md"),
+                kind: skills::SkillDiagnosticKind::InvalidName,
+                message: "ZZMSG name has a space".into(),
+            })]
+        })),
+        OverlayAck::Hosted
+    );
+    let _ = v.draw();
+    let collapsed_y = find_row(&v, "invalid name").expect("diagnostic title");
+    let collapsed = buffer_row(&v, collapsed_y);
+    assert!(
+        collapsed.contains("ZZMSG"),
+        "collapsed title keeps the message preview\n{collapsed:?}"
+    );
+    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    let _ = v.draw();
+    let expanded_y = find_row(&v, "invalid name").expect("diagnostic title");
+    let expanded = buffer_row(&v, expanded_y);
+    assert!(
+        !expanded.contains("ZZMSG"),
+        "expanded title drops the message preview\n{expanded:?}"
+    );
+    assert!(
+        expanded.contains("invalid name"),
+        "expanded title keeps the kind\n{expanded:?}"
+    );
+    assert!(
+        expanded.contains("SKILL.md") || expanded.contains("bad"),
+        "expanded title keeps the path\n{expanded:?}"
+    );
+    let body_y = find_row(&v, "ZZMSG").expect("message body");
+    assert!(
+        body_y > expanded_y,
+        "message is only under the title\n{}",
+        v.test_backend()
+    );
+    v.handle_crossterm(key_code(KeyCode::Left));
+    let _ = v.draw();
+    assert!(
+        buffer_row(&v, find_row(&v, "invalid name").expect("diagnostic title")).contains("ZZMSG"),
+        "collapsing restores the message preview\n{}",
+        v.test_backend()
     );
 }
 
@@ -3637,7 +3721,7 @@ fn scrollback_esc_esc_rewinds_when_empty_with_user() {
 }
 
 #[test]
-fn skills_compact_footer_says_run_not_select() {
+fn skills_compact_footer_omits_enter_run() {
     let mut v = TuiView::headless_for_test(40, 12);
     assert_eq!(
         v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
@@ -3650,12 +3734,12 @@ fn skills_compact_footer_says_run_not_select() {
     );
     v.draw().unwrap();
     assert!(
-        !buffer_has(&v, "Enter select"),
-        "Skills Enter runs a skill\n{}",
+        !buffer_has(&v, "Enter run") && !buffer_has(&v, "Enter select"),
+        "skills footer must not offer Enter to run\n{}",
         v.test_backend()
     );
     assert!(
-        buffer_has(&v, "Enter run") || buffer_has(&v, "Enter · Esc"),
+        buffer_has(&v, "Esc close") || buffer_has(&v, "Esc"),
         "{}",
         v.test_backend()
     );

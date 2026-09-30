@@ -32,7 +32,6 @@ use crate::ui::{InputEvent, SkillsOverlayItem};
 
 const SKILLS_MODAL_SHORTCUTS: &[&str] = &[
     "↑/↓ nav",
-    "Enter run",
     "space toggle",
     "r reload",
     "←/→ expand",
@@ -176,8 +175,16 @@ fn skills_modal_groups(prep: &SkillsModalPrep) -> Vec<ModalGroup<'_>> {
         .collect()
 }
 
-fn skills_skill_columns(skill: &SkillInfo, cwd: &Path, home: Option<&Path>) -> (String, String) {
+fn skills_skill_columns(
+    skill: &SkillInfo,
+    cwd: &Path,
+    home: Option<&Path>,
+    expanded: bool,
+) -> (String, String) {
     let source = compact_source(Path::new(&skill.source), cwd, home);
+    if expanded {
+        return (skill.name.clone(), source);
+    }
     let desc = skill.description.trim();
     let right = if desc.is_empty() {
         source
@@ -193,6 +200,7 @@ fn skills_diagnostic_columns(
     diagnostic: &skills::SkillDiagnostic,
     cwd: &Path,
     home: Option<&Path>,
+    expanded: bool,
 ) -> (String, String) {
     let kind = diagnostic_kind_label(diagnostic.kind);
     let mut parts = Vec::new();
@@ -208,7 +216,7 @@ fn skills_diagnostic_columns(
     }
     parts.push(kind.to_string());
     let message = diagnostic.message.trim();
-    if !message.is_empty() && !message.eq_ignore_ascii_case(kind) {
+    if !expanded && !message.is_empty() && !message.eq_ignore_ascii_case(kind) {
         parts.push(message.to_string());
     }
     (
@@ -246,7 +254,16 @@ fn selected_leaf_id(rows: &[VisibleRow], list: &ModalListState) -> Option<String
 fn item_detail(item: &SkillsOverlayItem) -> &str {
     match item {
         SkillsOverlayItem::Skill { skill, .. } => skill.description.trim(),
-        SkillsOverlayItem::Diagnostic(diagnostic) => diagnostic.message.trim(),
+        SkillsOverlayItem::Diagnostic(diagnostic) => {
+            let message = diagnostic.message.trim();
+            if message.is_empty()
+                || message.eq_ignore_ascii_case(diagnostic_kind_label(diagnostic.kind))
+            {
+                ""
+            } else {
+                message
+            }
+        }
     }
 }
 
@@ -381,13 +398,13 @@ fn paint_skill_line(
             .find(|item| skills_overlay_item_key(item) == *item_id)
             .map(|item| match item {
                 SkillsOverlayItem::Skill { skill, .. } => {
-                    let (label, right) = skills_skill_columns(skill, cwd, home);
+                    let expanded = list.expanded.contains(item_id);
+                    let (label, right) = skills_skill_columns(skill, cwd, home, expanded);
                     let badge = skill_modal_badge(skill).map(|text| ModalListBadge {
                         text,
                         fg: ACCENT_ERROR,
                     });
                     let dim_label = badge.is_some() && !selected;
-                    let expanded = list.expanded.contains(item_id);
                     paint_modal_leaf(
                         &label,
                         &right,
@@ -400,8 +417,9 @@ fn paint_skill_line(
                     )
                 }
                 SkillsOverlayItem::Diagnostic(diagnostic) => {
-                    let (label, right) = skills_diagnostic_columns(diagnostic, cwd, home);
                     let expanded = list.expanded.contains(item_id);
+                    let (label, right) =
+                        skills_diagnostic_columns(diagnostic, cwd, home, expanded);
                     paint_modal_leaf(
                         &label,
                         &right,
@@ -463,10 +481,6 @@ fn selected_item_key(state: &SkillsState, modal_list: &ModalListState) -> Option
             .map(overlay_skills_item_key),
         _ => None,
     }
-}
-
-fn invoke_selected(state: &SkillsState, modal_list: &ModalListState) -> Option<InputEvent> {
-    selected_skill(state, modal_list).map(|name| InputEvent::Line(format!("/skills {name}")))
 }
 
 fn toggle_selected(state: &SkillsState, modal_list: &ModalListState) -> Option<InputEvent> {
@@ -557,16 +571,14 @@ pub(crate) fn handle_key(
             }
             None
         }
-        KeyCode::Enter => match selected_row(&old, modal_list) {
-            Some(VisibleRow::Header { group_id, .. }) => {
+        KeyCode::Enter => {
+            if let Some(VisibleRow::Header { group_id, .. }) = selected_row(&old, modal_list) {
                 let id = group_id.clone();
                 toggle_fold(modal_list, &id);
                 fold_changed = true;
-                None
             }
-            Some(VisibleRow::Leaf { .. }) => invoke_selected(state, modal_list),
-            None => None,
-        },
+            None
+        }
         KeyCode::Char(' ') => {
             if modal_list.search_active {
                 push_query_char(modal_list, ' ');

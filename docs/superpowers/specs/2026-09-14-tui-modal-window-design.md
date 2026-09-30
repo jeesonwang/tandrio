@@ -19,6 +19,8 @@
 - 2026-09-15：四窗对齐 Grok picker：列表顶 `↑` 聚焦搜索；搜索聚焦时 `↓` 回第一条叶子；点搜索栏聚焦。搜索聚焦时动作键进查询。
 - 2026-09-15：空搜索改回 ` / to search`。`/` 进入搜索；未聚焦时字母/空格不进查询，避免和 Skills Space 开关冲突。覆盖同日早先 `Type to search` / 打开即过滤。
 - 2026-09-23：`/settings` 复用 Help 这档浮窗，见 `2026-09-23-tui-settings-design.md`。本文四窗的键位和 chrome 不变。
+- 2026-09-30：Skills 叶子和诊断、Help 键位/命令展开后，标题行去掉已经在详情里重画的那段文字；折叠时标题行仍留截断预览。
+- 2026-09-30：Skills 浮窗里选中叶子按 Enter 不再调用。组头 Enter 仍切换折叠。`/skills <name>` 与 `/<name>` 仍可调用。覆盖本文「操作语义与今日相同」里 Skills 叶子 Enter，以及 overlay spec §4.2 的叠层 Enter。
 
 ## 1. 目标与非目标
 
@@ -266,7 +268,7 @@ MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 �
 
 `~/.nanobuild/skills` 是 User，不是 Project：必须先比 `user_dir`，不能只看末两段。
 
-叶子行：`name`（关掉则后面跟徽章）+ 短来源（扫描根 `SkillInfo.source`）+ 截断 description。`inner_width < 40`：只画 name（和徽章，若有）。否则来源与描述争剩余宽度，描述截到 `min(60, 剩余)`，超出加 `…`。路径+描述跟在标题块后空 2 格，**不要**走共用 painter 的贴右逻辑。诊断行同样 FollowTitle（kind 文案 / message 跟在标题后，不贴右）。
+叶子行折叠时：`name`（关掉则后面跟徽章）+ 短来源（扫描根 `SkillInfo.source`）+ 截断 description，当作预览。`←`/`→` 展开后，标题行只留 `name`（和徽章，若有）+ 短来源；完整 description 只画在标题下面的详情里，标题上不再留截断预览。再折叠后预览回到标题行。`inner_width < 40`：只画 name（和徽章，若有）。否则折叠时来源与描述争剩余宽度，描述截到 `min(60, 剩余)`，超出加 `…`。路径（以及折叠时的描述）跟在标题块后空 2 格，**不要**走共用 painter 的贴右逻辑。诊断行同样 FollowTitle。折叠时标题是父目录名（取得到才写）+ kind + 截断 message（与 kind 相同则不写 message），右侧是短路径。展开后标题去掉 message，完整 message 只出现在详情里；message 为空或与 kind 相同时没有详情。再折叠后 message 回到标题。
 
 徽章（覆盖 overlay spec §4.2）：
 
@@ -280,7 +282,7 @@ MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 �
 - 未选中：名字 `DIM`，徽章 `ACCENT_ERROR`，符号槽两个空格。
 - 选中：`›` + 通栏 `SELECT_BG` + 名字 `BRANCH` + bold；徽章仍 `ACCENT_ERROR`（不跟着重色变紫）。选中行铺满 `width`。
 
-Space 仍写 `[skills].disabled`，语义仍按 overlay spec §5。诊断 kind 文案、Enter 调用、`r` 重扫仍按 overlay spec §4.2 / §5。诊断行 Enter/Space 仍为空操作。选中组头时 Space 为空操作（不批量开关），`r` 仍重扫整个 catalog。无 Plugin / Bundled。
+Space 仍写 `[skills].disabled`，语义仍按 overlay spec §5。诊断 kind 文案、`r` 重扫仍按 overlay spec §4.2 / §5。选中叶子（Skill 或诊断）按 Enter 无 `InputEvent`，不关窗。诊断行 Space 仍为空操作。选中组头时 Space 为空操作（不批量开关），Enter 仍切换折叠，`r` 仍重扫整个 catalog。无 Plugin / Bundled。
 
 搜索字段：完整 name + 完整 description + 组标签（不是截断后的展示串）；诊断另加 kind 文案、message、父目录名。不搜徽章、不搜绝对路径。
 
@@ -366,13 +368,15 @@ Enter：叶子恢复并关窗（展开着也 resume）。`d` 再 `y` 删除其�
 
 搜索：键位、命令名、说明、组标签。只浏览：Enter / Space 吞掉。
 
+叶子折叠时：键位或命令名，说明截断后贴右。展开后标题只留键位或命令名，说明只出现在下面。再折叠后说明回到标题右侧。
+
 ### 5.4 底栏
 
 查询空且未武装删除：
 
 | 窗 | 快捷键 |
 | --- | --- |
-| Skills | `↑/↓ nav` · `Enter run` · `space toggle` · `r reload` · `←/→ fold` · `Esc close` |
+| Skills | `↑/↓ nav` · `space toggle` · `r reload` · `←/→ expand` · `Esc close` |
 | MCP | `↑/↓ nav` · `Enter tools` · `r reconnect` · `←/→ fold` · `Esc close` |
 | Resume | `↑/↓ nav` · `Enter select` · `d delete` · `←/→ expand` · `Esc close` |
 | Help | `↑/↓ nav` · `←/→ fold` · `Esc close` |
@@ -506,8 +510,8 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 
 **键位（TuiView）**
 
-- Enter / Space / `r` / Resume `d` `y` 发出与今日相同的 `InputEvent`
-- 组头 Enter 不调用 Skill、不恢复会话、不展开 MCP 工具
+- Space / `r` / Resume `d` `y` 发出与今日相同的 `InputEvent`。MCP Enter 仍展开工具，Resume Enter 仍恢复，Help Enter 仍吞掉。Skills 叶子 Enter 无 `InputEvent`
+- 组头 Enter 不调用 Skill、不恢复会话、不展开 MCP 工具。Skills 叶子 Enter 同样不调用
 - 点 `[X]` 关窗无事件；点窗外关窗、不选中工具、MouseUp 不进 scrollback；点行只选中（MCP 工具行不可点选；Resume 点叶子不展开）
 - 不可折叠叶子未选中符号槽为两个空格、标题 `FG`；选中为 `› ` + `BRANCH` + `SELECT_BG`；组头未选中标题 `FG` + bold，开合符仍 `DIM`；组头选中不把 `⌄` 换成选中 `›`
 - Skills / Help / Resume 折叠态叶子都不画 `◆`；MCP 服务器未选中仍用 `›`/`⌄` 开合
