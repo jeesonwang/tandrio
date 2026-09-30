@@ -9,7 +9,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::{
     wrap_display, ACCENT_PRIMARY, BACKGROUND, DIM, FG, INPUT_FOCUS, PERMISSION_BG,
-    PERMISSION_HOVER, SCROLLBAR_THUMB, SLASH_SEL, TOOL_NUMBER, TOOL_PATH,
+    PERMISSION_HOVER, SCROLLBAR_THUMB, SLASH_SEL,
 };
 
 pub(crate) const MAX_BODY_ROWS: usize = 8;
@@ -514,12 +514,11 @@ pub(crate) fn mention_row(
     let mut used = 0usize;
     let marker_shown = truncate_width(marker, inner_width);
     used = used.saturating_add(UnicodeWidthStr::width(marker_shown.as_str()));
-    push_styled_span(&mut spans, marker_shown, Style::default().fg(rgb(DIM)));
+    push_styled_span(&mut spans, marker_shown, Style::default().fg(rgb(FG)));
     if used >= inner_width {
         return Line::from(spans);
     }
-    let file_start = path.rfind('/').map(|i| i + 1).unwrap_or(0);
-    for (char_i, (byte_i, ch)) in path.char_indices().enumerate() {
+    for (char_i, ch) in path.chars().enumerate() {
         let mut utf8 = [0u8; 4];
         let grapheme = ch.encode_utf8(&mut utf8);
         let w = UnicodeWidthStr::width(grapheme);
@@ -527,15 +526,10 @@ pub(crate) fn mention_row(
             break;
         }
         used = used.saturating_add(w);
-        let style = if match_indices.contains(&char_i) {
-            Style::default()
-                .fg(rgb(TOOL_NUMBER))
-                .add_modifier(Modifier::BOLD)
-        } else if byte_i >= file_start {
-            Style::default().fg(rgb(TOOL_PATH))
-        } else {
-            Style::default().fg(rgb(DIM))
-        };
+        let mut style = Style::default().fg(rgb(FG));
+        if match_indices.contains(&char_i) {
+            style = style.fg(rgb(ACCENT_PRIMARY)).add_modifier(Modifier::BOLD);
+        }
         push_styled_span(&mut spans, grapheme.to_string(), style);
     }
     Line::from(spans)

@@ -703,33 +703,28 @@ fn activity_copy_omits_gutter_and_keeps_error_reasons() {
 }
 
 #[test]
-fn mention_dropdown_paints_path_in_tool_path_not_primary_accent() {
-    let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+fn mention_dropdown_paints_entire_paths_in_normal_text_color() {
+    let paths = ["src/main.rs", "docs/tui.md"];
+    let (_dir, mut v) = mention_temp_view(&[(paths[0], "fn main() {}\n"), (paths[1], "tui\n")]);
     type_chars(&mut v, "@");
     let _ = v.draw();
-    let y = find_row(&v, "src/main.rs").expect("mention row");
     let buf = v.test_backend().buffer();
-    let mut saw_tool_path = false;
-    for x in 0..buf.area().width {
-        let cell = &buf[(x, y)];
-        let ch = cell.symbol();
-        if ch != " " && "src/main.rs".contains(ch) {
-            assert_ne!(
-                cell.fg,
-                rgb(ACCENT_PRIMARY),
-                "mention path {ch:?} must not use slash ACCENT_PRIMARY\n{}",
-                v.test_backend()
-            );
-            if cell.fg == rgb(TOOL_PATH) {
-                saw_tool_path = true;
+    for path in paths {
+        let y = find_row(&v, path).expect("mention row");
+        for x in 0..buf.area().width {
+            let cell = &buf[(x, y)];
+            let ch = cell.symbol();
+            if ch == "›" || (ch != " " && path.contains(ch)) {
+                assert_eq!(
+                    cell.fg,
+                    rgb(FG),
+                    "directory, filename and selection marker should use FG: {ch:?}\n{}",
+                    v.test_backend()
+                );
+                assert!(!cell.modifier.contains(Modifier::BOLD), "{cell:?}");
             }
         }
     }
-    assert!(
-        saw_tool_path,
-        "filename should use TOOL_PATH\n{}",
-        v.test_backend()
-    );
 }
 
 #[test]

@@ -332,51 +332,53 @@ fn empty_input_up_stays_input_history() {
 
 #[test]
 fn mention_dropdown_highlights_fuzzy_matches() {
-    let (_dir, mut v) = mention_temp_view(&[("src/Main.rs", "fn main() {}\n")]);
+    let paths = ["src/Main.rs", "src/Minor.rs"];
+    let (_dir, mut v) =
+        mention_temp_view(&[(paths[0], "fn main() {}\n"), (paths[1], "fn minor() {}\n")]);
     type_chars(&mut v, "@mn");
-    let _ = v.draw();
-    let y = find_row(&v, "src/Main.rs").expect("fuzzy match row");
-    let buf = v.test_backend().buffer();
-    let mut saw_m = false;
-    let mut saw_n = false;
-    for x in 0..buf.area().width {
-        let cell = &buf[(x, y)];
-        match cell.symbol() {
-            "M" => {
+    for selected in 0..paths.len() {
+        let _ = v.draw();
+        let buf = v.test_backend().buffer();
+        for (i, path) in paths.iter().enumerate() {
+            let y = find_row(&v, path).expect("fuzzy match row");
+            let mut matched = 0;
+            for x in 0..buf.area().width {
+                let cell = &buf[(x, y)];
+                let ch = cell.symbol();
+                if ch == " " || !path.contains(ch) {
+                    continue;
+                }
+                let is_match = matches!(ch, "M" | "n");
                 assert_eq!(
                     cell.fg,
-                    rgb(TOOL_NUMBER),
-                    "matched M should use TOOL_NUMBER\n{}",
+                    rgb(if is_match { ACCENT_PRIMARY } else { FG }),
+                    "file candidate {ch:?}\n{}",
                     v.test_backend()
                 );
-                saw_m = true;
-            }
-            "n" => {
                 assert_eq!(
-                    cell.fg,
-                    rgb(TOOL_NUMBER),
-                    "matched n should use TOOL_NUMBER\n{}",
+                    cell.modifier.contains(Modifier::BOLD),
+                    is_match,
+                    "only matching characters should be bold: {ch:?}\n{}",
                     v.test_backend()
                 );
-                saw_n = true;
-            }
-            "a" | "i" => {
                 assert_eq!(
-                    cell.fg,
-                    rgb(TOOL_PATH),
-                    "unmatched filename {ch} should stay TOOL_PATH\n{}",
-                    v.test_backend(),
-                    ch = cell.symbol()
+                    cell.bg,
+                    rgb(if i == selected {
+                        super::super::super::SLASH_SEL
+                    } else {
+                        BACKGROUND
+                    }),
+                    "selection background for {path}\n{}",
+                    v.test_backend()
                 );
+                matched += usize::from(is_match);
             }
-            _ => {}
+            assert_eq!(matched, 2, "expected bold M and n for {path}");
+        }
+        if selected + 1 < paths.len() {
+            v.handle_crossterm(key_code(KeyCode::Down));
         }
     }
-    assert!(
-        saw_m && saw_n,
-        "expected highlighted M and n\n{}",
-        v.test_backend()
-    );
 }
 
 #[test]
