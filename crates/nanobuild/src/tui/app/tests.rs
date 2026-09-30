@@ -740,8 +740,39 @@ fn bash_status_header(expanded: bool) -> HeaderPresentation {
         expanded,
         group: false,
         status_diamond: true,
+        pulse_diamond: false,
         keep_expanded_bright: false,
     }
+}
+
+fn paint_thought_diamond(live: bool, tick: u64) -> Color {
+    let line = PaintedLine {
+        spans: vec![crate::tui::PaintedSpan {
+            text: "◆".into(),
+            style: SpanStyle {
+                role: SpanRole::ToolIndicator,
+                ..SpanStyle::default()
+            },
+            source_range: None,
+        }],
+        timestamp: None,
+        style: LineStyle::Plain,
+        anchor: AnchorPoint::Header,
+        anchor_entry_id: None,
+        selectable: None,
+        frame: ToolFrame::None,
+        background: None,
+        target: None,
+        header: Some(HeaderPresentation {
+            expanded: false,
+            group: false,
+            status_diamond: false,
+            pulse_diamond: live,
+            keep_expanded_bright: false,
+        }),
+    };
+    let painted = paint_entry_line(line, 8, tick, 0, false, false, ThemePreference::Oscura);
+    painted.spans[0].style.fg.expect("diamond fg")
 }
 
 fn paint_bash_diamond(status: ToolStatus, selected: bool, tick: u64) -> Color {

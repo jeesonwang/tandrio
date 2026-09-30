@@ -113,6 +113,7 @@ fn skill_expanded_header_stays_bright_when_unselected() {
         expanded: true,
         group: false,
         status_diamond: false,
+        pulse_diamond: false,
         keep_expanded_bright: true,
     });
     let name = SpanStyle {
@@ -136,6 +137,7 @@ fn skill_expanded_header_stays_bright_when_unselected() {
         expanded: false,
         group: false,
         status_diamond: false,
+        pulse_diamond: false,
         keep_expanded_bright: true,
     });
     assert_eq!(
@@ -165,6 +167,7 @@ fn readonly_diamond_stays_dim_when_unselected() {
         expanded: false,
         group: false,
         status_diamond: false,
+        pulse_diamond: false,
         keep_expanded_bright: false,
     });
     let indicator = SpanStyle {

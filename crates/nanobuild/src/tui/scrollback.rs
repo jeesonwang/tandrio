@@ -577,6 +577,16 @@ impl ScrollbackCache {
         })
     }
 
+    pub(crate) fn live_thought_in_view(&self, offset: usize, height: usize) -> bool {
+        self.entries_in_view(offset, height).iter().any(|entry| {
+            thought_is_live(&entry.snapshot)
+                || entry
+                    .member_keys
+                    .iter()
+                    .any(|key| thought_is_live(&key.entry))
+        })
+    }
+
     pub(crate) fn user_line_starts(&self) -> Vec<(EntryId, usize)> {
         self.entries
             .iter()
@@ -869,6 +879,10 @@ fn tool_is_running(entry: &TranscriptEntry) -> bool {
             ..
         }
     )
+}
+
+fn thought_is_live(entry: &TranscriptEntry) -> bool {
+    matches!(entry, TranscriptEntry::Thought { live: true, .. })
 }
 
 fn member_cache_keys(entry: &DisplayEntry<'_>) -> Vec<MemberCacheKey> {

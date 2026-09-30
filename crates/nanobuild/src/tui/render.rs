@@ -106,6 +106,8 @@ pub(crate) struct HeaderPresentation {
     pub expanded: bool,
     pub group: bool,
     pub status_diamond: bool,
+    /// Live thought `◆` uses the same running wave as a bash status diamond.
+    pub pulse_diamond: bool,
     pub keep_expanded_bright: bool,
 }
 
@@ -582,6 +584,7 @@ pub(crate) fn render_activity_group(
         expanded,
         group: true,
         status_diamond: false,
+        pulse_diamond: false,
         keep_expanded_bright: false,
     });
     header_line.anchor = AnchorPoint::Header;
@@ -812,14 +815,16 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
             expanded: !*collapsed,
             group: false,
             status_diamond: name == "bash",
+            pulse_diamond: false,
             // Expanded tool cards stay bright, including activity-group
             // members. Collapsed unselected titles stay muted.
             keep_expanded_bright: true,
         }),
-        TranscriptEntry::Thought { collapsed, .. } => Some(HeaderPresentation {
+        TranscriptEntry::Thought { collapsed, live, .. } => Some(HeaderPresentation {
             expanded: !*collapsed,
             group: false,
             status_diamond: false,
+            pulse_diamond: *live,
             keep_expanded_bright: false,
         }),
         _ => None,

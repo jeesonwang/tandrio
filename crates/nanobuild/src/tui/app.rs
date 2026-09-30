@@ -598,6 +598,7 @@ impl TuiView {
             self.scroll
         };
         self.scrollback.running_tool_in_view(visible_start, page)
+            || self.scrollback.live_thought_in_view(visible_start, page)
     }
 
     #[cfg(test)]

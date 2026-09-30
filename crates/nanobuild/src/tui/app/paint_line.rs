@@ -18,6 +18,7 @@ pub(super) fn paint_entry_line(
     let line_style = line.style;
     let running_wave = matches!(line_style, LineStyle::ToolHeader(ToolStatus::Running))
         && header.is_some_and(|header| selected || header.status_diamond);
+    let pulse_diamond = header.is_some_and(|header| header.pulse_diamond);
     let mut spans: Vec<Span> = line
         .spans
         .into_iter()
@@ -44,7 +45,9 @@ pub(super) fn paint_entry_line(
                     blend_channel(FG.2, peak.2, num, 256),
                 ));
             }
-            if running_wave
+            if pulse_diamond && span.style.role == SpanRole::ToolIndicator {
+                style = style.fg(running_wave_color(animation_tick));
+            } else if running_wave
                 && span.style.role != SpanRole::ToolFailed
                 && matches!(
                     span.style.role,

@@ -922,6 +922,7 @@ fn activity_unselected_status_is_not_dimmed() {
         expanded: false,
         group: false,
         status_diamond: false,
+        pulse_diamond: false,
         keep_expanded_bright: false,
     });
     let path = SpanStyle {
@@ -981,6 +982,7 @@ fn activity_expanded_group_header_stays_bright_when_unselected() {
         expanded: true,
         group: true,
         status_diamond: false,
+        pulse_diamond: false,
         keep_expanded_bright: false,
     });
     let label = SpanStyle {
@@ -1012,6 +1014,7 @@ fn activity_running_and_failed_keep_status_colors_together() {
         expanded: false,
         group: true,
         status_diamond: false,
+        pulse_diamond: false,
         keep_expanded_bright: false,
     });
     let running = SpanStyle {
@@ -1107,6 +1110,91 @@ fn bash_diamond_keeps_status_color_when_selected() {
         paint_bash_diamond(ToolStatus::Running, true, TOOL_ANIMATION_STEPS / 2),
         running_wave_color(TOOL_ANIMATION_STEPS / 2)
     );
+}
+
+#[test]
+fn thinking_diamond_waves_like_running_bash() {
+    assert_eq!(paint_thought_diamond(true, 0), running_wave_color(0));
+    assert_eq!(
+        paint_thought_diamond(true, TOOL_ANIMATION_STEPS / 2),
+        running_wave_color(TOOL_ANIMATION_STEPS / 2)
+    );
+    assert_ne!(
+        paint_thought_diamond(true, 0),
+        paint_thought_diamond(true, TOOL_ANIMATION_STEPS / 2),
+        "live thought diamond must wave"
+    );
+    assert_eq!(paint_thought_diamond(false, 0), rgb(DIM));
+    assert_eq!(
+        paint_thought_diamond(false, TOOL_ANIMATION_STEPS / 2),
+        rgb(DIM),
+        "finished thought diamond stays dim"
+    );
+}
+
+fn thought_diamond_row(v: &TuiView, label: &str) -> u16 {
+    (0..v.test_backend().buffer().area().height)
+        .find(|&y| {
+            let row = buffer_row(v, y);
+            row.contains('◆') && row.contains(label)
+        })
+        .unwrap_or_else(|| panic!("missing {label} diamond\n{}", v.test_backend()))
+}
+
+#[test]
+fn live_thought_drives_diamond_animation() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let started = Instant::now();
+    v.tick(started);
+    v.apply_event(&SessionEvent::ReasoningDelta {
+        text: "plan".into(),
+    });
+    v.tick(started);
+    assert!(v.tool_animation_active());
+    let y = thought_diamond_row(&v, "Thinking");
+    assert_eq!(fg_of_text(&v, y, "◆"), running_wave_color(v.animation_tick));
+    assert_eq!(fg_of_text(&v, y, "Thinking"), rgb(DIM));
+
+    let first = v.animation_tick;
+    v.tick(started + TOOL_ANIMATION_INTERVAL);
+    assert_ne!(v.animation_tick, first);
+    let y = thought_diamond_row(&v, "Thinking");
+    assert_eq!(fg_of_text(&v, y, "◆"), running_wave_color(v.animation_tick));
+    assert_eq!(
+        fg_of_text(&v, y, "Thinking"),
+        rgb(DIM),
+        "only the diamond waves"
+    );
+
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "hi".into(),
+    });
+    let settled = started + TOOL_ANIMATION_INTERVAL * 2;
+    v.tick(settled);
+    assert!(!v.tool_animation_active());
+    let y = thought_diamond_row(&v, "Thought");
+    assert_eq!(fg_of_text(&v, y, "◆"), rgb(DIM));
+    let frozen = v.animation_tick;
+    v.tick(settled + TOOL_ANIMATION_INTERVAL);
+    assert_eq!(v.animation_tick, frozen);
+}
+
+#[test]
+fn offscreen_live_thought_does_not_drive_diamond_animation() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::ReasoningDelta {
+        text: "plan".into(),
+    });
+    fill_users(&mut v, 80);
+    let now = Instant::now();
+    let _ = v.draw_at(now);
+    assert!(
+        !v.tool_animation_active(),
+        "offscreen live thought must not animate the diamond"
+    );
+    let tick = v.animation_tick;
+    v.tick(now + TOOL_ANIMATION_INTERVAL * 3);
+    assert_eq!(v.animation_tick, tick);
 }
 
 #[test]
