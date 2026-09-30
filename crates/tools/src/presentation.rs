@@ -5,9 +5,10 @@ use protocol::InvocationOutcome;
 
 pub const MAX_DISPLAY_BYTES: usize = 16 * 1024;
 pub const TOOL_DISPLAY_VERSION: u32 = 1;
-pub const MCP_STATUS_RUNNING: &str = "执行中";
-pub const MCP_UNKNOWN_RESULT: &str = "远端结果未知：远程工具可能已执行，并未被撤销";
-pub const MCP_REWIND_NOTE: &str = "外部操作无法由 /rewind 撤销";
+pub const MCP_STATUS_RUNNING: &str = "running";
+pub const MCP_UNKNOWN_RESULT: &str =
+    "remote result unknown: the call may already have run, not reverted";
+pub const MCP_REWIND_NOTE: &str = "external actions cannot be reversed by /rewind";
 pub const SKILL_STATUS_LOADING: &str = "loading";
 
 pub fn clamp_display_text(text: &str, max_bytes: usize) -> String {
@@ -73,12 +74,12 @@ pub fn bounded_display_text(text: &str) -> (String, bool) {
 
 pub fn mcp_status_label(outcome: InvocationOutcome) -> &'static str {
     match outcome {
-        InvocationOutcome::Succeeded => "成功",
-        InvocationOutcome::Denied => "拒绝",
-        InvocationOutcome::Cancelled => "取消",
-        InvocationOutcome::TimedOut => "超时",
-        InvocationOutcome::Failed => "失败",
-        InvocationOutcome::Skipped => "跳过",
+        InvocationOutcome::Succeeded => "succeeded",
+        InvocationOutcome::Denied => "denied",
+        InvocationOutcome::Cancelled => "cancelled",
+        InvocationOutcome::TimedOut => "timed out",
+        InvocationOutcome::Failed => "failed",
+        InvocationOutcome::Skipped => "skipped",
     }
 }
 
@@ -656,7 +657,7 @@ mod tests {
         assert!(!encoded.contains("env"), "{encoded}");
         assert_eq!(
             mcp_header_summary("docs", "search", MCP_STATUS_RUNNING),
-            "MCP · docs / search · 执行中"
+            "MCP · docs / search · running"
         );
         assert_eq!(
             started_display("docs__search", &args),
@@ -693,9 +694,9 @@ mod tests {
         assert!(mcp.result_unknown);
         assert!(mcp.arguments_preview.len() <= MAX_DISPLAY_BYTES);
         assert!(mcp.result_preview.len() <= MAX_DISPLAY_BYTES);
-        assert_eq!(mcp_status_label(InvocationOutcome::Cancelled), "取消");
-        assert_eq!(mcp_status_label(InvocationOutcome::TimedOut), "超时");
-        assert_eq!(mcp_status_label(InvocationOutcome::Denied), "拒绝");
+        assert_eq!(mcp_status_label(InvocationOutcome::Cancelled), "cancelled");
+        assert_eq!(mcp_status_label(InvocationOutcome::TimedOut), "timed out");
+        assert_eq!(mcp_status_label(InvocationOutcome::Denied), "denied");
     }
 
     #[test]

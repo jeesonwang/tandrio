@@ -494,9 +494,16 @@ impl TranscriptModel {
                 record_failed_edit(summary, output, display, "");
             }
             if let Some(ToolDisplayData::Mcp(mcp)) = display {
-                *summary = mcp_header_summary(&mcp.server, &mcp.tool, "拒绝");
+                *summary = mcp_header_summary(
+                    &mcp.server,
+                    &mcp.tool,
+                    mcp_status_label(InvocationOutcome::Denied),
+                );
             } else if let Some(ToolDisplayData::Skill(skill)) = display {
-                *summary = skill_header_summary(&skill.name, "拒绝");
+                *summary = skill_header_summary(
+                    &skill.name,
+                    skill_status_label(InvocationOutcome::Denied),
+                );
             }
             failed = true;
         }
@@ -590,13 +597,13 @@ impl TranscriptModel {
                         if let Some(ToolDisplayData::Mcp(mcp)) = &display {
                             let label = match results.get(call.id.as_str()) {
                                 Some(result) => result.outcome.map(mcp_status_label).unwrap_or(
-                                    if result.ok == Some(true) {
-                                        "成功"
+                                    mcp_status_label(if result.ok == Some(true) {
+                                        InvocationOutcome::Succeeded
                                     } else {
-                                        "失败"
-                                    },
+                                        InvocationOutcome::Failed
+                                    }),
                                 ),
-                                None => "失败",
+                                None => mcp_status_label(InvocationOutcome::Failed),
                             };
                             summary = mcp_header_summary(&mcp.server, &mcp.tool, label);
                         } else if let Some(ToolDisplayData::Skill(skill)) = &display {
@@ -605,10 +612,10 @@ impl TranscriptModel {
                                     if result.ok == Some(true) {
                                         ""
                                     } else {
-                                        "失败"
+                                        skill_status_label(InvocationOutcome::Failed)
                                     },
                                 ),
-                                None => "失败",
+                                None => skill_status_label(InvocationOutcome::Failed),
                             };
                             summary = skill_header_summary(&skill.name, label);
                         }
@@ -2162,7 +2169,7 @@ mod tests {
                 name: "docs__echo".into(),
                 ok: false,
                 outcome: InvocationOutcome::Cancelled,
-                summary: "MCP · docs / echo · 取消".into(),
+                summary: "MCP · docs / echo · cancelled".into(),
                 preview: "cancelled".into(),
                 preview_truncated: false,
                 display: None,
@@ -2177,7 +2184,7 @@ mod tests {
             } => {
                 assert_eq!(*status, ToolStatus::Failed);
                 assert!(
-                    !summary.contains("拒绝"),
+                    !summary.contains("denied"),
                     "cancel must not be painted as deny: {summary}"
                 );
             }
@@ -4493,7 +4500,7 @@ mod tests {
             &SessionEvent::ToolStarted {
                 call_id: "c1".into(),
                 name: "docs__search".into(),
-                summary: "MCP · docs / search · 执行中".into(),
+                summary: "MCP · docs / search · running".into(),
                 display: Some(mcp_display("docs", "search", r#"{"q":"rust"}"#, "", false)),
             },
             now(),
@@ -4505,24 +4512,24 @@ mod tests {
                 summary,
                 status: ToolStatus::Running,
                 ..
-            } => assert_eq!(summary, "MCP · docs / search · 执行中"),
+            } => assert_eq!(summary, "MCP · docs / search · running"),
             other => panic!("{other:?}"),
         }
         let id = t.entries()[0].id();
         t.set_collapsed(id, false);
         for (outcome, label) in [
-            (InvocationOutcome::Succeeded, "成功"),
-            (InvocationOutcome::Denied, "拒绝"),
-            (InvocationOutcome::Cancelled, "取消"),
-            (InvocationOutcome::TimedOut, "超时"),
-            (InvocationOutcome::Failed, "失败"),
+            (InvocationOutcome::Succeeded, "succeeded"),
+            (InvocationOutcome::Denied, "denied"),
+            (InvocationOutcome::Cancelled, "cancelled"),
+            (InvocationOutcome::TimedOut, "timed out"),
+            (InvocationOutcome::Failed, "failed"),
         ] {
             let mut t = TranscriptModel::default();
             t.apply_event(
                 &SessionEvent::ToolStarted {
                     call_id: "c1".into(),
                     name: "docs__search".into(),
-                    summary: "MCP · docs / search · 执行中".into(),
+                    summary: "MCP · docs / search · running".into(),
                     display: Some(mcp_display("docs", "search", "{}", "", false)),
                 },
                 now(),
@@ -4566,7 +4573,7 @@ mod tests {
             &SessionEvent::ToolCallPrepared {
                 call_id: "c1".into(),
                 name: "docs__search".into(),
-                summary: "MCP · docs / search · 执行中".into(),
+                summary: "MCP · docs / search · running".into(),
                 display: Some(mcp_display("docs", "search", "{}", "", false)),
             },
             now(),
@@ -4577,7 +4584,7 @@ mod tests {
             "docs / search",
             &tools::PermissionPreview {
                 call_id: "c1".into(),
-                summary: "MCP · docs / search · 执行中".into(),
+                summary: "MCP · docs / search · running".into(),
                 display: Some(mcp_display("docs", "search", "{}", "", false)),
             },
         );
@@ -4593,7 +4600,7 @@ mod tests {
             } => {
                 assert_eq!(*card_id, id);
                 assert_eq!(call_id, "c1");
-                assert_eq!(summary, "MCP · docs / search · 拒绝");
+                assert_eq!(summary, "MCP · docs / search · denied");
             }
             other => panic!("{other:?}"),
         }
@@ -4606,7 +4613,7 @@ mod tests {
             &SessionEvent::ToolStarted {
                 call_id: "a".into(),
                 name: "docs__search".into(),
-                summary: "MCP · docs / search · 执行中".into(),
+                summary: "MCP · docs / search · running".into(),
                 display: Some(mcp_display("docs", "search", r#"{"q":"a"}"#, "", false)),
             },
             now(),
@@ -4616,7 +4623,7 @@ mod tests {
             &SessionEvent::ToolStarted {
                 call_id: "b".into(),
                 name: "files__search".into(),
-                summary: "MCP · files / search · 执行中".into(),
+                summary: "MCP · files / search · running".into(),
                 display: Some(mcp_display("files", "search", r#"{"q":"b"}"#, "", false)),
             },
             now(),
@@ -4678,7 +4685,7 @@ mod tests {
             &SessionEvent::ToolStarted {
                 call_id: "c1".into(),
                 name: "docs__search".into(),
-                summary: "MCP · docs / search · 执行中".into(),
+                summary: "MCP · docs / search · running".into(),
                 display: Some(display.clone()),
             },
             now(),
@@ -4742,7 +4749,7 @@ mod tests {
             ) => {
                 assert_eq!(live_name, replay_name);
                 assert_eq!(live_summary, replay_summary);
-                assert_eq!(live_summary, "MCP · docs / search · 成功");
+                assert_eq!(live_summary, "MCP · docs / search · succeeded");
                 assert_eq!(live_status, replay_status);
                 assert_eq!(live_display, replay_display);
                 assert!(*live_collapsed && *replay_collapsed);
@@ -4793,7 +4800,7 @@ mod tests {
             } => {
                 assert_eq!(mcp.server, "docs");
                 assert!(!mcp.arguments_preview.contains('\u{1b}'));
-                assert_eq!(summary, "MCP · docs / search · 成功");
+                assert_eq!(summary, "MCP · docs / search · succeeded");
             }
             other => panic!("{other:?}"),
         }
@@ -4839,7 +4846,7 @@ mod tests {
                 display: Some(ToolDisplayData::Mcp(mcp)),
                 ..
             } => {
-                assert_eq!(summary, "MCP · docs / search · 取消");
+                assert_eq!(summary, "MCP · docs / search · cancelled");
                 assert!(mcp.result_unknown);
             }
             other => panic!("{other:?}"),
@@ -5171,7 +5178,7 @@ mod tests {
         );
         assert_eq!(t.entries().len(), 2);
         let cancelled = render_entry(&t.entries()[1], 80).join("\n");
-        assert!(cancelled.contains("取消"), "{cancelled}");
+        assert!(cancelled.contains("cancelled"), "{cancelled}");
         assert!(!cancelled.contains("loading"), "{cancelled}");
         t.apply_event(
             &SessionEvent::Error {
@@ -5185,7 +5192,7 @@ mod tests {
                 status: ToolStatus::Failed,
                 summary,
                 ..
-            } => assert!(summary.contains("取消"), "{summary}"),
+            } => assert!(summary.contains("cancelled"), "{summary}"),
             other => panic!("{other:?}"),
         }
     }
@@ -5299,7 +5306,7 @@ mod tests {
                 assert_eq!(a_id, "pA");
                 assert_eq!(b_id, "pB");
                 assert_eq!(*status_a, ToolStatus::Failed);
-                assert!(summary_a.contains("拒绝"), "{summary_a}");
+                assert!(summary_a.contains("denied"), "{summary_a}");
                 assert_eq!(*status_b, ToolStatus::Running);
             }
             other => panic!("{other:?}"),
@@ -5329,7 +5336,7 @@ mod tests {
                 status: ToolStatus::Failed,
                 summary,
                 ..
-            } => assert!(summary.contains("拒绝"), "{summary}"),
+            } => assert!(summary.contains("denied"), "{summary}"),
             other => panic!("{other:?}"),
         }
         let denied_user = render_entry(&only.entries()[0], 80).join("\n");

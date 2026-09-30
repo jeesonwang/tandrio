@@ -2,9 +2,13 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
 
+use protocol::InvocationOutcome;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use tools::{workspace_display_path, EditDisplay, EditKind, ToolDisplayData, SKILL_STATUS_LOADING};
+use tools::{
+    skill_status_label, workspace_display_path, EditDisplay, EditKind, ToolDisplayData,
+    SKILL_STATUS_LOADING,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -1795,12 +1799,19 @@ fn skill_header_parts(
 }
 
 fn skill_failed_caption(summary: &str) -> String {
-    for label in ["拒绝", "取消", "超时", "跳过", "失败"] {
+    for outcome in [
+        InvocationOutcome::Denied,
+        InvocationOutcome::Cancelled,
+        InvocationOutcome::TimedOut,
+        InvocationOutcome::Skipped,
+        InvocationOutcome::Failed,
+    ] {
+        let label = skill_status_label(outcome);
         if summary.ends_with(label) {
             return label.to_string();
         }
     }
-    "失败".into()
+    skill_status_label(InvocationOutcome::Failed).to_string()
 }
 
 fn painted_skill_header(
@@ -5893,7 +5904,7 @@ diff --git a/script.sql b/script.sql
 
     #[test]
     fn mcp_header_fits_narrow_and_wide_columns() {
-        let entry = mcp_entry("MCP · docs / search · 执行中", true, "", false);
+        let entry = mcp_entry("MCP · docs / search · running", true, "", false);
         for width in [40, 80, 120] {
             let painted = render_entry_painted(&entry, width);
             assert_eq!(painted.len(), 1, "collapsed MCP wrapped at {width}");
@@ -5905,7 +5916,11 @@ diff --git a/script.sql b/script.sql
             assert!(visual.contains("MCP"), "{visual}");
             assert!(visual.contains("docs"), "{visual}");
             assert!(!visual.contains("docs__search"), "{visual}");
-            assert!(!visual.contains(" running"), "{visual}");
+            assert_eq!(
+                visual.matches("running").count(),
+                1,
+                "MCP header must keep its own status and not add another running suffix: {visual}"
+            );
             if let Some(selectable) = painted[0].selectable.as_ref() {
                 assert!(
                     !selectable.text.contains('◆'),
@@ -5918,7 +5933,12 @@ diff --git a/script.sql b/script.sql
 
     #[test]
     fn mcp_copy_excludes_frame_and_keeps_result_text() {
-        let entry = mcp_entry("MCP · docs / search · 成功", false, r#"{"hits":1}"#, false);
+        let entry = mcp_entry(
+            "MCP · docs / search · succeeded",
+            false,
+            r#"{"hits":1}"#,
+            false,
+        );
         let painted = render_entry_painted(&entry, 80);
         let text = painted
             .iter()

@@ -459,9 +459,13 @@ impl PermissionPolicy {
         match split_shell_commands(command) {
             None => {
                 if self.has_bash_deny_rules() {
-                    Some(PolicyVerdict::Deny("无法解析命令，fail closed".to_string()))
+                    Some(PolicyVerdict::Deny(
+                        "command could not be parsed, fail closed".to_string(),
+                    ))
                 } else if self.has_bash_ask_rules() {
-                    Some(PolicyVerdict::Ask("无法解析命令".to_string()))
+                    Some(PolicyVerdict::Ask(
+                        "command could not be parsed".to_string(),
+                    ))
                 } else {
                     None
                 }

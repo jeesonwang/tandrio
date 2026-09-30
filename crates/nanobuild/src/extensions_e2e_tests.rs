@@ -500,7 +500,7 @@ async fn model_load_skill_then_mcp_deny_matches_replay() {
         let text = rendered(&guard, 40);
         assert!(text.contains("MCP · docs"), "{text}");
         assert!(
-            text.contains("cancelled") || text.contains("拒绝"),
+            text.contains("cancelled") || text.contains("denied"),
             "deny must surface a final UI state: {text}"
         );
         ids

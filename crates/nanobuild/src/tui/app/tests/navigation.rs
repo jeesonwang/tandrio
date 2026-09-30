@@ -1564,7 +1564,7 @@ fn mcp_expand_then_update_keeps_fold_and_focus() {
     apply_mcp(
         &mut v,
         "c1",
-        "MCP · docs / search · 执行中",
+        "MCP · docs / search · running",
         mcp_display("", false, false),
         None,
     );
@@ -1577,7 +1577,7 @@ fn mcp_expand_then_update_keeps_fold_and_focus() {
     apply_mcp(
         &mut v,
         "c1",
-        "MCP · docs / search · 成功",
+        "MCP · docs / search · succeeded",
         mcp_display(r#"{"hits":[{"title":"中文"}]} "#, false, false),
         Some((InvocationOutcome::Succeeded, r#"{"hits":1}"#)),
     );
@@ -1590,7 +1590,7 @@ fn mcp_expand_then_update_keeps_fold_and_focus() {
             ..
         } => {
             assert_eq!(*card_id, id);
-            assert_eq!(summary, "MCP · docs / search · 成功");
+            assert_eq!(summary, "MCP · docs / search · succeeded");
             assert!(mcp.result_preview.contains("hits"));
         }
         other => panic!("{other:?}"),
@@ -1610,7 +1610,7 @@ fn mcp_relayout_keeps_scroll_anchor_across_widths() {
         apply_mcp(
             &mut v,
             "c1",
-            "MCP · docs / search · 成功",
+            "MCP · docs / search · succeeded",
             mcp_display("{\"hits\":1}", true, false),
             Some((InvocationOutcome::Succeeded, "{\"hits\":1}")),
         );

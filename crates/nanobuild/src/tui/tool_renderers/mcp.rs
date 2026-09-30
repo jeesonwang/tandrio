@@ -14,7 +14,7 @@ pub(crate) fn render(ctx: RenderToolContext<'_>) -> Vec<ToolLogicalLine> {
 
 fn render_display(display: &McpDisplay, output: &str) -> Vec<ToolLogicalLine> {
     let mut lines = Vec::new();
-    lines.push(labeled("参数", &display.arguments_preview));
+    lines.push(labeled("arguments", &display.arguments_preview));
     if display.arguments_truncated {
         lines.push(marker_line("… arguments truncated"));
     }
@@ -28,7 +28,7 @@ fn render_display(display: &McpDisplay, output: &str) -> Vec<ToolLogicalLine> {
             display.result_preview.as_str()
         };
         if !result.is_empty() {
-            lines.push(section_label("结果"));
+            lines.push(section_label("result"));
             for row in result_rows(result) {
                 lines.push(plain_line(&row));
             }
@@ -190,7 +190,7 @@ mod tests {
         let mut empty = mcp_display();
         empty.result_preview.clear();
         let text = render_mcp(&empty);
-        assert!(text.contains("参数"), "{text}");
+        assert!(text.contains("arguments"), "{text}");
         assert!(text.contains(MCP_REWIND_NOTE), "{text}");
 
         let mut truncated = mcp_display();
