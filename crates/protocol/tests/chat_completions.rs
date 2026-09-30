@@ -123,15 +123,16 @@ fn environment_context_encodes_as_bare_user_not_system_reminder() {
 fn runtime_options_request_usage_and_bound_output() {
     let got = encode_chat_completions_with_options(&sample_req("{}"), Some(4096), true).unwrap();
     assert_eq!(got["stream_options"]["include_usage"], true);
-    assert_eq!(got["max_tokens"], 4096);
-    assert!(got.get("max_completion_tokens").is_none());
+    assert_eq!(got["max_completion_tokens"], 4096);
+    assert!(got.get("max_tokens").is_none());
 }
 
 #[test]
 fn stream_options_can_be_disabled() {
     let got = encode_chat_completions_with_options(&sample_req("{}"), Some(4096), false).unwrap();
     assert!(got.get("stream_options").is_none());
-    assert_eq!(got["max_tokens"], 4096);
+    assert_eq!(got["max_completion_tokens"], 4096);
+    assert!(got.get("max_tokens").is_none());
 }
 
 #[test]

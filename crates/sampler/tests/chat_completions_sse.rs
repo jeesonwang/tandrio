@@ -172,7 +172,8 @@ async fn caps_max_tokens_to_the_estimated_remaining_context() {
 
     let received = server.received_requests().await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
-    assert_eq!(body["max_tokens"], 3_071);
+    assert_eq!(body["max_completion_tokens"], 3_071);
+    assert!(body.get("max_tokens").is_none());
 }
 
 #[tokio::test]

@@ -50,8 +50,8 @@ fn encode_chat_completions_inner(
             body["tool_choice"] = json!("none");
         }
     }
-    if let Some(max_tokens) = max_completion_tokens {
-        body["max_tokens"] = json!(max_tokens);
+    if let Some(limit) = max_completion_tokens {
+        body["max_completion_tokens"] = json!(limit);
     }
     if include_usage {
         body["stream_options"] = json!({ "include_usage": true });
