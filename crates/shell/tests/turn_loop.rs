@@ -1824,6 +1824,56 @@ async fn context_window_exceeded_hard_compacts_and_resamples() {
 }
 
 #[tokio::test]
+async fn output_budget_shortfall_hard_compacts_and_resamples() {
+    let (handle, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::OutputBudget {
+                available: 7,
+                minimum: 16,
+                backend: ApiBackend::Responses,
+            },
+        }]),
+        completed_compact_summary("budget"),
+        completed_text("after budget compact"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let outcome = prompt_and_wait(&handle, "budget", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after budget compact".into()
+        }
+    );
+    assert!(probe.submits.load(Ordering::SeqCst) >= 3);
+}
+
+#[tokio::test]
+async fn output_budget_shortfall_is_reported_when_history_cannot_compact() {
+    let (handle, probe, _cwd) =
+        spawn_session(vec![ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::OutputBudget {
+                available: 7,
+                minimum: 16,
+                backend: ApiBackend::Responses,
+            },
+        }])])
+        .await;
+    let outcome = prompt_and_wait(&handle, "budget", "hi").await;
+    match outcome {
+        TurnOutcome::Error { message } => {
+            assert!(message.contains('7'), "{message}");
+            assert!(message.contains("16"), "{message}");
+            assert!(message.contains("responses"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn capped_provider_overflow_hard_compacts_and_resamples() {
     let error = SamplingError::ContextOverflow(Box::new(SamplingError::Api {
         status: 400,

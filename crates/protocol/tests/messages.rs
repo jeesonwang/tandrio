@@ -785,3 +785,202 @@ fn reasoning_effort() {
         assert!(body.get("output_config").is_none(), "{body}");
     }
 }
+
+fn valid_messages_tool_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn tool_use_ids(body: &serde_json::Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .flat_map(|message| message["content"].as_array().unwrap().iter())
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| block["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn tool_result_ids(body: &serde_json::Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| block["tool_use_id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn messages_tool_ids_are_normalized_together_and_do_not_collide() {
+    let stem = "a".repeat(80);
+    let left = format!("{stem}1");
+    let right = format!("{stem}2");
+    assert_eq!(&left[..64], &right[..64]);
+    let special = "call+id/with=pad|extra";
+    let slash_packed = pack_responses_tool_id("a/b", Some("fc_item"));
+    let req = make_req(
+        "claude-test",
+        vec![
+            ConversationItem::assistant(
+                "",
+                vec![
+                    ToolCall {
+                        id: left.clone(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                    ToolCall {
+                        id: right.clone(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                    ToolCall {
+                        id: "a_b".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                    ToolCall {
+                        id: "a.b".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                    ToolCall {
+                        id: special.into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                    ToolCall {
+                        id: slash_packed,
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+            ),
+            ConversationItem::tool_result(&left, "L"),
+            ConversationItem::tool_result(&right, "R"),
+            ConversationItem::tool_result("a_b", "plain"),
+            ConversationItem::tool_result("a.b", "dotted"),
+            ConversationItem::tool_result(special, "special"),
+            ConversationItem::tool_result(pack_responses_tool_id("a/b", Some("fc_item")), "slash"),
+        ],
+        vec![],
+    );
+    let body = encode_messages(&req).unwrap();
+    let calls = tool_use_ids(&body);
+    let results = tool_result_ids(&body);
+    assert_eq!(calls, results);
+    assert_eq!(calls.len(), 6);
+    assert!(
+        calls.iter().all(|id| valid_messages_tool_id(id)),
+        "{calls:?}"
+    );
+    assert_ne!(calls[0], calls[1], "truncated ids collided: {calls:?}");
+    assert_ne!(&calls[0], &left[..64]);
+    assert_eq!(calls[2], "a_b");
+    assert_ne!(calls[3], "a_b");
+    assert_ne!(calls[5], "a_b");
+    assert_ne!(calls[3], calls[5]);
+    assert_eq!(calls[4], "call_id_with_pad_extra");
+    assert!(!body.to_string().contains("fc_item"));
+    assert!(!body.to_string().contains("a/b"));
+}
+
+#[test]
+fn messages_tool_result_is_error_follows_outcome_then_ok() {
+    fn encoded(ok: Option<bool>, outcome: Option<InvocationOutcome>) -> serde_json::Value {
+        let req = make_req(
+            "claude-test",
+            vec![
+                ConversationItem::assistant(
+                    "",
+                    vec![ToolCall {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    }],
+                ),
+                ConversationItem::ToolResult(ToolResultItem {
+                    tool_call_id: "c1".into(),
+                    content: "nope".into(),
+                    images: Vec::new(),
+                    ok,
+                    display: None,
+                    outcome,
+                }),
+            ],
+            vec![],
+        );
+        encode_messages(&req).unwrap()["messages"][1]["content"][0].clone()
+    }
+
+    assert!(encoded(None, None).get("is_error").is_none());
+    assert_eq!(encoded(Some(true), None)["is_error"], false);
+    assert_eq!(encoded(Some(false), None)["is_error"], true);
+    assert_eq!(
+        encoded(None, Some(InvocationOutcome::Succeeded))["is_error"],
+        false
+    );
+    for outcome in [
+        InvocationOutcome::Denied,
+        InvocationOutcome::Cancelled,
+        InvocationOutcome::TimedOut,
+        InvocationOutcome::Failed,
+        InvocationOutcome::Skipped,
+    ] {
+        assert_eq!(
+            encoded(Some(true), Some(outcome))["is_error"],
+            true,
+            "{outcome:?}"
+        );
+    }
+
+    let with_image = make_req(
+        "claude-test",
+        vec![tool_item_status(
+            "call+1",
+            "note",
+            vec![data_url("image/png", "aaaa")],
+            Some(false),
+            Some(InvocationOutcome::Failed),
+        )],
+        vec![],
+    );
+    let body = encode_messages(&with_image).unwrap();
+    let block = &body["messages"][0]["content"][0];
+    assert_eq!(block["is_error"], true);
+    assert!(valid_messages_tool_id(
+        block["tool_use_id"].as_str().unwrap()
+    ));
+    assert_eq!(
+        block["content"][1]["text"],
+        format!(
+            "[tool image 1 from call ID {}]",
+            block["tool_use_id"].as_str().unwrap()
+        )
+    );
+}
+
+fn tool_item_status(
+    id: &str,
+    content: &str,
+    images: Vec<ImageRef>,
+    ok: Option<bool>,
+    outcome: Option<InvocationOutcome>,
+) -> ConversationItem {
+    ConversationItem::ToolResult(ToolResultItem {
+        tool_call_id: id.into(),
+        content: content.into(),
+        images,
+        ok,
+        display: None,
+        outcome,
+    })
+}

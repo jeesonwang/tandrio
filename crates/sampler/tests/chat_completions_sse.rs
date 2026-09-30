@@ -177,6 +177,38 @@ async fn caps_max_tokens_to_the_estimated_remaining_context() {
 }
 
 #[tokio::test]
+async fn sends_a_seven_token_budget_when_the_endpoint_minimum_is_one() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body(&[r#"{"choices":[{"delta":{"content":"ok"}}]}"#])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut config = cfg(&server);
+    config.context_window = 4_096;
+    config.max_completion_tokens = 8_192;
+    let handle = SamplerHandle::spawn(config);
+    let mut rx = handle.subscribe();
+    let mut request = req();
+    request.items = vec![ConversationItem::user("x".repeat(12_260))];
+    handle.submit("seven".into(), request);
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(matches!(
+        events.last(),
+        Some(SamplingEvent::Completed { .. })
+    ));
+    let received = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(body["max_completion_tokens"], 7);
+}
+
+#[tokio::test]
 async fn preserves_usage_and_stop_reason_while_ignoring_provider_headers() {
     let server = MockServer::start().await;
     let body = sse_body(&[

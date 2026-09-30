@@ -13,7 +13,10 @@ mod stream;
 #[cfg(feature = "test-util")]
 pub mod scripted;
 
-pub use budget::{estimate_request_token_budget, RequestTokenEstimate};
+pub use budget::{
+    estimate_request_token_budget, minimum_output_tokens, resolve_output_budget,
+    OutputBudgetShortfall, RequestTokenEstimate,
+};
 pub use client::{endpoint_url, validate_header, validate_http_url};
 pub use config::{
     derive_provider_scope, ProviderScopeError, SamplerConfig,

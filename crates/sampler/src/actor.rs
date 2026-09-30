@@ -10,7 +10,7 @@ use protocol::{ApiBackend, ConversationRequest, ConversationResponse, ProviderSc
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::budget::{effective_max_completion_tokens, RequestTokenEstimate};
+use crate::budget::{minimum_output_tokens, resolve_output_budget, RequestTokenEstimate};
 use crate::client::{apply_auth, apply_headers, endpoint_url};
 use crate::config::{derive_provider_scope, SamplerConfig};
 use crate::events::{is_context_overflow_hint, SamplingError, SamplingEvent};
@@ -293,13 +293,29 @@ fn spawn_request(
     if pending_cancels.remove(&request_id) {
         cancel.cancel();
     }
-    tokens.insert(request_id.clone(), cancel.clone());
     let mut config = config.clone();
-    config.max_completion_tokens = effective_max_completion_tokens(
-        token_estimate,
-        config.context_window,
-        config.max_completion_tokens,
-    );
+    if !cancel.is_cancelled() {
+        match resolve_output_budget(
+            token_estimate,
+            config.context_window,
+            config.max_completion_tokens,
+            minimum_output_tokens(config.api_backend),
+        ) {
+            Ok(output_tokens) => config.max_completion_tokens = output_tokens,
+            Err(short) => {
+                let _ = event_tx.send(SamplingEvent::Error {
+                    request_id,
+                    error: SamplingError::OutputBudget {
+                        available: short.available,
+                        minimum: short.minimum,
+                        backend: config.api_backend,
+                    },
+                });
+                return;
+            }
+        }
+    }
+    tokens.insert(request_id.clone(), cancel.clone());
     let client = client.clone();
     let event_tx = event_tx.clone();
     let cmd_tx = cmd_tx.clone();

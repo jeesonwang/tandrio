@@ -1,4 +1,4 @@
-use protocol::{ConversationResponse, ProviderStateError};
+use protocol::{ApiBackend, ConversationResponse, ProviderStateError};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +61,17 @@ pub enum SamplingError {
     MaxTokensTruncation,
     #[error("model context window exceeded")]
     ContextWindowExceeded,
+    /// Clamped output room is below the endpoint minimum. Compact first; if
+    /// the room is still too small, surface this error instead of sending it.
+    #[error(
+        "output budget of {available} tokens is below the {} minimum of {minimum}",
+        backend.as_str()
+    )]
+    OutputBudget {
+        available: u32,
+        minimum: u32,
+        backend: ApiBackend,
+    },
     /// Overflow detected in the full provider body before display truncation.
     /// Keep the original error's status and capped message intact.
     #[error(transparent)]
@@ -100,7 +111,9 @@ impl SamplingError {
 
     pub fn is_context_overflow_hint(&self) -> bool {
         match self {
-            Self::ContextWindowExceeded | Self::ContextOverflow(_) => true,
+            Self::ContextWindowExceeded | Self::ContextOverflow(_) | Self::OutputBudget { .. } => {
+                true
+            }
             Self::Api {
                 message,
                 error_code,

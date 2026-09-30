@@ -1,4 +1,4 @@
-use protocol::{ConversationItem, ConversationRequest};
+use protocol::{ApiBackend, ConversationItem, ConversationRequest};
 
 // Token estimates intentionally stay lightweight and provider-independent. Keep
 // additional room for chat templates and tokenizer differences that are not
@@ -56,6 +56,49 @@ pub(crate) fn effective_max_completion_tokens(
         .saturating_sub(REQUEST_TOKEN_SAFETY_MARGIN)
         .max(1);
     configured_max_completion_tokens.min(available.min(u64::from(u32::MAX)) as u32)
+}
+
+/// OpenAI Responses rejects `max_output_tokens` below 16. Chat Completions and
+/// Messages accept a single output token.
+pub fn minimum_output_tokens(backend: ApiBackend) -> u32 {
+    match backend {
+        ApiBackend::Responses => 16,
+        ApiBackend::ChatCompletions | ApiBackend::Messages => 1,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputBudgetShortfall {
+    pub available: u32,
+    pub minimum: u32,
+}
+
+/// Tokens safe to send, or a shortfall when the clamped room is below the
+/// endpoint minimum. The shortfall is not raised to the minimum: that would
+/// spend the safety margin. The sampler reports it as context overflow so the
+/// session compacts, then surfaces the error if the room is still too small.
+pub fn resolve_output_budget(
+    token_estimate: RequestTokenEstimate,
+    context_window: u64,
+    configured_max_completion_tokens: u32,
+    minimum_output_tokens: u32,
+) -> Result<u32, OutputBudgetShortfall> {
+    let available = effective_max_completion_tokens(
+        token_estimate,
+        context_window,
+        configured_max_completion_tokens,
+    );
+    if context_window == 0
+        || configured_max_completion_tokens == 0
+        || available >= minimum_output_tokens
+    {
+        Ok(available)
+    } else {
+        Err(OutputBudgetShortfall {
+            available,
+            minimum: minimum_output_tokens,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -232,5 +275,59 @@ mod tests {
 
         assert_eq!(effective_max_completion_tokens(estimate, 0, 8_192), 0);
         assert_eq!(effective_max_completion_tokens(estimate, 4_096, 0), 0);
+        assert_eq!(resolve_output_budget(estimate, 0, 8_192, 16), Ok(0));
+        assert_eq!(resolve_output_budget(estimate, 4_096, 0, 16), Ok(0));
+    }
+
+    #[test]
+    fn responses_minimum_rejects_the_four_k_repro_budget() {
+        // 4096 - 3065 - 1024 safety margin = 7, under the Responses floor of 16.
+        let estimate = RequestTokenEstimate::from_raw_for_test(3_065, 3_065);
+        assert_eq!(effective_max_completion_tokens(estimate, 4_096, 8_192), 7);
+        assert_eq!(
+            resolve_output_budget(
+                estimate,
+                4_096,
+                8_192,
+                minimum_output_tokens(protocol::ApiBackend::Responses)
+            ),
+            Err(OutputBudgetShortfall {
+                available: 7,
+                minimum: 16,
+            })
+        );
+        assert_eq!(
+            resolve_output_budget(
+                estimate,
+                4_096,
+                8_192,
+                minimum_output_tokens(protocol::ApiBackend::ChatCompletions)
+            ),
+            Ok(7)
+        );
+        assert_eq!(
+            resolve_output_budget(
+                estimate,
+                4_096,
+                8_192,
+                minimum_output_tokens(protocol::ApiBackend::Messages)
+            ),
+            Ok(7)
+        );
+    }
+
+    #[test]
+    fn responses_budget_at_the_minimum_is_sent() {
+        // 4096 - 3056 - 1024 = 16.
+        let estimate = RequestTokenEstimate::from_raw_for_test(3_056, 3_056);
+        assert_eq!(resolve_output_budget(estimate, 4_096, 8_192, 16), Ok(16));
+        let under = RequestTokenEstimate::from_raw_for_test(3_057, 3_057);
+        assert_eq!(
+            resolve_output_budget(under, 4_096, 8_192, 16),
+            Err(OutputBudgetShortfall {
+                available: 15,
+                minimum: 16,
+            })
+        );
     }
 }

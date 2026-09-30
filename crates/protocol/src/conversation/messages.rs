@@ -1,9 +1,11 @@
+use std::collections::{HashMap, HashSet};
+
 use serde_json::{json, Value};
 
 use super::{
     prepared_image, sanitize_tool_arguments, unpack_responses_tool_id, wrap_system_reminder,
-    ConversationItem, ConversationRequest, ProviderStateError, ReasoningItem, ReasoningRequest,
-    ToolChoice, ToolResultItem, UserItem,
+    ConversationItem, ConversationRequest, InvocationOutcome, ProviderStateError, ReasoningItem,
+    ReasoningRequest, ToolChoice, ToolResultItem, UserItem,
 };
 use crate::ApiBackend;
 
@@ -17,6 +19,7 @@ pub fn encode_messages_with_options(
     req: &ConversationRequest,
     max_completion_tokens: Option<u32>,
 ) -> Result<Value, ProviderStateError> {
+    let tool_ids = MessagesToolIdMap::from_items(&req.items);
     let mut system = String::new();
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
@@ -67,9 +70,9 @@ pub fn encode_messages_with_options(
                     pending_assistant.push(json!({"type": "text", "text": a.content}));
                 }
                 for tc in &a.tool_calls {
-                    let call_id = unpack_responses_tool_id(&tc.id).call_id;
+                    let call_id = tool_ids.wire_id(&tc.id);
                     let input: Value = serde_json::from_str(&sanitize_tool_arguments(
-                        call_id,
+                        &call_id,
                         &tc.name,
                         &tc.arguments,
                     ))
@@ -84,7 +87,7 @@ pub fn encode_messages_with_options(
             }
             ConversationItem::ToolResult(t) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
-                pending_tool_results.push(messages_tool_result(t)?);
+                pending_tool_results.push(messages_tool_result(t, &tool_ids)?);
             }
             ConversationItem::Reasoning(r) => {
                 flush_tools(&mut pending_tool_results, &mut messages);
@@ -203,28 +206,161 @@ fn redacted_thinking_data(reasoning: &ReasoningItem) -> Option<String> {
         .map(str::to_string)
 }
 
-fn messages_tool_result(tool: &ToolResultItem) -> Result<Value, ProviderStateError> {
-    let call_id = unpack_responses_tool_id(&tool.tool_call_id).call_id;
-    if tool.images.is_empty() {
-        return Ok(json!({
+fn messages_tool_result(
+    tool: &ToolResultItem,
+    tool_ids: &MessagesToolIdMap,
+) -> Result<Value, ProviderStateError> {
+    let call_id = tool_ids.wire_id(&tool.tool_call_id);
+    let mut value = if tool.images.is_empty() {
+        json!({
             "type": "tool_result",
             "tool_use_id": call_id,
             "content": tool.content,
-        }));
+        })
+    } else {
+        let mut content = vec![json!({"type": "text", "text": tool.content})];
+        for (index, image) in tool.images.iter().enumerate() {
+            content.push(json!({
+                "type": "text",
+                "text": crate::tool_image_label(index + 1, &call_id),
+            }));
+            content.push(messages_image_block(image)?);
+        }
+        json!({
+            "type": "tool_result",
+            "tool_use_id": call_id,
+            "content": content,
+        })
+    };
+    if let Some(is_error) = messages_tool_is_error(tool) {
+        value["is_error"] = json!(is_error);
     }
-    let mut content = vec![json!({"type": "text", "text": tool.content})];
-    for (index, image) in tool.images.iter().enumerate() {
-        content.push(json!({
-            "type": "text",
-            "text": crate::tool_image_label(index + 1, call_id),
-        }));
-        content.push(messages_image_block(image)?);
+    Ok(value)
+}
+
+/// Legacy rows omit both fields. `outcome` wins when it was recorded; `ok`
+/// covers rows written before outcomes existed.
+fn messages_tool_is_error(tool: &ToolResultItem) -> Option<bool> {
+    if let Some(outcome) = tool.outcome {
+        return Some(outcome != InvocationOutcome::Succeeded);
     }
-    Ok(json!({
-        "type": "tool_result",
-        "tool_use_id": call_id,
-        "content": content,
-    }))
+    tool.ok.map(|ok| !ok)
+}
+
+const MESSAGES_TOOL_ID_MAX: usize = 64;
+
+/// Request-local Anthropic tool ids. A call and its result share one wire id.
+/// Ids that only differ past 64 characters, or that sanitize to the same
+/// string, get a stable suffix so truncation cannot collide.
+#[derive(Default)]
+struct MessagesToolIdMap {
+    assigned: HashMap<String, String>,
+    used: HashSet<String>,
+}
+
+impl MessagesToolIdMap {
+    fn from_items(items: &[ConversationItem]) -> Self {
+        let mut map = Self::default();
+        for item in items {
+            match item {
+                ConversationItem::Assistant(assistant) => {
+                    for call in &assistant.tool_calls {
+                        map.assign(unpack_responses_tool_id(&call.id).call_id);
+                    }
+                }
+                ConversationItem::ToolResult(result) => {
+                    map.assign(unpack_responses_tool_id(&result.tool_call_id).call_id);
+                }
+                _ => {}
+            }
+        }
+        map
+    }
+
+    fn assign(&mut self, call_id: &str) {
+        if self.assigned.contains_key(call_id) {
+            return;
+        }
+        let sanitized = sanitize_messages_tool_id(call_id);
+        let wire = self.allocate(&sanitized, call_id);
+        self.used.insert(wire.clone());
+        self.assigned.insert(call_id.to_string(), wire);
+    }
+
+    fn wire_id(&self, stored: &str) -> String {
+        let call_id = unpack_responses_tool_id(stored).call_id;
+        if let Some(wire) = self.assigned.get(call_id) {
+            return wire.clone();
+        }
+        let sanitized = sanitize_messages_tool_id(call_id);
+        if sanitized.len() <= MESSAGES_TOOL_ID_MAX {
+            sanitized
+        } else {
+            fit_messages_tool_id(&sanitized, &messages_tool_id_hash(call_id))
+        }
+    }
+
+    fn allocate(&self, sanitized: &str, original: &str) -> String {
+        let hash = messages_tool_id_hash(original);
+        let preferred = if sanitized.len() <= MESSAGES_TOOL_ID_MAX {
+            sanitized.to_string()
+        } else {
+            fit_messages_tool_id(sanitized, &hash)
+        };
+        if !self.used.contains(&preferred) {
+            return preferred;
+        }
+        for generation in 2..10_000 {
+            let candidate = fit_messages_tool_id(sanitized, &format!("{hash}{generation}"));
+            if !self.used.contains(&candidate) {
+                return candidate;
+            }
+        }
+        let fallback = format!("tool{}", self.used.len());
+        if fallback.len() <= MESSAGES_TOOL_ID_MAX && !self.used.contains(&fallback) {
+            return fallback;
+        }
+        format!("tool{:08x}", self.used.len())
+    }
+}
+
+fn sanitize_messages_tool_id(id: &str) -> String {
+    let mut out = String::with_capacity(id.len().max(1));
+    for ch in id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push('t');
+    }
+    out
+}
+
+fn fit_messages_tool_id(sanitized: &str, suffix_body: &str) -> String {
+    let suffix_body = if suffix_body.len() >= MESSAGES_TOOL_ID_MAX {
+        &suffix_body[suffix_body.len() - (MESSAGES_TOOL_ID_MAX - 1)..]
+    } else {
+        suffix_body
+    };
+    let prefix_len = MESSAGES_TOOL_ID_MAX - (suffix_body.len() + 1);
+    let prefix = if sanitized.len() > prefix_len {
+        &sanitized[..prefix_len]
+    } else {
+        sanitized
+    };
+    format!("{prefix}_{suffix_body}")
+}
+
+fn messages_tool_id_hash(input: &str) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in input.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", hash as u32)
 }
 
 fn messages_image_block(image: &crate::ImageRef) -> Result<Value, ProviderStateError> {

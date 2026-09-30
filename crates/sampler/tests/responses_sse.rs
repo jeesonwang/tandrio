@@ -133,6 +133,45 @@ async fn streams_text_deltas_then_completed() {
 }
 
 #[tokio::test]
+async fn refuses_output_budget_below_the_responses_minimum() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let mut config = cfg(&server);
+    config.context_window = 4_096;
+    config.max_completion_tokens = 8_192;
+    let handle = SamplerHandle::spawn(config);
+    let mut rx = handle.subscribe();
+    let mut request = req();
+    // 12260 ASCII bytes estimate to 3065 tokens: (12260 + 3) / 4 = 3065.
+    // 4096 - 3065 - 1024 = 7, which Responses rejects.
+    request.items = vec![ConversationItem::user("x".repeat(12_260))];
+    handle.submit("short-budget".into(), request);
+    let events = collect_until_terminal(&mut rx).await;
+    match events.last() {
+        Some(SamplingEvent::Error { request_id, error }) => {
+            assert_eq!(request_id, "short-budget");
+            assert!(error.is_context_overflow_hint(), "{error}");
+            assert_eq!(
+                error,
+                &SamplingError::OutputBudget {
+                    available: 7,
+                    minimum: 16,
+                    backend: ApiBackend::Responses,
+                }
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn incomplete_max_output_tokens_completes() {
     let server = MockServer::start().await;
     let body = sse_events(&[(
