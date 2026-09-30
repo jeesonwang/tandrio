@@ -812,3 +812,128 @@ async fn completed_output_roundtrip_through_sse_keeps_raw_bytes() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn function_call_keeps_an_fc_item_id_with_the_call_id() {
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc_abc","call_id":"c1","name":"read_file","arguments":"{}"}]}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    assert_eq!(response.tool_calls()[0].id, "c1|fc_abc");
+
+    let mut streamed = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut streamed,
+        "response.output_item.added",
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_stream","call_id":"c1","name":"read_file","arguments":""}}"#,
+    );
+    apply_responses(
+        &mut streamed,
+        "response.function_call_arguments.delta",
+        r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}"#,
+    );
+    apply_responses(
+        &mut streamed,
+        "response.completed",
+        r#"{"type":"response.completed"}"#,
+    );
+    let streamed = streamed.into_response().unwrap();
+    assert_eq!(streamed.tool_calls()[0].id, "c1|fc_stream");
+    assert_eq!(streamed.tool_calls()[0].arguments, "{}");
+
+    let mut other = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut other,
+        "response.completed",
+        r#"{"type":"response.completed","response":{"output":[{"type":"function_call","id":"msg_1","call_id":"c1","name":"read_file","arguments":"{}"}]}}"#,
+    );
+    let other = other.into_response().unwrap();
+    assert_eq!(other.tool_calls()[0].id, "c1");
+}
+
+#[test]
+fn pipe_call_ids_round_trip_from_terminal_and_incremental_outputs() {
+    for call_id in ["a|fc_one", "a|fc_two"] {
+        for item_id in [Some("fc_actual"), None, Some("msg_1")] {
+            for terminal_output in [true, false] {
+                let mut acc = ResponsesAccumulator::new(responses_scope());
+                let item = serde_json::json!({
+                    "type": "function_call",
+                    "id": item_id,
+                    "call_id": call_id,
+                    "name": "read_file",
+                    "arguments": "{}",
+                });
+                if terminal_output {
+                    let completed = serde_json::json!({
+                        "type": "response.completed",
+                        "response": { "output": [item] },
+                    });
+                    apply_responses(&mut acc, "response.completed", &completed.to_string());
+                } else {
+                    let added = serde_json::json!({
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": item,
+                    });
+                    apply_responses(&mut acc, "response.output_item.added", &added.to_string());
+                    apply_responses(
+                        &mut acc,
+                        "response.function_call_arguments.delta",
+                        r#"{"output_index":0,"delta":"{}"}"#,
+                    );
+                    apply_responses(
+                        &mut acc,
+                        "response.completed",
+                        r#"{"type":"response.completed"}"#,
+                    );
+                }
+                let response = acc.into_response().unwrap();
+                let tool = &response.tool_calls()[0];
+                let ids = protocol::unpack_responses_tool_id(&tool.id);
+                assert_eq!(ids.call_id, call_id);
+                assert_eq!(ids.item_id, item_id.filter(|id| id.starts_with("fc_")));
+
+                for backend in [
+                    ApiBackend::Responses,
+                    ApiBackend::ChatCompletions,
+                    ApiBackend::Messages,
+                ] {
+                    let mut items = response.items.clone();
+                    items.push(ConversationItem::tool_result(&tool.id, "ok"));
+                    let request = ConversationRequest::new(
+                        ProviderScope::new(backend, "test", "model"),
+                        items,
+                        vec![],
+                    );
+                    let body = match backend {
+                        ApiBackend::Responses => encode_responses(&request).unwrap(),
+                        ApiBackend::ChatCompletions => {
+                            protocol::conversation::encode_chat_completions(&request).unwrap()
+                        }
+                        ApiBackend::Messages => {
+                            protocol::conversation::messages::encode_messages(&request).unwrap()
+                        }
+                    };
+                    match backend {
+                        ApiBackend::Responses => {
+                            assert_eq!(body["input"][0]["call_id"], call_id);
+                            assert_eq!(body["input"][1]["call_id"], call_id);
+                        }
+                        ApiBackend::ChatCompletions => {
+                            assert_eq!(body["messages"][0]["tool_calls"][0]["id"], call_id);
+                            assert_eq!(body["messages"][1]["tool_call_id"], call_id);
+                        }
+                        ApiBackend::Messages => {
+                            assert_eq!(body["messages"][0]["content"][0]["id"], call_id);
+                            assert_eq!(body["messages"][1]["content"][0]["tool_use_id"], call_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

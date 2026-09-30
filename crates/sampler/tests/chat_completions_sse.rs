@@ -494,6 +494,110 @@ async fn chat_content_filter_is_fatal_without_retry() {
 }
 
 #[tokio::test]
+async fn chat_refusal_finish_reason_is_fatal_without_retry() {
+    let server = MockServer::start().await;
+    let body = sse_body(&[r#"{"choices":[{"delta":{"content":"no"},"finish_reason":"refusal"}]}"#]);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("chat-refusal".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            let message = error.to_string();
+            assert!(
+                message.contains("Provider finish_reason: refusal"),
+                "{message}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn chat_unknown_finish_reason_is_fatal_without_retry() {
+    let server = MockServer::start().await;
+    let body = sse_body(&[r#"{"choices":[{"delta":{},"finish_reason":"foo"}]}"#]);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("chat-foo".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            let message = error.to_string();
+            assert!(message.contains("Provider finish_reason: foo"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn chat_end_finish_reason_is_stop_and_null_is_ignored() {
+    let mut acc = ChatCompletionsAccumulator::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "grok-4",
+    ));
+    let end = serde_json::json!({
+        "choices": [{"delta": {"content": "hi"}, "finish_reason": "end"}]
+    });
+    acc.apply_chunk(&end);
+    assert_eq!(acc.stop_reason, Some(StopReason::Stop));
+    assert!(acc.fault.is_none());
+
+    let mut blank = ChatCompletionsAccumulator::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "grok-4",
+    ));
+    let empty = serde_json::json!({
+        "choices": [{"delta": {}, "finish_reason": ""}]
+    });
+    blank.apply_chunk(&empty);
+    assert!(blank.stop_reason.is_none());
+    let fault = blank.fault.expect("empty finish_reason");
+    assert!(fault.fatal);
+    assert_eq!(fault.body, "Provider finish_reason: ");
+
+    let mut missing = ChatCompletionsAccumulator::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "grok-4",
+    ));
+    let null_reason = serde_json::json!({
+        "choices": [{"delta": {"content": "hi"}, "finish_reason": null}]
+    });
+    missing.apply_chunk(&null_reason);
+    assert!(missing.stop_reason.is_none());
+    assert!(missing.fault.is_none());
+}
+
+#[tokio::test]
 async fn chat_network_error_before_output_retries() {
     let server = MockServer::start().await;
     let body = sse_body(&[r#"{"choices":[{"delta":{},"finish_reason":"network_error"}]}"#]);

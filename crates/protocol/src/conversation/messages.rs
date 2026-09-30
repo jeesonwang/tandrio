@@ -1,9 +1,9 @@
 use serde_json::{json, Value};
 
 use super::{
-    prepared_image, sanitize_tool_arguments, wrap_system_reminder, ConversationItem,
-    ConversationRequest, ProviderStateError, ReasoningRequest, ToolChoice, ToolResultItem,
-    UserItem,
+    prepared_image, sanitize_tool_arguments, unpack_responses_tool_id, wrap_system_reminder,
+    ConversationItem, ConversationRequest, ProviderStateError, ReasoningItem, ReasoningRequest,
+    ToolChoice, ToolResultItem, UserItem,
 };
 use crate::ApiBackend;
 
@@ -67,15 +67,16 @@ pub fn encode_messages_with_options(
                     pending_assistant.push(json!({"type": "text", "text": a.content}));
                 }
                 for tc in &a.tool_calls {
+                    let call_id = unpack_responses_tool_id(&tc.id).call_id;
                     let input: Value = serde_json::from_str(&sanitize_tool_arguments(
-                        &tc.id,
+                        call_id,
                         &tc.name,
                         &tc.arguments,
                     ))
                     .expect("sanitize_tool_arguments always returns a JSON object");
                     pending_assistant.push(json!({
                         "type": "tool_use",
-                        "id": tc.id,
+                        "id": call_id,
                         "name": tc.name,
                         "input": input,
                     }));
@@ -87,17 +88,11 @@ pub fn encode_messages_with_options(
             }
             ConversationItem::Reasoning(r) => {
                 flush_tools(&mut pending_tool_results, &mut messages);
-                if r.scope == req.provider_scope
-                    && r.scope.backend == ApiBackend::Messages
-                    && r.encrypted
-                        .as_deref()
-                        .is_some_and(|signature| !signature.is_empty())
-                {
-                    pending_assistant.push(json!({
-                        "type": "thinking",
-                        "thinking": r.text.clone().unwrap_or_default(),
-                        "signature": r.encrypted.clone().expect("checked above"),
-                    }));
+                // A signature-less thinking block is rejected on the next request.
+                // Redacted data replays as redacted_thinking. Unsigned text becomes
+                // a normal text block. A signature still replays as thinking.
+                if let Some(block) = messages_reasoning_block(r, &req.provider_scope) {
+                    pending_assistant.push(block);
                 }
             }
             ConversationItem::BackendToolCall(b) => {
@@ -165,11 +160,55 @@ fn messages_user_content(user: &UserItem) -> Result<Value, ProviderStateError> {
     Ok(json!(parts))
 }
 
+fn messages_reasoning_block(
+    reasoning: &ReasoningItem,
+    scope: &super::ProviderScope,
+) -> Option<Value> {
+    if reasoning.scope != *scope || reasoning.scope.backend != ApiBackend::Messages {
+        return None;
+    }
+    if let Some(data) = redacted_thinking_data(reasoning) {
+        return Some(json!({
+            "type": "redacted_thinking",
+            "data": data,
+        }));
+    }
+    if let Some(signature) = reasoning
+        .encrypted
+        .as_deref()
+        .filter(|signature| !signature.is_empty())
+    {
+        return Some(json!({
+            "type": "thinking",
+            "thinking": reasoning.text.clone().unwrap_or_default(),
+            "signature": signature,
+        }));
+    }
+    reasoning
+        .text
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .map(|text| json!({"type": "text", "text": text}))
+}
+
+fn redacted_thinking_data(reasoning: &ReasoningItem) -> Option<String> {
+    let value = reasoning.raw.as_ref()?.parse_wire_copy().ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("redacted_thinking") {
+        return None;
+    }
+    value
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|data| !data.is_empty())
+        .map(str::to_string)
+}
+
 fn messages_tool_result(tool: &ToolResultItem) -> Result<Value, ProviderStateError> {
+    let call_id = unpack_responses_tool_id(&tool.tool_call_id).call_id;
     if tool.images.is_empty() {
         return Ok(json!({
             "type": "tool_result",
-            "tool_use_id": tool.tool_call_id,
+            "tool_use_id": call_id,
             "content": tool.content,
         }));
     }
@@ -177,13 +216,13 @@ fn messages_tool_result(tool: &ToolResultItem) -> Result<Value, ProviderStateErr
     for (index, image) in tool.images.iter().enumerate() {
         content.push(json!({
             "type": "text",
-            "text": crate::tool_image_label(index + 1, &tool.tool_call_id),
+            "text": crate::tool_image_label(index + 1, call_id),
         }));
         content.push(messages_image_block(image)?);
     }
     Ok(json!({
         "type": "tool_result",
-        "tool_use_id": tool.tool_call_id,
+        "tool_use_id": call_id,
         "content": content,
     }))
 }

@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use protocol::{
-    validate_provider_state_limits, ApiBackend, BackendToolCallItem, ConversationItem,
-    ConversationResponse, ProviderRawItem, ProviderScope, ProviderStateError, ReasoningItem,
-    StopReason, TokenUsage, ToolCall, MAX_PROVIDER_ITEM_BYTES,
+    pack_responses_tool_id, validate_provider_state_limits, ApiBackend, BackendToolCallItem,
+    ConversationItem, ConversationResponse, ProviderRawItem, ProviderScope, ProviderStateError,
+    ReasoningItem, StopReason, TokenUsage, ToolCall, MAX_PROVIDER_ITEM_BYTES,
     MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
 };
 use serde::Deserialize;
@@ -175,8 +175,10 @@ fn items_from_output(
                 }
             }
             Some("function_call") => {
+                let call_id = item["call_id"].as_str().unwrap_or("");
+                let item_id = item["id"].as_str().filter(|id| !id.is_empty());
                 tool_calls.push(ToolCall {
-                    id: item["call_id"].as_str().unwrap_or("").to_string(),
+                    id: pack_responses_tool_id(call_id, item_id),
                     name: item["name"].as_str().unwrap_or("").to_string(),
                     arguments: item["arguments"].as_str().unwrap_or("").to_string(),
                 });
@@ -293,25 +295,32 @@ impl ResponsesAccumulator {
                     .unwrap_or(0) as u32;
                 let slot = self.tools.len();
                 self.index_map.insert(output_index, slot);
-                let id = item
+                let call_id = item
                     .get("call_id")
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .to_string();
+                let item_id = item
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
                 let name = item
                     .get("name")
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .to_string();
+                let stored_id = pack_responses_tool_id(&call_id, item_id.as_deref());
                 self.tools.push(AccumTool {
-                    id: id.clone(),
+                    id: call_id,
                     name: name.clone(),
                     arguments: String::new(),
+                    provider_item_id: item_id,
                 });
                 self.saw_output = true;
                 Ok(vec![Delta::Tool {
                     index: output_index,
-                    id: Some(id),
+                    id: Some(stored_id),
                     name: Some(name),
                     arguments_delta: None,
                 }])

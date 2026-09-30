@@ -567,6 +567,64 @@ fn provider_state_meta(item: &ConversationItem) -> (&'static str, Option<String>
 pub const ENVIRONMENT_CONTEXT_OPEN_TAG: &str = "<environment_context>";
 pub const ENVIRONMENT_CONTEXT_CLOSE_TAG: &str = "</environment_context>";
 
+/// A Responses function call split into the provider `call_id` and an optional `fc_…` item id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResponsesToolId<'a> {
+    pub call_id: &'a str,
+    pub item_id: Option<&'a str>,
+}
+
+/// Store a Responses function-call identity in [`ToolCall::id`].
+///
+/// Official replay pairs an `fc_…` item id with an earlier `rs_…` reasoning item.
+/// The call id stays the match key. Only `fc_…` item ids are retained. Call ids
+/// containing `|` use `|<byte length>:<call id>|<item id>` (with an empty item id
+/// when absent), so a provider id cannot be mistaken for the legacy packed form.
+pub fn pack_responses_tool_id(call_id: &str, item_id: Option<&str>) -> String {
+    if call_id.is_empty() {
+        return call_id.to_string();
+    }
+    let item_id = item_id.filter(|id| id.starts_with("fc_"));
+    if call_id.contains('|') {
+        return format!("|{}:{call_id}|{}", call_id.len(), item_id.unwrap_or(""));
+    }
+    let Some(item_id) = item_id else {
+        return call_id.to_string();
+    };
+    format!("{call_id}|{item_id}")
+}
+
+/// Split a stored tool id into the provider call id and an `fc_…` item id.
+/// Also accepts the legacy `call_id|fc_…` form used for ordinary call ids.
+pub fn unpack_responses_tool_id(stored: &str) -> ResponsesToolId<'_> {
+    if let Some((length, payload)) = stored.strip_prefix('|').and_then(|id| id.split_once(':')) {
+        if let Ok(length) = length.parse::<usize>() {
+            if let (Some(call_id), Some(suffix)) = (payload.get(..length), payload.get(length..)) {
+                if let Some(item_id) = suffix.strip_prefix('|') {
+                    if call_id.contains('|') && (item_id.is_empty() || item_id.starts_with("fc_")) {
+                        return ResponsesToolId {
+                            call_id,
+                            item_id: (!item_id.is_empty()).then_some(item_id),
+                        };
+                    }
+                }
+            }
+        }
+    }
+    if let Some((call_id, item_id)) = stored.split_once('|') {
+        if !call_id.is_empty() && item_id.starts_with("fc_") {
+            return ResponsesToolId {
+                call_id,
+                item_id: Some(item_id),
+            };
+        }
+    }
+    ResponsesToolId {
+        call_id: stored,
+        item_id: None,
+    }
+}
+
 pub fn wrap_system_reminder(content: &str) -> String {
     if content.contains("<system-reminder>") {
         content.to_string()
@@ -1394,5 +1452,69 @@ mod tests {
             serde_json::to_value(req.with_reasoning(ReasoningRequest::Effort("low".into())))
                 .unwrap();
         assert!(encoded.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn responses_tool_id_packs_only_an_fc_item_id() {
+        assert_eq!(pack_responses_tool_id("c1", Some("fc_abc")), "c1|fc_abc");
+        assert_eq!(pack_responses_tool_id("c1", Some("msg_1")), "c1");
+        assert_eq!(pack_responses_tool_id("c1", None), "c1");
+        assert_eq!(pack_responses_tool_id("", Some("fc_abc")), "");
+        assert_eq!(
+            pack_responses_tool_id("a|b", Some("fc_abc")),
+            "|3:a|b|fc_abc"
+        );
+
+        let packed = unpack_responses_tool_id("c1|fc_abc");
+        assert_eq!(packed.call_id, "c1");
+        assert_eq!(packed.item_id, Some("fc_abc"));
+        assert_eq!(unpack_responses_tool_id("c1").call_id, "c1");
+        assert_eq!(unpack_responses_tool_id("c1").item_id, None);
+        let plain_pipe = unpack_responses_tool_id("c1|msg_1");
+        assert_eq!(plain_pipe.call_id, "c1|msg_1");
+        assert_eq!(plain_pipe.item_id, None);
+        let empty_call = unpack_responses_tool_id("|fc_abc");
+        assert_eq!(empty_call.call_id, "|fc_abc");
+        assert_eq!(empty_call.item_id, None);
+    }
+
+    #[test]
+    fn responses_tool_id_round_trips_call_ids_containing_pipes() {
+        let call_ids = [
+            "a|fc_one",
+            "a|fc_two",
+            "a|b",
+            "|fc_abc",
+            "调用|fc_one",
+            "|8:a|fc_one|",
+        ];
+        for call_id in call_ids {
+            for item_id in [None, Some("fc_actual"), Some("msg_1")] {
+                let stored = pack_responses_tool_id(call_id, item_id);
+                let decoded = unpack_responses_tool_id(&stored);
+                assert_eq!(decoded.call_id, call_id, "stored={stored}");
+                assert_eq!(decoded.item_id, item_id.filter(|id| id.starts_with("fc_")));
+            }
+        }
+        assert_ne!(
+            pack_responses_tool_id("a|fc_one", None),
+            pack_responses_tool_id("a", Some("fc_one"))
+        );
+    }
+
+    #[test]
+    fn responses_tool_id_keeps_malformed_length_prefixes_as_plain_ids() {
+        for stored in [
+            "|2:调用|fc_actual",
+            "|999:a|b|fc_actual",
+            "|184467440737095516160:a|b|fc_actual",
+            "|3:a|b",
+            "|3:a|b|msg_1",
+            "|0:|fc_actual",
+        ] {
+            let ids = unpack_responses_tool_id(stored);
+            assert_eq!(ids.call_id, stored);
+            assert_eq!(ids.item_id, None);
+        }
     }
 }

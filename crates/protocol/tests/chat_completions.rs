@@ -680,3 +680,29 @@ fn reasoning_effort() {
         );
     }
 }
+
+#[test]
+fn packed_responses_tool_id_uses_the_call_id_on_the_chat_wire() {
+    let req = ConversationRequest::new(
+        scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+        vec![
+            ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c1|fc_abc".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1|fc_abc", "ok"),
+        ],
+        vec![],
+    );
+    let body = encode_chat_completions(&req).unwrap();
+    let rendered = body.to_string();
+    assert!(!rendered.contains("fc_abc"));
+    assert!(!rendered.contains("c1|fc_abc"));
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["tool_calls"][0]["id"], "c1");
+    assert_eq!(messages[1]["tool_call_id"], "c1");
+}

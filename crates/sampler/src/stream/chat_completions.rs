@@ -79,6 +79,7 @@ impl ChatCompletionsAccumulator {
                             id: String::new(),
                             name: String::new(),
                             arguments: String::new(),
+                            provider_item_id: None,
                         });
                     }
                     let slot = &mut self.tools[index as usize];
@@ -132,14 +133,16 @@ impl ChatCompletionsAccumulator {
                     "tool_calls" | "function_call" => {
                         self.stop_reason = Some(StopReason::ToolCalls)
                     }
-                    "stop" => self.stop_reason = Some(StopReason::Stop),
+                    "stop" | "end" => self.stop_reason = Some(StopReason::Stop),
                     "content_filter" => {
                         self.note_fault("Provider finish_reason: content_filter".into(), true)
                     }
                     "network_error" => {
                         self.note_fault("Provider finish_reason: network_error".into(), false)
                     }
-                    _ => {}
+                    other => {
+                        self.note_fault(format!("Provider finish_reason: {other}"), true);
+                    }
                 }
             }
         }

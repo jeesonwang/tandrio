@@ -1,9 +1,9 @@
 use serde_json::{json, Value};
 
 use super::{
-    require_image_url, sanitize_tool_arguments, wrap_system_reminder, ConversationItem,
-    ConversationRequest, ProviderScope, ProviderStateError, ReasoningItem, ReasoningRequest,
-    ToolChoice, ToolResultItem, UserItem,
+    require_image_url, sanitize_tool_arguments, unpack_responses_tool_id, wrap_system_reminder,
+    ConversationItem, ConversationRequest, ProviderScope, ProviderStateError, ReasoningItem,
+    ReasoningRequest, ToolChoice, ToolResultItem, UserItem,
 };
 use crate::ApiBackend;
 
@@ -108,7 +108,7 @@ fn pending_tool(tool: &ToolResultItem) -> Result<PendingTool<'_>, ProviderStateE
         urls.push(require_image_url(image)?);
     }
     Ok(PendingTool {
-        call_id: &tool.tool_call_id,
+        call_id: unpack_responses_tool_id(&tool.tool_call_id).call_id,
         content: &tool.content,
         urls,
     })
@@ -230,12 +230,13 @@ fn push_non_tool(
                         .tool_calls
                         .iter()
                         .map(|tc| {
+                            let call_id = unpack_responses_tool_id(&tc.id).call_id;
                             json!({
-                                "id": tc.id,
+                                "id": call_id,
                                 "type": "function",
                                 "function": {
                                     "name": tc.name,
-                                    "arguments": sanitize_tool_arguments(&tc.id, &tc.name, &tc.arguments),
+                                    "arguments": sanitize_tool_arguments(call_id, &tc.name, &tc.arguments),
                                 }
                             })
                         })

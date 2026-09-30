@@ -279,18 +279,107 @@ fn foreign_backend_tool_summary_is_skipped_not_leaked() {
 }
 
 #[test]
-fn text_only_reasoning_is_skipped() {
+fn unsigned_thinking_replays_as_text_before_the_answer() {
     let req = ConversationRequest {
         items: vec![
             ConversationItem::user("hi"),
             ConversationItem::Reasoning(ReasoningItem {
                 scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
-                text: Some("should-not-leak".into()),
+                text: Some("draft thought".into()),
                 encrypted: None,
                 id: None,
                 raw: None,
             }),
-            ConversationItem::assistant("answer", vec![]),
+            ConversationItem::assistant(
+                "answer",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+        ],
+        tools: vec![],
+        model: "claude-test".into(),
+        provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+        prompt_cache_key: None,
+        image_root: None,
+        tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
+    };
+    let body = encode_messages(&req).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+    let content = assistant["content"].as_array().unwrap();
+    assert_eq!(content[0]["type"], "text");
+    assert_eq!(content[0]["text"], "draft thought");
+    assert_eq!(content[1]["type"], "text");
+    assert_eq!(content[1]["text"], "answer");
+    assert_eq!(content[2]["type"], "tool_use");
+    assert!(content.iter().all(|block| block["type"] != "thinking"));
+    assert!(!assistant.to_string().contains("signature"));
+}
+
+#[test]
+fn redacted_thinking_replays_before_tool_use() {
+    let req = ConversationRequest {
+        items: vec![
+            ConversationItem::user("hi"),
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+                text: Some("[Reasoning redacted]".into()),
+                encrypted: Some("should-not-send".into()),
+                id: None,
+                raw: Some(raw(r#"{"type":"redacted_thinking","data":"opaque-data"}"#)),
+            }),
+            ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+        ],
+        tools: vec![],
+        model: "claude-test".into(),
+        provider_scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
+        prompt_cache_key: None,
+        image_root: None,
+        tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
+    };
+    let body = encode_messages(&req).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+    let content = assistant["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["type"], "redacted_thinking");
+    assert_eq!(content[0]["data"], "opaque-data");
+    assert_eq!(content[1]["type"], "tool_use");
+    assert_eq!(content[1]["id"], "c1");
+    assert!(content.iter().all(|block| block["type"] != "thinking"));
+    let rendered = assistant.to_string();
+    assert!(!rendered.contains("signature"));
+    assert!(!rendered.contains("should-not-send"));
+    assert!(!rendered.contains("[Reasoning redacted]"));
+}
+
+#[test]
+fn foreign_redacted_thinking_is_not_leaked() {
+    let req = ConversationRequest {
+        items: vec![
+            ConversationItem::user("hi"),
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
+                text: Some("[Reasoning redacted]".into()),
+                encrypted: Some("sig".into()),
+                id: None,
+                raw: Some(raw(
+                    r#"{"type":"redacted_thinking","data":"opaque-secret"}"#,
+                )),
+            }),
+            ConversationItem::assistant("a", vec![]),
         ],
         tools: vec![],
         model: "claude-test".into(),
@@ -302,9 +391,38 @@ fn text_only_reasoning_is_skipped() {
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
-    assert!(!rendered.contains("should-not-leak"));
-    assert!(!rendered.contains(r#""thinking""#));
+    assert!(!rendered.contains("opaque-secret"));
+    assert!(!rendered.contains("redacted_thinking"));
     assert!(!rendered.contains("signature"));
+    assert!(!rendered.contains("[Reasoning redacted]"));
+}
+
+#[test]
+fn packed_responses_tool_id_uses_the_call_id_on_the_messages_wire() {
+    let req = ConversationRequest::new(
+        scope(ApiBackend::Messages, "anthropic", "claude-test"),
+        vec![
+            ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c1|fc_abc".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("c1|fc_abc", "ok"),
+        ],
+        vec![],
+    );
+    let body = encode_messages(&req).unwrap();
+    let rendered = body["messages"].to_string();
+    assert!(!rendered.contains("fc_abc"));
+    assert!(!rendered.contains("c1|fc_abc"));
+    let messages = body["messages"].as_array().unwrap();
+    let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+    assert_eq!(assistant["content"][0]["id"], "c1");
+    let user = messages.iter().find(|m| m["role"] == "user").unwrap();
+    assert_eq!(user["content"][0]["tool_use_id"], "c1");
 }
 
 #[test]

@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 
 use protocol::{
-    validate_provider_state_limits, ApiBackend, ConversationItem, ConversationResponse,
-    ProviderScope, ProviderStateError, ReasoningItem, StopReason, TokenUsage, ToolCall,
-    MAX_PROVIDER_ITEM_BYTES, MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
+    pack_responses_tool_id, validate_provider_state_limits, ApiBackend, ConversationItem,
+    ConversationResponse, ProviderRawItem, ProviderScope, ProviderStateError, ReasoningItem,
+    StopReason, TokenUsage, ToolCall, MAX_PROVIDER_ITEM_BYTES,
+    MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
 };
+
+const REDACTED_THINKING_TEXT: &str = "[Reasoning redacted]";
 
 use super::{
     error_payload_body, flush_assistant, opt_u64, remember_fault, token_usage_from_observed,
@@ -25,6 +28,7 @@ pub struct MessagesAccumulator {
     pub tool_slots: HashMap<u32, usize>,
     pub thinking: HashMap<u32, String>,
     pub signatures: HashMap<u32, String>,
+    pub redacted: HashMap<u32, String>,
     pub block_order: Vec<u32>,
     pub saw_output: bool,
     pub stopped: bool,
@@ -55,6 +59,7 @@ impl MessagesAccumulator {
             tool_slots: HashMap::new(),
             thinking: HashMap::new(),
             signatures: HashMap::new(),
+            redacted: HashMap::new(),
             block_order: Vec::new(),
             saw_output: false,
             stopped: false,
@@ -144,6 +149,28 @@ impl MessagesAccumulator {
         Ok(())
     }
 
+    fn record_redacted(&mut self, index: u32, data: &str) -> Result<(), ProviderStateError> {
+        let raw_json = redacted_thinking_json(data);
+        if raw_json.len() > MAX_PROVIDER_ITEM_BYTES {
+            return Err(ProviderStateError::ItemTooLarge {
+                kind: "reasoning",
+                id: None,
+                bytes: raw_json.len(),
+                limit: MAX_PROVIDER_ITEM_BYTES,
+            });
+        }
+        let total = self.provider_state_bytes.saturating_add(raw_json.len());
+        if total > MAX_PROVIDER_STATE_PER_RESPONSE_BYTES {
+            return Err(ProviderStateError::ResponseTooLarge {
+                bytes: total,
+                limit: MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
+            });
+        }
+        self.redacted.insert(index, data.to_string());
+        self.provider_state_bytes = total;
+        Ok(())
+    }
+
     fn note_fault(&mut self, body: String, fatal: bool) {
         remember_fault(&mut self.fault, body, fatal);
         self.stopped = true;
@@ -175,6 +202,7 @@ impl MessagesAccumulator {
                             id: id.clone(),
                             name: name.clone(),
                             arguments: String::new(),
+                            provider_item_id: None,
                         });
                         self.tool_slots.insert(index, slot);
                         self.saw_output = true;
@@ -190,6 +218,18 @@ impl MessagesAccumulator {
                         self.blocks.insert(index, BlockKind::Thinking);
                         self.thinking.insert(index, String::new());
                         vec![]
+                    }
+                    Some("redacted_thinking") => {
+                        let data = block["data"].as_str().unwrap_or("");
+                        if data.is_empty() {
+                            vec![]
+                        } else {
+                            self.record_block(index);
+                            self.blocks.insert(index, BlockKind::Thinking);
+                            self.record_redacted(index, data)?;
+                            self.saw_output = true;
+                            vec![Delta::Thinking(REDACTED_THINKING_TEXT.to_string())]
+                        }
                     }
                     _ => {
                         self.record_block(index);
@@ -259,7 +299,10 @@ impl MessagesAccumulator {
                             self.stop_reason = Some(StopReason::ModelContextWindowExceeded);
                         }
                         "tool_use" => self.stop_reason = Some(StopReason::ToolCalls),
-                        "end_turn" | "stop_sequence" => self.stop_reason = Some(StopReason::Stop),
+                        // pause_turn can be resubmitted. A normal stop keeps the turn.
+                        "end_turn" | "stop_sequence" | "pause_turn" => {
+                            self.stop_reason = Some(StopReason::Stop)
+                        }
                         "refusal" => {
                             let explanation = data
                                 .pointer("/delta/stop_details/explanation")
@@ -275,7 +318,9 @@ impl MessagesAccumulator {
                         "sensitive" => {
                             self.note_fault("Provider stop_reason: sensitive".into(), true)
                         }
-                        _ => {}
+                        other => {
+                            self.note_fault(format!("Provider stop_reason: {other}"), true);
+                        }
                     }
                 }
                 vec![]
@@ -301,20 +346,30 @@ impl MessagesAccumulator {
             match self.blocks.get(index) {
                 Some(BlockKind::Thinking) => {
                     flush_assistant(&mut items, &mut pending_text, &mut pending_tools);
-                    let text = self.thinking.get(index).cloned().filter(|t| !t.is_empty());
-                    let encrypted = self
-                        .signatures
-                        .get(index)
-                        .cloned()
-                        .filter(|s| !s.is_empty());
-                    if text.is_some() || encrypted.is_some() {
+                    if let Some(data) = self.redacted.get(index).filter(|data| !data.is_empty()) {
                         items.push(ConversationItem::Reasoning(ReasoningItem {
                             scope: self.scope.clone(),
-                            text,
-                            encrypted,
+                            text: Some(REDACTED_THINKING_TEXT.to_string()),
+                            encrypted: None,
                             id: None,
-                            raw: None,
+                            raw: Some(ProviderRawItem::new(redacted_thinking_json(data))?),
                         }));
+                    } else {
+                        let text = self.thinking.get(index).cloned().filter(|t| !t.is_empty());
+                        let encrypted = self
+                            .signatures
+                            .get(index)
+                            .cloned()
+                            .filter(|s| !s.is_empty());
+                        if text.is_some() || encrypted.is_some() {
+                            items.push(ConversationItem::Reasoning(ReasoningItem {
+                                scope: self.scope.clone(),
+                                text,
+                                encrypted,
+                                id: None,
+                                raw: None,
+                            }));
+                        }
                     }
                 }
                 Some(BlockKind::Text) => {
@@ -326,7 +381,10 @@ impl MessagesAccumulator {
                     if let Some(&slot) = self.tool_slots.get(index) {
                         if let Some(tool) = self.tools.get(slot) {
                             pending_tools.push(ToolCall {
-                                id: tool.id.clone(),
+                                id: pack_responses_tool_id(
+                                    &tool.id,
+                                    tool.provider_item_id.as_deref(),
+                                ),
                                 name: tool.name.clone(),
                                 arguments: tool.arguments.clone(),
                             });
@@ -353,4 +411,12 @@ impl MessagesAccumulator {
         validate_provider_state_limits(&response.items)?;
         Ok(response)
     }
+}
+
+fn redacted_thinking_json(data: &str) -> String {
+    serde_json::json!({
+        "type": "redacted_thinking",
+        "data": data,
+    })
+    .to_string()
 }

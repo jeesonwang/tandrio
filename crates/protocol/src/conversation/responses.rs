@@ -1,9 +1,9 @@
 use serde_json::{json, Value};
 
 use super::{
-    require_image_url, sanitize_tool_arguments, wrap_system_reminder, ConversationItem,
-    ConversationRequest, ProviderStateError, ReasoningRequest, ToolChoice, ToolResultItem,
-    UserItem,
+    require_image_url, sanitize_tool_arguments, unpack_responses_tool_id, wrap_system_reminder,
+    ConversationItem, ConversationRequest, ProviderStateError, ReasoningRequest, ToolChoice,
+    ToolResultItem, UserItem,
 };
 use crate::ApiBackend;
 
@@ -17,25 +17,35 @@ pub fn encode_responses_with_options(
 ) -> Result<Value, ProviderStateError> {
     let mut instructions = String::new();
     let mut input = Vec::new();
+    // Assistant items have no source scope. Reuse fc_ ids only after replaying
+    // original reasoning in this response; client input starts a new response.
+    let mut can_replay_tool_item_ids = false;
 
     for item in &req.items {
         match item {
             ConversationItem::System(s) => {
+                can_replay_tool_item_ids = false;
                 if !instructions.is_empty() {
                     instructions.push_str("\n\n");
                 }
                 instructions.push_str(&s.content);
             }
-            ConversationItem::User(u) => input.push(json!({
-                "type": "message",
-                "role": "user",
-                "content": responses_user_content(u)?,
-            })),
-            ConversationItem::SystemReminder(s) => input.push(json!({
-                "type": "message",
-                "role": "user",
-                "content": [{ "type": "input_text", "text": wrap_system_reminder(&s.content) }],
-            })),
+            ConversationItem::User(u) => {
+                can_replay_tool_item_ids = false;
+                input.push(json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": responses_user_content(u)?,
+                }));
+            }
+            ConversationItem::SystemReminder(s) => {
+                can_replay_tool_item_ids = false;
+                input.push(json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": wrap_system_reminder(&s.content) }],
+                }));
+            }
             ConversationItem::Assistant(a) => {
                 if !a.content.is_empty() {
                     input.push(json!({
@@ -45,20 +55,29 @@ pub fn encode_responses_with_options(
                     }));
                 }
                 for tc in &a.tool_calls {
-                    input.push(json!({
+                    let ids = unpack_responses_tool_id(&tc.id);
+                    let mut call = json!({
                         "type": "function_call",
-                        "call_id": tc.id,
+                        "call_id": ids.call_id,
                         "name": tc.name,
-                        "arguments": sanitize_tool_arguments(&tc.id, &tc.name, &tc.arguments),
-                    }));
+                        "arguments": sanitize_tool_arguments(ids.call_id, &tc.name, &tc.arguments),
+                    });
+                    if let Some(item_id) = ids.item_id.filter(|_| can_replay_tool_item_ids) {
+                        call["id"] = json!(item_id);
+                    }
+                    input.push(call);
                 }
             }
-            ConversationItem::ToolResult(t) => input.push(json!({
-                "type": "function_call_output",
-                "call_id": t.tool_call_id,
-                "output": responses_tool_output(t)?,
-            })),
+            ConversationItem::ToolResult(t) => {
+                can_replay_tool_item_ids = false;
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": unpack_responses_tool_id(&t.tool_call_id).call_id,
+                    "output": responses_tool_output(t)?,
+                }));
+            }
             ConversationItem::Reasoning(r) => {
+                can_replay_tool_item_ids = false;
                 if r.scope != req.provider_scope
                     || r.scope.backend != ApiBackend::Responses
                     || r.is_empty()
@@ -82,17 +101,23 @@ pub fn encode_responses_with_options(
                     }
                 };
                 strip_responses_output_only_fields(&mut wire);
+                can_replay_tool_item_ids = wire
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty());
                 input.push(wire);
             }
             ConversationItem::BackendToolCall(b) => {
                 if b.scope != req.provider_scope || b.scope.backend != ApiBackend::Responses {
+                    can_replay_tool_item_ids = false;
                     continue;
                 }
                 let mut wire = b.raw.parse_wire_copy()?;
                 strip_responses_output_only_fields(&mut wire);
                 input.push(wire);
             }
-            ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => continue,
+            ConversationItem::Route(_) => can_replay_tool_item_ids = false,
+            ConversationItem::SessionMeta(_) => continue,
         }
     }
 
@@ -154,6 +179,7 @@ fn responses_user_content(user: &UserItem) -> Result<Vec<Value>, ProviderStateEr
 }
 
 fn responses_tool_output(tool: &ToolResultItem) -> Result<Value, ProviderStateError> {
+    let call_id = unpack_responses_tool_id(&tool.tool_call_id).call_id;
     if tool.images.is_empty() {
         return Ok(json!(tool.content));
     }
@@ -161,7 +187,7 @@ fn responses_tool_output(tool: &ToolResultItem) -> Result<Value, ProviderStateEr
     for (index, image) in tool.images.iter().enumerate() {
         parts.push(json!({
             "type": "input_text",
-            "text": crate::tool_image_label(index + 1, &tool.tool_call_id),
+            "text": crate::tool_image_label(index + 1, call_id),
         }));
         parts.push(responses_image_part(image)?);
     }

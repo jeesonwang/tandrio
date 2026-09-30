@@ -2,7 +2,9 @@ pub mod chat_completions;
 pub mod messages;
 pub mod responses;
 
-use protocol::{ApiBackend, ConversationItem, TokenUsage, ToolCall, UsageCompleteness};
+use protocol::{
+    pack_responses_tool_id, ApiBackend, ConversationItem, TokenUsage, ToolCall, UsageCompleteness,
+};
 
 pub const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -87,12 +89,14 @@ pub struct AccumTool {
     pub id: String,
     pub name: String,
     pub arguments: String,
+    /// Responses item id (`fc_…`). Packed into [`ToolCall::id`] only for that prefix.
+    pub provider_item_id: Option<String>,
 }
 
 impl AccumTool {
     pub fn into_tool_call(self) -> ToolCall {
         ToolCall {
-            id: self.id,
+            id: pack_responses_tool_id(&self.id, self.provider_item_id.as_deref()),
             name: self.name,
             arguments: self.arguments,
         }

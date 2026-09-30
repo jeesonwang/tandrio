@@ -322,6 +322,45 @@ async fn messages_sensitive_is_fatal() {
 }
 
 #[tokio::test]
+async fn messages_unknown_stop_reason_is_fatal() {
+    let server = MockServer::start().await;
+    let body = sse_events(&[
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"gateway_done"},"usage":{"output_tokens":1}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("messages-unknown-stop".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            let message = error.to_string();
+            assert!(
+                message.contains("Provider stop_reason: gateway_done"),
+                "{message}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn accumulates_tool_use_arguments() {
     let server = MockServer::start().await;
     let body = sse_events(&[
@@ -764,4 +803,74 @@ fn messages_only_cache_fields_is_not_complete() {
     assert_ne!(usage.completeness, UsageCompleteness::Complete);
     assert_eq!(usage.completeness, UsageCompleteness::Partial);
     assert_eq!(usage.authoritative_context_total(), None);
+}
+
+#[test]
+fn pause_turn_is_a_normal_stop() {
+    let mut acc = MessagesAccumulator::new(messages_scope());
+    apply_messages(
+        &mut acc,
+        "message_delta",
+        r#"{"type":"message_delta","delta":{"stop_reason":"pause_turn"}}"#,
+    );
+    assert_eq!(acc.stop_reason, Some(protocol::StopReason::Stop));
+    assert!(acc.fault.is_none());
+}
+
+#[test]
+fn redacted_thinking_is_stored_for_replay() {
+    let mut acc = MessagesAccumulator::new(messages_scope());
+    apply_messages(
+        &mut acc,
+        "content_block_start",
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque-data"}}"#,
+    );
+    apply_messages(
+        &mut acc,
+        "content_block_start",
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"c1","name":"read_file","input":{}}}"#,
+    );
+    let response = acc.into_response().unwrap();
+    match &response.items[0] {
+        ConversationItem::Reasoning(reasoning) => {
+            assert_eq!(reasoning.text.as_deref(), Some("[Reasoning redacted]"));
+            assert!(reasoning.encrypted.is_none());
+            let raw = reasoning.raw.as_ref().expect("redacted raw").as_json_str();
+            let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(value["type"], "redacted_thinking");
+            assert_eq!(value["data"], "opaque-data");
+        }
+        other => panic!("{other:?}"),
+    }
+    let req = ConversationRequest::new(messages_scope(), response.items, vec![]);
+    let body = protocol::conversation::messages::encode_messages(&req).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+    let content = assistant["content"].as_array().unwrap();
+    assert_eq!(content[0]["type"], "redacted_thinking");
+    assert_eq!(content[0]["data"], "opaque-data");
+    assert_eq!(content[1]["type"], "tool_use");
+    assert!(content.iter().all(|block| block["type"] != "thinking"));
+}
+
+#[test]
+fn redacted_thinking_item_limit_is_enforced() {
+    let data = "x".repeat(MAX_PROVIDER_ITEM_BYTES);
+    let value = serde_json::json!({
+        "index": 0,
+        "content_block": {"type": "redacted_thinking", "data": data}
+    });
+    let mut acc = MessagesAccumulator::new(messages_scope());
+    let err = match acc.apply("content_block_start", &value) {
+        Ok(_) => panic!("redacted payload must be rejected immediately"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        err,
+        protocol::ProviderStateError::ItemTooLarge {
+            kind: "reasoning",
+            ..
+        }
+    ));
+    assert!(acc.redacted.is_empty());
 }

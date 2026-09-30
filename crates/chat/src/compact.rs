@@ -1536,6 +1536,42 @@ mod tests {
     }
 
     #[test]
+    fn compacted_responses_history_omits_fc_id_after_removing_reasoning() {
+        let scope =
+            protocol::ProviderScope::new(protocol::ApiBackend::Responses, "openai", "gpt-test");
+        let (assistant, result) = tool_pair("c1|fc_abc", "ok");
+        let items = prepare_compact_history(vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("run bash"),
+            ConversationItem::Reasoning(protocol::ReasoningItem {
+                scope: scope.clone(),
+                text: Some("thought".into()),
+                encrypted: Some("enc-1".into()),
+                id: Some("rs_1".into()),
+                raw: None,
+            }),
+            assistant,
+            result,
+        ]);
+        let request = protocol::ConversationRequest::new(scope, items, vec![]);
+        let body = protocol::conversation::responses::encode_responses(&request).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert!(!input.iter().any(|item| item["type"] == "reasoning"));
+        let call = input
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap();
+        assert_eq!(call["call_id"], "c1");
+        assert!(call.get("id").is_none(), "{call}");
+        let output = input
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .unwrap();
+        assert_eq!(output["call_id"], "c1");
+        assert_eq!(output["output"], "ok");
+    }
+
+    #[test]
     fn prepare_lossy_history_strips_tool_io_keeps_user_text() {
         let (asst, tool) = tool_pair("c1", "secret output");
         let backend = ConversationItem::BackendToolCall(protocol::BackendToolCallItem {

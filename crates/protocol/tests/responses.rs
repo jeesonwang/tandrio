@@ -418,3 +418,168 @@ fn reasoning_effort() {
         );
     }
 }
+
+#[test]
+fn function_call_replays_call_id_and_fc_item_id() {
+    let req = ConversationRequest::new(
+        scope(ApiBackend::Responses, "openai", "gpt-test"),
+        reasoning_tool_history(scope(ApiBackend::Responses, "openai", "gpt-test")),
+        vec![],
+    );
+    let body = encode_responses(&req).unwrap();
+    let input = body["input"].as_array().unwrap();
+    let call = input
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .unwrap();
+    assert_eq!(call["call_id"], "c1");
+    assert_eq!(call["id"], "fc_abc");
+    let output = input
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap();
+    assert_eq!(output["call_id"], "c1");
+    assert!(!body.to_string().contains("c1|fc_abc"));
+
+    let plain = ConversationRequest::new(
+        scope(ApiBackend::Responses, "openai", "gpt-test"),
+        vec![ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "c1|msg_1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        )],
+        vec![],
+    );
+    let plain = encode_responses(&plain).unwrap();
+    let call = plain["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .unwrap();
+    assert_eq!(call["call_id"], "c1|msg_1");
+    assert!(call.get("id").is_none());
+}
+
+fn reasoning_tool_history(source_scope: ProviderScope) -> Vec<ConversationItem> {
+    vec![
+        ConversationItem::user("read a.rs"),
+        ConversationItem::Reasoning(ReasoningItem {
+            scope: source_scope,
+            text: Some("thought".into()),
+            encrypted: Some("enc-1".into()),
+            id: Some("rs_1".into()),
+            raw: Some(raw(
+                r#"{"type":"reasoning","id":"rs_1","encrypted_content":"enc-1","summary":[]}"#,
+            )),
+        }),
+        ConversationItem::assistant(
+            "working",
+            vec![ToolCall {
+                id: "c1|fc_abc".into(),
+                name: "read_file".into(),
+                arguments: r#"{"target_file":"a.rs"}"#.into(),
+            }],
+        ),
+        ConversationItem::tool_result("c1|fc_abc", "ok"),
+    ]
+}
+
+#[test]
+fn function_call_omits_fc_item_id_after_scope_change() {
+    let target = scope(ApiBackend::Responses, "openai", "model-b");
+    for source in [
+        scope(ApiBackend::Responses, "openai", "model-a"),
+        scope(ApiBackend::Responses, "other", "model-b"),
+        scope(ApiBackend::Messages, "openai", "model-b"),
+    ] {
+        let req = ConversationRequest::new(target.clone(), reasoning_tool_history(source), vec![]);
+        let body = encode_responses(&req).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert!(!input.iter().any(|item| item["type"] == "reasoning"));
+        let call = input
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap();
+        assert_eq!(call["call_id"], "c1");
+        assert!(call.get("id").is_none(), "{call}");
+        assert_eq!(call["name"], "read_file");
+        assert_eq!(call["arguments"], r#"{"target_file":"a.rs"}"#);
+        let output = input
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .unwrap();
+        assert_eq!(output["call_id"], "c1");
+        assert_eq!(output["output"], "ok");
+        assert!(
+            matches!(&req.items[1], ConversationItem::Reasoning(r) if r.id.as_deref() == Some("rs_1"))
+        );
+    }
+}
+
+#[test]
+fn function_call_omits_fc_item_id_without_original_reasoning() {
+    let target = scope(ApiBackend::Responses, "openai", "gpt-test");
+    for reasoning in [None, Some(""), Some("display-only thought")] {
+        let mut items = reasoning_tool_history(target.clone());
+        if let Some(text) = reasoning {
+            let ConversationItem::Reasoning(r) = &mut items[1] else {
+                unreachable!()
+            };
+            r.text = Some(text.into());
+            r.encrypted = None;
+            r.id = None;
+            r.raw = None;
+        } else {
+            items.remove(1);
+        }
+        let body =
+            encode_responses(&ConversationRequest::new(target.clone(), items, vec![])).unwrap();
+        let input = body["input"].as_array().unwrap();
+        let call = input
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap();
+        assert_eq!(call["call_id"], "c1");
+        assert!(call.get("id").is_none(), "{call}");
+        let output = input
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .unwrap();
+        assert_eq!(output["call_id"], "c1");
+    }
+}
+
+#[test]
+fn function_call_does_not_reuse_reasoning_from_a_previous_response() {
+    let target = scope(ApiBackend::Responses, "openai", "gpt-test");
+    for next_user_turn in [false, true] {
+        let mut items = reasoning_tool_history(target.clone());
+        if next_user_turn {
+            items.push(ConversationItem::user("read b.rs"));
+        }
+        items.push(ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "c2|fc_second".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        ));
+        items.push(ConversationItem::tool_result("c2|fc_second", "ok"));
+        let body =
+            encode_responses(&ConversationRequest::new(target.clone(), items, vec![])).unwrap();
+        let calls: Vec<_> = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call")
+            .collect();
+        assert_eq!(calls[0]["id"], "fc_abc");
+        assert_eq!(calls[1]["call_id"], "c2");
+        assert!(calls[1].get("id").is_none(), "{}", calls[1]);
+    }
+}
