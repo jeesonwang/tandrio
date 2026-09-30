@@ -26,6 +26,12 @@ pub struct QueueState {
     pub focused: bool,
 }
 
+pub(crate) struct QueueListInteraction {
+    pub focused: bool,
+    pub selected: usize,
+    pub show_review_hint: bool,
+}
+
 pub(crate) fn handle_key(
     state: &mut QueueState,
     key: KeyEvent,
@@ -164,8 +170,11 @@ pub(crate) fn render_list(
     render_list_in(
         queued,
         Rect::new(0, 0, width as u16, 7),
-        focused,
-        selected,
+        QueueListInteraction {
+            focused,
+            selected,
+            show_review_hint: !focused,
+        },
         scroll,
         editing_id,
         palette,
@@ -175,22 +184,28 @@ pub(crate) fn render_list(
 pub(crate) fn render_list_in(
     queued: &[QueuedPromptView],
     area: Rect,
-    focused: bool,
-    selected: usize,
+    interaction: QueueListInteraction,
     scroll: usize,
     editing_id: Option<&str>,
     palette: QueuePalette,
 ) -> Vec<Line<'static>> {
+    let QueueListInteraction {
+        focused,
+        selected,
+        show_review_hint,
+    } = interaction;
     if queued.is_empty() || area.height == 0 {
         return Vec::new();
     }
     let width = area.width as usize;
     if area.height < 3 {
+        let title = if show_review_hint && !focused {
+            format!("≡ Queue {} · {LIST_HINT}", queued.len())
+        } else {
+            format!("≡ Queue {}", queued.len())
+        };
         return vec![Line::from(Span::styled(
-            clip_body(
-                &format!("≡ Queue {} · ↑ to review", queued.len()),
-                width,
-            ),
+            clip_body(&title, width),
             title_style(palette.header_title),
         ))];
     }
@@ -215,7 +230,7 @@ pub(crate) fn render_list_in(
                     item, idx, width, focused, selected, editing_id, palette,
                 ));
             }
-            lines.push(bottom_border(width, focused, palette));
+            lines.push(bottom_border(width, focused, show_review_hint, palette));
             lines
         }
     }
@@ -243,10 +258,15 @@ fn top_border(width: usize, queued_len: usize, palette: QueuePalette) -> Line<'s
     border_with_label('╭', '╮', width, label, palette)
 }
 
-fn bottom_border(width: usize, focused: bool, palette: QueuePalette) -> Line<'static> {
+fn bottom_border(
+    width: usize,
+    focused: bool,
+    show_review_hint: bool,
+    palette: QueuePalette,
+) -> Line<'static> {
     let hint = format!(" {LIST_HINT} ");
     let budget = label_budget(width);
-    if !focused && UnicodeWidthStr::width(hint.as_str()) <= budget {
+    if show_review_hint && !focused && UnicodeWidthStr::width(hint.as_str()) <= budget {
         let label = vec![Span::styled(hint, Style::default().fg(rgb(palette.hint)))];
         return border_with_label('╰', '╯', width, label, palette);
     }

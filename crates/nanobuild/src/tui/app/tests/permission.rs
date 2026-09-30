@@ -1294,7 +1294,7 @@ fn input_border_paints_permission_mode_colors() {
     assert_eq!(fg_of_text(&v, y, "always-approve"), rgb(FAILED));
     assert_eq!(
         fg_of_text(&v, status_footer_row(&v), "instruct_model"),
-        rgb(MUTED)
+        rgb(ACCENT_PRIMARY)
     );
     assert!(!buffer_row(&v, footer_row(&v)).contains("always-approve"));
 
@@ -1305,7 +1305,7 @@ fn input_border_paints_permission_mode_colors() {
     assert_eq!(fg_of_text(&v, y, "accept-edits"), rgb(WRITING));
     assert_eq!(
         fg_of_text(&v, status_footer_row(&v), "instruct_model"),
-        rgb(MUTED)
+        rgb(ACCENT_PRIMARY)
     );
 
     v.set_permission_mode(false, false);
@@ -1315,7 +1315,7 @@ fn input_border_paints_permission_mode_colors() {
     assert_eq!(fg_of_text(&v, y, "default"), rgb(DIM));
     assert_eq!(
         fg_of_text(&v, status_footer_row(&v), "instruct_model"),
-        rgb(MUTED)
+        rgb(ACCENT_PRIMARY)
     );
 }
 

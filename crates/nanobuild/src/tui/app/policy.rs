@@ -41,6 +41,18 @@ impl TuiView {
         self.focus == Focus::Input && !self.modal_overlay_open()
     }
 
+    pub(super) fn question_help_available(&self) -> bool {
+        self.input.is_empty() && !self.modal_overlay_open()
+    }
+
+    pub(super) fn queue_review_available(&self) -> bool {
+        self.composer_has_focus()
+            && self.input.is_empty()
+            && !self.slash_card_open()
+            && !self.mention_card_open()
+            && !self.queued.is_empty()
+    }
+
     pub(super) fn sync_queue_card_slot(&mut self) {
         if self.dropdown_needs_queue_slot() {
             self.overlays.yield_queue();
@@ -80,41 +92,6 @@ impl TuiView {
             .map(|c| c.body.height as i32)
             .unwrap_or(MAX_BODY_ROWS as i32)
             .max(1)
-    }
-
-    pub(super) fn footer_context_hint(&self, slash_open: bool) -> Option<&'static str> {
-        if self.permission.is_some() {
-            Some("y once · a session · w always · n/Esc cancel")
-        } else if self.overlays.delete.is_some() {
-            Some("y delete · n/Esc cancel")
-        } else if matches!(self.overlays.rewind, Some(RewindState::Picker { .. })) {
-            Some("↑/↓ · Enter select · Esc")
-        } else if matches!(self.overlays.rewind, Some(RewindState::Confirm { .. })) {
-            Some("y rewind · n/Esc cancel")
-        } else if self.overlays.resume.is_some()
-            || self.overlays.help.is_some()
-            || self.overlays.settings.is_some()
-            || self.overlays.mcps.is_some()
-            || self.overlays.skills.is_some()
-        {
-            None
-        } else if self.overlays.copy.is_some() {
-            Some("↑/↓ · Enter copy · Esc close")
-        } else if self.overlays.status.is_some() {
-            Some("↑/↓ · Enter copy value · Esc")
-        } else if self.overlays.model.is_some() || self.overlays.effort.is_some() {
-            Some("↑/↓ · Enter select · Esc close")
-        } else if self.overlays.rename.is_some() {
-            Some("Enter save · Esc close")
-        } else if self.overlays.queue_focused() {
-            Some(QUEUE_FOOTER_HINT)
-        } else if self.mention_card_open() {
-            Some("↑/↓ · Tab/Enter/→ insert · Esc")
-        } else if slash_open {
-            Some("↑/↓ · Tab complete · Enter submit · Esc")
-        } else {
-            None
-        }
     }
 
     pub(super) fn mcps_or_skills_open(&self) -> bool {

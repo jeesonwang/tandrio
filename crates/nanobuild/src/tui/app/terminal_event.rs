@@ -82,8 +82,7 @@ impl TuiView {
             Event::Key(key)
                 if matches!(key.code, KeyCode::Char('?'))
                     && key.modifiers.is_empty()
-                    && self.input.is_empty()
-                    && !self.modal_overlay_open() =>
+                    && self.question_help_available() =>
             {
                 self.cancel_esc_arm();
                 Some(InputEvent::Line("/help".into()))

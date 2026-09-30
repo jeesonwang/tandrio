@@ -1322,7 +1322,10 @@ fn footer_shows_overlay_hints() {
     v.set_permission_ask(Some(("bash", "echo")));
     let _ = v.draw();
     assert!(
-        buffer_has(&v, "w always") && buffer_has(&v, "n/Esc cancel"),
+        buffer_has(&v, "y allow once")
+            && buffer_has(&v, "a allow for session")
+            && buffer_has(&v, "w always allow")
+            && buffer_has(&v, "n/Esc cancel"),
         "{}",
         v.test_backend()
     );
@@ -3903,10 +3906,7 @@ fn dark_palette_background_covers_screen_modal_and_card() {
         "input chrome must use the dark background\n{}",
         v.test_backend()
     );
-    let footer_y = v
-        .height
-        .saturating_sub(1)
-        .saturating_sub(outer_vpad(v.height));
+    let footer_y = v.geometry.footer_area.bottom().saturating_sub(1);
     assert_eq!(
         v.test_backend().buffer()[(input.x, footer_y)].bg,
         rgb(super::super::super::BACKGROUND),

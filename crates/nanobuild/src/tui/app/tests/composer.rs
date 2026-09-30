@@ -1648,8 +1648,10 @@ fn scrollback_focus_dims_input_and_shows_key_hints() {
         v.test_backend().buffer()[(input.x, input.y)].fg,
         Color::Rgb(INPUT_BORDER.0, INPUT_BORDER.1, INPUT_BORDER.2)
     );
-    assert!(buffer_has(&v, "↑/↓ select"));
-    assert!(buffer_has(&v, "Tab input"));
+    assert!(!buffer_has(&v, "↑/↓ select"));
+    assert!(!buffer_has(&v, "← collapse"));
+    assert!(!buffer_has(&v, "→ expand"));
+    assert!(buffer_has(&v, "Tab to input"));
     assert!(
         !buffer_has(&v, "Tab/Esc input"),
         "Esc no longer returns to input from scrollback when a conversation exists"

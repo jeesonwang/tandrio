@@ -81,7 +81,7 @@ use super::overlays::{
     permission as permission_overlay, queue as queue_overlay, rename as rename_overlay,
     resume as resume_overlay, rewind as rewind_overlay, settings as settings_overlay,
     skills as skills_overlay, status as status_overlay, OverlayCtx, OverlayHost, OverlayLayout,
-    QueueState, RewindState, QUEUE_FOOTER_HINT,
+    QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};

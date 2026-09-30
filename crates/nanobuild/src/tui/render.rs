@@ -20,8 +20,8 @@ use super::wrap::{wrap_spans_with_options, WrapOptions};
 use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
     BranchSegment, ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SystemKind, ToastKind,
-    ToolStatus, TranscriptEntry, TranscriptModel, WrappedRow, ACCENT_ERROR, ACCENT_PRIMARY, FG,
-    MUTED, TIMESTAMP_COLS, WRITING,
+    ToolStatus, TranscriptEntry, TranscriptModel, WrappedRow, ACCENT_ERROR, ACCENT_PRIMARY, DIM,
+    FG, TIMESTAMP_COLS, WRITING,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
@@ -284,11 +284,11 @@ pub(crate) fn compose_status_line(input: &StatusLineInput<'_>, width: usize) -> 
     let mut pieces = [
         StatusPiece {
             text: qualified,
-            color: MUTED,
+            color: ACCENT_PRIMARY,
         },
         StatusPiece {
             text: effort,
-            color: MUTED,
+            color: FG,
         },
         StatusPiece {
             text: tokens.clone(),
@@ -403,7 +403,7 @@ fn status_line(pieces: &[StatusPiece]) -> Line<'static> {
     let mut spans = Vec::new();
     for piece in pieces.iter().filter(|piece| !piece.text.is_empty()) {
         if !spans.is_empty() {
-            spans.push(status_span(" · ", MUTED));
+            spans.push(status_span(" · ", DIM));
         }
         spans.push(status_span(piece.text.clone(), piece.color));
     }
@@ -415,7 +415,7 @@ fn clipped_model(model_id: &str, width: usize) -> Line<'static> {
     if text.is_empty() {
         Line::default()
     } else {
-        Line::from(status_span(text, MUTED))
+        Line::from(status_span(text, ACCENT_PRIMARY))
     }
 }
 
@@ -3225,9 +3225,9 @@ mod tests {
             },
             80,
         );
-        assert_eq!(span_fg(&line, "m"), rgb(MUTED));
-        assert_eq!(span_fg(&line, "high"), rgb(MUTED));
-        assert_eq!(span_fg(&line, " · "), rgb(MUTED));
+        assert_eq!(span_fg(&line, "m"), rgb(ACCENT_PRIMARY));
+        assert_eq!(span_fg(&line, "high"), rgb(FG));
+        assert_eq!(span_fg(&line, " · "), rgb(DIM));
         assert_eq!(span_fg(&line, "12 / 100"), rgb(FG));
         assert_eq!(span_fg(&line, "~/x"), rgb(FG));
         assert_eq!(span_fg(&line, "⎇ main"), rgb(ACCENT_PRIMARY));

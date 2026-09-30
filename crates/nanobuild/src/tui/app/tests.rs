@@ -1227,9 +1227,12 @@ fn skill_display(body: &str) -> tools::ToolDisplayData {
 }
 
 fn footer_row(v: &TuiView) -> u16 {
-    v.height
-        .saturating_sub(1)
-        .saturating_sub(outer_vpad(v.height))
+    let footer = v.geometry.footer_area;
+    if footer.height > 0 {
+        footer.bottom().saturating_sub(1)
+    } else {
+        v.height.saturating_sub(1)
+    }
 }
 
 fn user_row(v: &TuiView, needle: &str) -> u16 {
@@ -1374,6 +1377,7 @@ fn image_dir_entries(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
 
 mod activity;
 mod composer;
+mod hints;
 mod modals;
 mod navigation;
 mod permission;

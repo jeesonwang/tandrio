@@ -52,8 +52,11 @@ impl TuiView {
                 queue_list_lines = queue_overlay::render_list_in(
                     &self.queued,
                     screen.queue_list,
-                    overlay.focused,
-                    selected,
+                    queue_overlay::QueueListInteraction {
+                        focused: overlay.focused,
+                        selected,
+                        show_review_hint: self.queue_review_available(),
+                    },
                     scroll,
                     self.editing_queue.as_ref().map(|s| s.prompt_id.as_str()),
                     palette,

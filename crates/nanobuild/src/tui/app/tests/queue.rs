@@ -190,7 +190,7 @@ fn empty_input_up_opens_queue_pane_when_queued() {
     assert!(
         buffer_has(
             &v,
-            "↑/↓ · j/k reorder · e edit · d delete · Enter send now · Esc back"
+            "↑/↓ select · j/k reorder · e edit · d delete · Enter send now · Esc back"
         ),
         "{}",
         v.test_backend()
@@ -1753,8 +1753,23 @@ fn status_line_omits_queued_and_action_starts_at_column_zero() {
         .iter()
         .map(|span| span.content.clone())
         .collect();
-    assert_eq!(text, "↵ Send now   Ctrl+O Steer");
-    assert_eq!(action.spans.len(), 1);
+    assert_eq!(text, "↵ Send now · ? Help");
     assert!(!text.starts_with(' '));
-    assert_eq!(action.spans[0].style.fg, Some(rgb(MUTED)));
+    assert_eq!(action.spans[0].content, "↵");
+    assert_eq!(action.spans[0].style.fg, Some(rgb(FG)));
+    assert_eq!(action.spans[1].content, " Send now");
+    assert_eq!(action.spans[1].style.fg, Some(rgb(MUTED)));
+    assert_eq!(action.spans[2].content, " · ");
+    assert_eq!(action.spans[2].style.fg, Some(rgb(DIM)));
+    assert_eq!(action.spans[3].content, "?");
+    assert_eq!(action.spans[3].style.fg, Some(rgb(FG)));
+    assert_eq!(action.spans[4].content, " Help");
+    assert_eq!(action.spans[4].style.fg, Some(rgb(MUTED)));
+
+    let idle = TuiView::headless_for_test(80, 24);
+    let help = idle.prepare_action_line(40, false, false);
+    assert_eq!(help.spans[0].content, "?");
+    assert_eq!(help.spans[0].style.fg, Some(rgb(FG)));
+    assert_eq!(help.spans[1].content, " Help");
+    assert_eq!(help.spans[1].style.fg, Some(rgb(MUTED)));
 }

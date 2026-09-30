@@ -788,12 +788,13 @@ fn useful_card_height(req: &LayoutRequest) -> u16 {
 }
 
 fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 11]) -> ScreenLayout {
-    let vpad = if mode == LayoutMode::Normal {
+    // Tall screens keep a one-row top inset. The footer occupies the last row.
+    let top = if mode == LayoutMode::Normal {
         outer_vpad(height)
     } else {
         0
     };
-    let pack_h = height.saturating_sub(vpad.saturating_mul(2));
+    let pack_h = height.saturating_sub(top);
     let mut total = parts
         .iter()
         .fold(0u16, |acc, part| acc.saturating_add(*part));
@@ -817,10 +818,10 @@ fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 11])
     let pad = outer_hpad(width);
     let inner_w = width.saturating_sub(pad.saturating_mul(2));
     let x = if inner_w == 0 { 0 } else { pad };
-    let mut y = vpad;
+    let mut y = top;
     let mut rects = [Rect::default(); 11];
     for (i, part) in parts.into_iter().enumerate() {
-        let h = part.min(height.saturating_sub(y).saturating_sub(vpad));
+        let h = part.min(height.saturating_sub(y));
         rects[i] = Rect::new(x, y, inner_w, h);
         y = y.saturating_add(h);
     }
@@ -851,7 +852,7 @@ fn compact_request(mut req: LayoutRequest) -> LayoutRequest {
     } else {
         2
     };
-    let packed = req.height.saturating_sub(outer_vpad(req.height) * 2);
+    let packed = req.height.saturating_sub(outer_vpad(req.height));
     // Header, footer, header gap, input borders, and a readable transcript.
     let fixed = 5 + transcript + u16::from(req.status) + u16::from(req.toast) + u16::from(req.cue);
     let budget = packed.saturating_sub(fixed);
@@ -898,8 +899,7 @@ fn allocate_stacked_screen_inner(req: LayoutRequest) -> ScreenLayout {
     let has_slash = !has_perm && req.slash_rows > 0;
     let preferred_card = preferred_card_height(&req);
     let useful_card = useful_card_height(&req);
-    let vpad = outer_vpad(h);
-    let pack_h = h.saturating_sub(vpad.saturating_mul(2)).max(1);
+    let pack_h = h.saturating_sub(outer_vpad(h)).max(1);
 
     let mut header = 1u16;
     let mut footer = 1u16;
@@ -1246,7 +1246,7 @@ fn restack_overlay_fallback_as_tiny(req: &LayoutRequest, stacked: ScreenLayout) 
     } else {
         LayoutMode::SlashTiny
     };
-    let extra = outer_vpad(req.height).saturating_mul(2);
+    let extra = outer_vpad(req.height);
     let mut parts = [
         stacked.header.height,
         stacked.transcript.height,
@@ -1634,7 +1634,7 @@ mod tests {
         assert_eq!(wide.header.height, 0);
         assert_eq!(wide.footer.height, 2);
         assert_eq!(wide.transcript.y, 1);
-        assert_eq!(wide.footer.bottom(), 23);
+        assert_eq!(wide.footer.bottom(), 24);
         assert_eq!(next_band_y(&wide), wide.transcript.bottom());
 
         let short = allocate_screen(req(20, 12));
@@ -1676,7 +1676,7 @@ mod tests {
     fn allocate_screen_adds_vertical_pad_when_tall() {
         let wide = allocate_screen(req(80, 24));
         assert_eq!(wide.transcript.y, 1);
-        assert_eq!(wide.footer.bottom(), 23);
+        assert_eq!(wide.footer.bottom(), 24);
         let above_input = if wide.status.height > 0 {
             wide.status.bottom()
         } else {
