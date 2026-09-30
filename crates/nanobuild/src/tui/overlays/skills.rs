@@ -390,6 +390,7 @@ fn paint_skill_line(
                 *collapsed,
                 selected,
                 inner_w,
+                &list.query,
             )
         }
         VisibleRow::Leaf { item_id, .. } => overlay
@@ -414,12 +415,12 @@ fn paint_skill_line(
                         ModalListRightAlign::FollowTitle,
                         badge,
                         dim_label,
+                        &list.query,
                     )
                 }
                 SkillsOverlayItem::Diagnostic(diagnostic) => {
                     let expanded = list.expanded.contains(item_id);
-                    let (label, right) =
-                        skills_diagnostic_columns(diagnostic, cwd, home, expanded);
+                    let (label, right) = skills_diagnostic_columns(diagnostic, cwd, home, expanded);
                     paint_modal_leaf(
                         &label,
                         &right,
@@ -429,6 +430,7 @@ fn paint_skill_line(
                         ModalListRightAlign::FollowTitle,
                         None,
                         false,
+                        &list.query,
                     )
                 }
             })
@@ -442,6 +444,7 @@ fn paint_skill_line(
                     ModalListRightAlign::Trailing,
                     None,
                     false,
+                    &list.query,
                 )
             }),
     }

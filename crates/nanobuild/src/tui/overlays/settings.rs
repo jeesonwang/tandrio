@@ -270,6 +270,7 @@ fn paint_settings_row(
     selected: bool,
     expanded: bool,
     width: usize,
+    query: &str,
 ) -> Line<'static> {
     match row {
         VisibleRow::Header {
@@ -281,6 +282,7 @@ fn paint_settings_row(
             *collapsed,
             selected,
             width,
+            query,
         ),
         VisibleRow::Leaf { item_id, .. } => {
             let Some((label, id)) = find_leaf(item_id) else {
@@ -293,6 +295,7 @@ fn paint_settings_row(
                     ModalListRightAlign::Trailing,
                     None,
                     false,
+                    query,
                 );
             };
             let value = value_text(snapshot, id);
@@ -305,6 +308,7 @@ fn paint_settings_row(
                 ModalListRightAlign::Trailing,
                 None,
                 false,
+                query,
             )
         }
     }
@@ -582,7 +586,7 @@ pub(crate) fn render(
         };
         let hide_title = detail_hides_title(selected, view_rows, list.detail_scroll);
         if !hide_title {
-            let line = paint_settings_row(snapshot, row, selected, expanded, inner_w);
+            let line = paint_settings_row(snapshot, row, selected, expanded, inner_w, &list.query);
             let row_rect = Rect {
                 x: list_area.x,
                 y: list_area.y.saturating_add(visual as u16),
@@ -648,7 +652,7 @@ fn render_lines(snapshot: &SettingsSnapshot, width: usize) -> Vec<String> {
     visible_rows(&groups, &list)
         .iter()
         .map(|row| {
-            paint_settings_row(snapshot, row, false, false, width)
+            paint_settings_row(snapshot, row, false, false, width, "")
                 .spans
                 .iter()
                 .map(|span| span.content.as_ref())
@@ -713,11 +717,18 @@ mod tests {
                 VisibleRow::Header { .. } => false,
             };
             lines.push(
-                paint_settings_row(snapshot, row, index == list.selected, expanded, width)
-                    .spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>(),
+                paint_settings_row(
+                    snapshot,
+                    row,
+                    index == list.selected,
+                    expanded,
+                    width,
+                    &list.query,
+                )
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
             );
             if let VisibleRow::Leaf { item_id, .. } = row {
                 if expanded {

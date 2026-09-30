@@ -1383,5 +1383,6 @@ mod navigation;
 mod permission;
 mod queue;
 mod rendering;
+mod search;
 mod session;
 mod ux;

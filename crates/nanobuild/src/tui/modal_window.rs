@@ -13,6 +13,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::card::wrap_card_lines;
 use super::input_box::edit_window;
+use super::search_highlight::substring_spans;
 use super::theme::BACKGROUND;
 use super::{shorten_cwd, ACCENT_PRIMARY, DIM, FG, SELECT_BG};
 use crate::extensions_ui::{
@@ -404,6 +405,7 @@ pub struct ModalListBadge {
     pub fg: (u8, u8, u8),
 }
 
+#[cfg(test)]
 pub fn modal_list_row_line(
     label: &str,
     right: &str,
@@ -420,6 +422,7 @@ pub fn modal_list_row_line(
         ModalListRightAlign::Trailing,
         None,
         false,
+        "",
     )
 }
 
@@ -432,6 +435,7 @@ pub fn modal_list_row_line_with(
     align: ModalListRightAlign,
     badge: Option<ModalListBadge>,
     dim_label: bool,
+    query: &str,
 ) -> Line<'static> {
     if width == 0 {
         return Line::default();
@@ -472,11 +476,17 @@ pub fn modal_list_row_line_with(
     } else {
         (Style::default().fg(rgb(DIM)), Style::default().fg(rgb(FG)))
     };
+    let highlight_query = if selected { "" } else { query };
     let right_style = Style::default().fg(rgb(DIM));
 
     let mut spans = Vec::new();
     spans.push(Span::styled(slot.to_string(), glyph_style));
-    spans.push(Span::styled(label_shown.clone(), label_style));
+    spans.extend(substring_spans(
+        label,
+        &label_shown,
+        highlight_query,
+        label_style,
+    ));
     let mut used = prefix_width.saturating_add(UnicodeWidthStr::width(label_shown.as_str()));
     if let Some(badge) = badge {
         spans.push(Span::raw(" ".to_string()));
@@ -497,7 +507,12 @@ pub fn modal_list_row_line_with(
             }
         };
         spans.push(Span::raw(" ".repeat(gap)));
-        spans.push(Span::styled(right_shown, right_style));
+        spans.extend(substring_spans(
+            right,
+            &right_shown,
+            highlight_query,
+            right_style,
+        ));
     }
 
     let mut line = Line::from(spans);
@@ -1385,6 +1400,7 @@ mod tests {
             ModalListRightAlign::FollowTitle,
             None,
             false,
+            "",
         );
         let path_col = prefix_cols(&line, "~/.agents/skills");
         let name_col = prefix_cols(&line, "codebase-memory");
@@ -1415,6 +1431,7 @@ mod tests {
                 fg: ACCENT_ERROR,
             }),
             true,
+            "",
         );
         let name = line
             .spans
@@ -1436,6 +1453,80 @@ mod tests {
     }
 
     #[test]
+    fn modal_search_keeps_disabled_badge_and_selection_background() {
+        for selected in [false, true] {
+            let line = modal_list_row_line_with(
+                "catchup",
+                "~/.agents/skills",
+                60,
+                selected,
+                ModalListRowKind::Leaf { collapsed: None },
+                ModalListRightAlign::FollowTitle,
+                Some(ModalListBadge {
+                    text: "[disabled]",
+                    fg: ACCENT_ERROR,
+                }),
+                true,
+                "UP",
+            );
+            let plain = line
+                .spans
+                .iter()
+                .find(|span| span.content.starts_with("catch"))
+                .unwrap();
+            assert_eq!(
+                plain.style.fg,
+                Some(rgb(if selected { ACCENT_PRIMARY } else { DIM }))
+            );
+            assert_eq!(plain.style.add_modifier.contains(Modifier::BOLD), selected);
+            if !selected {
+                let matched = line.spans.iter().find(|span| span.content == "up").unwrap();
+                assert_eq!(matched.style.fg, Some(rgb(ACCENT_PRIMARY)));
+                assert!(matched.style.add_modifier.contains(Modifier::BOLD));
+            }
+            let badge = line
+                .spans
+                .iter()
+                .find(|span| span.content == "[disabled]")
+                .unwrap();
+            assert_eq!(badge.style.fg, Some(rgb(ACCENT_ERROR)));
+            assert_eq!(line.style.bg, selected.then_some(rgb(SELECT_BG)));
+        }
+    }
+
+    #[test]
+    fn selected_modal_rows_have_identical_styles_with_and_without_search() {
+        for kind in [
+            ModalListRowKind::Header { collapsed: false },
+            ModalListRowKind::Leaf { collapsed: None },
+            ModalListRowKind::Leaf {
+                collapsed: Some(true),
+            },
+        ] {
+            let render = |query| {
+                modal_list_row_line_with(
+                    "Permission mode",
+                    "default",
+                    60,
+                    true,
+                    kind,
+                    ModalListRightAlign::Trailing,
+                    Some(ModalListBadge {
+                        text: "[disabled]",
+                        fg: ACCENT_ERROR,
+                    }),
+                    true,
+                    query,
+                )
+            };
+            let direct_selection = render("");
+            for query in ["per", "DEFAULT", "missing"] {
+                assert_eq!(render(query), direct_selection);
+            }
+        }
+    }
+
+    #[test]
     fn disabled_selected_skill_keeps_error_badge_and_purple_title() {
         let line = modal_list_row_line_with(
             "catchup",
@@ -1449,6 +1540,7 @@ mod tests {
                 fg: ACCENT_ERROR,
             }),
             false,
+            "",
         );
         assert!(line_text(&line).starts_with("› "), "{}", line_text(&line));
         let name = line

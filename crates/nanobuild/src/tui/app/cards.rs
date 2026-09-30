@@ -255,6 +255,7 @@ impl TuiView {
                         i == selected,
                         content_w,
                         show_help,
+                        self.input.buffer(),
                     )
                 })
                 .collect();

@@ -516,7 +516,13 @@ pub(crate) fn render(
                     } else {
                         "Commands"
                     };
-                    paint_modal_header(&format!("{label} ({count})"), *collapsed, selected, inner_w)
+                    paint_modal_header(
+                        &format!("{label} ({count})"),
+                        *collapsed,
+                        selected,
+                        inner_w,
+                        &list.query,
+                    )
                 }
                 VisibleRow::Leaf { item_id, group_id } => {
                     let expanded = list.expanded.contains(item_id);
@@ -534,6 +540,7 @@ pub(crate) fn render(
                         ModalListRightAlign::Trailing,
                         None,
                         false,
+                        &list.query,
                     )
                 }
             };

@@ -12,6 +12,7 @@ mod modal_window;
 mod overlays;
 mod render;
 mod scrollback;
+mod search_highlight;
 mod slash;
 mod syntax_highlight;
 mod terminal_output;

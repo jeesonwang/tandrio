@@ -664,7 +664,7 @@ pub(crate) fn render(
                 group_id,
                 collapsed,
                 ..
-            } => paint_modal_header(group_id, *collapsed, selected, inner_w),
+            } => paint_modal_header(group_id, *collapsed, selected, inner_w, &list.query),
             VisibleRow::Leaf { item_id, .. } => {
                 let entry = resume_entry_for_id(state, item_id);
                 let expanded = selected && !details.is_empty();
@@ -677,6 +677,7 @@ pub(crate) fn render(
                     ModalListRightAlign::Trailing,
                     None,
                     false,
+                    &list.query,
                 )
             }
         };

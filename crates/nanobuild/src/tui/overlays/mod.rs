@@ -22,8 +22,8 @@ use ratatui::text::Line;
 
 use super::modal_list::{ModalListState, VisibleRow};
 use super::modal_window::{
-    modal_list_row_line, modal_list_row_line_with, ModalListBadge, ModalListRightAlign,
-    ModalListRowKind, ModalWindowState,
+    modal_list_row_line_with, ModalListBadge, ModalListRightAlign, ModalListRowKind,
+    ModalWindowState,
 };
 use crate::settings_menu::SettingsSnapshot;
 use crate::tui::clipboard::CopyKind;
@@ -755,13 +755,18 @@ pub(crate) fn paint_modal_header(
     collapsed: bool,
     selected: bool,
     width: usize,
+    query: &str,
 ) -> Line<'static> {
-    modal_list_row_line(
+    modal_list_row_line_with(
         label,
         "",
         width,
         selected,
         ModalListRowKind::Header { collapsed },
+        ModalListRightAlign::Trailing,
+        None,
+        false,
+        query,
     )
 }
 
@@ -774,6 +779,7 @@ pub(crate) fn paint_modal_leaf(
     align: ModalListRightAlign,
     badge: Option<ModalListBadge>,
     dim_label: bool,
+    query: &str,
 ) -> Line<'static> {
     modal_list_row_line_with(
         label,
@@ -784,6 +790,7 @@ pub(crate) fn paint_modal_leaf(
         align,
         badge,
         dim_label,
+        query,
     )
 }
 

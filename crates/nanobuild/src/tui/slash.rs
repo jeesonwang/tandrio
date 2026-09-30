@@ -3,6 +3,8 @@ use skills::SkillInfo;
 use crate::extensions_ui::truncate_ellipsis;
 use crate::input::BUILTIN_SLASH_NAMES;
 
+use super::search_highlight::subsequence_indices;
+
 pub struct SlashEntry {
     pub command: &'static str,
     pub help: &'static str,
@@ -222,11 +224,6 @@ pub(crate) fn slash_completed_command_range(
     Some((0, command_end))
 }
 
-fn is_subsequence(haystack: &str, needle: &str) -> bool {
-    let mut chars = haystack.chars();
-    needle.chars().all(|want| chars.any(|got| got == want))
-}
-
 fn slash_match_rank(buffer: &str, command: &str) -> Option<u8> {
     if buffer == "/" {
         return Some(0);
@@ -234,8 +231,7 @@ fn slash_match_rank(buffer: &str, command: &str) -> Option<u8> {
     if command.starts_with(buffer) {
         return Some(1);
     }
-    let needle = buffer.to_ascii_lowercase();
-    if is_subsequence(&command.to_ascii_lowercase(), &needle) {
+    if subsequence_indices(command, buffer).is_some() {
         return Some(2);
     }
     None

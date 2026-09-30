@@ -594,6 +594,7 @@ pub(crate) fn render(
                 *collapsed,
                 selected,
                 inner_w,
+                &list.query,
             ),
             VisibleRow::Leaf { item_id, .. } => overlay
                 .servers
@@ -610,6 +611,7 @@ pub(crate) fn render(
                         ModalListRightAlign::Trailing,
                         None,
                         false,
+                        &list.query,
                     )
                 })
                 .unwrap_or_else(|| {
@@ -622,6 +624,7 @@ pub(crate) fn render(
                         ModalListRightAlign::Trailing,
                         None,
                         false,
+                        &list.query,
                     )
                 }),
         };

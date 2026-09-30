@@ -1339,7 +1339,7 @@ fn slash_card_click_selects_without_executing() {
 }
 
 #[test]
-fn slash_card_uses_theme_color_for_command_and_dim_color_for_help() {
+fn slash_card_highlights_matching_characters_and_dims_help() {
     let mut v = TuiView::headless_for_test(80, 24);
     for c in "/res".chars() {
         assert!(v.handle_crossterm(key(c)).is_none());
@@ -1348,11 +1348,18 @@ fn slash_card_uses_theme_color_for_command_and_dim_color_for_help() {
 
     let row = find_row(&v, "/resume").expect("resume slash row");
     let text = buffer_row(&v, row);
-    let command_x = text.find("/resume").expect("command column") as u16;
-    let help_x = text.find("Resume a previous session").expect("help column") as u16;
+    let command_byte = text.find("/resume").expect("command column");
+    let help_byte = text.find("Resume a previous session").expect("help column");
+    let command_x = unicode_width::UnicodeWidthStr::width(&text[..command_byte]) as u16;
+    let help_x = unicode_width::UnicodeWidthStr::width(&text[..help_byte]) as u16;
     let buffer = v.test_backend().buffer();
 
-    assert_eq!(buffer[(command_x, row)].fg, rgb(ACCENT_PRIMARY));
+    for (index, _) in "/resume".chars().enumerate() {
+        let cell = &buffer[(command_x + index as u16, row)];
+        let matched = (1..4).contains(&index);
+        assert_eq!(cell.fg, rgb(if matched { ACCENT_PRIMARY } else { FG }));
+        assert_eq!(cell.modifier.contains(Modifier::BOLD), matched);
+    }
     assert_eq!(buffer[(help_x, row)].fg, rgb(DIM));
     assert_eq!(
         buffer[(command_x, row)].bg,
@@ -1932,10 +1939,9 @@ fn search_focus_owns_letters_and_enter_only_selects_results() {
     v.handle_crossterm(key('/'));
     assert!(v.handle_crossterm(key_enter()).is_none());
     assert!(v.overlays.skills.is_some());
-    assert!(matches!(
-        v.handle_crossterm(key_enter()),
-        Some(InputEvent::Line(_))
-    ));
+    assert!(!v.overlays.modal_list.search_active);
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert!(v.overlays.skills.is_some());
 }
 
 #[test]

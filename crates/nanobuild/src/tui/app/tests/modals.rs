@@ -3294,11 +3294,7 @@ fn skills_overlay_enter_does_not_invoke_and_space_toggles() {
         "skills footer must not offer Enter to run\n{}",
         v.test_backend()
     );
-    assert!(
-        buffer_has(&v, "space toggle"),
-        "{}",
-        v.test_backend()
-    );
+    assert!(buffer_has(&v, "space toggle"), "{}", v.test_backend());
 }
 
 #[test]
