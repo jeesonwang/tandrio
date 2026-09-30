@@ -9,7 +9,10 @@ use protocol::{
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::{flush_assistant, pointer_u64, token_usage_from_fields, AccumTool, Delta};
+use super::{
+    error_payload_body, flush_assistant, pointer_u64, remember_fault, token_usage_from_fields,
+    AccumTool, Delta, StreamFault,
+};
 
 fn parse_usage(response: &serde_json::Value) -> Option<TokenUsage> {
     token_usage_from_fields(
@@ -197,12 +200,14 @@ fn items_from_output(
 
 pub struct ResponsesAccumulator {
     pub content: String,
+    pub reasoning: String,
     pub tools: Vec<AccumTool>,
     pub index_map: HashMap<u32, usize>,
     pub saw_output: bool,
     pub completed: bool,
     pub usage: Option<TokenUsage>,
     pub stop_reason: Option<StopReason>,
+    pub fault: Option<StreamFault>,
     pub scope: ProviderScope,
     output_items: Option<Vec<ConversationItem>>,
     done_items: BTreeMap<u32, CapturedOutputItem>,
@@ -218,12 +223,14 @@ impl ResponsesAccumulator {
         );
         Self {
             content: String::new(),
+            reasoning: String::new(),
             tools: Vec::new(),
             index_map: HashMap::new(),
             saw_output: false,
             completed: false,
             usage: None,
             stop_reason: None,
+            fault: None,
             scope,
             output_items: None,
             done_items: BTreeMap::new(),
@@ -243,6 +250,11 @@ impl ResponsesAccumulator {
             self.output_items = Some(items_from_output(&self.scope, &captured));
         }
         Ok(())
+    }
+
+    fn note_fault(&mut self, body: String, fatal: bool) {
+        remember_fault(&mut self.fault, body, fatal);
+        self.completed = true;
     }
 
     pub fn apply(
@@ -267,6 +279,7 @@ impl ResponsesAccumulator {
                     return Ok(vec![]);
                 }
                 self.saw_output = true;
+                self.reasoning.push_str(text);
                 Ok(vec![Delta::Thinking(text.to_string())])
             }
             "response.output_item.added" => {
@@ -348,9 +361,25 @@ impl ResponsesAccumulator {
             }
             "response.incomplete" => {
                 self.usage = parse_usage(&data["response"]);
-                self.stop_reason = Some(StopReason::MaxTokens);
-                self.completed = true;
-                self.ingest_terminal_output(raw_data)?;
+                let reason = data
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(|reason| reason.as_str())
+                    .filter(|reason| !reason.is_empty());
+                if reason == Some("max_output_tokens") {
+                    self.stop_reason = Some(StopReason::MaxTokens);
+                    self.completed = true;
+                    self.ingest_terminal_output(raw_data)?;
+                } else {
+                    let body = match reason {
+                        Some(reason) => format!("Response incomplete: {reason}"),
+                        None => "Response incomplete without a provider reason".to_string(),
+                    };
+                    self.note_fault(body, true);
+                }
+                Ok(vec![])
+            }
+            "error" | "response.failed" => {
+                self.note_fault(error_payload_body(data), false);
                 Ok(vec![])
             }
             _ => Ok(vec![]),
@@ -358,7 +387,8 @@ impl ResponsesAccumulator {
     }
 
     pub fn into_response(self) -> Result<ConversationResponse, ProviderStateError> {
-        let items = match self.output_items {
+        let streamed_reasoning = self.reasoning;
+        let mut items = match self.output_items {
             Some(items) => items,
             None => {
                 let tools: Vec<ToolCall> = self
@@ -373,6 +403,25 @@ impl ResponsesAccumulator {
                 }
             }
         };
+        // A terminal reasoning item, including xisoft's completed output, stays
+        // the replay source. Deltas fill in a packet that has none.
+        if !streamed_reasoning.is_empty() && !items.iter().any(reasoning_item_covers_replay) {
+            let item = ConversationItem::Reasoning(ReasoningItem {
+                scope: self.scope.clone(),
+                text: Some(streamed_reasoning),
+                encrypted: None,
+                id: None,
+                raw: None,
+            });
+            if let Some(index) = items
+                .iter()
+                .position(|item| matches!(item, ConversationItem::Assistant(_)))
+            {
+                items.insert(index, item);
+            } else {
+                items.insert(0, item);
+            }
+        }
         let response = ConversationResponse {
             items,
             usage: self.usage,
@@ -381,4 +430,16 @@ impl ResponsesAccumulator {
         validate_provider_state_limits(&response.items)?;
         Ok(response)
     }
+}
+
+fn reasoning_item_covers_replay(item: &ConversationItem) -> bool {
+    let ConversationItem::Reasoning(reasoning) = item else {
+        return false;
+    };
+    reasoning.text.as_ref().is_some_and(|text| !text.is_empty())
+        || reasoning
+            .encrypted
+            .as_ref()
+            .is_some_and(|text| !text.is_empty())
+        || reasoning.raw.is_some()
 }

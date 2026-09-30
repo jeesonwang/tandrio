@@ -5,7 +5,7 @@ use chat::{rewind::CheckpointTaint, ChatError, CONTINUATION_PREFIX};
 use protocol::{
     validate_provider_state_limits, ApiBackend, ConversationItem, ConversationRequest,
     ConversationResponse, ImageRef, InvocationOutcome, InvocationPhase, ReasoningRequest,
-    SkillInvocationDisplay, ThinkingLevel, UserItem,
+    SkillInvocationDisplay, StopReason, ThinkingLevel, UsageCompleteness, UserItem,
 };
 use sampler::{estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent};
 use skills::{
@@ -25,7 +25,7 @@ use super::mentions::{attach_mentions, emit_attach_skip_notices};
 use super::stationarity::{
     is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
 };
-use super::tool_calls::{execute_tool_calls, ToolBatch};
+use super::tool_calls::{execute_tool_calls, fail_truncated_tool_calls, ToolBatch};
 use super::{
     SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnKey, TurnOutcome,
     TurnPreparation, TurnRequest,
@@ -740,12 +740,36 @@ pub(crate) async fn process_conversation_turn(
 
         let final_text = response.text();
         let tool_calls = response.tool_calls();
+        let stop_reason = response.stop_reason;
         if let Err(error) = validate_provider_state_limits(&response.items) {
             let message = error.to_string();
             let _ = ctx.events.send(SessionEvent::Error {
                 message: message.clone(),
             });
             return TurnOutcome::Error { message };
+        }
+        // Usage can show an overflow that the preflight estimate missed: an empty
+        // completion whose input already exceeds the window, or a length stop that
+        // produced no output after filling at least 99% of it. Cached tokens are
+        // already inside input_tokens. Compact before persisting either case.
+        if let Some(input) = reported_overflow_input(&response, window) {
+            if turn.allow(CompactTrigger::Hard, ctx.compact.load(), input) {
+                match try_hard_compact(
+                    &ctx,
+                    &cancel,
+                    &exec,
+                    &mut turn,
+                    window,
+                    has_compaction_continuation,
+                    &images_omitted_emitted,
+                )
+                .await
+                {
+                    HardCompactAction::Continue => continue,
+                    HardCompactAction::Return(outcome) => return outcome,
+                    HardCompactAction::FallThrough => {}
+                }
+            }
         }
         // Judge completion from items only: an empty CC stream (items=[]) is Empty,
         // while a response containing only Reasoning items is Completed.
@@ -822,7 +846,12 @@ pub(crate) async fn process_conversation_turn(
         let is_true_noop = is_true_noop_step(&tool_calls);
         identical_tool_calls.observe(&step_signature(&tool_calls), step_tool_name, is_true_noop);
 
-        match execute_tool_calls(tool_calls, &ctx, &cancel, &exec.tools).await {
+        let batch = if stop_reason == Some(StopReason::MaxTokens) {
+            fail_truncated_tool_calls(tool_calls, &ctx, &exec.tools).await
+        } else {
+            execute_tool_calls(tool_calls, &ctx, &cancel, &exec.tools).await
+        };
+        match batch {
             ToolBatch::Continue => {
                 let next_turn = tool_turn_count + 1;
                 if let Some(limit) = ctx.max_turns {
@@ -921,6 +950,37 @@ fn handle_sample_event(
             let _ = events.send(SessionEvent::Retrying { attempt });
             None
         }
+    }
+}
+
+/// `input_tokens` already includes cache reads. Adding `cached_input_tokens`
+/// would count those tokens twice.
+fn reported_overflow_input(response: &ConversationResponse, window: u64) -> Option<u64> {
+    if window == 0 {
+        return None;
+    }
+    let usage = response.usage.as_ref()?;
+    if usage.completeness != UsageCompleteness::Complete {
+        return None;
+    }
+    let input = usage.input_tokens?;
+    let length_filled = response.stop_reason == Some(StopReason::MaxTokens)
+        && usage.output_tokens == Some(0)
+        && input.saturating_mul(100) >= window.saturating_mul(99);
+    let empty_over = response.items.is_empty()
+        && !matches!(
+            response.stop_reason,
+            Some(
+                StopReason::MaxTokens
+                    | StopReason::ModelContextWindowExceeded
+                    | StopReason::ToolCalls
+            )
+        )
+        && input > window;
+    if length_filled || empty_over {
+        Some(input)
+    } else {
+        None
     }
 }
 

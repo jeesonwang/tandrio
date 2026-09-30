@@ -352,17 +352,21 @@ async fn output_length_is_not_reported_as_prompt_overflow() {
     let mut rx = handle.subscribe();
     handle.submit("length".into(), req());
     let events = collect_until_terminal(&mut rx).await;
-    assert!(matches!(
-        events.last(),
-        Some(SamplingEvent::Error {
-            error: SamplingError::MaxTokensTruncation,
-            ..
-        })
-    ));
+    match events.last() {
+        Some(SamplingEvent::Completed { response, .. }) => {
+            assert_eq!(response.stop_reason, Some(StopReason::MaxTokens));
+            assert_eq!(response.text(), "partial");
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                SamplingEvent::Error { error, .. } if error.is_context_overflow_hint()
+            )));
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
-async fn output_length_with_tool_call_completes_as_tool_calls() {
+async fn output_length_with_tool_call_keeps_max_tokens() {
     let server = MockServer::start().await;
     let body = sse_body(&[
         r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{\"target"}}]}}]}"#,
@@ -384,9 +388,206 @@ async fn output_length_with_tool_call_completes_as_tool_calls() {
 
     match events.last() {
         Some(SamplingEvent::Completed { response, .. }) => {
-            assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
+            assert_eq!(response.stop_reason, Some(StopReason::MaxTokens));
             assert_eq!(response.tool_calls().len(), 1);
             assert_eq!(response.tool_calls()[0].arguments, r#"{"target"#);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn chat_error_before_done_is_overflow_and_does_not_retry() {
+    let server = MockServer::start().await;
+    let body = sse_body(&[
+        r#"{"error":{"message":"prompt is too long","code":"context_length_exceeded"}}"#,
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("chat-error".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            assert!(error.is_context_overflow_hint(), "{error}");
+            assert!(error.to_string().contains("prompt is too long"), "{error}");
+            assert!(!matches!(error, SamplingError::Transport { .. }));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn chat_request_too_large_code_is_overflow() {
+    let server = MockServer::start().await;
+    let body = sse_body(&[r#"{"error":{"code":"request_too_large","message":"too big"}}"#]);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("chat-too-large".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            assert!(error.is_context_overflow_hint(), "{error}");
+            assert!(error.to_string().contains("too big"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn chat_content_filter_is_fatal_without_retry() {
+    let server = MockServer::start().await;
+    let body = sse_body(&[
+        r#"{"choices":[{"delta":{"content":"nope"},"finish_reason":"content_filter"}]}"#,
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("chat-filter".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, SamplingEvent::TextDelta { text, .. } if text == "nope")));
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            let message = error.to_string();
+            assert!(message.contains("content_filter"), "{message}");
+            assert!(!matches!(error, SamplingError::MaxTokensTruncation));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn chat_network_error_before_output_retries() {
+    let server = MockServer::start().await;
+    let body = sse_body(&[r#"{"choices":[{"delta":{},"finish_reason":"network_error"}]}"#]);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("chat-network".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, SamplingEvent::Retrying { .. }))
+            .count(),
+        2
+    );
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            assert!(error.to_string().contains("network_error"), "{error}");
+            assert!(!error.is_context_overflow_hint(), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn chat_network_error_after_output_does_not_retry() {
+    let server = MockServer::start().await;
+    let body = sse_body(&[
+        r#"{"choices":[{"delta":{"content":"partial"},"finish_reason":"network_error"}]}"#,
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("chat-network-after".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            assert!(error.to_string().contains("network_error"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn chat_generic_stream_error_retries_and_keeps_provider_text() {
+    let server = MockServer::start().await;
+    let body = sse_body(&[r#"{"error":{"message":"upstream connect reset"}}"#]);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("chat-generic".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, SamplingEvent::Retrying { .. }))
+            .count(),
+        2
+    );
+    match events.last() {
+        Some(SamplingEvent::Error {
+            error: SamplingError::Stream { message, .. },
+            ..
+        }) => {
+            assert!(message.contains("upstream connect reset"), "{message}");
         }
         other => panic!("{other:?}"),
     }
@@ -647,6 +848,221 @@ async fn cancel_interrupts_retry_after_sleep() {
 }
 
 #[tokio::test]
+async fn retry_after_ms_wins_over_a_long_retry_after() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after-ms", "0")
+                .insert_header("retry-after", "120"),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body(&[r#"{"choices":[{"delta":{"content":"ok"}}]}"#])),
+        )
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("retry-ms".into(), req());
+    let evs = timeout(Duration::from_secs(3), collect_until_terminal(&mut rx))
+        .await
+        .expect("retry-after-ms 0 must not sleep for retry-after seconds");
+    match evs.last() {
+        Some(SamplingEvent::Completed { response, .. }) => assert_eq!(response.text(), "ok"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn retries_408_and_honors_should_retry_true_on_400() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(408).set_body_string("timeout"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body(&[r#"{"choices":[{"delta":{"content":"ok"}}]}"#])),
+        )
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("r408".into(), req());
+    let evs = collect_until_terminal(&mut rx).await;
+    assert!(evs
+        .iter()
+        .any(|event| matches!(event, SamplingEvent::Retrying { .. })));
+    match evs.last() {
+        Some(SamplingEvent::Completed { response, .. }) => assert_eq!(response.text(), "ok"),
+        other => panic!("{other:?}"),
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .insert_header("x-should-retry", "true")
+                .set_body_string("bad"),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body(&[r#"{"choices":[{"delta":{"content":"ok"}}]}"#])),
+        )
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("r400".into(), req());
+    let evs = collect_until_terminal(&mut rx).await;
+    assert!(evs
+        .iter()
+        .any(|event| matches!(event, SamplingEvent::Retrying { .. })));
+    match evs.last() {
+        Some(SamplingEvent::Completed { response, .. }) => assert_eq!(response.text(), "ok"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn quota_429_and_long_retry_after_do_not_sleep() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "1")
+                .insert_header("x-should-retry", "true")
+                .set_body_string(
+                    r#"{"error":{"code":"insufficient_quota","message":"insufficient_quota"}}"#,
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("quota".into(), req());
+    let evs = collect_until_terminal(&mut rx).await;
+    assert!(evs
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    match evs.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            assert!(error.to_string().contains("insufficient_quota"));
+            assert!(!error.is_context_overflow_hint());
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "277403")
+                .set_body_string("slow down"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    let started = Instant::now();
+    handle.submit("long-wait".into(), req());
+    let evs = timeout(Duration::from_secs(3), collect_until_terminal(&mut rx))
+        .await
+        .expect("a multi-hour retry-after must fail the attempt");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(evs
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    match evs.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            let message = error.to_string();
+            assert!(message.contains("Server requested 277403s retry delay (max: 60s)."));
+            assert!(message.contains("slow down"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn non_200_body_is_truncated_before_it_is_shown() {
+    let server = MockServer::start().await;
+    let mut body = "<html>".to_string();
+    body.push_str(&"x".repeat(5_000));
+    body.push_str("PROMPT-ECHO</html>");
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_string(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("html".into(), req());
+    let evs = collect_until_terminal(&mut rx).await;
+    match evs.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            let message = error.to_string();
+            assert!(message.contains("[truncated"));
+            assert!(!message.contains("PROMPT-ECHO"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn truncated_overflow_body_keeps_the_provider_phrase() {
+    let server = MockServer::start().await;
+    let mut echo = "x".repeat(4_500);
+    echo.push_str("prompt is too long");
+    let body = format!(r#"{{"error":{{"echo":"{echo}","message":"prompt is too long"}}}}"#);
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_string(body))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("overflow-tail".into(), req());
+    let evs = collect_until_terminal(&mut rx).await;
+    assert!(evs
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    match evs.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            assert!(error.is_context_overflow_hint());
+            assert!(error.to_string().contains("prompt is too long"));
+            assert!(!error.to_string().contains(&"x".repeat(4_500)));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn does_not_retry_disconnect_after_text_delta() {
     let server = MockServer::start().await;
     // One chunk then close without [DONE] — parser treats as mid-stream disconnect.
@@ -787,6 +1203,45 @@ fn reasoning_content_is_a_reasoning_item_before_assistant() {
 }
 
 #[test]
+fn first_nonempty_reasoning_field_is_kept_once() {
+    let mut acc = ChatCompletionsAccumulator::new(chat_scope());
+    acc.apply_chunk(&serde_json::json!({
+        "choices": [{
+            "delta": {
+                "reasoning_content": "from-content",
+                "reasoning": "from-content",
+                "reasoning_text": "from-content"
+            }
+        }]
+    }));
+    acc.apply_chunk(&serde_json::json!({
+        "choices": [{"delta": {"reasoning": "", "reasoning_text": "only-text"}}]
+    }));
+    let response = acc.into_response().unwrap();
+    match &response.items[0] {
+        ConversationItem::Reasoning(reasoning) => {
+            assert_eq!(reasoning.text.as_deref(), Some("from-contentonly-text"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn reasoning_field_is_accepted_when_reasoning_content_is_absent() {
+    let mut acc = ChatCompletionsAccumulator::new(chat_scope());
+    acc.apply_chunk(&serde_json::json!({
+        "choices": [{"delta": {"reasoning": "hidden"}}]
+    }));
+    let response = acc.into_response().unwrap();
+    match &response.items[0] {
+        ConversationItem::Reasoning(reasoning) => {
+            assert_eq!(reasoning.text.as_deref(), Some("hidden"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn chat_completions_cache_tokens_are_not_added_into_input() {
     let mut acc = ChatCompletionsAccumulator::new(chat_scope());
     acc.apply_chunk(&serde_json::json!({
@@ -804,6 +1259,72 @@ fn chat_completions_cache_tokens_are_not_added_into_input() {
     assert_eq!(usage.cached_input_tokens, Some(10));
     assert_eq!(usage.completeness, UsageCompleteness::Complete);
     assert_eq!(usage.authoritative_context_total(), Some(56));
+}
+
+#[test]
+fn chat_cache_aliases_do_not_change_input_tokens() {
+    let mut deepseek = ChatCompletionsAccumulator::new(chat_scope());
+    deepseek.apply_chunk(&serde_json::json!({
+        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 50,
+            "completion_tokens": 6,
+            "prompt_cache_hit_tokens": 10
+        }
+    }));
+    let usage = deepseek.into_response().unwrap().usage.unwrap();
+    assert_eq!(usage.input_tokens, Some(50));
+    assert_eq!(usage.cached_input_tokens, Some(10));
+
+    let mut kimi = ChatCompletionsAccumulator::new(chat_scope());
+    kimi.apply_chunk(&serde_json::json!({
+        "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 50,
+            "completion_tokens": 6,
+            "cached_tokens": 4
+        }
+    }));
+    let usage = kimi.into_response().unwrap().usage.unwrap();
+    assert_eq!(usage.input_tokens, Some(50));
+    assert_eq!(usage.cached_input_tokens, Some(4));
+
+    let mut moonshot = ChatCompletionsAccumulator::new(chat_scope());
+    moonshot.apply_chunk(&serde_json::json!({
+        "choices": [{
+            "delta": {"content": "ok"},
+            "finish_reason": "stop",
+            "usage": {
+                "prompt_tokens": 40,
+                "completion_tokens": 2,
+                "cached_tokens": 7
+            }
+        }]
+    }));
+    let usage = moonshot.into_response().unwrap().usage.unwrap();
+    assert_eq!(usage.input_tokens, Some(40));
+    assert_eq!(usage.output_tokens, Some(2));
+    assert_eq!(usage.cached_input_tokens, Some(7));
+
+    let mut prefer_chunk = ChatCompletionsAccumulator::new(chat_scope());
+    prefer_chunk.apply_chunk(&serde_json::json!({
+        "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 1,
+            "prompt_tokens_details": {"cached_tokens": 2},
+            "prompt_cache_hit_tokens": 10,
+            "cached_tokens": 8
+        },
+        "choices": [{
+            "delta": {},
+            "finish_reason": "stop",
+            "usage": {"prompt_tokens": 99, "completion_tokens": 9, "cached_tokens": 50}
+        }]
+    }));
+    let usage = prefer_chunk.into_response().unwrap().usage.unwrap();
+    assert_eq!(usage.input_tokens, Some(11));
+    assert_eq!(usage.output_tokens, Some(1));
+    assert_eq!(usage.cached_input_tokens, Some(2));
 }
 
 #[test]

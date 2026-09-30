@@ -286,6 +286,44 @@ fn lock_path_key(
     MutationLockKey::Exclusive
 }
 
+pub async fn fail_truncated_tool_calls(
+    calls: Vec<ToolCall>,
+    ctx: &TurnCtx,
+    tools: &tools::ToolSnapshot,
+) -> ToolBatch {
+    for call in &calls {
+        emit_prepared(ctx, call, tools);
+        let content = format!(
+            "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+            call.name
+        );
+        let executed = ExecutedCall::terminal(&call.name, InvocationOutcome::Failed, content);
+        let _ = ctx.events.send(SessionEvent::tool_finished(
+            call.id.clone(),
+            call.name.clone(),
+            executed.outcome,
+            executed.summary.clone(),
+            executed.preview.clone(),
+            executed.preview_truncated,
+            executed.display.clone(),
+        ));
+        if let Err(error) = push_tool_result(
+            ctx,
+            &call.id,
+            executed.content,
+            Vec::new(),
+            executed.display.as_ref(),
+            false,
+            InvocationOutcome::Failed,
+        )
+        .await
+        {
+            return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+        }
+    }
+    ToolBatch::Continue
+}
+
 pub async fn execute_tool_calls(
     calls: Vec<ToolCall>,
     ctx: &TurnCtx,

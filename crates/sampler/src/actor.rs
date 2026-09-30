@@ -13,17 +13,20 @@ use tokio_util::sync::CancellationToken;
 use crate::budget::{effective_max_completion_tokens, RequestTokenEstimate};
 use crate::client::{apply_auth, apply_headers, endpoint_url};
 use crate::config::{derive_provider_scope, SamplerConfig};
-use crate::events::{SamplingError, SamplingEvent};
+use crate::events::{is_context_overflow_hint, SamplingError, SamplingEvent};
 use crate::handle::{
     lock_runtime, publish_model_windows, spawn_model_discovery, EndpointUpdate, SamplerCommand,
     SamplerRuntimeConfig,
 };
-use crate::provider_error::normalize_provider_error;
-use crate::retry::{backoff_ms, classify_with_retry_hint, to_error, RetryClass, MAX_RETRIES};
+use crate::provider_error::{normalize_provider_error, truncate_provider_error_body};
+use crate::retry::{
+    backoff_ms, classify_stream_payload, classify_with_retry_hint, to_error, RetryClass,
+    MAX_RETRIES,
+};
 use crate::stream::chat_completions::{push_sse_line, ChatCompletionsAccumulator};
 use crate::stream::messages::MessagesAccumulator;
 use crate::stream::responses::ResponsesAccumulator;
-use crate::stream::{Delta, ParsedSseEvent, SseParseError, SseParser, StreamKind};
+use crate::stream::{Delta, ParsedSseEvent, SseParseError, SseParser, StreamFault, StreamKind};
 
 pub async fn run(
     mut cmd_rx: mpsc::UnboundedReceiver<SamplerCommand>,
@@ -381,9 +384,17 @@ impl StreamSession {
 
     fn is_finished(&self) -> bool {
         match self {
-            Self::Chat(acc) => acc.saw_done,
-            Self::Responses(acc) => acc.completed,
-            Self::Messages(acc) => acc.stopped,
+            Self::Chat(acc) => acc.saw_done || acc.fault.is_some(),
+            Self::Responses(acc) => acc.completed || acc.fault.is_some(),
+            Self::Messages(acc) => acc.stopped || acc.fault.is_some(),
+        }
+    }
+
+    fn fault(&self) -> Option<&StreamFault> {
+        match self {
+            Self::Chat(acc) => acc.fault.as_ref(),
+            Self::Responses(acc) => acc.fault.as_ref(),
+            Self::Messages(acc) => acc.fault.as_ref(),
         }
     }
 
@@ -402,7 +413,13 @@ impl StreamSession {
             Self::Messages(acc) => acc.into_response(),
         }
         .map_err(SamplingError::from_provider_state)?;
-        if !response.tool_calls().is_empty() {
+        // Length and context-window stops must survive tool-call fragments.
+        if !response.tool_calls().is_empty()
+            && !matches!(
+                response.stop_reason,
+                Some(StopReason::MaxTokens) | Some(StopReason::ModelContextWindowExceeded)
+            )
+        {
             response.stop_reason = Some(StopReason::ToolCalls);
         }
         Ok(response)
@@ -504,6 +521,29 @@ pub(crate) fn encode_prepared_body(
             .map_err(|message| SamplingError::Image { message })?;
     }
     Ok(body)
+}
+
+fn header_text(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+/// Keep normalized overflow text when it fits, then cap what the shell shows.
+fn display_provider_body(
+    body: &str,
+    normalized_message: Option<&str>,
+    error_code: Option<&str>,
+) -> String {
+    let truncated = truncate_provider_error_body(body);
+    let phrase_survived = is_context_overflow_hint(&truncated, error_code);
+    if is_context_overflow_hint(body, error_code) && !phrase_survived {
+        if let Some(message) = normalized_message.filter(|message| !message.is_empty()) {
+            return truncate_provider_error_body(&format!("{message}\n{truncated}"));
+        }
+    }
+    truncated
 }
 
 fn header_bool(headers: &reqwest::header::HeaderMap, name: &str) -> Option<bool> {
@@ -657,11 +697,8 @@ async fn do_attempt(
 
     let status = response.status().as_u16();
     if status != 200 {
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+        let retry_after_ms_header = header_text(response.headers(), "retry-after-ms");
+        let retry_after = header_text(response.headers(), reqwest::header::RETRY_AFTER.as_str());
         let should_retry = header_bool(response.headers(), "x-should-retry");
         let body = tokio::select! {
             _ = cancel.cancelled() => return AttemptOutcome::Cancelled,
@@ -669,20 +706,37 @@ async fn do_attempt(
         };
         let normalized = normalize_provider_error(&body);
         let error_code = normalized.code;
-        let hint_message = match normalized.message {
-            Some(message) => format!("{message}\n{body}"),
-            None => body.clone(),
+        let hint_message = match normalized.message.as_deref() {
+            Some(message) if !message.is_empty() => format!("{message}\n{body}"),
+            _ => body.clone(),
         };
+        let context_overflow = is_context_overflow_hint(&hint_message, error_code.as_deref());
         let class = classify_with_retry_hint(
             status,
             &hint_message,
             error_code.as_deref(),
+            retry_after_ms_header.as_deref(),
             retry_after.as_deref(),
             should_retry,
         );
-        let error = || to_error(class, status, &body, error_code.clone(), should_retry);
+        let stored =
+            display_provider_body(&body, normalized.message.as_deref(), error_code.as_deref());
+        let error = || {
+            let error = to_error(class, status, &stored, error_code.clone(), should_retry);
+            // Display truncation must not change the shell's compact decision.
+            if context_overflow
+                && matches!(&error, SamplingError::Api { .. })
+                && !error.is_context_overflow_hint()
+            {
+                SamplingError::ContextOverflow(Box::new(error))
+            } else {
+                error
+            }
+        };
         return match class {
-            RetryClass::FatalAuth | RetryClass::FatalHttp => AttemptOutcome::Fatal(error()),
+            RetryClass::FatalAuth
+            | RetryClass::FatalHttp
+            | RetryClass::RetryDelayRejected { .. } => AttemptOutcome::Fatal(error()),
             RetryClass::RetryRateLimit { retry_after_ms } => AttemptOutcome::Retry {
                 reason: format!("http {status}"),
                 retry_after_ms: Some(retry_after_ms),
@@ -763,6 +817,11 @@ async fn do_attempt(
 }
 
 fn finish_session(session: StreamSession) -> AttemptOutcome {
+    let fault = session.fault().cloned();
+    let saw_output = session.saw_output();
+    if let Some(fault) = fault {
+        return outcome_for_stream_fault(&fault, saw_output);
+    }
     let response = match session.into_response() {
         Ok(response) => response,
         Err(error) => {
@@ -772,16 +831,58 @@ fn finish_session(session: StreamSession) -> AttemptOutcome {
             return AttemptOutcome::Fatal(error);
         }
     };
-    match response.stop_reason {
-        Some(StopReason::MaxTokens) => {
-            return AttemptOutcome::Fatal(SamplingError::MaxTokensTruncation);
-        }
-        Some(StopReason::ModelContextWindowExceeded) => {
-            return AttemptOutcome::Fatal(SamplingError::ContextWindowExceeded);
-        }
-        _ => {}
+    // Length stays Completed so the shell can keep the text and fail the whole
+    // tool batch. A context-window stop stays fatal even when tool fragments exist.
+    if response.stop_reason == Some(StopReason::ModelContextWindowExceeded) {
+        return AttemptOutcome::Fatal(SamplingError::ContextWindowExceeded);
     }
     AttemptOutcome::Success(response)
+}
+
+fn outcome_for_stream_fault(fault: &StreamFault, saw_output: bool) -> AttemptOutcome {
+    let normalized = normalize_provider_error(&fault.body);
+    let hint = match normalized.message.as_deref() {
+        Some(message) if !message.is_empty() => format!("{message}\n{}", fault.body),
+        _ => fault.body.clone(),
+    };
+    let class = if fault.fatal {
+        RetryClass::FatalHttp
+    } else {
+        classify_stream_payload(&hint, normalized.code.as_deref())
+    };
+    let should_retry = match class {
+        RetryClass::FatalAuth | RetryClass::FatalHttp | RetryClass::RetryDelayRejected { .. } => {
+            Some(false)
+        }
+        RetryClass::RetryRateLimit { .. } | RetryClass::RetryTransient => None,
+    };
+    let error = SamplingError::Stream {
+        message: hint,
+        error_code: normalized.code.clone(),
+        should_retry,
+    };
+    let reason = match normalized.message.as_deref() {
+        Some(message) if !message.is_empty() => message.to_string(),
+        _ => "provider stream error".to_string(),
+    };
+    match class {
+        RetryClass::FatalAuth | RetryClass::FatalHttp | RetryClass::RetryDelayRejected { .. } => {
+            AttemptOutcome::Fatal(error)
+        }
+        RetryClass::RetryRateLimit { retry_after_ms } if !saw_output => AttemptOutcome::Retry {
+            reason,
+            retry_after_ms: Some(retry_after_ms),
+            final_error: error,
+        },
+        RetryClass::RetryTransient if !saw_output => AttemptOutcome::Retry {
+            reason,
+            retry_after_ms: None,
+            final_error: error,
+        },
+        RetryClass::RetryRateLimit { .. } | RetryClass::RetryTransient => {
+            AttemptOutcome::Fatal(error)
+        }
+    }
 }
 
 fn map_sse_error(error: SseParseError) -> SamplingError {

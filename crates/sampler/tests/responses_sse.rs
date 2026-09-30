@@ -133,7 +133,7 @@ async fn streams_text_deltas_then_completed() {
 }
 
 #[tokio::test]
-async fn incomplete_max_output_tokens_is_truncation() {
+async fn incomplete_max_output_tokens_completes() {
     let server = MockServer::start().await;
     let body = sse_events(&[(
         "response.incomplete",
@@ -152,17 +152,16 @@ async fn incomplete_max_output_tokens_is_truncation() {
     let mut rx = handle.subscribe();
     handle.submit("max-output".into(), req());
     let events = collect_until_terminal(&mut rx).await;
-    assert!(matches!(
-        events.last(),
-        Some(SamplingEvent::Error {
-            error: SamplingError::MaxTokensTruncation,
-            ..
-        })
-    ));
+    match events.last() {
+        Some(SamplingEvent::Completed { response, .. }) => {
+            assert_eq!(response.stop_reason, Some(StopReason::MaxTokens));
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
-async fn incomplete_unknown_reason_is_still_truncation() {
+async fn incomplete_content_filter_is_provider_error() {
     let server = MockServer::start().await;
     let body = sse_events(&[(
         "response.incomplete",
@@ -181,17 +180,85 @@ async fn incomplete_unknown_reason_is_still_truncation() {
     let mut rx = handle.subscribe();
     handle.submit("unknown-incomplete".into(), req());
     let events = collect_until_terminal(&mut rx).await;
-    assert!(matches!(
-        events.last(),
-        Some(SamplingEvent::Error {
-            error: SamplingError::MaxTokensTruncation,
-            ..
-        })
-    ));
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            let message = error.to_string();
+            assert!(message.contains("content_filter"), "{message}");
+            assert!(!matches!(error, SamplingError::MaxTokensTruncation));
+            assert!(!error.is_context_overflow_hint(), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn incomplete_with_tool_call_completes_as_tool_calls() {
+async fn responses_error_event_is_overflow() {
+    let server = MockServer::start().await;
+    let body = sse_events(&[(
+        "error",
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}"#,
+    )]);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("responses-error".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            assert!(error.is_context_overflow_hint(), "{error}");
+            assert!(error.to_string().contains("prompt is too long"), "{error}");
+            assert!(!error.to_string().contains("stream ended"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn responses_failed_event_is_overflow() {
+    let server = MockServer::start().await;
+    let body = sse_events(&[(
+        "response.failed",
+        r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"prompt is too long"}}}"#,
+    )]);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("responses-failed".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            assert!(error.is_context_overflow_hint(), "{error}");
+            assert!(error.to_string().contains("prompt is too long"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn incomplete_with_tool_call_keeps_max_tokens() {
     let server = MockServer::start().await;
     let body = sse_events(&[
         (
@@ -223,7 +290,7 @@ async fn incomplete_with_tool_call_completes_as_tool_calls() {
 
     match events.last() {
         Some(SamplingEvent::Completed { response, .. }) => {
-            assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
+            assert_eq!(response.stop_reason, Some(StopReason::MaxTokens));
             assert_eq!(response.tool_calls().len(), 1);
             assert_eq!(response.tool_calls()[0].arguments, r#"{"target"#);
             let usage = response.usage.as_ref().expect("usage should be preserved");
@@ -277,6 +344,47 @@ async fn reasoning_text_delta_emits_reasoning_and_is_excluded_from_content() {
         Some(SamplingEvent::Completed { response, .. }) => {
             assert_eq!(response.text(), "Hi");
             assert!(!response.text().contains("secret-thought"));
+            assert_eq!(response.items.len(), 2);
+            match &response.items[0] {
+                ConversationItem::Reasoning(reasoning) => {
+                    assert_eq!(reasoning.text.as_deref(), Some("secret-thought"));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn summary_text_delta_is_kept_when_the_terminal_packet_has_no_reasoning_item() {
+    let mut acc = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut acc,
+        "response.reasoning_summary_text.delta",
+        r#"{"type":"response.reasoning_summary_text.delta","delta":"sum"}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.reasoning_text.delta",
+        r#"{"type":"response.reasoning_text.delta","delta":"full"}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.output_text.delta",
+        r#"{"type":"response.output_text.delta","delta":"Hi"}"#,
+    );
+    apply_responses(
+        &mut acc,
+        "response.completed",
+        r#"{"type":"response.completed"}"#,
+    );
+    let response = acc.into_response().unwrap();
+    assert_eq!(response.text(), "Hi");
+    match &response.items[0] {
+        ConversationItem::Reasoning(reasoning) => {
+            assert_eq!(reasoning.text.as_deref(), Some("sumfull"));
+            assert!(reasoning.raw.is_none());
         }
         other => panic!("{other:?}"),
     }
@@ -381,6 +489,23 @@ fn completed_output_captures_reasoning_before_assistant_and_keeps_raw_lexically(
     assert_eq!(usage.cached_input_tokens, Some(20));
     assert_eq!(usage.completeness, UsageCompleteness::Complete);
     assert_eq!(usage.authoritative_context_total(), Some(104));
+
+    let mut with_delta = ResponsesAccumulator::new(responses_scope());
+    apply_responses(
+        &mut with_delta,
+        "response.reasoning_text.delta",
+        r#"{"type":"response.reasoning_text.delta","delta":"secret-thought"}"#,
+    );
+    apply_responses(&mut with_delta, "response.completed", &completed);
+    let with_delta = with_delta.into_response().unwrap();
+    assert_eq!(with_delta.items.len(), 2);
+    match &with_delta.items[0] {
+        ConversationItem::Reasoning(reasoning) => {
+            assert_eq!(reasoning.text.as_deref(), Some("thought"));
+            assert!(reasoning.raw.is_some());
+        }
+        other => panic!("{other:?}"),
+    }
 
     let line = serde_json::to_string(&response.items[0]).unwrap();
     let loaded: ConversationItem = serde_json::from_str(&line).unwrap();

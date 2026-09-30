@@ -15,8 +15,8 @@ use agent::{AgentDefinition, PermissionMode};
 use chat::{ChatStateHandle, CONTINUATION_PREFIX};
 use protocol::{
     ApiBackend, AssistantItem, AuthScheme, ConversationItem, ConversationRequest,
-    ConversationResponse, InvocationOutcome, ProviderScope, ReasoningItem, ThinkingLevel, ToolCall,
-    ToolChoice, MAX_PROVIDER_ITEM_BYTES,
+    ConversationResponse, InvocationOutcome, ProviderScope, ReasoningItem, StopReason,
+    ThinkingLevel, TokenUsage, ToolCall, ToolChoice, UsageCompleteness, MAX_PROVIDER_ITEM_BYTES,
 };
 use sampler::{
     scripted_handle, scripted_handle_with_limits, EndpointUpdate, SamplingError, SamplingEvent,
@@ -215,6 +215,39 @@ fn completed_with_calls(content: &str, tool_calls: Vec<ToolCall>) -> ScriptedRes
         response: ConversationResponse::assistant(content, tool_calls),
     }])
 }
+
+fn completed_with_stop_usage(
+    content: &str,
+    calls: Vec<ToolCall>,
+    stop: Option<StopReason>,
+    input: Option<u64>,
+    output: Option<u64>,
+    cached: Option<u64>,
+    total: Option<u64>,
+) -> ScriptedResponse {
+    let mut response = if content.is_empty() && calls.is_empty() {
+        ConversationResponse::with_items(Vec::new())
+    } else {
+        ConversationResponse::assistant(content, calls)
+    };
+    response.stop_reason = stop;
+    response.usage = Some(TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        total_tokens: total,
+        cached_input_tokens: cached,
+        reasoning_tokens: None,
+        completeness: UsageCompleteness::Complete,
+    });
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    }])
+}
+
+/// Builtin tool schemas are a few thousand tokens. Stay above that estimate and
+/// its 85% auto-compact line so only the scripted usage can trigger compaction.
+const USAGE_WINDOW: u64 = 16_000;
 
 fn context_overflow_error() -> SamplingError {
     SamplingError::Api {
@@ -1524,6 +1557,251 @@ async fn max_tokens_truncation_does_not_hard_compact() {
 }
 
 #[tokio::test]
+async fn max_tokens_completion_persists_text_without_hard_compact() {
+    let (handle, probe, chat) = spawn_session_with_chat(vec![completed_with_stop_usage(
+        "partial answer",
+        vec![],
+        Some(StopReason::MaxTokens),
+        Some(10),
+        Some(4),
+        None,
+        Some(14),
+    )])
+    .await;
+    let outcome = prompt_and_wait(&handle, "len", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "partial answer".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::Assistant(assistant) if assistant.content == "partial answer"
+    )));
+}
+
+#[tokio::test]
+async fn truncated_tool_batch_does_not_execute_valid_calls() {
+    let (handle, probe, chat) = spawn_session_with_chat(vec![
+        completed_with_stop_usage(
+            "",
+            vec![
+                tool_call("c1", "read_file", r#"{"target_file":"README"}"#),
+                tool_call("c2", "read_file", r#"{"target"#),
+            ],
+            Some(StopReason::MaxTokens),
+            Some(20),
+            Some(8),
+            None,
+            Some(28),
+        ),
+        completed_text("after tools"),
+    ])
+    .await;
+    let outcome = prompt_and_wait(&handle, "trunc-tools", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after tools".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    let items = chat.items().await.unwrap();
+    let results: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results
+        .iter()
+        .all(|result| result.content.contains("was not executed")));
+    assert!(results
+        .iter()
+        .all(|result| !result.content.contains("readme body")));
+}
+
+#[tokio::test]
+async fn empty_input_over_window_hard_compacts() {
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_with_stop_usage(
+                "",
+                vec![],
+                None,
+                Some(USAGE_WINDOW + 1),
+                Some(0),
+                Some(10),
+                Some(USAGE_WINDOW + 1),
+            ),
+            completed_compact_summary("empty-over"),
+            completed_text("recovered"),
+        ],
+        USAGE_WINDOW,
+    )
+    .await;
+    seed_user_turns(&chat, 1).await;
+    let outcome = prompt_and_wait(&handle, "empty-over", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "recovered".into()
+        }
+    );
+    assert!(probe.submits.load(Ordering::SeqCst) > 1);
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder) if reminder.content.contains("empty-over")
+    )));
+    assert!(!items.iter().any(|item| matches!(
+        item,
+        ConversationItem::Assistant(assistant) if assistant.content.is_empty() && assistant.tool_calls.is_empty()
+    )));
+}
+
+#[tokio::test]
+async fn empty_input_under_window_stays_empty_when_cache_would_cross() {
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_with_stop_usage(
+                "",
+                vec![],
+                None,
+                Some(6_400),
+                Some(0),
+                Some(12_800),
+                Some(19_200),
+            ),
+            completed_compact_summary("should-not"),
+            completed_text("recovered"),
+        ],
+        USAGE_WINDOW,
+    )
+    .await;
+    seed_user_turns(&chat, 1).await;
+    let outcome = prompt_and_wait(&handle, "empty-under", "go").await;
+    assert_eq!(outcome, TurnOutcome::Empty);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn empty_total_tokens_without_input_does_not_compact() {
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_with_stop_usage("", vec![], None, None, None, None, Some(99_999)),
+            completed_compact_summary("should-not"),
+            completed_text("recovered"),
+        ],
+        USAGE_WINDOW,
+    )
+    .await;
+    seed_user_turns(&chat, 1).await;
+    let outcome = prompt_and_wait(&handle, "empty-total", "go").await;
+    assert_eq!(outcome, TurnOutcome::Empty);
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn length_zero_output_at_ninety_nine_percent_compacts_before_tools() {
+    let boundary = USAGE_WINDOW.saturating_mul(99) / 100;
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_with_stop_usage(
+                "",
+                vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+                Some(StopReason::MaxTokens),
+                Some(boundary),
+                Some(0),
+                Some(500),
+                Some(boundary),
+            ),
+            completed_compact_summary("length-full"),
+            completed_text("recovered"),
+        ],
+        USAGE_WINDOW,
+    )
+    .await;
+    seed_user_turns(&chat, 1).await;
+    let outcome = prompt_and_wait(&handle, "length-full", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "recovered".into()
+        }
+    );
+    assert!(probe.submits.load(Ordering::SeqCst) > 1);
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder) if reminder.content.contains("length-full")
+    )));
+    assert!(!items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::ToolResult(_))));
+    assert!(!items
+        .iter()
+        .any(|item| item_text_contains(item, "readme body")));
+}
+
+#[tokio::test]
+async fn length_zero_output_below_ninety_nine_percent_keeps_cache_out() {
+    // Stay under the 85% auto-compact line after this usage is recorded.
+    // input + cached crosses both the window and the 99% line.
+    let input = 10_000;
+    let (handle, probe, chat) = spawn_session_with_chat_context(
+        vec![
+            completed_with_stop_usage(
+                "",
+                vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+                Some(StopReason::MaxTokens),
+                Some(input),
+                Some(0),
+                Some(7_000),
+                Some(input),
+            ),
+            completed_text("after tools"),
+            completed_compact_summary("should-not"),
+        ],
+        USAGE_WINDOW,
+    )
+    .await;
+    seed_user_turns(&chat, 1).await;
+    let outcome = prompt_and_wait(&handle, "length-under", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after tools".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::ToolResult(result)
+            if result.content.contains("was not executed") && !result.content.contains("readme body")
+    )));
+    assert!(!items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder) if reminder.content.contains("should-not")
+    )));
+}
+
+fn item_text_contains(item: &ConversationItem, needle: &str) -> bool {
+    match item {
+        ConversationItem::Assistant(assistant) => assistant.content.contains(needle),
+        ConversationItem::ToolResult(result) => result.content.contains(needle),
+        ConversationItem::User(user) => user.content.contains(needle),
+        _ => false,
+    }
+}
+
+#[tokio::test]
 async fn context_window_exceeded_hard_compacts_and_resamples() {
     let (handle, probe, chat) = spawn_session_with_chat(vec![
         ScriptedResponse::Events(vec![SamplingEvent::Error {
@@ -1543,6 +1821,39 @@ async fn context_window_exceeded_hard_compacts_and_resamples() {
         }
     );
     assert!(probe.submits.load(Ordering::SeqCst) >= 3);
+}
+
+#[tokio::test]
+async fn capped_provider_overflow_hard_compacts_and_resamples() {
+    let error = SamplingError::ContextOverflow(Box::new(SamplingError::Api {
+        status: 400,
+        message: "echo ... [truncated 1000 chars]".into(),
+        error_code: Some("invalid_request_error".into()),
+        should_retry: None,
+    }));
+    let (handle, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error,
+        }]),
+        completed_compact_summary("capped-overflow"),
+        completed_text("recovered"),
+    ])
+    .await;
+    seed_user_turns(&chat, 5).await;
+    let outcome = prompt_and_wait(&handle, "capped-overflow", "go").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "recovered".into()
+        }
+    );
+    assert!(probe.submits.load(Ordering::SeqCst) >= 3);
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder) if reminder.content.contains("capped-overflow")
+    )));
 }
 
 #[tokio::test]

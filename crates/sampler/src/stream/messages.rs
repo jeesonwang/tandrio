@@ -6,7 +6,10 @@ use protocol::{
     MAX_PROVIDER_ITEM_BYTES, MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
 };
 
-use super::{flush_assistant, opt_u64, token_usage_from_observed, AccumTool, Delta};
+use super::{
+    error_payload_body, flush_assistant, opt_u64, remember_fault, token_usage_from_observed,
+    AccumTool, Delta, StreamFault,
+};
 
 pub enum BlockKind {
     Text,
@@ -27,6 +30,7 @@ pub struct MessagesAccumulator {
     pub stopped: bool,
     pub usage: Option<TokenUsage>,
     pub stop_reason: Option<StopReason>,
+    pub fault: Option<StreamFault>,
     pub scope: ProviderScope,
     uncached_input: Option<u64>,
     cache_read: Option<u64>,
@@ -56,6 +60,7 @@ impl MessagesAccumulator {
             stopped: false,
             usage: None,
             stop_reason: None,
+            fault: None,
             scope,
             uncached_input: None,
             cache_read: None,
@@ -137,6 +142,11 @@ impl MessagesAccumulator {
             .push_str(signature);
         self.provider_state_bytes = total;
         Ok(())
+    }
+
+    fn note_fault(&mut self, body: String, fatal: bool) {
+        remember_fault(&mut self.fault, body, fatal);
+        self.stopped = true;
     }
 
     pub fn apply(
@@ -243,20 +253,39 @@ impl MessagesAccumulator {
                     .pointer("/delta/stop_reason")
                     .and_then(|value| value.as_str())
                 {
-                    self.stop_reason = match reason {
-                        "max_tokens" => Some(StopReason::MaxTokens),
+                    match reason {
+                        "max_tokens" => self.stop_reason = Some(StopReason::MaxTokens),
                         "model_context_window_exceeded" => {
-                            Some(StopReason::ModelContextWindowExceeded)
+                            self.stop_reason = Some(StopReason::ModelContextWindowExceeded);
                         }
-                        "tool_use" => Some(StopReason::ToolCalls),
-                        "end_turn" | "stop_sequence" => Some(StopReason::Stop),
-                        _ => self.stop_reason,
-                    };
+                        "tool_use" => self.stop_reason = Some(StopReason::ToolCalls),
+                        "end_turn" | "stop_sequence" => self.stop_reason = Some(StopReason::Stop),
+                        "refusal" => {
+                            let explanation = data
+                                .pointer("/delta/stop_details/explanation")
+                                .and_then(|value| value.as_str())
+                                .unwrap_or("");
+                            let body = if explanation.is_empty() {
+                                "Provider stop_reason: refusal".to_string()
+                            } else {
+                                format!("Provider stop_reason: refusal: {explanation}")
+                            };
+                            self.note_fault(body, true);
+                        }
+                        "sensitive" => {
+                            self.note_fault("Provider stop_reason: sensitive".into(), true)
+                        }
+                        _ => {}
+                    }
                 }
                 vec![]
             }
             "message_stop" => {
                 self.stopped = true;
+                vec![]
+            }
+            "error" => {
+                self.note_fault(error_payload_body(data), false);
                 vec![]
             }
             _ => vec![],

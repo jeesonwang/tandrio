@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use protocol::{
-    ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ProviderScope, StopReason,
+    ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ProviderScope,
     UsageCompleteness, MAX_PROVIDER_ITEM_BYTES, MAX_PROVIDER_STATE_PER_RESPONSE_BYTES,
 };
 use sampler::{
@@ -174,7 +174,7 @@ async fn model_context_window_stop_is_context_overflow() {
 }
 
 #[tokio::test]
-async fn model_context_window_stop_with_tool_call_completes_as_tool_calls() {
+async fn model_context_window_stop_with_tool_call_is_overflow() {
     let server = MockServer::start().await;
     let body = sse_events(&[
         (
@@ -206,13 +206,119 @@ async fn model_context_window_stop_with_tool_call_completes_as_tool_calls() {
     let events = collect_until_terminal(&mut rx).await;
 
     match events.last() {
-        Some(SamplingEvent::Completed { response, .. }) => {
-            assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
-            assert_eq!(response.tool_calls().len(), 1);
-            assert_eq!(response.tool_calls()[0].arguments, r#"{"target"#);
+        Some(SamplingEvent::Error { error, .. }) => {
+            assert!(
+                matches!(error, SamplingError::ContextWindowExceeded),
+                "{error:?}"
+            );
+            assert!(error.is_context_overflow_hint());
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn messages_error_event_is_overflow() {
+    let server = MockServer::start().await;
+    let body = sse_events(&[(
+        "error",
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}"#,
+    )]);
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("messages-error".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, SamplingEvent::Retrying { .. })));
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            assert!(error.is_context_overflow_hint(), "{error}");
+            assert!(error.to_string().contains("prompt is too long"), "{error}");
+            assert!(!error.to_string().contains("stream ended"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn messages_refusal_is_fatal() {
+    let server = MockServer::start().await;
+    let body = sse_events(&[
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","explanation":"policy"}},"usage":{"output_tokens":1}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("messages-refusal".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            let message = error.to_string();
+            assert!(message.contains("refusal"), "{message}");
+            assert!(message.contains("policy"), "{message}");
+            assert!(!error.is_context_overflow_hint(), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn messages_sensitive_is_fatal() {
+    let server = MockServer::start().await;
+    let body = sse_events(&[
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_reason":"sensitive"},"usage":{"output_tokens":1}}"#,
+        ),
+        ("message_stop", r#"{"type":"message_stop"}"#),
+    ]);
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let handle = SamplerHandle::spawn(cfg(&server));
+    let mut rx = handle.subscribe();
+    handle.submit("messages-sensitive".into(), req());
+    let events = collect_until_terminal(&mut rx).await;
+    match events.last() {
+        Some(SamplingEvent::Error { error, .. }) => {
+            let message = error.to_string();
+            assert!(message.contains("sensitive"), "{message}");
+            assert!(!matches!(error, SamplingError::ContextWindowExceeded));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

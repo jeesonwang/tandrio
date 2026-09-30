@@ -242,6 +242,9 @@ fn opaque_items_are_skipped_entirely() {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0]["role"], "user");
     assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"], "a");
+    assert_eq!(messages[1]["reasoning_content"], "t");
+    assert!(!body["messages"].to_string().contains("web_search"));
 }
 
 #[test]
@@ -576,6 +579,62 @@ fn chat_tool_images_are_a_following_user_message() {
     .unwrap_err();
     assert_eq!(err.to_string(), "unsupported image URL");
     assert!(!err.to_string().contains("secret-chat"));
+}
+
+#[test]
+fn reasoning_content_is_replayed_on_the_following_assistant() {
+    let chat = scope(ApiBackend::ChatCompletions, "openai-compatible", "m");
+    let req = ConversationRequest {
+        items: vec![
+            ConversationItem::user("hi"),
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: chat.clone(),
+                text: Some("first".into()),
+                encrypted: Some("do-not-send".into()),
+                id: None,
+                raw: None,
+            }),
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: chat.clone(),
+                text: Some("second".into()),
+                encrypted: None,
+                id: None,
+                raw: None,
+            }),
+            ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: chat.clone(),
+                text: Some("after".into()),
+                encrypted: None,
+                id: None,
+                raw: None,
+            }),
+            ConversationItem::user("next"),
+        ],
+        tools: vec![],
+        model: "m".into(),
+        provider_scope: chat,
+        prompt_cache_key: None,
+        image_root: None,
+        tool_choice: ToolChoice::Auto,
+        reasoning: ReasoningRequest::Omit,
+    };
+    let messages = encode_chat_completions(&req).unwrap()["messages"].clone();
+    assert_eq!(messages.as_array().unwrap().len(), 3);
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"], "");
+    assert_eq!(messages[1]["reasoning_content"], "first\nsecond");
+    assert_eq!(messages[1]["tool_calls"][0]["id"], "c1");
+    assert!(!messages.to_string().contains("do-not-send"));
+    assert!(!messages.to_string().contains("after"));
+    assert_eq!(messages[2]["role"], "user");
 }
 
 #[test]

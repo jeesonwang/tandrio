@@ -61,6 +61,18 @@ pub enum SamplingError {
     MaxTokensTruncation,
     #[error("model context window exceeded")]
     ContextWindowExceeded,
+    /// Overflow detected in the full provider body before display truncation.
+    /// Keep the original error's status and capped message intact.
+    #[error(transparent)]
+    ContextOverflow(Box<SamplingError>),
+    /// In-band stream failure. `message` is the normalized provider text, so
+    /// overflow detection can see it without an HTTP status.
+    #[error("{message}")]
+    Stream {
+        message: String,
+        error_code: Option<String>,
+        should_retry: Option<bool>,
+    },
     #[error("transport: {message}")]
     Transport { message: String },
     #[error("{message}")]
@@ -88,8 +100,13 @@ impl SamplingError {
 
     pub fn is_context_overflow_hint(&self) -> bool {
         match self {
-            Self::ContextWindowExceeded => true,
+            Self::ContextWindowExceeded | Self::ContextOverflow(_) => true,
             Self::Api {
+                message,
+                error_code,
+                ..
+            }
+            | Self::Stream {
                 message,
                 error_code,
                 ..
@@ -103,7 +120,10 @@ pub(crate) fn is_context_overflow_hint(message: &str, error_code: Option<&str>) 
     let code_matches = error_code.is_some_and(|code| {
         matches!(
             code.to_ascii_lowercase().as_str(),
-            "context_length_exceeded" | "context_window_exceeded" | "prompt_too_long"
+            "context_length_exceeded"
+                | "context_window_exceeded"
+                | "prompt_too_long"
+                | "request_too_large"
         )
     });
     if code_matches {
@@ -112,8 +132,13 @@ pub(crate) fn is_context_overflow_hint(message: &str, error_code: Option<&str>) 
     let message = message.to_ascii_lowercase();
     message.contains("too long for this model")
         || message.contains("prompt is too long")
+        || message.contains("prompt too long")
         || message.contains("maximum prompt length")
         || message.contains("maximum context length")
         || message.contains("context_length_exceeded")
+        || message.contains("exceeds the context window")
+        || message.contains("request_too_large")
+        || message.contains("exceeds the available context size")
+        || message.contains("range of input length should be")
         || (message.contains("current message") && message.contains("exceeds budget"))
 }

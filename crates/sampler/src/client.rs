@@ -1,6 +1,22 @@
+use std::time::Duration;
+
 use protocol::AuthScheme;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{RequestBuilder, Url};
+
+/// Handshake only. Sampling has no total deadline, so a long reasoning stream
+/// is not cancelled while bytes are still arriving.
+const SAMPLING_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Silence between response bytes. A successful read resets the timer.
+const SAMPLING_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(crate) fn sampling_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(SAMPLING_CONNECT_TIMEOUT)
+        .read_timeout(SAMPLING_STREAM_IDLE_TIMEOUT)
+        .build()
+        .expect("reqwest client")
+}
 
 fn parse_http_url(value: &str) -> Result<Url, String> {
     let url = Url::parse(value).map_err(|e| format!("invalid URL: {e}"))?;

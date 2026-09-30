@@ -56,6 +56,33 @@ pub enum Delta {
     },
 }
 
+/// In-band stream failure captured before the terminal `[DONE]` or stop event.
+/// `fatal` policy stops never retry. Payload errors stay retryable until
+/// overflow classification and the already-produced-output guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamFault {
+    pub body: String,
+    pub fatal: bool,
+}
+
+/// Prefer a nested provider `error` object so normalization sees its code and
+/// message. `response.failed` nests that object under `response`.
+pub(crate) fn error_payload_body(data: &serde_json::Value) -> String {
+    match data
+        .get("error")
+        .or_else(|| data.pointer("/response/error"))
+    {
+        Some(value) => value.to_string(),
+        None => data.to_string(),
+    }
+}
+
+pub(crate) fn remember_fault(slot: &mut Option<StreamFault>, body: String, fatal: bool) {
+    if slot.is_none() {
+        *slot = Some(StreamFault { body, fatal });
+    }
+}
+
 pub struct AccumTool {
     pub id: String,
     pub name: String,

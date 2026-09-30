@@ -6,6 +6,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::actor;
 use crate::budget::{estimate_request_token_budget, RequestTokenEstimate};
+use crate::client::sampling_client;
 use crate::config::{
     SamplerConfig, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_COMPLETION_TOKENS,
@@ -196,7 +197,7 @@ impl SamplerHandle {
         }));
         let endpoint = Arc::new(Mutex::new(EndpointUpdate::from_config(&config)));
         let (windows_tx, _) = watch::channel((config.context_window, config.max_completion_tokens));
-        let client = reqwest::Client::new();
+        let client = sampling_client();
         tokio::spawn(actor::run(
             cmd_rx,
             cmd_tx.clone(),

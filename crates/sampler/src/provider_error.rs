@@ -7,6 +7,20 @@ pub(crate) struct NormalizedProviderError {
 }
 
 const MAX_DEPTH: u32 = 4;
+pub(crate) const MAX_PROVIDER_ERROR_BODY_CHARS: usize = 4_000;
+
+/// Cap a non-2xx body before it is stored or shown. The suffix matches the
+/// provider-error truncation used by Pi.
+pub(crate) fn truncate_provider_error_body(text: &str) -> String {
+    let mut chars = text.chars();
+    let truncated: String = chars.by_ref().take(MAX_PROVIDER_ERROR_BODY_CHARS).collect();
+    let omitted = chars.count();
+    if omitted == 0 {
+        truncated
+    } else {
+        format!("{truncated}... [truncated {omitted} chars]")
+    }
+}
 
 /// Extract a canonical code/message from provider error bodies, handling
 /// nested `error` objects and gateways that wrap the upstream JSON error
@@ -123,5 +137,24 @@ mod tests {
         let norm = normalize_provider_error(r#""something broke""#);
         assert_eq!(norm.code, None);
         assert_eq!(norm.message.as_deref(), Some("something broke"));
+    }
+
+    #[test]
+    fn error_body_truncation_keeps_four_thousand_chars_and_char_boundaries() {
+        assert_eq!(truncate_provider_error_body("short"), "short");
+        let body = "a".repeat(MAX_PROVIDER_ERROR_BODY_CHARS + 25);
+        let truncated = truncate_provider_error_body(&body);
+        assert!(truncated.starts_with(&"a".repeat(MAX_PROVIDER_ERROR_BODY_CHARS)));
+        assert!(truncated.ends_with("... [truncated 25 chars]"));
+        assert!(!truncated.contains(&"a".repeat(MAX_PROVIDER_ERROR_BODY_CHARS + 1)));
+
+        let mut wide = "b".repeat(MAX_PROVIDER_ERROR_BODY_CHARS - 1);
+        wide.push('你');
+        wide.push_str("TAIL");
+        let truncated = truncate_provider_error_body(&wide);
+        assert!(truncated.starts_with(&"b".repeat(MAX_PROVIDER_ERROR_BODY_CHARS - 1)));
+        assert!(truncated.contains('你'));
+        assert!(truncated.contains("[truncated 4 chars]"));
+        assert!(!truncated.contains("TAIL"));
     }
 }
