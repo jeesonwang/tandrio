@@ -22,8 +22,7 @@ use ratatui::text::Line;
 
 use super::modal_list::{ModalListState, VisibleRow};
 use super::modal_window::{
-    modal_list_row_line_with, ModalListBadge, ModalListRightAlign, ModalListRowKind,
-    ModalWindowState,
+    modal_list_row_line_with, ModalListRowKind, ModalListRowStyle, ModalWindowState,
 };
 use crate::settings_menu::SettingsSnapshot;
 use crate::tui::clipboard::CopyKind;
@@ -43,7 +42,7 @@ pub(crate) use rewind::RewindState;
 pub(crate) use skills::SkillsState;
 pub(crate) use status::StatusState;
 
-pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Enter results", "Esc clear", "↓ results"];
+pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Esc clear", "↓ results"];
 
 #[derive(Clone, Copy)]
 pub(crate) struct OverlayCtx<'a> {
@@ -763,9 +762,7 @@ pub(crate) fn paint_modal_header(
         width,
         selected,
         ModalListRowKind::Header { collapsed },
-        ModalListRightAlign::Trailing,
-        None,
-        false,
+        ModalListRowStyle::default(),
         query,
     )
 }
@@ -776,9 +773,7 @@ pub(crate) fn paint_modal_leaf(
     selected: bool,
     width: usize,
     collapsed: Option<bool>,
-    align: ModalListRightAlign,
-    badge: Option<ModalListBadge>,
-    dim_label: bool,
+    style: ModalListRowStyle,
     query: &str,
 ) -> Line<'static> {
     modal_list_row_line_with(
@@ -787,9 +782,7 @@ pub(crate) fn paint_modal_leaf(
         width,
         selected,
         ModalListRowKind::Leaf { collapsed },
-        align,
-        badge,
-        dim_label,
+        style,
         query,
     )
 }

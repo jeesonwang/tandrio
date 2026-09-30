@@ -23,7 +23,7 @@ use crate::tui::modal_list::{
 };
 use crate::tui::modal_window::{
     modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
-    resume_expanded_detail_lines, ModalListRightAlign, ModalSizing, ModalWindowConfig,
+    resume_expanded_detail_lines, ModalListRowStyle, ModalSizing, ModalWindowConfig,
     ModalWindowState,
 };
 use crate::tui::DIM;
@@ -363,11 +363,9 @@ pub(crate) fn handle_key(
             if pending {
                 disarm_delete(state);
                 None
-            } else if let Some(changed) = dismiss_search(modal_list) {
-                query_changed = changed;
-                None
             } else {
-                return None;
+                query_changed = dismiss_search(modal_list)?;
+                None
             }
         }
         KeyCode::Enter if pending => None,
@@ -570,6 +568,23 @@ pub(crate) fn refresh(
     }
 }
 
+fn detail_scroll_max(
+    state: &ResumeState,
+    list: &ModalListState,
+    area: Rect,
+    cwd: &Path,
+    home: Option<&Path>,
+    now: SystemTime,
+) -> usize {
+    if list.search_active {
+        return 0;
+    }
+    let content = resume_visible_content(state, list, area, cwd, home, now);
+    let total = content.details.len();
+    let view = area.height as usize;
+    total.saturating_sub(view.saturating_sub(1))
+}
+
 pub(crate) fn scroll_details(
     state: &ResumeState,
     modal_list: &mut ModalListState,
@@ -580,7 +595,7 @@ pub(crate) fn scroll_details(
         return false;
     }
     let area = list_area(ctx.width, ctx.height, state, modal_list.search_active);
-    let content = resume_visible_content(
+    let max = detail_scroll_max(
         state,
         modal_list,
         area,
@@ -588,13 +603,16 @@ pub(crate) fn scroll_details(
         dirs::home_dir().as_deref(),
         SystemTime::now(),
     );
-    let total = content.details.len();
-    let view = area.height as usize;
-    let max = total.saturating_sub(view.saturating_sub(1));
     let old = modal_list.detail_scroll.min(max);
     let next = (old as i64 + delta as i64).clamp(0, max as i64) as usize;
     modal_list.detail_scroll = next;
     max > 0
+}
+
+pub(crate) struct ResumeRenderContext<'a> {
+    pub cwd: &'a Path,
+    pub home: Option<&'a Path>,
+    pub now: SystemTime,
 }
 
 pub(crate) fn render(
@@ -603,23 +621,33 @@ pub(crate) fn render(
     list: &mut ModalListState,
     hits: &mut Vec<(usize, Rect, Option<String>)>,
     state: &ResumeState,
-    cwd: &Path,
-    home: Option<&Path>,
-    now: SystemTime,
+    context: ResumeRenderContext<'_>,
 ) {
-    let (title, shortcuts) = if state.pending_delete {
+    let ResumeRenderContext { cwd, home, now } = context;
+    let prep = prepare_resume_modal(state);
+    let groups = resume_modal_groups(&prep);
+    let rows = visible_rows_ex(&groups, list, false);
+    sync_selection(list, &rows);
+    let area = frame.area();
+    let (title, all_shortcuts) = if state.pending_delete {
         ("Delete this session?", RESUME_DELETE_SHORTCUTS)
     } else if list.search_active {
         ("Resume session", SEARCH_MODAL_SHORTCUTS)
     } else {
         ("Resume session", RESUME_MODAL_SHORTCUTS)
     };
+    let details_area = list_area(area.width, area.height, state, list.search_active);
+    let details_scrollable = detail_scroll_max(state, list, details_area, cwd, home, now) > 0;
+    let shortcuts: Vec<_> = all_shortcuts
+        .iter()
+        .copied()
+        .filter(|label| *label != "PgUp/PgDn details" || details_scrollable)
+        .collect();
     let cfg = ModalWindowConfig {
         title,
-        shortcuts,
-        sizing: ModalSizing::full(),
+        shortcuts: &shortcuts,
+        sizing: ModalSizing::full().reserve_shortcuts(area, all_shortcuts),
     };
-    let area = frame.area();
     let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };
@@ -674,9 +702,7 @@ pub(crate) fn render(
                     selected,
                     inner_w,
                     expanded.then_some(false),
-                    ModalListRightAlign::Trailing,
-                    None,
-                    false,
+                    ModalListRowStyle::default(),
                     &list.query,
                 )
             }

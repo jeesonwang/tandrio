@@ -104,9 +104,7 @@ pub(crate) fn move_selection(state: &mut RewindState, delta: i32) {
 fn activate(state: &mut RewindState) -> Option<InputEvent> {
     match state {
         RewindState::Picker { points, selected } => {
-            let Some(pick) = points.get(*selected) else {
-                return None;
-            };
+            let pick = points.get(*selected)?;
             let target = pick.prompt_index;
             let preview = pick.preview.clone();
             *state = RewindState::confirm(target, preview);

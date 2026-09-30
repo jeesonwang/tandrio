@@ -108,10 +108,7 @@ pub fn scripted_handle_with_limits(
         runtime,
         windows_tx,
         scripts,
-        submits,
-        active_requests,
-        requests,
-        reject_endpoint_updates,
+        probe.clone(),
     ));
     (handle, probe)
 }
@@ -123,11 +120,15 @@ async fn scripted_actor(
     runtime: Arc<Mutex<SamplerRuntimeConfig>>,
     windows_tx: tokio::sync::watch::Sender<(u64, u32)>,
     scripts: Vec<ScriptedResponse>,
-    submits: Arc<AtomicU32>,
-    active_requests: Arc<AtomicU32>,
-    requests: Arc<Mutex<Vec<ConversationRequest>>>,
-    reject_endpoint_updates: Arc<AtomicBool>,
+    probe: ScriptedProbe,
 ) {
+    let ScriptedProbe {
+        submits,
+        active_requests,
+        requests,
+        reject_endpoint_updates,
+        ..
+    } = probe;
     let mut scripts: VecDeque<ScriptedResponse> = scripts.into();
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
     let mut pending_cancels: HashSet<String> = HashSet::new();

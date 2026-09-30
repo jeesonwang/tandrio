@@ -528,9 +528,11 @@ impl TuiView {
                             modal_list,
                             modal_row_hits,
                             state,
-                            &resume_cwd,
-                            resume_home.as_deref(),
-                            resume_now,
+                            resume_overlay::ResumeRenderContext {
+                                cwd: &resume_cwd,
+                                home: resume_home.as_deref(),
+                                now: resume_now,
+                            },
                         );
                     }
                 }

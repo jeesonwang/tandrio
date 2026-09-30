@@ -21,7 +21,7 @@ use crate::tui::modal_list::{
 };
 use crate::tui::modal_window::{
     modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
-    ModalListRightAlign, ModalSizing, ModalWindowConfig, ModalWindowState,
+    ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::tui::DIM;
 use crate::ui::{InputEvent, McpsOverlayRow};
@@ -382,12 +382,8 @@ pub(crate) fn handle_key(
             None
         }
         KeyCode::Esc => {
-            if let Some(changed) = dismiss_search(modal_list) {
-                query_changed = changed;
-                None
-            } else {
-                return None;
-            }
+            query_changed = dismiss_search(modal_list)?;
+            None
         }
         KeyCode::Char(ch) => {
             push_query_char(modal_list, ch);
@@ -475,6 +471,25 @@ pub(crate) fn refresh(
     ensure_mcps_visible(modal_list, &new_rows, overlay, list_view_rows);
 }
 
+fn detail_scroll_max(
+    state: &McpsState,
+    modal_list: &ModalListState,
+    width: u16,
+    height: u16,
+) -> usize {
+    if modal_list.search_active {
+        return 0;
+    }
+    let prep = prepare_mcps_modal(state);
+    let groups = mcps_modal_groups(&prep);
+    let rows = visible_rows(&groups, modal_list);
+    let total = selected_row(&rows, modal_list)
+        .map(|r| mcp_row_visual_height(r, state).saturating_sub(1))
+        .unwrap_or(0);
+    let view = list_view_rows(width, height, modal_list.search_active);
+    total.saturating_sub(view.saturating_sub(1))
+}
+
 pub(crate) fn scroll_details(
     state: &McpsState,
     modal_list: &mut ModalListState,
@@ -484,14 +499,7 @@ pub(crate) fn scroll_details(
     if modal_list.search_active {
         return false;
     }
-    let prep = prepare_mcps_modal(state);
-    let groups = mcps_modal_groups(&prep);
-    let rows = visible_rows(&groups, modal_list);
-    let total = selected_row(&rows, modal_list)
-        .map(|r| mcp_row_visual_height(r, state).saturating_sub(1))
-        .unwrap_or(0);
-    let view = list_view_rows(ctx.width, ctx.height, modal_list.search_active);
-    let max = total.saturating_sub(view.saturating_sub(1));
+    let max = detail_scroll_max(state, modal_list, ctx.width, ctx.height);
     let old = modal_list.detail_scroll.min(max);
     let next = (old as i64 + delta as i64).clamp(0, max as i64) as usize;
     modal_list.detail_scroll = next;
@@ -505,16 +513,27 @@ pub(crate) fn render(
     hits: &mut Vec<(usize, Rect, Option<String>)>,
     overlay: &McpsState,
 ) {
+    let prep = prepare_mcps_modal(overlay);
+    let groups = mcps_modal_groups(&prep);
+    let rows = visible_rows(&groups, list);
+    sync_selection(list, &rows);
+    let area = frame.area();
+    let all_shortcuts = if list.search_active {
+        SEARCH_MODAL_SHORTCUTS
+    } else {
+        MCPS_MODAL_SHORTCUTS
+    };
+    let details_scrollable = detail_scroll_max(overlay, list, area.width, area.height) > 0;
+    let shortcuts: Vec<_> = all_shortcuts
+        .iter()
+        .copied()
+        .filter(|label| *label != "PgUp/PgDn details" || details_scrollable)
+        .collect();
     let cfg = ModalWindowConfig {
         title: "MCP servers",
-        shortcuts: if list.search_active {
-            SEARCH_MODAL_SHORTCUTS
-        } else {
-            MCPS_MODAL_SHORTCUTS
-        },
-        sizing: ModalSizing::large(),
+        shortcuts: &shortcuts,
+        sizing: ModalSizing::large().reserve_shortcuts(area, all_shortcuts),
     };
-    let area = frame.area();
     let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };
@@ -550,10 +569,6 @@ pub(crate) fn render(
         }
         return;
     }
-    let prep = prepare_mcps_modal(overlay);
-    let groups = mcps_modal_groups(&prep);
-    let rows = visible_rows(&groups, list);
-    sync_selection(list, &rows);
     let view_rows = list_area.height as usize;
     ensure_mcps_visible(list, &rows, overlay, view_rows);
     let detail_max = selected_row(&rows, list)
@@ -608,9 +623,7 @@ pub(crate) fn render(
                         selected,
                         inner_w,
                         Some(!overlay.expanded.contains(item_id)),
-                        ModalListRightAlign::Trailing,
-                        None,
-                        false,
+                        ModalListRowStyle::default(),
                         &list.query,
                     )
                 })
@@ -621,9 +634,7 @@ pub(crate) fn render(
                         selected,
                         inner_w,
                         None,
-                        ModalListRightAlign::Trailing,
-                        None,
-                        false,
+                        ModalListRowStyle::default(),
                         &list.query,
                     )
                 }),

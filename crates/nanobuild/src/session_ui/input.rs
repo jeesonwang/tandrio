@@ -12,6 +12,7 @@ use shell::SessionCommand;
 use super::commands::apply_setting_cycle;
 use super::overlay_build::{
     ephemeral_info, start_mcp_reconnect, start_skills_reload, toggle_skill_enabled,
+    SkillToggleContext,
 };
 use super::restore::RestoreCapture;
 use super::runtime::{AfterCancel, SessionRuntime};
@@ -233,16 +234,18 @@ impl SessionRuntime {
             }
             InputEvent::SkillsToggle { name } => {
                 toggle_skill_enabled(
-                    &self.handle,
-                    &self.queue,
-                    &self.compact_rx,
-                    &self.rewind_rx,
-                    &self.skills_rx,
-                    &mut self.skill_toggle_rx,
-                    &mut self.skills_cache,
-                    self.config_path.as_deref(),
-                    self.skill_user_dir.as_deref(),
-                    self.skill_home.as_deref(),
+                    SkillToggleContext {
+                        handle: &self.handle,
+                        queue: &self.queue,
+                        compact_rx: &self.compact_rx,
+                        rewind_rx: &self.rewind_rx,
+                        skills_rx: &self.skills_rx,
+                        skill_toggle_rx: &mut self.skill_toggle_rx,
+                        skills_cache: &mut self.skills_cache,
+                        config_path: self.config_path.as_deref(),
+                        user_dir: self.skill_user_dir.as_deref(),
+                        skill_home: self.skill_home.as_deref(),
+                    },
                     view,
                     name,
                 );

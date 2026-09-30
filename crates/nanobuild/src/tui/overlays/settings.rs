@@ -19,7 +19,7 @@ use crate::tui::modal_list::{
 };
 use crate::tui::modal_window::{
     modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
-    ModalListRightAlign, ModalSizing, ModalWindowConfig, ModalWindowState,
+    ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
 use crate::tui::wrap::wrap_display;
 use crate::tui::{permission_label, DIM};
@@ -292,9 +292,7 @@ fn paint_settings_row(
                     selected,
                     width,
                     None,
-                    ModalListRightAlign::Trailing,
-                    None,
-                    false,
+                    ModalListRowStyle::default(),
                     query,
                 );
             };
@@ -305,9 +303,7 @@ fn paint_settings_row(
                 selected,
                 width,
                 Some(!expanded),
-                ModalListRightAlign::Trailing,
-                None,
-                false,
+                ModalListRowStyle::default(),
                 query,
             )
         }
@@ -465,11 +461,7 @@ pub(crate) fn handle_key_at(
             query_changed = true;
         }
         KeyCode::Esc => {
-            if let Some(changed) = dismiss_search(modal_list) {
-                query_changed = changed;
-            } else {
-                return None;
-            }
+            query_changed = dismiss_search(modal_list)?;
         }
         KeyCode::Char(ch) => {
             push_query_char(modal_list, ch);

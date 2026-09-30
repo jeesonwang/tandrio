@@ -45,7 +45,7 @@ fn question_help_hint_tracks_the_actual_empty_input_shortcut() {
         assert!(!buffer_row(&v, footer_row(&v)).contains("? Help"));
         assert_no_actions(&v, &["? Help"]);
         if !draft.trim().is_empty() {
-            assert_eq!(action_text(&v, 80), "↵ Send");
+            assert_eq!(action_text(&v, 80), "");
         }
         assert!(v.handle_crossterm(key('?')).is_none());
         assert_eq!(v.input.buffer(), format!("{draft}?"));
@@ -69,7 +69,7 @@ fn parked_continuations_and_images_do_not_advertise_question_help() {
         .input
         .insert_image(protocol::ImageRef::path("fixture.png")));
     assert_no_actions(&v, &["? Help"]);
-    assert!(action_text(&v, 80).contains("↵ Send"));
+    assert_eq!(action_text(&v, 80), "");
     assert!(v.handle_crossterm(key('?')).is_none());
 }
 
@@ -186,7 +186,7 @@ fn pending_mentions_keep_tab_completion_but_hide_blocked_enter() {
     v.draw().unwrap();
     assert!(v.mention_card_open());
     assert_no_actions(&v, &["Enter"]);
-    assert!(action_text(&v, 80).contains("Tab/→ insert"));
+    assert_no_actions(&v, &["Tab", "→ insert"]);
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert_eq!(v.input.buffer(), "@src");
     assert!(v.handle_crossterm(key_code(KeyCode::Tab)).is_none());
@@ -214,7 +214,7 @@ fn pending_slash_commands_keep_completion_but_hide_submission() {
     v.draw().unwrap();
     assert!(v.slash_card_open());
     assert_no_actions(&v, &["Enter", "submit", "Steer"]);
-    assert!(action_text(&v, 80).contains("Tab complete"));
+    assert_eq!(action_text(&v, 80), "");
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert_eq!(v.input.buffer(), "/hel");
     v.handle_crossterm(key_code(KeyCode::Tab));
@@ -320,7 +320,7 @@ fn empty_picker_and_copy_lists_do_not_advertise_actions() {
 }
 
 #[test]
-fn selecting_the_current_model_advertises_close_instead_of_apply() {
+fn model_and_effort_hints_only_advertise_select_and_close() {
     let mut v = TuiView::headless_for_test(80, 24);
     let sample = sample_model_overlay();
     v.overlays.model = Some(ModelState {
@@ -328,10 +328,35 @@ fn selecting_the_current_model_advertises_close_instead_of_apply() {
         entries: sample.entries,
         selected: 0,
     });
-    assert_no_actions(&v, &["apply"]);
-    assert!(action_text(&v, 80).contains("Enter close"));
+    assert_eq!(action_text(&v, 80), "Enter select · Esc close");
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
     assert!(v.overlays.model.is_none());
+
+    v.overlays.effort = Some(EffortState {
+        current: "medium".into(),
+        levels: vec!["medium".into(), "high".into()],
+        selected: 1,
+    });
+    assert_eq!(action_text(&v, 80), "Enter select · Esc close");
+    v.overlays.effort.as_mut().unwrap().selected = 0;
+    assert_eq!(action_text(&v, 80), "Enter select · Esc close");
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    assert!(v.overlays.effort.is_none());
+}
+
+#[test]
+fn rename_hides_save_hint_but_still_submits_the_name() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlays.rename = Some(RenameState {
+        buffer: "renamed session".into(),
+        cursor: 15,
+    });
+    assert_no_actions(&v, &["Enter", "save"]);
+    assert_eq!(action_text(&v, 80), "Esc cancel");
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Enter)),
+        Some(InputEvent::Line(line)) if line == "/rename renamed session"
+    ));
 }
 
 #[test]
@@ -385,7 +410,7 @@ fn group_member_left_hint_describes_collapsing_the_group() {
     action_shows(&v, "Enter expand · Tab to input");
     v.selection = Some(header);
     assert!(v.activity_state.expanded(first));
-    assert_no_actions(&v, &["Enter expand"]);
+    assert_no_actions(&v, &["Enter expand", "enter group"]);
     action_shows(&v, "Enter fold · Tab to input");
     v.selection = Some(member);
 

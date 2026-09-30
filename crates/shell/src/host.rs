@@ -157,6 +157,7 @@ struct SessionBoot {
     live_route: Option<Arc<Mutex<RouteSnapshot>>>,
     sampling_blocked: bool,
     notices: Vec<String>,
+    max_turns: Option<u32>,
 }
 
 fn finish_session(
@@ -166,7 +167,6 @@ fn finish_session(
     chat: ChatStateHandle,
     permission: Arc<dyn PermissionHandle>,
     wiring: SessionWiring,
-    max_turns: Option<u32>,
     boot: SessionBoot,
 ) -> SessionHandle {
     match built.agent.definition.permission_mode {
@@ -214,7 +214,7 @@ fn finish_session(
         provider_scope: boot.state.provider_scope,
         policy: wiring.policy,
         events: event_tx,
-        max_turns,
+        max_turns: boot.max_turns,
         rewind,
         compact: CompactPolicy::new(),
         extensions,
@@ -267,8 +267,9 @@ impl AgentHost {
     ) -> Result<SessionHandle, HostError> {
         let auto_compact = sampler.auto_compact_threshold_percent;
         let sampler = match &wiring.active_route {
-            Some(active) => sampler_config_from_route(active, auto_compact)
-                .map_err(|err| HostError::Resume(err))?,
+            Some(active) => {
+                sampler_config_from_route(active, auto_compact).map_err(HostError::Resume)?
+            }
             None => sampler,
         };
         wiring.provider_scope = sampler.provider_scope.clone();
@@ -302,7 +303,7 @@ impl AgentHost {
             write_new_session_route(&chat, &wiring).await?;
         }
         let sampler = SamplerHandle::spawn(sampler);
-        let mut boot = session_boot(&sampler, &wiring);
+        let mut boot = session_boot(&sampler, &wiring, max_turns);
         if resuming {
             let items = chat.items().await?;
             let recorded = last_route(&items);
@@ -328,7 +329,7 @@ impl AgentHost {
             }
         }
         Ok(finish_session(
-            cwd, built, sampler, chat, permission, wiring, max_turns, boot,
+            cwd, built, sampler, chat, permission, wiring, boot,
         ))
     }
 
@@ -355,14 +356,16 @@ impl AgentHost {
         max_turns: Option<u32>,
     ) -> SessionHandle {
         let built = build_agent_and_bridge(cwd.clone(), definition);
-        let boot = session_boot(&sampler, &wiring);
-        finish_session(
-            cwd, built, sampler, chat, permission, wiring, max_turns, boot,
-        )
+        let boot = session_boot(&sampler, &wiring, max_turns);
+        finish_session(cwd, built, sampler, chat, permission, wiring, boot)
     }
 }
 
-fn session_boot(sampler: &SamplerHandle, wiring: &SessionWiring) -> SessionBoot {
+fn session_boot(
+    sampler: &SamplerHandle,
+    wiring: &SessionWiring,
+    max_turns: Option<u32>,
+) -> SessionBoot {
     let state = match &wiring.active_route {
         Some(route) => memory_from_parts(
             route.route_name.clone(),
@@ -389,6 +392,7 @@ fn session_boot(sampler: &SamplerHandle, wiring: &SessionWiring) -> SessionBoot 
         live_route: wiring.live_route.clone(),
         sampling_blocked: false,
         notices: Vec::new(),
+        max_turns,
     }
 }
 

@@ -63,7 +63,8 @@ pub(crate) use overlay_build::{
     model_overlay_from, open_mcps_overlay, open_session_picker, open_skills_overlay,
     preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay, reload_model_catalog,
     rename_overlay_from, resume_picker_entries, skills_overlay_items, status_overlay_from,
-    toggle_skill_enabled, try_invoke_skill, unknown_skill_parts,
+    toggle_skill_enabled, try_invoke_skill, unknown_skill_parts, SkillReloadContext,
+    SkillToggleContext,
 };
 #[allow(unused_imports)]
 pub use overlay_build::{rewind_picks_from_items, rewind_preview};
@@ -752,7 +753,7 @@ mod tests {
         let ready = sample_skill();
         open_skills_overlay(
             &mut view,
-            &[ready.clone()],
+            std::slice::from_ref(&ready),
             &[],
             Path::new("/repo"),
             None,
@@ -786,12 +787,14 @@ mod tests {
         let skills = vec![sample_skill()];
         finish_skills_reload(
             &mut view,
-            &skills,
-            &[],
-            Path::new("/repo"),
-            None,
-            None,
-            None,
+            SkillReloadContext {
+                skills: &skills,
+                diagnostics: &[],
+                cwd: Path::new("/repo"),
+                home: None,
+                user_dir: None,
+                skill_home: None,
+            },
             Ok(()),
         );
         assert!(
@@ -822,12 +825,14 @@ mod tests {
 
         finish_skills_reload(
             &mut view,
-            &skills,
-            &[],
-            Path::new("/repo"),
-            None,
-            None,
-            None,
+            SkillReloadContext {
+                skills: &skills,
+                diagnostics: &[],
+                cwd: Path::new("/repo"),
+                home: None,
+                user_dir: None,
+                skill_home: None,
+            },
             Ok(()),
         );
         assert!(
@@ -852,12 +857,14 @@ mod tests {
         );
         finish_skills_reload(
             &mut view,
-            &skills,
-            &[],
-            Path::new("/repo"),
-            None,
-            None,
-            None,
+            SkillReloadContext {
+                skills: &skills,
+                diagnostics: &[],
+                cwd: Path::new("/repo"),
+                home: None,
+                user_dir: None,
+                skill_home: None,
+            },
             Ok(()),
         );
         assert!(view.overlay_open(crate::ui::OverlayKind::Skills));
@@ -888,16 +895,18 @@ mod tests {
         let config_path = dir.path().join("config.toml");
 
         toggle_skill_enabled(
-            &handle,
-            &queue,
-            &compact_rx,
-            &rewind_rx,
-            &skills_rx,
-            &mut skill_toggle_rx,
-            &mut skills,
-            Some(config_path.as_path()),
-            None,
-            None,
+            SkillToggleContext {
+                handle: &handle,
+                queue: &queue,
+                compact_rx: &compact_rx,
+                rewind_rx: &rewind_rx,
+                skills_rx: &skills_rx,
+                skill_toggle_rx: &mut skill_toggle_rx,
+                skills_cache: &mut skills,
+                config_path: Some(config_path.as_path()),
+                user_dir: None,
+                skill_home: None,
+            },
             &mut view,
             "review".into(),
         );
@@ -956,16 +965,18 @@ mod tests {
         let config_path = dir.path().join("config.toml");
 
         toggle_skill_enabled(
-            &handle,
-            &queue,
-            &compact_rx,
-            &rewind_rx,
-            &skills_rx,
-            &mut skill_toggle_rx,
-            &mut skills,
-            Some(config_path.as_path()),
-            None,
-            None,
+            SkillToggleContext {
+                handle: &handle,
+                queue: &queue,
+                compact_rx: &compact_rx,
+                rewind_rx: &rewind_rx,
+                skills_rx: &skills_rx,
+                skill_toggle_rx: &mut skill_toggle_rx,
+                skills_cache: &mut skills,
+                config_path: Some(config_path.as_path()),
+                user_dir: None,
+                skill_home: None,
+            },
             &mut view,
             "review".into(),
         );

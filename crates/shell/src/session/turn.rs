@@ -27,8 +27,8 @@ use super::stationarity::{
 };
 use super::tool_calls::{execute_tool_calls, ToolBatch};
 use super::{
-    RewindState, SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnKey,
-    TurnOutcome, TurnPreparation, TurnRequest,
+    SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnKey, TurnOutcome,
+    TurnPreparation, TurnRequest,
 };
 
 pub(crate) struct TurnFinished {
@@ -997,9 +997,9 @@ pub(crate) fn spawn_turn_supervisor(
     cancel: CancellationToken,
     finished_tx: mpsc::UnboundedSender<TurnFinished>,
     ctx: TurnCtx,
-    rewind: Arc<RewindState>,
     start: oneshot::Receiver<()>,
 ) -> (JoinHandle<()>, AbortHandle) {
+    let rewind = ctx.rewind.clone();
     let worker_prompt_id = prompt_id.clone();
     let worker = tokio::spawn(async move {
         if start.await.is_err() || cancel.is_cancelled() {
@@ -1838,7 +1838,7 @@ mod tests {
         assert_eq!(requests.len(), 2);
         let second_users = user_contents(&requests[1].items);
         assert!(
-            second_users.iter().any(|content| *content == "@src/a.rs"),
+            second_users.contains(&"@src/a.rs"),
             "history user must keep original @path: {second_users:?}"
         );
         assert!(

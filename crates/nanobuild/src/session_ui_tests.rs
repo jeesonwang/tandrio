@@ -225,7 +225,7 @@ impl SessionView for RecordingView {
             .lock()
             .expect("input_text")
             .as_ref()
-            .map_or(true, |text| text.is_empty())
+            .is_none_or(|text| text.is_empty())
     }
     fn clear_input(&mut self) {
         *self.input_text.lock().expect("input_text") = Some(String::new());
@@ -7321,7 +7321,7 @@ fn settings_write_failure_keeps_follow_up() {
     let kinds = view.toast_kinds.lock().expect("kinds");
     let texts = view.toasts.lock().expect("toasts");
     assert!(texts.iter().any(|text| text.starts_with("config.toml:")));
-    assert!(kinds.iter().any(|kind| *kind == ToastKind::Danger));
+    assert!(kinds.contains(&ToastKind::Danger));
 }
 
 #[test]

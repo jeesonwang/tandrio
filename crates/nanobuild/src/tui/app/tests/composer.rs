@@ -1061,21 +1061,17 @@ fn focused_click_composer_unfocuses() {
 }
 
 #[test]
-fn slash_footer_says_enter_submits() {
+fn slash_completion_has_no_action_hints() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_model("grok-4");
     v.handle_crossterm(key('/'));
     let _ = v.draw();
-    assert!(
-        buffer_has(&v, "Enter submit"),
-        "slash Enter submits the command\n{}",
-        v.test_backend()
-    );
-    assert!(
-        !buffer_has(&v, "insert"),
-        "slash footer must not say insert\n{}",
-        v.test_backend()
-    );
+    assert!(v.slash_card_open());
+    assert!(buffer_row(&v, footer_row(&v)).trim().is_empty());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Enter)),
+        Some(InputEvent::Line(line)) if line == "/help"
+    ));
 }
 
 #[test]
@@ -1087,13 +1083,14 @@ fn mention_footer_says_enter_inserts() {
     let _ = v.draw();
     assert!(v.mention_card_open(), "fixture must open the mention card");
     assert!(
-        buffer_has(&v, "insert"),
-        "mention Enter/Tab/→ insert a file\n{}",
+        buffer_has(&v, "Enter insert"),
+        "mention footer explains Enter insertion\n{}",
         v.test_backend()
     );
     assert!(
-        buffer_has(&v, "→"),
-        "mention footer must advertise Right/→\n{}",
+        !buffer_row(&v, footer_row(&v)).contains("→")
+            && !buffer_row(&v, footer_row(&v)).contains("Tab"),
+        "mention footer must not repeat equivalent insertion keys\n{}",
         v.test_backend()
     );
     assert!(

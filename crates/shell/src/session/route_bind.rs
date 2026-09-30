@@ -100,9 +100,7 @@ pub fn clamp_retained_thinking(
     if !reasoning {
         return None;
     }
-    let Some(current) = current else {
-        return None;
-    };
+    let current = current?;
     let available: Vec<ThinkingLevel> = map.keys().copied().collect();
     clamp_thinking_level(current, &available)
 }

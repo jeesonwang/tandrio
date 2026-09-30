@@ -22,6 +22,7 @@ use super::commands::send_prompt;
 use super::overlay_build::{
     current_only_catalog, ephemeral_info, finish_skills_reload, mcp_tools_map, model_notice,
     notify_user, refresh_mcps_overlay, refresh_skills_overlay, show_rewind_report,
+    SkillReloadContext,
 };
 use super::runtime::{
     publish_model_footer, AfterCancel, RouteMemory, SessionRuntime, StatusSnapshot,
@@ -401,9 +402,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
             },
             restored = async {
-                let Some(wait) = rt.cancel_wait.as_mut() else {
-                    return None;
-                };
+                let wait = rt.cancel_wait.as_mut()?;
                 let rx = &mut wait.rx;
                 rx.await.ok()
             }, if rt.cancel_wait.is_some() => {
@@ -496,12 +495,14 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 };
                 finish_skills_reload(
                     view,
-                    &rt.skills_cache,
-                    &rt.handle.skills_diagnostics(),
-                    &rt.handle.cwd(),
-                    dirs::home_dir().as_deref(),
-                    rt.skill_user_dir.as_deref(),
-                    rt.skill_home.as_deref(),
+                    SkillReloadContext {
+                        skills: &rt.skills_cache,
+                        diagnostics: &rt.handle.skills_diagnostics(),
+                        cwd: &rt.handle.cwd(),
+                        home: dirs::home_dir().as_deref(),
+                        user_dir: rt.skill_user_dir.as_deref(),
+                        skill_home: rt.skill_home.as_deref(),
+                    },
                     result,
                 );
             },

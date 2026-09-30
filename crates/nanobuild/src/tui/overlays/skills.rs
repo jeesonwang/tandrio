@@ -24,7 +24,8 @@ use crate::tui::modal_list::{
 };
 use crate::tui::modal_window::{
     modal_regions, modal_search_stack, paint_search_bar, paint_search_divider, render_modal_window,
-    ModalListBadge, ModalListRightAlign, ModalSizing, ModalWindowConfig, ModalWindowState,
+    ModalListBadge, ModalListRightAlign, ModalListRowStyle, ModalSizing, ModalWindowConfig,
+    ModalWindowState,
 };
 use crate::tui::wrap::wrap_display;
 use crate::tui::{ACCENT_ERROR, DIM};
@@ -412,9 +413,11 @@ fn paint_skill_line(
                         selected,
                         inner_w,
                         expanded.then_some(false),
-                        ModalListRightAlign::FollowTitle,
-                        badge,
-                        dim_label,
+                        ModalListRowStyle {
+                            align: ModalListRightAlign::FollowTitle,
+                            badge,
+                            dim_label,
+                        },
                         &list.query,
                     )
                 }
@@ -427,9 +430,10 @@ fn paint_skill_line(
                         selected,
                         inner_w,
                         expanded.then_some(false),
-                        ModalListRightAlign::FollowTitle,
-                        None,
-                        false,
+                        ModalListRowStyle {
+                            align: ModalListRightAlign::FollowTitle,
+                            ..ModalListRowStyle::default()
+                        },
                         &list.query,
                     )
                 }
@@ -441,9 +445,7 @@ fn paint_skill_line(
                     selected,
                     inner_w,
                     None,
-                    ModalListRightAlign::Trailing,
-                    None,
-                    false,
+                    ModalListRowStyle::default(),
                     &list.query,
                 )
             }),
@@ -598,12 +600,8 @@ pub(crate) fn handle_key(
             None
         }
         KeyCode::Esc => {
-            if let Some(changed) = dismiss_search(modal_list) {
-                query_changed = changed;
-                None
-            } else {
-                return None;
-            }
+            query_changed = dismiss_search(modal_list)?;
+            None
         }
         KeyCode::Char(ch) => {
             push_query_char(modal_list, ch);

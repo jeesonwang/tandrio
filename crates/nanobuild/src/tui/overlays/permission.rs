@@ -436,9 +436,9 @@ pub(crate) fn clear_state(view: &mut TuiView) {
     view.last_permission_click = None;
 }
 
-pub(crate) fn selection_highlights(
-    view: &TuiView,
-) -> Option<(Rect, Vec<(usize, std::ops::Range<usize>)>)> {
+type RowCellRanges = Vec<(usize, std::ops::Range<usize>)>;
+
+pub(crate) fn selection_highlights(view: &TuiView) -> Option<(Rect, RowCellRanges)> {
     let state = view
         .permission_text_selection
         .as_ref()

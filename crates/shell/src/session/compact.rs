@@ -106,8 +106,10 @@ pub async fn compact_chat(
         ctx,
         cancel,
         focus,
-        items,
-        before_tokens,
+        CompactHistory {
+            items,
+            before_tokens,
+        },
         tools,
         extension_context,
         images_omitted_emitted,
@@ -243,16 +245,24 @@ fn compact_summarizer_request(
     request
 }
 
+struct CompactHistory {
+    items: Vec<ConversationItem>,
+    before_tokens: u64,
+}
+
 async fn compact_full_replace(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
     focus: Option<&str>,
-    items: Vec<ConversationItem>,
-    before_tokens: u64,
+    history: CompactHistory,
     tools: &tools::ToolSnapshot,
     extension_context: &str,
     images_omitted_emitted: &AtomicBool,
 ) -> Result<CompactOutcome, ChatError> {
+    let CompactHistory {
+        items,
+        before_tokens,
+    } = history;
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
     }
@@ -850,7 +860,7 @@ fn truncation_max_bytes(original: &str, truncated: &str) -> Option<usize> {
         .parse::<usize>()
         .ok()?;
     let end = original.len().checked_sub(dropped)?;
-    if !original.is_char_boundary(end) || &truncated[..marker_at] != &original[..end] {
+    if !original.is_char_boundary(end) || truncated[..marker_at] != original[..end] {
         return None;
     }
     Some(end.saturating_add(64))

@@ -435,7 +435,7 @@ fn first_encoded_pasteboard_image(
             EncodedPasteboardRead::Bytes(bytes) if image_magic(&bytes) => {
                 match protocol::accept_encoded_image(&bytes) {
                     Ok(_) => return Ok(Some(bytes)),
-                    Err(message) if message == "image is too large" => saw_too_large = true,
+                    Err("image is too large") => saw_too_large = true,
                     Err(_) => {}
                 }
             }

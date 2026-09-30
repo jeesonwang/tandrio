@@ -1208,16 +1208,28 @@ pub(crate) fn start_mcp_reconnect(
     );
 }
 
+pub(crate) struct SkillReloadContext<'a> {
+    pub skills: &'a [SkillInfo],
+    pub diagnostics: &'a [SkillDiagnostic],
+    pub cwd: &'a Path,
+    pub home: Option<&'a Path>,
+    pub user_dir: Option<&'a Path>,
+    pub skill_home: Option<&'a Path>,
+}
+
 pub(crate) fn finish_skills_reload(
     view: &mut dyn SessionView,
-    skills: &[SkillInfo],
-    diagnostics: &[SkillDiagnostic],
-    cwd: &Path,
-    home: Option<&Path>,
-    user_dir: Option<&Path>,
-    skill_home: Option<&Path>,
+    context: SkillReloadContext<'_>,
     result: Result<(), String>,
 ) {
+    let SkillReloadContext {
+        skills,
+        diagnostics,
+        cwd,
+        home,
+        user_dir,
+        skill_home,
+    } = context;
     let overlay_open = view.overlay_open(OverlayKind::Skills);
     match result {
         Ok(()) => {
@@ -1303,20 +1315,36 @@ pub(crate) fn try_invoke_skill(
     }
 }
 
+pub(crate) struct SkillToggleContext<'a> {
+    pub handle: &'a SessionHandle,
+    pub queue: &'a PromptQueueView,
+    pub compact_rx: &'a Option<oneshot::Receiver<Result<bool, String>>>,
+    pub rewind_rx: &'a Option<oneshot::Receiver<RewindReport>>,
+    pub skills_rx: &'a Option<oneshot::Receiver<Result<(), String>>>,
+    pub skill_toggle_rx: &'a mut Option<oneshot::Receiver<Result<(), String>>>,
+    pub skills_cache: &'a mut [SkillInfo],
+    pub config_path: Option<&'a Path>,
+    pub user_dir: Option<&'a Path>,
+    pub skill_home: Option<&'a Path>,
+}
+
 pub(crate) fn toggle_skill_enabled(
-    handle: &SessionHandle,
-    queue: &PromptQueueView,
-    compact_rx: &Option<oneshot::Receiver<Result<bool, String>>>,
-    rewind_rx: &Option<oneshot::Receiver<RewindReport>>,
-    skills_rx: &Option<oneshot::Receiver<Result<(), String>>>,
-    skill_toggle_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
-    skills_cache: &mut [SkillInfo],
-    config_path: Option<&Path>,
-    user_dir: Option<&Path>,
-    skill_home: Option<&Path>,
+    context: SkillToggleContext<'_>,
     view: &mut dyn SessionView,
     name: String,
 ) {
+    let SkillToggleContext {
+        handle,
+        queue,
+        compact_rx,
+        rewind_rx,
+        skills_rx,
+        skill_toggle_rx,
+        skills_cache,
+        config_path,
+        user_dir,
+        skill_home,
+    } = context;
     let overlay_open = view.overlay_open(OverlayKind::Skills);
     if session_busy(queue, compact_rx, rewind_rx)
         || skills_rx.is_some()

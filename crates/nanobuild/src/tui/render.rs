@@ -5168,7 +5168,7 @@ diff --git a/script.sql b/script.sql
                         line_number: 1,
                         kind: SearchLineKind::Match,
                         text: "needle".into(),
-                        matched_ranges: vec![0..6],
+                        matched_ranges: std::iter::once(0..6).collect(),
                     }],
                 }],
                 truncated: false,

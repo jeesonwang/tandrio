@@ -1163,9 +1163,7 @@ fn startup_thinking(
     map: &BTreeMap<ThinkingLevel, String>,
     warnings: &mut Vec<String>,
 ) -> Option<ThinkingLevel> {
-    let Some(raw) = raw.and_then(|value| nonempty(Some(value))) else {
-        return None;
-    };
+    let raw = raw.and_then(|value| nonempty(Some(value)))?;
     match ThinkingLevel::parse(&raw) {
         Some(level) if map.contains_key(&level) => Some(level),
         _ => {

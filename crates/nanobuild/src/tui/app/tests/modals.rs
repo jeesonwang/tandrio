@@ -1333,7 +1333,7 @@ fn footer_shows_overlay_hints() {
     v.handle_crossterm(key('/'));
     let _ = v.draw();
     assert!(
-        buffer_has(&v, "Tab") && buffer_has(&v, "grok-4"),
+        buffer_row(&v, footer_row(&v)).trim().is_empty() && buffer_has(&v, "grok-4"),
         "{}",
         v.test_backend()
     );
@@ -2422,6 +2422,7 @@ fn resume_arrow_right_expands_codex_details_and_left_collapses() {
     }));
     let _ = v.draw();
     assert!(!buffer_has(&v, "Session:"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "PgUp/PgDn details"));
     assert!(
         buffer_has(&v, "←/→ expand") || buffer_has(&v, "expand"),
         "{}",
@@ -2436,6 +2437,7 @@ fn resume_arrow_right_expands_codex_details_and_left_collapses() {
     assert!(buffer_has(&v, "Directory:"), "{}", v.test_backend());
     assert!(buffer_has(&v, "Branch:"), "{}", v.test_backend());
     assert!(buffer_has(&v, "Conversation:"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "PgUp/PgDn details"));
     assert!(
         buffer_has(&v, "weekly report (01a03252-4641-7d62-bcf4-efa2700ba4b3)"),
         "{}",
@@ -2668,6 +2670,7 @@ fn mcps_right_expands_tools_and_left_collapses_them() {
         OverlayAck::Hosted
     );
     let _ = v.draw();
+    assert!(!buffer_has(&v, "PgUp/PgDn details"));
     assert!(
         !popup_has(&v, "echo"),
         "tools stay hidden until expand\n{}",
@@ -2680,9 +2683,101 @@ fn mcps_right_expands_tools_and_left_collapses_them() {
         "right arrow must expand the focused server\n{}",
         v.test_backend()
     );
+    assert!(!buffer_has(&v, "PgUp/PgDn details"));
     v.handle_crossterm(key_code(KeyCode::Left));
     let _ = v.draw();
     assert!(!popup_has(&v, "echo"));
+}
+
+#[test]
+fn mcps_details_hint_tracks_expansion_viewport_and_search() {
+    for width in [36, 100] {
+        let mut v = TuiView::headless_for_test(width, 24);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Mcps {
+            servers: vec![McpsOverlayRow {
+                name: "docs".into(),
+                status: McpServerStatus::Ready,
+                tool_count: 40,
+                last_error: None,
+                tools: (0..40).map(|i| format!("tool-{i}")).collect(),
+            }],
+        }));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "PgUp/PgDn details"));
+        v.handle_crossterm(key_code(KeyCode::Right));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "PgUp/PgDn details"), "{}", v.test_backend());
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        assert!(v.overlays.modal_list.detail_scroll > 0);
+
+        v.test_backend_mut().resize(width, 80);
+        v.handle_crossterm(Event::Resize(width, 80));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "PgUp/PgDn details"));
+        assert_eq!(v.overlays.modal_list.detail_scroll, 0);
+        v.test_backend_mut().resize(width, 24);
+        v.handle_crossterm(Event::Resize(width, 24));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "PgUp/PgDn details"));
+
+        v.handle_crossterm(key('/'));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "PgUp/PgDn details"));
+        assert!(buffer_has(&v, "↓ results"));
+        assert!(!buffer_has(&v, "Enter results"));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "PgUp/PgDn details"));
+    }
+}
+
+#[test]
+fn resume_details_hint_tracks_expansion_viewport_and_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preview.jsonl");
+    let body = (0..6)
+        .map(|i| format!("line-{i} {}", "preview ".repeat(20)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut out = b"{\"schema_version\":2}\n".to_vec();
+    out.extend(serde_json::to_vec(&protocol::ConversationItem::user(body)).unwrap());
+    out.push(b'\n');
+    std::fs::write(&path, out).unwrap();
+    for width in [36, 100] {
+        let entry = picker_entry(path.to_str().unwrap(), "session", "1h");
+        let mut v = TuiView::headless_for_test(width, 24);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+            entries: vec![entry],
+        }));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "PgUp/PgDn details"));
+        v.handle_crossterm(key_code(KeyCode::Right));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "PgUp/PgDn details"), "{}", v.test_backend());
+        v.handle_crossterm(key_code(KeyCode::PageDown));
+        assert!(v.overlays.modal_list.detail_scroll > 0);
+
+        v.test_backend_mut().resize(width, 80);
+        v.handle_crossterm(Event::Resize(width, 80));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "PgUp/PgDn details"));
+        assert_eq!(v.overlays.modal_list.detail_scroll, 0);
+        v.test_backend_mut().resize(width, 24);
+        v.handle_crossterm(Event::Resize(width, 24));
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "PgUp/PgDn details"));
+
+        v.handle_crossterm(key('/'));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "PgUp/PgDn details"));
+        assert!(buffer_has(&v, "↓ results"));
+        assert!(!buffer_has(&v, "Enter results"));
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.handle_crossterm(key_code(KeyCode::Left));
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "PgUp/PgDn details"));
+    }
 }
 
 #[test]

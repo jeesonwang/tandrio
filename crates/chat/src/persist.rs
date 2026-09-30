@@ -1480,10 +1480,12 @@ mod tests {
         }
         std::fs::write(&path, &body).unwrap();
 
-        let mut usage = crate::usage::TokenLedger::default();
-        usage.authoritative_total = Some(4_200);
-        usage.last_usage_completeness = protocol::UsageCompleteness::Complete;
-        usage.usage_anchor_item_count = items.len() as u64;
+        let usage = crate::usage::TokenLedger {
+            authoritative_total: Some(4_200),
+            last_usage_completeness: protocol::UsageCompleteness::Complete,
+            usage_anchor_item_count: items.len() as u64,
+            ..Default::default()
+        };
         crate::usage::write_meta_atomic(
             &crate::usage::meta_path_for(&path),
             &crate::usage::SessionMeta::new(1, items.len() as u64, usage),

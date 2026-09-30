@@ -477,30 +477,28 @@ impl TranscriptModel {
             Some(id) => self.entry_mut(id),
             None => self.last_running_mut(),
         };
-        match entry {
-            Some(TranscriptEntry::Tool {
-                name,
-                summary,
-                output,
-                status,
-                display,
-                ..
-            }) => {
-                if *status != ToolStatus::Running {
-                    return;
-                }
-                *status = ToolStatus::Failed;
-                if is_edit_tool(name, display) {
-                    record_failed_edit(summary, output, display, "");
-                }
-                if let Some(ToolDisplayData::Mcp(mcp)) = display {
-                    *summary = mcp_header_summary(&mcp.server, &mcp.tool, "拒绝");
-                } else if let Some(ToolDisplayData::Skill(skill)) = display {
-                    *summary = skill_header_summary(&skill.name, "拒绝");
-                }
-                failed = true;
+        if let Some(TranscriptEntry::Tool {
+            name,
+            summary,
+            output,
+            status,
+            display,
+            ..
+        }) = entry
+        {
+            if *status != ToolStatus::Running {
+                return;
             }
-            _ => {}
+            *status = ToolStatus::Failed;
+            if is_edit_tool(name, display) {
+                record_failed_edit(summary, output, display, "");
+            }
+            if let Some(ToolDisplayData::Mcp(mcp)) = display {
+                *summary = mcp_header_summary(&mcp.server, &mcp.tool, "拒绝");
+            } else if let Some(ToolDisplayData::Skill(skill)) = display {
+                *summary = skill_header_summary(&skill.name, "拒绝");
+            }
+            failed = true;
         }
         if failed {
             self.bump_revision();

@@ -59,19 +59,15 @@ fn thinking_map(pairs: &[(ThinkingLevel, &str)]) -> BTreeMap<ThinkingLevel, Stri
 
 fn route_snapshot(
     route_name: &str,
-    model_id: &str,
-    base_url: &str,
-    backend: ApiBackend,
-    context_window: u64,
-    accepts_images: bool,
+    endpoint: EndpointUpdate,
     reasoning: bool,
     startup: Option<ThinkingLevel>,
     thinking_map: BTreeMap<ThinkingLevel, String>,
 ) -> RouteSnapshot {
     RouteSnapshot {
         route_name: route_name.into(),
-        model_id: model_id.into(),
-        endpoint: endpoint(backend, model_id, base_url, context_window, accepts_images),
+        model_id: endpoint.model.clone(),
+        endpoint,
         reasoning,
         startup_thinking: startup,
         thinking_map,
@@ -237,11 +233,13 @@ async fn session_route_write_failure_keeps_endpoint() {
         .replace_routes(
             vec![route_snapshot(
                 "other",
-                "other-model",
-                "https://switched.example/v1",
-                ApiBackend::ChatCompletions,
-                42_000,
-                true,
+                endpoint(
+                    ApiBackend::ChatCompletions,
+                    "other-model",
+                    "https://switched.example/v1",
+                    42_000,
+                    true,
+                ),
                 true,
                 Some(ThinkingLevel::Low),
                 thinking_map(&[(ThinkingLevel::Low, "low-wire")]),
@@ -270,11 +268,13 @@ async fn session_route_sampler_closed_writes_compensating_route() {
     let kit = spawn_kit(vec![completed("ok")]).await;
     let alpha = route_snapshot(
         "alpha",
-        "alpha-model",
-        "https://alpha.example/v1",
-        ApiBackend::ChatCompletions,
-        111_000,
-        true,
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "alpha-model",
+            "https://alpha.example/v1",
+            111_000,
+            true,
+        ),
         true,
         Some(ThinkingLevel::High),
         thinking_map(&[
@@ -284,11 +284,13 @@ async fn session_route_sampler_closed_writes_compensating_route() {
     );
     let beta = route_snapshot(
         "beta",
-        "beta-model",
-        "https://beta.example/v1",
-        ApiBackend::ChatCompletions,
-        222_000,
-        false,
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "beta-model",
+            "https://beta.example/v1",
+            222_000,
+            false,
+        ),
         true,
         Some(ThinkingLevel::Low),
         thinking_map(&[(ThinkingLevel::Low, "low-wire")]),
@@ -352,22 +354,26 @@ async fn session_route_compensating_append_failure_skips_submit() {
             vec![
                 route_snapshot(
                     "alpha",
-                    "alpha-model",
-                    "https://alpha.example/v1",
-                    ApiBackend::ChatCompletions,
-                    111_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "alpha-model",
+                        "https://alpha.example/v1",
+                        111_000,
+                        true,
+                    ),
                     true,
                     Some(ThinkingLevel::High),
                     thinking_map(&[(ThinkingLevel::High, "high-wire")]),
                 ),
                 route_snapshot(
                     "beta",
-                    "beta-model",
-                    "https://beta.example/v1",
-                    ApiBackend::ChatCompletions,
-                    222_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "beta-model",
+                        "https://beta.example/v1",
+                        222_000,
+                        true,
+                    ),
                     true,
                     Some(ThinkingLevel::Low),
                     thinking_map(&[(ThinkingLevel::Low, "low-wire")]),
@@ -434,22 +440,26 @@ async fn session_route_blocked_same_route_realigns_sampling() {
             vec![
                 route_snapshot(
                     "alpha",
-                    "alpha-model",
-                    "https://alpha.example/v1",
-                    ApiBackend::ChatCompletions,
-                    111_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "alpha-model",
+                        "https://alpha.example/v1",
+                        111_000,
+                        true,
+                    ),
                     true,
                     Some(ThinkingLevel::High),
                     thinking_map(&[(ThinkingLevel::High, "high-wire")]),
                 ),
                 route_snapshot(
                     "beta",
-                    "beta-model",
-                    "https://beta.example/v1",
-                    ApiBackend::ChatCompletions,
-                    222_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "beta-model",
+                        "https://beta.example/v1",
+                        222_000,
+                        true,
+                    ),
                     true,
                     Some(ThinkingLevel::Low),
                     thinking_map(&[(ThinkingLevel::Low, "low-wire")]),
@@ -510,11 +520,13 @@ async fn session_route_set_effort_during_running_changes_next_request() {
         .replace_routes(
             vec![route_snapshot(
                 "acme",
-                "m-1",
-                "https://one.example/v1",
-                ApiBackend::ChatCompletions,
-                80_000,
-                true,
+                endpoint(
+                    ApiBackend::ChatCompletions,
+                    "m-1",
+                    "https://one.example/v1",
+                    80_000,
+                    true,
+                ),
                 true,
                 Some(ThinkingLevel::Low),
                 thinking_map(&[
@@ -590,11 +602,13 @@ async fn session_route_set_effort_current_level_does_not_append() {
         .replace_routes(
             vec![route_snapshot(
                 "acme",
-                "m-1",
-                "https://one.example/v1",
-                ApiBackend::ChatCompletions,
-                80_000,
-                true,
+                endpoint(
+                    ApiBackend::ChatCompletions,
+                    "m-1",
+                    "https://one.example/v1",
+                    80_000,
+                    true,
+                ),
                 true,
                 Some(ThinkingLevel::High),
                 thinking_map(&[(ThinkingLevel::High, "high-wire")]),
@@ -626,11 +640,13 @@ async fn session_route_base_url_changes_provider_scope() {
         .replace_routes(
             vec![route_snapshot(
                 "acme",
-                "m-2",
-                "https://other.example/v1",
-                ApiBackend::ChatCompletions,
-                90_000,
-                false,
+                endpoint(
+                    ApiBackend::ChatCompletions,
+                    "m-2",
+                    "https://other.example/v1",
+                    90_000,
+                    false,
+                ),
                 true,
                 Some(ThinkingLevel::Low),
                 thinking_map(&[
@@ -721,22 +737,26 @@ fn slot_startup_thinking(slot: &Mutex<RouteSnapshot>) -> Option<ThinkingLevel> {
 async fn session_route_resume_and_rewind_publish_live_slot() {
     let startup = route_snapshot(
         "startup",
-        "startup-model",
-        "https://startup.example/v1",
-        ApiBackend::ChatCompletions,
-        100_000,
-        true,
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "startup-model",
+            "https://startup.example/v1",
+            100_000,
+            true,
+        ),
         false,
         None,
         BTreeMap::new(),
     );
     let beta = route_snapshot(
         "beta",
-        "beta-model",
-        "https://beta.example/v1",
-        ApiBackend::ChatCompletions,
-        200_000,
-        false,
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "beta-model",
+            "https://beta.example/v1",
+            200_000,
+            false,
+        ),
         true,
         Some(ThinkingLevel::Low),
         thinking_map(&[
@@ -902,11 +922,13 @@ async fn session_route_resume_and_rewind_publish_live_slot() {
 async fn session_route_effort_publishes_live_thinking() {
     let startup = route_snapshot(
         "startup",
-        "startup-model",
-        "https://startup.example/v1",
-        ApiBackend::ChatCompletions,
-        100_000,
-        true,
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "startup-model",
+            "https://startup.example/v1",
+            100_000,
+            true,
+        ),
         true,
         Some(ThinkingLevel::Low),
         thinking_map(&[
@@ -956,22 +978,26 @@ async fn session_route_effort_publishes_live_thinking() {
 async fn session_route_failed_rewind_bind_does_not_publish_live() {
     let startup = route_snapshot(
         "startup",
-        "startup-model",
-        "https://startup.example/v1",
-        ApiBackend::ChatCompletions,
-        100_000,
-        true,
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "startup-model",
+            "https://startup.example/v1",
+            100_000,
+            true,
+        ),
         false,
         None,
         BTreeMap::new(),
     );
     let beta = route_snapshot(
         "beta",
-        "beta-model",
-        "https://beta.example/v1",
-        ApiBackend::ChatCompletions,
-        222_000,
-        false,
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "beta-model",
+            "https://beta.example/v1",
+            222_000,
+            false,
+        ),
         false,
         None,
         BTreeMap::new(),
@@ -1069,11 +1095,13 @@ async fn session_route_effort_align_clears_sampling_blocked() {
             vec![
                 route_snapshot(
                     "alpha",
-                    "alpha-model",
-                    "https://alpha.example/v1",
-                    ApiBackend::ChatCompletions,
-                    111_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "alpha-model",
+                        "https://alpha.example/v1",
+                        111_000,
+                        true,
+                    ),
                     true,
                     Some(ThinkingLevel::High),
                     thinking_map(&[
@@ -1083,11 +1111,13 @@ async fn session_route_effort_align_clears_sampling_blocked() {
                 ),
                 route_snapshot(
                     "beta",
-                    "beta-model",
-                    "https://beta.example/v1",
-                    ApiBackend::ChatCompletions,
-                    222_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "beta-model",
+                        "https://beta.example/v1",
+                        222_000,
+                        true,
+                    ),
                     true,
                     Some(ThinkingLevel::Low),
                     thinking_map(&[(ThinkingLevel::Low, "low-wire")]),
@@ -1136,11 +1166,13 @@ async fn session_route_effort_during_rewind_applies_after_bind() {
         .replace_routes(
             vec![route_snapshot(
                 "alpha",
-                "alpha-model",
-                "https://alpha.example/v1",
-                ApiBackend::ChatCompletions,
-                111_000,
-                true,
+                endpoint(
+                    ApiBackend::ChatCompletions,
+                    "alpha-model",
+                    "https://alpha.example/v1",
+                    111_000,
+                    true,
+                ),
                 true,
                 Some(ThinkingLevel::High),
                 thinking_map(&[
@@ -1217,22 +1249,26 @@ async fn session_route_rewind_before_second_route_restores_first_model() {
             vec![
                 route_snapshot(
                     "alpha",
-                    "alpha-model",
-                    "https://alpha.example/v1",
-                    ApiBackend::ChatCompletions,
-                    111_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "alpha-model",
+                        "https://alpha.example/v1",
+                        111_000,
+                        true,
+                    ),
                     false,
                     None,
                     BTreeMap::new(),
                 ),
                 route_snapshot(
                     "beta",
-                    "beta-model",
-                    "https://beta.example/v1",
-                    ApiBackend::ChatCompletions,
-                    222_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "beta-model",
+                        "https://beta.example/v1",
+                        222_000,
+                        true,
+                    ),
                     false,
                     None,
                     BTreeMap::new(),
@@ -1284,22 +1320,26 @@ async fn session_route_set_model_during_rewind_returns_busy() {
             vec![
                 route_snapshot(
                     "alpha",
-                    "alpha-model",
-                    "https://alpha.example/v1",
-                    ApiBackend::ChatCompletions,
-                    111_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "alpha-model",
+                        "https://alpha.example/v1",
+                        111_000,
+                        true,
+                    ),
                     false,
                     None,
                     BTreeMap::new(),
                 ),
                 route_snapshot(
                     "beta",
-                    "beta-model",
-                    "https://beta.example/v1",
-                    ApiBackend::ChatCompletions,
-                    222_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "beta-model",
+                        "https://beta.example/v1",
+                        222_000,
+                        true,
+                    ),
                     false,
                     None,
                     BTreeMap::new(),
@@ -1354,11 +1394,13 @@ async fn session_route_switch_recomputes_thinking_from_target() {
             vec![
                 route_snapshot(
                     "alpha",
-                    "alpha-model",
-                    "https://alpha.example/v1",
-                    ApiBackend::ChatCompletions,
-                    111_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "alpha-model",
+                        "https://alpha.example/v1",
+                        111_000,
+                        true,
+                    ),
                     true,
                     None,
                     thinking_map(&[
@@ -1368,11 +1410,13 @@ async fn session_route_switch_recomputes_thinking_from_target() {
                 ),
                 route_snapshot(
                     "beta",
-                    "beta-model",
-                    "https://beta.example/v1",
-                    ApiBackend::ChatCompletions,
-                    222_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "beta-model",
+                        "https://beta.example/v1",
+                        222_000,
+                        true,
+                    ),
                     true,
                     Some(ThinkingLevel::Medium),
                     thinking_map(&[(ThinkingLevel::Medium, "med-wire")]),
@@ -1412,11 +1456,13 @@ async fn session_route_messages_effort_stamps_adaptive_and_off() {
             vec![
                 route_snapshot(
                     "anthropic",
-                    "claude",
-                    "https://messages.example/v1",
-                    ApiBackend::Messages,
-                    100_000,
-                    true,
+                    endpoint(
+                        ApiBackend::Messages,
+                        "claude",
+                        "https://messages.example/v1",
+                        100_000,
+                        true,
+                    ),
                     true,
                     Some(ThinkingLevel::High),
                     thinking_map(&[
@@ -1426,11 +1472,13 @@ async fn session_route_messages_effort_stamps_adaptive_and_off() {
                 ),
                 route_snapshot(
                     "plain",
-                    "text-only",
-                    "https://plain.example/v1",
-                    ApiBackend::Messages,
-                    100_000,
-                    true,
+                    endpoint(
+                        ApiBackend::Messages,
+                        "text-only",
+                        "https://plain.example/v1",
+                        100_000,
+                        true,
+                    ),
                     false,
                     Some(ThinkingLevel::High),
                     thinking_map(&[(ThinkingLevel::High, "ignored")]),
@@ -1478,11 +1526,13 @@ async fn session_route_unknown_model_writes_nothing() {
         .replace_routes(
             vec![route_snapshot(
                 "acme",
-                "m-1",
-                "https://one.example/v1",
-                ApiBackend::ChatCompletions,
-                80_000,
-                true,
+                endpoint(
+                    ApiBackend::ChatCompletions,
+                    "m-1",
+                    "https://one.example/v1",
+                    80_000,
+                    true,
+                ),
                 true,
                 Some(ThinkingLevel::Low),
                 thinking_map(&[(ThinkingLevel::Low, "low-wire")]),
@@ -1529,22 +1579,26 @@ async fn session_route_blocked_queue_completes_both_without_sampling() {
             vec![
                 route_snapshot(
                     "alpha",
-                    "alpha-model",
-                    "https://alpha.example/v1",
-                    ApiBackend::ChatCompletions,
-                    111_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "alpha-model",
+                        "https://alpha.example/v1",
+                        111_000,
+                        true,
+                    ),
                     false,
                     None,
                     BTreeMap::new(),
                 ),
                 route_snapshot(
                     "beta",
-                    "beta-model",
-                    "https://beta.example/v1",
-                    ApiBackend::ChatCompletions,
-                    222_000,
-                    true,
+                    endpoint(
+                        ApiBackend::ChatCompletions,
+                        "beta-model",
+                        "https://beta.example/v1",
+                        222_000,
+                        true,
+                    ),
                     false,
                     None,
                     BTreeMap::new(),
@@ -1640,11 +1694,13 @@ async fn wait_queued(events: &mut super::SessionEventReceiver, count: usize) {
 async fn session_route_same_model_applies_changed_endpoint() {
     let startup = route_snapshot(
         "alpha",
-        "alpha-model",
-        "https://old.example/v1",
-        ApiBackend::ChatCompletions,
-        100_000,
-        true,
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "alpha-model",
+            "https://old.example/v1",
+            100_000,
+            true,
+        ),
         false,
         None,
         BTreeMap::new(),
@@ -1724,11 +1780,13 @@ async fn session_route_same_model_applies_changed_endpoint() {
 async fn session_route_same_model_endpoint_change_clamps_retained_thinking() {
     let startup = route_snapshot(
         "alpha",
-        "alpha-model",
-        "https://a.example/v1",
-        ApiBackend::ChatCompletions,
-        100_000,
-        true,
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "alpha-model",
+            "https://a.example/v1",
+            100_000,
+            true,
+        ),
         true,
         Some(ThinkingLevel::Medium),
         thinking_map(&[(ThinkingLevel::Medium, "med-wire")]),
@@ -1850,11 +1908,13 @@ async fn session_route_same_model_endpoint_change_clamps_retained_thinking() {
 async fn discovered_windows_patch_live_slot_without_resetting_on_reselect() {
     let mut startup = route_snapshot(
         "alpha",
-        "alpha-model",
-        "https://old.example/v1",
-        ApiBackend::ChatCompletions,
-        100_000,
-        true,
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "alpha-model",
+            "https://old.example/v1",
+            100_000,
+            true,
+        ),
         false,
         None,
         BTreeMap::new(),

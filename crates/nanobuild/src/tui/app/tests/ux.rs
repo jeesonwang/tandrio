@@ -269,7 +269,7 @@ fn ux_footer_keeps_context_actions_and_permission_mode() {
     let footer = buffer_row(&v, footer_row(&v));
     let status = buffer_row(&v, status_footer_row(&v));
     assert!(!footer.contains("? Help"), "{footer:?}");
-    assert!(footer.contains("↵ Send"), "{footer:?}");
+    assert!(footer.trim().is_empty(), "{footer:?}");
     assert!(
         status.contains("long-model-name") || status.contains('…'),
         "status row should hold the model: {status:?}"

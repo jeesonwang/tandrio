@@ -41,6 +41,15 @@ pub struct ModalSizing {
 }
 
 impl ModalSizing {
+    /// Keep the viewport stable when contextual shortcuts are hidden.
+    pub(crate) fn reserve_shortcuts(mut self, area: Rect, shortcuts: &[&str]) -> Self {
+        let (_, content, _) = modal_regions(area, &self, shortcuts);
+        self.footer_lines = self
+            .footer_lines
+            .max(shortcuts_rows_needed(shortcuts, content.width));
+        self
+    }
+
     pub fn large() -> Self {
         Self {
             width_pct: 0.9,
@@ -268,20 +277,24 @@ fn compact_footer_line(title: &str, shortcuts: &[&str], footer_width: usize) -> 
     if title.starts_with("Delete") {
         return "y/n · Esc".into();
     }
-    let enter = shortcuts.iter().copied().find(|s| s.starts_with("Enter"));
+    let action = shortcuts
+        .iter()
+        .copied()
+        .find(|s| s.starts_with("Enter") || *s == "↓ results");
     let esc = shortcuts
         .iter()
         .copied()
         .find(|s| s.contains("Esc"))
         .unwrap_or("Esc");
-    match enter {
+    match action {
         None => esc.to_string(),
-        Some(enter) => {
-            let long = format!("{enter} · {esc}");
+        Some(action) => {
+            let long = format!("{action} · {esc}");
             if UnicodeWidthStr::width(long.as_str()) <= footer_width.max(1) {
                 long
             } else {
-                "Enter · Esc".into()
+                let key = action.split_whitespace().next().unwrap_or(action);
+                format!("{key} · Esc")
             }
         }
     }
@@ -405,6 +418,23 @@ pub struct ModalListBadge {
     pub fg: (u8, u8, u8),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModalListRowStyle {
+    pub align: ModalListRightAlign,
+    pub badge: Option<ModalListBadge>,
+    pub dim_label: bool,
+}
+
+impl Default for ModalListRowStyle {
+    fn default() -> Self {
+        Self {
+            align: ModalListRightAlign::Trailing,
+            badge: None,
+            dim_label: false,
+        }
+    }
+}
+
 #[cfg(test)]
 pub fn modal_list_row_line(
     label: &str,
@@ -419,9 +449,7 @@ pub fn modal_list_row_line(
         width,
         selected,
         kind,
-        ModalListRightAlign::Trailing,
-        None,
-        false,
+        ModalListRowStyle::default(),
         "",
     )
 }
@@ -432,11 +460,14 @@ pub fn modal_list_row_line_with(
     width: usize,
     selected: bool,
     kind: ModalListRowKind,
-    align: ModalListRightAlign,
-    badge: Option<ModalListBadge>,
-    dim_label: bool,
+    style: ModalListRowStyle,
     query: &str,
 ) -> Line<'static> {
+    let ModalListRowStyle {
+        align,
+        badge,
+        dim_label,
+    } = style;
     if width == 0 {
         return Line::default();
     }
@@ -934,6 +965,41 @@ mod tests {
     }
 
     #[test]
+    fn compact_search_footer_keeps_results_action() {
+        for width in [20, 36, 100] {
+            for (title, sizing) in [
+                ("Help", ModalSizing::large()),
+                ("Settings", ModalSizing::large()),
+                ("Skills", ModalSizing::large()),
+                ("MCP servers", ModalSizing::large()),
+                ("Resume session", ModalSizing::full()),
+            ] {
+                let mut state = ModalWindowState::new();
+                let mut term = Terminal::new(TestBackend::new(width, 12)).unwrap();
+                term.draw(|f| {
+                    let area = f.area();
+                    let cfg = ModalWindowConfig {
+                        title,
+                        shortcuts: crate::tui::overlays::SEARCH_MODAL_SHORTCUTS,
+                        sizing,
+                    };
+                    assert!(render_modal_window(f.buffer_mut(), area, &mut state, &cfg).is_some());
+                    assert!(state.popup_area.unwrap().height < 16);
+                    let buf = f.buffer_mut();
+                    if width == 20 {
+                        assert!(buf_has(buf, "↓ · Esc"), "{title}, width={width}");
+                    } else {
+                        assert!(buf_has(buf, "↓ results"), "{title}, width={width}");
+                        assert!(buf_has(buf, "Esc clear"), "{title}, width={width}");
+                    }
+                    assert!(!buf_has(buf, "Enter"), "{title}, width={width}");
+                })
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn modal_dims_do_not_shrink_when_terminal_grows() {
         let large_11 = compute_modal_dims(Rect::new(0, 0, 80, 11), &ModalSizing::large());
         let large_12 = compute_modal_dims(Rect::new(0, 0, 80, 12), &ModalSizing::large());
@@ -1397,9 +1463,10 @@ mod tests {
             80,
             false,
             ModalListRowKind::Leaf { collapsed: None },
-            ModalListRightAlign::FollowTitle,
-            None,
-            false,
+            ModalListRowStyle {
+                align: ModalListRightAlign::FollowTitle,
+                ..ModalListRowStyle::default()
+            },
             "",
         );
         let path_col = prefix_cols(&line, "~/.agents/skills");
@@ -1425,12 +1492,14 @@ mod tests {
             60,
             false,
             ModalListRowKind::Leaf { collapsed: None },
-            ModalListRightAlign::FollowTitle,
-            Some(ModalListBadge {
-                text: "[disabled]",
-                fg: ACCENT_ERROR,
-            }),
-            true,
+            ModalListRowStyle {
+                align: ModalListRightAlign::FollowTitle,
+                badge: Some(ModalListBadge {
+                    text: "[disabled]",
+                    fg: ACCENT_ERROR,
+                }),
+                dim_label: true,
+            },
             "",
         );
         let name = line
@@ -1461,12 +1530,14 @@ mod tests {
                 60,
                 selected,
                 ModalListRowKind::Leaf { collapsed: None },
-                ModalListRightAlign::FollowTitle,
-                Some(ModalListBadge {
-                    text: "[disabled]",
-                    fg: ACCENT_ERROR,
-                }),
-                true,
+                ModalListRowStyle {
+                    align: ModalListRightAlign::FollowTitle,
+                    badge: Some(ModalListBadge {
+                        text: "[disabled]",
+                        fg: ACCENT_ERROR,
+                    }),
+                    dim_label: true,
+                },
                 "UP",
             );
             let plain = line
@@ -1510,12 +1581,14 @@ mod tests {
                     60,
                     true,
                     kind,
-                    ModalListRightAlign::Trailing,
-                    Some(ModalListBadge {
-                        text: "[disabled]",
-                        fg: ACCENT_ERROR,
-                    }),
-                    true,
+                    ModalListRowStyle {
+                        align: ModalListRightAlign::Trailing,
+                        badge: Some(ModalListBadge {
+                            text: "[disabled]",
+                            fg: ACCENT_ERROR,
+                        }),
+                        dim_label: true,
+                    },
                     query,
                 )
             };
@@ -1534,12 +1607,14 @@ mod tests {
             60,
             true,
             ModalListRowKind::Leaf { collapsed: None },
-            ModalListRightAlign::FollowTitle,
-            Some(ModalListBadge {
-                text: "[disabled]",
-                fg: ACCENT_ERROR,
-            }),
-            false,
+            ModalListRowStyle {
+                align: ModalListRightAlign::FollowTitle,
+                badge: Some(ModalListBadge {
+                    text: "[disabled]",
+                    fg: ACCENT_ERROR,
+                }),
+                dim_label: false,
+            },
             "",
         );
         assert!(line_text(&line).starts_with("› "), "{}", line_text(&line));

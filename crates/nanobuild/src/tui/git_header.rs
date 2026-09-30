@@ -451,15 +451,9 @@ fn probe_git_with(cwd: &Path, cancel: &AtomicBool) -> Result<Option<(String, Git
 }
 
 fn finish_probe(cwd: &Path, mut probe: GitProbe, cancel: &AtomicBool) -> Option<GitProbe> {
-    let stashed = match stash_exists(cwd, cancel) {
-        Some(stashed) => stashed,
-        None => return None,
-    };
+    let stashed = stash_exists(cwd, cancel)?;
     apply_stash(&mut probe, stashed);
-    let in_progress = match in_progress_exists(cwd, cancel) {
-        Some(in_progress) => in_progress,
-        None => return None,
-    };
+    let in_progress = in_progress_exists(cwd, cancel)?;
     apply_in_progress(&mut probe, in_progress);
     Some(probe)
 }
@@ -487,10 +481,7 @@ fn in_progress_exists(cwd: &Path, cancel: &AtomicBool) -> Option<bool> {
         args.push("--git-path");
         args.push(marker);
     }
-    let output = match output_if_git_started(run_git(cwd, &args, false, cancel)) {
-        Some(output) => output,
-        None => return None,
-    };
+    let output = output_if_git_started(run_git(cwd, &args, false, cancel))?;
     if !output.status.success() {
         return Some(false);
     }

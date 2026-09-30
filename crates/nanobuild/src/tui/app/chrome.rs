@@ -107,7 +107,7 @@ impl TuiView {
             || self.input.has_pending_continuation()
         {
             if self.transcript.running_prompt_id().is_none() {
-                Some("↵ Send")
+                None
             } else if self.steer {
                 Some("↵ Steer")
             } else {
@@ -161,9 +161,6 @@ impl TuiView {
                 if self.activity_state.expanded(id) {
                     compact_enter = Some("Enter fold");
                     full.push("← collapse");
-                    if first_member_of(&self.activity_units, id).is_some() {
-                        full.push("→ enter group");
-                    }
                 } else {
                     compact_enter = Some("Enter expand");
                     full.push("→ expand");
@@ -278,43 +275,17 @@ impl TuiView {
             }
             hints
         } else if let Some(state) = self.overlays.model.as_ref() {
-            let action = state.entries.get(state.selected).map(|_| {
-                if model_overlay::is_current(state) {
-                    "Enter close"
-                } else {
-                    "Enter apply"
-                }
-            });
-            list_action_hints(!state.entries.is_empty(), action, "Esc cancel")
+            let action = state.entries.get(state.selected).map(|_| "Enter select");
+            list_action_hints(false, action, "Esc close")
         } else if let Some(state) = self.overlays.effort.as_ref() {
-            let action = state.levels.get(state.selected).map(|_| {
-                if effort_overlay::is_current(state) {
-                    "Enter close"
-                } else {
-                    "Enter apply"
-                }
-            });
-            list_action_hints(!state.levels.is_empty(), action, "Esc cancel")
-        } else if let Some(state) = self.overlays.rename.as_ref() {
-            list_action_hints(
-                false,
-                (!state.buffer.trim().is_empty()).then_some("Enter save"),
-                "Esc cancel",
-            )
+            let action = state.levels.get(state.selected).map(|_| "Enter select");
+            list_action_hints(false, action, "Esc close")
+        } else if self.overlays.rename.is_some() {
+            ActionHints::new("Esc cancel", "Esc")
         } else if self.overlays.queue_focused() {
             self.queue_action_hints()
         } else if slash_open {
-            if self.replace_pending {
-                ActionHints::new(
-                    "↑/↓ select · Tab complete · Esc close",
-                    "Tab complete · Esc",
-                )
-            } else {
-                ActionHints::new(
-                    "↑/↓ select · Tab complete · Enter submit · Esc close",
-                    "Enter submit · Esc",
-                )
-            }
+            ActionHints::single("")
         } else if mention_open {
             if self.filtered_mentions().is_empty() {
                 if self.replace_pending || self.focus != Focus::Input {
@@ -323,10 +294,10 @@ impl TuiView {
                     ActionHints::new("Enter submit · Esc close", "Enter submit · Esc")
                 }
             } else if self.replace_pending {
-                ActionHints::new("↑/↓ select · Tab/→ insert · Esc close", "Tab insert · Esc")
+                ActionHints::new("↑/↓ select · Esc close", "Esc")
             } else {
                 ActionHints::new(
-                    "↑/↓ select · Tab/Enter/→ insert · Esc close",
+                    "↑/↓ select · Enter insert · Esc close",
                     "Enter insert · Esc",
                 )
             }

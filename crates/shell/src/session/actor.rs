@@ -615,7 +615,6 @@ impl SessionActor {
             cancel.clone(),
             self.finished_tx.clone(),
             self.turn_ctx.clone(),
-            self.turn_ctx.rewind.clone(),
             start_rx,
         );
         self.running = Some(RunningTurn {
