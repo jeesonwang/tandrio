@@ -36,7 +36,7 @@ pub use config::{
     write_top_level_u8, AppConfig, ConfigDiagnostic, ConfigError, ConfigWriteError, EnvSnapshot,
     FollowUpBehavior, ModelCapabilities, ModelCatalogEntry, ModelCatalogLoad, ModelTokenError,
     ProcessEndpointInputs, ProviderCatalog, ProviderDefinition, ResolvedModel, RunEditCards,
-    SkillsDisabledError, ThemePreference,
+    ShowTimestamps, SkillsDisabledError, ThemePreference,
 };
 pub use headless::{merge_stdin_prompt, run_headless};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
@@ -387,6 +387,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
                 follow_up_behavior: cfg.follow_up_behavior,
                 theme: cfg.theme,
                 run_edit_cards: cfg.run_edit_cards,
+                show_timestamps: cfg.show_timestamps,
                 provider_catalog: Some(cfg.catalog.clone()),
                 endpoint_override_notice: cfg.endpoint_override_notice,
                 endpoint_inputs,

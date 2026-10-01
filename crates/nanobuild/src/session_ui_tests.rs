@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::cli::resolve_resume_path;
-use crate::config::{FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference};
+use crate::config::{
+    FollowUpBehavior, ProviderCatalog, RunEditCards, ShowTimestamps, ThemePreference,
+};
 use crate::input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 use crate::permission_ui::InteractivePermission;
 use crate::session_ui::{
@@ -443,6 +445,7 @@ fn test_runtime() -> SessionRuntime {
         images_omitted_noted: false,
         theme: ThemePreference::Oscura,
         run_edit: RunEditCards::Expanded,
+        show_timestamps: ShowTimestamps::On,
         live_auto_compact_threshold: Arc::new(AtomicU8::new(85)),
         route_memory: crate::session_ui::RouteMemory::from_wiring(
             &test_wiring(),
@@ -2759,6 +2762,7 @@ async fn session_ui_options_threads_initial_follow_up_behavior() {
         follow_up_behavior: FollowUpBehavior::Steer,
         theme: ThemePreference::Oscura,
         run_edit_cards: RunEditCards::Expanded,
+        show_timestamps: ShowTimestamps::On,
         provider_catalog: None,
         endpoint_override_notice: None,
         endpoint_inputs: crate::config::ProcessEndpointInputs::default(),
@@ -7564,6 +7568,24 @@ async fn session_ui_chip_compact_is_a_prompt() {
 }
 
 #[test]
+fn settings_timestamps_cycle_writes_off_then_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model = \"grok-4\"\n").unwrap();
+    let mut rt = runtime_at(path.as_path());
+    let mut view = RecordingView::new();
+    apply_setting_cycle(&mut rt, SettingId::Timestamps, &mut view);
+    assert_eq!(rt.show_timestamps, ShowTimestamps::Off);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("show_timestamps = \"off\""), "{text}");
+    apply_setting_cycle(&mut rt, SettingId::Timestamps, &mut view);
+    assert_eq!(rt.show_timestamps, ShowTimestamps::On);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("show_timestamps = \"on\""), "{text}");
+    assert!(text.contains("model = \"grok-4\""), "{text}");
+}
+
+#[test]
 fn settings_missing_config_path_keeps_persisted_rows() {
     let mut rt = test_runtime();
     assert!(rt.config_path.is_none());
@@ -7573,12 +7595,14 @@ fn settings_missing_config_path_keeps_persisted_rows() {
     apply_setting_cycle(&mut rt, SettingId::FollowUp, &mut view);
     apply_setting_cycle(&mut rt, SettingId::Threshold, &mut view);
     apply_setting_cycle(&mut rt, SettingId::RunEdit, &mut view);
+    apply_setting_cycle(&mut rt, SettingId::Timestamps, &mut view);
     apply_setting_cycle(&mut rt, SettingId::Theme, &mut view);
     apply_setting_cycle(&mut rt, SettingId::StartupModel, &mut view);
     assert_eq!(rt.follow_up, FollowUpBehavior::Queue);
     assert_eq!(rt.status.auto_compact_threshold_percent, 85);
     assert_eq!(rt.live_auto_compact_threshold.load(Ordering::SeqCst), 85);
     assert_eq!(rt.run_edit, RunEditCards::Expanded);
+    assert_eq!(rt.show_timestamps, ShowTimestamps::On);
     assert_eq!(rt.theme, ThemePreference::Oscura);
     assert_eq!(rt.startup_model, "grok-4");
     let texts = view.toasts.lock().expect("toasts");
@@ -7587,6 +7611,6 @@ fn settings_missing_config_path_keeps_persisted_rows() {
             .iter()
             .filter(|text| text.as_str() == "config.toml: missing config path")
             .count(),
-        5
+        6
     );
 }

@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 
 use crate::config::{
     available_provider_count, FollowUpBehavior, ProcessEndpointInputs, ProviderCatalog,
-    RunEditCards, ThemePreference,
+    RunEditCards, ShowTimestamps, ThemePreference,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::settings_menu::StartupWrite;
@@ -204,6 +204,7 @@ pub(crate) struct SessionRuntime {
     pub images_omitted_noted: bool,
     pub theme: ThemePreference,
     pub run_edit: RunEditCards,
+    pub show_timestamps: ShowTimestamps,
     pub live_auto_compact_threshold: Arc<AtomicU8>,
     pub route_memory: RouteMemory,
 }

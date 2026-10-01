@@ -11,7 +11,8 @@ use shell::{SessionEvent, SessionEventReceiver, SessionHandle, SessionWiring};
 use tokio::sync::mpsc;
 
 use crate::config::{
-    read_startup_model, FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference,
+    read_startup_model, FollowUpBehavior, ProviderCatalog, RunEditCards, ShowTimestamps,
+    ThemePreference,
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::ToastKind;
@@ -94,6 +95,7 @@ pub async fn run_session_loop(
         live_auto_compact_threshold,
         ThemePreference::Oscura,
         RunEditCards::Expanded,
+        ShowTimestamps::On,
         route_memory,
         None,
         None,
@@ -139,6 +141,7 @@ pub(crate) async fn run_session_loop_with_factory<V: SessionView + TerminalEvent
         live_auto_compact_threshold,
         ThemePreference::Oscura,
         RunEditCards::Expanded,
+        ShowTimestamps::On,
         route_memory,
         None,
         None,
@@ -184,6 +187,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     live_auto_compact_threshold: Arc<AtomicU8>,
     theme: ThemePreference,
     run_edit: RunEditCards,
+    show_timestamps: ShowTimestamps,
     route_memory: RouteMemory,
     provider_catalog: Option<ProviderCatalog>,
     endpoint_override_notice: Option<&'static str>,
@@ -243,6 +247,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         images_omitted_noted: false,
         theme,
         run_edit,
+        show_timestamps,
         live_auto_compact_threshold,
         route_memory,
     };
@@ -273,6 +278,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     view.set_follow_up_behavior(rt.follow_up);
     view.set_theme(rt.theme);
     view.set_run_edit_cards(rt.run_edit);
+    view.set_show_timestamps(rt.show_timestamps);
     view.set_queue(&rt.queue);
     view.set_skill_slash_entries(&skill_slash_entries(&rt.skills_cache));
     super::session_ops::bind_view_session_images(view, &rt.handle);

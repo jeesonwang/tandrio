@@ -72,6 +72,7 @@ fn settings_snapshot(rt: &SessionRuntime) -> SettingsSnapshot {
         startup_choices: rt.startup_choices.clone(),
         threshold: rt.status.auto_compact_threshold_percent,
         run_edit: rt.run_edit,
+        show_timestamps: rt.show_timestamps,
         theme: rt.theme,
     }
 }
@@ -250,6 +251,17 @@ pub(crate) fn apply_setting_cycle(
             } else {
                 rt.run_edit = next.run_edit;
                 view.set_run_edit_cards(next.run_edit);
+                true
+            }
+        }
+        SettingId::Timestamps => {
+            if !write_or_toast(rt.config_path.as_deref(), view, |path| {
+                write_top_level_string(path, "show_timestamps", next.show_timestamps.as_str())
+            }) {
+                false
+            } else {
+                rt.show_timestamps = next.show_timestamps;
+                view.set_show_timestamps(next.show_timestamps);
                 true
             }
         }

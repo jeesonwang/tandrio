@@ -182,6 +182,11 @@ impl SessionView for TuiView {
         self.dirty = true;
     }
 
+    fn set_show_timestamps(&mut self, show: ShowTimestamps) {
+        self.transcript.set_show_timestamps(show.enabled());
+        self.dirty = true;
+    }
+
     fn set_cancelling(&mut self) {
         self.turn_status.set_cancelling(Instant::now());
         self.dirty = true;

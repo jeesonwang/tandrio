@@ -56,6 +56,7 @@ fn leaf_id(id: SettingId) -> &'static str {
         SettingId::StartupModel => "startup-model",
         SettingId::Threshold => "threshold",
         SettingId::RunEdit => "run-edit",
+        SettingId::Timestamps => "timestamps",
         SettingId::Theme => "theme",
     }
 }
@@ -67,6 +68,7 @@ fn id_from(item_id: &str) -> Option<SettingId> {
         "startup-model" => SettingId::StartupModel,
         "threshold" => SettingId::Threshold,
         "run-edit" => SettingId::RunEdit,
+        "timestamps" => SettingId::Timestamps,
         "theme" => SettingId::Theme,
         _ => return None,
     })
@@ -85,6 +87,7 @@ fn value_text(snapshot: &SettingsSnapshot, id: SettingId) -> String {
             format!("{threshold}%")
         }
         SettingId::RunEdit => snapshot.run_edit.as_str().to_string(),
+        SettingId::Timestamps => snapshot.show_timestamps.as_str().to_string(),
         SettingId::Theme => snapshot.theme.as_str().to_string(),
     }
 }
@@ -632,6 +635,7 @@ pub(crate) fn sample_snapshot() -> SettingsSnapshot {
         startup_choices: vec!["grok-4".into(), "grok-3".into()],
         threshold: 85,
         run_edit: crate::config::RunEditCards::Expanded,
+        show_timestamps: crate::config::ShowTimestamps::On,
         theme: crate::config::ThemePreference::Oscura,
     }
 }

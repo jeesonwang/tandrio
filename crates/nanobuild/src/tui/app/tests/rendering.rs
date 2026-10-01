@@ -761,6 +761,33 @@ fn skill_user_box_does_not_cover_skill_card() {
 }
 
 #[test]
+fn timestamps_only_on_user_messages_and_setting_hides_them() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("clock-probe");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "assistant-line".into(),
+    });
+    v.draw().expect("draw");
+    let user = buffer_row(&v, find_row(&v, "clock-probe").expect("user"));
+    assert!(user.contains(" AM") || user.contains(" PM"), "{user:?}");
+    let assistant = buffer_row(&v, find_row(&v, "assistant-line").expect("assistant"));
+    assert!(
+        !assistant.contains(" AM") && !assistant.contains(" PM"),
+        "{assistant:?}"
+    );
+
+    v.set_show_timestamps(ShowTimestamps::Off);
+    v.draw().expect("hide");
+    let user = buffer_row(&v, find_row(&v, "clock-probe").expect("user"));
+    assert!(!user.contains(" AM") && !user.contains(" PM"), "{user:?}");
+
+    v.set_show_timestamps(ShowTimestamps::On);
+    v.draw().expect("restore");
+    let user = buffer_row(&v, find_row(&v, "clock-probe").expect("user"));
+    assert!(user.contains(" AM") || user.contains(" PM"), "{user:?}");
+}
+
+#[test]
 fn timestamps_follow_inset_content_width_gate() {
     let mut narrow = TuiView::headless_for_test(40, 24);
     narrow.echo_user("clock-probe");

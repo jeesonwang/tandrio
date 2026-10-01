@@ -3,7 +3,7 @@
 日期：2026-09-23  
 状态：待审核  
 范围：交互 TUI 的 `/settings` 浮窗，以及下面六项偏好。写盘沿用 `~/.nanobuild/config.toml` 的局部更新。  
-参考：浮窗 chrome 用 `2026-09-14-tui-modal-window-design.md` 的 Help 那一档（居中 `large()`、搜索、可折叠分组）。Grok 的设置目录有大约四十项；本文只收已经有运行时效果的六行，不搬那份目录。  
+参考：浮窗 chrome 用 `2026-09-14-tui-modal-window-design.md` 的 Help 那一档（居中 `large()`、搜索、可折叠分组）。Grok 的设置目录有大约四十项；本文只收已经有运行时效果的这几行，不搬那份目录。  
 姊妹 spec：`2026-08-23-session-tui-design.md`（斜杠集合）、`2026-09-14-tui-modal-window-design.md`（浮窗）、`2026-09-11-tui-copy-status-model-design.md`（`/model` 仍不写文件）、`2026-09-19-follow-up-queue-steer-design.md`（queue / steer）、`2026-09-08-tui-activity-group-design.md`（Run / Edit 内建默认展开）、`2026-09-09-compaction-full-replace-design.md` 与 `2026-09-18-compaction-strategy-design.md`（自动压缩闸门；百分比默认仍是 85）、`2026-09-21-tui-footer-permission-color-design.md`（权限词颜色，两个主题都不变）。  
 修订：非字符串 `theme` 也落入默认值。`/new` 与 `/resume` 继承本进程当前压缩百分比。`StreamingTail` 前景在两个主题里保持现有混色。色板收到 `Palette`。`terminal` 仍只改清屏底、助手正文、扫光和菱形的混合底，以及流式光标底，不另备一套色值。见 `2026-09-26-tui-theme-palette.md`。  
 修订：不是隐式一家时，Startup model 右侧显示 `id [provider]`，写入 `provider` 与 `model`。只有隐式一家时仍只写顶层 `model`。见 `2026-09-28-providers-and-effort-design.md`。
@@ -33,7 +33,7 @@
 
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
-| 形态 | Help 同款浮窗，四组、六行叶子 | 行数少，但仍要搜索和分组，避免再做一种底卡 |
+| 形态 | Help 同款浮窗，四组、七行叶子 | 行数少，但仍要搜索和分组，避免再做一种底卡 |
 | 改值 | 选中叶子上 Enter 与 Space 循环；不关窗 | 和 Skills 的 Space 开关一样，手不离开列表 |
 | 权限模式 | 独占三态，只改当前会话，不写文件 | 与 Shift+Tab 一致；避免把 `always-approve` 静默记到下次启动 |
 | Follow-up | `queue` / `steer`，写 `follow_up_behavior`，并更新本进程内存 | 与 `/queue`、`/steer` 已有写盘一致 |
@@ -73,15 +73,16 @@ NullView 不托管这张窗。命令不改配置、不送给模型，留下一�
 | Models | Startup model | 模型 id |
 | Compaction | Auto-compact threshold | `85%` 这种百分数 |
 | Appearance | Run and Edit cards | `expanded` / `collapsed` |
+| Appearance | Timestamps | `on` / `off` |
 | Appearance | Theme | `oscura` / `terminal` |
 
 标签和值都是英文，与底栏、斜杠命令一致。搜索匹配组名、标签和当前值，大小写不敏感。组头 `←` / `→` 折叠，规则与 Help 相同。选中的设置行用 `→` / `l` 展开一行说明，`←` / `h` 收起；说明不改当前值，几行可以同时展开。值放在行右侧；宽度不够时先截标签，值尽量留住。
 
 搜索栏聚焦时，Space 进入查询，Enter 把焦点交回第一条可见叶子，两者都不改当前值。只有列表里选中叶子时，Enter 和 Space 才循环该行。
 
-打开浮窗时，权限、follow-up、阈值、Run / Edit、主题显示本进程正在用的值。Startup model 显示文件顶层 `model`（没有该键则是 `grok-4`），即使这次进程是用命令行模型启动的。整份重读失败时 toast `config.toml: {简短错误}`，Startup model 沿用上次成功读到的文件值，窗仍打开。顶层 `model` 能读到、但 `[[models]]` 解析失败时，新 id 插到上次名单前面，循环可以离开这一项。
+打开浮窗时，权限、follow-up、阈值、Run / Edit、时间戳、主题显示本进程正在用的值。Startup model 显示文件顶层 `model`（没有该键则是 `grok-4`），即使这次进程是用命令行模型启动的。整份重读失败时 toast `config.toml: {简短错误}`，Startup model 沿用上次成功读到的文件值，窗仍打开。顶层 `model` 能读到、但 `[[models]]` 解析失败时，新 id 插到上次名单前面，循环可以离开这一项。
 
-## 5. 六行行为
+## 5. 各行行为
 
 ### 5.1 Permission mode
 
@@ -132,7 +133,17 @@ Enter / Space 沿名单循环，把选中的 id 写入顶层 `model`。不调用
 
 `write_file`、`read_file`、`list_dir`、`grep`、MCP、Skill、Thought、活动组、`get_task_output`、`kill_task` 的默认开合不变。权限询问卡不变。
 
-### 5.6 Theme
+### 5.6 Timestamps
+
+循环 `on → off → on`。写入 `show_timestamps`。下一帧生效，不要求重启。
+
+`on` 时每条用户消息的第一行右侧有钟点。当场会话是 `5:54 PM`；当天回放是 `17:54`；跨天回放是 `09-24 17:54`。助手正文、工具行和思考卡不打钟点。你之后再发出去的用户消息各自再带一个。
+
+`off` 隐藏全部钟点，正文收回右侧那 11 列。再开回 `on` 时，已有用户消息的钟点重新出现。
+
+缺省、无法识别的字符串、以及非字符串都是 `on`。没有成功 toast。
+
+### 5.7 Theme
 
 循环 `oscura → terminal → oscura`。写入 `theme`。下一帧整屏按新主题画，不要求重启。
 
@@ -162,9 +173,10 @@ Enter / Space 沿名单循环，把选中的 id 写入顶层 `model`。不调用
 | `model` | 非空 id | 启动默认 `grok-4`（已有） |
 | `auto_compact_threshold_percent` | `1`–`100` | `85`（已有） |
 | `run_edit_cards` | `expanded` / `collapsed` | `expanded` |
+| `show_timestamps` | `on` / `off` | `on` |
 | `theme` | `oscura` / `terminal` | `oscura` |
 
-写盘失败（IO 或 TOML 无法解析）时，该行内存值不动，Danger toast `config.toml: {简短错误}`。没有配置路径时同样：Danger toast `config.toml: missing config path`，内存不动。权限模式不写盘，仍然切换。成功写盘后，权限和 follow-up 用第 5 节已有 toast；另外四行不再加成功 toast，右侧新值就是反馈。
+写盘失败（IO 或 TOML 无法解析）时，该行内存值不动，Danger toast `config.toml: {简短错误}`。没有配置路径时同样：Danger toast `config.toml: missing config path`，内存不动。权限模式不写盘，仍然切换。成功写盘后，权限和 follow-up 用第 5 节已有 toast；另外几行不再加成功 toast，右侧新值就是反馈。
 
 手写的 `auto_compact_threshold_percent = 73` 仍然能加载。浮窗只在用户循环之后才把它收成五档之一。
 
@@ -176,7 +188,7 @@ README 的斜杠列表加入 `/settings`。配置示例加入 `theme` 和 `run_e
 
 1. `settings_parses_bare_command_and_rejects_args`：`/settings` 进入命令；多一个参数是 `InvalidUsage`，usage 为 `/settings`。
 2. `settings_slash_entry_help_and_tab`：斜杠表有该命令，帮助文案和 Tab 补全如上。
-3. `settings_modal_lists_six_rows_in_group_order`：四组、六叶，顺序与第 4 节相同。
+3. `settings_modal_lists_rows_in_group_order`：四组、七叶，顺序与第 4 节相同。
 4. `settings_enter_and_space_cycle_without_closing`：列表聚焦时，每行 Enter 与 Space 都前进一档，窗还在。搜索聚焦时 Space 只进查询。
 5. `settings_permission_cycle_is_exclusive_and_session_only`：三态与 Shift+Tab 一致，配置文件无新的权限键。
 6. `settings_follow_up_persists_and_updates_live_route`：写成 `steer` 后，回合运行中且输入框有正文的下一句 Enter 走注入；写失败时内存仍是 `queue`。

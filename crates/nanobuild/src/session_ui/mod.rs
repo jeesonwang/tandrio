@@ -7,7 +7,9 @@ use sampler::SamplerConfig;
 use shell::{AgentHost, SessionWiring};
 use tokio::sync::mpsc;
 
-use crate::config::{FollowUpBehavior, ProviderCatalog, RunEditCards, ThemePreference};
+use crate::config::{
+    FollowUpBehavior, ProviderCatalog, RunEditCards, ShowTimestamps, ThemePreference,
+};
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{NullView, SessionView, TuiView};
 
@@ -106,6 +108,7 @@ pub struct SessionUiOptions {
     pub follow_up_behavior: FollowUpBehavior,
     pub theme: ThemePreference,
     pub run_edit_cards: RunEditCards,
+    pub show_timestamps: ShowTimestamps,
     pub provider_catalog: Option<ProviderCatalog>,
     pub endpoint_override_notice: Option<&'static str>,
     pub endpoint_inputs: crate::config::ProcessEndpointInputs,
@@ -137,6 +140,7 @@ pub async fn run_session_ui(
             follow_up_behavior: FollowUpBehavior::Queue,
             theme: ThemePreference::Oscura,
             run_edit_cards: RunEditCards::Expanded,
+            show_timestamps: ShowTimestamps::On,
             provider_catalog: None,
             endpoint_override_notice: None,
             endpoint_inputs: crate::config::ProcessEndpointInputs::default(),
@@ -184,6 +188,7 @@ pub async fn run_session_ui_with_input(
             follow_up_behavior: FollowUpBehavior::Queue,
             theme: ThemePreference::Oscura,
             run_edit_cards: RunEditCards::Expanded,
+            show_timestamps: ShowTimestamps::On,
             provider_catalog: None,
             endpoint_override_notice: None,
             endpoint_inputs: crate::config::ProcessEndpointInputs::default(),
@@ -211,6 +216,7 @@ pub async fn run_session_ui_with_input_options(
         follow_up_behavior,
         theme,
         run_edit_cards,
+        show_timestamps,
         provider_catalog,
         endpoint_override_notice,
         endpoint_inputs,
@@ -259,6 +265,7 @@ pub async fn run_session_ui_with_input_options(
         let mut view = NullView::default();
         view.set_theme(theme);
         view.set_run_edit_cards(run_edit_cards);
+        view.set_show_timestamps(show_timestamps);
         view.replace_items(&items);
         view.reset_usage();
         run_session_loop_with_max_turns(
@@ -279,6 +286,7 @@ pub async fn run_session_ui_with_input_options(
             live_auto_compact_threshold,
             theme,
             run_edit_cards,
+            show_timestamps,
             route_memory.clone(),
             provider_catalog.clone(),
             endpoint_override_notice,
@@ -297,6 +305,7 @@ pub async fn run_session_ui_with_input_options(
         view.set_header(None, &cwd);
         view.set_theme(theme);
         view.set_run_edit_cards(run_edit_cards);
+        view.set_show_timestamps(show_timestamps);
         view.replace_items(&items);
         view.reset_usage();
         let term_rx = spawn_crossterm_events();
@@ -318,6 +327,7 @@ pub async fn run_session_ui_with_input_options(
             live_auto_compact_threshold,
             theme,
             run_edit_cards,
+            show_timestamps,
             route_memory,
             provider_catalog,
             endpoint_override_notice,
@@ -2320,6 +2330,7 @@ id = "grok-3"
             Arc::new(AtomicU8::new(85)),
             ThemePreference::Oscura,
             RunEditCards::Expanded,
+            ShowTimestamps::On,
             memory,
             None,
             None,

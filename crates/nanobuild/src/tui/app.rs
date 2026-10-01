@@ -105,7 +105,7 @@ use super::{
 use super::{cue_palette, queue_palette, theme_paint, todo_palette};
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
-use crate::config::{FollowUpBehavior, RunEditCards, ThemePreference};
+use crate::config::{FollowUpBehavior, RunEditCards, ShowTimestamps, ThemePreference};
 use crate::extensions_ui::truncate_ellipsis;
 use crate::ui::{
     ComposerDraft, InputEvent, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen,

@@ -1,6 +1,6 @@
 use crate::config::{catalog_is_implicit_only, ProviderCatalog};
 use crate::tui::cycle_permission_mode;
-use crate::{FollowUpBehavior, RunEditCards, ThemePreference};
+use crate::{FollowUpBehavior, RunEditCards, ShowTimestamps, ThemePreference};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingId {
@@ -9,6 +9,7 @@ pub enum SettingId {
     StartupModel,
     Threshold,
     RunEdit,
+    Timestamps,
     Theme,
 }
 
@@ -21,6 +22,7 @@ pub struct SettingsSnapshot {
     pub startup_choices: Vec<String>,
     pub threshold: u8,
     pub run_edit: RunEditCards,
+    pub show_timestamps: ShowTimestamps,
     pub theme: ThemePreference,
 }
 
@@ -31,6 +33,7 @@ pub fn rows() -> &'static [(&'static str, SettingId)] {
         ("Startup model", SettingId::StartupModel),
         ("Auto-compact threshold", SettingId::Threshold),
         ("Run and Edit cards", SettingId::RunEdit),
+        ("Timestamps", SettingId::Timestamps),
         ("Theme", SettingId::Theme),
     ]
 }
@@ -40,7 +43,7 @@ pub fn group_of(id: SettingId) -> &'static str {
         SettingId::Permission | SettingId::FollowUp => "Agent",
         SettingId::StartupModel => "Models",
         SettingId::Threshold => "Compaction",
-        SettingId::RunEdit | SettingId::Theme => "Appearance",
+        SettingId::RunEdit | SettingId::Timestamps | SettingId::Theme => "Appearance",
     }
 }
 
@@ -51,6 +54,7 @@ pub fn description(id: SettingId) -> &'static str {
         SettingId::StartupModel => "Saved for the next launch. Does not change this session.",
         SettingId::Threshold => "Context percent that starts the next auto-compact.",
         SettingId::RunEdit => "How new and restored Run and Edit cards start.",
+        SettingId::Timestamps => "Clock on each user message. Off hides every timestamp.",
         SettingId::Theme => "oscura uses the dark palette. terminal uses the terminal background.",
     }
 }
@@ -88,6 +92,12 @@ pub fn cycle(snapshot: &SettingsSnapshot, id: SettingId) -> SettingsSnapshot {
             next.run_edit = match snapshot.run_edit {
                 RunEditCards::Expanded => RunEditCards::Collapsed,
                 RunEditCards::Collapsed => RunEditCards::Expanded,
+            };
+        }
+        SettingId::Timestamps => {
+            next.show_timestamps = match snapshot.show_timestamps {
+                ShowTimestamps::On => ShowTimestamps::Off,
+                ShowTimestamps::Off => ShowTimestamps::On,
             };
         }
         SettingId::Theme => {
@@ -225,7 +235,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn settings_modal_lists_six_rows_in_group_order() {
+    fn settings_modal_lists_rows_in_group_order() {
         let rows = rows();
         assert_eq!(
             rows.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
@@ -235,6 +245,7 @@ mod tests {
                 "Startup model",
                 "Auto-compact threshold",
                 "Run and Edit cards",
+                "Timestamps",
                 "Theme",
             ]
         );
@@ -243,6 +254,7 @@ mod tests {
         assert_eq!(group_of(SettingId::StartupModel), "Models");
         assert_eq!(group_of(SettingId::Threshold), "Compaction");
         assert_eq!(group_of(SettingId::RunEdit), "Appearance");
+        assert_eq!(group_of(SettingId::Timestamps), "Appearance");
         assert_eq!(group_of(SettingId::Theme), "Appearance");
     }
 
@@ -256,6 +268,7 @@ mod tests {
             startup_choices: vec!["grok-4".into(), "grok-3".into()],
             threshold: 85,
             run_edit: RunEditCards::Expanded,
+            show_timestamps: ShowTimestamps::On,
             theme: ThemePreference::Oscura,
         };
         snap = cycle(&snap, SettingId::Permission);
@@ -273,6 +286,10 @@ mod tests {
         assert_eq!(snap.threshold, 90);
         snap = cycle(&snap, SettingId::RunEdit);
         assert_eq!(snap.run_edit, RunEditCards::Collapsed);
+        snap = cycle(&snap, SettingId::Timestamps);
+        assert_eq!(snap.show_timestamps, ShowTimestamps::Off);
+        snap = cycle(&snap, SettingId::Timestamps);
+        assert_eq!(snap.show_timestamps, ShowTimestamps::On);
         snap = cycle(&snap, SettingId::Theme);
         assert_eq!(snap.theme, ThemePreference::Terminal);
     }

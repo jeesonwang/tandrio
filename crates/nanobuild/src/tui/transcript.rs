@@ -116,6 +116,7 @@ pub struct TranscriptModel {
     pending_permission: Option<EntryId>,
     running_prompt_id: Option<String>,
     run_edit_cards: RunEditCards,
+    show_timestamps: bool,
 }
 
 impl Default for TranscriptModel {
@@ -131,6 +132,7 @@ impl Default for TranscriptModel {
             pending_permission: None,
             running_prompt_id: None,
             run_edit_cards: RunEditCards::Expanded,
+            show_timestamps: true,
         }
     }
 }
@@ -142,6 +144,18 @@ impl TranscriptModel {
 
     pub fn set_run_edit_cards(&mut self, cards: RunEditCards) {
         self.run_edit_cards = cards;
+    }
+
+    pub fn set_show_timestamps(&mut self, show: bool) {
+        if self.show_timestamps == show {
+            return;
+        }
+        self.show_timestamps = show;
+        self.bump_render_revision();
+    }
+
+    pub fn show_timestamps(&self) -> bool {
+        self.show_timestamps
     }
 
     pub fn entries(&self) -> &[TranscriptEntry] {
@@ -5432,8 +5446,8 @@ mod tests {
         );
         let assistant_header = render_entry(&with_clock.entries()[1], 80);
         assert!(
-            assistant_header[0].contains(&clock),
-            "assistant header must contain replay clock {clock}: {assistant_header:?}"
+            assistant_header.iter().all(|line| !line.contains(&clock)),
+            "assistant text has no replay clock {clock}: {assistant_header:?}"
         );
         let narrow = render_entry(&with_clock.entries()[0], 20);
         assert!(

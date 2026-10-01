@@ -8,7 +8,7 @@ use super::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, TextPoint, TextSelection,
 };
 use super::{
-    render_activity_group, render_entry_painted_with_members, EntryId, LineStyle, PaintedLine,
+    render_activity_group, render_entry_painted_members, EntryId, LineStyle, PaintedLine,
     ToolFrame, ToolStatus, TranscriptEntry, TranscriptModel,
 };
 
@@ -135,6 +135,7 @@ pub(crate) struct ScrollbackCache {
     activity_revision: Option<u64>,
     session_epoch: Option<u64>,
     style_generation: u64,
+    show_timestamps: bool,
     #[cfg(test)]
     display_builds: usize,
 }
@@ -164,6 +165,7 @@ impl Default for ScrollbackCache {
             activity_revision: None,
             session_epoch: None,
             style_generation: RENDERER_STYLE_GENERATION,
+            show_timestamps: true,
             #[cfg(test)]
             display_builds: 0,
         }
@@ -205,8 +207,11 @@ impl ScrollbackCache {
         let style_changed = self.style_generation != RENDERER_STYLE_GENERATION;
         let width_changed = self.width != width || cwd_changed || style_changed;
         let epoch_changed = self.session_epoch != Some(session_epoch);
+        let show_timestamps = model.show_timestamps();
+        let timestamps_changed = self.show_timestamps != show_timestamps;
         if !width_changed
             && !epoch_changed
+            && !timestamps_changed
             && self.render_revision == Some(model.render_revision())
             && self.activity_revision == Some(state.revision())
         {
@@ -219,12 +224,15 @@ impl ScrollbackCache {
         }
         let entries = display_entries(model_entries, units, state);
         let cached_len = self.entries.len();
-        if width_changed || epoch_changed {
+        if width_changed || epoch_changed || timestamps_changed {
             self.entries.clear();
-            self.width = width;
-            self.cwd = cwd.map(Path::to_path_buf);
-            self.style_generation = RENDERER_STYLE_GENERATION;
+            if width_changed || epoch_changed {
+                self.width = width;
+                self.cwd = cwd.map(Path::to_path_buf);
+                self.style_generation = RENDERER_STYLE_GENERATION;
+            }
         }
+        self.show_timestamps = show_timestamps;
 
         let common = self
             .entries
@@ -245,8 +253,11 @@ impl ScrollbackCache {
                     && cached.style_generation == RENDERER_STYLE_GENERATION
             })
             .count();
-        let changed =
-            width_changed || epoch_changed || common != cached_len || common != entries.len();
+        let changed = width_changed
+            || epoch_changed
+            || timestamps_changed
+            || common != cached_len
+            || common != entries.len();
         self.entries.truncate(common);
 
         let mut start_line = self.entries.last().map(cached_entry_end).unwrap_or(0);
@@ -257,7 +268,7 @@ impl ScrollbackCache {
             }
         }
         for entry in entries.iter().skip(common) {
-            let lines = cached_lines(entry, width, cwd);
+            let lines = cached_lines(entry, width, cwd, show_timestamps);
             let len = lines.len();
             for (offset, id) in entry.member_ids.iter().copied().enumerate() {
                 self.last_index
@@ -925,7 +936,12 @@ fn cached_entry_end(entry: &CachedEntry) -> usize {
     entry.start_line + entry.lines.len() + entry.gap_after
 }
 
-fn cached_lines(entry: &DisplayEntry<'_>, width: usize, cwd: Option<&Path>) -> Vec<CachedLine> {
+fn cached_lines(
+    entry: &DisplayEntry<'_>,
+    width: usize,
+    cwd: Option<&Path>,
+    show_timestamps: bool,
+) -> Vec<CachedLine> {
     let snapshot = entry.snapshot.as_ref();
     let painted = if matches!(
         snapshot,
@@ -958,7 +974,7 @@ fn cached_lines(entry: &DisplayEntry<'_>, width: usize, cwd: Option<&Path>) -> V
         } else {
             owned_members.as_slice()
         };
-        render_entry_painted_with_members(snapshot, members, width, cwd)
+        render_entry_painted_members(snapshot, members, width, cwd, show_timestamps)
     };
     painted
         .into_iter()

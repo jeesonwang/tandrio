@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use protocol::ConversationItem;
 use shell::SessionEvent;
 
-use crate::config::{FollowUpBehavior, RunEditCards, ThemePreference};
+use crate::config::{FollowUpBehavior, RunEditCards, ShowTimestamps, ThemePreference};
 use crate::ui::{
     ComposerDraft, OverlayAck, OverlayCommand, OverlayKind, PromptQueueView, SkillSlashEntry,
     Submission, SystemKind, ToastKind, UiOperation,
@@ -33,6 +33,9 @@ pub trait SessionView: Send {
     }
     fn set_run_edit_cards(&mut self, cards: RunEditCards) {
         let _ = cards;
+    }
+    fn set_show_timestamps(&mut self, show: ShowTimestamps) {
+        let _ = show;
     }
     fn set_cancelling(&mut self);
     fn set_queue(&mut self, queue: &PromptQueueView);

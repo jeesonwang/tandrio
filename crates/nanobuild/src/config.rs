@@ -54,6 +54,7 @@ pub struct AppConfig {
     pub follow_up_behavior: FollowUpBehavior,
     pub theme: ThemePreference,
     pub run_edit_cards: RunEditCards,
+    pub show_timestamps: ShowTimestamps,
     pub catalog: ProviderCatalog,
     pub route_name: String,
     pub accepts_images: bool,
@@ -133,6 +134,35 @@ impl RunEditCards {
         } else {
             Self::Expanded
         }
+    }
+}
+
+/// Clock on each user message. Unknown values stay on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShowTimestamps {
+    #[default]
+    On,
+    Off,
+}
+
+impl ShowTimestamps {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("off") {
+            Self::Off
+        } else {
+            Self::On
+        }
+    }
+
+    pub fn enabled(self) -> bool {
+        matches!(self, Self::On)
     }
 }
 
@@ -356,6 +386,8 @@ struct FileConfig {
     theme: Option<toml::Value>,
     #[serde(default)]
     run_edit_cards: Option<toml::Value>,
+    #[serde(default)]
+    show_timestamps: Option<toml::Value>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -2177,6 +2209,7 @@ pub fn load_config_with_dir(
     let follow_up_behavior = parse_follow_up_behavior(file.follow_up_behavior.as_ref());
     let theme = parse_theme(file.theme.as_ref());
     let run_edit_cards = parse_run_edit_cards(file.run_edit_cards.as_ref());
+    let show_timestamps = parse_show_timestamps(file.show_timestamps.as_ref());
     let (mcp_servers, mcp_diagnostics) = parse_mcp_servers(file.mcp_servers, config_dir);
 
     Ok(AppConfig {
@@ -2207,6 +2240,7 @@ pub fn load_config_with_dir(
         follow_up_behavior,
         theme,
         run_edit_cards,
+        show_timestamps,
         catalog,
         route_name,
         accepts_images,
@@ -2617,6 +2651,13 @@ fn parse_run_edit_cards(value: Option<&toml::Value>) -> RunEditCards {
     }
 }
 
+fn parse_show_timestamps(value: Option<&toml::Value>) -> ShowTimestamps {
+    match value.and_then(|value| value.as_str()) {
+        Some(raw) => ShowTimestamps::parse(raw),
+        None => ShowTimestamps::On,
+    }
+}
+
 fn parse_file(file: Option<&str>) -> Result<FileConfig, ConfigError> {
     match file {
         None => Ok(FileConfig::default()),
@@ -2788,6 +2829,23 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.theme, ThemePreference::Terminal);
         assert_eq!(cfg.run_edit_cards, RunEditCards::Collapsed);
+
+        let cfg = load_config(
+            &settings_cli(),
+            &settings_env(),
+            Some("show_timestamps = \"off\"\n"),
+        )
+        .unwrap();
+        assert_eq!(cfg.show_timestamps, ShowTimestamps::Off);
+        let cfg = load_config(
+            &settings_cli(),
+            &settings_env(),
+            Some("show_timestamps = true\n"),
+        )
+        .expect("non-string show_timestamps must not fail load");
+        assert_eq!(cfg.show_timestamps, ShowTimestamps::On);
+        let cfg = load_config(&settings_cli(), &settings_env(), None).unwrap();
+        assert_eq!(cfg.show_timestamps, ShowTimestamps::On);
     }
 
     #[test]

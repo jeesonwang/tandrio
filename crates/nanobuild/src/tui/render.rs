@@ -477,11 +477,24 @@ pub(crate) fn render_entry_painted_with_members(
     width: usize,
     cwd: Option<&Path>,
 ) -> Vec<PaintedLine> {
+    render_entry_painted_members(snapshot, members, width, cwd, true)
+}
+
+pub(crate) fn render_entry_painted_members(
+    snapshot: &TranscriptEntry,
+    members: &[TranscriptEntry],
+    width: usize,
+    cwd: Option<&Path>,
+    show_timestamps: bool,
+) -> Vec<PaintedLine> {
     let mut lines = match snapshot {
-        TranscriptEntry::User { text, time, .. } => painted_user(text, time.as_deref(), width),
-        TranscriptEntry::Assistant {
-            text, time, live, ..
-        } => painted_assistant(text, time.as_deref(), width, *live),
+        TranscriptEntry::User { text, time, .. } => {
+            let stamp = time.as_deref().filter(|_| show_timestamps);
+            painted_user(text, stamp, width)
+        }
+        TranscriptEntry::Assistant { text, live, .. } => {
+            painted_assistant(text, None, width, *live)
+        }
         TranscriptEntry::Thought {
             text,
             duration,
@@ -820,7 +833,9 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
             // members. Collapsed unselected titles stay muted.
             keep_expanded_bright: true,
         }),
-        TranscriptEntry::Thought { collapsed, live, .. } => Some(HeaderPresentation {
+        TranscriptEntry::Thought {
+            collapsed, live, ..
+        } => Some(HeaderPresentation {
             expanded: !*collapsed,
             group: false,
             status_diamond: false,
@@ -5032,14 +5047,12 @@ diff --git a/script.sql b/script.sql
             "cursor after Hi: {:?}",
             last.spans
         );
-        let pad = last
-            .spans
-            .get(cursor_idx + 1)
-            .expect("plain pad after cursor");
-        assert_eq!(pad.style.role, SpanRole::Plain);
-        assert!(!pad.text.is_empty());
-        assert!(pad.text.chars().all(|c| c == ' '));
-        assert_eq!(pad.source_range, None);
+        assert_eq!(
+            last.spans.get(cursor_idx + 1),
+            None,
+            "assistant text does not pad a timestamp gutter: {:?}",
+            last.spans
+        );
     }
 
     #[test]
@@ -5075,16 +5088,18 @@ diff --git a/script.sql b/script.sql
     }
 
     #[test]
-    fn live_assistant_cursor_leaves_timestamp() {
+    fn live_assistant_omits_timestamp() {
         let live = render_entry_painted(&live_assistant("Hi"), 80);
-        assert!(live[0].timestamp.is_some(), "wide paint keeps timestamp");
+        assert!(
+            live.iter().all(|line| line.timestamp.is_none()),
+            "assistant text has no clock: {live:?}"
+        );
         assert!(
             live[0]
                 .spans
                 .iter()
-                .all(|s| s.style.role != SpanRole::StreamingTail
-                    || s.text != live[0].timestamp.as_deref().unwrap_or("")),
-            "tail must not be the timestamp: {:?}",
+                .all(|s| s.style.role != SpanRole::StreamingTail),
+            "tail stays in the content: {:?}",
             live[0]
         );
         let cursor = live[0]
@@ -5096,21 +5111,11 @@ diff --git a/script.sql b/script.sql
     }
 
     #[test]
-    fn timestamp_padding_does_not_inherit_markdown_style() {
+    fn user_timestamp_padding_is_plain() {
         let mut t = TranscriptModel::default();
-        t.apply_event(
-            &SessionEvent::TextDelta {
-                text: "**bold**".into(),
-            },
-            chrono::Local::now(),
-            std::time::Instant::now(),
-        );
+        t.echo_user("**bold**", chrono::Local::now());
         let painted = render_entry_painted(&t.entries()[0], 80);
         assert!(painted[0].timestamp.is_some());
-        assert!(painted[0]
-            .spans
-            .iter()
-            .any(|s| s.style.bold && s.text.contains("bold")));
         let pad = painted[0]
             .spans
             .iter()

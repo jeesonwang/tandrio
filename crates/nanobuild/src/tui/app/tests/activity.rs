@@ -1166,9 +1166,7 @@ fn live_thought_drives_diamond_animation() {
         "only the diamond waves"
     );
 
-    v.apply_event(&SessionEvent::TextDelta {
-        text: "hi".into(),
-    });
+    v.apply_event(&SessionEvent::TextDelta { text: "hi".into() });
     let settled = started + TOOL_ANIMATION_INTERVAL * 2;
     v.tick(settled);
     assert!(!v.tool_animation_active());
