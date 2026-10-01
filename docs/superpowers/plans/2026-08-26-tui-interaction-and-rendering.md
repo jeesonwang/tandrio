@@ -436,7 +436,7 @@ impl TerminalEvents for RecordingView {}
 - Modify: `Cargo.lock`
 - Modify: `crates/nanobuild/Cargo.toml`
 - Modify: `crates/nanobuild/src/tui/transcript.rs`
-- Modify: `crates/nanobuild/src/tui/render.rs`（enum pattern、折叠 header、`◆ Thought: 3.2s`）
+- Modify: `crates/nanobuild/src/tui/render.rs`（enum pattern、折叠 header、`◆ Thought for 3.2s`）
 - Modify: `crates/nanobuild/src/tui/app.rs`（现有 `CachedEntry` 因 `TranscriptEntry` 形状变化而跟改，仍留在 app.rs，迁走是 Task 6）
 - Test: `crates/nanobuild/src/tui/transcript.rs`
 - Test: `crates/nanobuild/src/tui/render.rs`
@@ -479,11 +479,11 @@ pub struct TranscriptModel {
 }
 ```
 
-完成 Thought header 精确为 `◆ Thought: 3.2s`（不是旧的 `Thought for`）。无时长为 `◆ Thought`。
+完成 Thought header 精确为 `◆ Thought for 3.2s`。无时长为 `◆ Thought`。
 
 `ToolFinished` 按 call ID 更新，找不到条目 no-op，**不得重置** `output_base_offset`，不得改写用户已经选择的 `collapsed`。并发同名工具继续按 call ID 区分。状态行仍显示 `running_tools.last()`（最近启动且仍运行）。
 
-- [ ] **Step 1: 写 Thought 失败测试。** 将现有 `reasoning_delta_inserts_live_thought_then_text_closes_it` 扩展为正文累加、live/completed 默认折叠、完成 header 精确 `◆ Thought: 3.2s`；增加回放 `ReasoningItem.text = Some/None/empty` 三种断言。
+- [ ] **Step 1: 写 Thought 失败测试。** 将现有 `reasoning_delta_inserts_live_thought_then_text_closes_it` 扩展为正文累加、live/completed 默认折叠、完成 header 精确 `◆ Thought for 3.2s`；增加回放 `ReasoningItem.text = Some/None/empty` 三种断言。回放时长来自 `ReasoningItem.duration_ms`。
 - [ ] **Step 2: 写 Tool/ID/revision 失败测试。** 覆盖 running/replay 默认展开、finish 保留用户折叠状态、finish 不重置 `output_base_offset`、并发同名 call ID 更新、replace 后 ID 不复用、fold/resize 等非内容操作不 bump revision。
 - [ ] **Step 3: 运行 transcript 测试。** `cargo test -p nanobuild tui::transcript::tests -- --nocapture`；预期新字段和行为未实现而失败。
 - [ ] **Step 4: 集中创建条目。** 增加 `alloc_id`/`push_entry`/`bump_revision` helper，所有 echo/system/replay/event 路径通过 helper；`replace_items` 构造新列表且只保证 revision 单调，不重置 `next_entry_id`。

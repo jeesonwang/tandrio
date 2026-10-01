@@ -1332,6 +1332,7 @@ fn reasoning_content_is_a_reasoning_item_before_assistant() {
             assert_eq!(r.scope, chat_scope());
             assert_eq!(r.text.as_deref(), Some("secret-thought"));
             assert!(r.encrypted.is_none());
+            assert!(r.duration_ms.is_some());
         }
         other => panic!("{other:?}"),
     }
@@ -1373,6 +1374,7 @@ fn reasoning_field_is_accepted_when_reasoning_content_is_absent() {
     match &response.items[0] {
         ConversationItem::Reasoning(reasoning) => {
             assert_eq!(reasoning.text.as_deref(), Some("hidden"));
+            assert!(reasoning.duration_ms.is_some());
         }
         other => panic!("{other:?}"),
     }

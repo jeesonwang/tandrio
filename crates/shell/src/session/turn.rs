@@ -1278,6 +1278,7 @@ mod tests {
             encrypted: Some("sig".into()),
             id: None,
             raw: None,
+            duration_ms: Some(300),
         });
         let (sampler, _) = scripted_handle(vec![scripted_items(vec![
             reasoning.clone(),
@@ -1336,6 +1337,7 @@ mod tests {
             encrypted: Some("sig".into()),
             id: None,
             raw: None,
+            duration_ms: None,
         });
         let (sampler, _) = scripted_handle(vec![scripted_items(vec![reasoning.clone()])]);
         let handle = AgentHost::new_session_with_handles(
@@ -1461,6 +1463,7 @@ mod tests {
             encrypted: Some("secret-encrypted-sentinel".into()),
             id: Some("r1".into()),
             raw: None,
+            duration_ms: None,
         });
         let oversized = ConversationItem::Reasoning(ReasoningItem {
             scope: scope(ApiBackend::Messages, "anthropic", "claude-test"),
@@ -1468,6 +1471,7 @@ mod tests {
             encrypted: Some("x".repeat(MAX_PROVIDER_ITEM_BYTES + 1)),
             id: Some("r2".into()),
             raw: None,
+            duration_ms: None,
         });
         let (sampler, _) = scripted_handle(vec![scripted_items(vec![small, oversized])]);
         let handle = AgentHost::new_session_with_handles(
@@ -1532,6 +1536,7 @@ mod tests {
             encrypted: None,
             id: Some("r1".into()),
             raw: None,
+            duration_ms: None,
         });
         let oversized = ConversationItem::assistant("x".repeat(17 * 1024 * 1024), vec![]);
         let (sampler, _) = scripted_handle(vec![

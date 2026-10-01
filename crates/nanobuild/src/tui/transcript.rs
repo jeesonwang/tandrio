@@ -561,7 +561,7 @@ impl TranscriptModel {
                     entries.push(TranscriptEntry::Thought {
                         id: self.alloc_id(),
                         text,
-                        duration: None,
+                        duration: item.duration_ms.map(std::time::Duration::from_millis),
                         live: false,
                         collapsed: true,
                     });
@@ -1666,6 +1666,7 @@ mod tests {
             encrypted: Some("opaque".into()),
             id: None,
             raw: None,
+            duration_ms: None,
         })
     }
 
@@ -2693,7 +2694,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thought: 3.2s"]);
+        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thought for 3.2s"]);
         match &t.entries()[1] {
             TranscriptEntry::Assistant { text, .. } => assert_eq!(text, "hi"),
             other => panic!("{other:?}"),
@@ -2740,6 +2741,25 @@ mod tests {
             } => {}
             other => panic!("{other:?}"),
         }
+
+        let mut timed = reasoning_item(Some("visible thought"));
+        if let ConversationItem::Reasoning(reasoning) = &mut timed {
+            reasoning.duration_ms = Some(3200);
+        }
+        let mut replay = TranscriptModel::default();
+        replay.replace_items(&[timed]);
+        match &replay.entries()[0] {
+            TranscriptEntry::Thought {
+                duration: Some(d),
+                live: false,
+                ..
+            } => assert_eq!(*d, Duration::from_millis(3200)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            render_entry(&replay.entries()[0], 80),
+            ["◆ Thought for 3.2s"]
+        );
 
         let empty_id = entry_id(&t.entries()[1]);
         t.toggle_collapsed(empty_id);

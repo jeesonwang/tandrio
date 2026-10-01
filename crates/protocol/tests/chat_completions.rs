@@ -233,6 +233,7 @@ fn opaque_items_are_skipped_entirely() {
                 encrypted: None,
                 id: None,
                 raw: None,
+                duration_ms: None,
             }),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
@@ -272,6 +273,7 @@ fn same_backend_different_provider_scope_is_not_replayed() {
                 encrypted: Some("secret-enc".into()),
                 id: None,
                 raw: None,
+                duration_ms: None,
             }),
             ConversationItem::assistant("kept", vec![]),
         ],
@@ -608,6 +610,7 @@ fn reasoning_content_is_replayed_on_the_following_assistant() {
                 encrypted: Some("do-not-send".into()),
                 id: None,
                 raw: None,
+                duration_ms: None,
             }),
             ConversationItem::Reasoning(ReasoningItem {
                 scope: chat.clone(),
@@ -615,6 +618,7 @@ fn reasoning_content_is_replayed_on_the_following_assistant() {
                 encrypted: None,
                 id: None,
                 raw: None,
+                duration_ms: None,
             }),
             ConversationItem::assistant(
                 "",
@@ -630,6 +634,7 @@ fn reasoning_content_is_replayed_on_the_following_assistant() {
                 encrypted: None,
                 id: None,
                 raw: None,
+                duration_ms: None,
             }),
             ConversationItem::user("next"),
         ],

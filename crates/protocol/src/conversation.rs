@@ -231,6 +231,12 @@ pub struct ReasoningItem {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<ProviderRawItem>,
+    /// Wall-clock milliseconds from the first reasoning delta in this segment
+    /// until visible text starts, or until the response is assembled when the
+    /// segment is followed only by tool calls. Absent on items saved before
+    /// durations were recorded, and on reasoning that never streamed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 impl ReasoningItem {
@@ -1182,12 +1188,31 @@ mod tests {
             encrypted: Some("sig-abc".into()),
             id: None,
             raw: None,
+            duration_ms: None,
         });
         let line = serde_json::to_string(&reasoning).unwrap();
         assert!(line.contains(r#""type":"reasoning""#));
+        assert!(!line.contains("duration_ms"), "{line}");
         assert_eq!(
             serde_json::from_str::<ConversationItem>(&line).unwrap(),
             reasoning
+        );
+
+        let old = r#"{"type":"reasoning","scope":{"backend":"messages","provider_id":"anthropic","model":"claude-test"},"text":"let me think","encrypted":"sig-abc"}"#;
+        let loaded: ConversationItem = serde_json::from_str(old).unwrap();
+        match &loaded {
+            ConversationItem::Reasoning(item) => assert_eq!(item.duration_ms, None),
+            other => panic!("{other:?}"),
+        }
+        let mut timed = reasoning.clone();
+        if let ConversationItem::Reasoning(item) = &mut timed {
+            item.duration_ms = Some(3200);
+        }
+        let timed_line = serde_json::to_string(&timed).unwrap();
+        assert!(timed_line.contains(r#""duration_ms":3200"#), "{timed_line}");
+        assert_eq!(
+            serde_json::from_str::<ConversationItem>(&timed_line).unwrap(),
+            timed
         );
 
         let btc = ConversationItem::BackendToolCall(BackendToolCallItem {
@@ -1255,6 +1280,7 @@ mod tests {
             encrypted: None,
             id: None,
             raw: Some(raw(original)),
+            duration_ms: None,
         });
         let line = serde_json::to_string(&item).unwrap();
         let loaded: ConversationItem = serde_json::from_str(&line).unwrap();
@@ -1420,6 +1446,7 @@ mod tests {
                 encrypted: None,
                 id: None,
                 raw: None,
+                duration_ms: None,
             }),
             ConversationItem::assistant(
                 "done",

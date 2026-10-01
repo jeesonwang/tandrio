@@ -1,7 +1,9 @@
 use crate::events::SamplingError;
+use std::time::Instant;
+
 use crate::stream::{
     error_payload_body, opt_u64, pointer_u64, remember_fault, token_usage_from_fields, AccumTool,
-    Delta, StreamFault,
+    Delta, ReasoningClock, StreamFault,
 };
 use protocol::{
     validate_provider_state_limits, ApiBackend, ConversationItem, ConversationResponse,
@@ -18,6 +20,7 @@ pub struct ChatCompletionsAccumulator {
     pub stop_reason: Option<StopReason>,
     pub fault: Option<StreamFault>,
     pub scope: ProviderScope,
+    reasoning_clock: ReasoningClock,
 }
 
 impl ChatCompletionsAccumulator {
@@ -37,6 +40,7 @@ impl ChatCompletionsAccumulator {
             stop_reason: None,
             fault: None,
             scope,
+            reasoning_clock: ReasoningClock::default(),
         }
     }
 
@@ -46,6 +50,10 @@ impl ChatCompletionsAccumulator {
     }
 
     pub fn apply_chunk(&mut self, v: &serde_json::Value) -> Vec<Delta> {
+        self.apply_chunk_at(v, Instant::now())
+    }
+
+    fn apply_chunk_at(&mut self, v: &serde_json::Value, now: Instant) -> Vec<Delta> {
         let mut out = Vec::new();
         if let Some(usage) = chat_usage_object(v) {
             self.usage = token_usage_from_fields(
@@ -57,19 +65,21 @@ impl ChatCompletionsAccumulator {
             );
         }
         if let Some(delta) = v.pointer("/choices/0/delta") {
+            // A boundary chunk can contain both thought and answer text.
+            // Start the clock and emit thinking before text freezes it.
+            if let Some(text) = first_reasoning_delta(delta) {
+                self.saw_output = true;
+                self.reasoning.push_str(text);
+                self.reasoning_clock.observe_thinking(0, now);
+                out.push(Delta::Thinking(text.to_string()));
+            }
             if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
                 if !text.is_empty() {
                     self.saw_output = true;
                     self.content.push_str(text);
+                    self.reasoning_clock.observe_text(now);
                     out.push(Delta::Text(text.to_string()));
                 }
-            }
-            // Providers repeat the same thought under more than one key.
-            // The first non-empty field wins so it is not stored twice.
-            if let Some(text) = first_reasoning_delta(delta) {
-                self.saw_output = true;
-                self.reasoning.push_str(text);
-                out.push(Delta::Thinking(text.to_string()));
             }
             if let Some(calls) = delta.get("tool_calls").and_then(|c| c.as_array()) {
                 for call in calls {
@@ -149,7 +159,9 @@ impl ChatCompletionsAccumulator {
         out
     }
 
-    pub fn into_response(self) -> Result<ConversationResponse, ProviderStateError> {
+    pub fn into_response(mut self) -> Result<ConversationResponse, ProviderStateError> {
+        self.reasoning_clock.finish(Instant::now());
+        let duration_ms = self.reasoning_clock.duration_ms(0);
         let mut items = Vec::new();
         if !self.reasoning.is_empty() {
             items.push(ConversationItem::Reasoning(ReasoningItem {
@@ -158,6 +170,7 @@ impl ChatCompletionsAccumulator {
                 encrypted: None,
                 id: None,
                 raw: None,
+                duration_ms,
             }));
         }
         let tools: Vec<ToolCall> = self
@@ -196,6 +209,7 @@ fn chat_cached_tokens(usage: &serde_json::Value) -> Option<u64> {
 }
 
 fn first_reasoning_delta(delta: &serde_json::Value) -> Option<&str> {
+    // Providers repeat thoughts under multiple keys; the first non-empty wins.
     for key in ["reasoning_content", "reasoning", "reasoning_text"] {
         if let Some(text) = delta.get(key).and_then(|value| value.as_str()) {
             if !text.is_empty() {
@@ -228,4 +242,37 @@ pub fn push_sse_line(
             message: e.to_string(),
         })?;
     Ok(acc.apply_chunk(&v))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reasoning_duration_freezes_when_first_chunk_also_contains_text() {
+        let start = Instant::now();
+        let mut acc = ChatCompletionsAccumulator::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "model",
+        ));
+        let deltas = acc.apply_chunk_at(
+            &json!({"choices":[{"delta":{"reasoning_content":"thought","content":"answer"}}]}),
+            start,
+        );
+        acc.apply_chunk_at(
+            &json!({"choices":[{"delta":{"content":" continued"}}]}),
+            start + Duration::from_millis(3200),
+        );
+        let response = acc.into_response().unwrap();
+        let ConversationItem::Reasoning(reasoning) = &response.items[0] else {
+            panic!("{:?}", response.items);
+        };
+        assert_eq!(reasoning.duration_ms, Some(0));
+        assert_eq!(response.text(), "answer continued");
+        assert!(matches!(&deltas[..], [Delta::Thinking(_), Delta::Text(_)]));
+    }
 }

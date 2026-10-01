@@ -2,6 +2,8 @@ pub mod chat_completions;
 pub mod messages;
 pub mod responses;
 
+use std::time::Instant;
+
 use protocol::{
     pack_responses_tool_id, ApiBackend, ConversationItem, TokenUsage, ToolCall, UsageCompleteness,
 };
@@ -318,8 +320,68 @@ fn strip_one_space(s: &str) -> &str {
     s.strip_prefix(' ').unwrap_or(s)
 }
 
+/// One reasoning segment's wall clock. Text freezes every open segment. Tool
+/// argument streaming does not: the transcript card stays open until the tool
+/// is prepared, which is when the response is assembled.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ReasoningClock {
+    segments: Vec<ReasoningSegment>,
+}
+
+#[derive(Debug, Clone)]
+struct ReasoningSegment {
+    key: u64,
+    start: Instant,
+    end: Option<Instant>,
+}
+
+impl ReasoningClock {
+    pub(crate) fn observe_thinking(&mut self, key: u64, now: Instant) {
+        if self.segments.iter().any(|segment| segment.key == key) {
+            return;
+        }
+        self.segments.push(ReasoningSegment {
+            key,
+            start: now,
+            end: None,
+        });
+    }
+
+    /// Freeze segments that are still open. A later text delta is a no-op.
+    pub(crate) fn observe_text(&mut self, now: Instant) {
+        for segment in &mut self.segments {
+            if segment.end.is_none() {
+                segment.end = Some(now);
+            }
+        }
+    }
+
+    pub(crate) fn finish(&mut self, now: Instant) {
+        self.observe_text(now);
+    }
+
+    pub(crate) fn duration_ms(&self, key: u64) -> Option<u64> {
+        let segment = self.segments.iter().find(|segment| segment.key == key)?;
+        let end = segment.end.unwrap_or(segment.start);
+        Some(millis_between(segment.start, end))
+    }
+
+    pub(crate) fn durations_ms(&self) -> Vec<u64> {
+        self.segments
+            .iter()
+            .filter_map(|segment| self.duration_ms(segment.key))
+            .collect()
+    }
+}
+
+fn millis_between(start: Instant, end: Instant) -> u64 {
+    u64::try_from(end.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     const SENTINEL: &str = "SSE-PAYLOAD-SENTINEL-DO-NOT-ECHO";
@@ -380,5 +442,30 @@ mod tests {
         let rendered = format!("{err} {err:?}");
         assert!(!rendered.contains(SENTINEL), "{rendered}");
         assert!(!rendered.contains("aaa"), "{rendered}");
+    }
+
+    #[test]
+    fn reasoning_clock_text_freezes_and_finish_covers_tool_only_segments() {
+        let start = Instant::now();
+        let mut clock = ReasoningClock::default();
+        clock.observe_thinking(0, start);
+        clock.observe_text(start + Duration::from_millis(3200));
+        clock.finish(start + Duration::from_millis(9000));
+        assert_eq!(clock.duration_ms(0), Some(3200));
+
+        let mut tools = ReasoningClock::default();
+        tools.observe_thinking(1, start);
+        tools.finish(start + Duration::from_millis(400));
+        assert_eq!(tools.duration_ms(1), Some(400));
+        assert_eq!(tools.duration_ms(2), None);
+
+        let mut split = ReasoningClock::default();
+        split.observe_thinking(0, start);
+        split.observe_text(start + Duration::from_millis(100));
+        split.observe_thinking(1, start + Duration::from_millis(500));
+        split.finish(start + Duration::from_millis(800));
+        assert_eq!(split.duration_ms(0), Some(100));
+        assert_eq!(split.duration_ms(1), Some(300));
+        assert_eq!(split.durations_ms(), vec![100, 300]);
     }
 }

@@ -199,6 +199,7 @@ fn reasoning_signature_replays_as_thinking_block() {
                 encrypted: Some("sig-1".into()),
                 id: None,
                 raw: None,
+                duration_ms: None,
             }),
             ConversationItem::assistant("answer", vec![]),
         ],
@@ -232,6 +233,7 @@ fn foreign_backend_reasoning_is_skipped_not_leaked() {
                 encrypted: Some("e".into()),
                 id: None,
                 raw: Some(raw(r#"{"type":"reasoning","encrypted_content":"e"}"#)),
+                duration_ms: None,
             }),
             ConversationItem::assistant("a", vec![]),
         ],
@@ -289,6 +291,7 @@ fn unsigned_thinking_replays_as_text_before_the_answer() {
                 encrypted: None,
                 id: None,
                 raw: None,
+                duration_ms: None,
             }),
             ConversationItem::assistant(
                 "answer",
@@ -331,6 +334,7 @@ fn redacted_thinking_replays_before_tool_use() {
                 encrypted: Some("should-not-send".into()),
                 id: None,
                 raw: Some(raw(r#"{"type":"redacted_thinking","data":"opaque-data"}"#)),
+                duration_ms: None,
             }),
             ConversationItem::assistant(
                 "",
@@ -378,6 +382,7 @@ fn foreign_redacted_thinking_is_not_leaked() {
                 raw: Some(raw(
                     r#"{"type":"redacted_thinking","data":"opaque-secret"}"#,
                 )),
+                duration_ms: None,
             }),
             ConversationItem::assistant("a", vec![]),
         ],
@@ -436,6 +441,7 @@ fn reasoning_merges_into_assistant_before_tool_results() {
                 encrypted: Some("sig-1".into()),
                 id: None,
                 raw: None,
+                duration_ms: None,
             }),
             ConversationItem::assistant(
                 "",

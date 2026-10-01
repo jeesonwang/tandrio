@@ -220,7 +220,7 @@ Thought {
 
 - live Thought 以 `text = Some(String::new())` 开始，`ReasoningDelta.text` 追加到其中；不再丢弃推理正文。
 - live Thought 默认折叠，header 为 `◆ Thinking…`，用户可以在运行中展开。
-- Thought 收口后默认折叠，header 必须为 `◆ Thought: 3.2s`；没有时长时为 `◆ Thought`。
+- Thought 收口后默认折叠，header 必须为 `◆ Thought for 3.2s`（`Thought` 为加粗动词，` for 3.2s` 为暗色说明）；没有时长时为 `◆ Thought`。
 - 展开时 header 下方显示完整已缓存思考文本。
 - 历史 `ConversationItem::Reasoning` 回放为完成且默认折叠的 Thought；非空 `ReasoningItem.text` 复制正文，`None` 或空文本（只有 encrypted/raw provider state）统一保存为 `text = None`。展开这类条目显示暗色 `Thought details unavailable`。
 
@@ -466,7 +466,7 @@ Cargo.toml / crates/nanobuild/Cargo.toml         `unicode-segmentation` 与剪�
 
 ### transcript block
 
-- reasoning deltas 保存正文，完成 header 精确为 `Thought: 3.2s`。
+- reasoning deltas 保存正文，完成 header 精确为 `Thought for 3.2s`。回放使用 `ReasoningItem.duration_ms`；没有该字段时 header 为 `Thought`。
 - live/completed/replay Thought 默认折叠。
 - 工具运行默认展开，完成保持用户折叠状态。
 - 并发同名工具按 call ID 更新。

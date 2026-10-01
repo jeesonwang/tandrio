@@ -1270,6 +1270,7 @@ mod tests {
             encrypted: Some("enc".repeat(32)),
             id: Some("r1".into()),
             raw: Some(raw),
+            duration_ms: None,
         });
         let items = vec![
             ConversationItem::system("sys"),

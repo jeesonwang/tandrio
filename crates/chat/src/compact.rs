@@ -966,6 +966,7 @@ mod tests {
             encrypted: Some("secret-enc".into()),
             id: None,
             raw: None,
+            duration_ms: None,
         });
         let latest = ConversationItem::Reasoning(protocol::ReasoningItem {
             scope: protocol::ProviderScope::new(
@@ -977,6 +978,7 @@ mod tests {
             encrypted: None,
             id: None,
             raw: None,
+            duration_ms: None,
         });
         let items = vec![
             ConversationItem::system("sys"),
@@ -1466,6 +1468,7 @@ mod tests {
             encrypted: None,
             id: None,
             raw: None,
+            duration_ms: None,
         });
         let (asst, tool) = tool_pair("kept", "out");
         let dangling = ConversationItem::assistant(
@@ -1549,6 +1552,7 @@ mod tests {
                 encrypted: Some("enc-1".into()),
                 id: Some("rs_1".into()),
                 raw: None,
+                duration_ms: None,
             }),
             assistant,
             result,

@@ -5001,6 +5001,7 @@ fn oversized_provider_state_completed() -> SamplingEvent {
                 encrypted: Some("x".repeat(MAX_PROVIDER_ITEM_BYTES + 1)),
                 id: Some("r-oversize".into()),
                 raw: None,
+                duration_ms: None,
             },
         )]),
     }

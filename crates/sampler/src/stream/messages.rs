@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use protocol::{
     pack_responses_tool_id, validate_provider_state_limits, ApiBackend, ConversationItem,
@@ -11,7 +12,7 @@ const REDACTED_THINKING_TEXT: &str = "[Reasoning redacted]";
 
 use super::{
     error_payload_body, flush_assistant, opt_u64, remember_fault, token_usage_from_observed,
-    AccumTool, Delta, StreamFault,
+    AccumTool, Delta, ReasoningClock, StreamFault,
 };
 
 pub enum BlockKind {
@@ -42,6 +43,7 @@ pub struct MessagesAccumulator {
     output_tokens: Option<u64>,
     total_tokens: Option<u64>,
     provider_state_bytes: usize,
+    reasoning_clock: ReasoningClock,
 }
 
 impl MessagesAccumulator {
@@ -73,6 +75,7 @@ impl MessagesAccumulator {
             output_tokens: None,
             total_tokens: None,
             provider_state_bytes: 0,
+            reasoning_clock: ReasoningClock::default(),
         }
     }
 
@@ -181,6 +184,15 @@ impl MessagesAccumulator {
         event: &str,
         data: &serde_json::Value,
     ) -> Result<Vec<Delta>, ProviderStateError> {
+        self.apply_at(event, data, Instant::now())
+    }
+
+    fn apply_at(
+        &mut self,
+        event: &str,
+        data: &serde_json::Value,
+        now: Instant,
+    ) -> Result<Vec<Delta>, ProviderStateError> {
         let deltas = match event {
             "message_start" => {
                 if let Some(usage) = data.pointer("/message/usage") {
@@ -228,6 +240,7 @@ impl MessagesAccumulator {
                             self.blocks.insert(index, BlockKind::Thinking);
                             self.record_redacted(index, data)?;
                             self.saw_output = true;
+                            self.reasoning_clock.observe_thinking(u64::from(index), now);
                             vec![Delta::Thinking(REDACTED_THINKING_TEXT.to_string())]
                         }
                     }
@@ -245,9 +258,13 @@ impl MessagesAccumulator {
                 match delta["type"].as_str() {
                     Some("text_delta") => {
                         let text = delta["text"].as_str().unwrap_or("");
+                        if text.is_empty() {
+                            return Ok(vec![]);
+                        }
                         self.saw_output = true;
                         self.content.push_str(text);
                         self.text_blocks.entry(index).or_default().push_str(text);
+                        self.reasoning_clock.observe_text(now);
                         vec![Delta::Text(text.to_string())]
                     }
                     Some("input_json_delta") => {
@@ -273,6 +290,7 @@ impl MessagesAccumulator {
                         }
                         self.saw_output = true;
                         self.thinking.entry(index).or_default().push_str(text);
+                        self.reasoning_clock.observe_thinking(u64::from(index), now);
                         vec![Delta::Thinking(text.to_string())]
                     }
                     Some("signature_delta") => {
@@ -338,7 +356,8 @@ impl MessagesAccumulator {
         Ok(deltas)
     }
 
-    pub fn into_response(self) -> Result<ConversationResponse, ProviderStateError> {
+    pub fn into_response(mut self) -> Result<ConversationResponse, ProviderStateError> {
+        self.reasoning_clock.finish(Instant::now());
         let mut items: Vec<ConversationItem> = Vec::new();
         let mut pending_text = String::new();
         let mut pending_tools: Vec<ToolCall> = Vec::new();
@@ -353,6 +372,7 @@ impl MessagesAccumulator {
                             encrypted: None,
                             id: None,
                             raw: Some(ProviderRawItem::new(redacted_thinking_json(data))?),
+                            duration_ms: self.reasoning_clock.duration_ms(u64::from(*index)),
                         }));
                     } else {
                         let text = self.thinking.get(index).cloned().filter(|t| !t.is_empty());
@@ -368,6 +388,7 @@ impl MessagesAccumulator {
                                 encrypted,
                                 id: None,
                                 raw: None,
+                                duration_ms: self.reasoning_clock.duration_ms(u64::from(*index)),
                             }));
                         }
                     }
@@ -419,4 +440,65 @@ fn redacted_thinking_json(data: &str) -> String {
         "data": data,
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reasoning_duration_ignores_empty_and_missing_text_deltas() {
+        let start = Instant::now();
+        let mut acc =
+            MessagesAccumulator::new(ProviderScope::new(ApiBackend::Messages, "test", "model"));
+        acc.apply_at(
+            "content_block_start",
+            &json!({"index":0,"content_block":{"type":"thinking"}}),
+            start,
+        )
+        .unwrap();
+        acc.apply_at(
+            "content_block_delta",
+            &json!({"index":0,"delta":{"type":"thinking_delta","thinking":"thought"}}),
+            start,
+        )
+        .unwrap();
+        acc.apply_at(
+            "content_block_start",
+            &json!({"index":1,"content_block":{"type":"text","text":""}}),
+            start,
+        )
+        .unwrap();
+        let empty = acc
+            .apply_at(
+                "content_block_delta",
+                &json!({"index":1,"delta":{"type":"text_delta","text":""}}),
+                start + Duration::from_millis(100),
+            )
+            .unwrap();
+        let missing = acc
+            .apply_at(
+                "content_block_delta",
+                &json!({"index":1,"delta":{"type":"text_delta"}}),
+                start + Duration::from_millis(200),
+            )
+            .unwrap();
+        acc.apply_at(
+            "content_block_delta",
+            &json!({"index":1,"delta":{"type":"text_delta","text":"answer"}}),
+            start + Duration::from_millis(3200),
+        )
+        .unwrap();
+        let response = acc.into_response().unwrap();
+        let ConversationItem::Reasoning(reasoning) = &response.items[0] else {
+            panic!("{:?}", response.items);
+        };
+        assert_eq!(reasoning.duration_ms, Some(3200));
+        assert_eq!(response.text(), "answer");
+        assert!(empty.is_empty());
+        assert!(missing.is_empty());
+    }
 }

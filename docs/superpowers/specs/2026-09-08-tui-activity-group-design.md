@@ -88,10 +88,10 @@ Bash 默认展开不等于无限展示输出：保留现有输出预算、显示
 ⌄ Searched 5 patterns, Read 7 files
 ◆ Search  "chevron|caret" in **/*.rs in crates/nanobuild/src/tui
 ◆ Search  "◆|›" in **/*.rs in crates/nanobuild/src (31 matches in 5 files)
-◆ Thought: 2.6s
+◆ Thought for 2.6s
 ◆ Read  scrollback_pane.rs  (1271-1320 of 1419)
 ◆ Read  app.rs  (2889-2918 of 8146)
-◆ Thought: 1.3s
+◆ Thought for 1.3s
 ◆ Read  glyphs.rs  (311-340 of 727)
 ```
 
@@ -218,7 +218,7 @@ run 的 `group_id` 取第一个**工具**成员的 `EntryId`，但组头与该�
 | Read | `Read  {basename}  ({range})`，`range` 沿用现有 `read_range_text` |
 | List | `List  {path}  ({N entries})`，沿用现有 List 折叠头 |
 | Search | `Search  {compact summary}`，沿用现有 `compact_search_summary`（pattern / scope / matches） |
-| Thought | `Thought: {duration}` 或无时长时 `Thought` |
+| Thought | `Thought for {duration}` 或无时长时 `Thought` |
 | 失败工具 | 行尾 ` failed`（与单卡失败头一致） |
 | 运行中工具 | 行尾 ` running`，未选中也保留 `RUNNING` 色；选中时波纹仅作用于该标题行 |
 

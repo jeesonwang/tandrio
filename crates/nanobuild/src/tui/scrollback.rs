@@ -3436,6 +3436,7 @@ mod tests {
                 encrypted: Some("opaque".into()),
                 id: None,
                 raw: None,
+                duration_ms: None,
             },
         )]);
         let id = model.interactive_ids()[0];

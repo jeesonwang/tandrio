@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 use protocol::{
     pack_responses_tool_id, validate_provider_state_limits, ApiBackend, BackendToolCallItem,
@@ -11,7 +12,7 @@ use serde_json::value::RawValue;
 
 use super::{
     error_payload_body, flush_assistant, pointer_u64, remember_fault, token_usage_from_fields,
-    AccumTool, Delta, StreamFault,
+    AccumTool, Delta, ReasoningClock, StreamFault,
 };
 
 fn parse_usage(response: &serde_json::Value) -> Option<TokenUsage> {
@@ -28,6 +29,111 @@ fn parse_usage(response: &serde_json::Value) -> Option<TokenUsage> {
 struct CapturedOutputItem {
     raw: ProviderRawItem,
     value: serde_json::Value,
+}
+
+#[derive(Default)]
+struct ReasoningTimings {
+    clock: ReasoningClock,
+    identities: Vec<ReasoningIdentity>,
+}
+
+struct ReasoningIdentity {
+    output_index: Option<u64>,
+    item_id: Option<String>,
+}
+
+impl ReasoningTimings {
+    // Added/done packets can link item IDs to indices without starting a clock.
+    fn register(&mut self, output_index: Option<u64>, item_id: Option<&str>) -> u64 {
+        let key = item_id
+            .and_then(|id| {
+                self.identities
+                    .iter()
+                    .position(|item| item.item_id.as_deref() == Some(id))
+            })
+            .or_else(|| {
+                output_index.and_then(|index| {
+                    self.identities
+                        .iter()
+                        .position(|item| item.output_index == Some(index))
+                })
+            })
+            .or_else(|| {
+                if output_index.is_none() && item_id.is_none() {
+                    self.identities
+                        .iter()
+                        .position(|item| item.output_index.is_none() && item.item_id.is_none())
+                } else {
+                    None
+                }
+            });
+        let key = match key {
+            Some(key) => {
+                let identity = &mut self.identities[key];
+                identity.output_index = identity.output_index.or(output_index);
+                if identity.item_id.is_none() {
+                    identity.item_id = item_id.map(str::to_string);
+                }
+                key
+            }
+            None => {
+                self.identities.push(ReasoningIdentity {
+                    output_index,
+                    item_id: item_id.map(str::to_string),
+                });
+                self.identities.len() - 1
+            }
+        };
+        key as u64
+    }
+
+    fn observe(&mut self, data: &serde_json::Value, now: Instant) {
+        let key = self.register(
+            data["output_index"].as_u64(),
+            data["item_id"].as_str().filter(|id| !id.is_empty()),
+        );
+        self.clock.observe_thinking(key, now);
+    }
+
+    fn duration_ms(
+        &self,
+        output_index: u64,
+        item_id: Option<&str>,
+        only_reasoning_item: bool,
+    ) -> Option<u64> {
+        let key = item_id
+            .and_then(|id| {
+                self.identities
+                    .iter()
+                    .position(|item| item.item_id.as_deref() == Some(id))
+            })
+            .or_else(|| {
+                self.identities
+                    .iter()
+                    .position(|item| item.output_index == Some(output_index))
+            });
+        key.and_then(|key| self.clock.duration_ms(key as u64))
+            .or_else(|| {
+                // Legacy streams without either identity are safe to attach only
+                // when the terminal output contains a single reasoning item.
+                if only_reasoning_item {
+                    self.identities
+                        .iter()
+                        .position(|item| item.output_index.is_none() && item.item_id.is_none())
+                        .and_then(|key| self.clock.duration_ms(key as u64))
+                } else {
+                    None
+                }
+            })
+    }
+
+    fn single_duration_ms(&self) -> Option<u64> {
+        let durations = self.clock.durations_ms();
+        match durations.as_slice() {
+            [duration] => Some(*duration),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -136,12 +242,18 @@ fn parse_done_item(raw_data: &str) -> Option<(u32, Box<RawValue>)> {
 
 fn items_from_output(
     scope: &ProviderScope,
-    output: &[CapturedOutputItem],
+    output: &[(u64, CapturedOutputItem)],
+    reasoning_timings: &ReasoningTimings,
 ) -> Vec<ConversationItem> {
     let mut items = Vec::new();
     let mut text = String::new();
     let mut tool_calls = Vec::new();
-    for captured in output {
+    let only_reasoning_item = output
+        .iter()
+        .filter(|(_, item)| item.value["type"].as_str() == Some("reasoning"))
+        .count()
+        == 1;
+    for (output_index, captured) in output {
         let item = &captured.value;
         match item["type"].as_str() {
             Some("reasoning") => {
@@ -163,6 +275,11 @@ fn items_from_output(
                     encrypted,
                     id: item["id"].as_str().map(str::to_string),
                     raw: Some(captured.raw.clone()),
+                    duration_ms: reasoning_timings.duration_ms(
+                        *output_index,
+                        item["id"].as_str(),
+                        only_reasoning_item,
+                    ),
                 }));
             }
             Some("message") => {
@@ -211,9 +328,10 @@ pub struct ResponsesAccumulator {
     pub stop_reason: Option<StopReason>,
     pub fault: Option<StreamFault>,
     pub scope: ProviderScope,
-    output_items: Option<Vec<ConversationItem>>,
+    output_items: Option<Vec<(u64, CapturedOutputItem)>>,
     done_items: BTreeMap<u32, CapturedOutputItem>,
     provider_state_bytes: usize,
+    reasoning_timings: ReasoningTimings,
 }
 
 impl ResponsesAccumulator {
@@ -237,19 +355,29 @@ impl ResponsesAccumulator {
             output_items: None,
             done_items: BTreeMap::new(),
             provider_state_bytes: 0,
+            reasoning_timings: ReasoningTimings::default(),
         }
     }
 
     fn ingest_terminal_output(&mut self, raw_data: &str) -> Result<(), ProviderStateError> {
         if let Some(output) = parse_completed_output(raw_data) {
             let (captured, total) = capture_output_items(&output)?;
-            self.output_items = Some(items_from_output(&self.scope, &captured));
+            self.output_items = Some(
+                captured
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, item)| (index as u64, item))
+                    .collect(),
+            );
             self.done_items.clear();
             self.provider_state_bytes = total;
         } else if !self.done_items.is_empty() {
-            let captured: Vec<CapturedOutputItem> =
-                std::mem::take(&mut self.done_items).into_values().collect();
-            self.output_items = Some(items_from_output(&self.scope, &captured));
+            self.output_items = Some(
+                std::mem::take(&mut self.done_items)
+                    .into_iter()
+                    .map(|(index, item)| (u64::from(index), item))
+                    .collect(),
+            );
         }
         Ok(())
     }
@@ -265,6 +393,16 @@ impl ResponsesAccumulator {
         data: &serde_json::Value,
         raw_data: &str,
     ) -> Result<Vec<Delta>, ProviderStateError> {
+        self.apply_at(event, data, raw_data, Instant::now())
+    }
+
+    fn apply_at(
+        &mut self,
+        event: &str,
+        data: &serde_json::Value,
+        raw_data: &str,
+        now: Instant,
+    ) -> Result<Vec<Delta>, ProviderStateError> {
         match event {
             "response.output_text.delta" => {
                 let text = data.get("delta").and_then(|d| d.as_str()).unwrap_or("");
@@ -273,6 +411,7 @@ impl ResponsesAccumulator {
                 }
                 self.saw_output = true;
                 self.content.push_str(text);
+                self.reasoning_timings.clock.observe_text(now);
                 Ok(vec![Delta::Text(text.to_string())])
             }
             "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
@@ -282,10 +421,18 @@ impl ResponsesAccumulator {
                 }
                 self.saw_output = true;
                 self.reasoning.push_str(text);
+                self.reasoning_timings.observe(data, now);
                 Ok(vec![Delta::Thinking(text.to_string())])
             }
             "response.output_item.added" => {
                 let item = &data["item"];
+                if item["type"].as_str() == Some("reasoning") {
+                    self.reasoning_timings.register(
+                        data["output_index"].as_u64(),
+                        item["id"].as_str().filter(|id| !id.is_empty()),
+                    );
+                    return Ok(vec![]);
+                }
                 if item["type"].as_str() != Some("function_call") {
                     return Ok(vec![]);
                 }
@@ -355,6 +502,12 @@ impl ResponsesAccumulator {
                         without_previous,
                         captured_provider_state_bytes(&captured),
                     )?;
+                    if captured.value["type"].as_str() == Some("reasoning") {
+                        self.reasoning_timings.register(
+                            Some(u64::from(index)),
+                            captured.value["id"].as_str().filter(|id| !id.is_empty()),
+                        );
+                    }
                     self.done_items.insert(index, captured);
                     self.provider_state_bytes = total;
                     self.saw_output = true;
@@ -395,10 +548,11 @@ impl ResponsesAccumulator {
         }
     }
 
-    pub fn into_response(self) -> Result<ConversationResponse, ProviderStateError> {
+    pub fn into_response(mut self) -> Result<ConversationResponse, ProviderStateError> {
+        self.reasoning_timings.clock.finish(Instant::now());
         let streamed_reasoning = self.reasoning;
         let mut items = match self.output_items {
-            Some(items) => items,
+            Some(output) => items_from_output(&self.scope, &output, &self.reasoning_timings),
             None => {
                 let tools: Vec<ToolCall> = self
                     .tools
@@ -421,6 +575,7 @@ impl ResponsesAccumulator {
                 encrypted: None,
                 id: None,
                 raw: None,
+                duration_ms: self.reasoning_timings.single_duration_ms(),
             });
             if let Some(index) = items
                 .iter()
@@ -451,4 +606,306 @@ fn reasoning_item_covers_replay(item: &ConversationItem) -> bool {
             .as_ref()
             .is_some_and(|text| !text.is_empty())
         || reasoning.raw.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn accumulator() -> ResponsesAccumulator {
+        ResponsesAccumulator::new(ProviderScope::new(ApiBackend::Responses, "test", "model"))
+    }
+
+    fn apply(acc: &mut ResponsesAccumulator, event: &str, data: Value, at: Instant) {
+        acc.apply_at(event, &data, &data.to_string(), at).unwrap();
+    }
+
+    fn reasoning_durations(acc: ResponsesAccumulator) -> Vec<Option<u64>> {
+        acc.into_response()
+            .unwrap()
+            .items
+            .into_iter()
+            .filter_map(|item| match item {
+                ConversationItem::Reasoning(reasoning) => Some(reasoning.duration_ms),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn reasoning(id: &str, text: &str) -> Value {
+        json!({"type":"reasoning","id":id,"summary":[{"type":"summary_text","text":text}]})
+    }
+
+    fn text(text: &str) -> Value {
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]})
+    }
+
+    #[test]
+    fn reasoning_duration_skips_unstreamed_terminal_items() {
+        let start = Instant::now();
+        let mut acc = accumulator();
+        apply(
+            &mut acc,
+            "response.reasoning_summary_text.delta",
+            json!({"output_index":3,"item_id":"rs_visible","delta":"visible"}),
+            start,
+        );
+        apply(
+            &mut acc,
+            "response.output_text.delta",
+            json!({"output_index":4,"delta":"answer"}),
+            start + Duration::from_millis(3200),
+        );
+        apply(
+            &mut acc,
+            "response.completed",
+            json!({"response":{"output":[text("before"), reasoning("rs_hidden", "hidden"), {"type":"web_search_call","id":"ws_1"}, reasoning("rs_visible", "visible"), text("answer")]}}),
+            start,
+        );
+        assert_eq!(reasoning_durations(acc), [None, Some(3200)]);
+    }
+
+    #[test]
+    fn reasoning_duration_is_recorded_for_each_streamed_item() {
+        let start = Instant::now();
+        let mut acc = accumulator();
+        apply(
+            &mut acc,
+            "response.reasoning_text.delta",
+            json!({"output_index":0,"delta":"first"}),
+            start,
+        );
+        apply(
+            &mut acc,
+            "response.output_text.delta",
+            json!({"output_index":1,"delta":"first answer"}),
+            start + Duration::from_millis(100),
+        );
+        apply(
+            &mut acc,
+            "response.reasoning_text.delta",
+            json!({"output_index":2,"delta":"second"}),
+            start + Duration::from_millis(500),
+        );
+        apply(
+            &mut acc,
+            "response.output_text.delta",
+            json!({"output_index":3,"delta":"second answer"}),
+            start + Duration::from_millis(800),
+        );
+        apply(
+            &mut acc,
+            "response.completed",
+            json!({"response":{"output":[reasoning("rs_first", "first"), text("first answer"), reasoning("rs_second", "second"), text("second answer")]}}),
+            start,
+        );
+        assert_eq!(reasoning_durations(acc), [Some(100), Some(300)]);
+    }
+
+    #[test]
+    fn reasoning_duration_matches_item_id_without_output_index() {
+        let start = Instant::now();
+        let mut acc = accumulator();
+        apply(
+            &mut acc,
+            "response.reasoning_text.delta",
+            json!({"item_id":"rs_visible","delta":"visible"}),
+            start,
+        );
+        apply(
+            &mut acc,
+            "response.output_text.delta",
+            json!({"delta":"answer"}),
+            start + Duration::from_millis(3200),
+        );
+        apply(
+            &mut acc,
+            "response.completed",
+            json!({"response":{"output":[reasoning("rs_hidden", "hidden"), reasoning("rs_visible", "visible"), text("answer")]}}),
+            start,
+        );
+        assert_eq!(reasoning_durations(acc), [None, Some(3200)]);
+    }
+
+    #[test]
+    fn reasoning_duration_keeps_sparse_done_item_indices() {
+        let start = Instant::now();
+        let mut acc = accumulator();
+        apply(
+            &mut acc,
+            "response.output_item.done",
+            json!({"output_index":4,"item":{"type":"reasoning","encrypted_content":"enc","summary":[]}}),
+            start,
+        );
+        apply(
+            &mut acc,
+            "response.reasoning_text.delta",
+            json!({"output_index":9,"delta":"visible"}),
+            start,
+        );
+        apply(
+            &mut acc,
+            "response.output_text.delta",
+            json!({"delta":"answer"}),
+            start + Duration::from_millis(3200),
+        );
+        apply(
+            &mut acc,
+            "response.output_item.done",
+            json!({"output_index":9,"item":{"type":"reasoning","summary":[{"type":"summary_text","text":"visible"}]}}),
+            start,
+        );
+        apply(
+            &mut acc,
+            "response.completed",
+            json!({"type":"response.completed"}),
+            start,
+        );
+        assert_eq!(reasoning_durations(acc), [None, Some(3200)]);
+    }
+
+    #[test]
+    fn reasoning_duration_links_index_and_id_deltas_via_added_item() {
+        let start = Instant::now();
+        let mut acc = accumulator();
+        apply(
+            &mut acc,
+            "response.output_item.added",
+            json!({"output_index":9,"item":{"type":"reasoning","id":"rs_visible"}}),
+            start,
+        );
+        apply(
+            &mut acc,
+            "response.reasoning_text.delta",
+            json!({"output_index":9,"delta":"vis"}),
+            start,
+        );
+        apply(
+            &mut acc,
+            "response.reasoning_text.delta",
+            json!({"item_id":"rs_visible","delta":"ible"}),
+            start + Duration::from_millis(100),
+        );
+        apply(
+            &mut acc,
+            "response.output_text.delta",
+            json!({"delta":"answer"}),
+            start + Duration::from_millis(3200),
+        );
+        apply(
+            &mut acc,
+            "response.output_item.done",
+            json!({"output_index":9,"item":{"type":"reasoning","summary":[{"type":"summary_text","text":"visible"}]}}),
+            start,
+        );
+        apply(
+            &mut acc,
+            "response.completed",
+            json!({"type":"response.completed"}),
+            start,
+        );
+        assert_eq!(reasoning_durations(acc), [Some(3200)]);
+    }
+
+    #[test]
+    fn reasoning_duration_is_absent_for_added_but_unstreamed_items() {
+        let start = Instant::now();
+        let mut acc = accumulator();
+        apply(
+            &mut acc,
+            "response.output_item.added",
+            json!({"output_index":0,"item":reasoning("rs_hidden", "hidden")}),
+            start,
+        );
+        apply(
+            &mut acc,
+            "response.completed",
+            json!({"response":{"output":[reasoning("rs_hidden", "hidden")]}}),
+            start,
+        );
+        assert_eq!(reasoning_durations(acc), [None]);
+    }
+
+    #[test]
+    fn reasoning_duration_preserves_indexed_delta_fallback() {
+        let start = Instant::now();
+        let mut acc = accumulator();
+        apply(
+            &mut acc,
+            "response.reasoning_text.delta",
+            json!({"output_index":3,"item_id":"rs_visible","delta":"visible"}),
+            start,
+        );
+        apply(
+            &mut acc,
+            "response.output_text.delta",
+            json!({"delta":"answer"}),
+            start + Duration::from_millis(3200),
+        );
+        apply(
+            &mut acc,
+            "response.completed",
+            json!({"response":{"output":[text("answer")]}}),
+            start,
+        );
+        assert_eq!(reasoning_durations(acc), [Some(3200)]);
+    }
+
+    #[test]
+    fn reasoning_duration_does_not_guess_between_unidentified_items() {
+        let start = Instant::now();
+        let mut acc = accumulator();
+        apply(
+            &mut acc,
+            "response.reasoning_text.delta",
+            json!({"delta":"visible"}),
+            start,
+        );
+        apply(
+            &mut acc,
+            "response.output_text.delta",
+            json!({"delta":"answer"}),
+            start + Duration::from_millis(3200),
+        );
+        apply(
+            &mut acc,
+            "response.completed",
+            json!({"response":{"output":[reasoning("rs_hidden", "hidden"), reasoning("rs_visible", "visible"), text("answer")]}}),
+            start,
+        );
+        assert_eq!(reasoning_durations(acc), [None, None]);
+    }
+
+    #[test]
+    fn reasoning_duration_preserves_unindexed_single_item_and_delta_fallback() {
+        for output in [
+            json!([reasoning("rs_visible", "visible"), text("answer")]),
+            json!([text("answer")]),
+        ] {
+            let start = Instant::now();
+            let mut acc = accumulator();
+            apply(
+                &mut acc,
+                "response.reasoning_text.delta",
+                json!({"delta":"visible"}),
+                start,
+            );
+            apply(
+                &mut acc,
+                "response.output_text.delta",
+                json!({"delta":"answer"}),
+                start + Duration::from_millis(3200),
+            );
+            apply(
+                &mut acc,
+                "response.completed",
+                json!({"response":{"output":output}}),
+                start,
+            );
+            assert_eq!(reasoning_durations(acc), [Some(3200)]);
+        }
+    }
 }

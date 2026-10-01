@@ -111,6 +111,7 @@ fn reasoning_and_backend_tool_items_persist_raw_and_sanitize_only_wire_copy() {
                 encrypted: Some("enc-1".into()),
                 id: Some("rs_1".into()),
                 raw: Some(raw(raw_json)),
+                duration_ms: None,
             }),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 scope: scope(ApiBackend::Responses, "openai", "gpt-test"),
@@ -157,6 +158,7 @@ fn same_backend_different_provider_or_model_is_not_replayed() {
         encrypted: Some("enc-p".into()),
         id: Some("rs_p".into()),
         raw: Some(raw(r#"{"type":"reasoning","encrypted_content":"enc-p"}"#)),
+        duration_ms: None,
     });
     let foreign_model = ConversationItem::Reasoning(ReasoningItem {
         scope: scope(ApiBackend::Responses, "openai", "model-a"),
@@ -164,6 +166,7 @@ fn same_backend_different_provider_or_model_is_not_replayed() {
         encrypted: Some("enc-m".into()),
         id: Some("rs_m".into()),
         raw: Some(raw(r#"{"type":"reasoning","encrypted_content":"enc-m"}"#)),
+        duration_ms: None,
     });
     let req = ConversationRequest {
         items: vec![
@@ -200,6 +203,7 @@ fn empty_id_only_reasoning_is_skipped() {
                 encrypted: None,
                 id: Some("rs_empty".into()),
                 raw: None,
+                duration_ms: None,
             }),
             ConversationItem::assistant("kept", vec![]),
         ],
@@ -475,6 +479,7 @@ fn reasoning_tool_history(source_scope: ProviderScope) -> Vec<ConversationItem> 
             raw: Some(raw(
                 r#"{"type":"reasoning","id":"rs_1","encrypted_content":"enc-1","summary":[]}"#,
             )),
+            duration_ms: None,
         }),
         ConversationItem::assistant(
             "working",

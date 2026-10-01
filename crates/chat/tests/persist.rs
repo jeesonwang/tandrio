@@ -457,6 +457,7 @@ async fn fill_missing_tool_results_skips_reasoning_between_assistant_and_result(
         encrypted: Some("sig".into()),
         id: None,
         raw: None,
+        duration_ms: None,
     }))
     .unwrap();
     let result = serde_json::to_string(&ConversationItem::tool_result("c1", "ok")).unwrap();
@@ -543,6 +544,7 @@ async fn same_scope_build_request_replays_opaque_items_byte_stable() {
         encrypted: Some("sig".into()),
         id: None,
         raw: None,
+        duration_ms: None,
     });
     let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
     let user = serde_json::to_string(&ConversationItem::user("hi")).unwrap();
@@ -580,6 +582,7 @@ async fn different_provider_scope_skips_opaque_but_keeps_history() {
         encrypted: Some("secret-enc".into()),
         id: None,
         raw: None,
+        duration_ms: None,
     });
     let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
     let user = serde_json::to_string(&ConversationItem::user("hi")).unwrap();

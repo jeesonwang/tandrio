@@ -296,6 +296,7 @@ async fn foreign_provider_scope_is_not_replayed() {
         encrypted: Some("secret-sig".into()),
         id: None,
         raw: None,
+        duration_ms: None,
     }))
     .await
     .unwrap();
@@ -341,6 +342,7 @@ async fn reasoning_only_turn_is_completed_not_empty() {
         encrypted: Some("sig".into()),
         id: None,
         raw: None,
+        duration_ms: None,
     });
     let spawned = spawn_session(
         vec![completed_items(vec![reasoning])],

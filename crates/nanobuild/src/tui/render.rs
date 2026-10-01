@@ -1134,19 +1134,32 @@ fn split_search_summary(header: &str) -> Vec<MdSpan> {
     spans
 }
 
+fn thought_verb_span(text: &str) -> MdSpan {
+    MdSpan {
+        text: text.to_string(),
+        style: SpanStyle {
+            role: SpanRole::Plain,
+            bold: true,
+            ..SpanStyle::default()
+        },
+        source_range: None,
+    }
+}
+
 fn thought_header_spans(live: bool, duration: Option<std::time::Duration>) -> Vec<MdSpan> {
-    let rest = if live {
-        "Thinking…".to_string()
+    let mut spans = vec![indicator_span(), md_plain(" ")];
+    if live {
+        spans.push(md_role("Thinking…", SpanRole::ToolAuxiliary));
     } else if let Some(d) = duration {
-        format!("Thought: {}", format_thought(d))
+        spans.push(thought_verb_span("Thought"));
+        spans.push(md_role(
+            format!(" for {}", format_thought(d)),
+            SpanRole::ToolAuxiliary,
+        ));
     } else {
-        "Thought".to_string()
-    };
-    vec![
-        indicator_span(),
-        md_role(" ", SpanRole::ToolAuxiliary),
-        md_role(rest, SpanRole::ToolAuxiliary),
-    ]
+        spans.push(thought_verb_span("Thought"));
+    }
+    spans
 }
 
 fn painted_thought(
@@ -3901,7 +3914,14 @@ mod tests {
             chrono::Local::now(),
             later,
         );
-        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thought: 3.2s"]);
+        assert_eq!(render_entry(&t.entries()[0], 80), ["◆ Thought for 3.2s"]);
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        assert!(painted[0].spans.iter().any(|span| {
+            span.text == "Thought" && span.style.bold && span.style.role == SpanRole::Plain
+        }));
+        assert!(painted[0].spans.iter().any(|span| {
+            span.text == " for 3.2s" && span.style.role == SpanRole::ToolAuxiliary
+        }));
         assert!(!render_transcript(&t, 80)
             .iter()
             .any(|line| line.contains("secret plan")));
@@ -3912,7 +3932,7 @@ mod tests {
         };
         t.toggle_collapsed(id);
         let lines = render_entry(&t.entries()[0], 80);
-        assert_eq!(lines[0], "◆ Thought: 3.2s");
+        assert_eq!(lines[0], "◆ Thought for 3.2s");
         assert!(lines.iter().any(|line| line.contains("secret plan")));
     }
 
@@ -3930,6 +3950,7 @@ mod tests {
                 encrypted: Some("opaque".into()),
                 id: None,
                 raw: None,
+                duration_ms: None,
             },
         )]);
         let id = match &t.entries()[0] {

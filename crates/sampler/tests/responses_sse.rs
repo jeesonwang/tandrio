@@ -424,6 +424,7 @@ fn summary_text_delta_is_kept_when_the_terminal_packet_has_no_reasoning_item() {
         ConversationItem::Reasoning(reasoning) => {
             assert_eq!(reasoning.text.as_deref(), Some("sumfull"));
             assert!(reasoning.raw.is_none());
+            assert!(reasoning.duration_ms.is_some());
         }
         other => panic!("{other:?}"),
     }
@@ -510,6 +511,7 @@ fn completed_output_captures_reasoning_before_assistant_and_keeps_raw_lexically(
             assert!(raw.as_json_str().contains("status"));
             assert!(raw.as_json_str().contains("unknown_future_field"));
             assert!(raw.as_json_str().contains("1e+02"));
+            assert_eq!(r.duration_ms, None);
         }
         other => panic!("{other:?}"),
     }
@@ -542,6 +544,7 @@ fn completed_output_captures_reasoning_before_assistant_and_keeps_raw_lexically(
         ConversationItem::Reasoning(reasoning) => {
             assert_eq!(reasoning.text.as_deref(), Some("thought"));
             assert!(reasoning.raw.is_some());
+            assert!(reasoning.duration_ms.is_some());
         }
         other => panic!("{other:?}"),
     }

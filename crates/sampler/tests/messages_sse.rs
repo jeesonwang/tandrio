@@ -620,6 +620,7 @@ fn thinking_signature_is_captured_into_reasoning_item() {
             assert_eq!(r.scope, messages_scope());
             assert_eq!(r.text.as_deref(), Some("deep"));
             assert_eq!(r.encrypted.as_deref(), Some("sig-9"));
+            assert!(r.duration_ms.is_some());
         }
         other => panic!("{other:?}"),
     }
@@ -649,6 +650,7 @@ fn signature_delta_appends_instead_of_replacing() {
     match &response.items[0] {
         ConversationItem::Reasoning(r) => {
             assert_eq!(r.encrypted.as_deref(), Some("sig-9"));
+            assert_eq!(r.duration_ms, None);
         }
         other => panic!("{other:?}"),
     }
@@ -702,6 +704,7 @@ fn text_thinking_text_keeps_provider_block_order() {
         ConversationItem::Reasoning(r) => {
             assert_eq!(r.text.as_deref(), Some("mid"));
             assert_eq!(r.encrypted.as_deref(), Some("sig"));
+            assert!(r.duration_ms.is_some());
         }
         other => panic!("{other:?}"),
     }
