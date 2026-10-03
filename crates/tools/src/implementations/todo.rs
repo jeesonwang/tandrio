@@ -112,6 +112,143 @@ pub fn format_prompt(items: &[TodoItem]) -> String {
     out
 }
 
+pub fn format_tool_result(before: &[TodoItem], after: &[TodoItem]) -> String {
+    if before.is_empty() && after.is_empty() {
+        return "No tasks currently tracked.".to_string();
+    }
+    let sentence = change_sentence(before, after);
+    if after.is_empty() {
+        return format!("{sentence}\n{}", format_prompt(after));
+    }
+    format!(
+        "{sentence}\n{}\n\n{}",
+        status_line(after),
+        format_prompt(after)
+    )
+}
+
+fn change_sentence(before: &[TodoItem], after: &[TodoItem]) -> String {
+    if !before.is_empty() && after.is_empty() {
+        return "Cleared all tasks.".to_string();
+    }
+    if before.is_empty() {
+        if let Some(started) = first_with_status(after, TodoStatus::InProgress) {
+            return format!(
+                "Created {} tasks, starting \"{}\".",
+                after.len(),
+                flatten_task_name(&started.content)
+            );
+        }
+        return format!("Created {} tasks.", after.len());
+    }
+    if before == after {
+        return "Todo list unchanged.".to_string();
+    }
+
+    let done = count_status(after, TodoStatus::Completed);
+    let total = after.len();
+    let newly_completed = count_matching(after, |item| newly_completed(before, item));
+    let started = first_newly_started(before, after);
+    if newly_completed > 0 {
+        if let Some(started) = started {
+            return format!(
+                "{done}/{total} · completed {newly_completed}, starting \"{}\".",
+                flatten_task_name(&started.content)
+            );
+        }
+        if after
+            .iter()
+            .all(|item| item.status == TodoStatus::Completed)
+        {
+            return format!("{done}/{total} · completed all.");
+        }
+        return format!("{done}/{total} · completed {newly_completed}.");
+    }
+    if let Some(started) = started {
+        return format!(
+            "{done}/{total} · starting \"{}\".",
+            flatten_task_name(&started.content)
+        );
+    }
+    let newly_cancelled = count_matching(after, |item| newly_cancelled(before, item));
+    if newly_cancelled > 0 {
+        return format!("{done}/{total} · cancelled {newly_cancelled}.");
+    }
+    format!("{done}/{total} · updated.")
+}
+
+fn status_line(items: &[TodoItem]) -> String {
+    let pending = count_status(items, TodoStatus::Pending);
+    let in_progress = count_status(items, TodoStatus::InProgress);
+    let completed = count_status(items, TodoStatus::Completed);
+    let cancelled = count_status(items, TodoStatus::Cancelled);
+    format!(
+        "Status: {pending} pending, {in_progress} in progress, {completed} completed, {cancelled} cancelled."
+    )
+}
+
+fn flatten_task_name(content: &str) -> String {
+    let mut flat = String::with_capacity(content.len());
+    for ch in content.chars() {
+        if ch == '\n' || ch == '\t' {
+            flat.push(' ');
+        } else {
+            flat.push(ch);
+        }
+    }
+    flat
+}
+
+fn count_status(items: &[TodoItem], status: TodoStatus) -> usize {
+    items.iter().filter(|item| item.status == status).count()
+}
+
+fn count_matching(items: &[TodoItem], mut pred: impl FnMut(&TodoItem) -> bool) -> usize {
+    items.iter().filter(|item| pred(item)).count()
+}
+
+fn first_with_status(items: &[TodoItem], status: TodoStatus) -> Option<&TodoItem> {
+    items.iter().find(|item| item.status == status)
+}
+
+fn first_newly_started<'a>(before: &[TodoItem], after: &'a [TodoItem]) -> Option<&'a TodoItem> {
+    after.iter().find(|item| newly_started(before, item))
+}
+
+fn item_before<'a>(before: &'a [TodoItem], id: &str) -> Option<&'a TodoItem> {
+    before.iter().find(|item| item.id == id)
+}
+
+fn newly_completed(before: &[TodoItem], item: &TodoItem) -> bool {
+    if item.status != TodoStatus::Completed {
+        return false;
+    }
+    match item_before(before, &item.id) {
+        Some(prior) => prior.status != TodoStatus::Completed,
+        None => false,
+    }
+}
+
+fn newly_started(before: &[TodoItem], item: &TodoItem) -> bool {
+    if item.status != TodoStatus::InProgress {
+        return false;
+    }
+    match item_before(before, &item.id) {
+        Some(prior) => prior.status != TodoStatus::InProgress,
+        None => true,
+    }
+}
+
+fn newly_cancelled(before: &[TodoItem], item: &TodoItem) -> bool {
+    if item.status != TodoStatus::Cancelled {
+        return false;
+    }
+    match item_before(before, &item.id) {
+        Some(prior) => prior.status != TodoStatus::Cancelled,
+        None => false,
+    }
+}
+
 fn duplicate_id(updates: &[TodoUpdate]) -> Option<&str> {
     let mut seen = HashSet::new();
     for update in updates {
@@ -197,9 +334,10 @@ impl Tool for TodoWriteTool {
 
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let mut state = self.todos.lock().expect("todos");
+        let before = state.items().to_vec();
         match apply_todos(&mut state, args.merge, &args.todos) {
             Ok(()) => {
-                let prompt = format_prompt(state.items());
+                let prompt = format_tool_result(&before, state.items());
                 let snapshot = TodoListSnapshot {
                     generation: state.generation(),
                     items: state.items().to_vec(),
@@ -408,7 +546,10 @@ mod tests {
             .await;
         assert!(ok.ok);
         assert_eq!(ok.summary, "todos");
-        assert_eq!(ok.prompt_text, "- [pending] a: read\n");
+        assert_eq!(
+            ok.prompt_text,
+            format_tool_result(&[], &[item("a", "read", TodoStatus::Pending)])
+        );
         assert!(ok.display.is_none());
 
         let extra = bridge
@@ -420,7 +561,13 @@ mod tests {
             )
             .await;
         assert!(extra.ok, "unknown fields and null content stay valid");
-        assert_eq!(extra.prompt_text, "- [pending] a: read\n");
+        assert_eq!(
+            extra.prompt_text,
+            format_tool_result(
+                &[item("a", "read", TodoStatus::Pending)],
+                &[item("a", "read", TodoStatus::Pending)],
+            )
+        );
 
         let merged = bridge
             .call(
@@ -430,7 +577,13 @@ mod tests {
                 "c2",
             )
             .await;
-        assert_eq!(merged.prompt_text, "- [completed] a: read\n");
+        assert_eq!(
+            merged.prompt_text,
+            format_tool_result(
+                &[item("a", "read", TodoStatus::Pending)],
+                &[item("a", "read", TodoStatus::Completed)],
+            )
+        );
         assert_eq!(
             bridge.todo_items(),
             vec![item("a", "read", TodoStatus::Completed)]
@@ -507,13 +660,204 @@ mod tests {
             first_list.items,
             vec![item("a", "one", TodoStatus::Pending)]
         );
-        assert_eq!(first.prompt_text, format_prompt(&first_list.items));
+        assert_eq!(
+            first.prompt_text,
+            format_tool_result(&[], &first_list.items)
+        );
         assert!(first_list.generation < second_list.generation);
         assert_eq!(
             second_list.items,
             vec![item("b", "two", TodoStatus::Pending)]
         );
-        assert_eq!(second.prompt_text, format_prompt(&second_list.items));
+        assert_eq!(
+            second.prompt_text,
+            format_tool_result(&first_list.items, &second_list.items)
+        );
         assert!(!first.prompt_text.contains("two"));
+    }
+
+    #[test]
+    fn format_tool_result_clears_a_non_empty_list() {
+        let before = vec![item("a", "read", TodoStatus::Pending)];
+        assert_eq!(
+            format_tool_result(&before, &[]),
+            "Cleared all tasks.\nNo tasks currently tracked."
+        );
+    }
+
+    #[test]
+    fn format_tool_result_creates_tasks_and_quotes_the_first_in_progress() {
+        let after = vec![
+            item("a", "read", TodoStatus::Pending),
+            item("b", "paint", TodoStatus::InProgress),
+        ];
+        assert_eq!(
+            format_tool_result(&[], &after),
+            "Created 2 tasks, starting \"paint\".\nStatus: 1 pending, 1 in progress, 0 completed, 0 cancelled.\n\n- [pending] a: read\n- [in_progress] b: paint\n"
+        );
+    }
+
+    #[test]
+    fn format_tool_result_flattens_newlines_and_tabs_only_in_the_quoted_name() {
+        let after = vec![item("b", "paint\nthe\twall", TodoStatus::InProgress)];
+        assert_eq!(
+            format_tool_result(&[], &after),
+            "Created 1 tasks, starting \"paint the wall\".\nStatus: 0 pending, 1 in progress, 0 completed, 0 cancelled.\n\n- [in_progress] b: paint\nthe\twall\n"
+        );
+    }
+
+    #[test]
+    fn format_tool_result_creates_tasks_without_in_progress() {
+        let after = vec![
+            item("a", "read", TodoStatus::Pending),
+            item("b", "done", TodoStatus::Completed),
+            item("c", "drop", TodoStatus::Cancelled),
+        ];
+        assert_eq!(
+            format_tool_result(&[], &after),
+            "Created 3 tasks.\nStatus: 1 pending, 0 in progress, 1 completed, 1 cancelled.\n\n- [pending] a: read\n- [completed] b: done\n- [cancelled] c: drop\n"
+        );
+    }
+
+    #[test]
+    fn format_tool_result_both_empty_is_only_the_empty_prompt() {
+        assert_eq!(format_tool_result(&[], &[]), "No tasks currently tracked.");
+    }
+
+    #[test]
+    fn format_tool_result_unchanged_list_keeps_the_checklist() {
+        let items = vec![
+            item("a", "read", TodoStatus::Pending),
+            item("b", "paint", TodoStatus::InProgress),
+            item("c", "done", TodoStatus::Completed),
+            item("d", "drop", TodoStatus::Cancelled),
+        ];
+        assert_eq!(
+            format_tool_result(&items, &items),
+            "Todo list unchanged.\nStatus: 1 pending, 1 in progress, 1 completed, 1 cancelled.\n\n- [pending] a: read\n- [in_progress] b: paint\n- [completed] c: done\n- [cancelled] d: drop\n"
+        );
+    }
+
+    #[test]
+    fn format_tool_result_completed_and_started_quotes_the_newly_started_item() {
+        let before = vec![
+            item("old", "stay", TodoStatus::InProgress),
+            item("a", "one", TodoStatus::Pending),
+            item("b", "two", TodoStatus::Pending),
+            item("c", "next", TodoStatus::Pending),
+        ];
+        let after = vec![
+            item("old", "stay", TodoStatus::InProgress),
+            item("a", "one", TodoStatus::Completed),
+            item("b", "two", TodoStatus::Completed),
+            item("c", "next", TodoStatus::InProgress),
+        ];
+        assert_eq!(
+            format_tool_result(&before, &after),
+            "2/4 · completed 2, starting \"next\".\nStatus: 0 pending, 2 in progress, 2 completed, 0 cancelled.\n\n- [in_progress] old: stay\n- [completed] a: one\n- [completed] b: two\n- [in_progress] c: next\n"
+        );
+    }
+
+    #[test]
+    fn format_tool_result_completed_all_when_every_item_is_completed() {
+        let before = vec![
+            item("a", "one", TodoStatus::Pending),
+            item("b", "two", TodoStatus::Completed),
+        ];
+        let after = vec![
+            item("a", "one", TodoStatus::Completed),
+            item("b", "two", TodoStatus::Completed),
+        ];
+        assert_eq!(
+            format_tool_result(&before, &after),
+            "2/2 · completed all.\nStatus: 0 pending, 0 in progress, 2 completed, 0 cancelled.\n\n- [completed] a: one\n- [completed] b: two\n"
+        );
+    }
+
+    #[test]
+    fn format_tool_result_completed_count_is_only_the_newly_completed() {
+        let before = vec![
+            item("a", "one", TodoStatus::Pending),
+            item("b", "two", TodoStatus::Completed),
+            item("c", "three", TodoStatus::Pending),
+        ];
+        let after = vec![
+            item("a", "one", TodoStatus::Completed),
+            item("b", "two", TodoStatus::Completed),
+            item("c", "three", TodoStatus::Pending),
+        ];
+        assert_eq!(
+            format_tool_result(&before, &after),
+            "2/3 · completed 1.\nStatus: 1 pending, 0 in progress, 2 completed, 0 cancelled.\n\n- [completed] a: one\n- [completed] b: two\n- [pending] c: three\n"
+        );
+    }
+
+    #[test]
+    fn format_tool_result_starting_quotes_a_later_new_item() {
+        let before = vec![
+            item("a", "old", TodoStatus::InProgress),
+            item("b", "next", TodoStatus::Pending),
+        ];
+        let after = vec![
+            item("a", "old", TodoStatus::InProgress),
+            item("b", "next", TodoStatus::InProgress),
+        ];
+        assert_eq!(
+            format_tool_result(&before, &after),
+            "0/2 · starting \"next\".\nStatus: 0 pending, 2 in progress, 0 completed, 0 cancelled.\n\n- [in_progress] a: old\n- [in_progress] b: next\n"
+        );
+    }
+
+    #[test]
+    fn format_tool_result_cancelled_count_ignores_items_already_cancelled() {
+        let before = vec![
+            item("a", "drop", TodoStatus::Pending),
+            item("b", "keep", TodoStatus::Completed),
+            item("c", "also", TodoStatus::Pending),
+        ];
+        let after = vec![
+            item("a", "drop", TodoStatus::Cancelled),
+            item("b", "keep", TodoStatus::Completed),
+            item("c", "also", TodoStatus::Cancelled),
+        ];
+        assert_eq!(
+            format_tool_result(&before, &after),
+            "1/3 · cancelled 2.\nStatus: 0 pending, 0 in progress, 1 completed, 2 cancelled.\n\n- [cancelled] a: drop\n- [completed] b: keep\n- [cancelled] c: also\n"
+        );
+    }
+
+    #[test]
+    fn format_tool_result_updated_for_new_completed_content_edit_and_reorder() {
+        let before = vec![
+            item("a", "read", TodoStatus::Pending),
+            item("b", "paint", TodoStatus::Pending),
+        ];
+        let appended = vec![
+            item("a", "read", TodoStatus::Pending),
+            item("b", "paint", TodoStatus::Pending),
+            item("c", "done already", TodoStatus::Completed),
+        ];
+        assert_eq!(
+            format_tool_result(&before, &appended),
+            "1/3 · updated.\nStatus: 2 pending, 0 in progress, 1 completed, 0 cancelled.\n\n- [pending] a: read\n- [pending] b: paint\n- [completed] c: done already\n"
+        );
+
+        let edited = vec![
+            item("a", "write", TodoStatus::Pending),
+            item("b", "paint", TodoStatus::Pending),
+        ];
+        assert_eq!(
+            format_tool_result(&before, &edited),
+            "0/2 · updated.\nStatus: 2 pending, 0 in progress, 0 completed, 0 cancelled.\n\n- [pending] a: write\n- [pending] b: paint\n"
+        );
+
+        let reordered = vec![
+            item("b", "paint", TodoStatus::Pending),
+            item("a", "read", TodoStatus::Pending),
+        ];
+        assert_eq!(
+            format_tool_result(&before, &reordered),
+            "0/2 · updated.\nStatus: 2 pending, 0 in progress, 0 completed, 0 cancelled.\n\n- [pending] b: paint\n- [pending] a: read\n"
+        );
     }
 }
