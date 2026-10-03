@@ -358,7 +358,7 @@ pub fn help_overlay_rows(session_id: &str) -> Vec<HelpRow> {
         ),
         ("Ctrl+D", "exit when input is empty"),
         ("Ctrl+R", "resume session"),
-        ("Ctrl+T", "hide or show the todo list"),
+        ("Ctrl+T", "collapse or expand the todo list"),
         ("Ctrl+Z", "undo"),
         ("? / Ctrl+.", "this help (? needs empty input)"),
         (
@@ -715,7 +715,7 @@ mod tests {
             .iter()
             .find(|row| row.label == "Ctrl+T")
             .expect("Ctrl+T help row");
-        assert_eq!(ctrl_t.detail, "hide or show the todo list");
+        assert_eq!(ctrl_t.detail, "collapse or expand the todo list");
         let esc = rows
             .iter()
             .find(|row| row.label == "Esc")

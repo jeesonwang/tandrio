@@ -2181,6 +2181,8 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
     }));
     v.draw().unwrap();
     assert!(buffer_has(&v, "task 5"));
+    let scrolled = v.todo_scroll;
+    assert!(scrolled > 0);
 
     assert!(v
         .handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL))
@@ -2188,16 +2190,40 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
     assert_eq!(v.input.buffer(), "draft");
     assert!(matches!(v.focus, Focus::Input));
     v.draw().unwrap();
-    assert!(!buffer_has(&v, "task 5"), "{}", v.test_backend());
-    assert_eq!(v.geometry.todo_list_area.height, 0);
+    assert_eq!(v.geometry.todo_list_area.height, 1);
     assert_eq!(v.todos.len(), 7);
     assert!(v.todo_hidden);
+    assert_eq!(v.todo_scroll, scrolled);
+    assert!(buffer_has(&v, "0/7 done"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "task 0"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "task 5"), "{}", v.test_backend());
+    let summary_y = (0..v.height)
+        .find(|y| buffer_row(&v, *y).contains("0/7 done"))
+        .unwrap();
+    v.handle_crossterm(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: 4,
+        row: summary_y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(v.todo_scroll, scrolled);
+    assert!(v.follow, "wheel on the summary must not scroll the list");
+    v.handle_crossterm(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 4,
+        row: summary_y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(matches!(v.focus, Focus::Input));
+    assert!(v.selection.is_none());
+    assert!(v.text_selection.is_none());
 
     v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
     v.draw().unwrap();
     assert!(buffer_has(&v, "task 5"));
     assert!(!buffer_has(&v, "task 0"));
     assert!(!v.todo_hidden);
+    assert_eq!(v.todo_scroll, scrolled);
     assert_eq!(v.input.buffer(), "draft");
 
     v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
@@ -2211,8 +2237,40 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
         generation: 2,
     });
     v.draw().unwrap();
-    assert!(!buffer_has(&v, "arrived hidden"), "{}", v.test_backend());
     assert!(v.todo_hidden);
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    assert!(buffer_has(&v, "0/1 done"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "0/7 done"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "arrived hidden"), "{}", v.test_backend());
+
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items: vec![
+            tools::TodoItem {
+                id: "p".into(),
+                content: "still waiting".into(),
+                status: tools::TodoStatus::Pending,
+            },
+            tools::TodoItem {
+                id: "n".into(),
+                content: "ship the summary".into(),
+                status: tools::TodoStatus::InProgress,
+            },
+            tools::TodoItem {
+                id: "c".into(),
+                content: "already shipped".into(),
+                status: tools::TodoStatus::Completed,
+            },
+        ],
+        prompt_text: String::new(),
+        generation: 3,
+    });
+    v.draw().unwrap();
+    assert!(v.todo_hidden);
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    assert!(buffer_has(&v, "1/3 done"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "ship the summary"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "still waiting"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "already shipped"), "{}", v.test_backend());
 
     v.clear_todos();
     v.apply_event(&SessionEvent::TodosUpdated {
@@ -2225,6 +2283,9 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
         generation: 1,
     });
     v.draw().unwrap();
+    assert!(v.todo_hidden);
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    assert!(buffer_has(&v, "0/1 done"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "after clear"), "{}", v.test_backend());
 
     v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
@@ -2240,13 +2301,15 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
     assert_eq!(v.input.buffer(), "draft");
     v.draw().unwrap();
     assert!(!buffer_has(&v, "after clear"));
+    assert!(buffer_has(&v, "0/1 done"), "{}", v.test_backend());
+    assert_eq!(v.geometry.todo_list_area.height, 1);
 
     let help = crate::tui::slash::help_overlay_rows("s");
     let ctrl_t = help
         .iter()
         .find(|row| row.label == "Ctrl+T")
         .expect("Ctrl+T help row");
-    assert_eq!(ctrl_t.detail, "hide or show the todo list");
+    assert_eq!(ctrl_t.detail, "collapse or expand the todo list");
 }
 
 #[tokio::test]

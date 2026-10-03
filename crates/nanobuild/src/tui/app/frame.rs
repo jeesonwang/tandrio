@@ -286,7 +286,7 @@ impl TuiView {
         let resume_home = dirs::home_dir();
         let resume_now = SystemTime::now();
         let theme = self.theme;
-        if !self.todo_scroll_manual && screen.todo_list.height > 0 {
+        if !self.todo_hidden && !self.todo_scroll_manual && screen.todo_list.height > 0 {
             let current = self
                 .todos
                 .iter()
@@ -298,15 +298,13 @@ impl TuiView {
                 current,
             );
         }
-        let todo_lines = if screen.todo_list.height > 0 {
-            render_todo_list_in(
-                &self.todos,
-                screen.todo_list,
-                todo_palette(theme),
-                self.todo_scroll,
-            )
-        } else {
+        let palette = todo_palette(theme);
+        let todo_lines = if screen.todo_list.height == 0 {
             Vec::new()
+        } else if self.todo_hidden {
+            render_todo_summary(&self.todos, screen.todo_list.width as usize, palette)
+        } else {
+            render_todo_list_in(&self.todos, screen.todo_list, palette, self.todo_scroll)
         };
 
         let draw_result = self.terminal.draw({

@@ -86,8 +86,8 @@ use super::overlays::{
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
 use super::todo_list::{
-    clamp_todo_scroll, clamp_todo_scroll_in, render_todo_list_in, todo_list_rows,
-    visible_todo_count,
+    clamp_todo_scroll, clamp_todo_scroll_in, render_todo_list_in, render_todo_summary,
+    todo_list_rows, visible_todo_count,
 };
 use super::turn_status::TurnStatus;
 #[cfg(test)]
@@ -515,7 +515,11 @@ impl TuiView {
 
     fn todo_list_row_budget(&self) -> u16 {
         if self.todo_hidden {
-            0
+            if self.todos.is_empty() {
+                0
+            } else {
+                1
+            }
         } else {
             todo_list_rows(self.todos.as_slice())
         }
@@ -551,6 +555,9 @@ impl TuiView {
         let pos = Position::new(column, row);
         if self.geometry.todo_list_area.height == 0 || !self.geometry.todo_list_area.contains(pos) {
             return false;
+        }
+        if self.todo_hidden {
+            return true;
         }
         self.todo_scroll_manual = true;
         let next = clamp_todo_scroll_in(
