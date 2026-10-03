@@ -94,6 +94,94 @@ pub(crate) fn render_todo_list_in(
     lines
 }
 
+pub(crate) fn render_todo_summary(
+    items: &[TodoItem],
+    width: usize,
+    palette: TodoPalette,
+) -> Vec<Line<'static>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let (completed, total) = progress(items);
+    let title = summary_title_spans(completed, total, palette);
+    let title_cols = spans_cols(&title);
+    let Some(current) = items
+        .iter()
+        .find(|item| item.status == TodoStatus::InProgress)
+    else {
+        return vec![clip_summary_line(title, width)];
+    };
+    let body = flatten_content(&current.content);
+    let (icon, task_style) = row_style(TodoStatus::InProgress, palette);
+    let sep = " · ";
+    let icon_prefix = format!("{icon} ");
+    let chrome_cols = title_cols
+        .saturating_add(UnicodeWidthStr::width(sep))
+        .saturating_add(UnicodeWidthStr::width(icon_prefix.as_str()));
+    if title_cols > width {
+        let mut spans = title;
+        spans.push(Span::styled(sep, dim_style(palette)));
+        spans.push(Span::styled(format!("{icon_prefix}{body}"), task_style));
+        return vec![clip_summary_line(spans, width)];
+    }
+    if chrome_cols > width {
+        return vec![clip_summary_line(title, width)];
+    }
+    let task = clip_body(&body, width.saturating_sub(chrome_cols));
+    let mut spans = title;
+    spans.push(Span::styled(sep, dim_style(palette)));
+    spans.push(Span::styled(format!("{icon_prefix}{task}"), task_style));
+    vec![Line::from(spans)]
+}
+
+fn summary_title_spans(completed: usize, total: usize, palette: TodoPalette) -> Vec<Span<'static>> {
+    vec![
+        Span::styled("≡", title_style(palette.header_accent)),
+        Span::styled(" ", title_style(palette.header_accent)),
+        Span::styled("Todos", title_style(palette.header_title)),
+        Span::styled(" ", title_style(palette.header_title)),
+        Span::styled(
+            format!("{completed}/{total} done"),
+            title_style(palette.header_accent),
+        ),
+    ]
+}
+
+fn dim_style(palette: TodoPalette) -> Style {
+    Style::default().fg(rgb(palette.dim))
+}
+
+fn clip_summary_line(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    if spans_cols(&spans) <= width {
+        return Line::from(spans);
+    }
+    clip_spans_from_end(spans, width)
+}
+
+fn clip_spans_from_end(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    if width == 0 {
+        return Line::from("");
+    }
+    let mut out = Vec::new();
+    let mut cols = 0usize;
+    for span in spans {
+        let text = span.content.as_ref();
+        let span_cols = UnicodeWidthStr::width(text);
+        if cols.saturating_add(span_cols) <= width {
+            cols = cols.saturating_add(span_cols);
+            out.push(span);
+            continue;
+        }
+        let keep = width.saturating_sub(cols);
+        let clipped = clip_columns(text, keep);
+        if !clipped.is_empty() {
+            out.push(Span::styled(clipped, span.style));
+        }
+        break;
+    }
+    Line::from(out)
+}
+
 fn progress(items: &[TodoItem]) -> (usize, usize) {
     let completed = items
         .iter()
@@ -296,7 +384,7 @@ fn rgb(color: (u8, u8, u8)) -> Color {
 
 #[cfg(test)]
 mod tests {
-    use super::{render_todo_list, todo_list_rows};
+    use super::{render_todo_list, render_todo_summary, todo_list_rows};
     use crate::config::ThemePreference;
     use crate::tui::todo_palette;
     use ratatui::style::{Color, Modifier};
@@ -502,5 +590,179 @@ mod tests {
         assert!(text_of(top).starts_with('╭') && text_of(top).ends_with('╮'));
         assert_eq!(line_width(top), 8);
         assert!(!text_of(top).contains("Todos"));
+    }
+
+    fn span_with<'a>(
+        line: &'a ratatui::text::Line<'a>,
+        needle: &str,
+    ) -> &'a ratatui::text::Span<'a> {
+        line.spans
+            .iter()
+            .find(|span| span.content.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle} in {}", text_of(line)))
+    }
+
+    fn assert_fg_bold(span: &ratatui::text::Span<'_>, color: (u8, u8, u8), bold: bool) {
+        assert_eq!(span.style.fg, Some(Color::Rgb(color.0, color.1, color.2)));
+        assert_eq!(span.style.add_modifier.contains(Modifier::BOLD), bold);
+        assert!(!span.style.add_modifier.contains(Modifier::CROSSED_OUT));
+    }
+
+    #[test]
+    fn render_todo_summary_counts_completed_without_a_task_name() {
+        let mut palette = todo_palette(ThemePreference::Oscura);
+        palette.header_accent = (7, 8, 9);
+        palette.header_title = (4, 5, 6);
+        palette.dim = (13, 14, 15);
+        assert!(render_todo_summary(&[], 40, palette).is_empty());
+        let items = [
+            item("wait", TodoStatus::Pending),
+            item("drop", TodoStatus::Cancelled),
+            item("shipped", TodoStatus::Completed),
+            item("also", TodoStatus::Completed),
+        ];
+        let lines = render_todo_summary(&items, 40, palette);
+        assert_eq!(lines.len(), 1);
+        let text = text_of(&lines[0]);
+        assert_eq!(text, "≡ Todos 2/4 done");
+        assert!(!text.contains("wait"));
+        assert!(!text.contains("drop"));
+        assert!(!text.contains("shipped"));
+        assert!(!text.contains('╭') && !text.contains('│') && !text.contains('─'));
+        assert_eq!(span_with(&lines[0], "≡").content.as_ref(), "≡");
+        assert_fg_bold(span_with(&lines[0], "≡"), palette.header_accent, true);
+        assert_eq!(span_with(&lines[0], "Todos").content.as_ref(), "Todos");
+        assert_fg_bold(span_with(&lines[0], "Todos"), palette.header_title, true);
+        assert_eq!(span_with(&lines[0], "done").content.as_ref(), "2/4 done");
+        assert_fg_bold(span_with(&lines[0], "done"), palette.header_accent, true);
+        assert!(lines[0]
+            .spans
+            .iter()
+            .all(|span| !span.content.contains('·')));
+        let cancelled = render_todo_summary(
+            &[
+                item("a", TodoStatus::Cancelled),
+                item("b", TodoStatus::Cancelled),
+            ],
+            40,
+            palette,
+        );
+        assert_eq!(text_of(&cancelled[0]), "≡ Todos 0/2 done");
+        let finished = render_todo_summary(
+            &[
+                item("a", TodoStatus::Completed),
+                item("b", TodoStatus::Completed),
+            ],
+            40,
+            palette,
+        );
+        assert_eq!(text_of(&finished[0]), "≡ Todos 2/2 done");
+        assert_eq!(render_todo_summary(&items, 0, palette).len(), 1);
+    }
+
+    #[test]
+    fn render_todo_summary_shows_the_first_in_progress_task() {
+        let mut palette = todo_palette(ThemePreference::Oscura);
+        palette.header_accent = (7, 8, 9);
+        palette.header_title = (4, 5, 6);
+        palette.in_progress = (10, 11, 12);
+        palette.dim = (13, 14, 15);
+        let lines = render_todo_summary(
+            &[
+                item("wait", TodoStatus::Pending),
+                item("first\none\ttwo", TodoStatus::InProgress),
+                item("second", TodoStatus::InProgress),
+                item("shipped", TodoStatus::Completed),
+            ],
+            80,
+            palette,
+        );
+        assert_eq!(lines.len(), 1);
+        let text = text_of(&lines[0]);
+        assert_eq!(text, "≡ Todos 1/4 done · ▶ first one two");
+        assert!(!text.contains("wait"));
+        assert!(!text.contains("second"));
+        assert!(!text.contains("shipped"));
+        assert!(!text.contains('\n') && !text.contains('\t'));
+        assert!(!text.contains('╭') && !text.contains('│'));
+        assert_eq!(span_with(&lines[0], "·").content.as_ref(), " · ");
+        assert_fg_bold(span_with(&lines[0], "·"), palette.dim, false);
+        let task = span_with(&lines[0], "▶");
+        assert_eq!(task.content.as_ref(), "▶ first one two");
+        assert_fg_bold(task, palette.in_progress, true);
+        assert_fg_bold(span_with(&lines[0], "Todos"), palette.header_title, true);
+        assert_eq!(span_with(&lines[0], "1/4").content.as_ref(), "1/4 done");
+        assert_fg_bold(span_with(&lines[0], "1/4"), palette.header_accent, true);
+    }
+
+    #[test]
+    fn render_todo_summary_clips_the_task_before_the_count() {
+        let palette = todo_palette(ThemePreference::Oscura);
+        let task = "abcdefghijklmnopqrstuvwxyz";
+        let items = [item(task, TodoStatus::InProgress)];
+        let wide = render_todo_summary(&items, 80, palette);
+        assert_eq!(text_of(&wide[0]), format!("≡ Todos 0/1 done · ▶ {task}"));
+        let chrome = "≡ Todos 0/1 done · ▶ ";
+        let chrome_cols = UnicodeWidthStr::width(chrome);
+        let width = chrome_cols + 4;
+        let lines = render_todo_summary(&items, width, palette);
+        assert_eq!(lines.len(), 1);
+        let text = text_of(&lines[0]);
+        assert!(text.starts_with(chrome), "{text}");
+        assert!(text.ends_with('…'), "{text}");
+        assert!(text.contains("0/1 done"));
+        assert!(!text.contains(task), "{text}");
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), width);
+        assert_eq!(
+            span_with(&lines[0], "0/1 done").content.as_ref(),
+            "0/1 done"
+        );
+        assert!(span_with(&lines[0], "Todos")
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert!(!span_with(&lines[0], "·")
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert!(span_with(&lines[0], "▶")
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        let exact = render_todo_summary(&items, chrome_cols, palette);
+        assert_eq!(text_of(&exact[0]), chrome);
+        let title_only = UnicodeWidthStr::width("≡ Todos 0/1 done");
+        let tight = render_todo_summary(&items, title_only, palette);
+        assert_eq!(text_of(&tight[0]), "≡ Todos 0/1 done");
+    }
+
+    #[test]
+    fn render_todo_summary_clips_the_line_when_the_count_does_not_fit() {
+        let mut palette = todo_palette(ThemePreference::Oscura);
+        palette.header_title = (4, 5, 6);
+        palette.header_accent = (7, 8, 9);
+        let title = "≡ Todos 0/1 done";
+        let title_cols = UnicodeWidthStr::width(title);
+        assert!(title_cols > 4);
+        let width = title_cols - 2;
+        let pending = render_todo_summary(&[item("zzzzzz", TodoStatus::Pending)], width, palette);
+        assert_eq!(pending.len(), 1);
+        let text = text_of(&pending[0]);
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), width);
+        assert!(title.starts_with(&text), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        assert!(!text.contains("zzzzzz"));
+        assert!(!text.contains('╭'));
+        assert_fg_bold(span_with(&pending[0], "Todos"), palette.header_title, true);
+        assert_fg_bold(span_with(&pending[0], "≡"), palette.header_accent, true);
+
+        let task = "n".repeat(40);
+        let full = format!("≡ Todos 0/1 done · ▶ {task}");
+        let clipped = render_todo_summary(&[item(&task, TodoStatus::InProgress)], width, palette);
+        let clipped_text = text_of(&clipped[0]);
+        assert_eq!(clipped_text, text);
+        assert!(full.starts_with(&clipped_text), "{clipped_text}");
+        assert!(!clipped_text.contains('▶'));
+        assert!(!clipped_text.contains('…'));
     }
 }
