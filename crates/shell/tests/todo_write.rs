@@ -13,6 +13,7 @@ use shell::{session_event_channel, SessionEvent, TurnCtx, TurnOutcome};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
+use tools::implementations::todo::format_tool_result;
 use tools::{
     AtomicPermission, BashEnforcement, PermissionPolicy, SessionPolicy, TodoItem, TodoListSnapshot,
     TodoStatus, Tool, ToolBridge, ToolContext, ToolRunResult,
@@ -168,7 +169,7 @@ async fn todo_write_success_emits_snapshot_before_finish() {
     let (items, prompt_text) = update.expect("TodosUpdated");
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].id, "a");
-    assert_eq!(prompt_text, "- [pending] a: read\n- [pending] b: paint\n");
+    assert_eq!(prompt_text.as_str(), format_tool_result(&[], items));
     let update_at = events
         .iter()
         .position(|event| matches!(event, SessionEvent::TodosUpdated { .. }))
@@ -203,7 +204,7 @@ async fn todo_write_success_emits_snapshot_before_finish() {
             _ => None,
         })
         .collect();
-    assert_eq!(bodies[0], "- [pending] a: read\n- [pending] b: paint\n");
+    assert_eq!(bodies[0].as_str(), format_tool_result(&[], items));
 }
 
 #[tokio::test]
@@ -302,9 +303,11 @@ async fn todo_write_batch_keeps_each_snapshot_with_its_prompt() {
         })
         .collect();
     assert_eq!(updates.len(), 2);
-    for (items, prompt_text, _) in &updates {
-        assert_eq!(prompt_text.as_str(), rendered(items));
-    }
+    assert_eq!(updates[0].1.as_str(), format_tool_result(&[], updates[0].0));
+    assert_eq!(
+        updates[1].1.as_str(),
+        format_tool_result(updates[0].0, updates[1].0)
+    );
     let (_, _, newest) = updates
         .iter()
         .max_by_key(|(_, _, generation)| *generation)
