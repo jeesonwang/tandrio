@@ -1,18 +1,20 @@
 # `todo_write`
 
 日期：2026-09-23  
-状态：待审核  
-实施计划：[2026-09-23-todo-write.md](../plans/2026-09-23-todo-write.md)  
+状态：清单卡片已落地。2026-10-04 的收起摘要和工具反馈已认可，代码尚未改。  
+实施计划：[2026-09-23-todo-write.md](../plans/2026-09-23-todo-write.md)（原卡片）。2026-10-04 修订的实施计划尚未另写文件。  
 范围：内置工具 `todo_write`，以及交互 TUI 里输入框上方的当前清单。  
-参考：Grok `xai-grok-tools` 的 `todo_write`（`merge`、按 id 合并、四种状态、重复 id 拒绝、只改状态时的自动合并）。Codex `update_plan` 只作对照，不采用它的工具名、`explanation`、无 id 的整表 `plan`，也不限制同时只有一个 `in_progress`。界面位置对齐本仓库队列列表：有内容就画在 composer 上方，调用成功后原地替换。  
+参考：Grok `xai-grok-tools` 的 `todo_write`（`merge`、按 id 合并、四种状态、重复 id 拒绝、只改状态时的自动合并）。Codex `update_plan` 只作对照，不采用它的工具名、`explanation`、无 id 的整表 `plan`，也不限制同时只有一个 `in_progress`。界面位置对齐本仓库队列列表：有内容就画在 composer 上方，调用成功后原地替换。收起后的一行和成功结果里的变更说明参考 Crush 的任务胶囊和 `todos` 工具反馈，不采用它的 `active_form`、40 列上限、进行中转圈，也不在全部完成时把摘要藏起来。  
 姊妹 spec：`2026-09-20-queue-inline-list-design.md`（队列带仍在 todo 带下面）、`2026-08-23-session-tui-design.md`（会话壳）、`2026-09-03-terminal-output-rendering-design.md`（工具卡片；本文不给 `todo_write` 加卡）、`2026-09-08-tui-activity-group-design.md`（不产生条目，因此不拆组）、`2026-09-08-mcp-skills-design.md`（无 Skill 时内置工具由 8 个变为 9 个）。  
-修订：新主题加一个 `Palette` 常量，并在 `palette()` 里加一支。清单颜色由 `Palette::todo()` 从基础色派生。绘制仍调用 `todo_palette(theme)`。见 `2026-09-26-tui-theme-palette.md`。
+修订：新主题加一个 `Palette` 常量，并在 `palette()` 里加一支。清单颜色由 `Palette::todo()` 从基础色派生。绘制仍调用 `todo_palette(theme)`。见 `2026-09-26-tui-theme-palette.md`。2026-10-04：Ctrl+T 收起后保留一行进度；成功的 `prompt_text` 在清单前写明这次改了什么。
 
 ## 1. 目标与非目标
 
 ### 目标
 
 - 模型用 `todo_write` 维护一份会话内清单。用户在输入框上方看到当前这一份，成功调用后原地更新。
+- Ctrl+T 收起卡片后，非空清单仍留下一行进度摘要。
+- 成功结果在清单正文之前写明这次创建、清空或状态变化。短摘要仍是单词 `todos`。
 - 语义与 Grok 的合并、替换、缺省和重复 id 规则一致，使已经会调用 `todo_write` 的模型不用改参数。
 - 工具不读不写工作区，默认不弹权限卡。
 - 滚动区不留 `todo_write` 工具卡。交给模型的结果文本仍写入会话，压缩和恢复时与其他工具结果同一路径。
@@ -20,7 +22,8 @@
 ### 非目标
 
 - 搜索、过滤、隐藏已完成项、聚焦、键盘改条目。
-- 在滚动区追加 Codex 式 “Updated Plan” 历史块。
+- 在滚动区追加 Codex 式 “Updated Plan” 历史块，或用一条工具卡展示本次变更。
+- 收起行上的转圈、Crush 的 `active_form`，以及把任务名限制在 40 列。
 - 同时只允许一个 `in_progress`。
 - `explanation`、优先级、`meta`。
 - 几轮未调用就提醒模型，或压缩时单独注入未完成项。
@@ -36,7 +39,7 @@
 | 状态 | `pending` / `in_progress` / `completed` / `cancelled` | 比 Codex 多一个取消态；允许多个 `in_progress` |
 | 存放 | 当前 `ToolBridge` 里的一份有序列表 | 与 bash 任务表一样随 bridge 走，不新加依赖 |
 | 界面 | 状态行和队列列表之间的卡片 | 有条目才占行；成功后整表替换，不往滚动区堆卡 |
-| 显示开关 | Ctrl+T 切换这张卡片 | 仍是同一张常驻卡片，不是另一块面板。隐藏只是高度变成 0 |
+| 显示开关 | Ctrl+T 在展开卡片和一行摘要之间切换 | 仍是同一份清单。非空时收起占 1 行；空清单不占行 |
 | 权限 | 列入 `AUTO_ALLOW_TOOLS` | 无文件副作用 |
 | 回放 | 结果文本进会话；清单面板只认本进程的 `TodosUpdated` | 恢复后模型仍看得见上次的 `prompt_text`，面板等下一次成功调用 |
 
@@ -85,12 +88,44 @@ Duplicate todo ID in request: "{id}". Each todo item must have a unique ID.
 
 `merge: true` 且 `todos` 为空：清单不变。`merge: false` 且 `todos` 为空：清单清空。
 
-成功时交给模型的 `prompt_text`：
+成功时交给模型的 `prompt_text` 由变更说明和清单正文组成。清单正文的规则不变：结果清单为空时，正文是 `No tasks currently tracked.`，后面不加换行。否则每个条目一行，行末有换行：`- [pending] {id}: {content}`。方括号里的词是 `pending`、`in_progress`、`completed`、`cancelled`。内容原样写入，不转义。
 
-- 清单为空：`No tasks currently tracked.`，后面不加换行。
-- 否则每个条目一行，行末有换行：`- [pending] {id}: {content}`。方括号里的词是 `pending`、`in_progress`、`completed`、`cancelled`。内容原样写入，不转义。
+变更说明在调用前克隆旧列表，按 id 和调用后的列表比较。任务名里的换行和制表符先改成空格，再放进直双引号，不额外转义。`{done}` 只数 `completed`，`{total}` 是结果清单的条数。`{n}` 也是结果条数。匹配按下面的顺序，命中一条就停：
 
-状态行用的短摘要是单词 `todos`，开始事件和成功结果都用它。工具运行期间状态行因此是 `Running todos…`，`-p` 的开始行是 `todo_write: todos`。参数还在写入时，状态文案是 `Updating todos…`。短摘要不是 `prompt_text`。
+| 顺序 | 条件 | 第一行 |
+| --- | --- | --- |
+| 1 | 调用前非空，调用后为空 | `Cleared all tasks.` |
+| 2 | 调用前为空，调用后非空，且结果里有 `in_progress` | `Created {n} tasks, starting "{内容}".` |
+| 3 | 调用前为空，调用后非空，没有 `in_progress` | `Created {n} tasks.` |
+| 4 | 调用前就是空的，调用后仍为空 | 没有变更说明，整段就是 `No tasks currently tracked.` |
+| 5 | id、顺序、正文、状态都没变 | `Todo list unchanged.` |
+| 6 | 既有新完成，也有新开始 | `{done}/{total} · completed {k}, starting "{内容}".` |
+| 7 | 有新完成，且每一项都是 `completed` | `{done}/{total} · completed all.` |
+| 8 | 有新完成 | `{done}/{total} · completed {k}.` |
+| 9 | 有新开始 | `{done}/{total} · starting "{内容}".` |
+| 10 | 有新取消 | `{done}/{total} · cancelled {k}.` |
+| 11 | 其余成功改动 | `{done}/{total} · updated.` |
+
+新完成：该 id 调用前已存在，调用前不是 `completed`，调用后是 `completed`。新开始：调用后是 `in_progress`，并且调用前不存在或不是 `in_progress`。新取消：该 id 调用前已存在，调用前不是 `cancelled`，调用后是 `cancelled`。`{k}` 是这一类的个数。第 2、6、9 行引号里的内容，是结果列表里第一个符合该句条件的 `in_progress` 项。因此摘要行上的第一项进行中任务，和句子里刚开始的那一项，可以不是同一条。
+
+结果清单非空时，第一行后面换行，再写一行四个数字都保留的计数，然后空一行，再写清单正文：
+
+```text
+Created 2 tasks, starting "paint".
+Status: 1 pending, 1 in progress, 0 completed, 0 cancelled.
+
+- [pending] a: read
+- [in_progress] b: paint
+```
+
+清空没有 Status 行，第二行就是空清单正文：
+
+```text
+Cleared all tasks.
+No tasks currently tracked.
+```
+
+状态行用的短摘要是单词 `todos`，开始事件和成功结果都用它。工具运行期间状态行因此是 `Running todos…`，`-p` 的开始行是 `todo_write: todos`。参数还在写入时，状态文案是 `Updating todos…`。短摘要不是 `prompt_text`。`-p` 在成功时打印的是带变更说明的整段 `prompt_text`。
 
 `tool_label("todo_write")` 为 `Todos`。这只用于万一有标题要画的路径；正常路径不画卡片。
 
@@ -104,7 +139,7 @@ Duplicate todo ID in request: "{id}". Each todo item must have a unique ID.
 SessionEvent::TodosUpdated { items, prompt_text }
 ```
 
-`items` 是更新后的完整列表，元素含 `id`、`content`、`status`。`prompt_text` 与交给模型的那段相同。失败不发这个事件。
+`items` 是更新后的完整列表，元素含 `id`、`content`、`status`。`prompt_text` 与交给模型的那段相同，含变更说明和清单正文。失败不发这个事件。
 
 同一次成功里，`TodosUpdated` 和这次调用的 `ToolFinished` 都在下一段助手文本之前送达。面板用 `items`，不解析 `prompt_text`。
 
@@ -129,11 +164,15 @@ footer
 
 卡片颜色不写在绘制函数里，来自当前主题的 `TodoPalette`（`tui/theme.rs` 的 `todo_palette`）。`oscura` 和 `terminal` 现在共用这一套：边框 `INPUT_FOCUS`（`#5B4D82`），标题里的 `≡` 和 `{completed}/{total} done` 为 `BRANCH` 加粗，`Todos` 也是 `BRANCH` 加粗，待办 `FG`，进行中 `TODO_IN_PROGRESS`（`#A78BFA`）加粗，完成和取消 `DIM`。完成项不加删除线。取消项保留删除线，靠 `✗` 区分。新主题在 `todo_palette` 里加一支，设置里切换 `theme` 后下一帧就用新配色。已完成只数 `completed`。界面上的文字用英文。
 
-标题嵌在上边框里，不单独占一行：`╭─ ≡ Todos 2/5 done ──╮`。宽度不够时先逐字缩短 `Todos`，再裁进度文字，左右角 `╭` `╮` 始终占满这一行。空清单不画卡片。
+标题嵌在上边框里，不单独占一行：`╭─ ≡ Todos 2/5 done ──╮`。宽度不够时先逐字缩短 `Todos`，再裁进度文字，左右角 `╭` `╮` 始终占满这一行。空清单不画卡片，也不画收起摘要。
 
-Ctrl+T 切换这张卡片，输入焦点、滚动区焦点、队列焦点和已经打开的叠层都吃这个键。隐藏时传给布局的行数是 0，和空清单一样不占行；条目、滚动偏移和 generation 保留。再按一次按原样画回来。隐藏期间新的 `TodosUpdated` 仍然更新条目，但卡片保持不画。这个开关不随 `/new`、`/clear`、`/resume` 重置。帮助里的说明是英文 `hide or show the todo list`。按键不往输入框插入字符，也不发出 `InputEvent`。
+Ctrl+T 在展开和收起之间切换，输入焦点、滚动区焦点、队列焦点和已经打开的叠层都吃这个键。清单非空时，收起传给布局的行数是 1，画一行没有边框的摘要：`≡ Todos {completed}/{total} done`。`≡`、`Todos` 和 `{completed}/{total} done` 都用标题的 `BRANCH` 加粗。存在 `in_progress` 时，后面接 ` · ▶ {content}`。`·` 是 `DIM`。`▶` 和正文用进行中的 `#A78BFA` 加粗。内容取列表顺序里的第一项进行中任务，不看它是不是这次刚开始的。没有进行中任务时只画计数，不把待办、完成或取消项升上来。全部完成或全部取消也留着这一行。换行和制表符先改成空格。宽度不够时先用 `…` 截断任务名；计数本身放不下时，再从行尾截断整行。这一行不加转圈。
 
-`items` 为空时高度为 0，什么都不画。非空时每个条目前缀两个空格、图标、再一个空格，然后是一行正文。换行和制表符先改成空格，再按显示列截断；截断后的正文以 `…` 结尾。宽度不够放下前缀时，从前缀末尾裁掉，不换行。
+收起不改 `todo_scroll`，也不跑展开卡片里“跟着进行中项滚动”的逻辑。鼠标滚轮落在这一行上时不滚动清单。点击这一行不改变焦点，也不选中滚动区。再按一次按收起前的偏移把卡片画回来。收起期间新的 `TodosUpdated` 更新条目和这一行，不把卡片展开。这一行始终显示更新后的计数，以及更新后列表里的第一项进行中任务；没有进行中任务时不显示任务名。这个开关不随 `/new`、`/clear`、`/resume` 重置。帮助里的说明是英文 `collapse or expand the todo list`。按键不往输入框插入字符，也不发出 `InputEvent`。
+
+终端把已经展开的卡片压到 3 行以下时，仍走原来的矮卡片绘制，不改用收起摘要。矮终端在压缩队列列表之前，先把 todo 带逐行降到 0，收起的那一行也一样可以被降掉。权限卡和斜杠菜单的窄布局继续把 todo 带清零。
+
+`items` 为空时高度为 0，什么都不画。展开且非空时，每个条目前缀两个空格、图标、再一个空格，然后是一行正文。换行和制表符先改成空格，再按显示列截断；截断后的正文以 `…` 结尾。宽度不够放下前缀时，从前缀末尾裁掉，不换行。
 
 | 状态 | 图标 | 样式 |
 | --- | --- | --- |
@@ -146,7 +185,7 @@ Ctrl+T 切换这张卡片，输入焦点、滚动区焦点、队列焦点和已�
 
 全部完成或取消的条目仍留在列表里，直到一次成功调用把它们替换或合并掉。
 
-卡片同时最多画出 5 条。超过 5 条时，鼠标滚轮在卡片上按一条滚动，不改滚动区的滚动位置。卡片高度是可见条目行数再加 2：带标题的上边框和下边框。矮终端在现有压缩队列列表之前，先把 todo 带逐行降到 0。分配到的高度小于期望行数时，只画期望行的前若干行。
+卡片同时最多画出 5 条。超过 5 条时，鼠标滚轮在展开的卡片上按一条滚动，不改滚动区的滚动位置。卡片高度是可见条目行数再加 2：带标题的上边框和下边框。分配到的高度小于期望行数时，只画期望行的前若干行。
 
 ## 6. 滚动区、回放、无界面
 
@@ -168,19 +207,25 @@ Ctrl+T 切换这张卡片，输入焦点、滚动区焦点、队列焦点和已�
 - 缺省 `merge` 为合并。清单非空且每项都是已有 id、没有内容时，写明 `merge: false` 也合并。有内容或有新 id 时，`merge: false` 整表替换。
 - 请求内重复 id 失败且清单不变。空 `todos` 在合并时不变，在替换时清空。
 - 非法 `status`、缺 `todos`、`merge` 不是布尔，都不改清单。
-- 空清单的 `prompt_text` 没有末尾换行；非空时每行以换行结束，状态词在方括号里。短摘要始终是 `todos`，非法参数和重复 id 除外。
+- 调用前已空、调用后仍空时，`prompt_text` 只有 `No tasks currently tracked.`，没有末尾换行。清空非空清单时，第一行是 `Cleared all tasks.`，第二行是这句正文，中间一个换行，没有 Status 行。
+- 结果非空时，变更说明按第 3.1 节的顺序命中一行，接着是四个数字都保留的 `Status:` 行、一个空行，然后每条清单行以换行结束。状态词在方括号里，正文不转义。
+- 新完成、新开始、新取消的判定与第 3.1 节一致。只追加一条已完成的新 id 时，第一行是 `{done}/{total} · updated.`，不把它算成新完成。
+- 短摘要始终是 `todos`，非法参数和重复 id 除外。
 
 会话：
 
 - 同一个 bridge 上的连续成功调用看见上一份清单。
-- 成功发出 `TodosUpdated`，`items` 顺序与 `prompt_text` 的行顺序一致。失败不发。
+- 成功发出 `TodosUpdated`，`items` 顺序与 `prompt_text` 里清单正文的行顺序一致。失败不发。
 
 界面：
 
 - 四种状态的图标、颜色、加粗和删除线符合第 5 节。
-- 空快照不占行。7 条时可见前 5 条和 `  … 2 more`。
+- 空快照不占行。展开时超过 5 条只画 5 行窗口，滚轮按一条滚动，不另画 `… N more`。
 - 矮终端先把 todo 带降到 0，再压缩队列列表。
 - `todo_write` 的开始和结束不增加滚动区条目，并收起直播助手光标。
 - 回放含 `todo_write` 结果的会话时没有卡片，todo 带仍空。
 - 点击 todo 带不选中滚动区。
-- Ctrl+T 隐藏卡片后条目仍在，输入框不变；再按一次恢复，滚动偏移不变。隐藏期间后到的快照不把卡片画出来。
+- Ctrl+T 收起非空清单后高度为 1，能看到 `≡ Todos {completed}/{total} done`。有进行中任务时，同一行还有 `· ▶` 和列表中第一项进行中正文。没有进行中任务时不出现任务名。输入框和焦点不变，滚动偏移不变。再按一次恢复展开前的窗口。
+- 收起期间后到的快照不展开卡片。摘要行改成更新后的计数；有进行中任务时显示其中第一项的正文，没有则不显示任务名。
+- 全部完成时收起行仍是 `≡ Todos {n}/{n} done`。空快照不占行。
+- 帮助里的 Ctrl+T 说明是 `collapse or expand the todo list`。
