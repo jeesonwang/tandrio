@@ -622,6 +622,72 @@ fn successful_read_dims_only_marker_and_keeps_label_and_summary_readable() {
 }
 
 #[test]
+fn expanded_thought_lights_the_diamond_and_draws_a_rail() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.begin_turn();
+    v.apply_event(&SessionEvent::ReasoningDelta {
+        text: "secret plan".into(),
+    });
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "done".into(),
+    });
+    v.draw().expect("draw collapsed thought");
+    let y = find_row(&v, "Thought").expect("collapsed thought");
+    let collapsed_diamond_x = buffer_row(&v, y).find('◆').expect("collapsed diamond");
+    assert_eq!(fg_of_text(&v, y, "◆"), rgb(MUTED));
+    assert_eq!(fg_of_text(&v, y, "Thought"), rgb(MUTED));
+    assert_eq!(fg_of_text(&v, y, "for"), rgb(MUTED));
+    assert!(
+        !buffer_row(&v, y).contains('│'),
+        "collapsed thought has no rail\n{}",
+        v.test_backend()
+    );
+
+    let id = v
+        .transcript
+        .interactive_ids()
+        .into_iter()
+        .find(|id| {
+            matches!(
+                v.transcript.entry(*id),
+                Some(TranscriptEntry::Thought { .. })
+            )
+        })
+        .expect("thought id");
+    v.transcript.set_collapsed(id, false);
+    v.draw().expect("draw expanded thought");
+    let y = find_row(&v, "Thought").expect("expanded thought");
+    let header = buffer_row(&v, y);
+    let diamond_x = header.find('◆').expect("diamond");
+    assert_eq!(
+        diamond_x, collapsed_diamond_x,
+        "expanded title stays in the collapsed column: {header:?}"
+    );
+    assert!(
+        !header.contains('│'),
+        "the rail does not push the title: {header:?}"
+    );
+    assert_eq!(fg_of_text(&v, y, "◆"), rgb(FG));
+    assert_eq!(fg_of_text(&v, y, "Thought"), rgb(FG));
+    assert_eq!(fg_of_text(&v, y, "for"), rgb(DIM));
+    assert!(
+        v.test_backend().buffer()[(diamond_x as u16, y)]
+            .modifier
+            .contains(Modifier::BOLD),
+        "expanded diamond is bold"
+    );
+    let body = find_row(&v, "secret plan").expect("thought body");
+    let body_row = buffer_row(&v, body);
+    let rail_x = body_row.find('│').expect("rail");
+    assert_eq!(rail_x, diamond_x, "rail sits under the diamond: {body_row:?}");
+    assert!(
+        body_row.contains("│ secret plan"),
+        "body text lines up with the title: {body_row:?}"
+    );
+    assert_eq!(fg_of_text(&v, body, "│"), rgb(FRAME));
+}
+
+#[test]
 fn expanded_read_header_stays_bright_and_uses_dim_rail() {
     let mut read = TuiView::headless_for_test(100, 24);
     start_view_read(
@@ -638,6 +704,7 @@ fn expanded_read_header_stays_bright_and_uses_dim_rail() {
     );
     read.draw().expect("draw collapsed read");
     let y = find_row(&read, "render.rs").expect("collapsed path");
+    let collapsed_diamond_x = buffer_row(&read, y).find('◆').expect("collapsed diamond");
     assert_eq!(fg_of_text(&read, y, "Read"), rgb(MUTED));
     assert_eq!(fg_of_text(&read, y, "render.rs"), rgb(MUTED));
     assert!(
@@ -650,9 +717,18 @@ fn expanded_read_header_stays_bright_and_uses_dim_rail() {
     read.transcript.set_collapsed(id, false);
     read.draw().expect("draw expanded read");
     let y = find_row(&read, "render.rs").expect("expanded path");
+    let header = buffer_row(&read, y);
+    assert_eq!(
+        header.find('◆'),
+        Some(collapsed_diamond_x),
+        "expanded title stays in the collapsed column: {header:?}"
+    );
+    assert!(
+        !header.contains('│'),
+        "the rail does not push the title: {header:?}"
+    );
     assert_eq!(fg_of_text(&read, y, "Read"), rgb(FG));
     assert_eq!(fg_of_text(&read, y, "render.rs"), rgb(TOOL_PATH));
-    assert_eq!(fg_of_text(&read, y, "│"), rgb(FRAME));
     let body = find_row(&read, "fn attach").expect("read body");
     let body_row = buffer_row(&read, body);
     let rail = body_row.find('│').expect("rail");
@@ -775,6 +851,9 @@ fn expanded_grouped_tools_stay_bright_and_use_dim_rail() {
     grouped.activity_state.set_expanded(list_id, true);
     grouped.draw().expect("draw collapsed members");
     let collapsed_list = find_row(&grouped, "src/tools").expect("collapsed list");
+    let collapsed_list_diamond = buffer_row(&grouped, collapsed_list)
+        .find('◆')
+        .expect("collapsed list diamond");
     assert_eq!(fg_of_text(&grouped, collapsed_list, "List"), rgb(MUTED));
     assert_eq!(
         fg_of_text(&grouped, collapsed_list, "src/tools"),
@@ -790,13 +869,22 @@ fn expanded_grouped_tools_stay_bright_and_use_dim_rail() {
     grouped.transcript.set_collapsed(read_id, false);
     grouped.draw().expect("draw expanded members");
     let list_header = find_row(&grouped, "src/tools").expect("list header");
+    let list_header_row = buffer_row(&grouped, list_header);
+    assert_eq!(
+        list_header_row.find('◆'),
+        Some(collapsed_list_diamond),
+        "expanded list title stays in the collapsed column: {list_header_row:?}"
+    );
+    assert!(
+        !list_header_row.contains('│'),
+        "the rail does not push the list title: {list_header_row:?}"
+    );
     assert_eq!(fg_of_text(&grouped, list_header, "List"), rgb(FG));
     assert_eq!(
         fg_of_text(&grouped, list_header, "src/tools"),
         rgb(TOOL_PATH)
     );
     assert_eq!(fg_of_text(&grouped, list_header, "(2 entries)"), rgb(DIM));
-    assert_eq!(fg_of_text(&grouped, list_header, "│"), rgb(FRAME));
     let list_root = find_row(&grouped, "- src/tools/").expect("list root");
     assert_eq!(list_root, list_header + 2, "blank row before list root");
     assert_eq!(
@@ -812,9 +900,18 @@ fn expanded_grouped_tools_stay_bright_and_use_dim_rail() {
     assert!(file > list_rail + 1, "{list_row:?}");
 
     let read_header = find_row(&grouped, "one.rs").expect("read header");
+    let read_header_row = buffer_row(&grouped, read_header);
+    assert_eq!(
+        read_header_row.find('◆'),
+        Some(collapsed_list_diamond),
+        "expanded read title stays in the collapsed column: {read_header_row:?}"
+    );
+    assert!(
+        !read_header_row.contains('│'),
+        "the rail does not push the read title: {read_header_row:?}"
+    );
     assert_eq!(fg_of_text(&grouped, read_header, "Read"), rgb(FG));
     assert_eq!(fg_of_text(&grouped, read_header, "one.rs"), rgb(TOOL_PATH));
-    assert_eq!(fg_of_text(&grouped, read_header, "│"), rgb(FRAME));
     let read_body = find_row(&grouped, "fn grouped_attach").expect("read body");
     let read_row = buffer_row(&grouped, read_body);
     let read_rail = read_row.find('│').expect("read rail");

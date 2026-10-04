@@ -1124,11 +1124,11 @@ fn thinking_diamond_waves_like_running_bash() {
         paint_thought_diamond(true, TOOL_ANIMATION_STEPS / 2),
         "live thought diamond must wave"
     );
-    assert_eq!(paint_thought_diamond(false, 0), rgb(DIM));
+    assert_eq!(paint_thought_diamond(false, 0), rgb(MUTED));
     assert_eq!(
         paint_thought_diamond(false, TOOL_ANIMATION_STEPS / 2),
-        rgb(DIM),
-        "finished thought diamond stays dim"
+        rgb(MUTED),
+        "collapsed finished thought diamond stays muted"
     );
 }
 
@@ -1153,7 +1153,7 @@ fn live_thought_drives_diamond_animation() {
     assert!(v.tool_animation_active());
     let y = thought_diamond_row(&v, "Thinking");
     assert_eq!(fg_of_text(&v, y, "◆"), running_wave_color(v.animation_tick));
-    assert_eq!(fg_of_text(&v, y, "Thinking"), rgb(DIM));
+    assert_eq!(fg_of_text(&v, y, "Thinking"), rgb(MUTED));
 
     let first = v.animation_tick;
     v.tick(started + TOOL_ANIMATION_INTERVAL);
@@ -1162,7 +1162,7 @@ fn live_thought_drives_diamond_animation() {
     assert_eq!(fg_of_text(&v, y, "◆"), running_wave_color(v.animation_tick));
     assert_eq!(
         fg_of_text(&v, y, "Thinking"),
-        rgb(DIM),
+        rgb(MUTED),
         "only the diamond waves"
     );
 
@@ -1171,7 +1171,8 @@ fn live_thought_drives_diamond_animation() {
     v.tick(settled);
     assert!(!v.tool_animation_active());
     let y = thought_diamond_row(&v, "Thought");
-    assert_eq!(fg_of_text(&v, y, "◆"), rgb(DIM));
+    assert_eq!(fg_of_text(&v, y, "◆"), rgb(MUTED));
+    assert_eq!(fg_of_text(&v, y, "Thought"), rgb(MUTED));
     let frozen = v.animation_tick;
     v.tick(settled + TOOL_ANIMATION_INTERVAL);
     assert_eq!(v.animation_tick, frozen);
@@ -1404,11 +1405,12 @@ fn expanded_edit_rail_is_dim_and_collapsed_bash_has_none() {
     edit.draw().expect("draw edit");
     let y = find_row(&edit, "Edit").expect("edit header");
     assert!(
-        buffer_row(&edit, y).contains('│'),
-        "expanded edit keeps a rail\n{}",
+        !buffer_row(&edit, y).contains('│'),
+        "expanded edit title stays in the collapsed column\n{}",
         edit.test_backend()
     );
-    assert_eq!(fg_of_text(&edit, y, "│"), rgb(FRAME));
+    let body = find_row(&edit, "+ok").expect("edit body");
+    assert_eq!(fg_of_text(&edit, body, "│"), rgb(FRAME));
 
     let mut bash = TuiView::headless_for_test(80, 24);
     bash.apply_event(&SessionEvent::ToolStarted {
@@ -1626,8 +1628,13 @@ fn tool_frame_selection_and_narrow_layout_regression() {
     assert_no_horizontal_overflow(&v);
     let header = find_row(&v, "Run").unwrap_or_else(|| panic!("header\n{}", v.test_backend()));
     assert!(
-        buffer_row(&v, header).contains('│'),
-        "narrow titles must keep a rail column\n{}",
+        !buffer_row(&v, header).contains('│'),
+        "narrow titles stay in the collapsed column\n{}",
+        v.test_backend()
+    );
+    assert!(
+        (header + 1..v.test_backend().buffer().area().height).any(|y| buffer_row(&v, y).contains('│')),
+        "narrow bodies keep the rail\n{}",
         v.test_backend()
     );
     let origin = v.geometry.transcript_area.y;

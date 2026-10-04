@@ -2765,7 +2765,7 @@ mod tests {
         t.toggle_collapsed(empty_id);
         assert_eq!(
             render_entry(&t.entries()[1], 80),
-            ["◆ Thought", "Thought details unavailable"]
+            ["◆ Thought", "│ Thought details unavailable"]
         );
     }
 

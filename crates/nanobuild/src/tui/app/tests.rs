@@ -756,7 +756,7 @@ fn paint_thought_diamond(live: bool, tick: u64) -> Color {
             source_range: None,
         }],
         timestamp: None,
-        style: LineStyle::Plain,
+        style: LineStyle::ToolHeader(ToolStatus::Ok),
         anchor: AnchorPoint::Header,
         anchor_entry_id: None,
         selectable: None,
@@ -768,7 +768,7 @@ fn paint_thought_diamond(live: bool, tick: u64) -> Color {
             group: false,
             status_diamond: false,
             pulse_diamond: live,
-            keep_expanded_bright: false,
+            keep_expanded_bright: true,
         }),
     };
     let painted = paint_entry_line(line, 8, tick, 0, false, false, ThemePreference::Oscura);

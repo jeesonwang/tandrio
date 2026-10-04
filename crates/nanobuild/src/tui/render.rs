@@ -29,8 +29,10 @@ use super::{
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
-const TOOL_TITLE_INDENT: u8 = 1;
-const TOOL_BODY_INDENT: u8 = 3;
+/// Body rail sits under the header mark. `◆ ` is two columns, so indent 1
+/// paints `│ ` and the body text lines up with the verb. Titles themselves
+/// have no rail, so a collapsed header and an expanded header share one column.
+const BODY_RAIL_INDENT: u8 = 1;
 
 #[derive(Clone, Copy)]
 struct RenderContext<'a> {
@@ -561,19 +563,7 @@ pub(crate) fn render_activity_member(
     cwd: Option<&Path>,
 ) -> Vec<PaintedLine> {
     let collapsed = member_collapsed(entry);
-    let title_frame = match entry {
-        TranscriptEntry::Tool { status, .. } if !collapsed => {
-            Some(tool_frame(*status, TOOL_TITLE_INDENT))
-        }
-        _ => None,
-    };
-    let header_width = title_frame
-        .map(|frame| width.saturating_sub(frame.cols()).max(1))
-        .unwrap_or(width);
-    let mut lines = render_member_header(entry, header_width, cwd);
-    if let Some(frame) = title_frame {
-        apply_frame_to_lines(&mut lines, frame);
-    }
+    let mut lines = render_member_header(entry, width, cwd);
     if !collapsed {
         lines.extend(render_member_body(entry, width, cwd));
     }
@@ -678,7 +668,7 @@ fn render_member_header(
         TranscriptEntry::Thought { duration, live, .. } => wrap_span_rows(
             &thought_header_spans(*live, *duration),
             width,
-            LineStyle::Plain,
+            LineStyle::ToolHeader(ToolStatus::Ok),
             true,
         ),
         TranscriptEntry::Tool {
@@ -711,7 +701,7 @@ fn render_member_body(
             duration,
             live,
             ..
-        } => painted_thought_body(text.as_deref(), *duration, *live, width),
+        } => framed_thought_body(text.as_deref(), *duration, *live, width),
         TranscriptEntry::Tool {
             name,
             summary,
@@ -732,7 +722,7 @@ fn render_member_body(
             &[],
             RenderContext { width, cwd },
             ToolOutputOptions {
-                frame: tool_frame(*status, TOOL_BODY_INDENT),
+                frame: tool_frame(*status, BODY_RAIL_INDENT),
                 clip: false,
             },
         ),
@@ -840,7 +830,9 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
             group: false,
             status_diamond: false,
             pulse_diamond: *live,
-            keep_expanded_bright: false,
+            // Same rule as tool cards: collapsed unselected titles stay muted,
+            // expanded titles stay bright.
+            keep_expanded_bright: true,
         }),
         _ => None,
     };
@@ -1149,7 +1141,7 @@ fn thought_verb_span(text: &str) -> MdSpan {
 fn thought_header_spans(live: bool, duration: Option<std::time::Duration>) -> Vec<MdSpan> {
     let mut spans = vec![indicator_span(), md_plain(" ")];
     if live {
-        spans.push(md_role("Thinking…", SpanRole::ToolAuxiliary));
+        spans.push(thought_verb_span("Thinking…"));
     } else if let Some(d) = duration {
         spans.push(thought_verb_span("Thought"));
         spans.push(md_role(
@@ -1162,6 +1154,10 @@ fn thought_header_spans(live: bool, duration: Option<std::time::Duration>) -> Ve
     spans
 }
 
+fn thought_rail(indent: u8) -> ToolFrame {
+    tool_frame(ToolStatus::Ok, indent)
+}
+
 fn painted_thought(
     text: Option<&str>,
     duration: Option<std::time::Duration>,
@@ -1172,13 +1168,26 @@ fn painted_thought(
     let mut lines = wrap_span_rows(
         &thought_header_spans(live, duration),
         width,
-        LineStyle::Plain,
+        LineStyle::ToolHeader(ToolStatus::Ok),
         true,
     );
     if collapsed {
         return lines;
     }
-    lines.extend(painted_thought_body(text, duration, live, width));
+    lines.extend(framed_thought_body(text, duration, live, width));
+    lines
+}
+
+fn framed_thought_body(
+    text: Option<&str>,
+    duration: Option<std::time::Duration>,
+    live: bool,
+    width: usize,
+) -> Vec<PaintedLine> {
+    let frame = thought_rail(BODY_RAIL_INDENT);
+    let body_width = width.saturating_sub(frame.cols()).max(1);
+    let mut lines = painted_thought_body(text, duration, live, body_width);
+    apply_frame_to_lines(&mut lines, frame);
     lines
 }
 
@@ -1756,23 +1765,20 @@ fn painted_tool(
     } else {
         header.to_string()
     };
-    let title_frame = tool_frame(status, TOOL_TITLE_INDENT);
-    let body_frame = tool_frame(status, TOOL_BODY_INDENT);
-    let title_width = width.saturating_sub(title_frame.cols()).max(1);
+    let body_frame = tool_frame(status, BODY_RAIL_INDENT);
     let mut lines = if let Some(edit) = edit_header_display(name, display) {
-        painted_edit_header(name, edit, status, false, title_width, cwd)
+        painted_edit_header(name, edit, status, false, width, cwd)
     } else if let Some(mcp_header) = mcp_header_text(summary, display) {
-        painted_mcp_header(&mcp_header, status, title_width)
+        painted_mcp_header(&mcp_header, status, width)
     } else if let Some((name, caption)) = skill_header_parts(summary, display, status) {
-        painted_skill_header(&name, &caption, status, title_width)
+        painted_skill_header(&name, &caption, status, width)
     } else if name == "bash" {
-        painted_tool_status_header(name, &header, status, false, title_width)
+        painted_tool_status_header(name, &header, status, false, width)
     } else {
-        let spans = tool_header_spans(name, &header, status, title_width, false);
+        let spans = tool_header_spans(name, &header, status, width, false);
         let (leading, trailing) = split_trailing_status(spans);
-        wrap_header_keeping_trailing(leading, trailing, title_width, status)
+        wrap_header_keeping_trailing(leading, trailing, width, status)
     };
-    apply_frame_to_lines(&mut lines, title_frame);
     lines.extend(paint_tool_output(
         name,
         summary,
@@ -2200,7 +2206,7 @@ fn background_for_spans(spans: &[MdSpan]) -> Option<ToolLineBg> {
 
 fn prefixed_command_lines(command: &str, width: usize, status: ToolStatus) -> Vec<PaintedLine> {
     let output_width = width
-        .saturating_sub(ToolFrame::rail(status, TOOL_BODY_INDENT).cols())
+        .saturating_sub(ToolFrame::rail(status, BODY_RAIL_INDENT).cols())
         .max(1);
     let mut logical = super::tool_renderers::command_line(command);
     project_command_sources(&mut logical.spans);
@@ -2211,7 +2217,7 @@ fn prefixed_command_lines(command: &str, width: usize, status: ToolStatus) -> Ve
                 row.spans,
                 row.joiner,
                 status,
-                ToolFrame::rail(status, TOOL_BODY_INDENT),
+                ToolFrame::rail(status, BODY_RAIL_INDENT),
             )
         })
         .collect()
@@ -3821,13 +3827,13 @@ mod tests {
         let id = t.interactive_ids()[0];
         t.set_collapsed(id, false);
         let lines = render_transcript(&t, 80);
-        assert_eq!(lines[0], "│ ◆ List  . (12 entries)");
+        assert_eq!(lines[0], "◆ List  . (12 entries)");
         assert!(lines.iter().any(|line| line.contains("dir-0/")));
         assert!(lines.iter().any(|line| line.contains("dir-11/")));
         assert!(!lines.iter().any(|line| line.contains("… +")));
         assert!(!lines.iter().any(|line| line.contains("output truncated")));
         assert_eq!(
-            lines.iter().filter(|line| line.starts_with("│   ")).count(),
+            lines.iter().filter(|line| line.starts_with("│ ")).count(),
             12
         );
     }
@@ -3934,6 +3940,10 @@ mod tests {
         let lines = render_entry(&t.entries()[0], 80);
         assert_eq!(lines[0], "◆ Thought for 3.2s");
         assert!(lines.iter().any(|line| line.contains("secret plan")));
+        assert!(
+            lines.iter().skip(1).all(|line| line.starts_with("│ ")),
+            "expanded thought body keeps the rail under the diamond: {lines:?}"
+        );
     }
 
     #[test]
@@ -3960,7 +3970,32 @@ mod tests {
         t.toggle_collapsed(id);
         assert_eq!(
             render_entry(&t.entries()[0], 80),
-            ["◆ Thought", "Thought details unavailable"]
+            ["◆ Thought", "│ Thought details unavailable"]
+        );
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        assert!(matches!(painted[0].frame, ToolFrame::None));
+        assert!(matches!(
+            painted[1].frame,
+            ToolFrame::Rail {
+                indent: BODY_RAIL_INDENT,
+                ..
+            }
+        ));
+        assert!(painted[0].header.is_some_and(|header| header.expanded));
+
+        let member = render_activity_member(&t.entries()[0], 80, None);
+        let visuals: Vec<_> = member
+            .iter()
+            .map(PaintedLine::visual_text)
+            .filter(|text| !text.is_empty())
+            .collect();
+        assert!(
+            visuals.first().is_some_and(|line| line.starts_with('◆')),
+            "an expanded thought title stays in the collapsed column: {visuals:?}"
+        );
+        assert!(
+            visuals.iter().skip(1).all(|line| line.starts_with("│ ")),
+            "an expanded thought body keeps the rail under the diamond: {visuals:?}"
         );
     }
 
@@ -4069,7 +4104,7 @@ mod tests {
             .expect("command in expanded output");
         let command_text = command.visual_text();
         assert!(
-            command_text.starts_with("│   "),
+            command_text.starts_with("│ "),
             "command should stay inside the tool frame: {command_text:?}"
         );
         assert!(
@@ -4146,20 +4181,22 @@ mod tests {
 
         let expanded = render_entry(&t.entries()[0], 80);
         assert!(
-            expanded
-                .iter()
-                .all(|line| line == "│" || line.starts_with("│ ")),
-            "every expanded tool row belongs to its frame: {expanded:?}"
+            expanded.first().is_some_and(|line| line.starts_with('◆')),
+            "expanded title stays in the collapsed column: {expanded:?}"
+        );
+        assert!(
+            expanded.iter().skip(1).all(|line| line == "│" || line.starts_with("│ ")),
+            "body rows keep the rail under the diamond: {expanded:?}"
         );
         assert!(
             expanded.iter().any(|line| line == "│"),
             "the command/output boundary keeps a framed blank row: {expanded:?}"
         );
+        let painted = render_entry_painted(&t.entries()[0], 80);
+        assert!(matches!(painted[0].frame, ToolFrame::None));
         assert!(
-            render_entry_painted(&t.entries()[0], 80)
-                .iter()
-                .all(|line| line.frame != ToolFrame::None),
-            "every expanded tool row carries frame metadata"
+            painted.iter().skip(1).all(|line| line.frame != ToolFrame::None),
+            "expanded body rows carry frame metadata"
         );
 
         let mut collapsed = t;
@@ -4489,8 +4526,12 @@ diff --git a/script.sql b/script.sql
             "expected the expanded title to wrap: {title:?}"
         );
         assert!(
-            title.iter().all(|line| line.starts_with('│')),
-            "wrapped title rows must keep the rail: {title:?}"
+            title.iter().all(|line| !line.starts_with('│')),
+            "wrapped title rows stay in the collapsed column: {title:?}"
+        );
+        assert!(
+            title.first().is_some_and(|line| line.starts_with('◆')),
+            "expanded title keeps its diamond: {title:?}"
         );
     }
 
@@ -4526,7 +4567,14 @@ diff --git a/script.sql b/script.sql
 
         let lines = render_entry(&t.entries()[0], 80);
         assert!(lines.len() > 1, "expanded title should wrap: {lines:?}");
-        assert!(lines.iter().all(|line| line.starts_with('│')));
+        assert!(
+            lines[0].starts_with('◆'),
+            "expanded title stays in the collapsed column: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.starts_with('│')),
+            "a wrapped title has no rail: {lines:?}"
+        );
         assert!(lines.iter().all(|line| display_cols(line) <= 80));
         let title = lines.join("");
         assert!(
@@ -4978,7 +5026,7 @@ diff --git a/script.sql b/script.sql
             output.frame,
             ToolFrame::Rail {
                 status: ToolStatus::Running,
-                indent: TOOL_BODY_INDENT
+                indent: BODY_RAIL_INDENT
             }
         );
         assert!(output
@@ -5678,16 +5726,18 @@ diff --git a/script.sql b/script.sql
                 .any(|line| painted_text(line).contains("fn one()")),
             "expanded member still shows the body"
         );
+        let visuals: Vec<_> = expanded
+            .iter()
+            .map(PaintedLine::visual_text)
+            .filter(|text| !text.is_empty())
+            .collect();
         assert!(
-            expanded
-                .iter()
-                .filter(|line| !line.visual_text().is_empty())
-                .all(|line| line.visual_text().starts_with('│')),
-            "expanded member uses the tool rail: {:?}",
-            expanded
-                .iter()
-                .map(PaintedLine::visual_text)
-                .collect::<Vec<_>>()
+            visuals.first().is_some_and(|line| line.starts_with('◆')),
+            "expanded member title stays in the collapsed column: {visuals:?}"
+        );
+        assert!(
+            visuals.iter().skip(1).all(|line| line.starts_with('│')),
+            "expanded member body keeps the rail under the diamond: {visuals:?}"
         );
         assert!(
             expanded[0]

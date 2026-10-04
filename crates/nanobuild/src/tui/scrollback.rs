@@ -1655,13 +1655,10 @@ mod tests {
             .into_iter()
             .map(flatten)
             .collect::<Vec<_>>();
-        assert_eq!(lines, ["│ ◆ Read  src/tui/render.rs (1-1000 of 1422)", ""]);
+        assert_eq!(lines, ["◆ Read  src/tui/render.rs (1-1000 of 1422)", ""]);
         assert!(
-            lines
-                .iter()
-                .filter(|line| !line.is_empty())
-                .all(|line| line.starts_with('│')),
-            "single-file read uses the tool rail: {lines:?}"
+            lines.iter().all(|line| !line.starts_with('│')),
+            "an expanded read title stays in the collapsed column: {lines:?}"
         );
     }
 
@@ -1739,20 +1736,20 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "│ ◆ Read  src/tui/input_box.rs (1-3 of 3)",
+                "◆ Read  src/tui/input_box.rs (1-3 of 3)",
                 "│",
-                "│   1  use std::collections::VecDeque;",
-                "│   2  ",
-                "│   3  use unicode_width::UnicodeWidthChar;",
+                "│ 1  use std::collections::VecDeque;",
+                "│ 2  ",
+                "│ 3  use unicode_width::UnicodeWidthChar;",
                 "",
             ]
         );
         assert!(
             lines
                 .iter()
-                .filter(|line| !line.is_empty())
+                .filter(|line| line.starts_with('│') || line.contains("use "))
                 .all(|line| line.starts_with('│')),
-            "single-file read uses the tool rail: {lines:?}"
+            "read body keeps the rail under the diamond: {lines:?}"
         );
         assert!(
             !lines
@@ -1836,9 +1833,16 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .filter(|line| line.contains("fn a") || line.contains("fn b") || line.contains('◆'))
+                .filter(|line| line.contains("fn a") || line.contains("fn b"))
                 .all(|line| line.starts_with('│')),
-            "expanded grouped reads use the tool rail: {lines:?}"
+            "expanded grouped read bodies keep the rail: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .filter(|line| line.contains('◆'))
+                .all(|line| line.starts_with('◆')),
+            "expanded member titles stay in the collapsed column: {lines:?}"
         );
         assert!(
             lines
@@ -1918,9 +1922,16 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .filter(|line| line.contains("a.rs") || line.contains("b.rs") || line.contains('◆'))
-                .all(|line| line.starts_with('│')),
-            "expanded grouped lists use the tool rail: {lines:?}"
+                .filter(|line| line.contains("a.rs") || line.contains("b.rs"))
+                .all(|line| line.starts_with("│ ") || line.starts_with('◆')),
+            "list bodies keep the rail and titles stay put: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .filter(|line| line.contains('◆'))
+                .all(|line| line.starts_with('◆')),
+            "expanded member titles stay in the collapsed column: {lines:?}"
         );
         assert!(
             lines
@@ -2308,14 +2319,14 @@ mod tests {
             "tool indicator remains chrome"
         );
         let header_label = cache
-            .text_point(tool_start, 4, true)
+            .text_point(tool_start, 2, true)
             .expect("header label is copyable");
         assert_eq!(
             cache
                 .selected_text(TextSelection {
                     anchor: header_label,
                     head: cache
-                        .text_point(tool_start, 6, true)
+                        .text_point(tool_start, 4, true)
                         .expect("header label end"),
                 })
                 .as_deref(),
@@ -2328,10 +2339,10 @@ mod tests {
             "tool tree prefix is chrome"
         );
         let start = cache
-            .text_point(tool_start + 1, 4, true)
+            .text_point(tool_start + 1, 2, true)
             .expect("tool output body");
         let end = cache
-            .text_point(tool_start + 1, 14, true)
+            .text_point(tool_start + 1, 12, true)
             .expect("tool output end");
         assert_eq!(
             cache
@@ -3139,7 +3150,7 @@ mod tests {
         let resolved = cache.resolve(&model, &first_output);
         assert_eq!(
             cache.visible_painted(resolved, 1)[0].visual_text().trim(),
-            "│   20"
+            "│ 20"
         );
         assert_eq!(cache.resolve(&model, &anchors[2].1), resolved - 1);
         assert_eq!(cache.resolve(&model, &anchors[4].1), resolved + 1);
