@@ -1,6 +1,117 @@
 use super::*;
 
 #[test]
+fn bash_bare_arguments_use_secondary_text_in_command_rows() {
+    let command = "echo hello --label world 123 ./tmp && printf '%s' \"$HOME\"";
+    for theme in [ThemePreference::Oscura, ThemePreference::Terminal] {
+        let secondary = rgb(palette(theme).fg_secondary);
+        for width in [80, 32] {
+            let mut v = TuiView::headless_for_test(width, 24);
+            v.set_theme(theme);
+            let display = Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+                command: command.into(),
+                task_id: None,
+            }));
+            v.apply_event(&SessionEvent::ToolStarted {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                summary: "show argument colors".into(),
+                display: display.clone(),
+            });
+            v.apply_event(&SessionEvent::ToolFinished {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                ok: true,
+                outcome: InvocationOutcome::Succeeded,
+                summary: "show argument colors".into(),
+                preview: String::new(),
+                preview_truncated: false,
+                display,
+            });
+            v.draw().expect("draw command");
+            for argument in ["hello", "--label", "world", "123"] {
+                let row = find_row(&v, argument).expect("argument row");
+                assert_eq!(
+                    fg_of_text(&v, row, argument),
+                    secondary,
+                    "{argument:?} should be secondary at {width} columns in {theme:?}\n{}",
+                    v.test_backend()
+                );
+            }
+            let path_row = find_row(&v, "./tmp").expect("path row");
+            assert_eq!(fg_of_text(&v, path_row, "./tmp"), rgb(TOOL_PATH));
+            assert_ne!(rgb(TOOL_PATH), secondary);
+            for syntax in ["echo", "%s", "HOME"] {
+                let row = find_row(&v, syntax).expect("syntax row");
+                assert_ne!(
+                    fg_of_text(&v, row, syntax),
+                    secondary,
+                    "{syntax:?} should retain syntax color\n{}",
+                    v.test_backend()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bash_shell_syntax_and_parameter_length_paths_keep_colors_in_command_rows() {
+    let cases: &[(&str, &[(&str, Color)])] = &[
+        (
+            "for item in a b; do echo \"$item\"; done",
+            &[
+                ("in", Color::Rgb(0xBB, 0x9A, 0xF7)),
+                ("echo", Color::Rgb(0x7A, 0xA2, 0xF7)),
+            ],
+        ),
+        ("echo $((1 + 2))", &[("+", Color::Rgb(0x89, 0xDD, 0xFF))]),
+        (
+            "echo ${#HOME} && cat ./file.rs",
+            &[("./file.rs", rgb(TOOL_PATH))],
+        ),
+        ("echo ${#items[@]} && ls /tmp", &[("/tmp", rgb(TOOL_PATH))]),
+    ];
+    for &(command, expected_colors) in cases {
+        for theme in [ThemePreference::Oscura, ThemePreference::Terminal] {
+            for width in [80, 32] {
+                let mut v = TuiView::headless_for_test(width, 24);
+                v.set_theme(theme);
+                let display = Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+                    command: command.into(),
+                    task_id: None,
+                }));
+                v.apply_event(&SessionEvent::ToolStarted {
+                    call_id: "c1".into(),
+                    name: "bash".into(),
+                    summary: "show syntax colors".into(),
+                    display: display.clone(),
+                });
+                v.apply_event(&SessionEvent::ToolFinished {
+                    call_id: "c1".into(),
+                    name: "bash".into(),
+                    ok: true,
+                    outcome: InvocationOutcome::Succeeded,
+                    summary: "show syntax colors".into(),
+                    preview: String::new(),
+                    preview_truncated: false,
+                    display,
+                });
+                v.draw().expect("draw command");
+                for &(text, expected) in expected_colors {
+                    let row = find_row(&v, text).expect("syntax row");
+                    assert_eq!(
+                        fg_of_text(&v, row, text),
+                        expected,
+                        "{text:?} in {command:?} at {width} columns in {theme:?}\n{}",
+                        v.test_backend()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn expanded_run_card_keeps_bright_title_and_dim_output() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.apply_event(&SessionEvent::ToolStarted {

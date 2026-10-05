@@ -28,6 +28,8 @@ pub enum SpanRole {
     ToolString,
     ToolVariable,
     ToolOperator,
+    ToolKeyword,
+    ToolComment,
     #[allow(dead_code)]
     ToolMatch,
     ToolAuxiliary,

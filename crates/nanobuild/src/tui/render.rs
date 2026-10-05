@@ -25,7 +25,7 @@ use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
     BranchSegment, ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SystemKind, ToastKind,
     ToolStatus, TranscriptEntry, TranscriptModel, WrappedRow, ACCENT_ERROR, ACCENT_PRIMARY, DIM,
-    FG, TIMESTAMP_COLS, WRITING,
+    TIMESTAMP_COLS, TOOL_PATH, WRITING,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
@@ -281,9 +281,9 @@ pub(crate) fn compose_status_line(input: &StatusLineInput<'_>, width: usize) -> 
     let (tokens, token_color) = match input.used {
         Some(used) => (
             format!("{} / {}", fmt_tokens(used), fmt_tokens(input.window)),
-            token_usage_style(used, input.window, input.threshold).unwrap_or(FG),
+            token_usage_style(used, input.window, input.threshold).unwrap_or(DIM),
         ),
-        None => (String::new(), FG),
+        None => (String::new(), DIM),
     };
     let branch = match input.branch {
         Some(segment) => segment.text(),
@@ -296,7 +296,7 @@ pub(crate) fn compose_status_line(input: &StatusLineInput<'_>, width: usize) -> 
         },
         StatusPiece {
             text: effort,
-            color: FG,
+            color: DIM,
         },
         StatusPiece {
             text: tokens.clone(),
@@ -304,7 +304,7 @@ pub(crate) fn compose_status_line(input: &StatusLineInput<'_>, width: usize) -> 
         },
         StatusPiece {
             text: input.cwd.to_string(),
-            color: FG,
+            color: TOOL_PATH,
         },
         StatusPiece {
             text: branch,
@@ -542,11 +542,7 @@ pub(crate) fn render_entry_painted_members(
         TranscriptEntry::System { text, kind, .. } => wrap_plain(
             text,
             width,
-            if matches!(kind, SystemKind::Info) {
-                dim_style()
-            } else {
-                SpanStyle::default()
-            },
+            SpanStyle::default(),
             LineStyle::System(*kind),
             Some(0),
             false,
@@ -3276,10 +3272,10 @@ mod tests {
             80,
         );
         assert_eq!(span_fg(&line, "m"), rgb(ACCENT_PRIMARY));
-        assert_eq!(span_fg(&line, "high"), rgb(FG));
+        assert_eq!(span_fg(&line, "high"), rgb(DIM));
         assert_eq!(span_fg(&line, " · "), rgb(DIM));
-        assert_eq!(span_fg(&line, "12 / 100"), rgb(FG));
-        assert_eq!(span_fg(&line, "~/x"), rgb(FG));
+        assert_eq!(span_fg(&line, "12 / 100"), rgb(DIM));
+        assert_eq!(span_fg(&line, "~/x"), rgb(TOOL_PATH));
         assert_eq!(span_fg(&line, "⎇ main"), rgb(ACCENT_PRIMARY));
         assert!(
             line.spans.iter().any(|span| span.content.as_ref() == " · "),
@@ -3407,7 +3403,7 @@ mod tests {
         assert_ne!(token_parts[1], "12K / 256K");
         assert!(!status_text(&token_line).contains("high"));
         assert!(!status_text(&token_line).contains("~/"));
-        assert_eq!(token_line.spans[2].style.fg, Some(rgb(FG)));
+        assert_eq!(token_line.spans[2].style.fg, Some(rgb(DIM)));
 
         let clipped = compose_status_line(
             &StatusLineInput {
@@ -3425,6 +3421,7 @@ mod tests {
         );
         assert!(clipped.width() <= 3, "{clipped:?}");
         assert_eq!(clipped.spans.len(), 1, "{clipped:?}");
+        assert_eq!(clipped.spans[0].style.fg, Some(rgb(ACCENT_PRIMARY)));
         assert_eq!(
             clipped.spans[0].content.as_ref(),
             crate::extensions_ui::truncate_ellipsis("instruct_model", 3)
@@ -3474,7 +3471,7 @@ mod tests {
             40,
         );
         assert!(status_text(&zero_window).contains("12 / 0"));
-        assert_eq!(span_fg(&zero_window, "12 / 0"), rgb(FG));
+        assert_eq!(span_fg(&zero_window, "12 / 0"), rgb(DIM));
         assert!(zero_window.width() <= 40);
 
         // 95% exactly, and the window stays under the summary reserve.

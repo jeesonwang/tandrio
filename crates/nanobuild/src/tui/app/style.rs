@@ -151,13 +151,14 @@ pub(super) fn compose_body_style(
     line: LineStyle,
     span: &SpanStyle,
 ) -> Style {
+    let colors = palette(theme);
     let text_fg = body_text_fg(theme);
     let mut style = match line {
         LineStyle::User => Style::default().fg(rgb(FG)).bg(rgb(USER_BG)),
         LineStyle::Heading => Style::default().fg(text_fg).add_modifier(Modifier::BOLD),
         LineStyle::ToolHeader(_) => Style::default().fg(rgb(FG)),
         LineStyle::ToolOutput => Style::default().fg(rgb(TOOL_OUTPUT)),
-        LineStyle::System(SystemKind::Info) => Style::default().fg(rgb(DIM)),
+        LineStyle::System(SystemKind::Info) => Style::default().fg(rgb(colors.fg_secondary)),
         LineStyle::System(SystemKind::Error) => Style::default().fg(rgb(FAILED)),
         LineStyle::Plain => Style::default().fg(text_fg),
     };
@@ -166,7 +167,10 @@ pub(super) fn compose_body_style(
             style = style.fg(rgb(ACCENT_PRIMARY));
         }
         SpanRole::ToolPath => {
-            style = style.fg(rgb(TOOL_PATH));
+            style = style.fg(rgb(colors.tool_path));
+        }
+        SpanRole::ToolArgument => {
+            style = style.fg(rgb(colors.fg_secondary));
         }
         SpanRole::ToolPrompt | SpanRole::ToolAuxiliary => {
             style = style.fg(rgb(DIM));
@@ -201,8 +205,9 @@ pub(super) fn compose_body_style(
         SpanRole::ToolFailed => {
             style = style.fg(rgb(FAILED));
         }
-        SpanRole::ToolArgument
-        | SpanRole::ToolOperator
+        SpanRole::ToolOperator
+        | SpanRole::ToolKeyword
+        | SpanRole::ToolComment
         | SpanRole::Link
         | SpanRole::Plain
         | SpanRole::ToolIndicator

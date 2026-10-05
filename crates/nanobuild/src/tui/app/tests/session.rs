@@ -177,8 +177,8 @@ fn header_token_span_warns_at_threshold_not_cwd() {
     );
     assert_eq!(
         fg_of_text(&v, y, "token-color-cwd"),
-        rgb(FG),
-        "cwd span should stay FG\n{}",
+        rgb(TOOL_PATH),
+        "cwd span should keep the path color\n{}",
         v.test_backend()
     );
 }
@@ -209,8 +209,8 @@ fn header_token_span_uses_session_auto_compact_threshold() {
     v.tick(Instant::now());
     assert_eq!(
         fg_of_text(&v, y, &token),
-        rgb(FG),
-        "threshold 85 should keep FG at 80/100\n{}",
+        rgb(DIM),
+        "threshold 85 should keep normal usage dim at 80/100\n{}",
         v.test_backend()
     );
 }
@@ -246,13 +246,13 @@ fn set_header_draws_branch_name() {
     assert_eq!(
         fg_of_text(&v, y, "⎇ nanobuild-mvp"),
         rgb(ACCENT_PRIMARY),
-        "branch should use ACCENT_PRIMARY\n{}",
+        "branch should use the violet accent\n{}",
         v.test_backend()
     );
     assert_eq!(
         fg_of_text(&v, y, "/tmp"),
-        rgb(FG),
-        "cwd should stay FG\n{}",
+        rgb(TOOL_PATH),
+        "cwd should keep the path color\n{}",
         v.test_backend()
     );
 }

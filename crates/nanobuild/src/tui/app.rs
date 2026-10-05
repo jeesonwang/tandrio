@@ -102,7 +102,7 @@ use super::{
     DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER, INPUT_FOCUS, MUTED, OK,
     RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
-use super::{cue_palette, queue_palette, theme_paint, todo_palette};
+use super::{cue_palette, palette, queue_palette, theme_paint, todo_palette};
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
 use crate::config::{FollowUpBehavior, RunEditCards, ShowTimestamps, ThemePreference};

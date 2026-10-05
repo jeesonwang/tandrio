@@ -230,8 +230,20 @@ fn role_from_stack(stack: &ScopeStack) -> SpanRole {
         if name.starts_with("string") {
             return SpanRole::ToolString;
         }
-        if name.starts_with("keyword.operator") {
+        if name.starts_with("keyword.operator") || name.starts_with("punctuation") {
             return SpanRole::ToolOperator;
+        }
+        if name.starts_with("keyword") || name.starts_with("storage") {
+            return SpanRole::ToolKeyword;
+        }
+        if name.starts_with("comment") {
+            return SpanRole::ToolComment;
+        }
+        if name.starts_with("support.function") || name.starts_with("entity.name.function") {
+            return SpanRole::ToolCommand;
+        }
+        if name.starts_with("constant.numeric") {
+            return SpanRole::ToolNumber;
         }
     }
     SpanRole::Plain
@@ -268,6 +280,10 @@ fn overlay_shell_words(mut spans: Vec<MdSpan>, source: &str) -> Vec<MdSpan> {
             i += n;
             continue;
         }
+        if rest.starts_with('#') && is_comment_at(&spans, i) {
+            i += rest.find('\n').unwrap_or(rest.len());
+            continue;
+        }
         if let Some(len) = operator_len(rest) {
             if is_command_separator(&rest[..len]) {
                 command_pos = true;
@@ -284,14 +300,27 @@ fn overlay_shell_words(mut spans: Vec<MdSpan>, source: &str) -> Vec<MdSpan> {
         if command_pos {
             spans = apply_role(spans, i, end, SpanRole::ToolCommand);
             command_pos = false;
-        } else if !quoted && word.starts_with('-') {
-            spans = apply_role(spans, i, end, SpanRole::ToolArgument);
-        } else if !quoted && looks_like_unquoted_path(word) {
-            spans = apply_role(spans, i, end, SpanRole::ToolPath);
+        } else if !quoted {
+            let role = if !word.starts_with('-') && looks_like_unquoted_path(word) {
+                SpanRole::ToolPath
+            } else {
+                SpanRole::ToolArgument
+            };
+            spans = apply_role(spans, i, end, role);
         }
         i = end;
     }
     spans
+}
+
+fn is_comment_at(spans: &[MdSpan], offset: usize) -> bool {
+    spans.iter().any(|span| {
+        span.style.role == SpanRole::ToolComment
+            && span
+                .source_range
+                .as_ref()
+                .is_some_and(|range| range.contains(&(offset as u64)))
+    })
 }
 
 fn looks_like_unquoted_path(word: &str) -> bool {
@@ -390,10 +419,18 @@ fn apply_role(spans: Vec<MdSpan>, start: usize, end: usize, role: SpanRole) -> V
             out.push(span);
             continue;
         }
+        // Preserve grammar-classified syntax when overlaying ordinary shell words.
+        // Command-position words can still receive the palette's command color.
         if matches!(
             span.style.role,
-            SpanRole::ToolString | SpanRole::ToolVariable
-        ) {
+            SpanRole::ToolString
+                | SpanRole::ToolVariable
+                | SpanRole::ToolOperator
+                | SpanRole::ToolKeyword
+                | SpanRole::ToolComment
+                | SpanRole::ToolNumber
+        ) || (span.style.role == SpanRole::ToolCommand && role != SpanRole::ToolCommand)
+        {
             out.push(span);
             continue;
         }
@@ -487,6 +524,93 @@ mod tests {
             .collect()
     }
 
+    fn style_at_text(spans: &[MdSpan], source: &str, text: &str) -> SpanStyle {
+        let offset = source.find(text).expect("text in source") as u64;
+        spans
+            .iter()
+            .find(|span| {
+                span.source_range
+                    .as_ref()
+                    .is_some_and(|range| range.contains(&offset))
+            })
+            .expect("span at source offset")
+            .style
+    }
+
+    #[test]
+    fn bash_highlight_preserves_shell_syntax_colors() {
+        let syntax = syntax_set().find_syntax_by_extension("sh").unwrap();
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "for item in a b; do echo \"$item\"; done",
+                &["for", "in a", "do echo", "echo"],
+            ),
+            ("if test -f ./a; then cat ./a; fi", &["if", "then", "fi"]),
+            ("echo $((1 + 2))", &["1", "+", "2"]),
+        ];
+        for &(source, syntax_text) in cases {
+            let raw = highlight_with(syntax, source).expect("shell grammar");
+            let spans = highlight_bash(source);
+            assert_eq!(concat(&spans), source);
+            for text in syntax_text {
+                let actual = style_at_text(&spans, source, text);
+                let expected = style_at_text(&raw, source, text);
+                assert_eq!(actual.fg, expected.fg, "{text:?} in {source:?}");
+                assert_ne!(
+                    actual.role,
+                    SpanRole::ToolArgument,
+                    "{text:?} in {source:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bash_highlight_parameter_length_does_not_start_comment() {
+        for (source, path) in [
+            ("echo ${#HOME} && cat ./file.rs", "./file.rs"),
+            ("echo ${#items[@]} && ls /tmp", "/tmp"),
+        ] {
+            let spans = highlight_bash(source);
+            assert_eq!(concat(&spans), source);
+            let style = style_at_text(&spans, source, path);
+            assert_eq!(style.role, SpanRole::ToolPath, "{source:?}: {spans:?}");
+            assert_eq!(style.fg, None, "path receives the palette color");
+        }
+    }
+
+    #[test]
+    fn bash_highlight_preserves_real_comments_and_literal_hashes() {
+        let source = "echo hello # note ./ignored && echo words\nprintf ./kept";
+        let syntax = syntax_set().find_syntax_by_extension("sh").unwrap();
+        let raw = highlight_with(syntax, source).expect("shell grammar");
+        let spans = highlight_bash(source);
+        assert_eq!(concat(&spans), source);
+        for text in ["note", "./ignored", "words"] {
+            let actual = style_at_text(&spans, source, text);
+            assert_eq!(actual.fg, style_at_text(&raw, source, text).fg);
+            assert_ne!(actual.role, SpanRole::ToolArgument);
+            assert_ne!(actual.role, SpanRole::ToolPath);
+        }
+        assert_eq!(
+            style_at_text(&spans, source, "./kept").role,
+            SpanRole::ToolPath
+        );
+        for source in [
+            "echo '# literal' ./kept",
+            "echo \\#literal ./kept",
+            "cat <<EOF\n# literal\nEOF\nls ./kept",
+        ] {
+            let spans = highlight_bash(source);
+            assert_eq!(concat(&spans), source);
+            assert_eq!(
+                style_at_text(&spans, source, "./kept").role,
+                SpanRole::ToolPath,
+                "{source:?}: {spans:?}"
+            );
+        }
+    }
+
     #[test]
     fn bash_highlight_preserves_text_and_distinguishes_categories() {
         let source = "cd /tmp && printf '%s' \"$HOME\" --verbose";
@@ -503,7 +627,8 @@ mod tests {
 
     #[test]
     fn bash_highlight_overlays_command_argument_path_and_keeps_quotes_and_vars() {
-        let source = "cd /tmp && printf '%s' \"$HOME\" --verbose";
+        let source =
+            "cd /tmp && printf '%s' \"$HOME\" --verbose hello # note words\nprintf prefix$HOME";
         let spans = highlight_bash(source);
         assert_eq!(concat(&spans), source);
         assert!(
@@ -522,13 +647,25 @@ mod tests {
             role_text(&spans, SpanRole::ToolArgument).contains("--verbose"),
             "leading-dash argument: {spans:?}"
         );
+        let arguments = role_text(&spans, SpanRole::ToolArgument);
+        assert!(
+            arguments.contains("hello") && arguments.contains("prefix"),
+            "bare arguments receive the argument role: {spans:?}"
+        );
+        assert!(
+            !arguments.contains("note") && !arguments.contains("words"),
+            "comment text is not an argument: {spans:?}"
+        );
         assert!(
             role_text(&spans, SpanRole::ToolString).contains("%s"),
             "quoted string remains string: {spans:?}"
         );
-        assert!(
-            role_text(&spans, SpanRole::ToolVariable).contains("HOME"),
-            "variable expansion retains ToolVariable: {spans:?}"
+        assert_eq!(
+            role_text(&spans, SpanRole::ToolVariable)
+                .matches("HOME")
+                .count(),
+            2,
+            "quoted and unquoted expansions retain ToolVariable: {spans:?}"
         );
         assert!(
             role_text(&spans, SpanRole::ToolOperator).contains("&&"),

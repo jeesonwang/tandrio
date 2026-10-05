@@ -39,9 +39,11 @@ pub struct Palette {
     pub user_bg: (u8, u8, u8),
     /// Permission panel background `#1B1F27`.
     pub permission_bg: (u8, u8, u8),
-    /// Near-white body text.
+    /// Primary body text `#E6E6E6`.
     pub fg: (u8, u8, u8),
-    /// Timestamps, system text, and expanded title details `#6A6A6A`.
+    /// Neutral secondary text for arguments, output, and system information `#A8ADB7`.
+    pub fg_secondary: (u8, u8, u8),
+    /// Timestamps, elapsed time, and auxiliary hints `#81868F`.
     pub dim: (u8, u8, u8),
     /// Expanded tool rails and message selection borders.
     /// Oscura Midnight `selection_border` `#343048`.
@@ -50,10 +52,9 @@ pub struct Palette {
     pub muted: (u8, u8, u8),
     /// Overlay list scrollbar thumb. Grok command dropdown `gray_dim` `#5E646C`.
     pub scrollbar_thumb: (u8, u8, u8),
-    /// Secondary body text for expanded tool output. Darker than FG so stdout
-    /// recedes like Codex `Modifier::DIM`.
+    /// Expanded tool output; shares the secondary text color by default.
     pub tool_output: (u8, u8, u8),
-    /// Paths inside expanded tool commands and output.
+    /// Subdued green for file mentions, tool paths, and the footer cwd `#A7D7A0`.
     pub tool_path: (u8, u8, u8),
     /// Diff file metadata (`diff --git`, `---`, `+++`).
     pub diff_meta: (u8, u8, u8),
@@ -134,16 +135,19 @@ impl Palette {
     }
 }
 
+const TEXT_SECONDARY: (u8, u8, u8) = (0xA8, 0xAD, 0xB7);
+
 pub const OSCURA: Palette = Palette {
     background: (0x03, 0x03, 0x04),
     user_bg: (0x2A, 0x2F, 0x38),
     permission_bg: (0x1B, 0x1F, 0x27),
     fg: (0xE6, 0xE6, 0xE6),
-    dim: (0x6A, 0x6A, 0x6A),
+    fg_secondary: TEXT_SECONDARY,
+    dim: (0x81, 0x86, 0x8F),
     frame: (0x34, 0x30, 0x48),
     muted: (0x81, 0x86, 0x8F),
     scrollbar_thumb: (0x5E, 0x64, 0x6C),
-    tool_output: (0x8A, 0x8A, 0x8A),
+    tool_output: TEXT_SECONDARY,
     tool_path: (0xA7, 0xD7, 0xA0),
     diff_meta: (0xA5, 0xB4, 0xFC),
     diff_hunk: (0x67, 0xE8, 0xF9),
@@ -282,11 +286,12 @@ mod tests {
                 user_bg: (0x2A, 0x2F, 0x38),
                 permission_bg: (0x1B, 0x1F, 0x27),
                 fg: (0xE6, 0xE6, 0xE6),
-                dim: (0x6A, 0x6A, 0x6A),
+                fg_secondary: (0xA8, 0xAD, 0xB7),
+                dim: (0x81, 0x86, 0x8F),
                 frame: (0x34, 0x30, 0x48),
                 muted: (0x81, 0x86, 0x8F),
                 scrollbar_thumb: (0x5E, 0x64, 0x6C),
-                tool_output: (0x8A, 0x8A, 0x8A),
+                tool_output: (0xA8, 0xAD, 0xB7),
                 tool_path: (0xA7, 0xD7, 0xA0),
                 diff_meta: (0xA5, 0xB4, 0xFC),
                 diff_hunk: (0x67, 0xE8, 0xF9),
