@@ -36,7 +36,7 @@ impl TuiView {
         let mut card_is_permission = false;
         let mut card_scrollbar = None;
         if self.permission.is_some() && screen.card.height > 0 {
-            let perm_inner = screen.card.width.saturating_sub(3) as usize;
+            let perm_inner = permission_content_width(screen.card.width as usize);
             let body_scroll = self
                 .permission
                 .as_ref()

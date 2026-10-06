@@ -1323,7 +1323,9 @@ fn tool_frame_status_colors() {
         failed.test_backend()
     );
     assert!(
-        failed_rails.iter().all(|(_, color)| *color == rgb(FRAME)),
+        failed_rails
+            .iter()
+            .all(|(_, color)| *color == rgb(BORDER_MUTED)),
         "failed rails must stay faint: {failed_rails:?}"
     );
 
@@ -1353,7 +1355,9 @@ fn tool_frame_status_colors() {
     );
     let ok_rails = tool_rail_colors(&ok);
     assert!(
-        ok_rails.iter().all(|(_, color)| *color == rgb(FRAME)),
+        ok_rails
+            .iter()
+            .all(|(_, color)| *color == rgb(BORDER_MUTED)),
         "completed rails must stay faint: {ok_rails:?}"
     );
 
@@ -1377,7 +1381,9 @@ fn tool_frame_status_colors() {
         running.test_backend()
     );
     assert!(
-        running_rails.iter().all(|(_, color)| *color == rgb(FRAME)),
+        running_rails
+            .iter()
+            .all(|(_, color)| *color == rgb(BORDER_MUTED)),
         "running rails must stay faint, not wave: {running_rails:?}"
     );
 }
@@ -1410,7 +1416,7 @@ fn expanded_edit_rail_is_dim_and_collapsed_bash_has_none() {
         edit.test_backend()
     );
     let body = find_row(&edit, "+ok").expect("edit body");
-    assert_eq!(fg_of_text(&edit, body, "│"), rgb(FRAME));
+    assert_eq!(fg_of_text(&edit, body, "│"), rgb(BORDER_MUTED));
 
     let mut bash = TuiView::headless_for_test(80, 24);
     bash.apply_event(&SessionEvent::ToolStarted {

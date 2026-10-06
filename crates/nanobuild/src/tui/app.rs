@@ -64,9 +64,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::activity::{scan_activity, ActivityState, ActivityUnit, InteractionTarget};
 use super::card::{
     allocate_screen, layout_card, layout_permission_card, mention_row, outer_hpad, outer_vpad,
-    paint_overlay_scrollbar, permission_title, render_card, render_permission_card,
-    scrollbar_thumb, slash_row, CardLayout, LayoutMode, LayoutRequest, PermissionCardState,
-    MAX_BODY_ROWS, PERMISSION_CHOICES,
+    paint_overlay_scrollbar, permission_content_width, permission_title, render_card,
+    render_permission_card, scrollbar_thumb, slash_row, CardLayout, LayoutMode, LayoutRequest,
+    PermissionCardState, MAX_BODY_ROWS, PERMISSION_CHOICES,
 };
 use super::clipboard::{self, Clipboard, ClipboardError, CopyKind, CopyResult, SystemClipboard};
 use super::file_mentions::{
@@ -98,9 +98,9 @@ use super::{
     InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView, SkillSlashEntry, SpanRole,
     SpanStyle, StatusLineInput, SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg,
     ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR, ACCENT_PRIMARY,
-    ACCENT_SUCCESS, BACKGROUND, DIFF_DELETE, DIFF_DELETE_BG, DIFF_HUNK, DIFF_INSERT,
-    DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, FRAME, INPUT_BORDER, INPUT_FOCUS, MUTED, OK,
-    RUNNING, SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    ACCENT_SUCCESS, BACKGROUND, BORDER, BORDER_FOCUS, BORDER_MUTED, DIFF_DELETE, DIFF_DELETE_BG,
+    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, MUTED, OK, RUNNING,
+    SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 use super::{cue_palette, palette, queue_palette, theme_paint, todo_palette};
 #[cfg(test)]

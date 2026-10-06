@@ -822,8 +822,8 @@ fn wrapped_user_box_covers_every_visible_body_line() {
     assert_eq!(cell_symbol(&v, 0, first), "│");
     assert_eq!(cell_symbol(&v, right, first), "│");
     assert!(first > 0);
-    assert_eq!(cell_symbol(&v, 0, first - 1), "┌");
-    assert_eq!(cell_symbol(&v, right, first - 1), "┐");
+    assert_eq!(cell_symbol(&v, 0, first - 1), "╭");
+    assert_eq!(cell_symbol(&v, right, first - 1), "╮");
     let second = first + 1;
     assert!(
         buffer_row(&v, second).contains("word"),
@@ -865,8 +865,8 @@ fn skill_user_box_does_not_cover_skill_card() {
     assert_eq!(cell_symbol(&v, 0, body_y), "│");
     assert_eq!(cell_symbol(&v, right, body_y), "│");
     assert!(body_y > 0);
-    assert_eq!(cell_symbol(&v, 0, body_y - 1), "┌");
-    assert_eq!(cell_symbol(&v, right, body_y - 1), "┐");
+    assert_eq!(cell_symbol(&v, 0, body_y - 1), "╭");
+    assert_eq!(cell_symbol(&v, right, body_y - 1), "╮");
     assert_ne!(cell_symbol(&v, 0, header_y), "│");
     assert_ne!(cell_symbol(&v, right, header_y), "│");
 }

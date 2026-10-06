@@ -254,11 +254,11 @@ fn help_overlay_unfocuses_input_box() {
     let cell = &v.test_backend().buffer()[(input.x, input.y)];
     assert_eq!(
         cell.fg,
-        rgb(INPUT_BORDER),
+        rgb(BORDER),
         "help overlay must not keep the input box focused\n{}",
         v.test_backend()
     );
-    assert_ne!(cell.fg, rgb(INPUT_FOCUS));
+    assert_ne!(cell.fg, rgb(BORDER_FOCUS));
 }
 
 #[test]

@@ -22,6 +22,7 @@ pub struct CuePalette {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueuePalette {
     pub border: (u8, u8, u8),
+    pub border_focus: (u8, u8, u8),
     pub header_accent: (u8, u8, u8),
     pub header_title: (u8, u8, u8),
     pub prefix: (u8, u8, u8),
@@ -45,9 +46,12 @@ pub struct Palette {
     pub fg_secondary: (u8, u8, u8),
     /// Timestamps, elapsed time, and auxiliary hints `#81868F`.
     pub dim: (u8, u8, u8),
-    /// Expanded tool rails and message selection borders.
-    /// Oscura Midnight `selection_border` `#343048`.
-    pub frame: (u8, u8, u8),
+    /// Unfocused input and passive card borders, soft violet `#7D6AA3`.
+    pub border: (u8, u8, u8),
+    /// Focused input, active overlays, and selected messages, softer violet `#9B87C7`.
+    pub border_focus: (u8, u8, u8),
+    /// Auxiliary tool rails, muted violet `#5B4D82`.
+    pub border_muted: (u8, u8, u8),
     /// Collapsed unselected tool titles. Grok Oscura Midnight `gray` `#81868F`.
     pub muted: (u8, u8, u8),
     /// Overlay list scrollbar thumb. Grok command dropdown `gray_dim` `#5E646C`.
@@ -92,10 +96,6 @@ pub struct Palette {
     pub select_bg: (u8, u8, u8),
     /// Hovered permission option `#2A2438`.
     pub permission_hover: (u8, u8, u8),
-    /// Input box border `#3A3A3A`.
-    pub input_border: (u8, u8, u8),
-    /// Focused input box border `#5B4D82`.
-    pub input_focus: (u8, u8, u8),
     /// In-progress checklist row `#A78BFA`. Same violet as `ACCENT_PRIMARY`, more saturated.
     pub todo_in_progress: (u8, u8, u8),
 }
@@ -103,7 +103,7 @@ pub struct Palette {
 impl Palette {
     pub const fn todo(self) -> TodoPalette {
         TodoPalette {
-            border: self.input_focus,
+            border: self.border,
             header_accent: self.accent_primary,
             header_title: self.accent_primary,
             pending: self.fg,
@@ -123,7 +123,8 @@ impl Palette {
 
     pub const fn queue(self) -> QueuePalette {
         QueuePalette {
-            border: self.input_focus,
+            border: self.border,
+            border_focus: self.border_focus,
             header_accent: self.accent_primary,
             header_title: self.accent_primary,
             prefix: self.dim,
@@ -144,7 +145,9 @@ pub const OSCURA: Palette = Palette {
     fg: (0xE6, 0xE6, 0xE6),
     fg_secondary: TEXT_SECONDARY,
     dim: (0x81, 0x86, 0x8F),
-    frame: (0x34, 0x30, 0x48),
+    border: (0x7D, 0x6A, 0xA3),
+    border_focus: (0x9B, 0x87, 0xC7),
+    border_muted: (0x5B, 0x4D, 0x82),
     muted: (0x81, 0x86, 0x8F),
     scrollbar_thumb: (0x5E, 0x64, 0x6C),
     tool_output: TEXT_SECONDARY,
@@ -168,8 +171,6 @@ pub const OSCURA: Palette = Palette {
     slash_sel: (0x3A, 0x2F, 0x55),
     select_bg: (0x24, 0x24, 0x24),
     permission_hover: (0x2A, 0x24, 0x38),
-    input_border: (0x3A, 0x3A, 0x3A),
-    input_focus: (0x5B, 0x4D, 0x82),
     todo_in_progress: (0xA7, 0x8B, 0xFA),
 };
 
@@ -182,7 +183,9 @@ pub const USER_BG: (u8, u8, u8) = OSCURA.user_bg;
 pub const PERMISSION_BG: (u8, u8, u8) = OSCURA.permission_bg;
 pub const FG: (u8, u8, u8) = OSCURA.fg;
 pub const DIM: (u8, u8, u8) = OSCURA.dim;
-pub const FRAME: (u8, u8, u8) = OSCURA.frame;
+pub const BORDER: (u8, u8, u8) = OSCURA.border;
+pub const BORDER_FOCUS: (u8, u8, u8) = OSCURA.border_focus;
+pub const BORDER_MUTED: (u8, u8, u8) = OSCURA.border_muted;
 pub const MUTED: (u8, u8, u8) = OSCURA.muted;
 pub const SCROLLBAR_THUMB: (u8, u8, u8) = OSCURA.scrollbar_thumb;
 pub const TOOL_OUTPUT: (u8, u8, u8) = OSCURA.tool_output;
@@ -207,8 +210,6 @@ pub const FAILED: (u8, u8, u8) = OSCURA.failed;
 pub const SLASH_SEL: (u8, u8, u8) = OSCURA.slash_sel;
 pub const SELECT_BG: (u8, u8, u8) = OSCURA.select_bg;
 pub const PERMISSION_HOVER: (u8, u8, u8) = OSCURA.permission_hover;
-pub const INPUT_BORDER: (u8, u8, u8) = OSCURA.input_border;
-pub const INPUT_FOCUS: (u8, u8, u8) = OSCURA.input_focus;
 
 pub fn palette(theme: crate::config::ThemePreference) -> Palette {
     match theme {
@@ -270,8 +271,9 @@ pub fn queue_palette(theme: crate::config::ThemePreference) -> QueuePalette {
 mod tests {
     use super::{
         cue_palette, palette, queue_palette, theme_paint, todo_palette, CuePalette, Palette,
-        QueuePalette, TodoPalette, ACCENT_BLEND_BG, ACCENT_PRIMARY, BACKGROUND, BG_RESET, DIM, FG,
-        INPUT_FOCUS, OSCURA, SCROLLBAR_THUMB, SLASH_SEL, TODO_IN_PROGRESS, USER_BG, WRITING,
+        QueuePalette, TodoPalette, ACCENT_BLEND_BG, ACCENT_PRIMARY, BACKGROUND, BG_RESET, BORDER,
+        BORDER_FOCUS, BORDER_MUTED, DIM, FG, OSCURA, SCROLLBAR_THUMB, SLASH_SEL, TODO_IN_PROGRESS,
+        USER_BG, WRITING,
     };
     use crate::config::ThemePreference;
 
@@ -288,7 +290,9 @@ mod tests {
                 fg: (0xE6, 0xE6, 0xE6),
                 fg_secondary: (0xA8, 0xAD, 0xB7),
                 dim: (0x81, 0x86, 0x8F),
-                frame: (0x34, 0x30, 0x48),
+                border: (0x7D, 0x6A, 0xA3),
+                border_focus: (0x9B, 0x87, 0xC7),
+                border_muted: (0x5B, 0x4D, 0x82),
                 muted: (0x81, 0x86, 0x8F),
                 scrollbar_thumb: (0x5E, 0x64, 0x6C),
                 tool_output: (0xA8, 0xAD, 0xB7),
@@ -312,8 +316,6 @@ mod tests {
                 slash_sel: (0x3A, 0x2F, 0x55),
                 select_bg: (0x24, 0x24, 0x24),
                 permission_hover: (0x2A, 0x24, 0x38),
-                input_border: (0x3A, 0x3A, 0x3A),
-                input_focus: (0x5B, 0x4D, 0x82),
                 todo_in_progress: (0xA7, 0x8B, 0xFA),
             }
         );
@@ -323,7 +325,9 @@ mod tests {
         assert_eq!(oscura.dim, DIM);
         assert_eq!(oscura.scrollbar_thumb, SCROLLBAR_THUMB);
         assert_eq!(oscura.accent_primary, ACCENT_PRIMARY);
-        assert_eq!(oscura.input_focus, INPUT_FOCUS);
+        assert_eq!(oscura.border, BORDER);
+        assert_eq!(oscura.border_focus, BORDER_FOCUS);
+        assert_eq!(oscura.border_muted, BORDER_MUTED);
         assert_eq!(oscura.todo_in_progress, TODO_IN_PROGRESS);
         assert_eq!(oscura.writing, WRITING);
         assert_eq!(oscura.slash_sel, SLASH_SEL);
@@ -371,7 +375,8 @@ mod tests {
         assert_eq!(
             oscura,
             QueuePalette {
-                border: INPUT_FOCUS,
+                border: BORDER,
+                border_focus: BORDER_FOCUS,
                 header_accent: ACCENT_PRIMARY,
                 header_title: ACCENT_PRIMARY,
                 prefix: DIM,
@@ -390,7 +395,7 @@ mod tests {
         assert_eq!(
             oscura,
             TodoPalette {
-                border: INPUT_FOCUS,
+                border: BORDER,
                 header_accent: ACCENT_PRIMARY,
                 header_title: ACCENT_PRIMARY,
                 pending: FG,

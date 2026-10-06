@@ -8,9 +8,9 @@ use ratatui::text::{Line, Span};
 use super::overlay_blocks_modified_char;
 use crate::tui::app::{compose_style, layout_input, truncate_cols, TuiView};
 use crate::tui::card::{
-    allocate_screen, layout_permission_card, permission_digit_index, permission_option_line,
-    permission_title, wrap_card_lines, LayoutRequest, PermissionCardState, PERMISSION_CHOICES,
-    PERMISSION_DOUBLE_CLICK_MS,
+    allocate_screen, layout_permission_card, permission_content_width, permission_digit_index,
+    permission_option_line, permission_title, wrap_card_lines, LayoutRequest, PermissionCardState,
+    PERMISSION_CHOICES, PERMISSION_DOUBLE_CLICK_MS,
 };
 use crate::tui::clipboard::CopyKind;
 use crate::tui::text_selection::{
@@ -115,7 +115,7 @@ pub(crate) fn context_visible(view: &TuiView) -> bool {
         view.input.slash_paint_range(),
         &view.input.image_ranges(),
     );
-    let body = body_rows(state, width.saturating_sub(3));
+    let body = body_rows(state, permission_content_width(width));
     let screen = allocate_screen(LayoutRequest {
         width: view.width,
         height: view.height,

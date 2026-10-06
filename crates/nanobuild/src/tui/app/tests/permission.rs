@@ -35,23 +35,22 @@ fn permission_arrows_and_digits_select_options() {
     assert!(buffer_has(&v, "Allow for this session"));
     assert!(buffer_has(&v, "Always allow"));
     assert!(buffer_has(&v, "Cancel"));
-    assert!(
-        (0..v.test_backend().buffer().area().height).any(|y| buffer_row(&v, y).contains('┃')),
-        "permission card uses a left accent bar\n{}",
-        v.test_backend()
-    );
-    let perm_origin = v
+    let outer = v
         .geometry
         .card_layout
         .as_ref()
-        .map(|layout| (layout.outer.x, layout.outer.y))
+        .map(|layout| layout.outer)
         .expect("permission card");
-    assert_eq!(
-        v.test_backend().buffer()[perm_origin].symbol(),
-        "┃",
-        "permission card must keep the accent bar, not a rounded box\n{}",
-        v.test_backend()
-    );
+    for (position, corner) in [
+        ((outer.x, outer.y), "╭"),
+        ((outer.right() - 1, outer.y), "╮"),
+        ((outer.x, outer.bottom() - 1), "╰"),
+        ((outer.right() - 1, outer.bottom() - 1), "╯"),
+    ] {
+        let cell = &v.test_backend().buffer()[position];
+        assert_eq!(cell.symbol(), corner, "{}", v.test_backend());
+        assert_eq!(cell.fg, rgb(BORDER_FOCUS));
+    }
 
     assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     assert_eq!(v.permission.as_ref().map(|state| state.selected), Some(1));
@@ -107,6 +106,40 @@ fn tiny_permission_card_keeps_keyboard_selection_visible() {
         v.handle_crossterm(key_enter()),
         Some(InputEvent::Line(s)) if s == "n"
     ));
+}
+
+#[test]
+fn permission_border_clicks_do_not_select_or_submit() {
+    for theme in [ThemePreference::Oscura, ThemePreference::Terminal] {
+        for (width, height) in [(80, 24), (32, 12), (20, 8), (20, 6)] {
+            let mut v = TuiView::headless_for_test(width, height);
+            v.theme = theme;
+            v.set_permission_ask(Some(("bash", "echo alpha")));
+            v.draw().expect("permission card");
+            let layout = v.geometry.card_layout.as_ref().expect("layout");
+            let outer = layout.outer;
+            let (_, cancel_hit) = *layout.row_hits.last().expect("cancel row");
+
+            for x in [outer.x, outer.right() - 1] {
+                for _ in 0..2 {
+                    assert!(v.handle_crossterm(mouse_down(x, cancel_hit.y)).is_none());
+                    assert!(v.handle_crossterm(mouse_up(x, cancel_hit.y)).is_none());
+                }
+                assert_eq!(v.permission.as_ref().unwrap().selected, 0);
+            }
+
+            // Row padding inside the frame remains clickable.
+            let x = cancel_hit.right() - 1;
+            assert!(v.handle_crossterm(mouse_down(x, cancel_hit.y)).is_none());
+            assert!(v.handle_crossterm(mouse_up(x, cancel_hit.y)).is_none());
+            assert_eq!(v.permission.as_ref().unwrap().selected, 3);
+            assert!(v.handle_crossterm(mouse_down(x, cancel_hit.y)).is_none());
+            assert!(matches!(
+                v.handle_crossterm(mouse_up(x, cancel_hit.y)),
+                Some(InputEvent::Line(line)) if line == "n"
+            ));
+        }
+    }
 }
 
 #[test]

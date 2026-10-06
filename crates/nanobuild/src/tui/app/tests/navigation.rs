@@ -603,17 +603,17 @@ fn selected_user_draws_box_in_insets() {
     assert_eq!(cell_symbol(&v, 2, user_y), "›");
     assert_eq!(cell_symbol(&v, 4, user_y), "h");
     let buf = v.test_backend().buffer();
-    assert_eq!(buf[(0, user_y)].fg, rgb(FRAME));
-    assert_eq!(buf[(right, user_y)].fg, rgb(FRAME));
+    assert_eq!(buf[(0, user_y)].fg, rgb(BORDER_FOCUS));
+    assert_eq!(buf[(right, user_y)].fg, rgb(BORDER_FOCUS));
     assert_eq!(buf[(2, user_y)].bg, rgb(USER_BG));
     assert_ne!(buf[(0, user_y)].bg, rgb(USER_BG));
     assert_ne!(buf[(right, user_y)].bg, rgb(USER_BG));
     assert!(
         user_y > 0,
-        "first user must have a row above for Grok corners"
+        "first user must have a row above for rounded corners"
     );
-    assert_eq!(cell_symbol(&v, 0, user_y - 1), "┌");
-    assert_eq!(cell_symbol(&v, right, user_y - 1), "┐");
+    assert_eq!(cell_symbol(&v, 0, user_y - 1), "╭");
+    assert_eq!(cell_symbol(&v, right, user_y - 1), "╮");
     let status = status_footer_row(&v);
     assert!(
         buffer_row(&v, status).contains("⎇ nanobuild-mvp"),
@@ -627,13 +627,13 @@ fn selected_user_draws_box_in_insets() {
     );
     assert_ne!(
         cell_symbol(&v, 0, status),
-        "┌",
+        "╭",
         "selection box must not wrap the status row\n{}",
         v.test_backend()
     );
     let below = user_y + 1;
-    assert_eq!(cell_symbol(&v, 0, below), "└");
-    assert_eq!(cell_symbol(&v, right, below), "┘");
+    assert_eq!(cell_symbol(&v, 0, below), "╰");
+    assert_eq!(cell_symbol(&v, right, below), "╯");
     assert_no_dashed_box(&v);
 }
 
@@ -653,7 +653,7 @@ fn short_selected_user_does_not_box_header() {
     let status_text = buffer_row(&v, status);
     assert_eq!(cell_symbol(&v, 0, user_y), "│");
     if user_y > 0 {
-        assert_eq!(cell_symbol(&v, 0, user_y - 1), "┌");
+        assert_eq!(cell_symbol(&v, 0, user_y - 1), "╭");
     }
     // Content width is 18. `/tmp · ⎇ nanobuild-mvp` is wider, so the branch drops.
     assert!(
@@ -674,7 +674,7 @@ fn short_selected_user_does_not_box_header() {
     }
     assert_ne!(
         cell_symbol(&v, 0, status),
-        "┌",
+        "╭",
         "selection box must not wrap the status row\n{}",
         v.test_backend()
     );
@@ -691,8 +691,8 @@ fn narrow_selected_user_box_sits_in_one_col_gutter() {
     assert_eq!(cell_symbol(&v, 19, user_y), "│");
     assert_eq!(cell_symbol(&v, 1, user_y), "›");
     assert!(user_y > 0);
-    assert_eq!(cell_symbol(&v, 0, user_y - 1), "┌");
-    assert_eq!(cell_symbol(&v, 19, user_y - 1), "┐");
+    assert_eq!(cell_symbol(&v, 0, user_y - 1), "╭");
+    assert_eq!(cell_symbol(&v, 19, user_y - 1), "╮");
 }
 
 #[test]
@@ -708,12 +708,12 @@ fn selected_assistant_draws_box_with_gap_corners() {
     let right = box_right_x(&v);
     assert_eq!(cell_symbol(&v, 0, y), "│");
     assert_eq!(cell_symbol(&v, right, y), "│");
-    assert_eq!(cell_symbol(&v, 0, y - 1), "┌");
-    assert_eq!(cell_symbol(&v, right, y - 1), "┐");
+    assert_eq!(cell_symbol(&v, 0, y - 1), "╭");
+    assert_eq!(cell_symbol(&v, right, y - 1), "╮");
     let below = y + 1;
     if below < v.geometry.transcript_area.bottom() {
-        assert_eq!(cell_symbol(&v, 0, below), "└");
-        assert_eq!(cell_symbol(&v, right, below), "┘");
+        assert_eq!(cell_symbol(&v, 0, below), "╰");
+        assert_eq!(cell_symbol(&v, right, below), "╯");
     }
     let buf = v.test_backend().buffer();
     assert!(
@@ -743,7 +743,7 @@ fn selected_user_box_stays_solid_when_head_scrolled_off() {
     let right = box_right_x(&v);
     assert_eq!(cell_symbol(&v, 0, y), "│");
     assert_eq!(cell_symbol(&v, right, y), "│");
-    assert_ne!(cell_symbol(&v, 0, y), "┌");
+    assert_ne!(cell_symbol(&v, 0, y), "╭");
     assert_no_dashed_box(&v);
 }
 
@@ -778,8 +778,8 @@ fn selected_last_user_flush_with_viewport_bottom_closes_box() {
     let right = box_right_x(&v);
     assert_eq!(cell_symbol(&v, 0, y), "│");
     assert_eq!(cell_symbol(&v, right, y), "│");
-    assert_eq!(cell_symbol(&v, 0, y + 1), "└");
-    assert_eq!(cell_symbol(&v, right, y + 1), "┘");
+    assert_eq!(cell_symbol(&v, 0, y + 1), "╰");
+    assert_eq!(cell_symbol(&v, right, y + 1), "╯");
     assert_no_dashed_box(&v);
 }
 
@@ -812,11 +812,11 @@ fn selected_assistant_after_skill_draws_complete_solid_box() {
     let first = find_row(&v, "unique-asst-head").expect("assistant head");
     let right = box_right_x(&v);
     assert_eq!(cell_symbol(&v, 0, first), "│");
-    assert_eq!(cell_symbol(&v, 0, first - 1), "┌");
-    assert_eq!(cell_symbol(&v, right, first - 1), "┐");
+    assert_eq!(cell_symbol(&v, 0, first - 1), "╭");
+    assert_eq!(cell_symbol(&v, right, first - 1), "╮");
     assert_eq!(cell_symbol(&v, 0, y), "│");
-    assert_eq!(cell_symbol(&v, 0, y + 1), "└");
-    assert_eq!(cell_symbol(&v, right, y + 1), "┘");
+    assert_eq!(cell_symbol(&v, 0, y + 1), "╰");
+    assert_eq!(cell_symbol(&v, right, y + 1), "╯");
     assert_no_dashed_box(&v);
     let skill_y = find_row(&v, "Skill").expect("skill tool");
     assert_eq!(cell_symbol(&v, 0, skill_y), " ");
@@ -1185,8 +1185,8 @@ fn jump_user_selects_the_landed_user() {
     assert_eq!(cell_symbol(&v, 0, y), "│");
     assert_eq!(cell_symbol(&v, box_right_x(&v), y), "│");
     assert!(y > 0);
-    assert_eq!(cell_symbol(&v, 0, y - 1), "┌");
-    assert_eq!(cell_symbol(&v, box_right_x(&v), y - 1), "┐");
+    assert_eq!(cell_symbol(&v, 0, y - 1), "╭");
+    assert_eq!(cell_symbol(&v, box_right_x(&v), y - 1), "╮");
 }
 
 #[test]
@@ -1248,10 +1248,10 @@ fn selecting_next_message_scrolls_until_the_block_is_fully_visible() {
     assert_eq!(cell_symbol(&v, 0, head), "│");
     assert_eq!(cell_symbol(&v, 0, tail), "│");
     if head > 0 {
-        assert_eq!(cell_symbol(&v, 0, head - 1), "┌");
+        assert_eq!(cell_symbol(&v, 0, head - 1), "╭");
     }
     if tail + 1 < v.test_backend().buffer().area().height {
-        assert_eq!(cell_symbol(&v, 0, tail + 1), "└");
+        assert_eq!(cell_symbol(&v, 0, tail + 1), "╰");
     }
     assert!(
         !buffer_has(&v, JUMP_TO_BOTTOM_CUE),

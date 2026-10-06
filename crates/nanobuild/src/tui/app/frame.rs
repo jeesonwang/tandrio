@@ -74,7 +74,9 @@ impl TuiView {
         let permission_body_lines = self
             .permission
             .as_ref()
-            .map(|state| permission_overlay::body_rows(state, width.saturating_sub(3)).len())
+            .map(|state| {
+                permission_overlay::body_rows(state, permission_content_width(width)).len()
+            })
             .unwrap_or(0);
         let buffer = self.input.buffer().to_string();
         let cursor = self.input.cursor().min(buffer.len());
@@ -342,7 +344,7 @@ impl TuiView {
                         if buf.area().contains(Position::new(*x, *y)) {
                             let cell = &mut buf[(*x, *y)];
                             cell.set_symbol(ch);
-                            cell.set_fg(rgb(FRAME));
+                            cell.set_fg(rgb(BORDER_FOCUS));
                             cell.modifier = Modifier::empty();
                         }
                     }
@@ -372,9 +374,9 @@ impl TuiView {
                 }
                 if input_a.height > 0 {
                     let border = if input_focused {
-                        rgb(INPUT_FOCUS)
+                        rgb(BORDER_FOCUS)
                     } else {
-                        rgb(INPUT_BORDER)
+                        rgb(BORDER)
                     };
                     let mut block = Block::default().border_style(Style::default().fg(border));
                     if input_a.height >= 2 {
@@ -453,13 +455,18 @@ impl TuiView {
                             card_hovered,
                         );
                         if permission_resize_needed {
+                            let hint_area = if layout.header.height > 0 {
+                                layout.header
+                            } else {
+                                layout.outer
+                            };
                             f.render_widget(
                                 Paragraph::new("Resize · Esc cancel").style(
                                     Style::default()
                                         .fg(rgb(FG))
                                         .bg(rgb(super::super::PERMISSION_BG)),
                                 ),
-                                Rect::new(layout.outer.x, layout.outer.y, layout.outer.width, 1),
+                                Rect::new(hint_area.x, hint_area.y, hint_area.width, 1),
                             );
                         }
                     } else {

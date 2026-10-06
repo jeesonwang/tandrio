@@ -197,6 +197,14 @@ pub(crate) fn render_list_in(
     if queued.is_empty() || area.height == 0 {
         return Vec::new();
     }
+    let palette = if focused {
+        QueuePalette {
+            border: palette.border_focus,
+            ..palette
+        }
+    } else {
+        palette
+    };
     let width = area.width as usize;
     if area.height < 3 {
         let title = if show_review_hint && !focused {
@@ -899,6 +907,7 @@ mod tests {
     fn render_list_uses_a_custom_palette() {
         let palette = QueuePalette {
             border: (1, 0, 0),
+            border_focus: (9, 0, 0),
             header_accent: (2, 0, 0),
             header_title: (3, 0, 0),
             prefix: (4, 0, 0),
@@ -911,7 +920,7 @@ mod tests {
         steer.inject = true;
         let lines = render_list(&[steer.clone()], 40, true, 0, 0, None, palette);
         let top = &lines[0];
-        assert_span_fg(top, "╭", palette.border);
+        assert_span_fg(top, "╭", palette.border_focus);
         assert_span_fg(top, "≡", palette.header_accent);
         assert_span_fg(top, "Queue", palette.header_title);
         assert_span_fg(top, "1", palette.header_accent);
@@ -920,8 +929,10 @@ mod tests {
         assert_span_fg(row, "alpha", palette.preview);
         assert_span_fg(row, "steer", palette.suffix);
         assert_span_bg(row, "alpha", palette.selected_bg);
-        assert_span_fg(&lines[2], "╰", palette.border);
+        assert_span_fg(&lines[2], "╰", palette.border_focus);
         let unfocused = render_list(&[steer], 40, false, 0, 0, None, palette);
+        assert_span_fg(&unfocused[0], "╭", palette.border);
+        assert_span_fg(&unfocused[2], "╰", palette.border);
         let hint = unfocused
             .last()
             .expect("bottom border")

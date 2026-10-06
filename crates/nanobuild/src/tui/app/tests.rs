@@ -523,7 +523,7 @@ fn assert_fg_only(span: &Span<'_>, color: (u8, u8, u8)) {
 fn assert_no_input_focus_bg(layout: &InputLayout) {
     for (i, line) in layout.lines.iter().enumerate() {
         for span in &line.spans {
-            assert_ne!(span.style.bg, Some(rgb(INPUT_FOCUS)), "line {i} {span:?}");
+            assert_ne!(span.style.bg, Some(rgb(BORDER_FOCUS)), "line {i} {span:?}");
         }
     }
 }

@@ -10,13 +10,12 @@ use unicode_width::UnicodeWidthStr;
 use super::search_highlight::{highlighted_spans, subsequence_indices};
 
 use super::{
-    wrap_display, ACCENT_PRIMARY, BACKGROUND, DIM, FG, INPUT_FOCUS, PERMISSION_BG,
+    wrap_display, ACCENT_PRIMARY, BACKGROUND, BORDER_FOCUS, DIM, FG, PERMISSION_BG,
     PERMISSION_HOVER, SCROLLBAR_THUMB, SLASH_SEL,
 };
 
 pub(crate) const MAX_BODY_ROWS: usize = 8;
 pub(crate) const PERMISSION_DOUBLE_CLICK_MS: u128 = 300;
-const ACCENT_BAR: &str = "┃";
 const SCROLLBAR_THUMB_BLOCK: &str = "█";
 
 pub(crate) fn scrollbar_thumb(offset: usize, n: usize, view: usize) -> Option<(usize, usize)> {
@@ -285,12 +284,21 @@ pub(crate) fn permission_digit_index(key: char) -> Option<usize> {
     (idx < PERMISSION_CHOICES.len()).then_some(idx)
 }
 
-fn permission_content_origin(area: Rect) -> (u16, u16) {
-    if area.width >= 3 {
-        (area.x.saturating_add(2), area.width.saturating_sub(3))
+pub(crate) fn permission_content_width(width: usize) -> usize {
+    let inset = if width >= 5 {
+        4 // One border and one padding cell on each side.
+    } else if width >= 3 {
+        2
     } else {
-        (area.x, area.width)
-    }
+        0
+    };
+    width.saturating_sub(inset)
+}
+
+fn permission_content_origin(area: Rect) -> (u16, u16) {
+    let width = permission_content_width(area.width as usize) as u16;
+    let pad = area.width.saturating_sub(width) / 2;
+    (area.x.saturating_add(pad), width)
 }
 
 pub(crate) fn permission_option_line(
@@ -365,12 +373,27 @@ pub(crate) fn layout_permission_card(
         };
     }
 
-    let mut pad_top = 1u16;
+    // Reserve a full frame only when the header, one body row, and all choices fit.
+    // Smaller cards keep their existing content priority and use partial borders.
+    let framed = area.width >= 3
+        && area.height
+            >= header_lines
+                .saturating_add(u16::from(body_lines > 0))
+                .saturating_add(option_count)
+                .saturating_add(2);
+    let edge = u16::from(framed);
+    let content = Rect::new(
+        area.x,
+        area.y.saturating_add(edge),
+        area.width,
+        area.height.saturating_sub(edge * 2),
+    );
+    let mut pad_top = 1u16.saturating_sub(edge);
     let mut header_h = header_lines;
     let mut options_h = option_count
-        .min(area.height)
+        .min(content.height)
         .max(u16::from(option_count > 0));
-    let mut body_h = body_lines.min(area.height as usize) as u16;
+    let mut body_h = body_lines.min(content.height as usize) as u16;
     let mut gap_h = u16::from(body_lines > 0 && option_count > 0);
 
     let fits = |pad_top: u16, header_h: u16, body_h: u16, gap_h: u16, options_h: u16| {
@@ -379,7 +402,7 @@ pub(crate) fn layout_permission_card(
             .saturating_add(body_h)
             .saturating_add(gap_h)
             .saturating_add(options_h)
-            <= area.height
+            <= content.height
     };
 
     while !fits(pad_top, header_h, body_h, gap_h, options_h) && body_h > 1 {
@@ -408,7 +431,7 @@ pub(crate) fn layout_permission_card(
         header_h = 0;
         body_h = 0;
         gap_h = 0;
-        options_h = area.height;
+        options_h = content.height;
     }
 
     let used = pad_top
@@ -416,19 +439,19 @@ pub(crate) fn layout_permission_card(
         .saturating_add(body_h)
         .saturating_add(gap_h)
         .saturating_add(options_h);
-    let extra = area.height.saturating_sub(used);
-    let max_body = body_lines.min(area.height as usize) as u16;
+    let extra = content.height.saturating_sub(used);
+    let max_body = body_lines.min(content.height as usize) as u16;
     let grow_body = max_body.saturating_sub(body_h).min(extra);
     body_h = body_h.saturating_add(grow_body);
 
     let (inner_x, inner_w) = permission_content_origin(area);
-    let mut y = area.y.saturating_add(pad_top);
+    let mut y = content.y.saturating_add(pad_top);
     let header = Rect::new(inner_x, y, inner_w, header_h);
     y = y.saturating_add(header_h);
     let body = Rect::new(inner_x, y, inner_w, body_h);
     let footer = Rect::new(
         inner_x,
-        area.y.saturating_add(area.height.saturating_sub(options_h)),
+        content.bottom().saturating_sub(options_h),
         inner_w,
         options_h,
     );
@@ -443,12 +466,18 @@ pub(crate) fn layout_permission_card(
         .saturating_add(1)
         .saturating_sub(options_h as usize)
         .min(option_count.saturating_sub(options_h) as usize);
+    let side = u16::from(area.width >= 3);
     let row_hits = (0..options_h as usize)
         .map(|row| {
             let idx = option_start.saturating_add(row);
             (
                 idx,
-                Rect::new(area.x, footer.y.saturating_add(row as u16), area.width, 1),
+                Rect::new(
+                    area.x.saturating_add(side),
+                    footer.y.saturating_add(row as u16),
+                    area.width.saturating_sub(side * 2),
+                    1,
+                ),
             )
         })
         .collect();
@@ -773,7 +802,7 @@ fn preferred_card_height(req: &LayoutRequest) -> u16 {
         let foot = req.permission_footer_lines.max(1);
         let body = u16::try_from(req.permission_body_lines).unwrap_or(u16::MAX);
         let gap = u16::from(body > 0);
-        1u16.saturating_add(2)
+        2u16.saturating_add(2)
             .saturating_add(body)
             .saturating_add(gap)
             .saturating_add(foot)
@@ -1359,7 +1388,7 @@ pub(crate) fn render_card(
         .style(Style::default().bg(rgb(super::BACKGROUND)))
         .borders(borders)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(rgb(INPUT_FOCUS)));
+        .border_style(Style::default().fg(rgb(BORDER_FOCUS)));
     if has_top && !title.is_empty() {
         block = block.title(Span::styled(
             format!(" {title} "),
@@ -1454,22 +1483,24 @@ pub(crate) fn render_permission_card(
     }
 
     frame.render_widget(Clear, layout.outer);
-    frame.render_widget(
-        Block::default().style(Style::default().bg(rgb(PERMISSION_BG))),
-        layout.outer,
-    );
-
-    let buf = frame.buffer_mut();
-    for y in layout.outer.y..layout.outer.bottom() {
-        if let Some(cell) = buf.cell_mut((layout.outer.x, y)) {
-            cell.set_symbol(ACCENT_BAR);
-            cell.set_style(
-                Style::default()
-                    .fg(rgb(ACCENT_PRIMARY))
-                    .bg(rgb(PERMISSION_BG)),
-            );
+    let mut borders = Borders::NONE;
+    if layout.outer.width >= 3 {
+        borders |= Borders::LEFT | Borders::RIGHT;
+        if layout.header.y > layout.outer.y {
+            borders |= Borders::TOP;
+        }
+        if layout.footer.bottom() < layout.outer.bottom() {
+            borders |= Borders::BOTTOM;
         }
     }
+    frame.render_widget(
+        Block::default()
+            .style(Style::default().bg(rgb(PERMISSION_BG)))
+            .borders(borders)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(rgb(BORDER_FOCUS))),
+        layout.outer,
+    );
 
     if layout.header.height > 0 && layout.header.width > 0 {
         let mut rows = Vec::with_capacity(layout.header.height as usize);
@@ -1544,7 +1575,9 @@ pub(crate) fn render_permission_card(
         let buf = frame.buffer_mut();
         for (idx, row_bg) in row_bgs.into_iter().enumerate() {
             let y = layout.footer.y.saturating_add(idx as u16);
-            for x in layout.outer.x.saturating_add(1)..layout.outer.right() {
+            let side = u16::from(layout.outer.width >= 3);
+            for x in layout.outer.x.saturating_add(side)..layout.outer.right().saturating_sub(side)
+            {
                 if x >= layout.footer.x && x < layout.footer.right() {
                     continue;
                 }
@@ -1916,12 +1949,18 @@ mod tests {
         let layout =
             layout_permission_card(area(80, 12), 2, 8, PERMISSION_CHOICES.len() as u16, 0, 0);
         assert_eq!(layout.header.height, 2);
-        assert_eq!(layout.body.height, 4);
+        assert_eq!(layout.body.height, 3);
         assert_eq!(layout.footer.height, 4);
         assert_eq!(layout.row_hits.len(), 4);
         assert_eq!(layout.row_hits[0].0, 0);
         assert_eq!(layout.row_hits[0].1.y, layout.footer.y);
         assert_eq!(layout.row_hits[3].1.y, layout.footer.y + 3);
+        assert!(layout.header.y > layout.outer.y);
+        assert!(layout.footer.bottom() < layout.outer.bottom());
+        for (_, hit) in &layout.row_hits {
+            assert!(hit.x > layout.outer.x);
+            assert!(hit.right() < layout.outer.right());
+        }
         assert_eq!(
             layout.footer.y,
             layout.body.bottom() + 1,

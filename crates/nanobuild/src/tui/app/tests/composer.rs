@@ -1467,7 +1467,7 @@ fn tab_keeps_last_assistant_visible_when_cue_appears() {
         .expect("Tab must keep the last assistant in view after the cue appears");
     let ch = cell_symbol(&v, 0, y);
     assert!(
-        ch == "│" || ch == "┌" || ch == "└",
+        ch == "│" || ch == "╭" || ch == "╰",
         "last assistant must be boxed, got {ch:?}\n{}",
         v.test_backend()
     );
@@ -1652,7 +1652,7 @@ fn scrollback_focus_dims_input_and_shows_key_hints() {
     let input = v.geometry.input_area;
     assert_eq!(
         v.test_backend().buffer()[(input.x, input.y)].fg,
-        Color::Rgb(INPUT_BORDER.0, INPUT_BORDER.1, INPUT_BORDER.2)
+        Color::Rgb(BORDER.0, BORDER.1, BORDER.2)
     );
     assert!(!buffer_has(&v, "↑/↓ select"));
     assert!(!buffer_has(&v, "← collapse"));

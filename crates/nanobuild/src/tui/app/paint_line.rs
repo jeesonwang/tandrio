@@ -150,7 +150,7 @@ pub(super) fn apply_tool_frame(
     let mut out = Vec::with_capacity(spans.len() + 2);
     out.push(Span::styled(
         "│".to_string(),
-        Style::default().fg(rgb(FRAME)),
+        Style::default().fg(rgb(BORDER_MUTED)),
     ));
     if indent > 0 {
         out.push(Span::raw(" ".repeat(indent as usize)));

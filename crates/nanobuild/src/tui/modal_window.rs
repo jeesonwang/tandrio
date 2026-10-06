@@ -15,7 +15,7 @@ use super::card::wrap_card_lines;
 use super::input_box::edit_window;
 use super::search_highlight::substring_spans;
 use super::theme::BACKGROUND;
-use super::{shorten_cwd, ACCENT_PRIMARY, DIM, FG, SELECT_BG};
+use super::{shorten_cwd, ACCENT_PRIMARY, BORDER_FOCUS, DIM, FG, SELECT_BG};
 use crate::extensions_ui::{
     format_relative_time_long, format_resume_session_value, format_session_timestamp,
 };
@@ -230,7 +230,7 @@ pub fn render_modal_window(
         .style(Style::default().bg(rgb(BACKGROUND)))
         .render(modal_area, buf);
 
-    let border_style = Style::default().fg(rgb(DIM));
+    let border_style = Style::default().fg(rgb(BORDER_FOCUS));
     let title_style = Style::default().fg(rgb(FG)).add_modifier(Modifier::BOLD);
     let mut block = Block::default()
         .borders(Borders::ALL)

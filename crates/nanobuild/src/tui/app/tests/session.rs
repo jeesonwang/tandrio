@@ -684,7 +684,7 @@ fn expanded_thought_lights_the_diamond_and_draws_a_rail() {
         body_row.contains("│ secret plan"),
         "body text lines up with the title: {body_row:?}"
     );
-    assert_eq!(fg_of_text(&v, body, "│"), rgb(FRAME));
+    assert_eq!(fg_of_text(&v, body, "│"), rgb(BORDER_MUTED));
 }
 
 #[test]
@@ -742,7 +742,7 @@ fn expanded_read_header_stays_bright_and_uses_dim_rail() {
         code > rail + 1,
         "code sits to the right of the rail: {body_row:?}"
     );
-    assert_eq!(fg_of_text(&read, body, "│"), rgb(FRAME));
+    assert_eq!(fg_of_text(&read, body, "│"), rgb(BORDER_MUTED));
 }
 
 #[test]
@@ -996,7 +996,7 @@ fn zero_pad_omits_message_box() {
     let user_y = find_row(&v, "hi").expect("user");
     let ch = cell_symbol(&v, 0, user_y);
     assert!(
-        ch != "│" && ch != "┌" && ch != "┆" && ch != "[",
+        ch != "│" && ch != "╭" && ch != "┆" && ch != "[",
         "pad=0 must omit the box, got {ch:?}\n{}",
         v.test_backend()
     );

@@ -113,10 +113,10 @@ impl TuiView {
         transcript: Rect,
     ) -> Vec<(u16, u16, &'static str)> {
         const V: &str = "│";
-        const TL: &str = "┌";
-        const TR: &str = "┐";
-        const BL: &str = "└";
-        const BR: &str = "┘";
+        const TL: &str = "╭";
+        const TR: &str = "╮";
+        const BL: &str = "╰";
+        const BR: &str = "╯";
 
         if self.focus != Focus::Scrollback {
             return Vec::new();
