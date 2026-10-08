@@ -8,7 +8,7 @@ use protocol::{ApiBackend, AuthScheme, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use skills::{DiscoveryRoots, SkillsConfig};
-use tools::{BashEnforcement, SessionPolicy};
+use tools::{BashEnforcement, PermissionPolicy, PermissionRule, SessionPolicy};
 
 use crate::session::RouteSnapshot;
 
@@ -104,6 +104,9 @@ pub struct PersistedSessionPolicy {
     pub enforce_workspace_boundary: bool,
     pub bash_enforcement: String,
     pub sandbox_available: bool,
+    /// Permission rules the child was created with. No secrets; patterns only.
+    #[serde(default)]
+    pub rules: Vec<PermissionRule>,
 }
 
 impl PersistedSessionPolicy {
@@ -113,7 +116,19 @@ impl PersistedSessionPolicy {
             enforce_workspace_boundary: policy.enforce_workspace_boundary,
             bash_enforcement: bash_enforcement_name(policy.bash_enforcement).to_string(),
             sandbox_available: policy.sandbox_available,
+            rules: policy.policy.source_rules(),
         }
+    }
+
+    pub fn to_policy(&self) -> Result<SessionPolicy, String> {
+        let policy = PermissionPolicy::compile(&self.rules).map_err(|err| err.to_string())?;
+        Ok(SessionPolicy {
+            policy,
+            writable_roots: self.writable_roots.clone(),
+            enforce_workspace_boundary: self.enforce_workspace_boundary,
+            bash_enforcement: parse_bash_enforcement(&self.bash_enforcement)?,
+            sandbox_available: self.sandbox_available,
+        })
     }
 }
 
@@ -237,5 +252,13 @@ fn bash_enforcement_name(enforcement: BashEnforcement) -> &'static str {
     match enforcement {
         BashEnforcement::Unrestricted => "unrestricted",
         BashEnforcement::RequireSandbox => "require_sandbox",
+    }
+}
+
+fn parse_bash_enforcement(name: &str) -> Result<BashEnforcement, String> {
+    match name {
+        "unrestricted" => Ok(BashEnforcement::Unrestricted),
+        "require_sandbox" => Ok(BashEnforcement::RequireSandbox),
+        other => Err(format!("unknown bash enforcement: {other}")),
     }
 }

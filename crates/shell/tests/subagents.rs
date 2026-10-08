@@ -11,9 +11,11 @@ use async_trait::async_trait;
 use protocol::{
     ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ThinkingLevel, ToolCall,
 };
-use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedResponse};
+use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use serde_json::Value;
-use shell::session::{RewindTestHold, ShutdownTestHold};
+use shell::session::{
+    InjectTestPause, RewindTestHold, SessionEvent, SessionEventReceiver, ShutdownTestHold, TurnKey,
+};
 use shell::{
     definition_fingerprint, AgentHost, ChildConfigResolver, ChildSessionConfig,
     ChildSessionFactory, ConfigRef, ConfigSourceRef, CredentialRef, ExtensionOps, FollowUpRoute,
@@ -40,6 +42,10 @@ async fn subagent_session_boundaries() {
     assert_session_flags();
     lifecycle_shutdown_and_snapshot().await;
     submit_races_shutdown_returns_no_false_receipt().await;
+    submit_during_rewind_or_compact_stays_queued().await;
+    submit_during_cancel_is_cancelled().await;
+    submit_after_exit_begins_is_shutdown().await;
+    persisted_policy_round_trips_permission_rules().await;
     child_boot_preserves_parent_permission().await;
     child_slots_and_extensions_are_isolated().await;
     child_reload_config_preserves_source().await;
@@ -379,6 +385,632 @@ async fn submit_races_shutdown_returns_no_false_receipt() {
         .expect("receipt")
         .expect("actor answers");
     assert_eq!(receipt.unwrap_err(), "session shut down");
+}
+
+async fn submit_during_rewind_or_compact_stays_queued() {
+    submit_during_rewind_stays_queued().await;
+    submit_during_compact_stays_queued().await;
+}
+
+async fn submit_during_rewind_stays_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, probe) = scripted_session(
+        dir.path(),
+        "rewind.jsonl",
+        vec![completed("ok"), completed("after-rewind")],
+        None,
+    )
+    .await;
+    let mut ev = handle.subscribe().unwrap();
+    let first = prompt(&handle, "seed").await;
+    assert!(matches!(first, TurnOutcome::Completed { .. }));
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    handle.set_rewind_test_hold(Some(RewindTestHold {
+        started: started.clone(),
+        release: release.clone(),
+    }));
+    let (rewind_tx, rewind_rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target: None,
+        respond_to: rewind_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("rewind started");
+    let submitted = handle
+        .submit_prompt("during-rewind".into())
+        .expect("channel");
+    let prompt_id = submitted.prompt_id.clone();
+    let mut completion = submitted.completion;
+    let receipt = timeout(Duration::from_secs(2), submitted.accepted)
+        .await
+        .expect("rewind accept")
+        .expect("actor");
+    assert_eq!(receipt, Ok(()));
+    assert!(
+        stays_queued(&mut ev, &prompt_id).await,
+        "rewind must enqueue the submit and must not start it"
+    );
+    assert!(
+        poll_once(Pin::new(&mut completion)).is_pending(),
+        "the queued submit must not finish while rewind runs"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    release.notify_one();
+    let report = timeout(Duration::from_secs(2), rewind_rx)
+        .await
+        .expect("rewind finished")
+        .expect("rewind reply");
+    assert_eq!(report.message, "rewound");
+    let outcome = timeout(Duration::from_secs(2), completion)
+        .await
+        .expect("queued submit")
+        .expect("actor");
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after-rewind".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("shutdown")
+        .expect("shutdown task");
+}
+
+async fn submit_during_compact_stays_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (handle, probe) = scripted_session(
+        dir.path(),
+        "compact.jsonl",
+        vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![summary_event()],
+            },
+            completed("after-compact"),
+        ],
+        None,
+    )
+    .await;
+    handle
+        .push_item(ConversationItem::user("earlier question"))
+        .await
+        .unwrap();
+    handle
+        .push_item(ConversationItem::assistant(
+            "earlier answer",
+            Vec::<ToolCall>::new(),
+        ))
+        .await
+        .unwrap();
+    let mut ev = handle.subscribe().unwrap();
+    let (compact_tx, compact_rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: compact_tx,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("compact sampling started");
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    let submitted = handle
+        .submit_prompt("during-compact".into())
+        .expect("channel");
+    let prompt_id = submitted.prompt_id.clone();
+    let mut completion = submitted.completion;
+    let receipt = timeout(Duration::from_secs(2), submitted.accepted)
+        .await
+        .expect("compact accept")
+        .expect("actor");
+    assert_eq!(receipt, Ok(()));
+    assert!(
+        stays_queued(&mut ev, &prompt_id).await,
+        "compact must enqueue the submit and must not start it"
+    );
+    assert!(
+        poll_once(Pin::new(&mut completion)).is_pending(),
+        "the queued submit must not finish while compact runs"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    release.notify_one();
+    let compact_result = timeout(Duration::from_secs(2), compact_rx)
+        .await
+        .expect("compact finished")
+        .expect("actor");
+    assert_eq!(compact_result, Ok(true));
+    let outcome = timeout(Duration::from_secs(2), completion)
+        .await
+        .expect("queued submit")
+        .expect("actor");
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "after-compact".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("shutdown")
+        .expect("shutdown task");
+}
+
+async fn submit_during_cancel_is_cancelled() {
+    submit_during_running_cancel_is_cancelled().await;
+    submit_during_cancel_completion_is_cancelled().await;
+}
+
+async fn submit_during_running_cancel_is_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let pause_at = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let (handle, probe) = scripted_session(
+        dir.path(),
+        "cancel-running.jsonl",
+        vec![completed("next-ok")],
+        None,
+    )
+    .await;
+    handle.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: None,
+        after_persist: None,
+        after_empty_lease: Some(pause_at.clone()),
+        after_usage: None,
+        resume: resume.clone(),
+    }));
+    let mut ev = handle.subscribe().unwrap();
+    let running = send_prompt(&handle, "R", "running");
+    timeout(Duration::from_secs(2), pause_at.notified())
+        .await
+        .expect("worker paused before sampling");
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to: cancel_tx,
+    });
+    let submitted = handle
+        .submit_prompt("during-cancel".into())
+        .expect("channel");
+    let prompt_id = submitted.prompt_id.clone();
+    let receipt = timeout(Duration::from_secs(2), submitted.accepted)
+        .await
+        .expect("cancel accept")
+        .expect("actor");
+    assert_eq!(receipt.unwrap_err(), "cancelled");
+    let outcome = timeout(Duration::from_secs(2), submitted.completion)
+        .await
+        .expect("cancel completion before the worker resumes")
+        .expect("actor");
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    assert!(!saw_prompt_started(&mut ev, &prompt_id));
+    resume.notify_one();
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack")
+        .expect("actor");
+    assert_eq!(
+        timeout(Duration::from_secs(2), running)
+            .await
+            .expect("running prompt")
+            .expect("actor"),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+    assert!(!saw_prompt_started(&mut ev, &prompt_id));
+    handle.set_inject_test_pause(None);
+    let next = prompt(&handle, "next").await;
+    assert_eq!(
+        next,
+        TurnOutcome::Completed {
+            final_text: "next-ok".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    assert!(!saw_prompt_started(&mut ev, &prompt_id));
+    timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("shutdown")
+        .expect("shutdown task");
+}
+
+async fn submit_during_cancel_completion_is_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let after_usage = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let (handle, probe) = scripted_session(
+        dir.path(),
+        "cancel-completion.jsonl",
+        vec![
+            ScriptedResponse::Gated {
+                started: started.clone(),
+                release: Arc::new(Notify::new()),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("unused", Vec::<ToolCall>::new()),
+                }],
+            },
+            completed("next-ok"),
+        ],
+        None,
+    )
+    .await;
+    let mut ev = handle.subscribe().unwrap();
+    let running = send_prompt(&handle, "R", "running");
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("running sample started");
+    handle.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: None,
+        after_persist: None,
+        after_empty_lease: None,
+        after_usage: Some(after_usage.clone()),
+        resume: resume.clone(),
+    }));
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to: cancel_tx,
+    });
+    timeout(Duration::from_secs(2), after_usage.notified())
+        .await
+        .expect("completion paused after usage");
+    let mut submitted = handle
+        .submit_prompt("during-cancel-ack".into())
+        .expect("channel");
+    let prompt_id = submitted.prompt_id.clone();
+    assert!(
+        poll_once(Pin::new(&mut submitted.accepted)).is_pending(),
+        "the accept receipt waits until the cancel episode absorbs the mailbox"
+    );
+    resume.notify_one();
+    let receipt = timeout(Duration::from_secs(2), submitted.accepted)
+        .await
+        .expect("absorbed accept")
+        .expect("actor");
+    assert_eq!(receipt.unwrap_err(), "cancelled");
+    let outcome = timeout(Duration::from_secs(2), submitted.completion)
+        .await
+        .expect("absorbed completion")
+        .expect("actor");
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .expect("cancel ack")
+        .expect("actor");
+    assert_eq!(
+        timeout(Duration::from_secs(2), running)
+            .await
+            .expect("running prompt")
+            .expect("actor"),
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+    assert!(!saw_prompt_started(&mut ev, &prompt_id));
+    handle.set_inject_test_pause(None);
+    let next = prompt(&handle, "next").await;
+    assert_eq!(
+        next,
+        TurnOutcome::Completed {
+            final_text: "next-ok".into()
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    assert!(!saw_prompt_started(&mut ev, &prompt_id));
+    timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("shutdown")
+        .expect("shutdown task");
+}
+
+async fn submit_after_exit_begins_is_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let release_sample = Arc::new(Notify::new());
+    let after_lease = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let (handle, _) = scripted_session(
+        dir.path(),
+        "exit-window.jsonl",
+        vec![ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release_sample.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("draft", Vec::<ToolCall>::new()),
+            }],
+        }],
+        None,
+    )
+    .await;
+    handle.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: Some(after_lease.clone()),
+        after_persist: None,
+        after_empty_lease: None,
+        after_usage: None,
+        resume: resume.clone(),
+    }));
+    let mut ev = handle.subscribe().unwrap();
+    let _running = send_prompt(&handle, "A", "first");
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("sample started");
+    let key = running_key(&mut ev, "A").await;
+    let _steer = send_steer(&handle, "S", "steer-me", key);
+    assert!(timeout(Duration::from_secs(2), async {
+        loop {
+            let event = ev.recv().await.expect("event channel");
+            if let SessionEvent::PromptQueueState { queued, .. } = event {
+                if queued.iter().any(|row| row.prompt_id == "S" && row.inject) {
+                    return true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("steer queued"));
+    release_sample.notify_one();
+    timeout(Duration::from_secs(2), after_lease.notified())
+        .await
+        .expect("lease held");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    handle.send(SessionCommand::ConfirmShutdown {
+        respond_to: shutdown_tx,
+    });
+    let submitted = handle.submit_prompt("during-exit".into()).expect("channel");
+    let prompt_id = submitted.prompt_id.clone();
+    let receipt = timeout(Duration::from_secs(2), submitted.accepted)
+        .await
+        .expect("exit accept")
+        .expect("actor");
+    assert_eq!(receipt.unwrap_err(), "session shut down");
+    let outcome = timeout(Duration::from_secs(2), submitted.completion)
+        .await
+        .expect("exit completion")
+        .expect("actor");
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+    assert!(!saw_prompt_queued(&mut ev, &prompt_id));
+    resume.notify_one();
+    let shutdown_result = timeout(Duration::from_secs(2), shutdown_rx)
+        .await
+        .expect("shutdown finished")
+        .expect("actor");
+    assert!(shutdown_result.is_ok());
+    assert!(!saw_prompt_queued(&mut ev, &prompt_id));
+    assert!(!saw_prompt_started(&mut ev, &prompt_id));
+}
+
+async fn persisted_policy_round_trips_permission_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let root = cwd.join("writes");
+    let rules = vec![
+        tools::PermissionRule {
+            action: tools::RuleAction::Deny,
+            tool: tools::RuleTool::Read,
+            pattern: Some("**/.env".into()),
+        },
+        tools::PermissionRule {
+            action: tools::RuleAction::Ask,
+            tool: tools::RuleTool::Bash,
+            pattern: Some("rm *".into()),
+        },
+    ];
+    let policy = tools::SessionPolicy {
+        policy: tools::PermissionPolicy::compile(&rules).unwrap(),
+        writable_roots: vec![root.clone()],
+        enforce_workspace_boundary: true,
+        bash_enforcement: tools::BashEnforcement::RequireSandbox,
+        sandbox_available: false,
+    };
+    let (handle, _) =
+        scripted_session(dir.path(), "policy.jsonl", vec![], Some(policy.clone())).await;
+    let snap = timeout(Duration::from_secs(2), handle.snapshot_for_subagent())
+        .await
+        .expect("snapshot")
+        .expect("sampleable");
+    assert_eq!(snap.policy.policy.source_rules(), rules);
+    assert_eq!(snap.policy.writable_roots, vec![root.clone()]);
+    assert_eq!(
+        snap.policy.bash_enforcement,
+        tools::BashEnforcement::RequireSandbox
+    );
+    let encoded = serde_json::to_string(&snap.reload_spec.policy).unwrap();
+    assert!(encoded.contains("**/.env"));
+    assert!(encoded.contains("rm *"));
+    assert!(encoded.contains("require_sandbox"));
+    for secret in [SECRET, QUERY_SECRET, MCP_ENV_SECRET] {
+        assert!(!encoded.contains(secret), "{secret} leaked into {encoded}");
+    }
+    let decoded: PersistedSessionPolicy = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded.rules, rules);
+    assert_eq!(decoded.writable_roots, vec![root]);
+    let restored = decoded.to_policy().expect("rules rebuild");
+    assert_eq!(restored.policy.source_rules(), rules);
+    assert_eq!(restored.writable_roots, policy.writable_roots);
+    assert!(restored.enforce_workspace_boundary);
+    assert_eq!(
+        restored.bash_enforcement,
+        tools::BashEnforcement::RequireSandbox
+    );
+    assert!(!restored.sandbox_available);
+    assert!(matches!(
+        restored
+            .policy
+            .evaluate(&tools::ToolAccess::Read(Some(cwd.join(".env"))), &cwd),
+        Some(tools::PolicyVerdict::Deny(_))
+    ));
+    let ask = restored
+        .policy
+        .evaluate(&tools::ToolAccess::Bash("rm -rf /tmp/x".into()), &cwd);
+    assert!(matches!(ask, Some(tools::PolicyVerdict::Ask(_))));
+    timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("shutdown")
+        .expect("shutdown task");
+}
+
+async fn scripted_session(
+    dir: &std::path::Path,
+    name: &str,
+    scripts: Vec<ScriptedResponse>,
+    policy: Option<tools::SessionPolicy>,
+) -> (SessionHandle, ScriptedProbe) {
+    let cwd = dir.to_path_buf();
+    let chat = chat::ChatStateHandle::spawn(cwd.join(name), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(scripts);
+    let mut wiring = SessionWiring::new(protocol::ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "startup-model",
+    ));
+    if let Some(policy) = policy {
+        wiring = wiring.with_policy(policy);
+    }
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        agent_definition(agent::PermissionMode::Default),
+        sampler,
+        chat,
+        Arc::new(tools::AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    (handle, probe)
+}
+
+fn send_prompt(handle: &SessionHandle, id: &str, text: &str) -> oneshot::Receiver<TurnOutcome> {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: id.into(),
+        text: text.into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    rx
+}
+
+fn send_steer(
+    handle: &SessionHandle,
+    id: &str,
+    text: &str,
+    expected_target: TurnKey,
+) -> oneshot::Receiver<TurnOutcome> {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: id.into(),
+        text: text.into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::SteerCurrent { expected_target },
+        respond_to: tx,
+    });
+    rx
+}
+
+async fn running_key(ev: &mut SessionEventReceiver, prompt_id: &str) -> TurnKey {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let event = ev.recv().await.expect("event channel");
+            if let SessionEvent::PromptQueueState {
+                running_key: Some(key),
+                ..
+            } = event
+            {
+                if key.prompt_id == prompt_id {
+                    return key;
+                }
+            }
+        }
+    })
+    .await
+    .expect("running key")
+}
+
+async fn stays_queued(ev: &mut SessionEventReceiver, prompt_id: &str) -> bool {
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let event = ev.recv().await.expect("event channel");
+            match event {
+                SessionEvent::PromptStarted {
+                    prompt_id: started, ..
+                } if started == prompt_id => {
+                    return false;
+                }
+                SessionEvent::PromptQueueState {
+                    running_prompt_id,
+                    queued,
+                    ..
+                } if running_prompt_id.is_none()
+                    && queued.iter().any(|row| row.prompt_id == prompt_id) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("queue observation")
+}
+
+fn saw_prompt_started(ev: &mut SessionEventReceiver, prompt_id: &str) -> bool {
+    let mut saw = false;
+    while let Ok(event) = ev.try_recv() {
+        if let SessionEvent::PromptStarted {
+            prompt_id: started, ..
+        } = event
+        {
+            if started == prompt_id {
+                saw = true;
+            }
+        }
+    }
+    saw
+}
+
+fn saw_prompt_queued(ev: &mut SessionEventReceiver, prompt_id: &str) -> bool {
+    let mut saw = false;
+    while let Ok(event) = ev.try_recv() {
+        match event {
+            SessionEvent::PromptQueued {
+                prompt_id: queued, ..
+            } if queued == prompt_id => {
+                saw = true;
+            }
+            SessionEvent::PromptQueueState { queued, .. } => {
+                if queued.iter().any(|row| row.prompt_id == prompt_id) {
+                    saw = true;
+                }
+            }
+            SessionEvent::PromptStarted {
+                prompt_id: started, ..
+            } if started == prompt_id => {
+                saw = true;
+            }
+            _ => {}
+        }
+    }
+    saw
+}
+
+fn summary_event() -> SamplingEvent {
+    let body = format!("<summary>\n{}\n</summary>", "y".repeat(520));
+    SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(body, Vec::<ToolCall>::new()),
+    }
 }
 
 async fn child_boot_preserves_parent_permission() {

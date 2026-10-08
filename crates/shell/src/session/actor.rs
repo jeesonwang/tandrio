@@ -550,6 +550,11 @@ impl SessionActor {
                         respond_to,
                     );
                 }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    Self::finish_cancelled_subagent_submit(accept, respond_to);
+                }
                 other => self.deferred.push_back(other),
             }
         }
@@ -692,12 +697,12 @@ impl SessionActor {
         request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
         inject_target: Option<TurnKey>,
-    ) {
+    ) -> bool {
         if !turn_request_spans_ok(&request) {
             let _ = respond_to.send(TurnOutcome::Error {
                 message: "image attachment state invalid".into(),
             });
-            return;
+            return false;
         }
         let preview = match &request {
             TurnRequest::Prompt { text, .. } => first_line_truncated(text, 80),
@@ -721,6 +726,7 @@ impl SessionActor {
             self.queued.push_back(prompt);
         }
         self.publish_queue_state();
+        true
     }
 
     fn take_queued(&mut self, prompt_id: &str) -> Option<QueuedPrompt> {
@@ -1164,6 +1170,14 @@ impl SessionActor {
         let _ = respond_to.send(self.child_snapshot());
     }
 
+    fn finish_cancelled_subagent_submit(
+        accept: oneshot::Sender<Result<(), String>>,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    ) {
+        let _ = accept.send(Err("cancelled".into()));
+        let _ = respond_to.send(TurnOutcome::Cancelled);
+    }
+
     fn admit_subagent_prompt(
         &mut self,
         prompt_id: String,
@@ -1172,13 +1186,18 @@ impl SessionActor {
         route: FollowUpRoute,
         accept: oneshot::Sender<Result<(), String>>,
         respond_to: oneshot::Sender<TurnOutcome>,
+        start_if_idle: bool,
     ) {
-        if self.shutdown_finished {
+        if self.shutdown_finished || self.exit_after_transition {
             let _ = accept.send(Err("session shut down".into()));
             let _ = respond_to.send(TurnOutcome::Cancelled);
             return;
         }
-        if self.turn_ctx.sampling_blocked && self.running.is_none() {
+        if self.cancel_episode.is_some() {
+            Self::finish_cancelled_subagent_submit(accept, respond_to);
+            return;
+        }
+        if start_if_idle && self.turn_ctx.sampling_blocked && self.running.is_none() {
             let _ = accept.send(Err("route is not sampleable".into()));
             let _ = respond_to.send(TurnOutcome::Error {
                 message: "model switch failed".into(),
@@ -1192,9 +1211,13 @@ impl SessionActor {
                 .then_some(expected_target),
         };
         let request = TurnRequest::Prompt { text, image_spans };
-        if self.running.is_some() {
-            self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
-            let _ = accept.send(Ok(()));
+        if self.running.is_some() || !start_if_idle {
+            let queued = self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
+            if queued || (start_if_idle && self.running.is_some()) {
+                let _ = accept.send(Ok(()));
+            } else {
+                let _ = accept.send(Err("image attachment state invalid".into()));
+            }
             return;
         }
         if self.start_turn(prompt_id, request, respond_to) {
@@ -2063,6 +2086,7 @@ impl SessionActor {
                             route,
                             accept,
                             respond_to,
+                            false,
                         );
                     }
                     Some(SessionCommand::Cancel {
@@ -2302,6 +2326,7 @@ impl SessionActor {
                             route,
                             accept,
                             respond_to,
+                            false,
                         );
                     }
                     Some(SessionCommand::Cancel {
@@ -2816,6 +2841,7 @@ impl SessionActor {
                         route,
                         accept,
                         respond_to,
+                        true,
                     );
                 }
                 Some(SessionCommand::ConfirmShutdown { respond_to }) => {
