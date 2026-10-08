@@ -102,6 +102,8 @@ pub struct ModalWindowState {
     pub popup_area: Option<Rect>,
     pub close_button_rect: Option<Rect>,
     pub search_bar_rect: Option<Rect>,
+    /// Checked against the current frame's geometry, including after a resize.
+    pub pointer_position: Option<Position>,
 }
 
 impl ModalWindowState {
@@ -309,11 +311,22 @@ fn render_close_button(buf: &mut Buffer, modal_area: Rect, state: &mut ModalWind
         width: close_width,
         height: 1,
     };
+    let hovered = state
+        .pointer_position
+        .is_some_and(|point| close_rect.contains(point));
+    let style = if hovered {
+        Style::default()
+            .fg(rgb(BACKGROUND))
+            .bg(rgb(ACCENT_PRIMARY))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(rgb(DIM))
+    };
     for (offset, sym) in close_cells.iter().enumerate() {
         let col = close_rect.x + offset as u16;
         if let Some(cell) = buf.cell_mut((col, close_rect.y)) {
             cell.set_symbol(sym);
-            cell.set_style(Style::default().fg(rgb(DIM)));
+            cell.set_style(style);
         }
     }
     state.close_button_rect = Some(close_rect);

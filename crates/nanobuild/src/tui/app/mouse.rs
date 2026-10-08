@@ -1,16 +1,23 @@
 use super::*;
 
 impl TuiView {
-    pub(super) fn note_cue_pointer(&mut self, column: u16, row: u16) {
+    pub(super) fn note_pointer(&mut self, column: u16, row: u16) {
         let point = Position::new(column, row);
-        let was = self
-            .cue_pointer
-            .is_some_and(|old| self.geometry.cue_button.contains(old));
-        self.cue_pointer = Some(point);
-        let now = self.geometry.cue_button.contains(point);
-        if was != now {
-            self.dirty = true;
+        for button in [
+            Some(self.geometry.cue_button),
+            self.overlays.modal_chrome.close_button_rect,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let was = self
+                .pointer_position
+                .is_some_and(|old| button.contains(old));
+            if was != button.contains(point) {
+                self.dirty = true;
+            }
         }
+        self.pointer_position = Some(point);
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) -> Option<InputEvent> {
@@ -32,7 +39,7 @@ impl TuiView {
                 None
             }
             MouseEventKind::Moved => {
-                self.note_cue_pointer(mouse.column, mouse.row);
+                self.note_pointer(mouse.column, mouse.row);
                 permission_overlay::handle_hover(self, mouse.column, mouse.row);
                 None
             }

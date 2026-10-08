@@ -464,6 +464,73 @@ fn resume_modal_click_outside_closes_pending_delete() {
 }
 
 #[test]
+fn modal_close_button_hover_repaints_and_tracks_resizing() {
+    let button_styles = |v: &TuiView, close: Rect| {
+        (close.x..close.right())
+            .map(|x| {
+                let cell = &v.test_backend().buffer()[(x, close.y)];
+                (cell.fg, cell.bg, cell.modifier)
+            })
+            .collect::<Vec<_>>()
+    };
+    for theme in [ThemePreference::Oscura, ThemePreference::Terminal] {
+        for (width, height) in [(80, 24), (40, 12)] {
+            let mut v = TuiView::headless_for_test(width, height);
+            v.theme = theme;
+            v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+                session_id: "hover".into(),
+            }));
+            v.draw().unwrap();
+            let close = v.overlays.modal_chrome.close_button_rect.expect("close");
+            let normal = button_styles(&v, close);
+            assert!(normal.iter().all(|(fg, bg, modifier)| {
+                *fg == rgb(DIM) && *bg == rgb(BACKGROUND) && !modifier.contains(Modifier::BOLD)
+            }));
+
+            v.handle_crossterm(mouse_move(close.x + 2, close.y));
+            assert!(v.dirty, "entering [X] must schedule a repaint");
+            v.draw().unwrap();
+            let colors = crate::tui::cue_palette(theme);
+            for (fg, bg, modifier) in button_styles(&v, close) {
+                assert_eq!(fg, rgb(colors.hover_fg));
+                assert_eq!(bg, rgb(colors.hover_bg));
+                assert!(modifier.contains(Modifier::BOLD));
+            }
+            let border = &v.test_backend().buffer()[(close.right(), close.y)];
+            assert_eq!(border.fg, rgb(BORDER_FOCUS));
+            assert_eq!(border.bg, rgb(BACKGROUND));
+            assert!(v.overlays.help.is_some(), "hover must not close the panel");
+
+            for x in [close.x, close.right() - 1] {
+                v.handle_crossterm(mouse_move(x, close.y));
+                assert!(!v.dirty, "moving within [X] keeps its current style");
+            }
+            v.handle_crossterm(mouse_move(close.right(), close.y));
+            assert!(v.dirty, "leaving [X] must schedule a repaint");
+            v.draw().unwrap();
+            assert_eq!(button_styles(&v, close), normal);
+
+            let pointer = Position::new(close.x + 2, close.y);
+            v.handle_crossterm(mouse_move(pointer.x, pointer.y));
+            v.draw().unwrap();
+            v.test_backend_mut().resize(width - 10, height);
+            v.handle_crossterm(Event::Resize(width - 10, height));
+            v.draw().unwrap();
+            let resized = v.overlays.modal_chrome.close_button_rect.expect("close");
+            assert!(!resized.contains(pointer));
+            assert_eq!(button_styles(&v, resized), normal);
+            v.handle_crossterm(mouse_move(resized.x + 2, resized.y));
+            assert!(v.dirty, "the resized [X] must remain hoverable");
+            v.draw().unwrap();
+            assert_eq!(
+                v.test_backend().buffer()[(resized.x + 2, resized.y)].bg,
+                rgb(colors.hover_bg)
+            );
+        }
+    }
+}
+
+#[test]
 fn modal_close_button_closes_help() {
     let mut v = TuiView::headless_for_test(80, 24);
     assert_eq!(
@@ -475,6 +542,8 @@ fn modal_close_button_closes_help() {
     let _ = v.draw();
     let close = v.overlays.modal_chrome.close_button_rect.expect("close");
     let (col, row) = (close.x + 2, close.y);
+    assert!(v.handle_crossterm(mouse_move(col, row)).is_none());
+    v.draw().unwrap();
     assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
     assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
     assert!(v.overlays.help.is_none());

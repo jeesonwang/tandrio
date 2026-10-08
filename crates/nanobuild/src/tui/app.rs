@@ -317,8 +317,8 @@ pub struct TuiView {
     text_selection: Option<TextSelectionState>,
     pub(crate) permission_text_selection: Option<permission_overlay::PermissionTextSelectionState>,
     pointer_dragged: bool,
-    /// Last mouse position, used to restyle the jump-to-bottom pill.
-    cue_pointer: Option<Position>,
+    /// Last mouse position, used to restyle interactive controls.
+    pointer_position: Option<Position>,
     /// Header already selected in scrollback on mouse-down. Release toggles
     /// that header only; a click that merely selects does not.
     header_toggle_arm: Option<InteractionTarget>,
@@ -445,7 +445,7 @@ impl TuiView {
             text_selection: None,
             permission_text_selection: None,
             pointer_dragged: false,
-            cue_pointer: None,
+            pointer_position: None,
             header_toggle_arm: None,
             modal_pointer_capture: false,
             #[cfg(test)]

@@ -12,7 +12,9 @@ impl TuiView {
         let used = UnicodeWidthStr::width(label) as u16;
         let left = area.width.saturating_sub(used) / 2;
         let button = Rect::new(area.x.saturating_add(left), area.y, used, 1);
-        let hovered = self.cue_pointer.is_some_and(|point| button.contains(point));
+        let hovered = self
+            .pointer_position
+            .is_some_and(|point| button.contains(point));
         let line = centered_label_line(label, width, follow_cue_style(self.theme, hovered));
         (Some(line), button)
     }
@@ -261,6 +263,7 @@ impl TuiView {
         };
         let box_cells = self.message_selection_box_cells(offset, page as usize, screen.transcript);
         let mut chrome = std::mem::take(&mut self.overlays.modal_chrome);
+        chrome.pointer_position = self.pointer_position;
         let mut modal_list = std::mem::take(&mut self.overlays.modal_list);
         let mut modal_row_hits = Vec::new();
         let help_session = self

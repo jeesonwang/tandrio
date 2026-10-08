@@ -13,7 +13,7 @@ impl TuiView {
         }) = event
         {
             if self.permission.is_none() {
-                self.note_cue_pointer(column, row);
+                self.note_pointer(column, row);
                 return None;
             }
         }
