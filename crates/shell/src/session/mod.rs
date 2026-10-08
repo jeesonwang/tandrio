@@ -27,7 +27,9 @@ pub use events::{
     session_event_channel, QueuedKind, QueuedPromptView, SessionEvent, SessionEventReceiver,
     SessionEventSender, SessionOperation, SubscribeError,
 };
-pub use handle::{SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill};
+pub use handle::{
+    ActorExitProbe, SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill,
+};
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{
     bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
@@ -74,6 +76,13 @@ pub struct ShutdownTestHold {
     pub started: Arc<Notify>,
     pub release: Arc<Notify>,
     pub fail_with: Option<String>,
+}
+
+/// Test gate observed inside `MarkSubagentTaint` before the open checkpoint is marked.
+#[derive(Clone)]
+pub struct SubagentTaintTestHold {
+    pub started: Arc<Notify>,
+    pub release: Arc<Notify>,
 }
 
 #[derive(Clone)]

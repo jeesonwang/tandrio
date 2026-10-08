@@ -2,33 +2,48 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chat::rewind::{load_points, rewind_points_path, CheckpointTaint};
 use protocol::{
     ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ThinkingLevel, ToolCall,
 };
 use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use serde_json::Value;
 use shell::session::{
-    InjectTestPause, RewindTestHold, SessionEvent, SessionEventReceiver, ShutdownTestHold, TurnKey,
+    ActorExitProbe, InjectTestPause, RewindTestHold, SessionEvent, SessionEventReceiver,
+    ShutdownTestHold, SubagentTaintTestHold, TurnKey,
 };
 use shell::{
     definition_fingerprint, AgentHost, ChildConfigResolver, ChildSessionConfig,
     ChildSessionFactory, ConfigRef, ConfigSourceRef, CredentialRef, ExtensionOps, FollowUpRoute,
     PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
-    ReloadConfigError, RouteSnapshot, SessionCommand, SessionHandle, SessionWiring, TurnOutcome,
+    ReloadConfigError, RouteSnapshot, SessionCommand, SessionHandle, SessionWiring, SpawnPause,
+    SpawnTestGate, SubagentBoot, SubagentError, SubagentManager, SubagentParent, SubagentRecord,
+    SubagentStatus, SubagentStore, TurnOutcome,
 };
 use skills::{DiscoveryRoots, SkillsConfig};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tools::{
     AtomicPermission, FileOpLock, PermissionDecision, PermissionGrant, PermissionHandle,
     SessionPolicy,
 };
+
+const SUBAGENT_TOOLS: [&str; 5] = [
+    "spawn_subagent",
+    "send_subagent_message",
+    "wait_subagent",
+    "interrupt_subagent",
+    "list_subagents",
+];
+const SUBAGENT_TAINT_REASON: &str =
+    "subagent uses an independent checkpoint; parent rewind cannot cover all of its changes";
 
 const SECRET: &str = "sk-test-secret";
 const QUERY_SECRET: &str = "query-secret-value";
@@ -1795,4 +1810,743 @@ impl ChildConfigResolver for FakeResolver {
         rebuilt.reload_spec = saved.clone();
         Ok(rebuilt)
     }
+}
+
+struct ObservedChild {
+    tool_names: Vec<String>,
+    subagents_enabled: bool,
+    probe: ActorExitProbe,
+    parent: SubagentParent,
+    session_path: PathBuf,
+}
+
+struct RejectResolver;
+
+#[async_trait]
+impl ChildConfigResolver for RejectResolver {
+    async fn resolve(
+        &self,
+        _saved: &PersistedChildConfig,
+    ) -> Result<ChildSessionConfig, ReloadConfigError> {
+        Err(ReloadConfigError::EphemeralConfig)
+    }
+}
+
+struct ParentFixture {
+    _dir: tempfile::TempDir,
+    handle: Arc<SessionHandle>,
+    turn_started: Arc<Notify>,
+    release_turn: Arc<Notify>,
+    prompt_done: Mutex<Option<oneshot::Receiver<TurnOutcome>>>,
+    permission: Arc<dyn PermissionHandle>,
+    lock: FileOpLock,
+    store_dir: PathBuf,
+    factory: ChildSessionFactory,
+    saw_taint_at_factory: Arc<AtomicBool>,
+    observed: Arc<Mutex<Vec<ObservedChild>>>,
+    resolver: Arc<dyn ChildConfigResolver>,
+}
+
+impl ParentFixture {
+    async fn boot() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let permission = Arc::new(AtomicPermission::deny_by_default());
+        let permission_handle: Arc<dyn PermissionHandle> = permission.clone();
+        let lock = FileOpLock::new();
+        let startup = route_snapshot(
+            "startup",
+            endpoint(
+                "startup-model",
+                "https://startup.example/v1",
+                100_000,
+                1_024,
+                None,
+            ),
+            false,
+            None,
+        );
+        let switched = secret_route();
+        let live = Arc::new(Mutex::new(startup.clone()));
+        let mut docs = shell::McpServerConfig::http(
+            "docs",
+            format!("http://user:{MCP_URL_SECRET}@127.0.0.1:9/mcp?key={MCP_URL_SECRET}"),
+        );
+        docs.args = vec![format!("--token={MCP_ARG_SECRET}")];
+        docs.env.insert("API_TOKEN".into(), MCP_ENV_SECRET.into());
+        docs.headers
+            .insert("X-Api-Key".into(), MCP_HEADER_SECRET.into());
+        let mut mcp_servers = BTreeMap::new();
+        mcp_servers.insert("docs".into(), docs);
+        let wiring = SessionWiring::new(protocol::ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "startup-model",
+        ))
+        .with_route_catalog(
+            vec![startup.clone(), switched.clone()],
+            ThinkingLevel::Medium,
+        )
+        .with_route_slots(startup.clone(), live)
+        .with_active_route(startup)
+        .with_policy(marker_policy(cwd.clone()))
+        .with_mcp_servers(mcp_servers)
+        .with_file_op_lock(lock.clone())
+        .with_subagents(true);
+        let turn_started = Arc::new(Notify::new());
+        let release_turn = Arc::new(Notify::new());
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+            started: Arc::clone(&turn_started),
+            release: Arc::clone(&release_turn),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("parent-ok", Vec::<ToolCall>::new()),
+            }],
+        }]);
+        let chat = chat::ChatStateHandle::spawn(cwd.join("parent.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let handle = Arc::new(AgentHost::new_session_with_handles_and_max_turns(
+            cwd,
+            agent_definition(agent::PermissionMode::Default),
+            sampler,
+            chat,
+            permission_handle,
+            wiring,
+            Some(100),
+        ));
+        handle
+            .set_route("switched".into(), "switched-model".into())
+            .await
+            .unwrap();
+        handle.set_effort(ThinkingLevel::High).await.unwrap();
+        let store = SubagentStore::open(handle.session_path()).unwrap();
+        let expected = handle
+            .session_path()
+            .parent()
+            .unwrap()
+            .join("subagents")
+            .join(handle.session_path().file_stem().unwrap());
+        assert_eq!(store.directory(), expected.as_path());
+        let store_dir = store.directory().to_path_buf();
+        let saw_taint_at_factory = Arc::new(AtomicBool::new(false));
+        let saw = Arc::clone(&saw_taint_at_factory);
+        let parent = Arc::clone(&handle);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&observed);
+        let resolver: Arc<dyn ChildConfigResolver> = Arc::new(RejectResolver);
+        let resolver_for_hook = Arc::clone(&resolver);
+        let factory = ChildSessionFactory::new(
+            Arc::clone(&permission) as Arc<dyn PermissionHandle>,
+            lock.clone(),
+            store_dir.clone(),
+        )
+        .with_sampler_factory(move |_config| {
+            let taints = parent.open_checkpoint_taints().unwrap_or_default();
+            if taints.iter().any(|taint| {
+                matches!(
+                    taint,
+                    CheckpointTaint::Subagent { reason } if reason == SUBAGENT_TAINT_REASON
+                )
+            }) {
+                saw.store(true, Ordering::SeqCst);
+            }
+            assert!(
+                !taints
+                    .iter()
+                    .any(|taint| matches!(taint, CheckpointTaint::IncompleteCheckpoint { .. })),
+                "subagent mark must not be IncompleteCheckpoint"
+            );
+            let (sampler, _) = scripted_handle(vec![completed("child-ok")]);
+            sampler
+        })
+        .on_created(move |child| {
+            seen.lock().expect("observed").push(ObservedChild {
+                tool_names: child.tool_names(),
+                subagents_enabled: child.subagents_enabled(),
+                probe: child.actor_exit_probe(),
+                parent: SubagentParent::from_session(child, Arc::clone(&resolver_for_hook))
+                    .expect("child parent"),
+                session_path: child.session_path(),
+            });
+        });
+        let _ = store;
+        Self {
+            _dir: dir,
+            handle,
+            turn_started,
+            release_turn,
+            prompt_done: Mutex::new(None),
+            permission,
+            lock,
+            store_dir,
+            factory,
+            saw_taint_at_factory,
+            observed,
+            resolver,
+        }
+    }
+
+    fn manager(&self) -> SubagentManager {
+        let store = SubagentStore::open(self.handle.session_path()).unwrap();
+        SubagentManager::new(
+            SubagentParent::from_session(&self.handle, Arc::clone(&self.resolver)).unwrap(),
+            self.factory.clone(),
+            SubagentBoot::empty(store),
+        )
+    }
+
+    async fn open_checkpoint(&self) {
+        let (tx, rx) = oneshot::channel();
+        self.handle.send(SessionCommand::Prompt {
+            prompt_id: "parent-open".into(),
+            text: "hold the checkpoint".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx,
+        });
+        timeout(Duration::from_secs(3), self.turn_started.notified())
+            .await
+            .expect("parent checkpoint opened");
+        *self.prompt_done.lock().expect("prompt") = Some(rx);
+    }
+
+    async fn finish_turn(&self) -> Vec<CheckpointTaint> {
+        self.release_turn.notify_waiters();
+        let rx = self
+            .prompt_done
+            .lock()
+            .expect("prompt")
+            .take()
+            .expect("checkpoint was not open");
+        let outcome = timeout(Duration::from_secs(3), rx)
+            .await
+            .expect("parent turn")
+            .expect("parent reply");
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        let points = load_points(&rewind_points_path(&self.handle.session_path()))
+            .await
+            .expect("rewind points");
+        points.into_iter().flat_map(|point| point.taints).collect()
+    }
+}
+
+fn gate(phase: SpawnPause) -> SpawnTestGate {
+    SpawnTestGate::new(phase)
+}
+
+fn assert_no_subagent_taint(taints: &[CheckpointTaint]) {
+    assert!(
+        !taints
+            .iter()
+            .any(|taint| matches!(taint, CheckpointTaint::Subagent { .. })),
+        "unexpected subagent taint: {taints:?}"
+    );
+}
+
+fn assert_rfc3339(value: &str) {
+    assert!(value.len() >= 20, "{value}");
+    assert!(value.contains('T'), "{value}");
+    assert!(value.ends_with('Z'), "{value}");
+}
+
+async fn wait_until(mut ready: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if ready() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("condition");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_spawn_admission() {
+    capacity_admits_four_and_rolls_back().await;
+    admitted_child_is_owned_and_cannot_spawn().await;
+    mark_subagent_taint_precedes_factory().await;
+}
+
+async fn capacity_admits_four_and_rolls_back() {
+    let fixture = ParentFixture::boot().await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let pause = gate(SpawnPause::BeforeFactoryReturn);
+    manager.set_spawn_test_gate(Some(pause.clone()));
+    let outcomes = Arc::new(Mutex::new(vec![None; 8]));
+    let mut tokens = Vec::new();
+    let mut tasks = Vec::new();
+    for index in 0..8 {
+        let token = CancellationToken::new();
+        tokens.push(token.clone());
+        let manager = manager.clone();
+        let outcomes = Arc::clone(&outcomes);
+        tasks.push(tokio::spawn(async move {
+            let result = manager.spawn(format!("concurrent-{index}"), &token).await;
+            outcomes.lock().expect("outcomes")[index] = Some(result);
+        }));
+    }
+    wait_until(|| {
+        let done = outcomes.lock().expect("outcomes");
+        let rejected = done
+            .iter()
+            .filter(|item| matches!(item, Some(Err(SubagentError::CapacityExceeded))))
+            .count();
+        rejected == 4 && pause.entered_count.load(Ordering::SeqCst) == 4
+    })
+    .await;
+    let winners: Vec<usize> = (0..8)
+        .filter(|index| outcomes.lock().expect("outcomes")[*index].is_none())
+        .collect();
+    assert_eq!(winners.len(), 4);
+    assert!(manager.has_open_agents());
+    tokens[winners[0]].cancel();
+    wait_until(|| {
+        matches!(
+            outcomes.lock().expect("outcomes")[winners[0]],
+            Some(Err(SubagentError::Cancelled))
+        )
+    })
+    .await;
+    let before = pause.entered_count.load(Ordering::SeqCst);
+    let replacement = CancellationToken::new();
+    let manager_for_replacement = manager.clone();
+    let replacement_task = tokio::spawn(async move {
+        manager_for_replacement
+            .spawn("after-rollback".into(), &replacement)
+            .await
+    });
+    wait_until(|| pause.entered_count.load(Ordering::SeqCst) > before).await;
+    pause.release.notify_waiters();
+    let replacement_result = timeout(Duration::from_secs(3), replacement_task)
+        .await
+        .expect("replacement")
+        .expect("task");
+    assert!(
+        replacement_result.is_ok(),
+        "rolled-back slot was not reusable: {replacement_result:?}"
+    );
+    for task in tasks {
+        timeout(Duration::from_secs(3), task)
+            .await
+            .expect("spawn task")
+            .expect("join");
+    }
+    let finished = outcomes.lock().expect("outcomes");
+    let admitted = finished
+        .iter()
+        .filter(|item| matches!(item, Some(Ok(_))))
+        .count();
+    let rejected = finished
+        .iter()
+        .filter(|item| matches!(item, Some(Err(SubagentError::CapacityExceeded))))
+        .count();
+    let cancelled = finished
+        .iter()
+        .filter(|item| matches!(item, Some(Err(SubagentError::Cancelled))))
+        .count();
+    assert_eq!(admitted, 3);
+    assert_eq!(rejected, 4);
+    assert_eq!(cancelled, 1);
+    assert!(manager.has_open_agents());
+    let overflow = manager
+        .spawn("fifth-resident".into(), &CancellationToken::new())
+        .await;
+    assert!(matches!(overflow, Err(SubagentError::CapacityExceeded)));
+    manager.set_spawn_test_gate(None);
+    fixture.release_turn.notify_waiters();
+}
+
+async fn admitted_child_is_owned_and_cannot_spawn() {
+    let fixture = ParentFixture::boot().await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("owned child".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    assert_eq!(spawned.status, SubagentStatus::Running);
+    assert!(spawned.resident);
+    assert!(spawned.reloadable);
+    assert!(!spawned.submission_id.is_empty());
+    assert!(spawned.agent_id.len() > 8);
+    let observed = fixture.observed.lock().expect("observed");
+    assert!(!observed.is_empty());
+    for child in observed.iter() {
+        assert!(!child.subagents_enabled);
+        for name in SUBAGENT_TOOLS {
+            assert!(
+                !child.tool_names.iter().any(|tool| tool == name),
+                "child bridge registered {name}"
+            );
+        }
+    }
+    let child = &observed[0];
+    let nested_factory = ChildSessionFactory::new(
+        Arc::clone(&fixture.permission),
+        fixture.lock.clone(),
+        fixture.store_dir.clone(),
+    )
+    .with_sampler_factory(|_config| {
+        let (sampler, _) = scripted_handle(vec![completed("nested")]);
+        sampler
+    });
+    let nested = SubagentManager::new(
+        child.parent.clone(),
+        nested_factory.clone(),
+        SubagentBoot::empty(SubagentStore::open(&child.session_path).unwrap()),
+    );
+    let denied = nested
+        .spawn("child must not spawn".into(), &CancellationToken::new())
+        .await
+        .expect_err("child spawn");
+    assert!(matches!(denied, SubagentError::Runtime(_)));
+    assert!(!format!("{denied:?}").contains(SECRET));
+    assert_eq!(nested_factory.create_count(), 0);
+    assert!(!nested.has_open_agents());
+    drop(observed);
+
+    let listed = manager.list().await.expect("list");
+    assert_eq!(listed.agents.len(), 1);
+    assert_eq!(listed.agents[0].agent_id, spawned.agent_id);
+    assert_eq!(listed.agents[0].status, SubagentStatus::Running);
+    assert!(listed.agents[0].resident);
+    assert!(listed.agents[0].reloadable);
+    let snaps = manager.snapshots().await.expect("snapshots");
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(
+        snaps[0].session_path.as_deref(),
+        Some(
+            fixture.observed.lock().expect("observed")[0]
+                .session_path
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert!(snaps[0].session_path.is_some());
+    assert!(snaps[0].message.is_none());
+
+    let meta_path = fixture
+        .store_dir
+        .join(format!("{}.meta.json", spawned.agent_id));
+    let raw = std::fs::read_to_string(&meta_path).expect("meta");
+    for secret in [
+        SECRET,
+        QUERY_SECRET,
+        MCP_ENV_SECRET,
+        MCP_ARG_SECRET,
+        MCP_HEADER_SECRET,
+        MCP_URL_SECRET,
+    ] {
+        assert!(!raw.contains(secret), "{secret} leaked into {raw}");
+    }
+    assert!(!raw.contains("mcp_servers"), "{raw}");
+    assert!(!raw.contains("api_key"), "{raw}");
+    let record: SubagentRecord = serde_json::from_str(&raw).expect("record");
+    assert_eq!(record.version, 1);
+    assert_eq!(record.parent_session_id, fixture.handle.session_id());
+    assert_eq!(record.depth, 1);
+    assert!(record.resident);
+    assert!(record.reloadable);
+    assert!(record.reload_failure.is_none());
+    assert_rfc3339(&record.created_at);
+    assert_rfc3339(&record.updated_at);
+    assert_eq!(record.snapshot.agent_id, spawned.agent_id);
+    assert_eq!(record.snapshot.status, SubagentStatus::Running);
+    assert!(record.snapshot.session_path.is_some());
+    assert_spec_has_no_secrets(&record.creation_config);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&meta_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let dir_mode = std::fs::metadata(&fixture.store_dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
+    }
+
+    let other = ParentFixture::boot().await;
+    let other_manager = other.manager();
+    assert!(matches!(
+        other_manager.lookup(&spawned.agent_id).unwrap_err(),
+        SubagentError::NotFound
+    ));
+    assert!(matches!(
+        manager
+            .lookup(&format!(
+                "../{}/{}",
+                other.handle.session_id(),
+                spawned.agent_id
+            ))
+            .unwrap_err(),
+        SubagentError::NotFound
+    ));
+    assert!(matches!(
+        manager.lookup(".").unwrap_err(),
+        SubagentError::NotFound
+    ));
+    fixture.release_turn.notify_waiters();
+}
+
+async fn mark_subagent_taint_precedes_factory() {
+    let fixture = ParentFixture::boot().await;
+    let manager = fixture.manager();
+    let points = rewind_points_path(&fixture.handle.session_path());
+    let idle = manager
+        .spawn("no checkpoint".into(), &CancellationToken::new())
+        .await
+        .expect_err("idle spawn");
+    match idle {
+        SubagentError::Runtime(message) => {
+            assert!(message.contains("checkpoint"), "{message}");
+        }
+        other => panic!("expected checkpoint failure, got {other:?}"),
+    }
+    assert_eq!(fixture.factory.create_count(), 0);
+    assert!(!points.exists(), "idle spawn created a checkpoint");
+    assert!(!manager.has_open_agents());
+
+    fixture.open_checkpoint().await;
+    let baseline = fixture.factory.create_count();
+    let pause = gate(SpawnPause::BeforeTaint);
+    manager.set_spawn_test_gate(Some(pause.clone()));
+    let manager_for_cancel = manager.clone();
+    let cancel = CancellationToken::new();
+    let cancel_for_task = cancel.clone();
+    let cancel_task = tokio::spawn(async move {
+        manager_for_cancel
+            .spawn("cancel before taint".into(), &cancel_for_task)
+            .await
+    });
+    timeout(Duration::from_secs(3), pause.entered.notified())
+        .await
+        .expect("paused before taint");
+    assert_eq!(fixture.factory.create_count(), baseline);
+    assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
+    cancel.cancel();
+    let cancelled = timeout(Duration::from_secs(3), cancel_task)
+        .await
+        .expect("cancel task")
+        .expect("join")
+        .expect_err("cancelled spawn");
+    assert_eq!(cancelled, SubagentError::Cancelled);
+    assert_eq!(fixture.factory.create_count(), baseline);
+    assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
+    assert!(!manager.has_open_agents());
+
+    fixture.saw_taint_at_factory.store(false, Ordering::SeqCst);
+    let hold_started = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
+    fixture
+        .handle
+        .set_subagent_taint_test_hold(Some(SubagentTaintTestHold {
+            started: Arc::clone(&hold_started),
+            release: Arc::clone(&hold_release),
+        }));
+    let factory_gate = gate(SpawnPause::BeforeFactoryReturn);
+    manager.set_spawn_test_gate(Some(factory_gate.clone()));
+    let ordering_cancel = CancellationToken::new();
+    let ordering_for_task = ordering_cancel.clone();
+    let ordering_manager = manager.clone();
+    let ordering = tokio::spawn(async move {
+        ordering_manager
+            .spawn("ordering".into(), &ordering_for_task)
+            .await
+    });
+    timeout(Duration::from_secs(3), hold_started.notified())
+        .await
+        .expect("taint handler");
+    assert_eq!(fixture.factory.create_count(), baseline);
+    assert!(!fixture.saw_taint_at_factory.load(Ordering::SeqCst));
+    assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
+    hold_release.notify_waiters();
+    timeout(Duration::from_secs(3), factory_gate.entered.notified())
+        .await
+        .expect("factory entered");
+    assert!(fixture.saw_taint_at_factory.load(Ordering::SeqCst));
+    assert!(fixture.factory.create_count() > baseline);
+    ordering_cancel.cancel();
+    let ordering_result = timeout(Duration::from_secs(3), ordering)
+        .await
+        .expect("ordering")
+        .expect("join")
+        .expect_err("cancelled after taint");
+    assert_eq!(ordering_result, SubagentError::Cancelled);
+    assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
+    fixture.handle.set_subagent_taint_test_hold(None);
+    manager.set_spawn_test_gate(None);
+
+    fixture.factory.shutdown_child_before_return(true);
+    let submit_failed = manager
+        .spawn("submit fails".into(), &CancellationToken::new())
+        .await
+        .expect_err("submit");
+    assert!(matches!(submit_failed, SubagentError::Runtime(_)));
+    assert!(
+        fixture
+            .handle
+            .open_checkpoint_taints()
+            .unwrap_or_default()
+            .iter()
+            .any(|taint| matches!(taint, CheckpointTaint::Subagent { reason } if reason == SUBAGENT_TAINT_REASON))
+    );
+    assert!(!manager.has_open_agents());
+    fixture.factory.shutdown_child_before_return(false);
+
+    let creates_before_fail = fixture.factory.create_count();
+    fixture.factory.fail_next_creates(1);
+    let factory_failed = manager
+        .spawn("factory fails".into(), &CancellationToken::new())
+        .await
+        .expect_err("factory");
+    assert!(matches!(factory_failed, SubagentError::Runtime(_)));
+    assert_eq!(fixture.factory.create_count(), creates_before_fail + 1);
+    assert!(!manager.has_open_agents());
+    assert!(
+        fixture
+            .handle
+            .open_checkpoint_taints()
+            .unwrap_or_default()
+            .iter()
+            .any(|taint| {
+                matches!(taint, CheckpointTaint::Subagent { reason } if reason == SUBAGENT_TAINT_REASON)
+            }),
+        "factory failure cleared the subagent taint"
+    );
+    let again = manager
+        .spawn("after factory failure".into(), &CancellationToken::new())
+        .await;
+    assert!(
+        again.is_ok(),
+        "factory failure did not release the slot: {again:?}"
+    );
+    manager
+        .lookup(&again.unwrap().agent_id)
+        .expect("same parent finds the id");
+
+    let taints = fixture.finish_turn().await;
+    assert!(
+        taints.iter().any(|taint| {
+            matches!(taint, CheckpointTaint::Subagent { reason } if reason == SUBAGENT_TAINT_REASON)
+        }),
+        "taint missing after factory failure: {taints:?}"
+    );
+    assert!(
+        !taints
+            .iter()
+            .any(|taint| matches!(taint, CheckpointTaint::IncompleteCheckpoint { .. })),
+        "subagent was recorded as IncompleteCheckpoint: {taints:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_during_spawn_leaks_no_child() {
+    let fixture = ParentFixture::boot().await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    for phase in [
+        SpawnPause::BeforeFactoryReturn,
+        SpawnPause::AfterActorCreated,
+        SpawnPause::BeforeInitialSubmit,
+        SpawnPause::AfterAcceptBeforeCommit,
+    ] {
+        cancel_uncommitted_phase(&fixture, &manager, phase, false).await;
+    }
+    cancel_uncommitted_phase(&fixture, &manager, SpawnPause::AfterActorCreated, true).await;
+
+    manager.set_spawn_test_gate(None);
+    let token = CancellationToken::new();
+    let spawned = manager
+        .spawn("committed".into(), &token)
+        .await
+        .expect("committed spawn");
+    token.cancel();
+    let found = manager.lookup(&spawned.agent_id).expect("id remains");
+    assert_eq!(found.agent_id, spawned.agent_id);
+    assert!(manager.has_open_agents());
+    assert!(!fixture
+        .observed
+        .lock()
+        .expect("observed")
+        .last()
+        .unwrap()
+        .probe
+        .exited());
+    fixture.release_turn.notify_waiters();
+}
+
+async fn cancel_uncommitted_phase(
+    fixture: &ParentFixture,
+    manager: &SubagentManager,
+    phase: SpawnPause,
+    drop_future: bool,
+) {
+    let pause = gate(phase);
+    manager.set_spawn_test_gate(Some(pause.clone()));
+    let probes_before = fixture.observed.lock().expect("observed").len();
+    let creates_before = fixture.factory.create_count();
+    let token = CancellationToken::new();
+    if drop_future {
+        let manager = manager.clone();
+        let token = token.clone();
+        let mut fut = std::pin::pin!(manager.spawn(format!("drop-{phase:?}"), &token));
+        tokio::select! {
+            result = &mut fut => panic!("spawn finished before the gate: {result:?}"),
+            _ = pause.entered.notified() => {}
+        }
+        drop(fut);
+    } else {
+        let manager_for_task = manager.clone();
+        let token_for_task = token.clone();
+        let phase_name = format!("{phase:?}");
+        let task =
+            tokio::spawn(async move { manager_for_task.spawn(phase_name, &token_for_task).await });
+        timeout(Duration::from_secs(3), pause.entered.notified())
+            .await
+            .unwrap_or_else(|_| panic!("did not reach {phase:?}"));
+        if phase == SpawnPause::AfterAcceptBeforeCommit {
+            assert!(manager.has_open_agents());
+            let listed = manager.list().await.expect("pending list");
+            assert_eq!(listed.agents.len(), 1);
+            assert_eq!(listed.agents[0].status, SubagentStatus::Pending);
+            assert!(!listed.agents[0].resident);
+            let id = listed.agents[0].agent_id.clone();
+            let raw = std::fs::read_to_string(fixture.store_dir.join(format!("{id}.meta.json")))
+                .expect("pending meta");
+            let value: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(value["version"], 1);
+            assert_eq!(value["snapshot"]["status"], "pending");
+            assert_eq!(value["depth"], 1);
+            assert!(value["creation_config"].is_object());
+            assert!(value.get("mcp_servers").is_none());
+        }
+        token.cancel();
+        let error = timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap_or_else(|_| panic!("cancel hung at {phase:?}"))
+            .expect("join")
+            .expect_err("cancelled");
+        assert_eq!(error, SubagentError::Cancelled);
+    }
+    wait_until(|| !manager.has_open_agents() && manager.live_supervisors() == 0).await;
+    assert!(manager.list().await.expect("list").agents.is_empty());
+    if phase == SpawnPause::BeforeFactoryReturn || creates_before < fixture.factory.create_count() {
+        wait_until(|| {
+            let observed = fixture.observed.lock().expect("observed");
+            observed.len() > probes_before
+                && observed[probes_before..]
+                    .iter()
+                    .all(|child| child.probe.exited())
+        })
+        .await;
+    }
+    manager.set_spawn_test_gate(None);
 }

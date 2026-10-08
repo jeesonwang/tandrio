@@ -127,6 +127,36 @@ impl RewindState {
         }
     }
 
+    /// Marks the open parent checkpoint. Does not create a checkpoint.
+    pub fn mark_open_subagent(&self, reason: &str) -> Result<(), String> {
+        let mut current = self.current.lock().expect("rewind point");
+        let Some(point) = current.as_mut() else {
+            return Err("no open parent checkpoint".into());
+        };
+        point.mark_taint(CheckpointTaint::Subagent {
+            reason: reason.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Drops subagent marks from the open checkpoint. A missing checkpoint is success.
+    pub fn clear_open_subagent_taint(&self) {
+        let mut current = self.current.lock().expect("rewind point");
+        if let Some(point) = current.as_mut() {
+            point
+                .taints
+                .retain(|taint| !matches!(taint, CheckpointTaint::Subagent { .. }));
+        }
+    }
+
+    pub fn open_taints(&self) -> Option<Vec<CheckpointTaint>> {
+        self.current
+            .lock()
+            .expect("rewind point")
+            .as_ref()
+            .map(|point| point.taints.clone())
+    }
+
     pub fn points_path(&self) -> PathBuf {
         rewind_points_path(&self.session_path)
     }

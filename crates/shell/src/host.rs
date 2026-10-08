@@ -207,6 +207,7 @@ fn finish_session(
     let rewind = Arc::new(
         RewindState::new(chat.path()).with_writable_roots(wiring.policy.writable_roots.clone()),
     );
+    let subagents_enabled = wiring.subagents_enabled;
     let mcp_servers = wiring.mcp_servers.clone();
     let extensions = {
         let runtime = ExtensionRuntime::new(
@@ -258,7 +259,14 @@ fn finish_session(
         live_route: boot.live_route,
         rewind_test_hold: TurnCtx::idle_rewind_hold(),
     };
-    session::spawn(built.agent, turn_ctx, event_rx, mcp_servers, None)
+    session::spawn(
+        built.agent,
+        turn_ctx,
+        event_rx,
+        mcp_servers,
+        None,
+        subagents_enabled,
+    )
 }
 
 pub(crate) async fn finish_child_session(
@@ -357,6 +365,7 @@ pub(crate) async fn finish_child_session(
         event_rx,
         mcp_servers,
         Some(config.reload_spec),
+        false,
     ))
 }
 

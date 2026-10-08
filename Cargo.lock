@@ -2508,6 +2508,7 @@ dependencies = [
  "agent",
  "async-trait",
  "chat",
+ "chrono",
  "dirs",
  "libc",
  "mcp",

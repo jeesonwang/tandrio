@@ -22,5 +22,7 @@ pub use skills::{SkillDiagnostic, SkillInfo, SkillsConfig};
 pub use subagents::{
     definition_fingerprint, ChildConfigResolver, ChildSessionConfig, ChildSessionFactory,
     ConfigRef, ConfigSourceRef, CredentialRef, PersistedAgentDefinition, PersistedChildConfig,
-    PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError,
+    PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError, SpawnPause, SpawnTestGate,
+    SubagentBoot, SubagentManager, SubagentParent, SubagentRecord, SubagentStore,
 };
+pub use tools::{SubagentError, SubagentStatus};

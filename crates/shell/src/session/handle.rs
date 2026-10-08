@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chat::rewind::CheckpointTaint;
 use chat::ChatStateHandle;
 use protocol::{ConversationItem, ImageSpan, ToolSpec};
 use skills::SkillInfo;
@@ -12,8 +13,9 @@ use tools::{FileOpLock, PermissionHandle, SessionPolicy, ToolBridge};
 use protocol::ThinkingLevel;
 
 use super::{
-    ExtensionOps, ExtensionSnapshot, FollowUpRoute, InjectTestPause, RewindTestHold, RouteSnapshot,
-    SessionCommand, SessionEventReceiver, ShutdownTestHold, SubscribeError, TurnOutcome,
+    ExtensionOps, ExtensionSnapshot, FollowUpRoute, InjectTestPause, RewindState, RewindTestHold,
+    RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender, ShutdownTestHold,
+    SubagentTaintTestHold, SubscribeError, TurnOutcome,
 };
 use crate::subagents::ChildSessionConfig;
 
@@ -48,6 +50,18 @@ pub struct SubmittedSkill {
     pub completion: oneshot::Receiver<Result<TurnOutcome, String>>,
 }
 
+/// Sees whether the session actor has dropped its mailbox.
+#[derive(Clone)]
+pub struct ActorExitProbe {
+    cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+}
+
+impl ActorExitProbe {
+    pub fn exited(&self) -> bool {
+        self.cmd_tx.is_closed()
+    }
+}
+
 pub struct SubmittedPrompt {
     pub prompt_id: String,
     pub accepted: oneshot::Receiver<Result<(), String>>,
@@ -78,6 +92,10 @@ pub struct SessionHandle {
     rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
     live_route: Option<Arc<Mutex<RouteSnapshot>>>,
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    events: Option<SessionEventSender>,
+    rewind: Option<Arc<RewindState>>,
+    subagents_enabled: bool,
+    subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     shutdown_gate: ShutdownGate,
 }
 
@@ -115,6 +133,10 @@ impl SessionHandle {
             rewind_test_hold: Arc::new(Mutex::new(None)),
             live_route: None,
             shutdown_test_hold: Arc::new(Mutex::new(None)),
+            events: None,
+            rewind: None,
+            subagents_enabled: true,
+            subagent_taint_hold: Arc::new(Mutex::new(None)),
             shutdown_gate: ShutdownGate::new(),
         }
     }
@@ -158,6 +180,65 @@ impl SessionHandle {
 
     pub fn set_shutdown_test_hold(&self, hold: Option<ShutdownTestHold>) {
         *self.shutdown_test_hold.lock().expect("shutdown hold") = hold;
+    }
+
+    pub(crate) fn with_event_sender(mut self, events: SessionEventSender) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    pub(crate) fn with_rewind(mut self, rewind: Arc<RewindState>) -> Self {
+        self.rewind = Some(rewind);
+        self
+    }
+
+    pub(crate) fn with_subagents_enabled(mut self, enabled: bool) -> Self {
+        self.subagents_enabled = enabled;
+        self
+    }
+
+    pub(crate) fn with_subagent_taint_hold(
+        mut self,
+        hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
+    ) -> Self {
+        self.subagent_taint_hold = hold;
+        self
+    }
+
+    pub fn set_subagent_taint_test_hold(&self, hold: Option<SubagentTaintTestHold>) {
+        *self
+            .subagent_taint_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
+    }
+
+    pub(crate) fn command_sender(&self) -> mpsc::UnboundedSender<SessionCommand> {
+        self.cmd_tx.clone()
+    }
+
+    pub(crate) fn event_sender(&self) -> Option<SessionEventSender> {
+        self.events.clone()
+    }
+
+    pub fn subagents_enabled(&self) -> bool {
+        self.subagents_enabled
+    }
+
+    pub fn tool_names(&self) -> Vec<String> {
+        self.tool_definitions()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect()
+    }
+
+    pub fn actor_exit_probe(&self) -> ActorExitProbe {
+        ActorExitProbe {
+            cmd_tx: self.cmd_tx.clone(),
+        }
+    }
+
+    pub fn open_checkpoint_taints(&self) -> Option<Vec<CheckpointTaint>> {
+        self.rewind.as_ref().and_then(|rewind| rewind.open_taints())
     }
 
     pub fn permission(&self) -> Arc<dyn PermissionHandle> {

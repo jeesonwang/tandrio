@@ -269,6 +269,13 @@ pub enum SessionCommand {
     SnapshotForSubagent {
         respond_to: oneshot::Sender<Result<crate::subagents::ChildSessionConfig, String>>,
     },
+    /// Marks or clears [`chat::rewind::CheckpointTaint::Subagent`] on the open parent
+    /// checkpoint. Reply only. Do not start a turn from this command.
+    MarkSubagentTaint {
+        reason: String,
+        rollback: bool,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
     SubmitSubagentPrompt {
         prompt_id: String,
         text: String,

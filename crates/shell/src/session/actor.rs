@@ -26,7 +26,7 @@ use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
     ExtensionOperationKind, ExtensionServerStatus, QueuedKind, QueuedPromptView, RewindReport,
     RouteSnapshot, RunningTurn, SessionCommand, SessionEvent, SessionOperation, ShutdownTestHold,
-    TurnCtx, TurnOutcome, TurnRequest,
+    SubagentTaintTestHold, TurnCtx, TurnOutcome, TurnRequest,
 };
 use crate::subagents::{
     definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef, CredentialRef,
@@ -104,6 +104,7 @@ pub(crate) struct SessionActor {
     mcp_servers: BTreeMap<String, McpServerConfig>,
     reload_seed: Option<PersistedChildConfig>,
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
     shutdown_finished: bool,
 }
@@ -119,6 +120,7 @@ impl SessionActor {
         mcp_servers: BTreeMap<String, McpServerConfig>,
         reload_seed: Option<PersistedChildConfig>,
         shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+        subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     ) -> Self {
         let mut actor = Self {
             agent,
@@ -143,6 +145,7 @@ impl SessionActor {
             mcp_servers,
             reload_seed,
             shutdown_test_hold,
+            subagent_taint_hold,
             shutdown_replies: Vec::new(),
             shutdown_finished: false,
         };
@@ -1170,6 +1173,33 @@ impl SessionActor {
         let _ = respond_to.send(self.child_snapshot());
     }
 
+    async fn answer_mark_subagent_taint(
+        &self,
+        reason: String,
+        rollback: bool,
+        mut respond_to: oneshot::Sender<Result<(), String>>,
+    ) {
+        if !rollback {
+            let hold = self
+                .subagent_taint_hold
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hold) = hold {
+                hold.started.notify_one();
+                tokio::select! {
+                    _ = hold.release.notified() => {}
+                    _ = respond_to.closed() => return,
+                }
+            }
+            let result = self.turn_ctx.rewind.mark_open_subagent(&reason);
+            let _ = respond_to.send(result);
+            return;
+        }
+        self.turn_ctx.rewind.clear_open_subagent_taint();
+        let _ = respond_to.send(Ok(()));
+    }
+
     fn finish_cancelled_subagent_submit(
         accept: oneshot::Sender<Result<(), String>>,
         respond_to: oneshot::Sender<TurnOutcome>,
@@ -1336,6 +1366,9 @@ impl SessionActor {
                 let _ = respond_to.send(TurnOutcome::Cancelled);
             }
             SessionCommand::SnapshotForSubagent { respond_to } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::MarkSubagentTaint { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::ConfirmShutdown { respond_to } => {
@@ -2071,6 +2104,14 @@ impl SessionActor {
                     Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                         self.answer_snapshot(respond_to);
                     }
+                    Some(SessionCommand::MarkSubagentTaint {
+                        reason,
+                        rollback,
+                        respond_to,
+                    }) => {
+                        self.answer_mark_subagent_taint(reason, rollback, respond_to)
+                            .await;
+                    }
                     Some(SessionCommand::SubmitSubagentPrompt {
                         prompt_id,
                         text,
@@ -2310,6 +2351,14 @@ impl SessionActor {
                     }
                     Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                         self.answer_snapshot(respond_to);
+                    }
+                    Some(SessionCommand::MarkSubagentTaint {
+                        reason,
+                        rollback,
+                        respond_to,
+                    }) => {
+                        self.answer_mark_subagent_taint(reason, rollback, respond_to)
+                            .await;
                     }
                     Some(SessionCommand::SubmitSubagentPrompt {
                         prompt_id,
@@ -2825,6 +2874,14 @@ impl SessionActor {
                 }
                 Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                     self.answer_snapshot(respond_to);
+                }
+                Some(SessionCommand::MarkSubagentTaint {
+                    reason,
+                    rollback,
+                    respond_to,
+                }) => {
+                    self.answer_mark_subagent_taint(reason, rollback, respond_to)
+                        .await;
                 }
                 Some(SessionCommand::SubmitSubagentPrompt {
                     prompt_id,

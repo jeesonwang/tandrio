@@ -14,6 +14,7 @@ skills = { path = "../skills" }
 tools = { path = "../tools" }
 protocol = { path = "../protocol" }
 async-trait = { workspace = true }
+chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -25,6 +26,7 @@ uuid = { workspace = true }
 [dev-dependencies]
 libc = "0.2"
 sampler = { path = "../sampler", features = ["test-util"] }
+tokio-util = { workspace = true }
 protocol = { path = "../protocol" }
 schemars = { workspace = true }
 tempfile = { workspace = true }
