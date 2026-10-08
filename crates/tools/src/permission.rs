@@ -17,6 +17,11 @@ pub const AUTO_ALLOW_TOOLS: &[&str] = &[
     "kill_task",
     "load_skill",
     "todo_write",
+    "spawn_subagent",
+    "send_subagent_message",
+    "wait_subagent",
+    "interrupt_subagent",
+    "list_subagents",
 ];
 
 pub fn is_auto_allow(name: &str) -> bool {

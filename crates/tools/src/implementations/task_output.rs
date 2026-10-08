@@ -24,7 +24,7 @@ pub struct TaskOutputArgs {
         deserialize_with = "crate::serde_lenient::deserialize_lenient_string_list"
     )]
     #[schemars(
-        description = "Task IDs to get output from. Pass one or more; for a single task use a one-element array. With a positive timeout, multiple ids wait until all complete. Omit timeout or pass 0 for a non-blocking snapshot."
+        description = "Bash task IDs to get output from, at most 20. This does not accept subagent ids. Pass one or more; for a single task use a one-element array. With a positive timeout, multiple ids wait until all of those bash tasks complete. Omit timeout or pass 0 for a non-blocking snapshot."
     )]
     pub task_ids: Vec<String>,
     #[serde(
@@ -34,7 +34,7 @@ pub struct TaskOutputArgs {
     )]
     #[schemars(
         with = "IntegerSchema",
-        description = "Max wait time in milliseconds, up to 300000. A positive value waits for completion; omit or pass 0 for a non-blocking status poll."
+        description = "Max wait in milliseconds for those bash tasks, up to 300000. The default is 0. A positive value waits until the bash tasks finish; omit or pass 0 for a non-blocking status poll. This does not wait on subagents."
     )]
     pub timeout: Option<u64>,
 }
@@ -108,11 +108,11 @@ impl Tool for TaskOutputTool {
     }
 
     fn description(&self) -> &'static str {
-        "Get output and status from a background task.\n\n\
+        "Get output and status from background bash tasks.\n\n\
          Usage notes:\n\
-         - Pass task_ids with one or more ids from background=true commands; for a single task use a one-element array. Multiple ids with a positive timeout wait until all complete\n\
-         - Omit timeout or pass 0 for a non-blocking status snapshot; set a positive timeout to wait up to that many milliseconds, capped at 300000. timeout_ms is accepted as an alias.\n\
-         - Returns current output, status, and exit code if completed"
+         - Pass bash task_ids with one or more ids, at most 20 ids. For a single task use a one-element array. Multiple ids with a positive timeout wait until all of those bash tasks complete. This tool does not wait on subagents.\n\
+         - The default timeout is 0. Omit timeout or pass 0 for a non-blocking snapshot. A positive timeout waits up to that many milliseconds, at most 300000. timeout_ms is accepted as an alias.\n\
+         - Returns current output, status, and exit code if completed."
     }
 
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {

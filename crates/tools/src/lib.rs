@@ -13,6 +13,7 @@ pub mod rules;
 mod schema;
 mod serde_lenient;
 mod shell_state;
+mod subagents;
 mod tasks;
 mod tool;
 
@@ -64,6 +65,11 @@ pub use rules::{
 pub use schema::{generate_schema, IntegerSchema};
 pub use shell_state::{private_state_file, ShellState};
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
+pub use subagents::{
+    SubagentControl, SubagentDelivery, SubagentError, SubagentInterruptResult, SubagentListResult,
+    SubagentListRow, SubagentSnapshot, SubagentSpawnResult, SubagentStatus, SubagentUpdate,
+    SubagentWaitResult,
+};
 pub use tasks::{BackgroundTask, KillOutcome, TaskRegistry, TaskSnapshot, TaskStatus};
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ImageStore, MutationIntent,

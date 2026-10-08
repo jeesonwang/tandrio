@@ -1,0 +1,478 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use protocol::InvocationOutcome;
+
+use crate::presentation::MAX_DISPLAY_BYTES;
+use crate::schema::IntegerSchema;
+use crate::tool::{Tool, ToolContext, ToolRunResult};
+
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_WAIT_MS: i64 = 300_000;
+
+fn default_wait_timeout_ms() -> i64 {
+    10_000
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentDelivery {
+    #[default]
+    Steer,
+    Queue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentUpdate {
+    pub agent_id: String,
+    pub status: SubagentStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentWaitResult {
+    pub updated: Vec<SubagentUpdate>,
+    pub timed_out: bool,
+    pub interrupted: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentListRow {
+    pub agent_id: String,
+    pub status: SubagentStatus,
+    pub resident: bool,
+    pub reloadable: bool,
+    pub submission_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentListResult {
+    pub agents: Vec<SubagentListRow>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentInterruptResult {
+    pub agent_id: String,
+    pub previous_status: SubagentStatus,
+    pub status: SubagentStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSpawnResult {
+    pub agent_id: String,
+    pub submission_id: String,
+    pub status: SubagentStatus,
+    pub resident: bool,
+    pub reloadable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentSnapshot {
+    pub agent_id: String,
+    pub submission_id: Option<String>,
+    pub status: SubagentStatus,
+    pub resident: bool,
+    pub reloadable: bool,
+    pub message: Option<String>,
+    pub result_truncated: bool,
+    pub session_path: Option<String>,
+    pub reload_failure: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SubagentError {
+    #[error("invalid arguments: {0}")]
+    InvalidArguments(String),
+    #[error("subagent not found")]
+    NotFound,
+    #[error("subagent is not resumable")]
+    NotResumable,
+    #[error("subagent capacity exceeded")]
+    CapacityExceeded,
+    #[error("subagent operation cancelled")]
+    Cancelled,
+    #[error("subagents are shutting down")]
+    ShuttingDown,
+    /// Stored for callers. Display and model text omit the raw string so a
+    /// persistence failure cannot echo credentials.
+    #[error("subagent persistence failed")]
+    Persistence(String),
+    /// Stored for callers. Display and model text omit the raw string so a
+    /// runtime failure cannot echo credentials.
+    #[error("subagent runtime failed")]
+    Runtime(String),
+}
+
+#[async_trait]
+pub trait SubagentControl: Send + Sync {
+    async fn spawn(
+        &self,
+        message: String,
+        cancel: &CancellationToken,
+    ) -> Result<SubagentSpawnResult, SubagentError>;
+    async fn send_message(
+        &self,
+        id: &str,
+        message: String,
+        delivery: SubagentDelivery,
+        cancel: &CancellationToken,
+    ) -> Result<String, SubagentError>;
+    async fn wait(
+        &self,
+        timeout_ms: u64,
+        cancel: &CancellationToken,
+    ) -> Result<SubagentWaitResult, SubagentError>;
+    async fn interrupt(&self, id: &str) -> Result<SubagentInterruptResult, SubagentError>;
+    async fn list(&self) -> Result<SubagentListResult, SubagentError>;
+    async fn close_all(&self) -> Result<(), SubagentError>;
+    async fn shutdown(&self) -> Result<(), SubagentError>;
+    async fn snapshots(&self) -> Result<Vec<SubagentSnapshot>, SubagentError>;
+    fn has_open_agents(&self) -> bool;
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SpawnSubagentArgs {
+    #[schemars(
+        description = "Initial task text. Must be non-blank and at most 64 KiB of UTF-8 bytes. Spaces and newlines are preserved."
+    )]
+    message: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SendSubagentMessageArgs {
+    #[schemars(description = "Id of a subagent in this session. Matched exactly.")]
+    id: String,
+    #[schemars(
+        description = "Follow-up text. Must be non-blank and at most 64 KiB of UTF-8 bytes. Spaces and newlines are preserved."
+    )]
+    message: String,
+    #[serde(default)]
+    #[schemars(description = "steer or queue. Defaults to steer. interject is not supported.")]
+    delivery: SubagentDelivery,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WaitSubagentArgs {
+    #[serde(default = "default_wait_timeout_ms")]
+    #[schemars(
+        with = "IntegerSchema",
+        default = "default_wait_timeout_ms",
+        description = "Milliseconds to wait. There is no id list. Default 10000. Maximum 300000. 0 returns immediately."
+    )]
+    timeout_ms: i64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InterruptSubagentArgs {
+    #[schemars(description = "Id of the subagent whose current turn should be cancelled.")]
+    id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListSubagentArgs {}
+
+#[derive(Serialize)]
+struct AcceptedSubmission {
+    submission_id: String,
+}
+
+pub(crate) struct SpawnSubagentTool {
+    pub(crate) control: Arc<dyn SubagentControl>,
+}
+
+pub(crate) struct SendSubagentMessageTool {
+    pub(crate) control: Arc<dyn SubagentControl>,
+}
+
+pub(crate) struct WaitSubagentTool {
+    pub(crate) control: Arc<dyn SubagentControl>,
+}
+
+pub(crate) struct InterruptSubagentTool {
+    pub(crate) control: Arc<dyn SubagentControl>,
+}
+
+pub(crate) struct ListSubagentsTool {
+    pub(crate) control: Arc<dyn SubagentControl>,
+}
+
+#[async_trait]
+impl Tool for SpawnSubagentTool {
+    type Args = SpawnSubagentArgs;
+    type Output = ToolRunResult;
+
+    fn id(&self) -> &'static str {
+        "spawn_subagent"
+    }
+
+    fn description(&self) -> &'static str {
+        "Start a subagent and return once its initial task is accepted.\n\n\
+         Usage notes:\n\
+         - Pass message, the task text. It must be non-blank and at most 64 KiB of UTF-8 bytes.\n\
+         - Returns agent_id, submission_id, status, resident, and reloadable. It does not wait for the task to finish."
+    }
+
+    async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
+        if let Err(rejected) = validate_message(&args.message) {
+            return rejected;
+        }
+        match self.control.spawn(args.message, &ctx.cancel).await {
+            Ok(result) => success_json(&result, "spawn_subagent"),
+            Err(err) => tool_error(err),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for SendSubagentMessageTool {
+    type Args = SendSubagentMessageArgs;
+    type Output = ToolRunResult;
+
+    fn id(&self) -> &'static str {
+        "send_subagent_message"
+    }
+
+    fn description(&self) -> &'static str {
+        "Send a follow-up to a subagent in this session.\n\n\
+         Usage notes:\n\
+         - Pass id and message. delivery is steer or queue and defaults to steer. interject is not supported.\n\
+         - Returns submission_id when the input is accepted. Acceptance does not mean the task has finished."
+    }
+
+    async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
+        if let Err(rejected) = validate_id(&args.id) {
+            return rejected;
+        }
+        if let Err(rejected) = validate_message(&args.message) {
+            return rejected;
+        }
+        match self
+            .control
+            .send_message(&args.id, args.message, args.delivery, &ctx.cancel)
+            .await
+        {
+            Ok(submission_id) => success_json(
+                &AcceptedSubmission { submission_id },
+                "send_subagent_message",
+            ),
+            Err(err) => tool_error(err),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for WaitSubagentTool {
+    type Args = WaitSubagentArgs;
+    type Output = ToolRunResult;
+
+    fn id(&self) -> &'static str {
+        "wait_subagent"
+    }
+
+    fn description(&self) -> &'static str {
+        "Wait for subagent updates in this session.\n\n\
+         Usage notes:\n\
+         - Pass timeout_ms only. There is no id list. The default timeout_ms is 10000 and the maximum is 300000. 0 returns immediately.\n\
+         - Reports only agent_id and the current status. It does not report bash tasks and does not include message bodies."
+    }
+
+    async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
+        let timeout_ms = match validate_timeout(args.timeout_ms) {
+            Ok(timeout_ms) => timeout_ms,
+            Err(rejected) => return rejected,
+        };
+        match self.control.wait(timeout_ms, &ctx.cancel).await {
+            Ok(result) => success_json(&bound_wait(result), "wait_subagent"),
+            Err(err) => tool_error(err),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for InterruptSubagentTool {
+    type Args = InterruptSubagentArgs;
+    type Output = ToolRunResult;
+
+    fn id(&self) -> &'static str {
+        "interrupt_subagent"
+    }
+
+    fn description(&self) -> &'static str {
+        "Cancel a subagent's current turn without unloading it.\n\n\
+         Usage notes:\n\
+         - Pass id. Returns previous_status and the status after cancellation.\n\
+         - Does not publish Interrupted and does not release the resident slot."
+    }
+
+    async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
+        if let Err(rejected) = validate_id(&args.id) {
+            return rejected;
+        }
+        match self.control.interrupt(&args.id).await {
+            Ok(result) => success_json(&result, "interrupt_subagent"),
+            Err(err) => tool_error(err),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ListSubagentsTool {
+    type Args = ListSubagentArgs;
+    type Output = ToolRunResult;
+
+    fn id(&self) -> &'static str {
+        "list_subagents"
+    }
+
+    fn description(&self) -> &'static str {
+        "List subagents for this session.\n\n\
+         Usage notes:\n\
+         - Takes no arguments.\n\
+         - Returns agents and truncated. Each row has agent_id, status, resident, reloadable, and submission_id, and no message body."
+    }
+
+    async fn run(&self, _ctx: &ToolContext, _args: Self::Args) -> Self::Output {
+        match self.control.list().await {
+            Ok(result) => success_json(&bound_list(result), "list_subagents"),
+            Err(err) => tool_error(err),
+        }
+    }
+}
+
+fn validate_message(message: &str) -> Result<(), ToolRunResult> {
+    // Whitespace-only text is blank. Any accepted message is passed through unchanged.
+    if message.trim().is_empty() {
+        return Err(invalid_arguments("Message must not be blank."));
+    }
+    if message.len() > MAX_MESSAGE_BYTES {
+        return Err(invalid_arguments("Message exceeds 64 KiB."));
+    }
+    Ok(())
+}
+
+fn validate_id(id: &str) -> Result<(), ToolRunResult> {
+    if id.trim().is_empty() {
+        return Err(invalid_arguments("ID must not be blank."));
+    }
+    Ok(())
+}
+
+fn validate_timeout(timeout_ms: i64) -> Result<u64, ToolRunResult> {
+    if timeout_ms < 0 || timeout_ms > MAX_WAIT_MS {
+        return Err(invalid_arguments("timeout_ms must be from 0 to 300000."));
+    }
+    Ok(timeout_ms as u64)
+}
+
+fn invalid_arguments(message: &str) -> ToolRunResult {
+    let text = error_json("invalid_arguments", message);
+    ToolRunResult::new(false, text, "invalid_arguments")
+}
+
+fn tool_error(err: SubagentError) -> ToolRunResult {
+    let (category, message) = match &err {
+        SubagentError::InvalidArguments(detail) => ("invalid_arguments", detail.clone()),
+        SubagentError::NotFound => (
+            "not_found",
+            "No subagent with that id exists in this session.".to_string(),
+        ),
+        SubagentError::NotResumable => (
+            "not_resumable",
+            "That subagent cannot be resumed.".to_string(),
+        ),
+        SubagentError::CapacityExceeded => (
+            "capacity_exceeded",
+            "The subagent limit has been reached.".to_string(),
+        ),
+        SubagentError::Cancelled => (
+            "cancelled",
+            "The subagent operation was cancelled.".to_string(),
+        ),
+        SubagentError::ShuttingDown => {
+            ("shutting_down", "Subagents are shutting down.".to_string())
+        }
+        SubagentError::Persistence(_) => (
+            "persistence",
+            "Subagent state could not be saved.".to_string(),
+        ),
+        SubagentError::Runtime(_) => ("runtime", "The subagent runtime failed.".to_string()),
+    };
+    let text = error_json(category, &message);
+    let outcome = if matches!(err, SubagentError::Cancelled) {
+        InvocationOutcome::Cancelled
+    } else {
+        InvocationOutcome::Failed
+    };
+    ToolRunResult::from_outcome(outcome, text, category)
+}
+
+fn error_json(category: &str, message: &str) -> String {
+    let body = serde_json::json!({
+        "error": category,
+        "message": message,
+    });
+    serde_json::to_string(&body).unwrap_or_else(|_| format!("{{\"error\":\"{category}\"}}"))
+}
+
+fn success_json(value: &impl Serialize, summary: &str) -> ToolRunResult {
+    match serde_json::to_string(value) {
+        Ok(text) if text.len() <= MAX_DISPLAY_BYTES => ToolRunResult::new(true, text, summary),
+        Ok(_) => tool_error(SubagentError::Runtime(
+            "subagent result exceeded 16 KiB".to_string(),
+        )),
+        Err(_) => tool_error(SubagentError::Runtime(
+            "subagent result could not be encoded".to_string(),
+        )),
+    }
+}
+
+fn json_len(value: &impl Serialize) -> usize {
+    serde_json::to_string(value)
+        .map(|text| text.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// Keep a legal JSON prefix. Rows leave from the tail, so resident rows already
+/// placed at the front stay. The encoded document is never passed to a text clamp.
+fn bound_list(mut result: SubagentListResult) -> SubagentListResult {
+    if json_len(&result) <= MAX_DISPLAY_BYTES {
+        return result;
+    }
+    result.truncated = true;
+    while !result.agents.is_empty() && json_len(&result) > MAX_DISPLAY_BYTES {
+        result.agents.pop();
+    }
+    result
+}
+
+fn bound_wait(mut result: SubagentWaitResult) -> SubagentWaitResult {
+    if json_len(&result) <= MAX_DISPLAY_BYTES {
+        return result;
+    }
+    result.truncated = true;
+    while !result.updated.is_empty() && json_len(&result) > MAX_DISPLAY_BYTES {
+        result.updated.pop();
+    }
+    result
+}

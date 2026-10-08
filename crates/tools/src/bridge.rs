@@ -16,6 +16,10 @@ use crate::registry::{
     RegisteredTool, RegistrationAccess, RegistrationError, ToolOrigin, ToolSnapshot,
 };
 use crate::shell_state::ShellState;
+use crate::subagents::{
+    InterruptSubagentTool, ListSubagentsTool, SendSubagentMessageTool, SpawnSubagentTool,
+    SubagentControl, SubagentError, WaitSubagentTool,
+};
 use crate::tasks::TaskRegistry;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
@@ -61,6 +65,7 @@ pub struct ToolBridge {
     shell_state: Arc<Mutex<ShellState>>,
     agents_md: Arc<Mutex<AgentsMdTracker>>,
     file_op_lock: FileOpLock,
+    subagents: Option<Arc<dyn SubagentControl>>,
 }
 
 impl ToolBridge {
@@ -73,11 +78,17 @@ impl ToolBridge {
             shell_state: Arc::new(Mutex::new(ShellState::new(PathBuf::new()))),
             agents_md: Arc::new(Mutex::new(AgentsMdTracker::new())),
             file_op_lock: FileOpLock::new(),
+            subagents: None,
         }
     }
 
     pub fn file_op_lock(&self) -> &FileOpLock {
         &self.file_op_lock
+    }
+
+    pub fn with_file_op_lock(mut self, lock: FileOpLock) -> Self {
+        self.file_op_lock = lock;
+        self
     }
 
     pub fn seed_agents_md(
@@ -174,6 +185,43 @@ impl ToolBridge {
             todos: b.todos.clone(),
         });
         b
+    }
+
+    pub fn register_subagents(&mut self, control: Arc<dyn SubagentControl>) {
+        self.subagents = Some(Arc::clone(&control));
+        self.register(SpawnSubagentTool {
+            control: Arc::clone(&control),
+        });
+        self.register(SendSubagentMessageTool {
+            control: Arc::clone(&control),
+        });
+        self.register(WaitSubagentTool {
+            control: Arc::clone(&control),
+        });
+        self.register(InterruptSubagentTool {
+            control: Arc::clone(&control),
+        });
+        self.register(ListSubagentsTool { control });
+    }
+
+    pub async fn close_all_subagents(&self) -> Result<(), SubagentError> {
+        match &self.subagents {
+            Some(control) => control.close_all().await,
+            None => Ok(()),
+        }
+    }
+
+    pub async fn shutdown_subagents(&self) -> Result<(), SubagentError> {
+        match &self.subagents {
+            Some(control) => control.shutdown().await,
+            None => Ok(()),
+        }
+    }
+
+    pub fn has_open_subagents(&self) -> bool {
+        self.subagents
+            .as_ref()
+            .is_some_and(|control| control.has_open_agents())
     }
 
     pub fn register<T: Tool>(&mut self, tool: T) {
