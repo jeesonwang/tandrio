@@ -1838,6 +1838,7 @@ struct ParentFixture {
     turn_started: Arc<Notify>,
     release_turn: Arc<Notify>,
     prompt_done: Mutex<Option<oneshot::Receiver<TurnOutcome>>>,
+    prompt_seq: AtomicUsize,
     permission: Arc<dyn PermissionHandle>,
     lock: FileOpLock,
     store_dir: PathBuf,
@@ -1845,10 +1846,15 @@ struct ParentFixture {
     saw_taint_at_factory: Arc<AtomicBool>,
     observed: Arc<Mutex<Vec<ObservedChild>>>,
     resolver: Arc<dyn ChildConfigResolver>,
+    child_accept_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
 }
 
 impl ParentFixture {
     async fn boot() -> Self {
+        Self::boot_with_turns(1).await
+    }
+
+    async fn boot_with_turns(turns: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_path_buf();
         let permission = Arc::new(AtomicPermission::deny_by_default());
@@ -1895,14 +1901,17 @@ impl ParentFixture {
         .with_subagents(true);
         let turn_started = Arc::new(Notify::new());
         let release_turn = Arc::new(Notify::new());
-        let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
-            started: Arc::clone(&turn_started),
-            release: Arc::clone(&release_turn),
-            events: vec![SamplingEvent::Completed {
-                request_id: String::new(),
-                response: ConversationResponse::assistant("parent-ok", Vec::<ToolCall>::new()),
-            }],
-        }]);
+        let scripts = (0..turns.max(1))
+            .map(|_| ScriptedResponse::Gated {
+                started: Arc::clone(&turn_started),
+                release: Arc::clone(&release_turn),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("parent-ok", Vec::<ToolCall>::new()),
+                }],
+            })
+            .collect();
+        let (sampler, _) = scripted_handle(scripts);
         let chat = chat::ChatStateHandle::spawn(cwd.join("parent.jsonl"), "sys".into())
             .await
             .unwrap();
@@ -1936,6 +1945,8 @@ impl ParentFixture {
         let seen = Arc::clone(&observed);
         let resolver: Arc<dyn ChildConfigResolver> = Arc::new(RejectResolver);
         let resolver_for_hook = Arc::clone(&resolver);
+        let child_accept_hold = Arc::new(Mutex::new(None));
+        let accept_hold = Arc::clone(&child_accept_hold);
         let factory = ChildSessionFactory::new(
             Arc::clone(&permission) as Arc<dyn PermissionHandle>,
             lock.clone(),
@@ -1961,6 +1972,9 @@ impl ParentFixture {
             sampler
         })
         .on_created(move |child| {
+            if let Some(hold) = accept_hold.lock().expect("accept hold").clone() {
+                child.set_subagent_taint_test_hold(Some(hold));
+            }
             seen.lock().expect("observed").push(ObservedChild {
                 tool_names: child.tool_names(),
                 subagents_enabled: child.subagents_enabled(),
@@ -1977,6 +1991,7 @@ impl ParentFixture {
             turn_started,
             release_turn,
             prompt_done: Mutex::new(None),
+            prompt_seq: AtomicUsize::new(0),
             permission,
             lock,
             store_dir,
@@ -1984,6 +1999,7 @@ impl ParentFixture {
             saw_taint_at_factory,
             observed,
             resolver,
+            child_accept_hold,
         }
     }
 
@@ -1998,8 +2014,9 @@ impl ParentFixture {
 
     async fn open_checkpoint(&self) {
         let (tx, rx) = oneshot::channel();
+        let seq = self.prompt_seq.fetch_add(1, Ordering::SeqCst);
         self.handle.send(SessionCommand::Prompt {
-            prompt_id: "parent-open".into(),
+            prompt_id: format!("parent-open-{seq}"),
             text: "hold the checkpoint".into(),
             image_spans: Vec::new(),
             route: FollowUpRoute::Queue,
@@ -2032,6 +2049,203 @@ impl ParentFixture {
             .expect("rewind points");
         points.into_iter().flat_map(|point| point.taints).collect()
     }
+}
+
+fn has_subagent_taint(taints: &[CheckpointTaint]) -> bool {
+    taints
+        .iter()
+        .any(|taint| matches!(taint, CheckpointTaint::Subagent { .. }))
+}
+
+async fn cancel_before_observed_taint_receipt_leaves_no_mark() {
+    let fixture = ParentFixture::boot().await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let before = gate(SpawnPause::BeforeTaint);
+    manager.set_spawn_test_gate(Some(before.clone()));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let task =
+        tokio::spawn(async move { task_manager.spawn("queued mark".into(), &task_cancel).await });
+    timeout(Duration::from_secs(3), before.entered.notified())
+        .await
+        .expect("paused before taint");
+    let hold_started = Arc::new(Notify::new());
+    fixture
+        .handle
+        .set_subagent_taint_test_hold(Some(SubagentTaintTestHold {
+            started: Arc::clone(&hold_started),
+            release: Arc::new(Notify::new()),
+        }));
+    let (block_tx, block_rx) = oneshot::channel();
+    fixture.handle.send(SessionCommand::MarkSubagentTaint {
+        reason: "block mailbox".into(),
+        rollback: false,
+        preserve: None,
+        respond_to: block_tx,
+    });
+    timeout(Duration::from_secs(3), hold_started.notified())
+        .await
+        .expect("parent mailbox held");
+    let queued = gate(SpawnPause::AfterTaintQueued);
+    manager.set_spawn_test_gate(Some(queued.clone()));
+    before.release.notify_waiters();
+    timeout(Duration::from_secs(3), queued.entered.notified())
+        .await
+        .expect("mark command queued");
+    assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
+    cancel.cancel();
+    fixture.handle.set_subagent_taint_test_hold(None);
+    drop(block_rx);
+    let error = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("queued cancel")
+        .expect("join")
+        .expect_err("cancelled");
+    assert_eq!(error, SubagentError::Cancelled);
+    assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
+    assert!(!manager.has_open_agents());
+    fixture.release_turn.notify_waiters();
+
+    let fixture = ParentFixture::boot().await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let pause = gate(SpawnPause::AfterTaintQueued);
+    manager.set_spawn_test_gate(Some(pause.clone()));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .spawn("receipt ready".into(), &task_cancel)
+            .await
+    });
+    timeout(Duration::from_secs(3), pause.entered.notified())
+        .await
+        .expect("waiting to observe taint");
+    let parent = Arc::clone(&fixture.handle);
+    wait_until(|| has_subagent_taint(&parent.open_checkpoint_taints().unwrap_or_default())).await;
+    cancel.cancel();
+    let error = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("receipt cancel")
+        .expect("join")
+        .expect_err("cancelled");
+    assert_eq!(error, SubagentError::Cancelled);
+    assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
+    fixture.release_turn.notify_waiters();
+}
+
+async fn sticky_mark_does_not_cover_the_next_checkpoint() {
+    let fixture = ParentFixture::boot_with_turns(2).await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    fixture.factory.fail_next_creates(1);
+    let failed = manager
+        .spawn("sticky".into(), &CancellationToken::new())
+        .await
+        .expect_err("factory");
+    assert!(matches!(failed, SubagentError::Runtime(_)));
+    assert!(
+        has_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default()),
+        "checkpoint A was not marked"
+    );
+    let persisted = fixture.finish_turn().await;
+    assert!(
+        has_subagent_taint(&persisted),
+        "persisted A lost the sticky mark: {persisted:?}"
+    );
+
+    fixture.open_checkpoint().await;
+    assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
+    let pause = gate(SpawnPause::BeforeInitialSubmit);
+    manager.set_spawn_test_gate(Some(pause.clone()));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .spawn("checkpoint B".into(), &task_cancel)
+            .await
+    });
+    timeout(Duration::from_secs(3), pause.entered.notified())
+        .await
+        .expect("before accept on B");
+    assert!(
+        has_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default()),
+        "checkpoint B was not marked before cancel"
+    );
+    cancel.cancel();
+    let error = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("cancel B")
+        .expect("join")
+        .expect_err("cancelled");
+    assert_eq!(error, SubagentError::Cancelled);
+    assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
+    let points = load_points(&rewind_points_path(&fixture.handle.session_path()))
+        .await
+        .expect("points");
+    assert!(
+        points.iter().any(|point| has_subagent_taint(&point.taints)),
+        "checkpoint A lost its sticky mark: {points:?}"
+    );
+    assert!(!manager.has_open_agents());
+    fixture.release_turn.notify_waiters();
+}
+
+async fn cancel_after_accept_sent_keeps_taint_but_not_registration() {
+    let fixture = ParentFixture::boot().await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let started = Arc::new(Notify::new());
+    *fixture.child_accept_hold.lock().expect("hold") = Some(SubagentTaintTestHold {
+        started: Arc::clone(&started),
+        release: Arc::new(Notify::new()),
+    });
+    let pause = gate(SpawnPause::BeforeAcceptObserve);
+    manager.set_spawn_test_gate(Some(pause.clone()));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .spawn("accept in flight".into(), &task_cancel)
+            .await
+    });
+    timeout(Duration::from_secs(3), pause.entered.notified())
+        .await
+        .expect("before accept observe");
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("child sent accept");
+    cancel.cancel();
+    let error = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("accept cancel")
+        .expect("join")
+        .expect_err("cancelled");
+    assert_eq!(error, SubagentError::Cancelled);
+    assert!(
+        fixture
+            .handle
+            .open_checkpoint_taints()
+            .unwrap_or_default()
+            .iter()
+            .any(|taint| {
+                matches!(taint, CheckpointTaint::Subagent { reason } if reason == SUBAGENT_TAINT_REASON)
+            }),
+        "accept receipt must not roll the taint back"
+    );
+    assert!(!manager.has_open_agents());
+    assert!(manager.list().await.expect("list").agents.is_empty());
+    wait_until(|| {
+        let observed = fixture.observed.lock().expect("observed");
+        !observed.is_empty() && observed.iter().all(|child| child.probe.exited())
+    })
+    .await;
+    fixture.release_turn.notify_waiters();
 }
 
 fn gate(phase: SpawnPause) -> SpawnTestGate {
@@ -2071,6 +2285,8 @@ async fn subagent_spawn_admission() {
     capacity_admits_four_and_rolls_back().await;
     admitted_child_is_owned_and_cannot_spawn().await;
     mark_subagent_taint_precedes_factory().await;
+    cancel_before_observed_taint_receipt_leaves_no_mark().await;
+    sticky_mark_does_not_cover_the_next_checkpoint().await;
 }
 
 async fn capacity_admits_four_and_rolls_back() {
@@ -2481,6 +2697,7 @@ async fn cancel_during_spawn_leaks_no_child() {
         .probe
         .exited());
     fixture.release_turn.notify_waiters();
+    cancel_after_accept_sent_keeps_taint_but_not_registration().await;
 }
 
 async fn cancel_uncommitted_phase(

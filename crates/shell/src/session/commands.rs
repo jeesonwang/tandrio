@@ -271,10 +271,14 @@ pub enum SessionCommand {
     },
     /// Marks or clears [`chat::rewind::CheckpointTaint::Subagent`] on the open parent
     /// checkpoint. Reply only. Do not start a turn from this command.
+    ///
+    /// A successful mark replies with the open checkpoint id. `rollback` clears that
+    /// mark unless the open checkpoint id is `preserve`.
     MarkSubagentTaint {
         reason: String,
         rollback: bool,
-        respond_to: oneshot::Sender<Result<(), String>>,
+        preserve: Option<u64>,
+        respond_to: oneshot::Sender<Result<u64, String>>,
     },
     SubmitSubagentPrompt {
         prompt_id: String,

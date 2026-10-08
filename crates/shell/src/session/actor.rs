@@ -1177,7 +1177,8 @@ impl SessionActor {
         &self,
         reason: String,
         rollback: bool,
-        mut respond_to: oneshot::Sender<Result<(), String>>,
+        preserve: Option<u64>,
+        mut respond_to: oneshot::Sender<Result<u64, String>>,
     ) {
         if !rollback {
             let hold = self
@@ -1192,12 +1193,29 @@ impl SessionActor {
                     _ = respond_to.closed() => return,
                 }
             }
+            // The manager dropped the receiver before this mark. Do not apply it.
+            if respond_to.is_closed() {
+                return;
+            }
             let result = self.turn_ctx.rewind.mark_open_subagent(&reason);
             let _ = respond_to.send(result);
             return;
         }
-        self.turn_ctx.rewind.clear_open_subagent_taint();
-        let _ = respond_to.send(Ok(()));
+        self.turn_ctx
+            .rewind
+            .clear_open_subagent_taint_unless(preserve);
+        let _ = respond_to.send(Ok(0));
+    }
+
+    fn notify_subagent_accept_for_test(&self) {
+        let hold = self
+            .subagent_taint_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hold) = hold {
+            hold.started.notify_one();
+        }
     }
 
     fn finish_cancelled_subagent_submit(
@@ -1245,6 +1263,7 @@ impl SessionActor {
             let queued = self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
             if queued || (start_if_idle && self.running.is_some()) {
                 let _ = accept.send(Ok(()));
+                self.notify_subagent_accept_for_test();
             } else {
                 let _ = accept.send(Err("image attachment state invalid".into()));
             }
@@ -1253,6 +1272,7 @@ impl SessionActor {
         if self.start_turn(prompt_id, request, respond_to) {
             self.publish_queue_state();
             let _ = accept.send(Ok(()));
+            self.notify_subagent_accept_for_test();
             return;
         }
         let _ = accept.send(Err("image attachment state invalid".into()));
@@ -2107,9 +2127,10 @@ impl SessionActor {
                     Some(SessionCommand::MarkSubagentTaint {
                         reason,
                         rollback,
+                        preserve,
                         respond_to,
                     }) => {
-                        self.answer_mark_subagent_taint(reason, rollback, respond_to)
+                        self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
                             .await;
                     }
                     Some(SessionCommand::SubmitSubagentPrompt {
@@ -2355,9 +2376,10 @@ impl SessionActor {
                     Some(SessionCommand::MarkSubagentTaint {
                         reason,
                         rollback,
+                        preserve,
                         respond_to,
                     }) => {
-                        self.answer_mark_subagent_taint(reason, rollback, respond_to)
+                        self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
                             .await;
                     }
                     Some(SessionCommand::SubmitSubagentPrompt {
@@ -2878,9 +2900,10 @@ impl SessionActor {
                 Some(SessionCommand::MarkSubagentTaint {
                     reason,
                     rollback,
+                    preserve,
                     respond_to,
                 }) => {
-                    self.answer_mark_subagent_taint(reason, rollback, respond_to)
+                    self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
                         .await;
                 }
                 Some(SessionCommand::SubmitSubagentPrompt {

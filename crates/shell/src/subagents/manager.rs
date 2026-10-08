@@ -74,19 +74,94 @@ impl SubagentParent {
         }
     }
 
-    async fn mark_taint(&self, rollback: bool) -> Result<(), SubagentError> {
+    fn begin_mark(&self) -> Result<oneshot::Receiver<Result<u64, String>>, SubagentError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(SessionCommand::MarkSubagentTaint {
                 reason: SUBAGENT_TAINT_REASON.to_string(),
-                rollback,
+                rollback: false,
+                preserve: None,
+                respond_to: tx,
+            })
+            .map_err(|_| SubagentError::Runtime("session actor closed".into()))?;
+        Ok(rx)
+    }
+
+    async fn rollback_mark(&self, preserve: Option<u64>) -> Result<(), SubagentError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::MarkSubagentTaint {
+                reason: SUBAGENT_TAINT_REASON.to_string(),
+                rollback: true,
+                preserve,
                 respond_to: tx,
             })
             .map_err(|_| SubagentError::Runtime("session actor closed".into()))?;
         match rx.await {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(_)) => Ok(()),
             Ok(Err(message)) => Err(SubagentError::Runtime(message)),
             Err(_) => Err(SubagentError::Runtime("session actor closed".into())),
+        }
+    }
+}
+
+/// Pins for one open checkpoint. A new id from `begin_prompt` starts at zero;
+/// sticky pins from the previous checkpoint do not block its rollback.
+#[derive(Default)]
+struct TaintLedger {
+    checkpoint_id: Option<u64>,
+    kept: usize,
+    pending: usize,
+}
+
+enum PinRollback {
+    No,
+    Clear { preserve: Option<u64> },
+}
+
+impl TaintLedger {
+    fn charge_pending(&mut self) {
+        self.pending += 1;
+    }
+
+    fn keep(&mut self, id: u64) {
+        self.pending = self.pending.saturating_sub(1);
+        if self.checkpoint_id != Some(id) {
+            self.checkpoint_id = Some(id);
+            self.kept = 0;
+        }
+        self.kept += 1;
+    }
+
+    fn discard_pending(&mut self, landed: Option<u64>) -> PinRollback {
+        self.pending = self.pending.saturating_sub(1);
+        if let Some(id) = landed {
+            if self.checkpoint_id != Some(id) {
+                return PinRollback::Clear {
+                    preserve: self.checkpoint_id,
+                };
+            }
+        }
+        if self.pending > 0 || self.kept > 0 {
+            if landed.is_none() && self.kept > 0 {
+                return PinRollback::Clear {
+                    preserve: self.checkpoint_id,
+                };
+            }
+            return PinRollback::No;
+        }
+        PinRollback::Clear { preserve: None }
+    }
+
+    fn release_kept(&mut self, id: u64) -> PinRollback {
+        if self.checkpoint_id != Some(id) {
+            return PinRollback::No;
+        }
+        self.kept = self.kept.saturating_sub(1);
+        if self.kept == 0 && self.pending == 0 {
+            PinRollback::Clear { preserve: None }
+        } else {
+            PinRollback::No
         }
     }
 }
@@ -115,7 +190,7 @@ struct ManagerState {
     generation: u64,
     reserved: usize,
     resident: usize,
-    taint_pins: usize,
+    taint: TaintLedger,
     records: BTreeMap<String, SubagentRecord>,
     runtimes: BTreeMap<String, Resident>,
 }
@@ -198,7 +273,7 @@ impl SubagentManager {
                 generation: 1,
                 reserved: 0,
                 resident: 0,
-                taint_pins: 0,
+                taint: TaintLedger::default(),
                 records,
                 runtimes: BTreeMap::new(),
             })),
@@ -350,6 +425,7 @@ struct Attempt {
     slot: Option<Arc<Mutex<Option<SessionHandle>>>>,
     drain: Option<JoinHandle<()>>,
     pinned: bool,
+    checkpoint_id: Option<u64>,
     accepted: bool,
 }
 
@@ -368,6 +444,7 @@ async fn run_spawn(
         slot: None,
         drain: None,
         pinned: false,
+        checkpoint_id: None,
         accepted: false,
     };
     let result = attempt.execute(&caller, &call, message, generation).await;
@@ -473,24 +550,91 @@ impl Attempt {
         call: &CancellationToken,
         caller: &CancellationToken,
     ) -> Result<(), SubagentError> {
-        let _lock = self.shared.taint_lock.lock().await;
-        if stopped(call, caller, &self.shared.lifetime) {
+        let shared = Arc::clone(&self.shared);
+        let _lock = shared.taint_lock.lock().await;
+        if stopped(call, caller, &shared.lifetime) {
             return Err(SubagentError::Cancelled);
         }
-        until_stop(
-            call,
-            caller,
-            &self.shared.lifetime,
-            self.shared.parent.mark_taint(false),
-        )
-        .await??;
+        self.lock_state().taint.charge_pending();
+        self.pinned = true;
+        // Pin before the command is queued. Cancel wins a biased select over a
+        // receipt already sitting in the oneshot, so failure still rolls back.
+        let rx = match shared.parent.begin_mark() {
+            Ok(rx) => rx,
+            Err(err) => {
+                self.abandon_unobserved(None).await;
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.pause(SpawnPause::AfterTaintQueued, call, caller).await {
+            self.abandon_unobserved_rx(rx).await;
+            return Err(err);
+        }
+        let mut rx = rx;
+        let outcome = tokio::select! {
+            biased;
+            _ = call.cancelled() => Err(SubagentError::Cancelled),
+            _ = caller.cancelled() => Err(SubagentError::Cancelled),
+            _ = shared.lifetime.cancelled() => Err(SubagentError::Cancelled),
+            value = &mut rx => Ok(value),
+        };
+        match outcome {
+            Ok(Ok(Ok(id))) => {
+                self.lock_state().taint.keep(id);
+                self.checkpoint_id = Some(id);
+                Ok(())
+            }
+            Ok(Ok(Err(message))) => {
+                drop(rx);
+                self.abandon_unobserved(None).await;
+                Err(SubagentError::Runtime(message))
+            }
+            Ok(Err(_)) => {
+                drop(rx);
+                self.abandon_unobserved(None).await;
+                Err(SubagentError::Runtime("session actor closed".into()))
+            }
+            Err(err) => {
+                let landed = match rx.try_recv() {
+                    Ok(Ok(id)) => Some(id),
+                    Ok(Err(message)) => {
+                        drop(rx);
+                        self.abandon_unobserved(None).await;
+                        return Err(SubagentError::Runtime(message));
+                    }
+                    Err(_) => None,
+                };
+                drop(rx);
+                self.abandon_unobserved(landed).await;
+                Err(err)
+            }
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ManagerState> {
         self.shared
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .taint_pins += 1;
-        self.pinned = true;
-        Ok(())
+    }
+
+    async fn abandon_unobserved_rx(&mut self, mut rx: oneshot::Receiver<Result<u64, String>>) {
+        let landed = match rx.try_recv() {
+            Ok(Ok(id)) => Some(id),
+            _ => None,
+        };
+        drop(rx);
+        self.abandon_unobserved(landed).await;
+    }
+
+    /// Drops the in-flight pin. Rollback is sent only after the mark command.
+    async fn abandon_unobserved(&mut self, landed: Option<u64>) {
+        let action = self.lock_state().taint.discard_pending(landed);
+        self.pinned = false;
+        self.checkpoint_id = None;
+        if let PinRollback::Clear { preserve } = action {
+            let _ = self.shared.parent.rollback_mark(preserve).await;
+        }
     }
 
     async fn create_child(
@@ -569,14 +713,44 @@ impl Attempt {
             record.snapshot.submission_id = Some(prompt_id);
             record.updated_at = utc_now();
         })?;
-        let accepted = until_stop(call, caller, &self.shared.lifetime, submitted.accepted).await?;
-        match accepted {
-            Ok(Ok(())) => {
+        let mut accepted = submitted.accepted;
+        if let Err(err) = self
+            .pause(SpawnPause::BeforeAcceptObserve, call, caller)
+            .await
+        {
+            return self.note_cancelled_accept(accepted, err);
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = call.cancelled() => Err(SubagentError::Cancelled),
+            _ = caller.cancelled() => Err(SubagentError::Cancelled),
+            _ = self.shared.lifetime.cancelled() => Err(SubagentError::Cancelled),
+            value = &mut accepted => Ok(value),
+        };
+        match outcome {
+            Ok(Ok(Ok(()))) => {
                 self.accepted = true;
                 Ok(())
             }
+            Ok(Ok(Err(message))) => Err(SubagentError::Runtime(message)),
+            Ok(Err(_)) => Err(SubagentError::Runtime("session actor closed".into())),
+            Err(err) => self.note_cancelled_accept(accepted, err),
+        }
+    }
+
+    /// The child sending `Ok(())` is the linearization point, even if cancel won the select.
+    fn note_cancelled_accept(
+        &mut self,
+        mut accepted: oneshot::Receiver<Result<(), String>>,
+        err: SubagentError,
+    ) -> Result<(), SubagentError> {
+        match accepted.try_recv() {
+            Ok(Ok(())) => {
+                self.accepted = true;
+                Err(SubagentError::Cancelled)
+            }
             Ok(Err(message)) => Err(SubagentError::Runtime(message)),
-            Err(_) => Err(SubagentError::Runtime("session actor closed".into())),
+            Err(_) => Err(err),
         }
     }
 
@@ -693,22 +867,15 @@ impl Attempt {
         }
         self.guard.take();
         if rollback_taint && self.pinned && !self.accepted {
-            let _lock = self.shared.taint_lock.lock().await;
-            let rollback = {
-                let mut state = self
-                    .shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if state.taint_pins == 0 {
-                    false
-                } else {
-                    state.taint_pins -= 1;
-                    state.taint_pins == 0
-                }
+            let shared = Arc::clone(&self.shared);
+            let _lock = shared.taint_lock.lock().await;
+            let action = match self.checkpoint_id {
+                Some(id) => self.lock_state().taint.release_kept(id),
+                None => self.lock_state().taint.discard_pending(None),
             };
-            if rollback {
-                let _ = self.shared.parent.mark_taint(true).await;
+            self.pinned = false;
+            if let PinRollback::Clear { preserve } = action {
+                let _ = shared.parent.rollback_mark(preserve).await;
             }
         }
     }

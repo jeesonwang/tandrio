@@ -15,6 +15,10 @@ pub enum SpawnPause {
     AfterActorCreated,
     BeforeInitialSubmit,
     AfterAcceptBeforeCommit,
+    /// Mark command is queued and its receipt has not been observed.
+    AfterTaintQueued,
+    /// Initial submit is queued and its accept receipt has not been observed.
+    BeforeAcceptObserve,
 }
 
 #[derive(Clone)]
