@@ -12,7 +12,7 @@ use crate::ui::InputEvent;
 use shell::QueuedPromptView;
 
 pub(crate) const QUEUE_WINDOW: usize = 5;
-pub(crate) const LIST_TITLE: &str = "Queue";
+pub(crate) const LIST_TITLE: &str = "Queued";
 pub(crate) const LIST_HINT: &str = "↑ to review";
 const ROW_PREFIX: &str = "  ↳ ";
 
@@ -197,92 +197,32 @@ pub(crate) fn render_list_in(
     if queued.is_empty() || area.height == 0 {
         return Vec::new();
     }
-    let palette = if focused {
-        QueuePalette {
-            border: palette.border_focus,
-            ..palette
-        }
-    } else {
-        palette
-    };
     let width = area.width as usize;
+    let mut lines = vec![Line::from(title_spans(width, queued.len(), palette))];
     if area.height < 3 {
-        let title = if show_review_hint && !focused {
-            format!("≡ Queue {} · {LIST_HINT}", queued.len())
-        } else {
-            format!("≡ Queue {}", queued.len())
-        };
-        return vec![Line::from(Span::styled(
-            clip_body(&title, width),
-            title_style(palette.header_title),
-        ))];
+        return lines;
     }
     let scroll = scroll.min(queued.len().saturating_sub(1));
-    let visible: Vec<(usize, &QueuedPromptView)> = queued
+    for (idx, item) in queued
         .iter()
         .enumerate()
         .skip(scroll)
         .take(visible_item_count(QUEUE_WINDOW, area.height))
-        .collect();
-    match width {
-        0 => std::iter::repeat_with(Line::default)
-            .take(visible.len() + 2)
-            .collect(),
-        1 => chrome_lines("╭", "│", "╰", visible.len(), palette),
-        2 => chrome_lines("╭╮", "││", "╰╯", visible.len(), palette),
-        _ => {
-            let mut lines = Vec::with_capacity(visible.len() + 2);
-            lines.push(top_border(width, queued.len(), palette));
-            for (idx, item) in visible {
-                lines.push(item_line(
-                    item, idx, width, focused, selected, editing_id, palette,
-                ));
-            }
-            lines.push(bottom_border(width, focused, show_review_hint, palette));
-            lines
-        }
+    {
+        lines.push(item_line(
+            item, idx, width, focused, selected, editing_id, palette,
+        ));
     }
-}
-
-fn chrome_lines(
-    top: &'static str,
-    item: &'static str,
-    bottom: &'static str,
-    items: usize,
-    palette: QueuePalette,
-) -> Vec<Line<'static>> {
-    let style = border_style(palette);
-    let mut lines = Vec::with_capacity(items + 2);
-    lines.push(Line::from(Span::styled(top, style)));
-    for _ in 0..items {
-        lines.push(Line::from(Span::styled(item, style)));
-    }
-    lines.push(Line::from(Span::styled(bottom, style)));
+    let hint = format!("    {LIST_HINT}");
+    // Keep the footer slot when focused so the composer does not move.
+    lines.push(
+        if show_review_hint && !focused && UnicodeWidthStr::width(hint.as_str()) <= width {
+            Line::from(Span::styled(hint, Style::default().fg(rgb(palette.hint))))
+        } else {
+            Line::default()
+        },
+    );
     lines
-}
-
-fn top_border(width: usize, queued_len: usize, palette: QueuePalette) -> Line<'static> {
-    let label = title_spans(label_budget(width), queued_len, palette);
-    border_with_label('╭', '╮', width, label, palette)
-}
-
-fn bottom_border(
-    width: usize,
-    focused: bool,
-    show_review_hint: bool,
-    palette: QueuePalette,
-) -> Line<'static> {
-    let hint = format!(" {LIST_HINT} ");
-    let budget = label_budget(width);
-    if show_review_hint && !focused && UnicodeWidthStr::width(hint.as_str()) <= budget {
-        let label = vec![Span::styled(hint, Style::default().fg(rgb(palette.hint)))];
-        return border_with_label('╰', '╯', width, label, palette);
-    }
-    edge('╰', '╯', width, palette)
-}
-
-fn label_budget(width: usize) -> usize {
-    width.saturating_sub(2).saturating_sub(1)
 }
 
 fn title_spans(max_cols: usize, queued_len: usize, palette: QueuePalette) -> Vec<Span<'static>> {
@@ -305,7 +245,7 @@ fn title_spans(max_cols: usize, queued_len: usize, palette: QueuePalette) -> Vec
 
 fn paint_title(title: &str, progress: &str, palette: QueuePalette) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(
-        " ≡ ".to_string(),
+        "≡ ".to_string(),
         title_style(palette.header_accent),
     )];
     if !title.is_empty() {
@@ -322,46 +262,11 @@ fn paint_title(title: &str, progress: &str, palette: QueuePalette) -> Vec<Span<'
         progress.to_string(),
         title_style(palette.header_accent),
     ));
-    spans.push(Span::styled(
-        " ".to_string(),
-        title_style(palette.header_accent),
-    ));
     spans
 }
 
 fn title_style(color: (u8, u8, u8)) -> Style {
     Style::default().fg(rgb(color)).add_modifier(Modifier::BOLD)
-}
-
-fn border_with_label(
-    left: char,
-    right: char,
-    width: usize,
-    label: Vec<Span<'static>>,
-    palette: QueuePalette,
-) -> Line<'static> {
-    let inner = width.saturating_sub(2);
-    let label_cols = spans_cols(&label);
-    let mut spans = vec![Span::styled(left.to_string(), border_style(palette))];
-    let leading = inner.saturating_sub(label_cols);
-    if leading > 0 {
-        spans.push(Span::styled("─", border_style(palette)));
-    }
-    spans.extend(label);
-    let trailing = inner.saturating_sub(leading.min(1).saturating_add(label_cols));
-    if trailing > 0 {
-        spans.push(Span::styled("─".repeat(trailing), border_style(palette)));
-    }
-    spans.push(Span::styled(right.to_string(), border_style(palette)));
-    Line::from(spans)
-}
-
-fn edge(left: char, right: char, width: usize, palette: QueuePalette) -> Line<'static> {
-    let fill = width.saturating_sub(2);
-    Line::from(Span::styled(
-        format!("{left}{}{right}", "─".repeat(fill)),
-        border_style(palette),
-    ))
 }
 
 fn item_line(
@@ -373,23 +278,18 @@ fn item_line(
     editing_id: Option<&str>,
     palette: QueuePalette,
 ) -> Line<'static> {
-    let inner_w = width.saturating_sub(2);
-    let mut inner = inner_spans(item, inner_w, editing_id, palette);
-    let pad = inner_w.saturating_sub(spans_cols(&inner));
+    let mut inner = inner_spans(item, width, editing_id, palette);
+    let pad = width.saturating_sub(spans_cols(&inner));
     if pad > 0 {
         inner.push(Span::raw(" ".repeat(pad)));
     }
-    if focused && idx == selected {
+    if focused && idx == selected && width > UnicodeWidthStr::width(ROW_PREFIX) {
         let bg = rgb(palette.selected_bg);
         for span in &mut inner {
             span.style = span.style.bg(bg);
         }
     }
-    let mut spans = Vec::with_capacity(inner.len() + 2);
-    spans.push(Span::styled("│", border_style(palette)));
-    spans.extend(inner);
-    spans.push(Span::styled("│", border_style(palette)));
-    Line::from(spans)
+    Line::from(inner)
 }
 
 fn inner_spans(
@@ -442,10 +342,6 @@ fn flatten_preview(preview: &str) -> String {
             other => other,
         })
         .collect()
-}
-
-fn border_style(palette: QueuePalette) -> Style {
-    Style::default().fg(rgb(palette.border))
 }
 
 fn spans_cols(spans: &[Span<'_>]) -> usize {
@@ -566,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn list_height_is_chrome_plus_at_most_five() {
+    fn list_height_reserves_header_and_hint_for_at_most_five_items() {
         assert_eq!(list_height(0, false), 0);
         assert_eq!(list_height(1, false), 3);
         assert_eq!(list_height(1, true), 3);
@@ -582,9 +478,12 @@ mod tests {
         let lines = render_list(&queued, 40, false, 1, 0, None, palette);
         let header = line_text(&lines[0]);
         let hint = line_text(lines.last().unwrap());
-        assert!(header.contains("≡ Queue 2"), "{header}");
-        assert!(!header.contains("queued"), "{header}");
-        assert!(hint.contains("↑ to review"), "{hint}");
+        assert_eq!(header.trim(), "≡ Queued 2");
+        assert_eq!(hint.trim(), "↑ to review");
+        assert_eq!(lines.len(), 4);
+        assert!(lines
+            .iter()
+            .all(|line| !line_text(line).chars().any(|ch| "╭╮╰╯│─".contains(ch))));
         for line in [&header, &hint] {
             assert!(!line.contains("Queued follow-up inputs"), "{line}");
             assert!(!line.contains('•'), "{line}");
@@ -609,16 +508,15 @@ mod tests {
             row.spans
                 .iter()
                 .any(|s| s.style.bg == Some(rgb(palette.selected_bg))),
-            "focused selected row must paint selected_bg on an inner span"
+            "focused selected row must paint selected_bg"
         );
-        assert_ne!(
-            row.spans.first().expect("left border").style.bg,
-            Some(rgb(palette.selected_bg))
-        );
-        assert_ne!(
-            row.spans.last().expect("right border").style.bg,
-            Some(rgb(palette.selected_bg))
-        );
+        assert!(row
+            .spans
+            .iter()
+            .all(|span| span.style.bg == Some(rgb(palette.selected_bg))));
+        assert_eq!(UnicodeWidthStr::width(line_text(row).as_str()), 40);
+        assert_eq!(line_text(lines.last().expect("reserved hint row")), "");
+        assert_eq!(lines.len(), 3);
     }
 
     #[test]
@@ -906,8 +804,6 @@ mod tests {
     #[test]
     fn render_list_uses_a_custom_palette() {
         let palette = QueuePalette {
-            border: (1, 0, 0),
-            border_focus: (9, 0, 0),
             header_accent: (2, 0, 0),
             header_title: (3, 0, 0),
             prefix: (4, 0, 0),
@@ -920,22 +816,18 @@ mod tests {
         steer.inject = true;
         let lines = render_list(&[steer.clone()], 40, true, 0, 0, None, palette);
         let top = &lines[0];
-        assert_span_fg(top, "╭", palette.border_focus);
         assert_span_fg(top, "≡", palette.header_accent);
-        assert_span_fg(top, "Queue", palette.header_title);
+        assert_span_fg(top, "Queued", palette.header_title);
         assert_span_fg(top, "1", palette.header_accent);
         let row = &lines[1];
         assert_span_fg(row, "↳", palette.prefix);
         assert_span_fg(row, "alpha", palette.preview);
         assert_span_fg(row, "steer", palette.suffix);
         assert_span_bg(row, "alpha", palette.selected_bg);
-        assert_span_fg(&lines[2], "╰", palette.border_focus);
         let unfocused = render_list(&[steer], 40, false, 0, 0, None, palette);
-        assert_span_fg(&unfocused[0], "╭", palette.border);
-        assert_span_fg(&unfocused[2], "╰", palette.border);
         let hint = unfocused
             .last()
-            .expect("bottom border")
+            .expect("bottom hint")
             .spans
             .iter()
             .find(|span| span.content.contains('↑'))
@@ -962,14 +854,38 @@ mod tests {
     }
 
     #[test]
-    fn render_list_narrow_title_keeps_corners() {
+    fn render_list_narrow_title_keeps_count_and_fits_without_borders() {
         let palette = queue_palette(ThemePreference::Oscura);
         let lines = render_list(&[item("a", "alpha")], 8, false, 0, 0, None, palette);
         let top = line_text(&lines[0]);
-        assert_eq!(UnicodeWidthStr::width(top.as_str()), 8);
-        assert!(top.starts_with('╭') && top.ends_with('╮'));
-        assert!(!top.contains("Queue"));
+        assert!(UnicodeWidthStr::width(top.as_str()) <= 8);
+        assert!(top.contains('1'));
+        assert!(lines
+            .iter()
+            .all(|line| !line_text(line).chars().any(|ch| "╭╮╰╯│─".contains(ch))));
         assert!(!line_text(lines.last().unwrap()).contains('↑'));
+    }
+
+    #[test]
+    fn render_list_short_area_keeps_review_hint_out_of_header() {
+        let palette = queue_palette(ThemePreference::Oscura);
+        for height in 1..=2 {
+            let lines = super::render_list_in(
+                &[item("a", "alpha")],
+                ratatui::layout::Rect::new(0, 0, 40, height),
+                super::QueueListInteraction {
+                    focused: false,
+                    selected: 0,
+                    show_review_hint: true,
+                },
+                0,
+                None,
+                palette,
+            );
+            assert_eq!(line_text(&lines[0]).trim(), "≡ Queued 1");
+            assert!(!lines_text(&lines).contains("↑ to review"));
+            assert!(lines.len() <= height as usize);
+        }
     }
 
     #[test]
@@ -979,9 +895,9 @@ mod tests {
         let empty = render_list(&queued, 0, true, 0, 0, None, palette);
         assert_eq!(line_text(&empty[1]), "");
         let one = render_list(&queued, 1, true, 0, 0, None, palette);
-        assert_eq!(line_text(&one[1]), "│");
+        assert_eq!(line_text(&one[1]), " ");
         let two = render_list(&queued, 2, true, 0, 0, None, palette);
-        assert_eq!(line_text(&two[1]), "││");
+        assert_eq!(line_text(&two[1]), "  ");
         for lines in [&one, &two] {
             assert!(lines.iter().all(|line| line
                 .spans
@@ -1070,7 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_card_visible_item_count_preserves_both_borders() {
+    fn queue_list_visible_item_count_reserves_header_and_hint() {
         assert_eq!(visible_item_count(5, 0), 0);
         assert_eq!(visible_item_count(5, 1), 0);
         assert_eq!(visible_item_count(5, 2), 0);

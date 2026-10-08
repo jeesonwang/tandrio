@@ -61,12 +61,10 @@ impl TuiView {
                     self.editing_queue.as_ref().map(|s| s.prompt_id.as_str()),
                     palette,
                 );
-                let mut item_ordinal = 0usize;
-                for (line_index, line) in queue_list_lines.iter().enumerate() {
-                    if !queue_line_is_item(line) {
-                        continue;
-                    }
-                    let y = screen.queue_list.y.saturating_add(line_index as u16);
+                // The list has one header row, then exactly queue_visible message rows.
+                // Track positions directly so hits do not depend on decoration characters.
+                for item_ordinal in 0..self.overlays.queue_visible {
+                    let y = screen.queue_list.y.saturating_add(1 + item_ordinal as u16);
                     if y >= screen.queue_list.bottom() {
                         break;
                     }
@@ -79,7 +77,6 @@ impl TuiView {
                             height: 1,
                         },
                     ));
-                    item_ordinal += 1;
                 }
             }
         }

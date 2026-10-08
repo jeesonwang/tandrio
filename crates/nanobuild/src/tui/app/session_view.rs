@@ -214,7 +214,7 @@ impl SessionView for TuiView {
             }
             self.overlays.queue_prev_len = new_len;
         } else if (self.overlays.queue_prev_len == 0 || new_len > self.overlays.queue_prev_len)
-            && !self.card_slot_occupied()
+            && !self.queue_slot_occupied()
         {
             self.auto_show_unfocused_queue();
         } else {

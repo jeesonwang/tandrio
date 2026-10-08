@@ -18,11 +18,9 @@ pub struct CuePalette {
     pub hover_fg: (u8, u8, u8),
 }
 
-/// Colors for the follow-up queue card.
+/// Colors for the inline follow-up queue list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueuePalette {
-    pub border: (u8, u8, u8),
-    pub border_focus: (u8, u8, u8),
     pub header_accent: (u8, u8, u8),
     pub header_title: (u8, u8, u8),
     pub prefix: (u8, u8, u8),
@@ -123,8 +121,6 @@ impl Palette {
 
     pub const fn queue(self) -> QueuePalette {
         QueuePalette {
-            border: self.border,
-            border_focus: self.border_focus,
             header_accent: self.accent_primary,
             header_title: self.accent_primary,
             prefix: self.dim,
@@ -375,8 +371,6 @@ mod tests {
         assert_eq!(
             oscura,
             QueuePalette {
-                border: BORDER,
-                border_focus: BORDER_FOCUS,
                 header_accent: ACCENT_PRIMARY,
                 header_title: ACCENT_PRIMARY,
                 prefix: DIM,

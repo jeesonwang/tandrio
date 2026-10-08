@@ -195,6 +195,8 @@ pub(crate) struct LayoutRequest {
     pub permission_body_lines: usize,
     pub permission_footer_lines: u16,
     pub slash_rows: usize,
+    /// Reserve command suggestions directly above the input.
+    pub command_menu: bool,
     /// Rows drawn under the capped list, such as the model name. They do not
     /// consume `MAX_BODY_ROWS`.
     pub card_footer_rows: u16,
@@ -239,7 +241,7 @@ impl ScreenLayout {
             .saturating_add(self.queue_list.height)
             .saturating_add(self.input.height)
             .saturating_add(self.footer.height);
-        if self.mode == LayoutMode::Normal {
+        if self.mode == LayoutMode::Normal && self.card.bottom() <= self.transcript.bottom() {
             stacked
         } else {
             stacked.saturating_add(self.card.height)
@@ -1317,6 +1319,25 @@ pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
         return allocate_stacked_screen(req);
     }
 
+    if req.command_menu && !req.permission {
+        let mut screen = allocate_stacked_screen(req);
+        let height = screen.card.height;
+        // The allocator reserves the card before the persistent panels. Move
+        // those panels above the suggestions while keeping input/footer fixed.
+        for band in [
+            &mut screen.confirmation,
+            &mut screen.cue,
+            &mut screen.toast,
+            &mut screen.status,
+            &mut screen.todo_list,
+            &mut screen.queue_list,
+        ] {
+            band.y = band.y.saturating_sub(height);
+        }
+        screen.card.y = screen.input.y.saturating_sub(height);
+        return screen;
+    }
+
     let mut fallback = allocate_stacked_screen(req.clone());
     let mut base_req = req.clone();
     base_req.permission = false;
@@ -1605,6 +1626,7 @@ mod tests {
             permission_body_lines: 0,
             permission_footer_lines: 1,
             slash_rows: 0,
+            command_menu: false,
             card_footer_rows: 0,
             confirmation: false,
             cue: false,
@@ -2065,7 +2087,7 @@ mod tests {
         ];
         for (w, h) in sizes {
             for permission in [false, true] {
-                for slash in [0usize, 8] {
+                for (slash, command_menu) in [(0usize, false), (8, false), (8, true)] {
                     for confirmation in [false, true] {
                         for cue in [false, true] {
                             for toast in [false, true] {
@@ -2079,6 +2101,12 @@ mod tests {
                                         1
                                     };
                                     r.slash_rows = if permission { 0 } else { slash };
+                                    r.command_menu = command_menu;
+                                    let inline = command_menu && !permission && slash > 0;
+                                    if inline {
+                                        r.todo_list_rows = 3;
+                                        r.queue_list_rows = 4;
+                                    }
                                     r.confirmation = confirmation;
                                     r.cue = cue;
                                     r.toast = toast;
@@ -2091,7 +2119,16 @@ mod tests {
                                         screen.heights_sum(),
                                         screen.mode
                                     );
-                                    if screen.mode == LayoutMode::Normal && screen.card.height > 0 {
+                                    if inline {
+                                        assert_eq!(screen.card.bottom(), screen.input.y);
+                                        assert!(screen.todo_list.bottom() <= screen.card.y);
+                                        assert!(screen.queue_list.bottom() <= screen.card.y);
+                                        if h >= 6 {
+                                            assert!(screen.input.height >= 3);
+                                        }
+                                    } else if screen.mode == LayoutMode::Normal
+                                        && screen.card.height > 0
+                                    {
                                         assert!(
                                             screen.card.y >= screen.transcript.y
                                                 && screen.card.bottom()
@@ -2100,7 +2137,7 @@ mod tests {
                                         );
                                     }
                                     let mut parts = vec![screen.header, screen.transcript];
-                                    if screen.mode != LayoutMode::Normal {
+                                    if !inline && screen.mode != LayoutMode::Normal {
                                         parts.push(screen.card);
                                     }
                                     parts.extend([
@@ -2108,10 +2145,13 @@ mod tests {
                                         screen.cue,
                                         screen.toast,
                                         screen.status,
+                                        screen.todo_list,
                                         screen.queue_list,
-                                        screen.input,
-                                        screen.footer,
                                     ]);
+                                    if inline {
+                                        parts.push(screen.card);
+                                    }
+                                    parts.extend([screen.input, screen.footer]);
                                     let vpad = if screen.mode == LayoutMode::Normal {
                                         outer_vpad(h)
                                     } else {

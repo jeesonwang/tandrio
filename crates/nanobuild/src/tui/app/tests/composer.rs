@@ -958,7 +958,7 @@ fn focused_esc_unfocuses_and_keeps_list() {
     assert!(!pane.focused);
     assert!(!v.modal_overlay_open());
     let _ = v.draw();
-    assert!(buffer_has(&v, "≡ Queue 2"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "≡ Queued 2"), "{}", v.test_backend());
     assert!(buffer_has(&v, "↑ to review"), "{}", v.test_backend());
     assert!(v.handle_crossterm(key('x')).is_none());
     assert_eq!(v.input.buffer(), "x");
@@ -1309,6 +1309,106 @@ fn expanded_edit_header_stays_bright_until_collapsed() {
     let y = find_row(&edit, "transcript.rs").expect("collapsed path");
     assert_eq!(fg_of_text(&edit, y, "Edit"), rgb(MUTED));
     assert_eq!(fg_of_text(&edit, y, "transcript.rs"), rgb(MUTED));
+}
+
+#[test]
+fn slash_commands_follow_todo_and_queue_above_the_composer() {
+    for width in [80, 40] {
+        let mut v = TuiView::headless_for_test(width, 24);
+        seed_two_queued(&mut v);
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: vec![tools::TodoItem {
+                id: "layout".into(),
+                content: "inspect layout".into(),
+                status: tools::TodoStatus::Pending,
+            }],
+            prompt_text: String::new(),
+            generation: 1,
+        });
+        v.draw().unwrap();
+        let input_area = v.geometry.input_area;
+        let footer_area = v.geometry.footer_area;
+
+        v.handle_crossterm(key('/'));
+        v.draw().unwrap();
+        let card = v
+            .geometry
+            .card_layout
+            .as_ref()
+            .expect("command suggestions");
+        assert!(v.geometry.todo_list_area.bottom() <= v.geometry.queue_list_area.y);
+        assert!(
+            v.geometry.queue_list_area.bottom() <= card.outer.y,
+            "queued messages must remain above the command suggestions\n{}",
+            v.test_backend()
+        );
+        assert_eq!(card.outer.bottom(), input_area.y);
+        assert_eq!(v.geometry.input_area, input_area);
+        assert_eq!(v.geometry.footer_area, footer_area);
+        assert!(buffer_has(&v, "inspect layout"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "alpha"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "beta"), "{}", v.test_backend());
+
+        let delete_y = find_row(&v, "/delete").expect("delete command");
+        assert!(v.handle_crossterm(mouse_down(4, delete_y)).is_none());
+        assert_eq!(
+            v.input
+                .selected_slash()
+                .as_ref()
+                .map(|entry| entry.command()),
+            Some("/delete")
+        );
+        assert_eq!(v.input.buffer(), "/");
+        assert_eq!(
+            v.queued.len(),
+            2,
+            "clicking a command must not edit the queue"
+        );
+
+        let queued_y = find_row(&v, "alpha").expect("queued message");
+        assert!(v.handle_crossterm(mouse_down(4, queued_y)).is_none());
+        assert!(v.overlays.queue_focused());
+        assert_eq!(v.overlays.queue.as_ref().unwrap().selected, 0);
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "Commands"));
+        assert_eq!(v.input.buffer(), "/");
+    }
+}
+
+#[test]
+fn slash_commands_keep_the_input_usable_on_short_screens() {
+    for (width, height) in [(40, 12), (20, 6)] {
+        let mut v = TuiView::headless_for_test(width, height);
+        seed_two_queued(&mut v);
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: vec![tools::TodoItem {
+                id: "layout".into(),
+                content: "inspect layout".into(),
+                status: tools::TodoStatus::Pending,
+            }],
+            prompt_text: String::new(),
+            generation: 1,
+        });
+        v.handle_crossterm(key('/'));
+        v.draw().unwrap();
+        let card = v
+            .geometry
+            .card_layout
+            .as_ref()
+            .expect("command suggestions");
+        assert_eq!(card.outer.bottom(), v.geometry.input_area.y);
+        assert!(card.body.height > 0, "a command must remain selectable");
+        assert!(v.geometry.input_area.height >= 3, "{}", v.test_backend());
+        assert!(v.geometry.input_area.bottom() <= height);
+        assert!(v.geometry.todo_list_area.bottom() <= card.outer.y);
+        assert!(v.geometry.queue_list_area.bottom() <= card.outer.y);
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        v.draw().unwrap();
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(line)) if line == "/always-approve"
+        ));
+    }
 }
 
 #[test]

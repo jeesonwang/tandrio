@@ -625,13 +625,6 @@ impl TuiView {
     }
 }
 
-fn queue_line_is_item(line: &Line<'_>) -> bool {
-    line.spans
-        .iter()
-        .find_map(|span| span.content.chars().next())
-        == Some('│')
-}
-
 fn newest_queued_index(previous: &[String], queued: &[QueuedPromptView]) -> usize {
     queued
         .iter()

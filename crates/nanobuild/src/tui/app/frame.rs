@@ -120,6 +120,7 @@ impl TuiView {
                 .max(effort_rows)
                 .max(rename_rows)
                 .max(mention_rows),
+            command_menu: slash_open,
             card_footer_rows: self
                 .overlays
                 .model

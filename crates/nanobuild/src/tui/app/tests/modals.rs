@@ -1429,7 +1429,7 @@ fn rewind_status_omits_stop() {
 }
 
 #[test]
-fn slash_card_overlays_scrollback_without_moving_history() {
+fn slash_commands_reserve_space_above_input_and_restore_history_on_close() {
     let mut v = TuiView::headless_for_test(80, 24);
     fill_users(&mut v, 40);
     let _ = v.draw();
@@ -1437,21 +1437,34 @@ fn slash_card_overlays_scrollback_without_moving_history() {
     let before_page = v.page;
     let before_scroll = v.scroll;
     let before_top = buffer_row(&v, before_area.y);
+    let before_input = v.geometry.input_area;
 
     v.handle_crossterm(key('/'));
     let _ = v.draw();
 
+    assert!(v.geometry.transcript_area.height < before_area.height);
+    assert!(v.page < before_page);
+    assert!(v.follow);
+    assert!(
+        buffer_has(&v, "line 39"),
+        "the latest message must remain visible"
+    );
+    assert_eq!(v.geometry.input_area, before_input);
+    let card = v.geometry.card_layout.as_ref().expect("slash card");
+    assert!(
+        card.outer.y >= v.geometry.transcript_area.bottom()
+            && card.outer.bottom() == before_input.y,
+        "command suggestions must reserve space immediately above the input\n{}",
+        v.test_backend()
+    );
+
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.draw().unwrap();
+    assert!(v.geometry.card_layout.is_none());
     assert_eq!(v.geometry.transcript_area, before_area);
     assert_eq!(v.page, before_page);
     assert_eq!(v.scroll, before_scroll);
     assert_eq!(buffer_row(&v, before_area.y), before_top);
-    let card = v.geometry.card_layout.as_ref().expect("slash card");
-    assert!(
-        card.outer.y >= v.geometry.transcript_area.y
-            && card.outer.bottom() <= v.geometry.transcript_area.bottom(),
-        "slash card must be painted inside the scrollback surface\n{}",
-        v.test_backend()
-    );
 }
 
 #[test]

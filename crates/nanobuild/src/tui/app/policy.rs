@@ -25,12 +25,16 @@ impl TuiView {
         self.modal_card_open() || self.slash_card_open() || self.mention_card_open()
     }
 
+    pub(super) fn queue_slot_occupied(&self) -> bool {
+        self.modal_card_open() || self.mention_card_open()
+    }
+
     pub(super) fn dropdown_needs_queue_slot(&self) -> bool {
         if !self.overlays.queue_painted() || self.overlays.queue_focused() || self.modal_card_open()
         {
             return false;
         }
-        self.input.overlay_open() || self.input.mention_open()
+        self.input.mention_open()
     }
 
     pub(super) fn can_show_follow_cue(&self) -> bool {
@@ -75,7 +79,7 @@ impl TuiView {
     }
 
     pub(super) fn restore_queue_if_pending(&mut self) {
-        if self.queued.is_empty() || self.card_slot_occupied() {
+        if self.queued.is_empty() || self.queue_slot_occupied() {
             return;
         }
         if self.overlays.queue.is_some() {

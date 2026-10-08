@@ -67,9 +67,60 @@ fn set_queue_auto_shows_unfocused() {
         "an empty composer can send the running queue head\n{}",
         v.test_backend()
     );
-    assert!(buffer_has(&v, "≡ Queue 2"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "↳"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "↑ to review"), "{}", v.test_backend());
+    let area = v.geometry.queue_list_area;
+    let input_area = v.geometry.input_area;
+    assert_eq!(area.height, 4, "title, two items and a reserved hint row");
+    for focused in [false, true] {
+        if focused {
+            assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+            let _ = v.draw();
+        }
+        assert_eq!(v.geometry.queue_list_area, area);
+        assert_eq!(
+            v.geometry.input_area, input_area,
+            "queue focus must not move the composer"
+        );
+        assert_eq!(find_row(&v, "≡ Queued 2"), Some(area.y));
+        let message_rows = [
+            find_row(&v, "alpha").expect("first queued message"),
+            find_row(&v, "beta").expect("second queued message"),
+        ];
+        assert_eq!(message_rows, [area.y + 1, area.y + 2]);
+        assert_eq!(v.geometry.row_hits.len(), 2, "only messages are selectable");
+        for (row, (index, hit)) in v.geometry.row_hits.iter().enumerate() {
+            assert_eq!((*index, hit.y, hit.height), (row, message_rows[row], 1));
+            assert!(buffer_row(&v, hit.y).contains('↳'));
+        }
+        let buffer = v.test_backend().buffer();
+        assert!(
+            (area.y..area.bottom()).all(|y| (area.x..area.right()).all(|x| {
+                !matches!(
+                    buffer[(x, y)].symbol(),
+                    "╭" | "╮" | "╰" | "╯" | "┌" | "┐" | "└" | "┘" | "│" | "─"
+                )
+            })),
+            "queue list must not paint a border\n{}",
+            v.test_backend()
+        );
+        let hint_y = area.bottom() - 1;
+        if focused {
+            assert!(!buffer_has(&v, "↑ to review"), "{}", v.test_backend());
+            assert!(
+                (area.x..area.right()).all(|x| buffer[(x, hint_y)].symbol() == " "),
+                "focused queue must preserve a blank hint row\n{}",
+                v.test_backend()
+            );
+        } else {
+            assert_eq!(find_row(&v, "↑ to review"), Some(hint_y));
+        }
+        let selected_bg = rgb(super::super::super::SLASH_SEL);
+        assert_eq!(
+            (area.x..area.right()).any(|x| buffer[(x, message_rows[1])].bg == selected_bg),
+            focused,
+            "the selected message is highlighted only while focused\n{}",
+            v.test_backend()
+        );
+    }
 }
 
 #[test]
@@ -180,7 +231,7 @@ fn empty_input_up_opens_queue_pane_when_queued() {
         "opening the queue pane must not load input history"
     );
     let _ = v.draw();
-    assert!(buffer_has(&v, "≡ Queue 2"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "≡ Queued 2"), "{}", v.test_backend());
     assert!(buffer_has(&v, "↳"), "{}", v.test_backend());
     assert!(
         !buffer_has(&v, "↑ to review"),
@@ -1071,7 +1122,7 @@ fn open_queue_closes_copy_status_model_rename() {
 }
 
 #[test]
-fn slash_yields_unfocused_queue_and_restores() {
+fn slash_keeps_the_unfocused_queue_visible() {
     let mut v = TuiView::headless_for_test(80, 24);
     seed_two_queued(&mut v);
     assert!(v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused));
@@ -1081,24 +1132,24 @@ fn slash_yields_unfocused_queue_and_restores() {
         "typing / must open Commands even with an unfocused queue"
     );
     assert!(
-        v.overlays.queue.is_some() && !v.overlays.queue_painted(),
-        "slash must yield the list"
+        v.overlays.queue_painted() && !v.overlays.queue_focused(),
+        "command suggestions must keep queued messages visible"
     );
     v.handle_crossterm(key_code(KeyCode::Esc));
     assert!(!v.slash_card_open());
     assert!(
         v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
-        "dismissing slash must restore an unfocused queue"
+        "dismissing slash must keep the queue unfocused"
     );
     let _ = v.draw();
     assert!(
         v.geometry.queue_list_area.height > 0,
-        "restored queue must occupy the stacked list slot"
+        "the queue must occupy the stacked list slot"
     );
 }
 
 #[test]
-fn closing_slash_auto_shows_queue_enqueued_while_hidden() {
+fn slash_shows_newly_enqueued_messages_without_closing_suggestions() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.handle_crossterm(key('/'));
     assert!(v.slash_card_open());
@@ -1108,13 +1159,16 @@ fn closing_slash_auto_shows_queue_enqueued_while_hidden() {
         queued: vec![queued_view("a", "alpha")],
     });
     assert!(
-        v.overlays.queue.is_none() || !v.overlays.queue_painted(),
-        "slash must keep the list off-screen"
+        v.overlays.queue_painted() && !v.overlays.queue_focused(),
+        "new queued messages must appear alongside command suggestions"
     );
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "alpha"));
+    assert!(buffer_has(&v, "Commands"));
     v.handle_crossterm(key_code(KeyCode::Esc));
     assert!(
         v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
-        "closing slash must auto-show Unfocused even if queue was never Some"
+        "closing slash must keep the queue unfocused"
     );
 }
 
@@ -1143,7 +1197,7 @@ fn ctrl_c_keeps_queue_list_unfocused() {
     );
     assert!(!v.queued.is_empty());
     let _ = v.draw();
-    assert!(buffer_has(&v, "≡ Queue 2"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "≡ Queued 2"), "{}", v.test_backend());
 }
 
 #[test]
@@ -1469,7 +1523,7 @@ fn queue_card_shrink_keeps_an_offscreen_row_outside() {
         .is_none());
     assert_eq!(v.overlays.queue_scroll, 0);
     assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 5);
-    // 80×11 keeps a smaller card with complete borders.
+    // 80×11 keeps the title, one message and the reserved hint row.
     v.test_backend_mut().resize(80, 11);
     assert!(v.handle_crossterm(Event::Resize(80, 11)).is_none());
     let _ = v.draw();
@@ -1559,18 +1613,27 @@ fn queue_card_delete_non_tail_reveals_the_selected_row() {
 }
 
 #[test]
-fn queue_card_border_click_does_not_select() {
+fn queue_list_header_and_hint_click_do_not_select() {
     let mut v = TuiView::headless_for_test(80, 24);
     seed_queued_n(&mut v, 7);
-    focus_queue(&mut v);
     v.overlays.queue.as_mut().expect("pane").selected = 1;
     let _ = v.draw();
     let area = v.geometry.queue_list_area;
-    assert!(v.handle_crossterm(mouse_down(area.x, area.y)).is_none());
-    let pane = v.overlays.queue.as_ref().expect("pane");
-    assert!(pane.focused);
-    assert_eq!(pane.selected, 1);
-    assert!(v.text_selection.is_none());
+    assert_eq!(area.height, 7, "title, five visible items and a hint row");
+    let header_y = find_row(&v, "≡ Queued 7").expect("queue title");
+    let hint_y = find_row(&v, "↑ to review").expect("unfocused hint");
+    assert_eq!((header_y, hint_y), (area.y, area.bottom() - 1));
+    assert_eq!(v.geometry.row_hits.len(), 5);
+    assert!(v
+        .geometry
+        .row_hits
+        .iter()
+        .all(|(_, hit)| hit.y > header_y && hit.y < hint_y));
+    for y in [header_y, hint_y] {
+        assert!(v.handle_crossterm(mouse_down(area.x, y)).is_none());
+        assert_eq!(v.overlays.queue.as_ref().expect("pane").selected, 1);
+        assert!(v.text_selection.is_none());
+    }
     let (idx, hit) = v
         .geometry
         .row_hits
