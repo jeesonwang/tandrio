@@ -26,7 +26,7 @@ use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
     ExtensionOperationKind, ExtensionServerStatus, QueuedKind, QueuedPromptView, RewindReport,
     RouteSnapshot, RunningTurn, SessionCommand, SessionEvent, SessionOperation, ShutdownTestHold,
-    SubagentTaintTestHold, TurnCtx, TurnOutcome, TurnRequest,
+    SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx, TurnOutcome, TurnRequest,
 };
 use crate::subagents::{
     definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef, CredentialRef,
@@ -105,6 +105,7 @@ pub(crate) struct SessionActor {
     reload_seed: Option<PersistedChildConfig>,
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
+    accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
     shutdown_finished: bool,
 }
@@ -121,6 +122,7 @@ impl SessionActor {
         reload_seed: Option<PersistedChildConfig>,
         shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
         subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
+        accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     ) -> Self {
         let mut actor = Self {
             agent,
@@ -146,6 +148,7 @@ impl SessionActor {
             reload_seed,
             shutdown_test_hold,
             subagent_taint_hold,
+            accept_send_hold,
             shutdown_replies: Vec::new(),
             shutdown_finished: false,
         };
@@ -1226,7 +1229,26 @@ impl SessionActor {
         let _ = respond_to.send(TurnOutcome::Cancelled);
     }
 
-    fn admit_subagent_prompt(
+    async fn deliver_subagent_accept(&self, accept: oneshot::Sender<Result<(), String>>) {
+        let hold = self
+            .accept_send_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hold) = hold {
+            let released = hold.release.notified();
+            tokio::pin!(released);
+            hold.reached.notify_one();
+            released.await;
+            let _ = accept.send(Ok(()));
+            hold.sent.notify_one();
+        } else {
+            let _ = accept.send(Ok(()));
+        }
+        self.notify_subagent_accept_for_test();
+    }
+
+    async fn admit_subagent_prompt(
         &mut self,
         prompt_id: String,
         text: String,
@@ -1262,8 +1284,7 @@ impl SessionActor {
         if self.running.is_some() || !start_if_idle {
             let queued = self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
             if queued || (start_if_idle && self.running.is_some()) {
-                let _ = accept.send(Ok(()));
-                self.notify_subagent_accept_for_test();
+                self.deliver_subagent_accept(accept).await;
             } else {
                 let _ = accept.send(Err("image attachment state invalid".into()));
             }
@@ -1271,8 +1292,7 @@ impl SessionActor {
         }
         if self.start_turn(prompt_id, request, respond_to) {
             self.publish_queue_state();
-            let _ = accept.send(Ok(()));
-            self.notify_subagent_accept_for_test();
+            self.deliver_subagent_accept(accept).await;
             return;
         }
         let _ = accept.send(Err("image attachment state invalid".into()));
@@ -2149,7 +2169,8 @@ impl SessionActor {
                             accept,
                             respond_to,
                             false,
-                        );
+                        )
+                        .await;
                     }
                     Some(SessionCommand::Cancel {
                         drop_queue,
@@ -2398,7 +2419,8 @@ impl SessionActor {
                             accept,
                             respond_to,
                             false,
-                        );
+                        )
+                        .await;
                     }
                     Some(SessionCommand::Cancel {
                         drop_queue,
@@ -2922,7 +2944,8 @@ impl SessionActor {
                         accept,
                         respond_to,
                         true,
-                    );
+                    )
+                    .await;
                 }
                 Some(SessionCommand::ConfirmShutdown { respond_to }) => {
                     self.note_shutdown_reply(respond_to);

@@ -85,6 +85,14 @@ pub struct SubagentTaintTestHold {
     pub release: Arc<Notify>,
 }
 
+/// Blocks the child accept `Ok(())` until `release`. `reached` fires while the oneshot is empty.
+#[derive(Clone)]
+pub struct SubagentAcceptSendHold {
+    pub reached: Arc<Notify>,
+    pub release: Arc<Notify>,
+    pub sent: Arc<Notify>,
+}
+
 #[derive(Clone)]
 pub struct TurnCtx {
     /// Handle used to submit sampling requests.

@@ -15,7 +15,7 @@ use protocol::ThinkingLevel;
 use super::{
     ExtensionOps, ExtensionSnapshot, FollowUpRoute, InjectTestPause, RewindState, RewindTestHold,
     RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender, ShutdownTestHold,
-    SubagentTaintTestHold, SubscribeError, TurnOutcome,
+    SubagentAcceptSendHold, SubagentTaintTestHold, SubscribeError, TurnOutcome,
 };
 use crate::subagents::ChildSessionConfig;
 
@@ -96,6 +96,7 @@ pub struct SessionHandle {
     rewind: Option<Arc<RewindState>>,
     subagents_enabled: bool,
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
+    accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     shutdown_gate: ShutdownGate,
 }
 
@@ -137,6 +138,7 @@ impl SessionHandle {
             rewind: None,
             subagents_enabled: true,
             subagent_taint_hold: Arc::new(Mutex::new(None)),
+            accept_send_hold: Arc::new(Mutex::new(None)),
             shutdown_gate: ShutdownGate::new(),
         }
     }
@@ -208,6 +210,21 @@ impl SessionHandle {
     pub fn set_subagent_taint_test_hold(&self, hold: Option<SubagentTaintTestHold>) {
         *self
             .subagent_taint_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
+    }
+
+    pub(crate) fn with_subagent_accept_send_hold(
+        mut self,
+        hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    ) -> Self {
+        self.accept_send_hold = hold;
+        self
+    }
+
+    pub fn set_subagent_accept_send_hold(&self, hold: Option<SubagentAcceptSendHold>) {
+        *self
+            .accept_send_hold
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
     }

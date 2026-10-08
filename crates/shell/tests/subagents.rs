@@ -16,7 +16,7 @@ use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedProbe, Scr
 use serde_json::Value;
 use shell::session::{
     ActorExitProbe, InjectTestPause, RewindTestHold, SessionEvent, SessionEventReceiver,
-    ShutdownTestHold, SubagentTaintTestHold, TurnKey,
+    ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, TurnKey,
 };
 use shell::{
     definition_fingerprint, AgentHost, ChildConfigResolver, ChildSessionConfig,
@@ -1847,6 +1847,7 @@ struct ParentFixture {
     observed: Arc<Mutex<Vec<ObservedChild>>>,
     resolver: Arc<dyn ChildConfigResolver>,
     child_accept_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
+    child_accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
 }
 
 impl ParentFixture {
@@ -1947,6 +1948,8 @@ impl ParentFixture {
         let resolver_for_hook = Arc::clone(&resolver);
         let child_accept_hold = Arc::new(Mutex::new(None));
         let accept_hold = Arc::clone(&child_accept_hold);
+        let child_accept_send_hold = Arc::new(Mutex::new(None));
+        let accept_send_hold = Arc::clone(&child_accept_send_hold);
         let factory = ChildSessionFactory::new(
             Arc::clone(&permission) as Arc<dyn PermissionHandle>,
             lock.clone(),
@@ -1975,6 +1978,9 @@ impl ParentFixture {
             if let Some(hold) = accept_hold.lock().expect("accept hold").clone() {
                 child.set_subagent_taint_test_hold(Some(hold));
             }
+            if let Some(hold) = accept_send_hold.lock().expect("accept send").clone() {
+                child.set_subagent_accept_send_hold(Some(hold));
+            }
             seen.lock().expect("observed").push(ObservedChild {
                 tool_names: child.tool_names(),
                 subagents_enabled: child.subagents_enabled(),
@@ -2000,6 +2006,7 @@ impl ParentFixture {
             observed,
             resolver,
             child_accept_hold,
+            child_accept_send_hold,
         }
     }
 
@@ -2240,6 +2247,76 @@ async fn cancel_after_accept_sent_keeps_taint_but_not_registration() {
     );
     assert!(!manager.has_open_agents());
     assert!(manager.list().await.expect("list").agents.is_empty());
+    wait_until(|| {
+        let observed = fixture.observed.lock().expect("observed");
+        !observed.is_empty() && observed.iter().all(|child| child.probe.exited())
+    })
+    .await;
+    fixture.release_turn.notify_waiters();
+}
+
+async fn late_accept_after_cancel_keeps_taint_without_registration() {
+    let fixture = ParentFixture::boot().await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let sent = Arc::new(Notify::new());
+    *fixture.child_accept_send_hold.lock().expect("accept send") = Some(SubagentAcceptSendHold {
+        reached: Arc::clone(&reached),
+        release: Arc::clone(&release),
+        sent: Arc::clone(&sent),
+    });
+    let window = gate(SpawnPause::CancelledAcceptBeforeClose);
+    manager.set_spawn_test_gate(Some(window.clone()));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .spawn("accept after cancel".into(), &task_cancel)
+            .await
+    });
+    timeout(Duration::from_secs(3), reached.notified())
+        .await
+        .expect("child blocked before accept");
+    cancel.cancel();
+    timeout(Duration::from_secs(3), window.entered.notified())
+        .await
+        .expect("cancel observed while accept was empty");
+    let pending = manager.list().await.expect("pending list");
+    assert_eq!(pending.agents.len(), 1);
+    assert_eq!(pending.agents[0].status, SubagentStatus::Pending);
+    assert!(!pending.agents[0].resident);
+    assert!(has_subagent_taint(
+        &fixture.handle.open_checkpoint_taints().unwrap_or_default()
+    ));
+    let sent_wait = sent.notified();
+    release.notify_waiters();
+    timeout(Duration::from_secs(3), sent_wait)
+        .await
+        .expect("child sent accept after cancel");
+    window.release.notify_waiters();
+    let error = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("late accept cancel")
+        .expect("join")
+        .expect_err("cancelled");
+    assert_eq!(error, SubagentError::Cancelled);
+    assert!(
+        fixture
+            .handle
+            .open_checkpoint_taints()
+            .unwrap_or_default()
+            .iter()
+            .any(|taint| {
+                matches!(taint, CheckpointTaint::Subagent { reason } if reason == SUBAGENT_TAINT_REASON)
+            }),
+        "accept sent after cancel must not roll the taint back"
+    );
+    assert!(!manager.has_open_agents());
+    assert!(manager.list().await.expect("list").agents.is_empty());
+    assert_eq!(manager.live_supervisors(), 0);
     wait_until(|| {
         let observed = fixture.observed.lock().expect("observed");
         !observed.is_empty() && observed.iter().all(|child| child.probe.exited())
@@ -2698,6 +2775,7 @@ async fn cancel_during_spawn_leaks_no_child() {
         .exited());
     fixture.release_turn.notify_waiters();
     cancel_after_accept_sent_keeps_taint_but_not_registration().await;
+    late_accept_after_cancel_keeps_taint_without_registration().await;
 }
 
 async fn cancel_uncommitted_phase(

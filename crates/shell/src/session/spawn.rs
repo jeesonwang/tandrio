@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use super::actor::SessionActor;
 use super::{
-    SessionEventReceiver, SessionHandle, ShutdownTestHold, SubagentTaintTestHold, TurnCtx,
+    SessionEventReceiver, SessionHandle, ShutdownTestHold, SubagentAcceptSendHold,
+    SubagentTaintTestHold, TurnCtx,
 };
 use crate::subagents::PersistedChildConfig;
 use agent::Agent;
@@ -40,6 +41,7 @@ pub(crate) fn spawn(
     let live_route = turn_ctx.live_route.clone();
     let shutdown_test_hold = Arc::new(Mutex::new(None::<ShutdownTestHold>));
     let subagent_taint_hold = Arc::new(Mutex::new(None::<SubagentTaintTestHold>));
+    let accept_send_hold = Arc::new(Mutex::new(None::<SubagentAcceptSendHold>));
     let events = turn_ctx.events.clone();
     let rewind = Arc::clone(&turn_ctx.rewind);
     tokio::spawn(
@@ -54,6 +56,7 @@ pub(crate) fn spawn(
             reload_seed,
             Arc::clone(&shutdown_test_hold),
             Arc::clone(&subagent_taint_hold),
+            Arc::clone(&accept_send_hold),
         )
         .run(),
     );
@@ -70,4 +73,5 @@ pub(crate) fn spawn(
         .with_rewind(rewind)
         .with_subagents_enabled(subagents_enabled)
         .with_subagent_taint_hold(subagent_taint_hold)
+        .with_subagent_accept_send_hold(accept_send_hold)
 }

@@ -19,6 +19,8 @@ pub enum SpawnPause {
     AfterTaintQueued,
     /// Initial submit is queued and its accept receipt has not been observed.
     BeforeAcceptObserve,
+    /// Cancel won and the accept receiver is still open. `try_recv` here is empty.
+    CancelledAcceptBeforeClose,
 }
 
 #[derive(Clone)]

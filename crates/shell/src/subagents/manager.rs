@@ -718,7 +718,7 @@ impl Attempt {
             .pause(SpawnPause::BeforeAcceptObserve, call, caller)
             .await
         {
-            return self.note_cancelled_accept(accepted, err);
+            return self.note_cancelled_accept(accepted, err).await;
         }
         let outcome = tokio::select! {
             biased;
@@ -734,16 +734,20 @@ impl Attempt {
             }
             Ok(Ok(Err(message))) => Err(SubagentError::Runtime(message)),
             Ok(Err(_)) => Err(SubagentError::Runtime("session actor closed".into())),
-            Err(err) => self.note_cancelled_accept(accepted, err),
+            Err(err) => self.note_cancelled_accept(accepted, err).await,
         }
     }
 
     /// The child sending `Ok(())` is the linearization point, even if cancel won the select.
-    fn note_cancelled_accept(
+    /// `close` leaves a value sent before it visible to `try_recv` and rejects a later send.
+    async fn note_cancelled_accept(
         &mut self,
         mut accepted: oneshot::Receiver<Result<(), String>>,
         err: SubagentError,
     ) -> Result<(), SubagentError> {
+        self.park_spawn_gate(SpawnPause::CancelledAcceptBeforeClose)
+            .await;
+        accepted.close();
         match accepted.try_recv() {
             Ok(Ok(())) => {
                 self.accepted = true;
@@ -752,6 +756,27 @@ impl Attempt {
             Ok(Err(message)) => Err(SubagentError::Runtime(message)),
             Err(_) => Err(err),
         }
+    }
+
+    /// Waits even though cancel has already won. `until_stop` would return immediately.
+    async fn park_spawn_gate(&self, phase: SpawnPause) {
+        let gate = self
+            .shared
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(gate) = gate else {
+            return;
+        };
+        if gate.pause_at != phase {
+            return;
+        }
+        let release = gate.release.notified();
+        tokio::pin!(release);
+        gate.entered_count.fetch_add(1, Ordering::SeqCst);
+        gate.entered.notify_one();
+        release.await;
     }
 
     fn commit(&mut self, generation: u64) -> Result<SubagentSpawnResult, SubagentError> {
