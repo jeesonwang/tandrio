@@ -1,17 +1,19 @@
 use std::path::PathBuf;
 
 use protocol::{
-    ConversationItem, ConversationRequest, ProviderScope, RouteItem, TokenUsage, ToolSpec,
+    ConversationItem, ConversationRequest, ProviderScope, RouteItem, SubagentNoticeDraft,
+    SubagentNoticeReceipt, TokenUsage, ToolSpec,
 };
 use tokio::sync::oneshot;
 
 use crate::usage::TokenLedger;
-use crate::ChatResult;
+use crate::{ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
 
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
     pub request: ConversationRequest,
     pub ledger: TokenLedger,
+    pub anchor: RequestAnchor,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +95,26 @@ pub(crate) enum ChatCommand {
         reply: oneshot::Sender<ChatResult<()>>,
     },
     RestoreAfterRewindRollback {
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
+    AppendSubagentNotice {
+        notice: SubagentNoticeDraft,
+        reply: oneshot::Sender<ChatResult<SubagentNoticeReceipt>>,
+    },
+    SnapshotForCompact {
+        reply: oneshot::Sender<ChatResult<CompactSnapshot>>,
+    },
+    CommitCompact {
+        snapshot: CompactSnapshot,
+        candidate: Vec<ConversationItem>,
+        budget: CompactCommitBudget,
+        reply: oneshot::Sender<ChatResult<Vec<ConversationItem>>>,
+    },
+    CommitSample {
+        anchor: RequestAnchor,
+        response_items: Vec<ConversationItem>,
+        usage: TokenUsage,
+        extension_context: String,
         reply: oneshot::Sender<ChatResult<()>>,
     },
 }

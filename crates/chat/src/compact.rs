@@ -44,6 +44,7 @@ pub fn is_compactable(items: &[ConversationItem]) -> bool {
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
+        ConversationItem::SubagentNotice(_) => last_user.is_some_and(|index| i < index),
         ConversationItem::System(_)
         | ConversationItem::SystemReminder(_)
         | ConversationItem::SessionMeta(_)
@@ -92,7 +93,8 @@ fn is_keepable_tail_item(item: &ConversationItem) -> bool {
         ConversationItem::Assistant(_)
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
-        | ConversationItem::BackendToolCall(_) => true,
+        | ConversationItem::BackendToolCall(_)
+        | ConversationItem::SubagentNotice(_) => true,
         ConversationItem::User(user) if user.interjection && !item.is_environment_context() => true,
         ConversationItem::SystemReminder(r)
             if r.content

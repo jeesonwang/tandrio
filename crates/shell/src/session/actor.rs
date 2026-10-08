@@ -25,8 +25,9 @@ use super::steer::await_inject_pause;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
     ExtensionOperationKind, ExtensionServerStatus, QueuedKind, QueuedPromptView, RewindReport,
-    RouteSnapshot, RunningTurn, SessionCommand, SessionEvent, SessionOperation, ShutdownTestHold,
-    SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx, TurnOutcome, TurnRequest,
+    RouteSnapshot, RunningTurn, SessionCommand, SessionEvent, SessionHub, SessionOperation,
+    ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx, TurnOutcome,
+    TurnRequest,
 };
 use crate::subagents::{
     definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef, CredentialRef,
@@ -106,6 +107,7 @@ pub(crate) struct SessionActor {
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    hub: SessionHub,
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
     shutdown_finished: bool,
 }
@@ -123,6 +125,7 @@ impl SessionActor {
         shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
         subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
         accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+        hub: SessionHub,
     ) -> Self {
         let mut actor = Self {
             agent,
@@ -149,6 +152,7 @@ impl SessionActor {
             shutdown_test_hold,
             subagent_taint_hold,
             accept_send_hold,
+            hub,
             shutdown_replies: Vec::new(),
             shutdown_finished: false,
         };
@@ -163,10 +167,18 @@ impl SessionActor {
             .filter(|run| run.admission_open)
             .map(|run| run.key.clone());
         let running_prompt_id = self.running.as_ref().map(|run| run.prompt_id.clone());
+        let queued: Vec<_> = self.queued.iter().map(queued_prompt_view).collect();
+        let parent_input_pending = queued.iter().any(|row| !row.leased);
+        self.hub.parent_input.set_pending(parent_input_pending);
+        self.hub.admission.set_queue(
+            running_prompt_id.clone(),
+            running_key.clone(),
+            parent_input_pending,
+        );
         let _ = self.turn_ctx.events.send(SessionEvent::PromptQueueState {
             running_prompt_id,
             running_key,
-            queued: self.queued.iter().map(queued_prompt_view).collect(),
+            queued,
         });
     }
 
@@ -630,6 +642,16 @@ impl SessionActor {
             text,
             skill_name,
         });
+        self.hub.admission.note_prompt_started(&prompt_id);
+        if let Some(hook) = self
+            .hub
+            .prompt_started
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            hook(&prompt_id);
+        }
         let generation = self.next_turn_generation;
         self.next_turn_generation = self.next_turn_generation.saturating_add(1);
         let key = TurnKey {
@@ -1097,7 +1119,16 @@ impl SessionActor {
         self.flush_pending_skills_reload();
         match pending {
             PendingTurnTransition::QueueSendNow { .. } => self.start_next_queued(),
-            PendingTurnTransition::Cancel { .. } => {}
+            PendingTurnTransition::Cancel {
+                drop_queue: false, ..
+            } => {
+                if self.turn_ctx.resume_queue_after_cancel {
+                    self.maybe_start_next();
+                }
+            }
+            PendingTurnTransition::Cancel {
+                drop_queue: true, ..
+            } => {}
             PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => {
                 self.maybe_start_next();
             }
@@ -1229,23 +1260,54 @@ impl SessionActor {
         let _ = respond_to.send(TurnOutcome::Cancelled);
     }
 
-    async fn deliver_subagent_accept(&self, accept: oneshot::Sender<Result<(), String>>) {
+    async fn append_subagent_notice(
+        &self,
+        notice: protocol::SubagentNoticeDraft,
+        respond_to: oneshot::Sender<Result<protocol::SubagentNoticeReceipt, String>>,
+    ) {
+        let agent_id = notice.agent_id.clone();
+        match self.turn_ctx.chat.append_subagent_notice(notice).await {
+            Ok(receipt) => {
+                let hold = self
+                    .hub
+                    .notice_hold
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(hold) = hold {
+                    hold.persisted.notify_waiters();
+                    hold.release.notified().await;
+                }
+                self.hub.notices.announce(receipt.notice_seq, &agent_id);
+                let _ = respond_to.send(Ok(receipt));
+            }
+            Err(error) => {
+                let _ = respond_to.send(Err(error.to_string()));
+            }
+        }
+    }
+
+    async fn deliver_subagent_accept(&self, accept: oneshot::Sender<Result<(), String>>) -> bool {
         let hold = self
             .accept_send_hold
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        if let Some(hold) = hold {
+        let sent = if let Some(hold) = hold {
             let released = hold.release.notified();
             tokio::pin!(released);
             hold.reached.notify_one();
             released.await;
-            let _ = accept.send(Ok(()));
+            let sent = accept.send(Ok(())).is_ok();
             hold.sent.notify_one();
+            sent
         } else {
-            let _ = accept.send(Ok(()));
+            accept.send(Ok(())).is_ok()
+        };
+        if sent {
+            self.notify_subagent_accept_for_test();
         }
-        self.notify_subagent_accept_for_test();
+        sent
     }
 
     async fn admit_subagent_prompt(
@@ -1274,28 +1336,44 @@ impl SessionActor {
             });
             return;
         }
+        let request = TurnRequest::Prompt { text, image_spans };
+        if !turn_request_spans_ok(&request) {
+            let _ = accept.send(Err("image attachment state invalid".into()));
+            let _ = respond_to.send(TurnOutcome::Error {
+                message: "image attachment state invalid".into(),
+            });
+            return;
+        }
         let inject_target = match route {
             FollowUpRoute::Queue => None,
             FollowUpRoute::SteerCurrent { expected_target } => self
                 .admit_steer_target(&expected_target)
                 .then_some(expected_target),
         };
-        let request = TurnRequest::Prompt { text, image_spans };
+        let accepted_id = if inject_target.is_some() {
+            self.running
+                .as_ref()
+                .map(|run| run.prompt_id.clone())
+                .unwrap_or_else(|| prompt_id.clone())
+        } else {
+            prompt_id.clone()
+        };
+        *self
+            .hub
+            .last_accepted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(accepted_id);
+        if !self.deliver_subagent_accept(accept).await {
+            let _ = respond_to.send(TurnOutcome::Cancelled);
+            return;
+        }
         if self.running.is_some() || !start_if_idle {
-            let queued = self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
-            if queued || (start_if_idle && self.running.is_some()) {
-                self.deliver_subagent_accept(accept).await;
-            } else {
-                let _ = accept.send(Err("image attachment state invalid".into()));
-            }
+            let _ = self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
             return;
         }
         if self.start_turn(prompt_id, request, respond_to) {
             self.publish_queue_state();
-            self.deliver_subagent_accept(accept).await;
-            return;
         }
-        let _ = accept.send(Err("image attachment state invalid".into()));
     }
 
     fn child_snapshot(&self) -> Result<ChildSessionConfig, String> {
@@ -1316,7 +1394,7 @@ impl SessionActor {
         let policy = self.turn_ctx.policy.clone();
         let skills = self.turn_ctx.extensions.skills_config();
         let discovery_roots = self.turn_ctx.extensions.discovery_roots();
-        let max_turns = self.turn_ctx.max_turns.unwrap_or(100);
+        let max_turns = 100;
         let auto_compact_threshold_percent = self.turn_ctx.sampler.auto_compact_threshold_percent();
         let mut reload_spec = match &self.reload_seed {
             Some(seed) => seed.clone(),
@@ -1449,6 +1527,9 @@ impl SessionActor {
             }
             SessionCommand::LeasePendingSteers { respond_to, .. } => {
                 let _ = respond_to.send(None);
+            }
+            SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
             }
             _ => {}
         }
@@ -2125,6 +2206,7 @@ impl SessionActor {
         let mut shutting_down = false;
         let mut delete_reply = None;
         let mut pending_efforts = Vec::new();
+        let mut buffered_notices = Vec::new();
 
         let (report, bind) = loop {
             tokio::select! {
@@ -2152,6 +2234,9 @@ impl SessionActor {
                     }) => {
                         self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
                             .await;
+                    }
+                    Some(SessionCommand::AppendSubagentNotice { notice, respond_to }) => {
+                        buffered_notices.push((notice, respond_to));
                     }
                     Some(SessionCommand::SubmitSubagentPrompt {
                         prompt_id,
@@ -2334,6 +2419,9 @@ impl SessionActor {
         for (level, respond_to) in pending_efforts {
             self.apply_set_effort(level, respond_to).await;
         }
+        for (notice, respond_to) in buffered_notices {
+            self.append_subagent_notice(notice, respond_to).await;
+        }
 
         let batch = quiet_cancel_batch.unwrap_or_default();
         for ack in cancel_acks {
@@ -2402,6 +2490,9 @@ impl SessionActor {
                     }) => {
                         self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
                             .await;
+                    }
+                    Some(SessionCommand::AppendSubagentNotice { notice, respond_to }) => {
+                        self.append_subagent_notice(notice, respond_to).await;
                     }
                     Some(SessionCommand::SubmitSubagentPrompt {
                         prompt_id,
@@ -2927,6 +3018,9 @@ impl SessionActor {
                 }) => {
                     self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
                         .await;
+                }
+                Some(SessionCommand::AppendSubagentNotice { notice, respond_to }) => {
+                    self.append_subagent_notice(notice, respond_to).await;
                 }
                 Some(SessionCommand::SubmitSubagentPrompt {
                     prompt_id,

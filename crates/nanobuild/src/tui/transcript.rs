@@ -548,7 +548,8 @@ impl TranscriptModel {
                 | ConversationItem::BackendToolCall(_)
                 | ConversationItem::ToolResult(_)
                 | ConversationItem::SessionMeta(_)
-                | ConversationItem::Route(_) => {}
+                | ConversationItem::Route(_)
+                | ConversationItem::SubagentNotice(_) => {}
                 ConversationItem::User(user) if item.is_environment_context() => {}
                 ConversationItem::User(user) => {
                     push_user_item(&mut entries, || self.alloc_id(), user, now_local);

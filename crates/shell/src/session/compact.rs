@@ -1,13 +1,14 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use chat::{
     assemble_compacted_history_with, drop_extra_compaction_reminders, estimate_items_tokens,
-    fit_conversation_to_budget, fit_skeleton_working_tail, is_compactable, prepare_compact_history,
-    prepare_lossy_history, ChatError, CompactAssembleError, CompactAssembleOptions,
-    WORKING_TAIL_TOKEN_BUDGET,
+    fit_conversation_to_budget, fit_skeleton_working_tail, is_compactable, last_user_index,
+    prepare_compact_history, prepare_lossy_history, ChatError, CompactAssembleError,
+    CompactAssembleOptions, CompactCommitBudget, CompactSnapshot, WORKING_TAIL_TOKEN_BUDGET,
 };
 use protocol::{ConversationItem, ConversationRequest, ProviderScope, ToolChoice};
 use sampler::estimate_request_token_budget;
@@ -89,7 +90,8 @@ pub async fn compact_chat(
     extension_context: &str,
     images_omitted_emitted: &AtomicBool,
 ) -> Result<CompactOutcome, ChatError> {
-    let items = ctx.chat.items().await?;
+    let snapshot = ctx.chat.snapshot_for_compact().await?;
+    let items = snapshot.items.clone();
     if !is_compactable(&items) {
         return Ok(CompactOutcome::NothingToCompact);
     }
@@ -106,6 +108,7 @@ pub async fn compact_chat(
         ctx,
         cancel,
         focus,
+        snapshot,
         CompactHistory {
             items,
             before_tokens,
@@ -198,6 +201,22 @@ fn with_prompt(
     history
 }
 
+/// Notices kept after the latest real user stay in the successor tail. Leave
+/// them out of the summary so a follow-up request does not see the same body twice.
+fn summarizer_source(items: &[ConversationItem]) -> Vec<ConversationItem> {
+    let Some(index) = last_user_index(items) else {
+        return items.to_vec();
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter(|(item_index, item)| {
+            *item_index < index || !matches!(item, ConversationItem::SubagentNotice(_))
+        })
+        .map(|(_, item)| item.clone())
+        .collect()
+}
+
 fn compact_stage_items(
     stage: CompactInputStage,
     history: &[ConversationItem],
@@ -254,6 +273,7 @@ async fn compact_full_replace(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
     focus: Option<&str>,
+    snapshot: CompactSnapshot,
     history: CompactHistory,
     tools: &tools::ToolSnapshot,
     extension_context: &str,
@@ -269,7 +289,7 @@ async fn compact_full_replace(
     let context_window = ctx.sampler.context_window();
     let (quiet_events, _quiet_rx) = session_event_channel();
     let summary_filter = protocol::filter_images_for_model(
-        &prepare_compact_history(items.clone()),
+        &prepare_compact_history(summarizer_source(&items)),
         ctx.accepts_images,
     );
     let summary_omitted = summary_filter.omitted;
@@ -399,7 +419,6 @@ async fn compact_full_replace(
         });
     };
 
-    let live_items = ctx.chat.items().await?;
     let (extra_reminders, agents_paths) = compact_skeleton_reminders(ctx, &items).await;
     let new_items = match assemble_compacted_history_with(
         &items,
@@ -409,8 +428,7 @@ async fn compact_full_replace(
             extra_reminders,
         },
     ) {
-        Ok(new_items) => {
-            let mut new_items = splice_session_meta(new_items, &live_items);
+        Ok(mut new_items) => {
             protocol::apply_environment_context(
                 &mut new_items,
                 agent::render_current_environment_context(&ctx.cwd),
@@ -454,21 +472,33 @@ async fn compact_full_replace(
             &[AGENTS_MD_COMPACTION_PREFIX, RUNTIME_COMPACTION_PREFIX],
         );
     }
+    let tools_for_budget = tools.clone();
+    let extension_for_budget = extension_context.to_string();
+    let scope = ctx.provider_scope.clone();
+    let accepts_images = ctx.accepts_images;
+    let budget = CompactCommitBudget {
+        context_window,
+        estimate: Arc::new(move |merged| {
+            estimate_candidate_request_tokens(
+                merged,
+                &tools_for_budget,
+                &extension_for_budget,
+                &scope,
+                accepts_images,
+            )
+        }),
+    };
+    let committed = ctx.chat.commit_compact(snapshot, fitted, budget).await?;
     let request_tokens = estimate_candidate_request_tokens(
-        &fitted,
+        &committed,
         tools,
         extension_context,
         &ctx.provider_scope,
         ctx.accepts_images,
     );
-    ctx.chat
-        .replace_items_keeping_last_route(fitted.clone())
-        .await?;
-    let compacted_items = ctx.chat.items().await?;
-    ctx.chat.reseed_after_compaction(&compacted_items).await?;
     ctx.bridge.on_agents_md_compaction();
     ctx.bridge
-        .restore_agents_md_reminded(agents_paths_to_restore(&fitted, agents_paths));
+        .restore_agents_md_reminded(agents_paths_to_restore(&committed, agents_paths));
     ctx.emit_usage().await;
     let after_tokens = estimated_context_tokens(ctx, tools, extension_context).await?;
     Ok(CompactOutcome::Compacted {
@@ -622,6 +652,7 @@ fn agents_paths_to_restore(
     }
 }
 
+#[cfg(test)]
 fn splice_session_meta(
     compacted: Vec<ConversationItem>,
     original: &[ConversationItem],
@@ -897,6 +928,7 @@ fn is_skeleton_keepable(item: &ConversationItem) -> bool {
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
+        ConversationItem::SubagentNotice(_) => true,
         ConversationItem::User(user) if user.interjection && !item.is_environment_context() => true,
         ConversationItem::SystemReminder(reminder)
             if reminder

@@ -11,18 +11,19 @@ pub use session::{
     clamp_retained_thinking, interjection_reminder, merge_pending_transition,
     route_snapshot_from_sampler, sampler_config_from_route, session_event_channel, CompactPolicy,
     ExtensionOperationKind, ExtensionOps, ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute,
-    InjectTestPause, PendingTurnTransition, QueuedKind, QueuedPromptView, RestoredQueueItem,
-    RewindReport, RewindState, RewindTestHold, RouteSnapshot, RunningTurn, SessionCommand,
-    SessionEvent, SessionEventReceiver, SessionEventSender, SessionHandle, SessionOperation,
-    SharedSamplerEvents, SteerLease, SteerPayload, SteerResolveReason, SubmittedOperation,
-    SubmittedSkill, SubscribeError, TurnCtx, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
-    INTERJECTION_NOTE, SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
+    InjectTestPause, NoticePublishHold, PendingTurnTransition, QueuedKind, QueuedPromptView,
+    RestoredQueueItem, RewindReport, RewindState, RewindTestHold, RouteSnapshot, RunningTurn,
+    SessionCommand, SessionEvent, SessionEventReceiver, SessionEventSender, SessionHandle,
+    SessionOperation, SharedSamplerEvents, SteerLease, SteerPayload, SteerResolveReason,
+    SubagentAcceptSendHold, SubmittedOperation, SubmittedSkill, SubscribeError, TurnCtx, TurnKey,
+    TurnOutcome, TurnPreparation, TurnRequest, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
+    SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
 };
 pub use skills::{SkillDiagnostic, SkillInfo, SkillsConfig};
 pub use subagents::{
     definition_fingerprint, ChildConfigResolver, ChildSessionConfig, ChildSessionFactory,
     ConfigRef, ConfigSourceRef, CredentialRef, PersistedAgentDefinition, PersistedChildConfig,
     PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError, SpawnPause, SpawnTestGate,
-    SubagentBoot, SubagentManager, SubagentParent, SubagentRecord, SubagentStore,
+    SubagentBoot, SubagentManager, SubagentParent, SubagentRecord, SubagentStore, WaitTestHooks,
 };
 pub use tools::{SubagentError, SubagentStatus};

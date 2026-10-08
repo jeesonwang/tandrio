@@ -19,7 +19,9 @@ pub fn encode_messages_with_options(
     req: &ConversationRequest,
     max_completion_tokens: Option<u32>,
 ) -> Result<Value, ProviderStateError> {
-    let tool_ids = MessagesToolIdMap::from_items(&req.items);
+    let normalized = super::normalize_subagent_notices(&req.items)?;
+    let items = normalized.as_ref();
+    let tool_ids = MessagesToolIdMap::from_items(items);
     let mut system = String::new();
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
@@ -38,7 +40,7 @@ pub fn encode_messages_with_options(
         }
     };
 
-    for item in &req.items {
+    for item in items {
         match item {
             ConversationItem::System(s) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
@@ -105,6 +107,14 @@ pub fn encode_messages_with_options(
                 let _ = b;
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
+            ConversationItem::SubagentNotice(notice) => {
+                flush_assistant(&mut pending_assistant, &mut messages);
+                flush_tools(&mut pending_tool_results, &mut messages);
+                messages.push(json!({
+                    "role": "user",
+                    "content": super::notice::subagent_notice_fragment(notice),
+                }));
+            }
         }
     }
     flush_assistant(&mut pending_assistant, &mut messages);

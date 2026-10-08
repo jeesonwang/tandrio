@@ -1,0 +1,1431 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chat::usage::{meta_path_for, read_meta};
+use protocol::{
+    ConversationItem, ConversationResponse, RouteItem, SessionMetaItem, SubagentNoticeDraft,
+    SubagentNoticeItem, SubagentNoticeStatus, TokenUsage, UsageCompleteness,
+};
+use sampler::{scripted_handle_with_limits, SamplingEvent, ScriptedProbe, ScriptedResponse};
+use shell::{
+    AgentHost, NoticePublishHold, SessionCommand, SessionWiring, SpawnPause, SpawnTestGate,
+    SubagentAcceptSendHold, SubagentError, SubagentManager, SubagentStatus, WaitTestHooks,
+};
+use tokio::sync::{oneshot, Notify};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use tools::SubagentDelivery;
+
+use super::{
+    agent_definition, completed, has_subagent_taint, scripted_session, summary_event, wait_until,
+    ParentFixture,
+};
+
+const QUEUE_PREFIX: &str = "The parent agent queued a follow-up task:";
+const STEER_PREFIX: &str = "The parent agent sent a follow-up while you were working:";
+const CANCELLED_BODY: &str = "The turn was cancelled.";
+
+fn gated(started: Arc<Notify>, release: Arc<Notify>, text: &str) -> ScriptedResponse {
+    ScriptedResponse::Gated {
+        started,
+        release,
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(text, Vec::new()),
+        }],
+    }
+}
+
+fn completed_with_usage(text: &str, total: u64) -> ScriptedResponse {
+    let mut response = ConversationResponse::assistant(text, Vec::new());
+    response.usage = Some(TokenUsage {
+        total_tokens: Some(total),
+        completeness: UsageCompleteness::Complete,
+        ..TokenUsage::default()
+    });
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    }])
+}
+
+fn child_text(fixture: &ParentFixture) -> String {
+    let path = fixture.observed.lock().expect("observed")[0]
+        .session_path
+        .clone();
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let mut parts = Vec::new();
+    for line in raw.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(content) = value.get("content").and_then(|item| item.as_str()) {
+            parts.push(content.to_string());
+        }
+    }
+    parts.join("\n")
+}
+
+fn parent_notices(items: &[ConversationItem]) -> Vec<SubagentNoticeItem> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::SubagentNotice(notice) => Some(notice.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn wait_status(
+    manager: &SubagentManager,
+    id: &str,
+    status: SubagentStatus,
+) -> tools::SubagentSnapshot {
+    let manager = manager.clone();
+    let id = id.to_string();
+    timeout(Duration::from_secs(3), async move {
+        loop {
+            if let Ok(snap) = manager.lookup(&id) {
+                if snap.status == status {
+                    return snap;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("status")
+}
+
+async fn notice_rows(manager: &SubagentManager) -> tools::SubagentWaitResult {
+    let manager = manager.clone();
+    timeout(Duration::from_secs(3), async move {
+        loop {
+            let result = manager
+                .wait(0, &CancellationToken::new())
+                .await
+                .expect("claim");
+            if !result.updated.is_empty() {
+                return result;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wait")
+}
+
+fn draft(agent: &str, submission: &str, message: &str) -> SubagentNoticeDraft {
+    SubagentNoticeDraft {
+        agent_id: agent.into(),
+        status: SubagentNoticeStatus::Completed,
+        submission_id: submission.into(),
+        message: message.into(),
+        result_truncated: false,
+    }
+}
+
+async fn append_notice(
+    handle: &shell::SessionHandle,
+    notice: SubagentNoticeDraft,
+) -> Result<protocol::SubagentNoticeReceipt, String> {
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::AppendSubagentNotice {
+        notice,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(3), rx)
+        .await
+        .expect("notice reply")
+        .expect("actor")
+}
+
+fn accept_hold() -> (
+    SubagentAcceptSendHold,
+    Arc<Notify>,
+    Arc<Notify>,
+    Arc<Notify>,
+) {
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let sent = Arc::new(Notify::new());
+    (
+        SubagentAcceptSendHold {
+            reached: Arc::clone(&reached),
+            release: Arc::clone(&release),
+            sent: Arc::clone(&sent),
+        },
+        reached,
+        release,
+        sent,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_followup_and_wait() {
+    let running_started = Arc::new(Notify::new());
+    let running_release = Arc::new(Notify::new());
+    let queued_started = Arc::new(Notify::new());
+    let queued_release = Arc::new(Notify::new());
+    let fixture = ParentFixture::boot_with(
+        2,
+        vec![
+            completed_with_usage("first-answer", 424_242),
+            gated(
+                Arc::clone(&running_started),
+                Arc::clone(&running_release),
+                "running-visible",
+            ),
+            completed("after-steer-answer"),
+            gated(
+                Arc::clone(&queued_started),
+                Arc::clone(&queued_release),
+                "queued-answer",
+            ),
+            completed("idle-queue-answer"),
+            completed("idle-steer-answer"),
+        ],
+    )
+    .await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("initial".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    let done = wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let submission_1 = done.submission_id.clone().expect("s1");
+    assert_eq!(submission_1, spawned.submission_id);
+    assert!(done.resident && done.reloadable);
+    let first_notice = parent_notices(&fixture.handle.items().await.unwrap());
+    assert_eq!(first_notice.len(), 1);
+    assert_eq!(first_notice[0].submission_id, submission_1);
+    assert_eq!(first_notice[0].message, "first-answer");
+    assert_eq!(first_notice[0].status, SubagentNoticeStatus::Completed);
+    let parent_meta = read_meta(&meta_path_for(&fixture.handle.session_path()))
+        .expect("parent meta")
+        .expect("parent usage");
+    assert_ne!(parent_meta.usage.authoritative_total, Some(424_242));
+    let child_meta = read_meta(&meta_path_for(
+        &fixture.observed.lock().unwrap()[0].session_path,
+    ))
+    .expect("child meta")
+    .expect("child usage");
+    assert_eq!(child_meta.usage.authoritative_total, Some(424_242));
+
+    let blank = manager
+        .send_message(
+            &spawned.agent_id,
+            "   ".into(),
+            SubagentDelivery::Steer,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("blank");
+    assert!(matches!(blank, SubagentError::InvalidArguments(_)));
+    let missing = manager
+        .send_message(
+            "missing-agent",
+            "hello".into(),
+            SubagentDelivery::Steer,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("missing");
+    assert_eq!(missing, SubagentError::NotFound);
+
+    let submission_2 = manager
+        .send_message(
+            &spawned.agent_id,
+            "while-running".into(),
+            SubagentDelivery::Steer,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("idle steer");
+    assert_ne!(submission_2, submission_1);
+    timeout(Duration::from_secs(3), running_started.notified())
+        .await
+        .expect("running segment started");
+    let running = manager.lookup(&spawned.agent_id).unwrap();
+    assert_eq!(running.status, SubagentStatus::Running);
+    assert_eq!(
+        running.submission_id.as_deref(),
+        Some(submission_2.as_str())
+    );
+
+    let submission_3 = manager
+        .send_message(
+            &spawned.agent_id,
+            "queued-body".into(),
+            SubagentDelivery::Queue,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("queue");
+    assert_ne!(submission_3, submission_2);
+    {
+        let mut queued_pending = std::pin::pin!(queued_started.notified());
+        assert!(matches!(
+            super::poll_once(queued_pending.as_mut()),
+            std::task::Poll::Pending
+        ));
+    }
+    let merged = manager
+        .send_message(
+            &spawned.agent_id,
+            "merged-steer".into(),
+            SubagentDelivery::Steer,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("merged steer");
+    assert_eq!(merged, submission_2);
+    let still = manager.lookup(&spawned.agent_id).unwrap();
+    assert_eq!(still.status, SubagentStatus::Running);
+    assert_eq!(still.submission_id.as_deref(), Some(submission_2.as_str()));
+    assert_eq!(
+        parent_notices(&fixture.handle.items().await.unwrap())
+            .iter()
+            .filter(|notice| notice.submission_id == submission_2)
+            .count(),
+        0
+    );
+
+    running_release.notify_waiters();
+    timeout(Duration::from_secs(3), queued_started.notified())
+        .await
+        .expect("queued segment");
+    let next = manager.lookup(&spawned.agent_id).unwrap();
+    assert_eq!(next.status, SubagentStatus::Running);
+    assert_eq!(next.submission_id.as_deref(), Some(submission_3.as_str()));
+    let notices = parent_notices(&fixture.handle.items().await.unwrap());
+    let segment_2: Vec<_> = notices
+        .iter()
+        .filter(|notice| notice.submission_id == submission_2)
+        .collect();
+    assert_eq!(segment_2.len(), 1);
+    assert_eq!(segment_2[0].status, SubagentNoticeStatus::Completed);
+    assert_eq!(segment_2[0].message, "after-steer-answer");
+    let transcript = child_text(&fixture);
+    assert!(transcript.contains(QUEUE_PREFIX), "{transcript}");
+    assert!(transcript.contains("queued-body"), "{transcript}");
+    assert!(transcript.contains(STEER_PREFIX), "{transcript}");
+    assert!(transcript.contains("merged-steer"), "{transcript}");
+    assert!(next.resident && next.reloadable);
+
+    queued_release.notify_waiters();
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let idle_queue = manager
+        .send_message(
+            &spawned.agent_id,
+            "idle-queue".into(),
+            SubagentDelivery::Queue,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("idle queue");
+    assert_ne!(idle_queue, submission_3);
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let idle_steer = manager
+        .send_message(
+            &spawned.agent_id,
+            "idle-steer".into(),
+            SubagentDelivery::Steer,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("idle steer");
+    assert_ne!(idle_steer, idle_queue);
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let transcript = child_text(&fixture);
+    assert!(transcript.contains(&format!("{QUEUE_PREFIX}\n\nidle-queue")));
+    assert!(transcript.contains("idle-steer"));
+    assert!(!transcript.contains(&format!("{QUEUE_PREFIX}\n\nidle-steer")));
+    let listed = manager.list().await.unwrap();
+    assert_eq!(listed.agents.len(), 1);
+    assert!(listed.agents[0].resident);
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_followup_cancel_before_accept() {
+    let fixture = ParentFixture::boot_with_turns(2).await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("resident".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let (hold, reached, release, _sent) = accept_hold();
+    manager.set_resident_accept_send_hold(&spawned.agent_id, Some(hold));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let agent_id = spawned.agent_id.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .send_message(
+                &agent_id,
+                "do-not-accept".into(),
+                SubagentDelivery::Steer,
+                &task_cancel,
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), reached.notified())
+        .await
+        .expect("held before accept");
+    assert!(has_subagent_taint(
+        &fixture.handle.open_checkpoint_taints().unwrap_or_default()
+    ));
+    assert!(!child_text(&fixture).contains("do-not-accept"));
+    cancel.cancel();
+    let error = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("cancel join")
+        .unwrap();
+    assert_eq!(error, Err(SubagentError::Cancelled));
+    release.notify_waiters();
+    tokio::task::yield_now().await;
+    assert!(!child_text(&fixture).contains("do-not-accept"));
+    assert!(has_subagent_taint(
+        &fixture.handle.open_checkpoint_taints().unwrap_or_default()
+    ));
+
+    let persisted = fixture.finish_turn().await;
+    assert!(has_subagent_taint(&persisted));
+    fixture.open_checkpoint().await;
+    let (hold, reached, release, _sent) = accept_hold();
+    manager.set_resident_accept_send_hold(&spawned.agent_id, Some(hold));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let agent_id = spawned.agent_id.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .send_message(
+                &agent_id,
+                "fresh-checkpoint".into(),
+                SubagentDelivery::Queue,
+                &task_cancel,
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), reached.notified())
+        .await
+        .expect("fresh hold");
+    assert!(has_subagent_taint(
+        &fixture.handle.open_checkpoint_taints().unwrap_or_default()
+    ));
+    cancel.cancel();
+    let error = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("fresh cancel")
+        .unwrap();
+    assert_eq!(error, Err(SubagentError::Cancelled));
+    release.notify_waiters();
+    assert_eq!(
+        false,
+        has_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default())
+    );
+    assert!(!child_text(&fixture).contains("fresh-checkpoint"));
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_followup_generation_rollback_lets_spawn_commit() {
+    let fixture = ParentFixture::boot_with_turns(2).await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("first".into(), &CancellationToken::new())
+        .await
+        .expect("first");
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    fixture.finish_turn().await;
+    fixture.open_checkpoint().await;
+    let pause = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    manager.set_spawn_test_gate(Some(pause.clone()));
+    let manager_b = manager.clone();
+    let task_b = tokio::spawn(async move {
+        manager_b
+            .spawn("second".into(), &CancellationToken::new())
+            .await
+    });
+    timeout(Duration::from_secs(3), pause.entered.notified())
+        .await
+        .expect("spawn b parked");
+    let (hold, reached, release, _sent) = accept_hold();
+    manager.set_resident_accept_send_hold(&spawned.agent_id, Some(hold));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let agent_id = spawned.agent_id.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .send_message(
+                &agent_id,
+                "bumps-generation".into(),
+                SubagentDelivery::Steer,
+                &task_cancel,
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), reached.notified())
+        .await
+        .expect("follow-up held");
+    cancel.cancel();
+    assert_eq!(
+        timeout(Duration::from_secs(3), task)
+            .await
+            .expect("join")
+            .unwrap(),
+        Err(SubagentError::Cancelled)
+    );
+    release.notify_waiters();
+    pause.release.notify_waiters();
+    let second = timeout(Duration::from_secs(3), task_b)
+        .await
+        .expect("spawn b")
+        .unwrap()
+        .expect("generation rolled back");
+    assert_ne!(second.agent_id, spawned.agent_id);
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_followup_cancel_after_accept_keeps_running() {
+    let fixture = ParentFixture::boot_with_turns(1).await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("resident".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let observe = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    manager.set_spawn_test_gate(Some(observe.clone()));
+    let (hold, reached, release, sent) = accept_hold();
+    manager.set_resident_accept_send_hold(&spawned.agent_id, Some(hold));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let agent_id = spawned.agent_id.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .send_message(
+                &agent_id,
+                "accepted-text".into(),
+                SubagentDelivery::Steer,
+                &task_cancel,
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), observe.entered.notified())
+        .await
+        .expect("before observe");
+    timeout(Duration::from_secs(3), reached.notified())
+        .await
+        .expect("accept hold");
+    release.notify_waiters();
+    timeout(Duration::from_secs(3), sent.notified())
+        .await
+        .expect("accept sent");
+    cancel.cancel();
+    observe.release.notify_waiters();
+    assert_eq!(
+        timeout(Duration::from_secs(3), task)
+            .await
+            .expect("join")
+            .unwrap(),
+        Err(SubagentError::Cancelled)
+    );
+    wait_until(|| child_text(&fixture).contains("accepted-text")).await;
+    assert!(has_subagent_taint(
+        &fixture.handle.open_checkpoint_taints().unwrap_or_default()
+    ));
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_followup_interrupt_keeps_running_when_input_remains() {
+    let running_started = Arc::new(Notify::new());
+    let running_release = Arc::new(Notify::new());
+    let queued_started = Arc::new(Notify::new());
+    let queued_release = Arc::new(Notify::new());
+    let fixture = ParentFixture::boot_with(
+        1,
+        vec![
+            gated(
+                Arc::clone(&running_started),
+                running_release,
+                "should-cancel",
+            ),
+            gated(
+                Arc::clone(&queued_started),
+                queued_release,
+                "queued-continues",
+            ),
+        ],
+    )
+    .await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("interrupt-me".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    timeout(Duration::from_secs(3), running_started.notified())
+        .await
+        .expect("child running");
+    let queued = manager
+        .send_message(
+            &spawned.agent_id,
+            "keep-going".into(),
+            SubagentDelivery::Queue,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("queue");
+    let interrupted = manager
+        .interrupt(&spawned.agent_id)
+        .await
+        .expect("interrupt");
+    assert_eq!(interrupted.previous_status, SubagentStatus::Running);
+    assert_eq!(interrupted.status, SubagentStatus::Running);
+    assert_ne!(interrupted.status, SubagentStatus::Interrupted);
+    let snap = manager.lookup(&spawned.agent_id).unwrap();
+    assert!(snap.resident && snap.reloadable);
+    assert_eq!(snap.status, SubagentStatus::Running);
+    timeout(Duration::from_secs(3), queued_started.notified())
+        .await
+        .expect("queued continued");
+    let notices = parent_notices(&fixture.handle.items().await.unwrap());
+    assert!(notices.iter().any(|notice| {
+        notice.submission_id == spawned.submission_id
+            && notice.status == SubagentNoticeStatus::Cancelled
+            && notice.message == CANCELLED_BODY
+    }));
+    let waited = notice_rows(&manager).await;
+    assert!(waited
+        .updated
+        .iter()
+        .any(|row| { row.agent_id == spawned.agent_id && row.status == SubagentStatus::Running }));
+    assert_eq!(
+        manager
+            .lookup(&spawned.agent_id)
+            .unwrap()
+            .submission_id
+            .as_deref(),
+        Some(queued.as_str())
+    );
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_followup_interrupt_idle_cancelled_is_idempotent() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let fixture =
+        ParentFixture::boot_with(1, vec![gated(started.clone(), release, "cancel-me")]).await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("alone".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("running");
+    let first = manager
+        .interrupt(&spawned.agent_id)
+        .await
+        .expect("interrupt");
+    assert_eq!(first.previous_status, SubagentStatus::Running);
+    assert_eq!(first.status, SubagentStatus::Cancelled);
+    let snap = wait_status(&manager, &spawned.agent_id, SubagentStatus::Cancelled).await;
+    assert!(snap.resident && snap.reloadable);
+    assert_ne!(snap.status, SubagentStatus::Interrupted);
+    let second = timeout(Duration::from_secs(1), manager.interrupt(&spawned.agent_id))
+        .await
+        .expect("second interrupt")
+        .expect("idempotent");
+    assert_eq!(second.previous_status, SubagentStatus::Cancelled);
+    assert_eq!(second.status, SubagentStatus::Cancelled);
+    let resumed = manager
+        .send_message(
+            &spawned.agent_id,
+            "after-cancel".into(),
+            SubagentDelivery::Steer,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("resume");
+    assert_ne!(resumed, spawned.submission_id);
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_wait_reports_ids_without_bodies() {
+    let fixture = ParentFixture::boot().await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let timeout_fire = Arc::new(Notify::new());
+    manager.set_wait_test_hooks(Some(WaitTestHooks {
+        timeout_fire: Some(Arc::clone(&timeout_fire)),
+        ..WaitTestHooks::default()
+    }));
+    let spawned = manager
+        .spawn("waiter".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let backlog = timeout(
+        Duration::from_secs(1),
+        manager.wait(10_000, &CancellationToken::new()),
+    )
+    .await
+    .expect("backlog did not wait")
+    .expect("wait");
+    assert!(!backlog.timed_out && !backlog.interrupted && !backlog.truncated);
+    assert_eq!(backlog.updated.len(), 1);
+    assert_eq!(backlog.updated[0].agent_id, spawned.agent_id);
+    assert_eq!(backlog.updated[0].status, SubagentStatus::Completed);
+    let encoded = serde_json::to_string(&backlog).unwrap();
+    assert!(!encoded.contains("child-ok"));
+    let _ = timeout_fire;
+
+    for index in 0..65 {
+        append_notice(
+            &fixture.handle,
+            draft(
+                &spawned.agent_id,
+                &format!("extra-{index}"),
+                "body-should-not-leak",
+            ),
+        )
+        .await
+        .expect("append");
+    }
+    let truncated = manager
+        .wait(0, &CancellationToken::new())
+        .await
+        .expect("truncated");
+    assert!(truncated.truncated);
+    assert_eq!(truncated.updated.len(), 64);
+    assert!(!truncated.timed_out);
+    assert!(!serde_json::to_string(&truncated)
+        .unwrap()
+        .contains("body-should-not-leak"));
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_wait_consumes_existing_notice() {
+    let fixture = ParentFixture::boot_with_turns(2).await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("consumer".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let first = manager.wait(0, &CancellationToken::new()).await.unwrap();
+    assert_eq!(first.updated.len(), 1);
+    let second = manager.wait(0, &CancellationToken::new()).await.unwrap();
+    assert!(second.updated.is_empty());
+    assert!(!second.timed_out);
+
+    let after = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    manager.set_wait_test_hooks(Some(WaitTestHooks {
+        after_subscribe_before_recheck: Some(after.clone()),
+        timeout_fire: Some(Arc::new(Notify::new())),
+        ..WaitTestHooks::default()
+    }));
+    let task_manager = manager.clone();
+    let task =
+        tokio::spawn(async move { task_manager.wait(10_000, &CancellationToken::new()).await });
+    timeout(Duration::from_secs(3), after.entered.notified())
+        .await
+        .expect("subscribed");
+    append_notice(
+        &fixture.handle,
+        draft(&spawned.agent_id, "during-subscribe", "hidden"),
+    )
+    .await
+    .unwrap();
+    after.release.notify_waiters();
+    let caught = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("join")
+        .unwrap()
+        .unwrap();
+    assert!(caught
+        .updated
+        .iter()
+        .any(|row| row.agent_id == spawned.agent_id));
+    assert!(!caught.timed_out);
+
+    let on_timeout = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    let timeout_fire = Arc::new(Notify::new());
+    manager.set_wait_test_hooks(Some(WaitTestHooks {
+        timeout_fire: Some(Arc::clone(&timeout_fire)),
+        on_timeout_before_recheck: Some(on_timeout.clone()),
+        ..WaitTestHooks::default()
+    }));
+    let task_manager = manager.clone();
+    let task =
+        tokio::spawn(async move { task_manager.wait(10_000, &CancellationToken::new()).await });
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if manager.live_supervisors() == manager.live_supervisors() {
+                tokio::task::yield_now().await;
+                if on_timeout
+                    .entered_count
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    > 0
+                {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .ok();
+    timeout_fire.notify_waiters();
+    timeout(Duration::from_secs(3), on_timeout.entered.notified())
+        .await
+        .expect("timeout gate");
+    append_notice(
+        &fixture.handle,
+        draft(&spawned.agent_id, "beats-timeout", "hidden"),
+    )
+    .await
+    .unwrap();
+    on_timeout.release.notify_waiters();
+    let beat = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("join")
+        .unwrap()
+        .unwrap();
+    assert!(!beat.timed_out, "{beat:?}");
+    assert!(beat
+        .updated
+        .iter()
+        .any(|row| row.agent_id == spawned.agent_id));
+
+    manager.set_wait_test_hooks(Some(WaitTestHooks {
+        timeout_fire: Some(Arc::new(Notify::new())),
+        ..WaitTestHooks::default()
+    }));
+    let task_manager = manager.clone();
+    let waiting =
+        tokio::spawn(async move { task_manager.wait(10_000, &CancellationToken::new()).await });
+    tokio::task::yield_now().await;
+    let (tx, rx) = oneshot::channel();
+    fixture.handle.send(SessionCommand::Prompt {
+        prompt_id: "parent-interrupt".into(),
+        text: "still injectable".into(),
+        image_spans: Vec::new(),
+        route: shell::FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    let interrupted = timeout(Duration::from_secs(3), waiting)
+        .await
+        .expect("interrupted wait")
+        .unwrap()
+        .unwrap();
+    assert!(interrupted.interrupted, "{interrupted:?}");
+    assert!(interrupted.updated.is_empty());
+    fixture.release_turn.notify_waiters();
+    timeout(Duration::from_secs(3), fixture.turn_started.notified())
+        .await
+        .expect("queued parent turn");
+    fixture.release_turn.notify_waiters();
+    let outcome = timeout(Duration::from_secs(3), rx)
+        .await
+        .expect("parent prompt")
+        .unwrap();
+    assert!(
+        matches!(outcome, shell::TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+
+    let immediate = manager.wait(0, &CancellationToken::new()).await.unwrap();
+    assert!(!immediate.interrupted);
+    assert!(!immediate.timed_out);
+
+    let before = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    manager.set_wait_test_hooks(Some(WaitTestHooks {
+        before_claim: Some(before.clone()),
+        timeout_fire: Some(Arc::new(Notify::new())),
+        ..WaitTestHooks::default()
+    }));
+    append_notice(
+        &fixture.handle,
+        draft(&spawned.agent_id, "unclaimed", "hidden"),
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let task = tokio::spawn(async move { task_manager.wait(10_000, &task_cancel).await });
+    timeout(Duration::from_secs(3), before.entered.notified())
+        .await
+        .expect("before claim");
+    cancel.cancel();
+    before.release.notify_waiters();
+    let error = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("join")
+        .unwrap();
+    assert_eq!(error, Err(SubagentError::Cancelled));
+    manager.set_wait_test_hooks(None);
+    let still = manager.wait(0, &CancellationToken::new()).await.unwrap();
+    assert_eq!(still.updated.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_wait_concurrent_consumption() {
+    let fixture = ParentFixture::boot().await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("shared".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let before = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    let timeout_fire = Arc::new(Notify::new());
+    manager.set_wait_test_hooks(Some(WaitTestHooks {
+        before_claim: Some(before.clone()),
+        timeout_fire: Some(Arc::clone(&timeout_fire)),
+        ..WaitTestHooks::default()
+    }));
+    let left_slot = Arc::new(std::sync::Mutex::new(None));
+    let right_slot = Arc::new(std::sync::Mutex::new(None));
+    let left_manager = manager.clone();
+    let right_manager = manager.clone();
+    let left_out = Arc::clone(&left_slot);
+    let right_out = Arc::clone(&right_slot);
+    tokio::spawn(async move {
+        let result = left_manager.wait(10_000, &CancellationToken::new()).await;
+        *left_out.lock().expect("left") = Some(result);
+    });
+    tokio::spawn(async move {
+        let result = right_manager.wait(10_000, &CancellationToken::new()).await;
+        *right_out.lock().expect("right") = Some(result);
+    });
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if before
+                .entered_count
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 2
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both waiters");
+    before.release.notify_waiters();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let done = left_slot.lock().expect("left").is_some() as usize
+                + right_slot.lock().expect("right").is_some() as usize;
+            if done == 1 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("one claim");
+    timeout_fire.notify_one();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if left_slot.lock().expect("left").is_some()
+                && right_slot.lock().expect("right").is_some()
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("loser");
+    let left = left_slot.lock().expect("left").take().unwrap().unwrap();
+    let right = right_slot.lock().expect("right").take().unwrap().unwrap();
+    let claimed = usize::from(!left.updated.is_empty()) + usize::from(!right.updated.is_empty());
+    assert_eq!(claimed, 1);
+    let loser = if left.updated.is_empty() {
+        &left
+    } else {
+        &right
+    };
+    assert!(loser.timed_out && loser.updated.is_empty(), "{loser:?}");
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_notice_persists_without_parent_turn() {
+    let long = format!("{}你", "a".repeat(8191));
+    assert!(long.len() > 8192);
+    let fixture = ParentFixture::boot_with(1, vec![completed(&long)]).await;
+    fixture.open_checkpoint().await;
+    let users_before = fixture
+        .handle
+        .items()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|item| matches!(item, ConversationItem::User(_)))
+        .count();
+    let assistants_before = fixture
+        .handle
+        .items()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|item| matches!(item, ConversationItem::Assistant(_)))
+        .count();
+    let manager = fixture.manager();
+    let persisted = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    manager.set_notice_publish_hold(Some(NoticePublishHold {
+        persisted: Arc::clone(&persisted),
+        release: Arc::clone(&release),
+    }));
+    let spawned = manager
+        .spawn("long-child".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    timeout(Duration::from_secs(3), persisted.notified())
+        .await
+        .expect("persisted before wake");
+    let early = manager.wait(0, &CancellationToken::new()).await.unwrap();
+    assert!(early.updated.is_empty(), "{early:?}");
+    release.notify_waiters();
+    let woke = notice_rows(&manager).await;
+    assert_eq!(woke.updated.len(), 1);
+    assert_eq!(woke.updated[0].agent_id, spawned.agent_id);
+    let items = fixture.handle.items().await.unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::User(_)))
+            .count(),
+        users_before
+    );
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::Assistant(_)))
+            .count(),
+        assistants_before
+    );
+    let notices = parent_notices(&items);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].result_truncated);
+    assert!(notices[0].message.len() <= 8192);
+    assert!(notices[0]
+        .message
+        .is_char_boundary(notices[0].message.len()));
+    assert!(!notices[0].message.contains('你'));
+    assert!(child_text(&fixture).contains(&long));
+    let again = append_notice(
+        &fixture.handle,
+        draft(&spawned.agent_id, &spawned.submission_id, "duplicate"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.notice_seq, notices[0].notice_seq);
+    assert_eq!(
+        parent_notices(&fixture.handle.items().await.unwrap()).len(),
+        1
+    );
+    assert!(manager.lookup(&spawned.agent_id).unwrap().resident);
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_notice_preserves_queued_results() {
+    let running_started = Arc::new(Notify::new());
+    let running_release = Arc::new(Notify::new());
+    let queued_started = Arc::new(Notify::new());
+    let queued_release = Arc::new(Notify::new());
+    let fixture = ParentFixture::boot_with(
+        1,
+        vec![
+            gated(
+                running_started.clone(),
+                Arc::clone(&running_release),
+                "answer-a",
+            ),
+            gated(
+                queued_started.clone(),
+                Arc::clone(&queued_release),
+                "answer-b",
+            ),
+        ],
+    )
+    .await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("pair".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    timeout(Duration::from_secs(3), running_started.notified())
+        .await
+        .expect("a running");
+    let queued_id = manager
+        .send_message(
+            &spawned.agent_id,
+            "task-b".into(),
+            SubagentDelivery::Queue,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("queue b");
+    running_release.notify_waiters();
+    timeout(Duration::from_secs(3), queued_started.notified())
+        .await
+        .expect("b running");
+    let notices = parent_notices(&fixture.handle.items().await.unwrap());
+    assert!(notices.iter().any(|notice| {
+        notice.submission_id == spawned.submission_id
+            && notice.status == SubagentNoticeStatus::Completed
+            && notice.message == "answer-a"
+    }));
+    let waited = notice_rows(&manager).await;
+    assert!(waited
+        .updated
+        .iter()
+        .any(|row| { row.agent_id == spawned.agent_id && row.status == SubagentStatus::Running }));
+    assert_eq!(
+        manager
+            .lookup(&spawned.agent_id)
+            .unwrap()
+            .submission_id
+            .as_deref(),
+        Some(queued_id.as_str())
+    );
+    queued_release.notify_waiters();
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let retry = append_notice(
+        &fixture.handle,
+        draft(&spawned.agent_id, &spawned.submission_id, "retry"),
+    )
+    .await
+    .unwrap();
+    let notices = parent_notices(&fixture.handle.items().await.unwrap());
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|notice| notice.submission_id == spawned.submission_id)
+            .count(),
+        1
+    );
+    assert_eq!(
+        retry.notice_seq,
+        notices
+            .iter()
+            .find(|notice| notice.submission_id == spawned.submission_id)
+            .unwrap()
+            .notice_seq
+    );
+    assert!(manager.lookup(&spawned.agent_id).unwrap().resident);
+    fixture.release_turn.notify_waiters();
+}
+
+async fn compact_session(
+    dir: &std::path::Path,
+    name: &str,
+    scripts: Vec<ScriptedResponse>,
+    window: u64,
+) -> (shell::SessionHandle, ScriptedProbe) {
+    let cwd = dir.to_path_buf();
+    let chat = chat::ChatStateHandle::spawn(cwd.join(name), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle_with_limits(scripts, window, 1_024);
+    let wiring = SessionWiring::new(protocol::ProviderScope::new(
+        protocol::ApiBackend::ChatCompletions,
+        "test",
+        "startup-model",
+    ));
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        agent_definition(agent::PermissionMode::Default),
+        sampler,
+        chat,
+        Arc::new(tools::AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    (handle, probe)
+}
+
+async fn seed_compact_history(handle: &shell::SessionHandle) {
+    handle
+        .push_item(ConversationItem::user("early-user"))
+        .await
+        .unwrap();
+    handle
+        .push_item(ConversationItem::assistant("old-answer", Vec::new()))
+        .await
+        .unwrap();
+    handle
+        .push_item(ConversationItem::user("tail-user"))
+        .await
+        .unwrap();
+    handle
+        .push_item(ConversationItem::SessionMeta(SessionMetaItem {
+            title: Some("kept-title".into()),
+            manual: true,
+        }))
+        .await
+        .unwrap();
+    handle
+        .push_item(ConversationItem::Route(RouteItem {
+            provider: "kept-provider".into(),
+            model: "kept-model".into(),
+            thinking: None,
+        }))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_notice_survives_compact() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, probe) = scripted_session(
+        dir.path(),
+        "compact.jsonl",
+        vec![
+            ScriptedResponse::Events(vec![summary_event()]),
+            completed("next-parent"),
+        ],
+        None,
+    )
+    .await;
+    seed_compact_history(&handle).await;
+    let early = append_notice(&handle, draft("agent-1", "sub-early", "early-notice-body"))
+        .await
+        .unwrap();
+    handle
+        .push_item(ConversationItem::user("later-user"))
+        .await
+        .unwrap();
+    append_notice(&handle, draft("agent-1", "sub-tail", "tail-notice-body"))
+        .await
+        .unwrap();
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    assert!(timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("compact")
+        .unwrap()
+        .unwrap());
+    let items = handle.items().await.unwrap();
+    let notices = parent_notices(&items);
+    assert!(!notices
+        .iter()
+        .any(|notice| notice.message == "early-notice-body"));
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|notice| notice.message == "tail-notice-body")
+            .count(),
+        1
+    );
+    let captured = format!("{:?}", probe.captured_requests());
+    assert_eq!(captured.matches("early-notice-body").count(), 1);
+    assert!(items.iter().any(|item| matches!(item, ConversationItem::SessionMeta(meta) if meta.title.as_deref() == Some("kept-title"))));
+    assert!(items.iter().any(
+        |item| matches!(item, ConversationItem::Route(route) if route.provider == "kept-provider")
+    ));
+    let replay = append_notice(&handle, draft("agent-1", "sub-early", "ignored"))
+        .await
+        .unwrap();
+    assert_eq!(replay.notice_seq, early.notice_seq);
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "after-compact".into(),
+        text: "continue".into(),
+        image_spans: Vec::new(),
+        route: shell::FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(3), rx)
+        .await
+        .expect("next")
+        .unwrap();
+    let next = format!("{:?}", probe.captured_requests());
+    assert_eq!(next.matches("tail-notice-body").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_notice_survives_compact_race() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (handle, probe) = compact_session(
+        dir.path(),
+        "race.jsonl",
+        vec![ScriptedResponse::Gated {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            events: vec![summary_event()],
+        }],
+        256_000,
+    )
+    .await;
+    seed_compact_history(&handle).await;
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("summarizer");
+    let kept = append_notice(&handle, draft("agent-1", "during", "during-notice"))
+        .await
+        .unwrap();
+    release.notify_waiters();
+    assert!(timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("compact")
+        .unwrap()
+        .unwrap());
+    let items = handle.items().await.unwrap();
+    assert_eq!(
+        parent_notices(&items)
+            .iter()
+            .filter(|notice| notice.notice_seq == kept.notice_seq)
+            .count(),
+        1
+    );
+    let _ = probe;
+
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (handle, _) = compact_session(
+        dir.path(),
+        "mutate.jsonl",
+        vec![ScriptedResponse::Gated {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            events: vec![summary_event()],
+        }],
+        256_000,
+    )
+    .await;
+    seed_compact_history(&handle).await;
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("summarizer");
+    let kept = append_notice(&handle, draft("agent-1", "race", "race-notice"))
+        .await
+        .unwrap();
+    handle
+        .push_item(ConversationItem::user("race-user"))
+        .await
+        .unwrap();
+    release.notify_waiters();
+    let error = timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("compact")
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_ascii_lowercase().contains("concurrent"), "{error}");
+    assert!(parent_notices(&handle.items().await.unwrap())
+        .iter()
+        .any(|notice| notice.notice_seq == kept.notice_seq));
+
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (handle, _) = compact_session(
+        dir.path(),
+        "size.jsonl",
+        vec![ScriptedResponse::Gated {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            events: vec![summary_event()],
+        }],
+        4_000,
+    )
+    .await;
+    seed_compact_history(&handle).await;
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("summarizer");
+    let huge = "h".repeat(8 * 1024);
+    let kept = append_notice(&handle, draft("agent-1", "huge", &huge))
+        .await
+        .unwrap();
+    release.notify_waiters();
+    let error = timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("compact")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error.to_ascii_lowercase().contains("size")
+            || error.to_ascii_lowercase().contains("exceed"),
+        "{error}"
+    );
+    assert!(parent_notices(&handle.items().await.unwrap())
+        .iter()
+        .any(|notice| notice.notice_seq == kept.notice_seq));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, _) = compact_session(
+        dir.path(),
+        "fault.jsonl",
+        vec![ScriptedResponse::Events(vec![summary_event()])],
+        256_000,
+    )
+    .await;
+    seed_compact_history(&handle).await;
+    let kept = append_notice(&handle, draft("agent-1", "fault", "fault-notice"))
+        .await
+        .unwrap();
+    chat::persist_fault::fail_atomic_replace_for(handle.session_path());
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    assert!(timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("compact")
+        .unwrap()
+        .is_err());
+    assert!(parent_notices(&handle.items().await.unwrap())
+        .iter()
+        .any(|notice| notice.notice_seq == kept.notice_seq));
+    let _ = PathBuf::new();
+}

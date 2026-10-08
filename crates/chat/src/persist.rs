@@ -401,7 +401,8 @@ pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> us
                     ConversationItem::Reasoning(_)
                     | ConversationItem::BackendToolCall(_)
                     | ConversationItem::SessionMeta(_)
-                    | ConversationItem::Route(_),
+                    | ConversationItem::Route(_)
+                    | ConversationItem::SubagentNotice(_),
                 ) => {
                     insert_at += 1;
                 }

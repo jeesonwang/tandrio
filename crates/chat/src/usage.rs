@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use protocol::{ConversationItem, TokenUsage, UsageCompleteness};
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +14,9 @@ pub struct TokenLedger {
     pub usage_anchor_item_count: u64,
     #[serde(default)]
     pub extension_generation: u64,
+    /// Highest notice seq already covered by authoritative usage.
+    #[serde(default)]
+    pub authoritative_notice_seq: u64,
 }
 
 impl TokenLedger {
@@ -71,6 +76,7 @@ impl TokenLedger {
             last_usage_completeness: UsageCompleteness::Missing,
             usage_anchor_item_count: items.len() as u64,
             extension_generation: 0,
+            authoritative_notice_seq: 0,
         }
     }
 
@@ -88,7 +94,22 @@ impl TokenLedger {
             self.clear_authoritative();
             return;
         }
-        self.estimated_since_model = estimate_delta_items(tail);
+        let mut extra = 0u64;
+        for item in items {
+            let ConversationItem::SubagentNotice(notice) = item else {
+                continue;
+            };
+            if notice.notice_seq > self.authoritative_notice_seq {
+                extra = extra.saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
+            }
+        }
+        for item in tail {
+            if matches!(item, ConversationItem::SubagentNotice(_)) {
+                continue;
+            }
+            extra = extra.saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
+        }
+        self.estimated_since_model = extra;
     }
 
     fn clear_authoritative(&mut self) {
@@ -96,6 +117,7 @@ impl TokenLedger {
         self.estimated_since_model = 0;
         self.last_usage_completeness = UsageCompleteness::Missing;
         self.usage_anchor_item_count = 0;
+        self.authoritative_notice_seq = 0;
     }
 }
 
@@ -154,16 +176,10 @@ pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
                 bytes += i.raw.byte_len();
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
+            ConversationItem::SubagentNotice(notice) => bytes += notice.message.len(),
         }
     }
     bytes.div_ceil(4) as u64
-}
-
-pub(crate) fn estimate_delta_items(items: &[ConversationItem]) -> u64 {
-    items
-        .iter()
-        .map(|item| estimate_items_tokens(std::slice::from_ref(item)))
-        .fold(0u64, u64::saturating_add)
 }
 
 pub(crate) fn is_provider_output_item(item: &ConversationItem) -> bool {
@@ -184,6 +200,12 @@ pub struct SessionMeta {
     pub jsonl_item_count: u64,
     #[serde(default)]
     pub usage: TokenLedger,
+    #[serde(default)]
+    pub history_epoch: u64,
+    #[serde(default)]
+    pub notice_seq_high_water: u64,
+    #[serde(default)]
+    pub notice_receipts: BTreeMap<String, u64>,
 }
 
 impl SessionMeta {
@@ -193,8 +215,59 @@ impl SessionMeta {
             next_prompt_index,
             jsonl_item_count,
             usage,
+            history_epoch: 0,
+            notice_seq_high_water: 0,
+            notice_receipts: BTreeMap::new(),
         }
     }
+
+    pub fn with_notice_state(
+        mut self,
+        history_epoch: u64,
+        notice_seq_high_water: u64,
+        notice_receipts: BTreeMap<String, u64>,
+    ) -> Self {
+        self.history_epoch = history_epoch;
+        self.notice_seq_high_water = notice_seq_high_water;
+        self.notice_receipts = notice_receipts;
+        self
+    }
+}
+
+pub fn notice_key(agent_id: &str, submission_id: &str) -> String {
+    format!("{agent_id}\u{1f}{submission_id}")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NoticeBook {
+    pub high_water: u64,
+    pub receipts: BTreeMap<String, u64>,
+}
+
+/// Raise the high-water to the JSONL and add missing keys. Keys absent from the
+/// JSONL stay, because compact may have summarized those notices. A seq conflict
+/// for the same key invalidates the authoritative usage baseline.
+pub fn reconcile_notice_book(meta: &SessionMeta, items: &[ConversationItem]) -> (NoticeBook, bool) {
+    let mut book = NoticeBook {
+        high_water: meta.notice_seq_high_water,
+        receipts: meta.notice_receipts.clone(),
+    };
+    let mut invalidate = false;
+    for item in items {
+        let ConversationItem::SubagentNotice(notice) = item else {
+            continue;
+        };
+        let key = notice_key(&notice.agent_id, &notice.submission_id);
+        if let Some(existing) = book.receipts.get(&key) {
+            if *existing != notice.notice_seq {
+                invalidate = true;
+            }
+        } else {
+            book.receipts.insert(key, notice.notice_seq);
+        }
+        book.high_water = book.high_water.max(notice.notice_seq);
+    }
+    (book, invalidate)
 }
 
 pub fn meta_path_for(session: &std::path::Path) -> std::path::PathBuf {

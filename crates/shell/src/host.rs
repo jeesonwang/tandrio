@@ -7,7 +7,7 @@ use crate::session::{
     self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
     publish_in_effect, sampler_config_from_route, session_event_channel, thinking_for_snapshot,
     CompactPolicy, ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot, SessionEvent,
-    SessionHandle, TurnCtx,
+    SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
 use agent::{Agent, AgentBuilder, AgentDefinition, PermissionMode};
 use chat::ChatStateHandle;
@@ -258,6 +258,8 @@ fn finish_session(
         startup_route: boot.startup_route,
         live_route: boot.live_route,
         rewind_test_hold: TurnCtx::idle_rewind_hold(),
+        steer_note: INTERJECTION_NOTE,
+        resume_queue_after_cancel: false,
     };
     session::spawn(
         built.agent,
@@ -358,6 +360,8 @@ pub(crate) async fn finish_child_session(
         startup_route: Some(config.route.clone()),
         live_route: Some(Arc::clone(&live_route)),
         rewind_test_hold: TurnCtx::idle_rewind_hold(),
+        steer_note: SUBAGENT_FOLLOWUP_NOTE,
+        resume_queue_after_cancel: true,
     };
     Ok(session::spawn(
         agent,

@@ -13,8 +13,9 @@ use tools::{FileOpLock, PermissionHandle, SessionPolicy, ToolBridge};
 use protocol::ThinkingLevel;
 
 use super::{
-    ExtensionOps, ExtensionSnapshot, FollowUpRoute, InjectTestPause, RewindState, RewindTestHold,
-    RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender, ShutdownTestHold,
+    ExtensionOps, ExtensionSnapshot, FollowUpRoute, InjectTestPause, NoticeBoard,
+    NoticePublishHold, ParentInputWatch, RewindState, RewindTestHold, RouteSnapshot,
+    SessionCommand, SessionEventReceiver, SessionEventSender, SessionHub, ShutdownTestHold,
     SubagentAcceptSendHold, SubagentTaintTestHold, SubscribeError, TurnOutcome,
 };
 use crate::subagents::ChildSessionConfig;
@@ -97,6 +98,7 @@ pub struct SessionHandle {
     subagents_enabled: bool,
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    hub: SessionHub,
     shutdown_gate: ShutdownGate,
 }
 
@@ -139,6 +141,7 @@ impl SessionHandle {
             subagents_enabled: true,
             subagent_taint_hold: Arc::new(Mutex::new(None)),
             accept_send_hold: Arc::new(Mutex::new(None)),
+            hub: SessionHub::new(),
             shutdown_gate: ShutdownGate::new(),
         }
     }
@@ -225,6 +228,35 @@ impl SessionHandle {
     pub fn set_subagent_accept_send_hold(&self, hold: Option<SubagentAcceptSendHold>) {
         *self
             .accept_send_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
+    }
+
+    pub(crate) fn with_hub(mut self, hub: SessionHub) -> Self {
+        self.hub = hub;
+        self
+    }
+
+    pub(crate) fn hub(&self) -> SessionHub {
+        self.hub.clone()
+    }
+
+    pub(crate) fn notice_board(&self) -> Arc<NoticeBoard> {
+        Arc::clone(&self.hub.notices)
+    }
+
+    pub(crate) fn parent_input(&self) -> Arc<ParentInputWatch> {
+        Arc::clone(&self.hub.parent_input)
+    }
+
+    pub(crate) fn last_accepted_slot(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.hub.last_accepted)
+    }
+
+    pub fn set_notice_publish_hold(&self, hold: Option<NoticePublishHold>) {
+        *self
+            .hub
+            .notice_hold
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
     }

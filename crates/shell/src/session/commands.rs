@@ -288,6 +288,12 @@ pub enum SessionCommand {
         accept: oneshot::Sender<Result<(), String>>,
         respond_to: oneshot::Sender<TurnOutcome>,
     },
+    /// Persists one parent notice. The same `(agent_id, submission_id)` returns the
+    /// existing receipt and does not append a second item.
+    AppendSubagentNotice {
+        notice: protocol::SubagentNoticeDraft,
+        respond_to: oneshot::Sender<Result<protocol::SubagentNoticeReceipt, String>>,
+    },
     /// Waits until cleanup finishes. [`SessionCommand::Shutdown`] stays fire-and-forget.
     ConfirmShutdown {
         respond_to: oneshot::Sender<Result<(), String>>,

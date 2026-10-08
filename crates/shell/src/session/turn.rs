@@ -62,14 +62,19 @@ impl Drop for CurrentRequestGuard {
 
 async fn persist_sample_response(
     ctx: &TurnCtx,
+    anchor: chat::RequestAnchor,
     response: ConversationResponse,
 ) -> Result<(), ChatError> {
     chat::validate_jsonl_items(&response.items)?;
-    for item in response.items {
-        ctx.chat.push_item(item).await?;
-    }
-    ctx.chat.record_usage(response.usage).await?;
-    Ok(())
+    let extension = crate::skill_extension_context(&ctx.extensions.skills());
+    ctx.chat
+        .commit_sample(
+            anchor,
+            response.items,
+            response.usage.unwrap_or_default(),
+            &extension,
+        )
+        .await
 }
 
 enum HardCompactAction {
@@ -629,6 +634,7 @@ pub(crate) async fn process_conversation_turn(
             Ok(chat_request) => chat_request,
             Err(error) => return persistence_outcome(&ctx.events, error),
         };
+        let sample_anchor = chat_request.anchor.clone();
         let mut req = chat_request.request;
         apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
         let (token_estimate, images_omitted) =
@@ -783,7 +789,7 @@ pub(crate) async fn process_conversation_turn(
                 Err(outcome) => return outcome,
             }
         }
-        if let Err(error) = persist_sample_response(&ctx, response).await {
+        if let Err(error) = persist_sample_response(&ctx, sample_anchor, response).await {
             return persistence_outcome(&ctx.events, error);
         }
         if tool_calls.is_empty() {

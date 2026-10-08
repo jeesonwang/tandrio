@@ -10,11 +10,17 @@ use super::turn::persistence_outcome;
 use super::{TurnCtx, TurnOutcome};
 
 pub const INTERJECTION_NOTE: &str = "The user sent a message while you were working:";
+pub const SUBAGENT_FOLLOWUP_NOTE: &str =
+    "The parent agent sent a follow-up while you were working:";
 pub const UNFINISHED_TASKS_REMINDER: &str =
     "Make sure to complete any unfinished tasks from previous turns.";
 
 pub fn interjection_reminder() -> String {
-    format!("{INTERJECTION_NOTE}\n\n{UNFINISHED_TASKS_REMINDER}")
+    steer_reminder(INTERJECTION_NOTE)
+}
+
+pub fn steer_reminder(note: &str) -> String {
+    format!("{note}\n\n{UNFINISHED_TASKS_REMINDER}")
 }
 
 #[derive(Clone)]
@@ -130,7 +136,7 @@ pub(crate) async fn inject_pending_steers(
             content.push_str(&attached.blocks.join("\n\n"));
         }
         let batch = vec![
-            ConversationItem::system_reminder(interjection_reminder()),
+            ConversationItem::system_reminder(steer_reminder(ctx.steer_note)),
             ConversationItem::User(UserItem {
                 content,
                 images: super::commands::image_refs_in_span_order(&item.image_spans),

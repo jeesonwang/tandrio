@@ -12,6 +12,9 @@ pub mod responses;
 
 pub use chat_completions::encode_chat_completions;
 
+#[cfg(test)]
+mod notice_encode_tests;
+
 pub const MAX_PROVIDER_ITEM_BYTES: usize = 1024 * 1024;
 pub const MAX_PROVIDER_STATE_PER_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -27,6 +30,40 @@ pub enum ConversationItem {
     BackendToolCall(BackendToolCallItem),
     SessionMeta(SessionMetaItem),
     Route(RouteItem),
+    SubagentNotice(SubagentNoticeItem),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentNoticeStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubagentNoticeItem {
+    pub notice_seq: u64,
+    pub agent_id: String,
+    pub status: SubagentNoticeStatus,
+    pub submission_id: String,
+    pub message: String,
+    pub result_truncated: bool,
+}
+
+/// Notice fields before the parent chat actor assigns `notice_seq`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubagentNoticeDraft {
+    pub agent_id: String,
+    pub status: SubagentNoticeStatus,
+    pub submission_id: String,
+    pub message: String,
+    pub result_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubagentNoticeReceipt {
+    pub notice_seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -463,6 +500,9 @@ pub enum ProviderStateError {
         limit: usize,
     },
     UnsupportedImageUrl,
+    UnfinishedToolGroup {
+        missing_call_ids: Vec<String>,
+    },
 }
 
 impl fmt::Display for ProviderStateError {
@@ -494,9 +534,20 @@ impl fmt::Display for ProviderStateError {
                 )
             }
             Self::UnsupportedImageUrl => write!(f, "unsupported image URL"),
+            Self::UnfinishedToolGroup { missing_call_ids } => {
+                write!(
+                    f,
+                    "unfinished tool group; missing results for {}",
+                    missing_call_ids.join(", ")
+                )
+            }
         }
     }
 }
+
+pub mod notice;
+
+pub use notice::normalize_subagent_notices;
 
 pub(crate) fn prepared_image(
     image: &ImageRef,

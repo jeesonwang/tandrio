@@ -149,6 +149,7 @@ impl TokenEstimateBuilder {
                 self.add_text(item.raw.as_json_str());
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
+            ConversationItem::SubagentNotice(item) => self.add_text(&item.message),
         }
     }
 
@@ -232,6 +233,56 @@ mod tests {
         assert_eq!(
             effective_max_completion_tokens(estimate_request_token_budget(&request), 4_096, 8_192),
             1
+        );
+    }
+
+    #[test]
+    fn subagent_notice_counts_in_budget() {
+        let scope = protocol::ProviderScope::new(
+            protocol::ApiBackend::ChatCompletions,
+            "test",
+            "test-model",
+        );
+        let base =
+            ConversationRequest::new(scope.clone(), vec![ConversationItem::user("hi")], vec![]);
+        let message = "n".repeat(40);
+        let with_notice = ConversationRequest::new(
+            scope.clone(),
+            vec![
+                ConversationItem::user("hi"),
+                ConversationItem::SubagentNotice(protocol::SubagentNoticeItem {
+                    notice_seq: 1,
+                    agent_id: "agent".into(),
+                    status: protocol::SubagentNoticeStatus::Completed,
+                    submission_id: "sub".into(),
+                    message: message.clone(),
+                    result_truncated: false,
+                }),
+            ],
+            vec![],
+        );
+        let delta = estimate_request_token_budget(&with_notice).input_tokens()
+            - estimate_request_token_budget(&base).input_tokens();
+        assert_eq!(delta, (message.len() as u64).saturating_add(3) / 4);
+        let with_meta = ConversationRequest::new(
+            scope,
+            vec![
+                ConversationItem::user("hi"),
+                ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                    title: Some("title".into()),
+                    manual: true,
+                }),
+                ConversationItem::Route(protocol::RouteItem {
+                    provider: "provider".into(),
+                    model: "model".into(),
+                    thinking: None,
+                }),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            estimate_request_token_budget(&with_meta).input_tokens(),
+            estimate_request_token_budget(&base).input_tokens()
         );
     }
 

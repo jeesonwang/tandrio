@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use protocol::{
-    AssistantItem, ConversationItem, ProviderScope, RouteItem, TokenUsage, ToolResultItem, ToolSpec,
+    AssistantItem, ConversationItem, ProviderScope, RouteItem, SubagentNoticeDraft,
+    SubagentNoticeReceipt, TokenUsage, ToolResultItem, ToolSpec,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
@@ -10,8 +11,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::commands::ChatCommand;
 use crate::images::SessionImageStore;
 use crate::persist;
-use crate::usage::{self, TokenLedger};
-use crate::{actor, ChatError, ChatResult};
+use crate::usage::{self, NoticeBook, TokenLedger};
+use crate::{actor, ChatError, ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
 
 pub use crate::commands::ChatRequest;
 
@@ -126,6 +127,8 @@ impl ChatStateHandle {
             items,
             TokenLedger::default(),
             1,
+            0,
+            NoticeBook::default(),
         ))
     }
 
@@ -159,7 +162,7 @@ impl ChatStateHandle {
                 persist::PersistenceFormat::from_schema_version(version),
             )
         };
-        let (ledger, meta_next) = load_validated_ledger(&path, &items);
+        let (ledger, meta_next, history_epoch, notices) = load_validated_ledger(&path, &items);
         let next_prompt_index = reconcile_prompt_index(&path, &items, &ledger, meta_next).await?;
         let persistence = actor::ChatPersistence::File {
             path: path.clone(),
@@ -173,6 +176,8 @@ impl ChatStateHandle {
             items,
             ledger,
             next_prompt_index,
+            history_epoch,
+            notices,
         ))
     }
 
@@ -194,6 +199,8 @@ impl ChatStateHandle {
             vec![system],
             TokenLedger::default(),
             1,
+            0,
+            NoticeBook::default(),
         ))
     }
 
@@ -204,6 +211,8 @@ impl ChatStateHandle {
         items: Vec<ConversationItem>,
         ledger: TokenLedger,
         next_prompt_index: u64,
+        history_epoch: u64,
+        notices: NoticeBook,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         tokio::spawn(actor::run(
@@ -211,6 +220,8 @@ impl ChatStateHandle {
             items,
             ledger,
             next_prompt_index,
+            history_epoch,
+            notices,
             cmd_rx,
         ));
         Self {
@@ -365,6 +376,63 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    pub async fn append_subagent_notice(
+        &self,
+        notice: SubagentNoticeDraft,
+    ) -> ChatResult<SubagentNoticeReceipt> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::AppendSubagentNotice { notice, reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn snapshot_for_compact(&self) -> ChatResult<CompactSnapshot> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::SnapshotForCompact { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn commit_compact(
+        &self,
+        snapshot: CompactSnapshot,
+        candidate: Vec<ConversationItem>,
+        budget: CompactCommitBudget,
+    ) -> ChatResult<Vec<ConversationItem>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::CommitCompact {
+                snapshot,
+                candidate,
+                budget,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn commit_sample(
+        &self,
+        anchor: RequestAnchor,
+        response_items: Vec<ConversationItem>,
+        usage: TokenUsage,
+        extension_context: &str,
+    ) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::CommitSample {
+                anchor,
+                response_items,
+                usage,
+                extension_context: extension_context.to_string(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn usage_snapshot(&self) -> ChatResult<TokenLedger> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -475,19 +543,27 @@ impl ChatStateHandle {
     }
 }
 
-fn load_validated_ledger(path: &Path, items: &[ConversationItem]) -> (TokenLedger, u64) {
+fn load_validated_ledger(
+    path: &Path,
+    items: &[ConversationItem],
+) -> (TokenLedger, u64, u64, NoticeBook) {
+    let fallback = || {
+        let meta = usage::SessionMeta::new(1, items.len() as u64, TokenLedger::default());
+        let (notices, _) = usage::reconcile_notice_book(&meta, items);
+        (TokenLedger::default(), 1, 0, notices)
+    };
     let meta_path = usage::meta_path_for(path);
     match usage::read_meta(&meta_path) {
         Ok(None) => {
             tracing::info!("session meta sidecar missing; using local token estimate");
-            (TokenLedger::default(), 1)
+            fallback()
         }
         Err(error) => {
             tracing::warn!(
                 error = %error,
                 "session meta sidecar unreadable; recomputing usage"
             );
-            (TokenLedger::default(), 1)
+            fallback()
         }
         Ok(Some(meta)) => {
             if meta.schema_version != persist::META_SCHEMA_VERSION {
@@ -496,7 +572,7 @@ fn load_validated_ledger(path: &Path, items: &[ConversationItem]) -> (TokenLedge
                     expected = persist::META_SCHEMA_VERSION,
                     "unsupported session meta schema; recomputing usage"
                 );
-                return (TokenLedger::default(), 1);
+                return fallback();
             }
             let item_count = items.len() as u64;
             if meta.jsonl_item_count > item_count {
@@ -505,7 +581,7 @@ fn load_validated_ledger(path: &Path, items: &[ConversationItem]) -> (TokenLedge
                     jsonl_items = item_count,
                     "session meta item count ahead of JSONL; recomputing usage"
                 );
-                return (TokenLedger::default(), 1);
+                return fallback();
             }
             if meta.usage.usage_anchor_item_count > item_count {
                 tracing::warn!(
@@ -513,11 +589,24 @@ fn load_validated_ledger(path: &Path, items: &[ConversationItem]) -> (TokenLedge
                     jsonl_items = item_count,
                     "session meta usage anchor past JSONL; recomputing usage"
                 );
-                return (TokenLedger::default(), 1);
+                return fallback();
             }
+            let (notices, invalidate) = usage::reconcile_notice_book(&meta, items);
             let mut ledger = meta.usage;
+            if invalidate {
+                ledger.authoritative_total = None;
+                ledger.estimated_since_model = 0;
+                ledger.last_usage_completeness = protocol::UsageCompleteness::Missing;
+                ledger.usage_anchor_item_count = 0;
+                ledger.authoritative_notice_seq = 0;
+            }
             ledger.restore_against_items(items);
-            (ledger, meta.next_prompt_index.max(1))
+            (
+                ledger,
+                meta.next_prompt_index.max(1),
+                meta.history_epoch,
+                notices,
+            )
         }
     }
 }

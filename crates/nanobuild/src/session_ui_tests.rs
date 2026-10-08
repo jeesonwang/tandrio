@@ -608,6 +608,9 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -735,6 +738,9 @@ fn spawn_latched_handle_at(
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -4405,6 +4411,9 @@ fn spawn_latched_compact_handle(
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -4721,6 +4730,9 @@ fn spawn_latched_rewind_handle_at(
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -5527,6 +5539,9 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -5634,6 +5649,9 @@ fn spawn_latched_counted_handle(
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -5738,6 +5756,9 @@ fn spawn_gated_delete_handle(
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -5830,6 +5851,9 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -5926,6 +5950,9 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -6330,6 +6357,9 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -6520,6 +6550,9 @@ fn spawn_hanging_reconnect_handle() -> (
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(held);
@@ -6915,6 +6948,9 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(held);

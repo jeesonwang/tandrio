@@ -12,7 +12,10 @@ use chat::rewind::{load_points, rewind_points_path, CheckpointTaint};
 use protocol::{
     ApiBackend, AuthScheme, ConversationItem, ConversationResponse, ThinkingLevel, ToolCall,
 };
-use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedProbe, ScriptedResponse};
+use sampler::{
+    scripted_handle, scripted_handle_with_limits, EndpointUpdate, SamplingEvent, ScriptedProbe,
+    ScriptedResponse,
+};
 use serde_json::Value;
 use shell::session::{
     ActorExitProbe, InjectTestPause, RewindTestHold, SessionEvent, SessionEventReceiver,
@@ -1852,10 +1855,14 @@ struct ParentFixture {
 
 impl ParentFixture {
     async fn boot() -> Self {
-        Self::boot_with_turns(1).await
+        Self::boot_with(1, vec![completed("child-ok")]).await
     }
 
     async fn boot_with_turns(turns: usize) -> Self {
+        Self::boot_with(turns, vec![completed("child-ok")]).await
+    }
+
+    async fn boot_with(turns: usize, child_scripts: Vec<ScriptedResponse>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_path_buf();
         let permission = Arc::new(AtomicPermission::deny_by_default());
@@ -1950,6 +1957,7 @@ impl ParentFixture {
         let accept_hold = Arc::clone(&child_accept_hold);
         let child_accept_send_hold = Arc::new(Mutex::new(None));
         let accept_send_hold = Arc::clone(&child_accept_send_hold);
+        let child_script_queue = Arc::new(Mutex::new(vec![child_scripts]));
         let factory = ChildSessionFactory::new(
             Arc::clone(&permission) as Arc<dyn PermissionHandle>,
             lock.clone(),
@@ -1971,7 +1979,15 @@ impl ParentFixture {
                     .any(|taint| matches!(taint, CheckpointTaint::IncompleteCheckpoint { .. })),
                 "subagent mark must not be IncompleteCheckpoint"
             );
-            let (sampler, _) = scripted_handle(vec![completed("child-ok")]);
+            let scripts = {
+                let mut queue = child_script_queue.lock().expect("child scripts");
+                if queue.is_empty() {
+                    vec![completed("child-ok")]
+                } else {
+                    queue.remove(0)
+                }
+            };
+            let (sampler, _) = scripted_handle_with_limits(scripts, 1_000_000, 8_192);
             sampler
         })
         .on_created(move |child| {
@@ -2508,7 +2524,10 @@ async fn admitted_child_is_owned_and_cannot_spawn() {
     let listed = manager.list().await.expect("list");
     assert_eq!(listed.agents.len(), 1);
     assert_eq!(listed.agents[0].agent_id, spawned.agent_id);
-    assert_eq!(listed.agents[0].status, SubagentStatus::Running);
+    assert!(matches!(
+        listed.agents[0].status,
+        SubagentStatus::Running | SubagentStatus::Completed
+    ));
     assert!(listed.agents[0].resident);
     assert!(listed.agents[0].reloadable);
     let snaps = manager.snapshots().await.expect("snapshots");
@@ -2551,7 +2570,10 @@ async fn admitted_child_is_owned_and_cannot_spawn() {
     assert_rfc3339(&record.created_at);
     assert_rfc3339(&record.updated_at);
     assert_eq!(record.snapshot.agent_id, spawned.agent_id);
-    assert_eq!(record.snapshot.status, SubagentStatus::Running);
+    assert!(matches!(
+        record.snapshot.status,
+        SubagentStatus::Running | SubagentStatus::Completed
+    ));
     assert!(record.snapshot.session_path.is_some());
     assert_spec_has_no_secrets(&record.creation_config);
     #[cfg(unix)]
@@ -2845,3 +2867,6 @@ async fn cancel_uncommitted_phase(
     }
     manager.set_spawn_test_gate(None);
 }
+
+#[path = "subagent_task4.rs"]
+mod task4;

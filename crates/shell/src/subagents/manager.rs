@@ -1,21 +1,42 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::sync::oneshot;
+use protocol::{SubagentNoticeDraft, SubagentNoticeStatus};
+use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    FileOpLock, PermissionHandle, SubagentError, SubagentListResult, SubagentListRow,
-    SubagentSnapshot, SubagentSpawnResult, SubagentStatus,
+    FileOpLock, PermissionHandle, SubagentDelivery, SubagentError, SubagentInterruptResult,
+    SubagentListResult, SubagentListRow, SubagentSnapshot, SubagentSpawnResult, SubagentStatus,
+    SubagentUpdate, SubagentWaitResult,
 };
 
 use super::config::{ChildConfigResolver, ChildSessionConfig};
 use super::factory::{ChildSessionFactory, SpawnPause, SpawnTestGate};
 use super::store::{valid_agent_id, SubagentRecord, SubagentStore};
-use crate::session::{SessionCommand, SessionEventSender, SessionHandle};
+use crate::session::{
+    AdmissionMirror, FollowUpRoute, NoticeBoard, NoticePublishHold, ParentInputWatch,
+    SessionCommand, SessionEvent, SessionEventReceiver, SessionEventSender, SessionHandle,
+    TurnOutcome,
+};
 use crate::HostError;
+
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_NOTICE_BYTES: usize = 8 * 1024;
+const QUEUE_PREFIX: &str = "The parent agent queued a follow-up task:";
+const CANCELLED_BODY: &str = "The turn was cancelled.";
+
+/// Test gates for `wait`. `SpawnTestGate::pause_at` is ignored.
+#[derive(Clone, Default)]
+pub struct WaitTestHooks {
+    pub timeout_fire: Option<Arc<Notify>>,
+    pub before_claim: Option<SpawnTestGate>,
+    pub after_subscribe_before_recheck: Option<SpawnTestGate>,
+    pub on_timeout_before_recheck: Option<SpawnTestGate>,
+}
 
 const MAX_RESIDENT: usize = 4;
 const MAX_LIST_ROWS: usize = 64;
@@ -37,6 +58,9 @@ pub struct SubagentParent {
     #[allow(dead_code)]
     config_resolver: Arc<dyn ChildConfigResolver>,
     subagents_enabled: bool,
+    notices: Arc<NoticeBoard>,
+    parent_input: Arc<ParentInputWatch>,
+    notice_hold: Arc<Mutex<Option<NoticePublishHold>>>,
 }
 
 impl SubagentParent {
@@ -59,7 +83,17 @@ impl SubagentParent {
             parent_path: handle.session_path(),
             config_resolver,
             subagents_enabled: handle.subagents_enabled(),
+            notices: handle.notice_board(),
+            parent_input: handle.parent_input(),
+            notice_hold: Arc::clone(&handle.hub().notice_hold),
         })
+    }
+
+    fn set_notice_publish_hold(&self, hold: Option<NoticePublishHold>) {
+        *self
+            .notice_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
     }
 
     async fn snapshot(&self) -> Result<ChildSessionConfig, SubagentError> {
@@ -180,10 +214,65 @@ impl SubagentBoot {
     }
 }
 
-#[allow(dead_code)]
+struct CommitGate {
+    ready: AtomicBool,
+    notify: Notify,
+}
+
+impl CommitGate {
+    fn new() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn open(&self) {
+        self.ready.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+}
+
+struct ChildView {
+    admission: Arc<AdmissionMirror>,
+    live_status: Mutex<Option<SubagentStatus>>,
+    live_submission: Mutex<Option<String>>,
+    terminal_seq: AtomicU64,
+    status_notify: Notify,
+}
+
+impl ChildView {
+    fn new(admission: Arc<AdmissionMirror>) -> Self {
+        Self {
+            admission,
+            live_status: Mutex::new(None),
+            live_submission: Mutex::new(None),
+            terminal_seq: AtomicU64::new(0),
+            status_notify: Notify::new(),
+        }
+    }
+
+    fn set_live(&self, status: SubagentStatus, submission_id: Option<String>) {
+        if let Some(submission_id) = submission_id {
+            *self
+                .live_submission
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(submission_id);
+        }
+        *self
+            .live_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
+    }
+}
+
 struct Resident {
     handle: SessionHandle,
+    #[allow(dead_code)]
     events: JoinHandle<()>,
+    cmd: tokio::sync::mpsc::UnboundedSender<SessionCommand>,
+    view: Arc<ChildView>,
+    last_accepted: Arc<Mutex<Option<String>>>,
 }
 
 struct ManagerState {
@@ -204,6 +293,7 @@ struct Shared {
     live: Arc<AtomicUsize>,
     lifetime: CancellationToken,
     taint_lock: tokio::sync::Mutex<()>,
+    wait_hooks: Mutex<Option<WaitTestHooks>>,
 }
 
 struct ManagerLifetime {
@@ -284,6 +374,7 @@ impl SubagentManager {
             live: Arc::new(AtomicUsize::new(0)),
             lifetime: lifetime.clone(),
             taint_lock: tokio::sync::Mutex::new(()),
+            wait_hooks: Mutex::new(None),
         });
         Self {
             shared,
@@ -322,11 +413,30 @@ impl SubagentManager {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
-            .records
-            .get(id)
-            .map(|record| record.snapshot.clone())
-            .ok_or(SubagentError::NotFound)
+        let Some(record) = state.records.get(id) else {
+            return Err(SubagentError::NotFound);
+        };
+        let mut snap = record.snapshot.clone();
+        if let Some(resident) = state.runtimes.get(id) {
+            if let Some(status) = *resident
+                .view
+                .live_status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            {
+                snap.status = status;
+            }
+            if let Some(submission) = resident
+                .view
+                .live_submission
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+            {
+                snap.submission_id = Some(submission);
+            }
+        }
+        Ok(snap)
     }
 
     pub async fn list(&self) -> Result<SubagentListResult, SubagentError> {
@@ -395,6 +505,522 @@ impl SubagentManager {
         drop(abort);
         result
     }
+
+    pub fn set_wait_test_hooks(&self, hooks: Option<WaitTestHooks>) {
+        *self
+            .shared
+            .wait_hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hooks;
+    }
+
+    pub fn set_notice_publish_hold(&self, hold: Option<NoticePublishHold>) {
+        self.shared.parent.set_notice_publish_hold(hold);
+    }
+
+    pub fn set_resident_accept_send_hold(
+        &self,
+        agent_id: &str,
+        hold: Option<crate::session::SubagentAcceptSendHold>,
+    ) {
+        let state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(resident) = state.runtimes.get(agent_id) {
+            resident.handle.set_subagent_accept_send_hold(hold);
+        }
+    }
+
+    pub async fn send_message(
+        &self,
+        id: &str,
+        message: String,
+        delivery: SubagentDelivery,
+        cancel: &CancellationToken,
+    ) -> Result<String, SubagentError> {
+        if self.shared.lifetime.is_cancelled() {
+            return Err(SubagentError::ShuttingDown);
+        }
+        if message.trim().is_empty() {
+            return Err(SubagentError::InvalidArguments(
+                "Message must not be blank.".into(),
+            ));
+        }
+        if message.len() > MAX_MESSAGE_BYTES {
+            return Err(SubagentError::InvalidArguments(
+                "Message exceeds 64 KiB.".into(),
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(SubagentError::Cancelled);
+        }
+        let record = self.lookup(id)?;
+        if !record.resident {
+            return Err(SubagentError::NotResumable);
+        }
+        let (cmd, admission, last_accepted) = {
+            let state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let resident = state.runtimes.get(id).ok_or(SubagentError::NotResumable)?;
+            (
+                resident.cmd.clone(),
+                Arc::clone(&resident.view.admission),
+                Arc::clone(&resident.last_accepted),
+            )
+        };
+        let written = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.generation = state.generation.saturating_add(1);
+            state.generation
+        };
+        let mark = self.pin_followup(cancel).await;
+        let (kept_id, charged, checkpoint) = match mark {
+            Ok(id) => (Some(id), true, id),
+            Err(err) => {
+                rollback_generation(&self.shared, written);
+                return Err(err);
+            }
+        };
+        let _ = checkpoint;
+        let running_key = admission.running_key();
+        let route = match delivery {
+            SubagentDelivery::Steer => match running_key {
+                Some(expected_target) => FollowUpRoute::SteerCurrent { expected_target },
+                None => FollowUpRoute::Queue,
+            },
+            SubagentDelivery::Queue => FollowUpRoute::Queue,
+        };
+        let text = match delivery {
+            SubagentDelivery::Queue => format!("{QUEUE_PREFIX}\n\n{message}"),
+            SubagentDelivery::Steer => message,
+        };
+        let prompt_id = uuid::Uuid::now_v7().to_string();
+        let (accept_tx, mut accept_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        if cmd
+            .send(SessionCommand::SubmitSubagentPrompt {
+                prompt_id,
+                text,
+                image_spans: Vec::new(),
+                route,
+                accept: accept_tx,
+                respond_to: done_tx,
+            })
+            .is_err()
+        {
+            rollback_generation(&self.shared, written);
+            self.release_followup_pin(kept_id, charged).await;
+            drop(done_rx);
+            return Err(SubagentError::Runtime("session actor closed".into()));
+        }
+        if let Err(err) = self
+            .pause_gate(SpawnPause::BeforeAcceptObserve, cancel)
+            .await
+        {
+            let observed = note_followup_cancelled(&mut accept_rx, &self.shared).await;
+            if !observed {
+                rollback_generation(&self.shared, written);
+                self.release_followup_pin(kept_id, charged).await;
+            }
+            drop(done_rx);
+            return Err(err);
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+            _ = self.shared.lifetime.cancelled() => Err(SubagentError::ShuttingDown),
+            value = &mut accept_rx => Ok(value),
+        };
+        let accepted = match outcome {
+            Ok(Ok(Ok(()))) => true,
+            Ok(Ok(Err(message))) => {
+                rollback_generation(&self.shared, written);
+                self.release_followup_pin(kept_id, charged).await;
+                drop(done_rx);
+                return Err(SubagentError::Runtime(message));
+            }
+            Ok(Err(_)) => {
+                rollback_generation(&self.shared, written);
+                self.release_followup_pin(kept_id, charged).await;
+                drop(done_rx);
+                return Err(SubagentError::Runtime("session actor closed".into()));
+            }
+            Err(err) => {
+                let observed = note_followup_cancelled(&mut accept_rx, &self.shared).await;
+                if !observed {
+                    rollback_generation(&self.shared, written);
+                    self.release_followup_pin(kept_id, charged).await;
+                }
+                drop(done_rx);
+                return Err(err);
+            }
+        };
+        if !accepted {
+            drop(done_rx);
+            return Err(SubagentError::Cancelled);
+        }
+        let submission = last_accepted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(|| SubagentError::Runtime("accepted submission missing".into()))?;
+        drop(done_rx);
+        Ok(submission)
+    }
+
+    pub async fn wait(
+        &self,
+        timeout_ms: u64,
+        cancel: &CancellationToken,
+    ) -> Result<SubagentWaitResult, SubagentError> {
+        if self.shared.lifetime.is_cancelled() {
+            return Err(SubagentError::ShuttingDown);
+        }
+        let hooks = self
+            .shared
+            .wait_hooks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let hooks = hooks.unwrap_or_default();
+        if let Some(gate) = hooks.before_claim.clone() {
+            park_wait_gate(&gate, cancel, &self.shared.lifetime).await?;
+        }
+        let board = Arc::clone(&self.shared.parent.notices);
+        let parent_input = Arc::clone(&self.shared.parent.parent_input);
+        if let Some(result) = self.claim_ready(&board, timeout_ms, &parent_input) {
+            return Ok(result);
+        }
+        let mut saw_subscribe_gate = false;
+        loop {
+            let notice_notified = board.notify().notified();
+            let parent_notified = parent_input.notify().notified();
+            tokio::pin!(notice_notified);
+            tokio::pin!(parent_notified);
+            if !saw_subscribe_gate {
+                if let Some(gate) = hooks.after_subscribe_before_recheck.clone() {
+                    saw_subscribe_gate = true;
+                    park_wait_gate(&gate, cancel, &self.shared.lifetime).await?;
+                }
+            }
+            if let Some(result) = self.claim_ready(&board, timeout_ms, &parent_input) {
+                return Ok(result);
+            }
+            let timeout_fire = hooks.timeout_fire.clone();
+            let sleep_ms = timeout_ms;
+            let cancelled = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => true,
+                _ = self.shared.lifetime.cancelled() => {
+                    return Err(SubagentError::ShuttingDown);
+                }
+                _ = &mut notice_notified => false,
+                _ = &mut parent_notified => false,
+                _ = async {
+                    if let Some(fire) = timeout_fire {
+                        fire.notified().await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    }
+                } => {
+                    if let Some(gate) = hooks.on_timeout_before_recheck.clone() {
+                        park_wait_gate(&gate, cancel, &self.shared.lifetime).await?;
+                    }
+                    if let Some(result) = self.claim_if_any(&board) {
+                        return Ok(result);
+                    }
+                    if parent_input.is_pending() {
+                        return Ok(SubagentWaitResult {
+                            updated: Vec::new(),
+                            timed_out: false,
+                            interrupted: true,
+                            truncated: false,
+                        });
+                    }
+                    return Ok(SubagentWaitResult {
+                        updated: Vec::new(),
+                        timed_out: true,
+                        interrupted: false,
+                        truncated: false,
+                    });
+                }
+            };
+            if cancelled {
+                return Err(SubagentError::Cancelled);
+            }
+        }
+    }
+
+    pub async fn interrupt(&self, id: &str) -> Result<SubagentInterruptResult, SubagentError> {
+        let record = self.lookup(id)?;
+        let previous = record.status;
+        if !record.resident {
+            return Ok(SubagentInterruptResult {
+                agent_id: id.to_string(),
+                previous_status: previous,
+                status: previous,
+            });
+        }
+        let (cmd, view) = {
+            let state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(resident) = state.runtimes.get(id) else {
+                return Ok(SubagentInterruptResult {
+                    agent_id: id.to_string(),
+                    previous_status: previous,
+                    status: previous,
+                });
+            };
+            (resident.cmd.clone(), Arc::clone(&resident.view))
+        };
+        if previous != SubagentStatus::Running {
+            return Ok(SubagentInterruptResult {
+                agent_id: id.to_string(),
+                previous_status: previous,
+                status: previous,
+            });
+        }
+        let before_seq = view.terminal_seq.load(Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        cmd.send(SessionCommand::Cancel {
+            drop_queue: false,
+            quiet_drop: false,
+            respond_to: tx,
+        })
+        .map_err(|_| SubagentError::Runtime("session actor closed".into()))?;
+        let _ = rx.await;
+        loop {
+            let notified = view.status_notify.notified();
+            tokio::pin!(notified);
+            let seq = view.terminal_seq.load(Ordering::SeqCst);
+            let status = self.lookup(id).map(|snap| snap.status).unwrap_or(previous);
+            if seq != before_seq || status != SubagentStatus::Running {
+                return Ok(SubagentInterruptResult {
+                    agent_id: id.to_string(),
+                    previous_status: previous,
+                    status,
+                });
+            }
+            notified.await;
+        }
+    }
+
+    fn claim_ready(
+        &self,
+        board: &NoticeBoard,
+        timeout_ms: u64,
+        parent_input: &ParentInputWatch,
+    ) -> Option<SubagentWaitResult> {
+        let (updated, truncated) = self.take_notices(board);
+        if !updated.is_empty() {
+            return Some(SubagentWaitResult {
+                updated,
+                timed_out: false,
+                interrupted: false,
+                truncated,
+            });
+        }
+        if timeout_ms == 0 {
+            return Some(SubagentWaitResult {
+                updated,
+                timed_out: false,
+                interrupted: false,
+                truncated,
+            });
+        }
+        if parent_input.is_pending() {
+            return Some(SubagentWaitResult {
+                updated: Vec::new(),
+                timed_out: false,
+                interrupted: true,
+                truncated: false,
+            });
+        }
+        None
+    }
+
+    fn claim_if_any(&self, board: &NoticeBoard) -> Option<SubagentWaitResult> {
+        let (updated, truncated) = self.take_notices(board);
+        if updated.is_empty() {
+            return None;
+        }
+        Some(SubagentWaitResult {
+            updated,
+            timed_out: false,
+            interrupted: false,
+            truncated,
+        })
+    }
+
+    fn take_notices(&self, board: &NoticeBoard) -> (Vec<SubagentUpdate>, bool) {
+        let (wakes, truncated) = board.claim();
+        let updated = wakes
+            .into_iter()
+            .map(|wake| SubagentUpdate {
+                status: self
+                    .lookup(&wake.agent_id)
+                    .map(|snap| snap.status)
+                    .unwrap_or(SubagentStatus::Completed),
+                agent_id: wake.agent_id,
+            })
+            .collect();
+        (updated, truncated)
+    }
+
+    async fn pin_followup(&self, cancel: &CancellationToken) -> Result<u64, SubagentError> {
+        let shared = Arc::clone(&self.shared);
+        let _lock = shared.taint_lock.lock().await;
+        if cancel.is_cancelled() {
+            return Err(SubagentError::Cancelled);
+        }
+        if shared.lifetime.is_cancelled() {
+            return Err(SubagentError::ShuttingDown);
+        }
+        {
+            let mut state = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.taint.charge_pending();
+        }
+        let rx = match shared.parent.begin_mark() {
+            Ok(rx) => rx,
+            Err(err) => {
+                let action = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .taint
+                    .discard_pending(None);
+                drop(_lock);
+                if let PinRollback::Clear { preserve } = action {
+                    let _ = shared.parent.rollback_mark(preserve).await;
+                }
+                return Err(err);
+            }
+        };
+        let mut rx = rx;
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+            _ = shared.lifetime.cancelled() => Err(SubagentError::ShuttingDown),
+            value = &mut rx => Ok(value),
+        };
+        match outcome {
+            Ok(Ok(Ok(id))) => {
+                shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .taint
+                    .keep(id);
+                Ok(id)
+            }
+            Ok(Ok(Err(message))) => {
+                let action = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .taint
+                    .discard_pending(None);
+                drop(_lock);
+                if let PinRollback::Clear { preserve } = action {
+                    let _ = shared.parent.rollback_mark(preserve).await;
+                }
+                Err(SubagentError::Runtime(message))
+            }
+            Ok(Err(_)) => {
+                let action = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .taint
+                    .discard_pending(None);
+                drop(_lock);
+                if let PinRollback::Clear { preserve } = action {
+                    let _ = shared.parent.rollback_mark(preserve).await;
+                }
+                Err(SubagentError::Runtime("session actor closed".into()))
+            }
+            Err(err) => {
+                let landed = match rx.try_recv() {
+                    Ok(Ok(id)) => Some(id),
+                    _ => None,
+                };
+                let action = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .taint
+                    .discard_pending(landed);
+                drop(_lock);
+                if let PinRollback::Clear { preserve } = action {
+                    let _ = shared.parent.rollback_mark(preserve).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn release_followup_pin(&self, kept_id: Option<u64>, charged: bool) {
+        if !charged && kept_id.is_none() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let _lock = shared.taint_lock.lock().await;
+        let action = {
+            let mut state = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match kept_id {
+                Some(id) => state.taint.release_kept(id),
+                None => state.taint.discard_pending(None),
+            }
+        };
+        if let PinRollback::Clear { preserve } = action {
+            let _ = shared.parent.rollback_mark(preserve).await;
+        }
+    }
+
+    async fn pause_gate(
+        &self,
+        phase: SpawnPause,
+        cancel: &CancellationToken,
+    ) -> Result<(), SubagentError> {
+        let gate = self
+            .shared
+            .gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(gate) = gate else {
+            return Ok(());
+        };
+        if gate.pause_at != phase {
+            return Ok(());
+        }
+        gate.entered_count.fetch_add(1, Ordering::SeqCst);
+        gate.entered.notify_waiters();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+            _ = self.shared.lifetime.cancelled() => Err(SubagentError::ShuttingDown),
+            _ = gate.release.notified() => Ok(()),
+        }
+    }
 }
 
 fn try_reserve(shared: &Shared) -> Result<(SlotGuard, u64), SubagentError> {
@@ -424,6 +1050,10 @@ struct Attempt {
     handle: Option<SessionHandle>,
     slot: Option<Arc<Mutex<Option<SessionHandle>>>>,
     drain: Option<JoinHandle<()>>,
+    commit_gate: Option<Arc<CommitGate>>,
+    child_view: Option<Arc<ChildView>>,
+    child_cmd: Option<tokio::sync::mpsc::UnboundedSender<SessionCommand>>,
+    last_accepted: Option<Arc<Mutex<Option<String>>>>,
     pinned: bool,
     checkpoint_id: Option<u64>,
     accepted: bool,
@@ -443,6 +1073,10 @@ async fn run_spawn(
         handle: None,
         slot: None,
         drain: None,
+        commit_gate: None,
+        child_view: None,
+        child_cmd: None,
+        last_accepted: None,
         pinned: false,
         checkpoint_id: None,
         accepted: false,
@@ -686,11 +1320,43 @@ impl Attempt {
             .handle
             .as_ref()
             .ok_or_else(|| SubagentError::Runtime("child session handle missing".into()))?;
-        let mut events = handle
+        let events = handle
             .subscribe()
             .map_err(|_| SubagentError::Runtime("child events unavailable".into()))?;
+        let gate = Arc::new(CommitGate::new());
+        let view = Arc::new(ChildView::new(Arc::clone(&handle.hub().admission)));
+        let agent_id = self
+            .agent_id
+            .clone()
+            .ok_or_else(|| SubagentError::Runtime("subagent id missing".into()))?;
+        let hook_view = Arc::clone(&view);
+        let hook_shared = Arc::clone(&self.shared);
+        let hook_agent = agent_id.clone();
+        *handle
+            .hub()
+            .prompt_started
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(move |prompt_id| {
+            hook_view.set_live(SubagentStatus::Running, Some(prompt_id.to_string()));
+            hook_view.status_notify.notify_waiters();
+            if resident_record(&hook_shared, &hook_agent) {
+                write_child_status(
+                    &hook_shared,
+                    &hook_agent,
+                    SubagentStatus::Running,
+                    Some(prompt_id.to_string()),
+                );
+            }
+        }));
+        let shared = Arc::clone(&self.shared);
+        let gate_for_task = Arc::clone(&gate);
+        let view_for_task = Arc::clone(&view);
+        self.commit_gate = Some(gate);
+        self.child_view = Some(view);
+        self.child_cmd = Some(handle.command_sender());
+        self.last_accepted = Some(handle.last_accepted_slot());
         self.drain = Some(tokio::spawn(async move {
-            while events.recv().await.is_some() {}
+            supervise_child(shared, agent_id, events, gate_for_task, view_for_task).await;
         }));
         Ok(())
     }
@@ -815,6 +1481,19 @@ impl Attempt {
             .drain
             .take()
             .ok_or_else(|| SubagentError::Runtime("child events unavailable".into()))?;
+        let cmd = self
+            .child_cmd
+            .take()
+            .ok_or_else(|| SubagentError::Runtime("child command channel missing".into()))?;
+        let view = self
+            .child_view
+            .take()
+            .ok_or_else(|| SubagentError::Runtime("child runtime view missing".into()))?;
+        let last_accepted = self
+            .last_accepted
+            .take()
+            .ok_or_else(|| SubagentError::Runtime("child submission slot missing".into()))?;
+        let commit_gate = self.commit_gate.take();
         {
             let mut state = self
                 .shared
@@ -824,6 +1503,10 @@ impl Attempt {
             if state.generation != generation {
                 self.handle = Some(handle);
                 self.drain = Some(events);
+                self.child_cmd = Some(cmd);
+                self.child_view = Some(view);
+                self.last_accepted = Some(last_accepted);
+                self.commit_gate = commit_gate;
                 return Err(SubagentError::Cancelled);
             }
             state.reserved = state.reserved.saturating_sub(1);
@@ -832,9 +1515,19 @@ impl Attempt {
                 guard.disarm();
             }
             state.records.insert(id.clone(), running.clone());
-            state
-                .runtimes
-                .insert(id.clone(), Resident { handle, events });
+            state.runtimes.insert(
+                id.clone(),
+                Resident {
+                    handle,
+                    events,
+                    cmd,
+                    view,
+                    last_accepted,
+                },
+            );
+        }
+        if let Some(gate) = commit_gate {
+            gate.open();
         }
         Ok(SubagentSpawnResult {
             agent_id: id,
@@ -933,4 +1626,261 @@ fn utc_now() -> String {
     chrono::Utc::now()
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string()
+}
+
+fn rollback_generation(shared: &Shared, written: u64) {
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.generation == written {
+        state.generation = state.generation.saturating_sub(1);
+    }
+}
+
+async fn note_followup_cancelled(
+    accepted: &mut oneshot::Receiver<Result<(), String>>,
+    shared: &Shared,
+) -> bool {
+    let gate = shared
+        .gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(gate) = gate {
+        if gate.pause_at == SpawnPause::CancelledAcceptBeforeClose {
+            let release = gate.release.notified();
+            tokio::pin!(release);
+            gate.entered_count.fetch_add(1, Ordering::SeqCst);
+            gate.entered.notify_waiters();
+            release.await;
+        }
+    }
+    accepted.close();
+    matches!(accepted.try_recv(), Ok(Ok(())))
+}
+
+async fn park_wait_gate(
+    gate: &SpawnTestGate,
+    cancel: &CancellationToken,
+    lifetime: &CancellationToken,
+) -> Result<(), SubagentError> {
+    gate.entered_count.fetch_add(1, Ordering::SeqCst);
+    gate.entered.notify_waiters();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+        _ = lifetime.cancelled() => Err(SubagentError::ShuttingDown),
+        _ = gate.release.notified() => Ok(()),
+    }
+}
+
+fn cap_notice(text: &str) -> (String, bool) {
+    if text.len() <= MAX_NOTICE_BYTES {
+        return (text.to_string(), false);
+    }
+    let mut end = MAX_NOTICE_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
+fn notice_from_outcome(
+    outcome: &TurnOutcome,
+    partial: &str,
+) -> Option<(SubagentNoticeStatus, String)> {
+    match outcome {
+        TurnOutcome::Completed { final_text } => {
+            Some((SubagentNoticeStatus::Completed, final_text.clone()))
+        }
+        TurnOutcome::Cancelled => {
+            if partial.is_empty() {
+                Some((SubagentNoticeStatus::Cancelled, CANCELLED_BODY.to_string()))
+            } else {
+                Some((SubagentNoticeStatus::Cancelled, partial.to_string()))
+            }
+        }
+        TurnOutcome::Error { message } => Some((SubagentNoticeStatus::Failed, message.clone())),
+        TurnOutcome::Empty => Some((
+            SubagentNoticeStatus::Failed,
+            "The model returned an empty response.".into(),
+        )),
+        TurnOutcome::StationarityEnded => Some((
+            SubagentNoticeStatus::Failed,
+            "The turn ended after repeated identical steps.".into(),
+        )),
+        TurnOutcome::MaxTurnsReached { limit } => Some((
+            SubagentNoticeStatus::Failed,
+            format!("The turn reached the maximum of {limit} steps."),
+        )),
+        TurnOutcome::Steered { .. } => None,
+    }
+}
+
+fn aggregate_status(status: SubagentNoticeStatus) -> SubagentStatus {
+    match status {
+        SubagentNoticeStatus::Completed => SubagentStatus::Completed,
+        SubagentNoticeStatus::Failed => SubagentStatus::Failed,
+        SubagentNoticeStatus::Cancelled => SubagentStatus::Cancelled,
+    }
+}
+
+fn resident_record(shared: &Shared, agent_id: &str) -> bool {
+    shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .records
+        .get(agent_id)
+        .is_some_and(|record| record.resident)
+}
+
+fn write_child_status(
+    shared: &Shared,
+    agent_id: &str,
+    status: SubagentStatus,
+    submission_id: Option<String>,
+) {
+    let record = {
+        let mut state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(record) = state.records.get_mut(agent_id) else {
+            return;
+        };
+        record.snapshot.status = status;
+        if let Some(submission_id) = submission_id {
+            record.snapshot.submission_id = Some(submission_id);
+        }
+        record.resident = true;
+        record.reloadable = true;
+        record.snapshot.resident = true;
+        record.snapshot.reloadable = true;
+        record.updated_at = utc_now();
+        record.clone()
+    };
+    let _ = shared.store.write_record(&record);
+}
+
+async fn publish_parent_notice(shared: &Shared, draft: SubagentNoticeDraft) -> Result<(), ()> {
+    let (tx, rx) = oneshot::channel();
+    shared
+        .parent
+        .cmd_tx
+        .send(SessionCommand::AppendSubagentNotice {
+            notice: draft,
+            respond_to: tx,
+        })
+        .map_err(|_| ())?;
+    match rx.await {
+        Ok(Ok(_)) => Ok(()),
+        _ => Err(()),
+    }
+}
+
+async fn supervise_child(
+    shared: Arc<Shared>,
+    agent_id: String,
+    mut events: SessionEventReceiver,
+    gate: Arc<CommitGate>,
+    view: Arc<ChildView>,
+) {
+    let mut buffered = Vec::new();
+    loop {
+        let notified = gate.notify.notified();
+        tokio::pin!(notified);
+        if gate.ready.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::select! {
+            biased;
+            event = events.recv() => {
+                match event {
+                    Some(event) => buffered.push(event),
+                    None => return,
+                }
+            }
+            _ = &mut notified => {}
+        }
+    }
+    let mut partial = String::new();
+    let mut noticed = BTreeSet::new();
+    for event in buffered {
+        apply_child_event(&shared, &agent_id, &view, &mut partial, &mut noticed, event).await;
+    }
+    while let Some(event) = events.recv().await {
+        apply_child_event(&shared, &agent_id, &view, &mut partial, &mut noticed, event).await;
+    }
+}
+
+async fn apply_child_event(
+    shared: &Shared,
+    agent_id: &str,
+    view: &ChildView,
+    partial: &mut String,
+    noticed: &mut BTreeSet<String>,
+    event: SessionEvent,
+) {
+    match event {
+        SessionEvent::PromptStarted { prompt_id, .. } => {
+            partial.clear();
+            view.admission.note_prompt_started(&prompt_id);
+            view.set_live(SubagentStatus::Running, Some(prompt_id.clone()));
+            if resident_record(shared, agent_id) {
+                write_child_status(shared, agent_id, SubagentStatus::Running, Some(prompt_id));
+            }
+            view.status_notify.notify_waiters();
+        }
+        SessionEvent::PromptQueueState { .. } => {}
+        SessionEvent::TextDelta { text } => {
+            partial.push_str(&text);
+        }
+        SessionEvent::TurnEnded { prompt_id, outcome } => {
+            let Some((status, message)) = notice_from_outcome(&outcome, partial) else {
+                return;
+            };
+            if !noticed.insert(prompt_id.clone()) {
+                return;
+            }
+            let (message, result_truncated) = cap_notice(&message);
+            let draft = SubagentNoticeDraft {
+                agent_id: agent_id.to_string(),
+                status,
+                submission_id: prompt_id.clone(),
+                message,
+                result_truncated,
+            };
+            loop {
+                match publish_parent_notice(shared, draft.clone()).await {
+                    Ok(()) => break,
+                    Err(()) => {
+                        if shared.lifetime.is_cancelled() {
+                            return;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+            let current = view.admission.running_prompt_id();
+            let newer = current.as_ref().is_some_and(|id| id != &prompt_id);
+            if !newer {
+                if view.admission.queued_pending() {
+                    view.set_live(SubagentStatus::Running, None);
+                    write_child_status(shared, agent_id, SubagentStatus::Running, None);
+                } else {
+                    let terminal = aggregate_status(status);
+                    view.set_live(terminal, None);
+                    write_child_status(shared, agent_id, terminal, None);
+                    view.admission.clear_running();
+                }
+            }
+            view.terminal_seq.fetch_add(1, Ordering::SeqCst);
+            view.status_notify.notify_waiters();
+            partial.clear();
+        }
+        SessionEvent::Usage { .. } => {}
+        _ => {}
+    }
 }
