@@ -1307,6 +1307,8 @@ pub enum ConfigWriteError {
     InvalidToml,
     #[error("skills.disabled is not an array")]
     DisabledNotArray,
+    #[error("model not in config")]
+    ModelNotInConfig,
 }
 
 pub type SkillsDisabledError = ConfigWriteError;
@@ -1430,6 +1432,151 @@ pub fn write_startup_selection(
     let has_key = document_has_api_key(&doc);
     write_config_atomic(path, &doc.to_string(), has_key)
         .map_err(|err| ConfigWriteError::Io(err.to_string()))
+}
+
+/// Write `level` onto an existing model row. `default` is the implicit
+/// provider's top-level `[[models]]`. A named route updates only that
+/// provider. Missing rows are left uncreated so a stub cannot turn reasoning off.
+pub fn write_model_thinking_level(
+    path: &Path,
+    route_name: &str,
+    model_id: &str,
+    level: ThinkingLevel,
+) -> Result<(), ConfigWriteError> {
+    let route_name = if route_name.is_empty() {
+        "default"
+    } else {
+        route_name
+    };
+    let model_id = model_id.trim();
+    if model_id.is_empty() {
+        return Err(ConfigWriteError::ModelNotInConfig);
+    }
+    let original = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ConfigWriteError::ModelNotInConfig);
+        }
+        Err(err) => return Err(ConfigWriteError::Io(err.to_string())),
+    };
+    let mut doc = original
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| ConfigWriteError::InvalidToml)?;
+    let level_name = level.as_str();
+    let found = if route_name == "default" {
+        match doc.get_mut("models") {
+            Some(models) => assign_model_thinking(models, model_id, level_name)?,
+            None => false,
+        }
+    } else {
+        assign_named_provider_thinking(&mut doc, route_name, model_id, level_name)?
+    };
+    if !found {
+        return Err(ConfigWriteError::ModelNotInConfig);
+    }
+    let has_key = document_has_api_key(&doc);
+    write_config_atomic(path, &doc.to_string(), has_key)
+        .map_err(|err| ConfigWriteError::Io(err.to_string()))
+}
+
+fn assign_named_provider_thinking(
+    doc: &mut toml_edit::DocumentMut,
+    route_name: &str,
+    model_id: &str,
+    level: &str,
+) -> Result<bool, ConfigWriteError> {
+    let Some(providers) = doc.get_mut("providers") else {
+        return Ok(false);
+    };
+    if let Some(tables) = providers.as_array_of_tables_mut() {
+        let mut found = false;
+        for provider in tables.iter_mut() {
+            if item_id(provider.get("id")).as_deref() != Some(route_name) {
+                continue;
+            }
+            if let Some(models) = provider.get_mut("models") {
+                if assign_model_thinking(models, model_id, level)? {
+                    found = true;
+                }
+            }
+        }
+        return Ok(found);
+    }
+    if let Some(array) = providers.as_array_mut() {
+        let mut found = false;
+        for value in array.iter_mut() {
+            let Some(provider) = value.as_inline_table_mut() else {
+                continue;
+            };
+            if value_id(provider.get("id")).as_deref() != Some(route_name) {
+                continue;
+            }
+            if let Some(models) = provider
+                .get_mut("models")
+                .and_then(toml_edit::Value::as_array_mut)
+            {
+                if assign_inline_models_thinking(models, model_id, level) {
+                    found = true;
+                }
+            }
+        }
+        return Ok(found);
+    }
+    Err(ConfigWriteError::InvalidToml)
+}
+
+fn assign_model_thinking(
+    models: &mut toml_edit::Item,
+    model_id: &str,
+    level: &str,
+) -> Result<bool, ConfigWriteError> {
+    if let Some(tables) = models.as_array_of_tables_mut() {
+        let mut found = false;
+        for table in tables.iter_mut() {
+            if item_id(table.get("id")).as_deref() == Some(model_id) {
+                table["thinking_level"] = toml_edit::value(level);
+                found = true;
+            }
+        }
+        return Ok(found);
+    }
+    if let Some(array) = models.as_array_mut() {
+        return Ok(assign_inline_models_thinking(array, model_id, level));
+    }
+    Err(ConfigWriteError::InvalidToml)
+}
+
+fn assign_inline_models_thinking(
+    models: &mut toml_edit::Array,
+    model_id: &str,
+    level: &str,
+) -> bool {
+    let mut found = false;
+    for value in models.iter_mut() {
+        let Some(table) = value.as_inline_table_mut() else {
+            continue;
+        };
+        if value_id(table.get("id")).as_deref() == Some(model_id) {
+            table.insert("thinking_level", level.into());
+            found = true;
+        }
+    }
+    found
+}
+
+fn item_id(item: Option<&toml_edit::Item>) -> Option<String> {
+    item.and_then(toml_edit::Item::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+fn value_id(value: Option<&toml_edit::Value>) -> Option<String> {
+    value
+        .and_then(toml_edit::Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 pub fn read_optional_top_level_string(
@@ -2758,6 +2905,317 @@ mod tests {
         write_follow_up_behavior(&path, FollowUpBehavior::Queue).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("follow_up_behavior = \"queue\""));
+    }
+
+    #[test]
+    fn write_model_thinking_level_updates_named_provider_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = r#"
+provider = "xisoft"
+model = "instruct_model"
+
+[[providers]]
+id = "xisoft"
+api_key = "secret"
+base_url = "http://example.invalid/v1"
+
+[[providers.models]]
+id = "instruct_model"
+name = "Qwen"
+reasoning = true
+thinking_level = "medium"
+
+[providers.models.thinking_level_map]
+off = "none"
+medium = "medium"
+high = "high"
+
+[[providers.models]]
+id = "other"
+reasoning = true
+thinking_level = "low"
+
+[providers.models.thinking_level_map]
+low = "low"
+
+[[providers]]
+id = "other-host"
+api_key = "other"
+base_url = "http://other.invalid/v1"
+
+[[providers.models]]
+id = "instruct_model"
+reasoning = true
+thinking_level = "low"
+
+[providers.models.thinking_level_map]
+low = "low"
+high = "high"
+"#;
+        std::fs::write(&path, original).unwrap();
+        write_model_thinking_level(
+            &path,
+            "xisoft",
+            "instruct_model",
+            protocol::ThinkingLevel::High,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("provider = \"xisoft\""));
+        assert!(text.contains("model = \"instruct_model\""));
+        assert!(text.contains("api_key = \"secret\""));
+        assert!(text.contains("name = \"Qwen\""));
+        assert!(text.contains("off = \"none\""));
+        let catalog = load_provider_catalog(Some(&text), "instruct_model").unwrap();
+        let xisoft = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "xisoft")
+            .unwrap();
+        assert_eq!(
+            xisoft
+                .models
+                .iter()
+                .find(|model| model.id == "instruct_model")
+                .unwrap()
+                .startup_thinking,
+            Some(protocol::ThinkingLevel::High)
+        );
+        assert_eq!(
+            xisoft
+                .models
+                .iter()
+                .find(|model| model.id == "other")
+                .unwrap()
+                .startup_thinking,
+            Some(protocol::ThinkingLevel::Low)
+        );
+        let other = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "other-host")
+            .unwrap();
+        assert_eq!(
+            other.models[0].startup_thinking,
+            Some(protocol::ThinkingLevel::Low)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn write_model_thinking_level_updates_implicit_models_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+model = "grok-4"
+api_key = "k"
+
+[[models]]
+id = "grok-4"
+reasoning = true
+thinking_level = "low"
+thinking_level_map = { low = "low", high = "high" }
+
+[[models]]
+id = "grok-3"
+reasoning = true
+thinking_level = "medium"
+thinking_level_map = { medium = "medium", high = "high" }
+
+[[providers]]
+id = "xai"
+base_url = "https://api.x.ai/v1"
+api_key = "named"
+
+[[providers.models]]
+id = "grok-4"
+reasoning = true
+thinking_level = "low"
+thinking_level_map = { low = "low", high = "high" }
+"#,
+        )
+        .unwrap();
+        write_model_thinking_level(&path, "default", "grok-4", protocol::ThinkingLevel::High)
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let catalog = load_provider_catalog(Some(&text), "grok-4").unwrap();
+        let implicit = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "default")
+            .unwrap();
+        assert_eq!(
+            implicit
+                .models
+                .iter()
+                .find(|model| model.id == "grok-4")
+                .unwrap()
+                .startup_thinking,
+            Some(protocol::ThinkingLevel::High)
+        );
+        assert_eq!(
+            implicit
+                .models
+                .iter()
+                .find(|model| model.id == "grok-3")
+                .unwrap()
+                .startup_thinking,
+            Some(protocol::ThinkingLevel::Medium)
+        );
+        let named = catalog
+            .providers
+            .iter()
+            .find(|provider| provider.route_name == "xai")
+            .unwrap();
+        assert_eq!(
+            named.models[0].startup_thinking,
+            Some(protocol::ThinkingLevel::Low)
+        );
+    }
+
+    #[test]
+    fn write_model_thinking_level_updates_inline_provider_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = r#"
+# Keep the startup selection and the other providers unchanged.
+provider = "named"
+model = "m"
+auth_scheme = "none"
+models = [{ id = "m", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }]
+providers = [
+    { id = "named", base_url = "https://named.example/v1", auth_scheme = "none", api_key = "secret", models = [{ id = "m", name = "Named model", context_window = 123000, reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }, { id = "other", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }] },
+    { id = "other-host", base_url = "https://other.example/v1", auth_scheme = "none", models = [{ id = "m", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }] },
+]
+"#;
+        std::fs::write(&path, original).unwrap();
+        write_model_thinking_level(&path, "named", "m", ThinkingLevel::High).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Keep the startup selection"));
+        let doc: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(doc["provider"].as_str(), Some("named"));
+        assert_eq!(doc["model"].as_str(), Some("m"));
+        let catalog = load_provider_catalog(Some(&text), "m").unwrap();
+        let levels: Vec<_> = catalog
+            .providers
+            .iter()
+            .flat_map(|provider| {
+                provider.models.iter().map(|model| {
+                    (
+                        provider.route_name.as_str(),
+                        model.id.as_str(),
+                        model.startup_thinking,
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(
+            levels,
+            vec![
+                ("default", "m", Some(ThinkingLevel::Low)),
+                ("named", "m", Some(ThinkingLevel::High)),
+                ("named", "other", Some(ThinkingLevel::Low)),
+                ("other-host", "m", Some(ThinkingLevel::Low)),
+            ]
+        );
+        let named = &catalog.providers[1];
+        assert_eq!(named.api_key.as_deref(), Some("secret"));
+        assert_eq!(named.models[0].name, "Named model");
+        assert_eq!(named.models[0].context_window, Some(123000));
+        assert_eq!(named.models[0].thinking_map[&ThinkingLevel::Low], "low");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn write_model_thinking_level_skips_unrelated_invalid_inline_models() {
+        let cases = [
+            (
+                "default",
+                r#"auth_scheme = "none"
+models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }, false]
+"#,
+            ),
+            (
+                "test",
+                r#"[[providers]]
+id = "test"
+base_url = "https://example.invalid/v1"
+auth_scheme = "none"
+models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }, false]
+"#,
+            ),
+            (
+                "test",
+                r#"providers = [false, { id = "test", base_url = "https://example.invalid/v1", auth_scheme = "none", models = [false, { id = "m", reasoning = true, thinking_level = "low", thinking_level_map = { low = "low", high = "high" } }, false] }]
+"#,
+            ),
+        ];
+        for (route, original) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let before = load_provider_catalog(Some(original), "m").unwrap();
+            assert_eq!(before.providers[0].route_name, route);
+            assert_eq!(before.providers[0].models.len(), 1);
+            assert_eq!(before.providers[0].models[0].id, "m");
+            std::fs::write(&path, original).unwrap();
+            write_model_thinking_level(&path, route, "m", ThinkingLevel::High).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let after = load_provider_catalog(Some(&text), "m").unwrap();
+            assert_eq!(
+                after.providers[0].models[0].startup_thinking,
+                Some(ThinkingLevel::High)
+            );
+            let doc: toml::Value = toml::from_str(&text).unwrap();
+            let models = if route == "default" {
+                &doc["models"]
+            } else {
+                let provider_index = if doc["providers"][0].is_bool() { 1 } else { 0 };
+                &doc["providers"][provider_index]["models"]
+            };
+            assert_eq!(models[0].as_bool(), Some(false));
+            assert_eq!(models[2].as_bool(), Some(false));
+            assert_eq!(
+                write_model_thinking_level(&path, route, "missing", ThinkingLevel::High),
+                Err(ConfigWriteError::ModelNotInConfig)
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn write_model_thinking_level_missing_row_leaves_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "model = \"grok-4\"\n";
+        std::fs::write(&path, original).unwrap();
+        let err =
+            write_model_thinking_level(&path, "default", "grok-4", protocol::ThinkingLevel::High)
+                .unwrap_err();
+        assert_eq!(err, ConfigWriteError::ModelNotInConfig);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let missing = dir.path().join("absent.toml");
+        let err = write_model_thinking_level(
+            &missing,
+            "xisoft",
+            "instruct_model",
+            protocol::ThinkingLevel::High,
+        )
+        .unwrap_err();
+        assert_eq!(err, ConfigWriteError::ModelNotInConfig);
+        assert!(!missing.exists());
     }
 
     #[test]

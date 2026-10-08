@@ -151,7 +151,7 @@ const COMMANDS: &[SlashEntry] = &[
     },
     SlashEntry {
         command: "/effort",
-        help: "Set reasoning effort for this session",
+        help: "Set reasoning effort for this model",
         tab: "/effort ",
         ghost: " [level]",
     },
@@ -659,7 +659,7 @@ mod tests {
                 ),
                 (
                     "/effort",
-                    "Set reasoning effort for this session",
+                    "Set reasoning effort for this model",
                     "/effort ",
                     " [level]"
                 ),

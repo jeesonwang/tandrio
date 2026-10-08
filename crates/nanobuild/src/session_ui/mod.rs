@@ -2094,6 +2094,150 @@ id = "grok-4"
         handle.send(SessionCommand::Shutdown);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn effort_during_rewind_saves_the_applied_model() {
+        use protocol::{ConversationResponse, RouteItem};
+        use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
+        use shell::{sampler_config_from_route, FollowUpRoute, TurnOutcome};
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = r#"
+provider = "alpha"
+model = "a"
+[[providers]]
+id = "alpha"
+base_url = "https://alpha.example/v1"
+auth_scheme = "none"
+model_discovery = false
+[[providers.models]]
+id = "a"
+reasoning = true
+thinking_level = "low"
+thinking_level_map = { low = "low", high = "high" }
+[[providers]]
+id = "beta"
+base_url = "https://beta.example/v1"
+auth_scheme = "none"
+model_discovery = false
+[[providers.models]]
+id = "b"
+reasoning = true
+thinking_level = "low"
+thinking_level_map = { low = "low", high = "high" }
+"#;
+        std::fs::write(&path, original).unwrap();
+        let mut catalog = crate::config::load_provider_catalog(Some(original), "a").unwrap();
+        let routes = crate::route_snapshots_from_catalog(&catalog);
+        let startup = routes[0].clone();
+        let beta = routes[1].clone();
+        let live = Arc::new(Mutex::new(startup.clone()));
+        let sampler_config = sampler_config_from_route(&startup, 85).unwrap();
+        let wiring =
+            SessionWiring::new(ProviderScope::new(ApiBackend::ChatCompletions, "test", "a"))
+                .with_route_catalog(routes, ThinkingLevel::Medium)
+                .with_route_slots(startup.clone(), live.clone())
+                .with_active_route(startup);
+        let mut memory = RouteMemory::from_wiring(&wiring, &sampler_config);
+        let chat = chat::ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        chat.append_route(RouteItem {
+            provider: "alpha".into(),
+            model: "a".into(),
+            thinking: Some(ThinkingLevel::Low),
+        })
+        .await
+        .unwrap();
+        let (scripted, _) = scripted_handle(vec![ScriptedResponse::Events(vec![
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("ok", vec![]),
+            },
+        ])]);
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            scripted,
+            chat,
+            Arc::new(AtomicPermission::deny_by_default()),
+            wiring,
+        );
+        let (prompt_tx, prompt_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "first".into(),
+            text: "before switch".into(),
+            image_spans: vec![],
+            route: FollowUpRoute::Queue,
+            respond_to: prompt_tx,
+        });
+        let outcome = timeout(Duration::from_secs(5), prompt_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        handle.set_route("beta".into(), "b".into()).await.unwrap();
+        let mut status = sample_status("b");
+        status.route_name = "beta".into();
+        status.model_id = "b".into();
+        status.reasoning = true;
+        status.thinking = Some(ThinkingLevel::Low);
+        status.thinking_map = beta.thinking_map;
+        let (rewind_tx, rewind_rx) = oneshot::channel();
+        handle.send(SessionCommand::Rewind {
+            target: None,
+            respond_to: rewind_tx,
+        });
+        let mut view = ModelProbe::hosted();
+        assert!(timeout(
+            Duration::from_secs(5),
+            super::overlay_build::handle_effort_command(
+                &handle,
+                Some("high".into()),
+                &mut status,
+                &mut catalog,
+                &mut memory,
+                Some(&path),
+                &mut view,
+            ),
+        )
+        .await
+        .unwrap());
+        assert_eq!(rewind_rx.await.unwrap().message, "rewound");
+        assert!(view.toasts.is_empty(), "{:?}", view.toasts);
+        assert_eq!(live.lock().unwrap().route_name, "alpha");
+        assert_eq!(
+            live.lock().unwrap().startup_thinking,
+            Some(ThinkingLevel::High)
+        );
+        let after = std::fs::read_to_string(&path).unwrap();
+        let saved = crate::config::load_provider_catalog(Some(&after), "a").unwrap();
+        let levels = |catalog: &ProviderCatalog| {
+            catalog
+                .providers
+                .iter()
+                .map(|p| (p.route_name.clone(), p.models[0].startup_thinking))
+                .collect::<Vec<_>>()
+        };
+        let expected = vec![
+            ("alpha".into(), Some(ThinkingLevel::High)),
+            ("beta".into(), Some(ThinkingLevel::Low)),
+        ];
+        assert_eq!(levels(&saved), expected);
+        assert_eq!(levels(&catalog), expected);
+        let doc: toml::Value = toml::from_str(&after).unwrap();
+        assert_eq!(doc["provider"].as_str(), Some("alpha"));
+        assert_eq!(doc["model"].as_str(), Some("a"));
+        handle.set_route("beta".into(), "b".into()).await.unwrap();
+        handle.set_route("alpha".into(), "a".into()).await.unwrap();
+        assert_eq!(
+            live.lock().unwrap().startup_thinking,
+            Some(ThinkingLevel::High)
+        );
+        handle.send(SessionCommand::Shutdown);
+    }
+
     #[tokio::test]
     async fn null_view_model_lists_catalog() {
         let home = tempfile::tempdir().unwrap();

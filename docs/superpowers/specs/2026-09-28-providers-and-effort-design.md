@@ -2,7 +2,7 @@
 
 日期：2026-09-28  
 状态：已实现  
-范围：`config.toml` 可以登记多家 provider；每个模型声明上下文、最大输出、输入模态和思考档；`/model` 与 `/effort` 只改当前会话。  
+范围：`config.toml` 可以登记多家 provider；每个模型声明上下文、最大输出、输入模态和思考档；`/model` 只改当前会话，`/effort` 换档后写回该模型的 `thinking_level`。\
 参考：Pi 的 `models.json` provider、`Model.contextWindow` / `maxTokens` / `input` / `reasoning` / `thinkingLevelMap`，以及 `getSupportedThinkingLevels` 的夹档。Grok `/effort` 的「不支持就不发请求」。nanobuild 现有的三套 API 编码。  
 姊妹 spec：`2026-09-11-tui-copy-status-model-design.md`、`2026-09-23-tui-settings-design.md`、`2026-09-24-image-input-design.md`、`2026-08-23-session-tui-design.md`、`2026-09-11-empty-session-discard-design.md`、`2026-09-24-rewind-picker-only-design.md`、`2026-09-18-compaction-strategy-design.md`。  
 不抄：Pi 的内置模型目录、OAuth、`/login`、`auth.json`、十几种 `thinkingFormat`、token budget、价格和缓存时长。不按模型改协议或 `base_url`。不按模型改图片缩放。
@@ -15,7 +15,7 @@
 - 旧的顶层 `api`、`base_url`、`api_key`、`model` 和 `[[models]]` 继续能启动，不必改文件。
 - 每个模型可以声明 `context_window`、`max_completion_tokens`、`input`、`reasoning` 和 `thinking_level_map`。
 - `/effort` 只列出当前模型映射里有的档，并把映射字符串放进该协议已有的思考字段。
-- `/model` 和 `/effort` 都不写 `config.toml`。下次启动仍看文件里的 `provider`、`model` 和模型上的 `thinking_level`。
+- `/model` 不写 `config.toml`。`/effort` 换档成功后，把这一档写回当前模型的 `thinking_level`。下次启动仍看文件里的 `provider`、`model` 和模型上的 `thinking_level`。
 - 恢复会话时能回到该文件最后一条仍有效的路由。
 
 ### 非目标
@@ -268,13 +268,15 @@ Messages 同时写思考开关和 effort，对齐 Pi 的 adaptive 路径，不�
 
 ## 9. `/effort`
 
-命令放在 `/model` 与 `/rename` 之间。帮助 `Set reasoning effort for this session`。幽灵字 ` [level]`。`/help` 与斜杠表一起加上它。
+命令放在 `/model` 与 `/rename` 之间。帮助 `Set reasoning effort for this model`。幽灵字 ` [level]`。`/help` 与斜杠表一起加上它。
 
 无参数：当前模型 `reasoning = false` 时 toast `does not support reasoning`，不打开卡。否则打开标题 `Effort` 的选择卡，只列当前映射里的档，顺序用第 5.2 节的固定顺序。当前档前缀 `› `。Enter 选中，Esc 关闭。
 
 一个参数：ASCII 大小写不敏感，命中后保存规范的小写档名。不在映射里则 toast `unknown effort: {用户输入} ({low, medium, high})`，括号内是该模型实际提供的档，逗号加空格。`reasoning = false` 时同样是 `does not support reasoning`，即使参数看起来像某一档。多于一个参数是 `InvalidUsage`，usage 为 `/effort [level]`。
 
-`/effort` 不看忙。已经发出的请求保持原档，下一轮才用新档。选中当前档只关卡，不 toast，不追加路由。
+`/effort` 不看忙。已经发出的请求保持原档，下一轮才用新档。选中当前档只关卡，不 toast，不追加路由，也不写文件。
+
+route 写成功之后，把规范档名写回该模型在 `config.toml` 里的 `thinking_level`。隐式 provider 写顶层 `[[models]]`，具名 provider 只写这家的 `[[providers.models]]`。不新建模型行，也不改启动模型、`default_thinking_level` 或其他模型。写失败时当前会话仍用新档，toast `thinking level save failed: {错误}`。写成功后，进程内这份目录和路由上的启动档一起更新，之后换走再换回用的是这一档。没有配置文件路径时只更新进程内的启动档。
 
 TUI 成功时不 toast。无叠层时 system 一行 `thinking {level}`；不支持时 system 一行 `does not support reasoning`。
 
@@ -343,7 +345,7 @@ TUI 成功时不 toast。无叠层时 system 一行 `thinking {level}`；不支�
 4. 确认成功：更新内存路由和 footer。无叠层时的 `model {标签}` 也在这一步打印。
 5. 确认失败：再追加一条内容为切换前路由的 route。补偿写成功后，磁盘上最后一条仍是旧路由，内存与 sampler 保持旧端点，toast `model switch failed`。补偿也写失败：内存保持旧路由，toast `route save failed`，并且在下一次成功让磁盘最后一条 route 与 sampler 对齐之前拒绝开始新的采样。
 
-`/effort` 不更换端点。验证之后先写 route；写入失败则思考档不变，toast `route save failed`。写成功后才更新会话里的思考档。
+`/effort` 不更换端点。验证之后先写 route；写入失败则思考档不变，toast `route save failed`。写成功后才更新会话里的思考档，再按第 9 节把档写回模型的 `thinking_level`。配置写失败不回滚会话档。
 
 ## 12. 测试
 
@@ -353,7 +355,7 @@ TUI 成功时不 toast。无叠层时 system 一行 `thinking {level}`；不支�
 - `--model xai/grok-4.7` 选中该对。裸 id 唯一时选中，重复时失败且错误里列出全部 `provider/id`。
 - 模型条目上的窗口压过发现。没写的字段才会发现。换模型后不保留上一模型的窗口，也不再使用启动时的命令行窗口。
 - `reasoning = true` 且没有有效映射的模型被跳过。`/effort` 在 `reasoning = false` 时不打开卡。
-- `/effort high` 写出对应协议的字段，值等于映射字符串。`minimal = "low"` 时请求里是 `low`。不支持的档 toast 含实际名单。
+- `/effort high` 写出对应协议的字段，值等于映射字符串。`minimal = "low"` 时请求里是 `low`。不支持的档 toast 含实际名单。换档成功后，该模型的 `thinking_level` 变成这一档，别的模型和启动模型不变；下次启动用这一档。文件里没有这一行时不新建模型，toast 保存失败，当前会话仍用新档。
 - 纯文本模型的请求副本没有图片块，JSONL 仍保留 `ImageRef`，并 toast 一次。换回支持图片的模型后同一张图会再次发送。
 - `/model` 在队列忙、压缩、rewind、skills reload 时不切换。`/effort` 在 turn 进行中仍改变下一轮的档。
 - Startup model 在多家时写 `provider` 与 `model`，不改变当前会话。只有隐式一家时不写 `provider`。
@@ -374,4 +376,4 @@ TUI 成功时不 toast。无叠层时 system 一行 `thinking {level}`；不支�
 
 ## 13. README
 
-中英文 README 的配置示例补 `[[providers]]`、模型能力字段和 `/effort`。写明旧的顶层连接键仍表示隐式这一家，`/model` 与 `/effort` 不写文件，名单不来自模型目录 URL。
+中英文 README 的配置示例补 `[[providers]]`、模型能力字段和 `/effort`。写明旧的顶层连接键仍表示隐式这一家，`/model` 不写文件，`/effort` 把选中的档写回该模型的 `thinking_level`，名单不来自模型目录 URL。

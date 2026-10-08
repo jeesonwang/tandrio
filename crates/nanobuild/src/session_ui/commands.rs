@@ -600,7 +600,17 @@ impl SessionRuntime {
                 .await;
             }
             ParsedInput::Slash(SlashCommand::Effort { level }) => {
-                if handle_effort_command(&self.handle, level, &mut self.status, view).await {
+                if handle_effort_command(
+                    &self.handle,
+                    level,
+                    &mut self.status,
+                    &mut self.catalog,
+                    &mut self.route_memory,
+                    self.config_path.as_deref(),
+                    view,
+                )
+                .await
+                {
                     self.sync_status_from_live();
                     publish_model_footer(view, &self.status, &self.catalog);
                     view.set_context_window(self.status.context_window);

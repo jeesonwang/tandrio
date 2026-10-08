@@ -13,8 +13,8 @@ use tokio::sync::oneshot;
 
 use crate::config::{
     available_provider_count, catalog_is_implicit_only, load_process_catalog, resolve_model_token,
-    write_skills_disabled, FollowUpBehavior, ModelCapabilities, ModelTokenError,
-    ProcessEndpointInputs, ProviderCatalog, ProviderDefinition,
+    write_model_thinking_level, write_skills_disabled, ConfigWriteError, FollowUpBehavior,
+    ModelCapabilities, ModelTokenError, ProcessEndpointInputs, ProviderCatalog, ProviderDefinition,
 };
 use crate::extensions_ui::{
     classify_skill_source, format_mcp_status, format_skills_status, mcp_tools_by_server,
@@ -729,6 +729,9 @@ pub(crate) async fn handle_effort_command(
     handle: &SessionHandle,
     level: Option<String>,
     status: &mut StatusSnapshot,
+    catalog: &mut ProviderCatalog,
+    memory: &mut RouteMemory,
+    config_path: Option<&Path>,
     view: &mut dyn SessionView,
 ) -> bool {
     if !status.reasoning {
@@ -776,6 +779,27 @@ pub(crate) async fn handle_effort_command(
             if !view.hosts_overlays() {
                 view.system(&format!("thinking {}", parsed.as_str()), SystemKind::Info);
             }
+            // Rewind can rebind the model while set_effort waits for its ack.
+            let (route_name, model_id) = {
+                let live = memory
+                    .live
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                (live.route_name.clone(), live.model_id.clone())
+            };
+            if let Err(err) = save_model_effort(
+                handle,
+                catalog,
+                memory,
+                config_path,
+                &route_name,
+                &model_id,
+                parsed,
+            )
+            .await
+            {
+                model_notice(view, &format!("thinking level save failed: {err}"));
+            }
             true
         }
         Err(err) if err == "unknown effort" => {
@@ -787,6 +811,51 @@ pub(crate) async fn handle_effort_command(
             false
         }
     }
+}
+
+async fn save_model_effort(
+    handle: &SessionHandle,
+    catalog: &mut ProviderCatalog,
+    memory: &mut RouteMemory,
+    config_path: Option<&Path>,
+    route_name: &str,
+    model_id: &str,
+    level: ThinkingLevel,
+) -> Result<(), ConfigWriteError> {
+    let route_name = if route_name.is_empty() {
+        "default"
+    } else {
+        route_name
+    };
+    if let Some(path) = config_path {
+        write_model_thinking_level(path, route_name, model_id, level)?;
+    }
+    if let Some(model) = catalog
+        .providers
+        .iter_mut()
+        .find(|provider| provider.route_name == route_name)
+        .and_then(|provider| {
+            provider
+                .models
+                .iter_mut()
+                .find(|model| model.id == model_id)
+        })
+    {
+        model.startup_thinking = Some(level);
+    }
+    if memory.startup.route_name == route_name && memory.startup.model_id == model_id {
+        memory.startup.startup_thinking = Some(level);
+    }
+    let mut routes = memory.routes();
+    for route in &mut routes {
+        if route.route_name == route_name && route.model_id == model_id {
+            route.startup_thinking = Some(level);
+        }
+    }
+    let default_level = memory.default_thinking_level();
+    memory.set_routes(routes.clone(), default_level);
+    handle.replace_routes(routes, default_level).await;
+    Ok(())
 }
 
 pub(crate) async fn handle_rename_command(
