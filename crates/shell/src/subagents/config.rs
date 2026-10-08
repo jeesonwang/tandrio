@@ -1,0 +1,241 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use agent::{AgentDefinition, PermissionMode, PromptMode};
+use async_trait::async_trait;
+use mcp::McpServerConfig;
+use protocol::{ApiBackend, AuthScheme, ThinkingLevel};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use skills::{DiscoveryRoots, SkillsConfig};
+use tools::{BashEnforcement, SessionPolicy};
+
+use crate::session::RouteSnapshot;
+
+/// Lowercase hex SHA-256 of the exact unexpanded definition bytes.
+pub fn definition_fingerprint(unexpanded_definition: &str) -> String {
+    let digest = Sha256::digest(unexpanded_definition.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigSourceRef {
+    File { path: PathBuf },
+    Builtin { name: String, version: String },
+    Ephemeral,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigRef {
+    pub source: ConfigSourceRef,
+    pub selector: String,
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialRef {
+    Env {
+        name: String,
+    },
+    ConfigEntry {
+        source: ConfigSourceRef,
+        selector: String,
+        revision: String,
+    },
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadConfigError {
+    SourceMissing,
+    ConfigChanged,
+    CredentialMissing,
+    EphemeralConfig,
+}
+
+impl ReloadConfigError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SourceMissing => "source_missing",
+            Self::ConfigChanged => "config_changed",
+            Self::CredentialMissing => "credential_missing",
+            Self::EphemeralConfig => "ephemeral_config",
+        }
+    }
+}
+
+impl std::fmt::Display for ReloadConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedAgentDefinition {
+    pub name: String,
+    pub description: String,
+    pub prompt_mode: String,
+    pub permission_mode: String,
+    pub tools: Vec<String>,
+    pub agents_md: bool,
+    pub model: Option<String>,
+}
+
+impl PersistedAgentDefinition {
+    pub fn from_definition(definition: &AgentDefinition) -> Self {
+        Self {
+            name: definition.name.clone(),
+            description: definition.description.clone(),
+            prompt_mode: prompt_mode_name(definition.prompt_mode).to_string(),
+            permission_mode: permission_mode_name(definition.permission_mode).to_string(),
+            tools: definition.tools.clone(),
+            agents_md: definition.agents_md,
+            model: definition.model.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedSessionPolicy {
+    pub writable_roots: Vec<PathBuf>,
+    pub enforce_workspace_boundary: bool,
+    pub bash_enforcement: String,
+    pub sandbox_available: bool,
+}
+
+impl PersistedSessionPolicy {
+    pub fn from_policy(policy: &SessionPolicy) -> Self {
+        Self {
+            writable_roots: policy.writable_roots.clone(),
+            enforce_workspace_boundary: policy.enforce_workspace_boundary,
+            bash_enforcement: bash_enforcement_name(policy.bash_enforcement).to_string(),
+            sandbox_available: policy.sandbox_available,
+        }
+    }
+}
+
+/// Non-secret route settings. The fingerprint lives on [`ConfigRef::revision`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedRouteSettings {
+    pub provider_id: String,
+    pub model_id: String,
+    pub api_backend: ApiBackend,
+    pub auth_scheme: AuthScheme,
+    pub base_url: String,
+    pub context_window: u64,
+    pub max_completion_tokens: u32,
+    pub context_window_overridden: bool,
+    pub max_completion_tokens_overridden: bool,
+    pub accepts_images: bool,
+    pub reasoning: bool,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub thinking_map: BTreeMap<ThinkingLevel, String>,
+    pub model_discovery: bool,
+    pub include_stream_options: bool,
+}
+
+impl PersistedRouteSettings {
+    pub fn from_route(route: &RouteSnapshot, thinking_level: Option<ThinkingLevel>) -> Self {
+        let endpoint = &route.endpoint;
+        Self {
+            provider_id: route.route_name.clone(),
+            model_id: route.model_id.clone(),
+            api_backend: endpoint.api_backend,
+            auth_scheme: endpoint.auth_scheme,
+            base_url: sanitize_base_url(&endpoint.base_url),
+            context_window: endpoint.context_window,
+            max_completion_tokens: endpoint.max_completion_tokens,
+            context_window_overridden: endpoint.context_window_overridden,
+            max_completion_tokens_overridden: endpoint.max_completion_tokens_overridden,
+            accepts_images: endpoint.accepts_images,
+            reasoning: route.reasoning,
+            thinking_level,
+            thinking_map: route.thinking_map.clone(),
+            model_discovery: endpoint.model_discovery,
+            include_stream_options: endpoint.include_stream_options,
+        }
+    }
+}
+
+/// Disk shape for a child. Version 1. Secrets stay out of this value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedChildConfig {
+    pub version: u32,
+    pub cwd: PathBuf,
+    pub definition: PersistedAgentDefinition,
+    pub policy: PersistedSessionPolicy,
+    pub skills: SkillsConfig,
+    pub discovery_roots: DiscoveryRoots,
+    pub auto_compact_threshold_percent: u8,
+    pub max_turns: u32,
+    pub route: PersistedRouteSettings,
+    pub provider: ConfigRef,
+    pub mcp: BTreeMap<String, ConfigRef>,
+    pub credential_refs: Vec<CredentialRef>,
+}
+
+/// In-memory child configuration. Expanded secrets stay here and are not serialized.
+#[derive(Clone, Debug)]
+pub struct ChildSessionConfig {
+    pub cwd: PathBuf,
+    pub definition: AgentDefinition,
+    pub route: RouteSnapshot,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub policy: SessionPolicy,
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    pub skills: SkillsConfig,
+    pub discovery_roots: DiscoveryRoots,
+    pub auto_compact_threshold_percent: u8,
+    pub max_turns: u32,
+    pub reload_spec: PersistedChildConfig,
+}
+
+#[async_trait]
+pub trait ChildConfigResolver: Send + Sync {
+    async fn resolve(
+        &self,
+        saved: &PersistedChildConfig,
+    ) -> Result<ChildSessionConfig, ReloadConfigError>;
+}
+
+pub(crate) fn sanitize_base_url(url: &str) -> String {
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, url),
+    };
+    let rest = rest.split('?').next().unwrap_or(rest);
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let rest = match rest.rfind('@') {
+        Some(index) => &rest[index + 1..],
+        None => rest,
+    };
+    match scheme {
+        Some(scheme) => format!("{scheme}://{rest}"),
+        None => rest.to_string(),
+    }
+}
+
+fn prompt_mode_name(mode: PromptMode) -> &'static str {
+    match mode {
+        PromptMode::Extend => "extend",
+        PromptMode::Full => "full",
+    }
+}
+
+fn permission_mode_name(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Default => "default",
+        PermissionMode::AcceptEdits => "accept_edits",
+        PermissionMode::BypassPermissions => "bypass_permissions",
+    }
+}
+
+fn bash_enforcement_name(enforcement: BashEnforcement) -> &'static str {
+    match enforcement {
+        BashEnforcement::Unrestricted => "unrestricted",
+        BashEnforcement::RequireSandbox => "require_sandbox",
+    }
+}

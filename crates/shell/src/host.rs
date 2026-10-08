@@ -16,7 +16,9 @@ use protocol::{ProviderScope, RouteItem, ThinkingLevel};
 use sampler::{SamplerConfig, SamplerHandle};
 use skills::SkillsConfig;
 use tokio::sync::mpsc;
-use tools::{PermissionHandle, SessionPolicy, ToolBridge};
+use tools::{FileOpLock, PermissionHandle, SessionPolicy, ToolBridge};
+
+use crate::subagents::ChildSessionConfig;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -49,6 +51,9 @@ pub struct SessionWiring {
     pub active_route: Option<RouteSnapshot>,
     /// New files append `active_route`. Resume never does.
     pub persist_new_route: bool,
+    /// Root sessions start enabled. Child sessions do not use this wiring.
+    pub subagents_enabled: bool,
+    file_op_lock: Option<FileOpLock>,
 }
 
 impl SessionWiring {
@@ -68,7 +73,19 @@ impl SessionWiring {
             live_route: None,
             active_route: None,
             persist_new_route: false,
+            subagents_enabled: true,
+            file_op_lock: None,
         }
+    }
+
+    pub fn with_subagents(mut self, enabled: bool) -> Self {
+        self.subagents_enabled = enabled;
+        self
+    }
+
+    pub fn with_file_op_lock(mut self, lock: FileOpLock) -> Self {
+        self.file_op_lock = Some(lock);
+        self
     }
 
     pub fn with_route_catalog(
@@ -141,8 +158,16 @@ struct BuiltTools {
     bridge: Arc<ToolBridge>,
 }
 
-fn build_agent_and_bridge(cwd: PathBuf, definition: AgentDefinition) -> BuiltTools {
-    let bridge = Arc::new(ToolBridge::mvp());
+fn build_agent_and_bridge(
+    cwd: PathBuf,
+    definition: AgentDefinition,
+    file_op_lock: Option<FileOpLock>,
+) -> BuiltTools {
+    let bridge = match file_op_lock {
+        Some(lock) => ToolBridge::mvp().with_file_op_lock(lock),
+        None => ToolBridge::mvp(),
+    };
+    let bridge = Arc::new(bridge);
     let agent = AgentBuilder::new(cwd, definition)
         .tools(bridge.clone())
         .build();
@@ -182,6 +207,7 @@ fn finish_session(
     let rewind = Arc::new(
         RewindState::new(chat.path()).with_writable_roots(wiring.policy.writable_roots.clone()),
     );
+    let mcp_servers = wiring.mcp_servers.clone();
     let extensions = {
         let runtime = ExtensionRuntime::new(
             wiring.mcp_servers,
@@ -232,7 +258,106 @@ fn finish_session(
         live_route: boot.live_route,
         rewind_test_hold: TurnCtx::idle_rewind_hold(),
     };
-    session::spawn(built.agent, turn_ctx, event_rx)
+    session::spawn(built.agent, turn_ctx, event_rx, mcp_servers, None)
+}
+
+pub(crate) async fn finish_child_session(
+    mut config: ChildSessionConfig,
+    session_path: PathBuf,
+    sampler: SamplerHandle,
+    permission: Arc<dyn PermissionHandle>,
+    file_op_lock: FileOpLock,
+    reload: bool,
+) -> Result<SessionHandle, HostError> {
+    let endpoint = &config.route.endpoint;
+    let provider_scope = sampler::derive_provider_scope(
+        endpoint.api_backend,
+        None,
+        config.route.model_id.clone(),
+        &endpoint.base_url,
+    )
+    .map_err(|err| HostError::Resume(err.to_string()))?;
+    sampler.set_auto_compact_threshold_percent(config.auto_compact_threshold_percent);
+    let bridge = Arc::new(ToolBridge::mvp().with_file_op_lock(file_op_lock));
+    let agent = AgentBuilder::new(config.cwd.clone(), config.definition.clone())
+        .tools(bridge.clone())
+        .build();
+    let chat = if reload {
+        ChatStateHandle::load_with_environment(
+            session_path,
+            agent.system_prompt.clone(),
+            Some(agent.environment_context.clone()),
+        )
+        .await?
+    } else {
+        ChatStateHandle::spawn_with_environment(
+            session_path,
+            agent.system_prompt.clone(),
+            Some(agent.environment_context.clone()),
+        )
+        .await?
+    };
+    let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
+    let (event_tx, event_rx) = session_event_channel();
+    let rewind = Arc::new(
+        RewindState::new(chat.path()).with_writable_roots(config.policy.writable_roots.clone()),
+    );
+    let mcp_servers = std::mem::take(&mut config.mcp_servers);
+    let runtime = ExtensionRuntime::new(
+        mcp_servers.clone(),
+        config.cwd.clone(),
+        config.skills.clone(),
+        config.discovery_roots.user_dir.clone(),
+        config.discovery_roots.home.clone(),
+        config.discovery_roots.config_dir.clone(),
+    );
+    let extensions = match &runtime.mcp {
+        Some(mcp) => ExtensionOps::from_runtime(Arc::clone(mcp)),
+        None => ExtensionOps::disabled(),
+    };
+    extensions.configure_skills(
+        config.skills.clone(),
+        config.discovery_roots.clone(),
+        Arc::clone(&runtime.skills),
+    );
+    extensions.publish_skills(&bridge);
+    let live_route = Arc::new(Mutex::new(config.route.clone()));
+    let turn_ctx = TurnCtx {
+        sampler,
+        sampler_events,
+        current_request_id: Arc::new(std::sync::Mutex::new(None)),
+        chat,
+        bridge,
+        permission,
+        cwd: config.cwd.clone(),
+        provider_scope,
+        policy: config.policy.clone(),
+        events: event_tx,
+        max_turns: Some(config.max_turns),
+        rewind,
+        compact: CompactPolicy::new(),
+        extensions,
+        cmd_tx: mpsc::unbounded_channel().0,
+        inject_pause: TurnCtx::idle_inject_pause(),
+        accepts_images: config.route.endpoint.accepts_images,
+        routes: vec![config.route.clone()],
+        default_thinking_level: config.thinking_level.unwrap_or(ThinkingLevel::Medium),
+        route_name: config.route.route_name.clone(),
+        reasoning: config.route.reasoning,
+        thinking_level: Arc::new(Mutex::new(config.thinking_level)),
+        thinking_map: config.route.thinking_map.clone(),
+        sampling_blocked: false,
+        startup_route: Some(config.route.clone()),
+        live_route: Some(Arc::clone(&live_route)),
+        rewind_test_hold: TurnCtx::idle_rewind_hold(),
+    };
+    Ok(session::spawn(
+        agent,
+        turn_ctx,
+        event_rx,
+        mcp_servers,
+        Some(config.reload_spec),
+    ))
 }
 
 impl AgentHost {
@@ -274,7 +399,7 @@ impl AgentHost {
         };
         wiring.provider_scope = sampler.provider_scope.clone();
         let cwd = tokio::fs::canonicalize(cwd).await?;
-        let built = build_agent_and_bridge(cwd.clone(), definition);
+        let built = build_agent_and_bridge(cwd.clone(), definition, wiring.file_op_lock.clone());
         let resuming = resume_path.is_some();
         let chat = match resume_path {
             Some(path) => ChatStateHandle::load_with_environment(
@@ -355,7 +480,7 @@ impl AgentHost {
         wiring: SessionWiring,
         max_turns: Option<u32>,
     ) -> SessionHandle {
-        let built = build_agent_and_bridge(cwd.clone(), definition);
+        let built = build_agent_and_bridge(cwd.clone(), definition, wiring.file_op_lock.clone());
         let boot = session_boot(&sampler, &wiring, max_turns);
         finish_session(cwd, built, sampler, chat, permission, wiring, boot)
     }
@@ -458,7 +583,7 @@ mod tests {
 
     #[test]
     fn agent_and_turn_ctx_share_the_single_tool_bridge() {
-        let built = build_agent_and_bridge(std::env::temp_dir(), AgentDefinition::builtin());
+        let built = build_agent_and_bridge(std::env::temp_dir(), AgentDefinition::builtin(), None);
         assert!(Arc::ptr_eq(&built.agent.tools, &built.bridge));
     }
 

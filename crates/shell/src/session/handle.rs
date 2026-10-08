@@ -1,19 +1,42 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chat::ChatStateHandle;
 use protocol::{ConversationItem, ImageSpan, ToolSpec};
 use skills::SkillInfo;
-use tokio::sync::{mpsc, oneshot};
-use tools::{PermissionHandle, SessionPolicy, ToolBridge};
+use tokio::sync::{mpsc, oneshot, watch};
+use tools::{FileOpLock, PermissionHandle, SessionPolicy, ToolBridge};
 
 use protocol::ThinkingLevel;
 
 use super::{
-    ExtensionOps, ExtensionSnapshot, InjectTestPause, RewindTestHold, RouteSnapshot,
-    SessionCommand, SessionEventReceiver, SubscribeError, TurnOutcome,
+    ExtensionOps, ExtensionSnapshot, FollowUpRoute, InjectTestPause, RewindTestHold, RouteSnapshot,
+    SessionCommand, SessionEventReceiver, ShutdownTestHold, SubscribeError, TurnOutcome,
 };
+use crate::subagents::ChildSessionConfig;
+
+const SHUTDOWN_IDLE: u8 = 0;
+const SHUTDOWN_STOPPING: u8 = 1;
+const SHUTDOWN_STOPPED: u8 = 2;
+
+struct ShutdownGate {
+    phase: AtomicU8,
+    result: watch::Sender<Option<Result<(), String>>>,
+    wait: watch::Receiver<Option<Result<(), String>>>,
+}
+
+impl ShutdownGate {
+    fn new() -> Self {
+        let (result, wait) = watch::channel(None);
+        Self {
+            phase: AtomicU8::new(SHUTDOWN_IDLE),
+            result,
+            wait,
+        }
+    }
+}
 
 pub struct SubmittedOperation {
     pub operation_id: String,
@@ -23,6 +46,20 @@ pub struct SubmittedOperation {
 pub struct SubmittedSkill {
     pub prompt_id: String,
     pub completion: oneshot::Receiver<Result<TurnOutcome, String>>,
+}
+
+pub struct SubmittedPrompt {
+    pub prompt_id: String,
+    pub accepted: oneshot::Receiver<Result<(), String>>,
+    pub completion: oneshot::Receiver<TurnOutcome>,
+}
+
+impl fmt::Debug for SubmittedPrompt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubmittedPrompt")
+            .field("prompt_id", &self.prompt_id)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct SessionHandle {
@@ -39,6 +76,9 @@ pub struct SessionHandle {
     chat: Option<ChatStateHandle>,
     inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
     rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
+    live_route: Option<Arc<Mutex<RouteSnapshot>>>,
+    shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    shutdown_gate: ShutdownGate,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -73,6 +113,9 @@ impl SessionHandle {
             chat: None,
             inject_pause: Arc::new(Mutex::new(None)),
             rewind_test_hold: Arc::new(Mutex::new(None)),
+            live_route: None,
+            shutdown_test_hold: Arc::new(Mutex::new(None)),
+            shutdown_gate: ShutdownGate::new(),
         }
     }
 
@@ -98,6 +141,109 @@ impl SessionHandle {
 
     pub fn set_rewind_test_hold(&self, hold: Option<RewindTestHold>) {
         *self.rewind_test_hold.lock().expect("rewind hold") = hold;
+    }
+
+    pub(crate) fn with_live_route(mut self, live_route: Option<Arc<Mutex<RouteSnapshot>>>) -> Self {
+        self.live_route = live_route;
+        self
+    }
+
+    pub(crate) fn with_shutdown_test_hold(
+        mut self,
+        shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    ) -> Self {
+        self.shutdown_test_hold = shutdown_test_hold;
+        self
+    }
+
+    pub fn set_shutdown_test_hold(&self, hold: Option<ShutdownTestHold>) {
+        *self.shutdown_test_hold.lock().expect("shutdown hold") = hold;
+    }
+
+    pub fn permission(&self) -> Arc<dyn PermissionHandle> {
+        Arc::clone(&self.permission)
+    }
+
+    pub fn extensions(&self) -> ExtensionOps {
+        self.extensions.clone()
+    }
+
+    pub fn live_route_slot(&self) -> Option<Arc<Mutex<RouteSnapshot>>> {
+        self.live_route.clone()
+    }
+
+    pub fn file_op_lock(&self) -> Option<FileOpLock> {
+        self.bridge
+            .as_ref()
+            .map(|bridge| bridge.file_op_lock().clone())
+    }
+
+    pub fn submit_prompt(&self, text: String) -> Result<SubmittedPrompt, String> {
+        let prompt_id = uuid::Uuid::now_v7().to_string();
+        let (accept_tx, accepted) = oneshot::channel();
+        let (done_tx, completion) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::SubmitSubagentPrompt {
+                prompt_id: prompt_id.clone(),
+                text,
+                image_spans: Vec::new(),
+                route: FollowUpRoute::Queue,
+                accept: accept_tx,
+                respond_to: done_tx,
+            })
+            .map_err(|_| "session actor closed".to_string())?;
+        Ok(SubmittedPrompt {
+            prompt_id,
+            accepted,
+            completion,
+        })
+    }
+
+    pub async fn shutdown(&self) -> Result<(), String> {
+        match self.shutdown_gate.phase.compare_exchange(
+            SHUTDOWN_IDLE,
+            SHUTDOWN_STOPPING,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => {
+                let (tx, rx) = oneshot::channel();
+                let result = if self
+                    .cmd_tx
+                    .send(SessionCommand::ConfirmShutdown { respond_to: tx })
+                    .is_err()
+                {
+                    Ok(())
+                } else {
+                    rx.await.unwrap_or(Ok(()))
+                };
+                let _ = self.shutdown_gate.result.send(Some(result.clone()));
+                self.shutdown_gate
+                    .phase
+                    .store(SHUTDOWN_STOPPED, Ordering::SeqCst);
+                result
+            }
+            Err(SHUTDOWN_STOPPING) => {
+                let mut wait = self.shutdown_gate.wait.clone();
+                loop {
+                    if let Some(result) = wait.borrow().clone() {
+                        return result;
+                    }
+                    if wait.changed().await.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
+    pub async fn snapshot_for_subagent(&self) -> Result<ChildSessionConfig, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::SnapshotForSubagent { respond_to: tx })
+            .map_err(|_| "session actor closed".to_string())?;
+        rx.await.map_err(|_| "session actor closed".to_string())?
     }
 
     pub(crate) fn with_session_policy(mut self, policy: SessionPolicy) -> Self {

@@ -1,6 +1,7 @@
 mod extensions;
 mod host;
 pub mod session;
+mod subagents;
 
 pub use extensions::{skill_extension_context, ExtensionRuntime, ExtensionTurnSnapshot};
 pub use host::{AgentHost, HostError, SessionWiring};
@@ -18,3 +19,8 @@ pub use session::{
     INTERJECTION_NOTE, SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
 };
 pub use skills::{SkillDiagnostic, SkillInfo, SkillsConfig};
+pub use subagents::{
+    definition_fingerprint, ChildConfigResolver, ChildSessionConfig, ChildSessionFactory,
+    ConfigRef, ConfigSourceRef, CredentialRef, PersistedAgentDefinition, PersistedChildConfig,
+    PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError,
+};

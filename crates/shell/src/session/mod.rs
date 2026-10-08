@@ -27,7 +27,7 @@ pub use events::{
     session_event_channel, QueuedKind, QueuedPromptView, SessionEvent, SessionEventReceiver,
     SessionEventSender, SessionOperation, SubscribeError,
 };
-pub use handle::{SessionHandle, SubmittedOperation, SubmittedSkill};
+pub use handle::{SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill};
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{
     bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
@@ -66,6 +66,14 @@ pub type SharedSamplerEvents =
 pub struct RewindTestHold {
     pub started: Arc<Notify>,
     pub release: Arc<Notify>,
+}
+
+/// Test gate observed at the start of shutdown, before cleanup replies.
+#[derive(Clone)]
+pub struct ShutdownTestHold {
+    pub started: Arc<Notify>,
+    pub release: Arc<Notify>,
+    pub fail_with: Option<String>,
 }
 
 #[derive(Clone)]
@@ -420,12 +428,30 @@ impl ExtensionOps {
         self.inner.epoch.store(epoch, Ordering::SeqCst);
     }
 
-    pub(crate) async fn shutdown_runtime(&self) {
+    pub(crate) async fn shutdown_runtime(&self) -> Result<(), String> {
         self.inner.lifetime.cancel();
-        if let Some(runtime) = &self.inner.runtime {
-            let _ = runtime.shutdown().await;
-        }
+        let result = match &self.inner.runtime {
+            Some(runtime) => runtime.shutdown().await.map_err(|err| err.to_string()),
+            None => Ok(()),
+        };
         self.force_clear_in_flight();
+        result
+    }
+
+    pub fn same_runtime(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn skills_config(&self) -> SkillsConfig {
+        self.inner
+            .skills_config
+            .lock()
+            .expect("skills_config")
+            .clone()
+    }
+
+    pub fn discovery_roots(&self) -> DiscoveryRoots {
+        self.inner.skill_roots.lock().expect("skill_roots").clone()
     }
 
     pub(crate) fn force_clear_in_flight(&self) {

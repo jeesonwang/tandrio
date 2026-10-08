@@ -266,6 +266,21 @@ pub enum SessionCommand {
         status: ExtensionServerStatus,
         next_generation: u64,
     },
+    SnapshotForSubagent {
+        respond_to: oneshot::Sender<Result<crate::subagents::ChildSessionConfig, String>>,
+    },
+    SubmitSubagentPrompt {
+        prompt_id: String,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        route: FollowUpRoute,
+        accept: oneshot::Sender<Result<(), String>>,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    },
+    /// Waits until cleanup finishes. [`SessionCommand::Shutdown`] stays fire-and-forget.
+    ConfirmShutdown {
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
     Shutdown,
 }
 

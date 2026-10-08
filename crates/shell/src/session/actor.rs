@@ -1,9 +1,10 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use agent::Agent;
-use protocol::{ImageSpan, InvocationOutcome};
+use mcp::McpServerConfig;
+use protocol::{AuthScheme, ImageSpan, InvocationOutcome};
 use skills::SkillCatalog;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -24,7 +25,12 @@ use super::steer::await_inject_pause;
 use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
     ExtensionOperationKind, ExtensionServerStatus, QueuedKind, QueuedPromptView, RewindReport,
-    RunningTurn, SessionCommand, SessionEvent, SessionOperation, TurnCtx, TurnOutcome, TurnRequest,
+    RouteSnapshot, RunningTurn, SessionCommand, SessionEvent, SessionOperation, ShutdownTestHold,
+    TurnCtx, TurnOutcome, TurnRequest,
+};
+use crate::subagents::{
+    definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef, CredentialRef,
+    PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
 };
 
 const EXTENSION_BUSY: &str = "busy";
@@ -95,6 +101,11 @@ pub(crate) struct SessionActor {
     active_leases: HashMap<u64, TurnKey>,
     delete_reply: Option<oneshot::Sender<Result<(), String>>>,
     exit_after_transition: bool,
+    mcp_servers: BTreeMap<String, McpServerConfig>,
+    reload_seed: Option<PersistedChildConfig>,
+    shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
+    shutdown_finished: bool,
 }
 
 impl SessionActor {
@@ -105,6 +116,9 @@ impl SessionActor {
         cmd_tx: mpsc::UnboundedSender<SessionCommand>,
         finished_tx: mpsc::UnboundedSender<TurnFinished>,
         finished_rx: mpsc::UnboundedReceiver<TurnFinished>,
+        mcp_servers: BTreeMap<String, McpServerConfig>,
+        reload_seed: Option<PersistedChildConfig>,
+        shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
     ) -> Self {
         let mut actor = Self {
             agent,
@@ -126,6 +140,11 @@ impl SessionActor {
             active_leases: HashMap::new(),
             delete_reply: None,
             exit_after_transition: false,
+            mcp_servers,
+            reload_seed,
+            shutdown_test_hold,
+            shutdown_replies: Vec::new(),
+            shutdown_finished: false,
         };
         actor.prime_initialize();
         actor
@@ -1060,24 +1079,7 @@ impl SessionActor {
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete
         ) || self.exit_after_transition
         {
-            self.fail_queue(TurnOutcome::Cancelled);
-            self.publish_queue_state();
-            self.cancel_skills_reload();
-            if let Some(op) = self.skills_reload.take() {
-                let _ = op.respond_to.send(Err("cancelled".into()));
-            }
-            self.shutdown_extension_op().await;
-            self.turn_ctx.bridge.kill_all_background().await;
-            if let Some(reply) = self.delete_reply.take() {
-                let result = self
-                    .turn_ctx
-                    .chat
-                    .delete()
-                    .await
-                    .map_err(|err| err.to_string());
-                let _ = reply.send(result);
-            }
-            self.publish_queue_state();
+            self.shutdown_session().await;
             return true;
         }
         self.flush_pending_skills_reload();
@@ -1116,15 +1118,6 @@ impl SessionActor {
             self.delete_reply = Some(reply);
         }
         self.shutdown_session().await;
-        if let Some(reply) = self.delete_reply.take() {
-            let result = self
-                .turn_ctx
-                .chat
-                .delete()
-                .await
-                .map_err(|err| err.to_string());
-            let _ = reply.send(result);
-        }
         true
     }
 
@@ -1159,17 +1152,259 @@ impl SessionActor {
         self.ack_finished_cancel_episode(&mut run.cancel_acks);
     }
 
+    fn note_shutdown_reply(&mut self, respond_to: oneshot::Sender<Result<(), String>>) {
+        if self.shutdown_finished {
+            let _ = respond_to.send(Ok(()));
+            return;
+        }
+        self.shutdown_replies.push(respond_to);
+    }
+
+    fn answer_snapshot(&self, respond_to: oneshot::Sender<Result<ChildSessionConfig, String>>) {
+        let _ = respond_to.send(self.child_snapshot());
+    }
+
+    fn admit_subagent_prompt(
+        &mut self,
+        prompt_id: String,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        route: FollowUpRoute,
+        accept: oneshot::Sender<Result<(), String>>,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    ) {
+        if self.shutdown_finished {
+            let _ = accept.send(Err("session shut down".into()));
+            let _ = respond_to.send(TurnOutcome::Cancelled);
+            return;
+        }
+        if self.turn_ctx.sampling_blocked && self.running.is_none() {
+            let _ = accept.send(Err("route is not sampleable".into()));
+            let _ = respond_to.send(TurnOutcome::Error {
+                message: "model switch failed".into(),
+            });
+            return;
+        }
+        let inject_target = match route {
+            FollowUpRoute::Queue => None,
+            FollowUpRoute::SteerCurrent { expected_target } => self
+                .admit_steer_target(&expected_target)
+                .then_some(expected_target),
+        };
+        let request = TurnRequest::Prompt { text, image_spans };
+        if self.running.is_some() {
+            self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
+            let _ = accept.send(Ok(()));
+            return;
+        }
+        if self.start_turn(prompt_id, request, respond_to) {
+            self.publish_queue_state();
+            let _ = accept.send(Ok(()));
+            return;
+        }
+        let _ = accept.send(Err("image attachment state invalid".into()));
+    }
+
+    fn child_snapshot(&self) -> Result<ChildSessionConfig, String> {
+        if self.turn_ctx.sampling_blocked {
+            return Err("route is not sampleable".into());
+        }
+        let endpoint = in_effect_endpoint(&self.turn_ctx.sampler, self.turn_ctx.accepts_images);
+        let thinking = self.stored_thinking();
+        let route = RouteSnapshot {
+            route_name: self.turn_ctx.route_name.clone(),
+            model_id: endpoint.model.clone(),
+            endpoint,
+            reasoning: self.turn_ctx.reasoning,
+            startup_thinking: thinking,
+            thinking_map: self.turn_ctx.thinking_map.clone(),
+        };
+        let definition = self.agent.definition.clone();
+        let policy = self.turn_ctx.policy.clone();
+        let skills = self.turn_ctx.extensions.skills_config();
+        let discovery_roots = self.turn_ctx.extensions.discovery_roots();
+        let max_turns = self.turn_ctx.max_turns.unwrap_or(100);
+        let auto_compact_threshold_percent = self.turn_ctx.sampler.auto_compact_threshold_percent();
+        let mut reload_spec = match &self.reload_seed {
+            Some(seed) => seed.clone(),
+            None => self.ephemeral_reload_spec(&route),
+        };
+        reload_spec.version = 1;
+        reload_spec.cwd = self.turn_ctx.cwd.clone();
+        reload_spec.definition = PersistedAgentDefinition::from_definition(&definition);
+        reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
+        reload_spec.skills = skills.clone();
+        reload_spec.discovery_roots = discovery_roots.clone();
+        reload_spec.auto_compact_threshold_percent = auto_compact_threshold_percent;
+        reload_spec.max_turns = max_turns;
+        reload_spec.route = PersistedRouteSettings::from_route(&route, thinking);
+        Ok(ChildSessionConfig {
+            cwd: self.turn_ctx.cwd.clone(),
+            definition,
+            route,
+            thinking_level: thinking,
+            policy,
+            mcp_servers: self.mcp_servers.clone(),
+            skills,
+            discovery_roots,
+            auto_compact_threshold_percent,
+            max_turns,
+            reload_spec,
+        })
+    }
+
+    fn ephemeral_reload_spec(&self, route: &RouteSnapshot) -> PersistedChildConfig {
+        let revision = definition_fingerprint("");
+        let mut mcp = BTreeMap::new();
+        for name in self.mcp_servers.keys() {
+            mcp.insert(
+                name.clone(),
+                ConfigRef {
+                    source: ConfigSourceRef::Ephemeral,
+                    selector: name.clone(),
+                    revision: revision.clone(),
+                },
+            );
+        }
+        let credential_refs = if route.endpoint.auth_scheme == AuthScheme::None {
+            Vec::new()
+        } else {
+            vec![CredentialRef::Unavailable]
+        };
+        PersistedChildConfig {
+            version: 1,
+            cwd: self.turn_ctx.cwd.clone(),
+            definition: PersistedAgentDefinition::from_definition(&self.agent.definition),
+            policy: PersistedSessionPolicy::from_policy(&self.turn_ctx.policy),
+            skills: self.turn_ctx.extensions.skills_config(),
+            discovery_roots: self.turn_ctx.extensions.discovery_roots(),
+            auto_compact_threshold_percent: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+            max_turns: self.turn_ctx.max_turns.unwrap_or(100),
+            route: PersistedRouteSettings::from_route(route, self.stored_thinking()),
+            provider: ConfigRef {
+                source: ConfigSourceRef::Ephemeral,
+                selector: route.model_id.clone(),
+                revision,
+            },
+            mcp,
+            credential_refs,
+        }
+    }
+
+    fn discard_unprocessed(&mut self) {
+        while let Ok(cmd) = self.mailbox.try_recv() {
+            self.nack_unprocessed(cmd);
+        }
+        while let Some(cmd) = self.deferred.pop_front() {
+            self.nack_unprocessed(cmd);
+        }
+    }
+
+    fn nack_unprocessed(&mut self, cmd: SessionCommand) {
+        match cmd {
+            SessionCommand::SubmitSubagentPrompt {
+                accept, respond_to, ..
+            } => {
+                let _ = accept.send(Err("session shut down".into()));
+                let _ = respond_to.send(TurnOutcome::Cancelled);
+            }
+            SessionCommand::Prompt { respond_to, .. }
+            | SessionCommand::SkillPrompt { respond_to, .. } => {
+                let _ = respond_to.send(TurnOutcome::Cancelled);
+            }
+            SessionCommand::SnapshotForSubagent { respond_to } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::ConfirmShutdown { respond_to } => {
+                self.shutdown_replies.push(respond_to);
+            }
+            SessionCommand::GetItems { respond_to } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::Delete { respond_to } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::Compact { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::Rewind { respond_to, .. } => {
+                let _ = respond_to.send(RewindReport::error("session shut down"));
+            }
+            SessionCommand::SetRoute { respond_to, .. }
+            | SessionCommand::SetModel { respond_to, .. }
+            | SessionCommand::SetEffort { respond_to, .. }
+            | SessionCommand::SetSkillEnabled { respond_to, .. }
+            | SessionCommand::Reconnect { respond_to, .. }
+            | SessionCommand::Reload { respond_to, .. }
+            | SessionCommand::SkillsReload { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                let _ = respond_to.send(());
+            }
+            SessionCommand::ReadAutoCompactThreshold { respond_to } => {
+                let _ = respond_to.send(self.turn_ctx.sampler.auto_compact_threshold_percent());
+            }
+            SessionCommand::QueueTake { respond_to, .. } => {
+                let _ = respond_to.send(None);
+            }
+            SessionCommand::Cancel { respond_to, .. } => {
+                let _ = respond_to.send(Vec::new());
+            }
+            SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                let _ = respond_to.send(None);
+            }
+            _ => {}
+        }
+    }
+
     async fn shutdown_session(&mut self) {
+        if self.shutdown_finished {
+            return;
+        }
+        self.shutdown_finished = true;
+        let hold = self
+            .shutdown_test_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut failure = None;
+        if let Some(hold) = hold {
+            hold.started.notify_one();
+            hold.release.notified().await;
+            failure = hold.fail_with;
+        }
         self.fail_queue(TurnOutcome::Cancelled);
         self.publish_queue_state();
         self.cancel_skills_reload();
         if let Some(op) = self.skills_reload.take() {
             let _ = op.respond_to.send(Err("cancelled".into()));
         }
-        self.shutdown_extension_op().await;
+        if let Err(error) = self.shutdown_extension_op().await {
+            if failure.is_none() {
+                failure = Some(error);
+            }
+        }
         self.shutdown_running().await;
         self.publish_queue_state();
         self.turn_ctx.bridge.kill_all_background().await;
+        self.discard_unprocessed();
+        if let Some(reply) = self.delete_reply.take() {
+            let result = self
+                .turn_ctx
+                .chat
+                .delete()
+                .await
+                .map_err(|err| err.to_string());
+            let _ = reply.send(result);
+        }
+        let result = match failure {
+            Some(message) => Err(message),
+            None => Ok(()),
+        };
+        for reply in self.shutdown_replies.drain(..) {
+            let _ = reply.send(result.clone());
+        }
     }
 
     fn bump_epoch(&mut self) {
@@ -1278,14 +1513,13 @@ impl SessionActor {
         op.cancel.cancel();
     }
 
-    async fn shutdown_extension_op(&mut self) {
+    async fn shutdown_extension_op(&mut self) -> Result<(), String> {
         self.bump_epoch();
         let Some(op) = self.extension_op.take() else {
-            self.turn_ctx.extensions.shutdown_runtime().await;
-            return;
+            return self.turn_ctx.extensions.shutdown_runtime().await;
         };
         op.cancel.cancel();
-        self.turn_ctx.extensions.shutdown_runtime().await;
+        let result = self.turn_ctx.extensions.shutdown_runtime().await;
         op.join.abort();
         let _ = op.join.await;
         if let Some(tx) = op.respond_to {
@@ -1302,6 +1536,7 @@ impl SessionActor {
                 in_flight: false,
                 error: Some("cancelled".into()),
             });
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1804,6 +2039,32 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                     }
+                    Some(SessionCommand::ConfirmShutdown { respond_to }) => {
+                        shutting_down = true;
+                        self.note_shutdown_reply(respond_to);
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                    }
+                    Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
+                        self.answer_snapshot(respond_to);
+                    }
+                    Some(SessionCommand::SubmitSubagentPrompt {
+                        prompt_id,
+                        text,
+                        image_spans,
+                        route,
+                        accept,
+                        respond_to,
+                    }) => {
+                        self.admit_subagent_prompt(
+                            prompt_id,
+                            text,
+                            image_spans,
+                            route,
+                            accept,
+                            respond_to,
+                        );
+                    }
                     Some(SessionCommand::Cancel {
                         drop_queue,
                         quiet_drop,
@@ -1972,17 +2233,10 @@ impl SessionActor {
             let _ = ack.send(batch.clone());
         }
         if shutting_down {
-            self.shutdown_extension_op().await;
-            self.turn_ctx.bridge.kill_all_background().await;
             if let Some(reply) = delete_reply {
-                let result = self
-                    .turn_ctx
-                    .chat
-                    .delete()
-                    .await
-                    .map_err(|err| err.to_string());
-                let _ = reply.send(result);
+                self.delete_reply = Some(reply);
             }
+            self.shutdown_session().await;
             return (true, report);
         }
         self.maybe_start_next();
@@ -2022,6 +2276,33 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                    }
+                    Some(SessionCommand::ConfirmShutdown { respond_to }) => {
+                        shutting_down = true;
+                        self.note_shutdown_reply(respond_to);
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                        cancel.cancel();
+                    }
+                    Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
+                        self.answer_snapshot(respond_to);
+                    }
+                    Some(SessionCommand::SubmitSubagentPrompt {
+                        prompt_id,
+                        text,
+                        image_spans,
+                        route,
+                        accept,
+                        respond_to,
+                    }) => {
+                        self.admit_subagent_prompt(
+                            prompt_id,
+                            text,
+                            image_spans,
+                            route,
+                            accept,
+                            respond_to,
+                        );
                     }
                     Some(SessionCommand::Cancel {
                         drop_queue,
@@ -2211,17 +2492,10 @@ impl SessionActor {
         }
 
         if shutting_down {
-            self.shutdown_extension_op().await;
-            self.turn_ctx.bridge.kill_all_background().await;
             if let Some(reply) = delete_reply {
-                let result = self
-                    .turn_ctx
-                    .chat
-                    .delete()
-                    .await
-                    .map_err(|err| err.to_string());
-                let _ = reply.send(result);
+                self.delete_reply = Some(reply);
             }
+            self.shutdown_session().await;
             return true;
         }
         self.maybe_start_next();
@@ -2523,6 +2797,32 @@ impl SessionActor {
                         status,
                         next_generation,
                     );
+                }
+                Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
+                    self.answer_snapshot(respond_to);
+                }
+                Some(SessionCommand::SubmitSubagentPrompt {
+                    prompt_id,
+                    text,
+                    image_spans,
+                    route,
+                    accept,
+                    respond_to,
+                }) => {
+                    self.admit_subagent_prompt(
+                        prompt_id,
+                        text,
+                        image_spans,
+                        route,
+                        accept,
+                        respond_to,
+                    );
+                }
+                Some(SessionCommand::ConfirmShutdown { respond_to }) => {
+                    self.note_shutdown_reply(respond_to);
+                    if self.begin_shutdown_or_delete(None).await {
+                        stop = true;
+                    }
                 }
                 Some(SessionCommand::Shutdown) => {
                     if self.begin_shutdown_or_delete(None).await {

@@ -1,14 +1,19 @@
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use super::actor::SessionActor;
-use super::{SessionEventReceiver, SessionHandle, TurnCtx};
+use super::{SessionEventReceiver, SessionHandle, ShutdownTestHold, TurnCtx};
+use crate::subagents::PersistedChildConfig;
 use agent::Agent;
+use mcp::McpServerConfig;
 use tokio::sync::mpsc;
 
 pub(crate) fn spawn(
     agent: Agent,
     turn_ctx: TurnCtx,
     event_rx: SessionEventReceiver,
+    mcp_servers: BTreeMap<String, McpServerConfig>,
+    reload_seed: Option<PersistedChildConfig>,
 ) -> SessionHandle {
     debug_assert!(Arc::ptr_eq(&agent.tools, &turn_ctx.bridge));
     let (cmd_tx, mailbox) = mpsc::unbounded_channel();
@@ -29,6 +34,8 @@ pub(crate) fn spawn(
     let bridge = turn_ctx.bridge.clone();
     let inject_pause = turn_ctx.inject_pause.clone();
     let rewind_test_hold = turn_ctx.rewind_test_hold.clone();
+    let live_route = turn_ctx.live_route.clone();
+    let shutdown_test_hold = Arc::new(Mutex::new(None::<ShutdownTestHold>));
     tokio::spawn(
         SessionActor::new(
             agent,
@@ -37,6 +44,9 @@ pub(crate) fn spawn(
             cmd_tx.clone(),
             finished_tx,
             finished_rx,
+            mcp_servers,
+            reload_seed,
+            Arc::clone(&shutdown_test_hold),
         )
         .run(),
     );
@@ -47,4 +57,6 @@ pub(crate) fn spawn(
         .with_chat(chat)
         .with_inject_pause(inject_pause)
         .with_rewind_test_hold(rewind_test_hold)
+        .with_live_route(live_route)
+        .with_shutdown_test_hold(shutdown_test_hold)
 }
