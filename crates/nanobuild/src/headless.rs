@@ -74,7 +74,7 @@ pub async fn run_headless(
     }
 
     let outcome = outcome.expect("loop exits only with outcome");
-    match outcome {
+    let code = match outcome {
         TurnOutcome::Completed { final_text } => {
             let _ = writeln!(stdout, "{final_text}");
             0
@@ -103,7 +103,32 @@ pub async fn run_headless(
             );
             1
         }
+    };
+    // TurnEnded stops the live read. A child update can still be queued, or
+    // not sent yet, when the parent turn ends. Drain, then name every current
+    // snapshot so an error or interrupt still reports the child id.
+    while let Ok(event) = events.try_recv() {
+        let _ = write_headless_event(
+            stderr,
+            &event,
+            &mut latest_todo_generation,
+            &mut images_omitted_noted,
+        );
     }
+    if let Ok(rows) = handle.subagents().await {
+        for row in rows {
+            let _ = writeln!(stderr, "subagent {} {:?}", row.agent_id, row.status);
+        }
+    }
+    if let Err(err) = handle.shutdown_subagents().await {
+        let target = crate::session_ui::subagent_failure_target(&err);
+        let _ = writeln!(stderr, "subagent cleanup failed: {target}");
+        if code == 0 {
+            return 1;
+        }
+        return code;
+    }
+    code
 }
 
 fn write_headless_event(
@@ -154,6 +179,13 @@ fn write_headless_event(
             }
         }
         SessionEvent::TurnEnded { .. } => return Ok(true),
+        SessionEvent::SubagentUpdated { snapshot } => {
+            writeln!(
+                stderr,
+                "subagent {} {:?}",
+                snapshot.agent_id, snapshot.status
+            )?;
+        }
         _ => {}
     }
     Ok(false)

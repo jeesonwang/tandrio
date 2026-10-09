@@ -383,6 +383,7 @@ impl SessionRuntime {
                 let allowed = decision != PermissionDecision::Deny;
                 let _ = ask.reply.send(decision);
                 view.permission_resolved(allowed);
+                super::session_ops::promote_permission_ask(self, view);
             }
             return None;
         }
@@ -535,6 +536,9 @@ impl SessionRuntime {
                     view,
                     server,
                 );
+            }
+            ParsedInput::Slash(SlashCommand::Agents) => {
+                let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Agents));
             }
             ParsedInput::Slash(SlashCommand::SkillsList) => {
                 open_skills_overlay(

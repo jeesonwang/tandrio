@@ -30,10 +30,11 @@ use super::runtime::{
 };
 use super::session_ops::{
     apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui, delete_pending,
-    dismiss_delete_overlay, finish_session_loop, handle_exit, host_session_factory,
-    install_prepared_session, maybe_enter_creating_from_cancel, maybe_enter_creating_from_waiting,
-    remember_exit_after_cancel, take_turn_ended_restore, SessionFactory, SessionReplacePhase,
-    TurnEndedRestore,
+    dismiss_delete_overlay, drop_agent_permission_asks, finish_session_loop, handle_exit,
+    host_session_factory, install_prepared_session, maybe_enter_creating_from_cancel,
+    maybe_enter_creating_from_waiting, permission_should_drop, queue_permission_ask,
+    remember_exit_after_cancel, settle_idle_permissions, take_turn_ended_restore, SessionFactory,
+    SessionReplacePhase, TurnEndedRestore,
 };
 use super::TerminalEvents;
 
@@ -209,6 +210,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         skill_home,
         queue: PromptQueueView::default(),
         active_ask: None,
+        queued_asks: std::collections::VecDeque::new(),
         cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,
@@ -283,6 +285,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     view.set_skill_slash_entries(&skill_slash_entries(&rt.skills_cache));
     super::session_ops::bind_view_session_images(view, &rt.handle);
     crate::tui::prewarm_image_pasteboard();
+    match rt.handle.subagents().await {
+        Ok(rows) => view.set_subagents(&rows),
+        Err(_) => view.system("subagent list unavailable", SystemKind::Error),
+    }
 
     if let Some(text) = first_prompt {
         if !text.is_empty() {
@@ -297,6 +303,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     }
 
     loop {
+        settle_idle_permissions(&mut rt, view);
         let stop_subagents = matches!(
             rt.replace_phase,
             Some(SessionReplacePhase::Creating {
@@ -325,17 +332,31 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             biased;
             ask = asks_rx.recv() => if let Some(ask) = ask {
                 dismiss_delete_overlay(&mut rt.pending_delete, view);
-                let name = ask.display_name();
-                if let Some(preview) = &ask.preview {
-                    view.set_permission_preview(&name, preview);
-                } else {
-                    view.set_permission_ask(Some((&name, &ask.summary)));
-                }
-                rt.active_ask = Some(ask);
+                queue_permission_ask(&mut rt, view, ask);
             },
             event = events.recv(), if rt.delete_rx.is_none() => match event {
                 Some(event) => {
                     view.apply_event(&event);
+                    if let SessionEvent::SubagentUpdated { snapshot } = &event {
+                        match rt.handle.subagents().await {
+                            Ok(rows) => view.set_subagents(&rows),
+                            Err(_) => {
+                                view.system("subagent list unavailable", SystemKind::Error);
+                            }
+                        }
+                        if let Ok(items) = rt.handle.items().await {
+                            view.sync_subagent_notices(&items);
+                        }
+                        if permission_should_drop(snapshot.status, snapshot.resident) {
+                            let dropped =
+                                drop_agent_permission_asks(&mut rt, &snapshot.agent_id);
+                            if dropped {
+                                settle_idle_permissions(&mut rt, view);
+                            } else if rt.active_ask.is_none() {
+                                settle_idle_permissions(&mut rt, view);
+                            }
+                        }
+                    }
                     rt.apply_prompt_lifecycle(&event, view);
                     if matches!(event, SessionEvent::PromptStarted { .. }) {
                         rt.images_omitted_noted = false;
@@ -417,6 +438,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                     &mut rt.after_cancel,
                                     &rt.handle,
                                     &mut rt.delete_rx,
+                                    view,
                                 )
                                 .await
                                 {
@@ -456,6 +478,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         &mut rt.after_cancel,
                         &rt.handle,
                         &mut rt.delete_rx,
+                        view,
                     )
                     .await
                     {
@@ -626,6 +649,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     &mut rt.after_cancel,
                     &rt.handle,
                     &mut rt.delete_rx,
+                    view,
                 )
                 .await
                 {
@@ -652,6 +676,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         {
                             let _ = rt.handle.delete().await;
                         }
+                        rt.queued_asks.clear();
                         install_prepared_session(
                             &mut rt.handle,
                             &mut events,
@@ -673,7 +698,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             view,
                             prepared,
                             branch.as_deref(),
-                        );
+                        )
+                        .await;
                         rt.echoed.clear();
                         rt.running_key = None;
                         rt.status.used_tokens = None;

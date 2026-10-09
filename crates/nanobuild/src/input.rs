@@ -35,6 +35,7 @@ pub enum SlashCommand {
     Queue,
     Steer,
     Settings,
+    Agents,
     InvalidUsage {
         command: &'static str,
         usage: &'static str,
@@ -142,6 +143,11 @@ pub fn parse_input(line: &str) -> ParsedInput {
                 command: "/settings",
                 usage: "/settings",
             },
+            "/agents" if parts.next().is_none() => SlashCommand::Agents,
+            "/agents" => SlashCommand::InvalidUsage {
+                command: "/agents",
+                usage: "/agents",
+            },
             "/skill" => SlashCommand::Unknown(line.to_string()),
             _ => SlashCommand::Unknown(line.to_string()),
         });
@@ -170,6 +176,7 @@ pub const BUILTIN_SLASH_NAMES: &[&str] = &[
     "mcp",
     "mcps",
     "skills",
+    "agents",
     "skill",
     "copy",
     "status",
@@ -347,6 +354,7 @@ mod tests {
                 "mcp",
                 "mcps",
                 "skills",
+                "agents",
                 "skill",
                 "copy",
                 "status",

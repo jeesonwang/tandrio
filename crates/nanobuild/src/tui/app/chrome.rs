@@ -263,6 +263,8 @@ impl TuiView {
                 state.items.get(state.selected).map(|_| "Enter copy"),
                 "Esc close",
             )
+        } else if self.overlays.agents.is_some() {
+            ActionHints::new("Esc close", "Esc")
         } else if let Some(state) = self.overlays.status.as_ref() {
             // The compact label can omit "value", but only when copying is available.
             let mut hints = list_action_hints(

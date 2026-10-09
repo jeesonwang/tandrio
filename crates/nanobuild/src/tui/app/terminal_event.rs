@@ -37,6 +37,7 @@ impl TuiView {
                 self.close_modal();
                 self.overlays.copy = None;
                 self.overlays.status = None;
+                self.overlays.agents = None;
                 self.overlays.model = None;
                 self.overlays.effort = None;
                 self.overlays.rename = None;
@@ -127,6 +128,7 @@ impl TuiView {
                     || self.overlays.resume.is_some()
                     || self.overlays.copy.is_some()
                     || self.overlays.status.is_some()
+                    || self.overlays.agents.is_some()
                     || self.overlays.model.is_some()
                     || self.overlays.effort.is_some()
                     || self.overlays.queue_focused() =>

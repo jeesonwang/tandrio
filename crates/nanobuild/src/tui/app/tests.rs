@@ -1417,4 +1417,5 @@ mod queue;
 mod rendering;
 mod search;
 mod session;
+mod subagents;
 mod ux;

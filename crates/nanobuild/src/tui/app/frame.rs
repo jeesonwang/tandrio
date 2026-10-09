@@ -68,6 +68,11 @@ impl TuiView {
             rewind_rows,
             delete_rows,
         } = self.overlays.layout();
+        let agents_rows = if self.overlays.agents.is_some() {
+            subagents_overlay::render_lines(&self.subagents, inner_w.max(1)).len()
+        } else {
+            0
+        };
         let permission_footer_lines = if self.permission.is_some() {
             PERMISSION_CHOICES.len() as u16
         } else {
@@ -116,6 +121,7 @@ impl TuiView {
                 .max(delete_rows)
                 .max(copy_rows)
                 .max(status_rows)
+                .max(agents_rows)
                 .max(model_rows)
                 .max(effort_rows)
                 .max(rename_rows)

@@ -9,7 +9,8 @@ use protocol::{ConversationItem, ImageSpan, ToolSpec};
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot, watch};
 use tools::{
-    FileOpLock, PermissionHandle, SessionPolicy, SubagentControl, SubagentError, ToolBridge,
+    FileOpLock, PermissionHandle, SessionPolicy, SubagentControl, SubagentError, SubagentSnapshot,
+    ToolBridge,
 };
 
 use protocol::ThinkingLevel;
@@ -295,6 +296,13 @@ impl SessionHandle {
         match self.subagent_control() {
             Some(control) => control.shutdown().await,
             None => Ok(()),
+        }
+    }
+
+    pub async fn subagents(&self) -> Result<Vec<SubagentSnapshot>, SubagentError> {
+        match self.subagent_control() {
+            Some(control) => control.snapshots().await,
+            None => Ok(Vec::new()),
         }
     }
 

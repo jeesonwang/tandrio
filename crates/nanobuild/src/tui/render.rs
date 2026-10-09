@@ -547,6 +547,13 @@ pub(crate) fn render_entry_painted_members(
             Some(0),
             false,
         ),
+        TranscriptEntry::SubagentNotice {
+            agent_id,
+            status,
+            message,
+            reload_reason,
+            ..
+        } => painted_subagent_notice(agent_id, status, message, reload_reason.as_deref(), width),
     };
     normalize_entry_selection_joiners(&mut lines);
     annotate_card_lines(&mut lines, snapshot);
@@ -1206,6 +1213,46 @@ fn painted_thought_body(
             false,
         ),
     }
+}
+
+fn painted_subagent_notice(
+    agent_id: &str,
+    status: &str,
+    message: &str,
+    reload_reason: Option<&str>,
+    width: usize,
+) -> Vec<PaintedLine> {
+    let mut lines = wrap_plain(
+        &format!("Subagent {agent_id} {status}"),
+        width,
+        SpanStyle::default(),
+        LineStyle::ToolHeader(ToolStatus::Ok),
+        Some(0),
+        false,
+    );
+    if !message.is_empty() {
+        lines.extend(wrap_plain(
+            message,
+            width,
+            dim_style(),
+            LineStyle::ToolOutput,
+            Some(0),
+            false,
+        ));
+    }
+    if let Some(reason) = reload_reason {
+        if !reason.is_empty() {
+            lines.extend(wrap_plain(
+                reason,
+                width,
+                dim_style(),
+                LineStyle::ToolOutput,
+                Some(0),
+                false,
+            ));
+        }
+    }
+    lines
 }
 
 fn wrap_plain(

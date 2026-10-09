@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
@@ -179,6 +179,7 @@ pub(crate) struct SessionRuntime {
     pub skill_home: Option<PathBuf>,
     pub queue: PromptQueueView,
     pub active_ask: Option<PermissionAsk>,
+    pub queued_asks: VecDeque<PermissionAsk>,
     pub cancel_wait: Option<CancelWait>,
     pub compact_rx: Option<oneshot::Receiver<Result<bool, String>>>,
     pub rewind_rx: Option<oneshot::Receiver<RewindReport>>,

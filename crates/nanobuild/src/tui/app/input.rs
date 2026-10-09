@@ -148,6 +148,7 @@ impl TuiView {
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
+            || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()
@@ -390,6 +391,7 @@ impl TuiView {
         self.overlays.help = None;
         self.overlays.copy = None;
         self.overlays.status = None;
+        self.overlays.agents = None;
         self.overlays.model = None;
         self.overlays.effort = None;
         self.overlays.rename = None;

@@ -401,6 +401,7 @@ fn test_runtime() -> SessionRuntime {
         skill_home: None,
         queue: PromptQueueView::default(),
         active_ask: None,
+        queued_asks: std::collections::VecDeque::new(),
         cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,

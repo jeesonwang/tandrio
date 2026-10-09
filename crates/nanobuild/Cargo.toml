@@ -58,6 +58,7 @@ arboard = { version = "=3.5.0", features = ["wayland-data-control"] }
 image = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 clap = { workspace = true }
 agent = { path = "../agent" }
 chat = { path = "../chat" }

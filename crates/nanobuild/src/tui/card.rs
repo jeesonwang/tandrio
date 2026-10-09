@@ -112,6 +112,7 @@ pub(crate) const PERMISSION_CHOICES: [PermissionChoice; 4] = [
 pub(crate) struct PermissionCardState {
     pub(crate) tool_name: String,
     pub(crate) summary: String,
+    pub(crate) source_agent_id: Option<String>,
     pub(crate) command: Option<String>,
     pub(crate) expanded: bool,
     pub(crate) edit_preview: bool,
@@ -125,6 +126,7 @@ impl PermissionCardState {
         Self {
             tool_name: tool_name.to_string(),
             summary: summary.to_string(),
+            source_agent_id: None,
             command: (tool_name == "bash").then(|| summary.to_string()),
             expanded: false,
             edit_preview: false,

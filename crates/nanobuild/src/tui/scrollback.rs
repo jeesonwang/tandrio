@@ -1092,6 +1092,7 @@ mod tests {
                 Some(TranscriptEntry::Thought { .. }) => "thought",
                 Some(TranscriptEntry::System { .. }) => "system",
                 Some(TranscriptEntry::Worked { .. }) => "worked",
+                Some(TranscriptEntry::SubagentNotice { .. }) => "notice",
                 None => "missing",
             })
             .collect();

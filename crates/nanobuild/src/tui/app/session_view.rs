@@ -18,6 +18,34 @@ impl TuiView {
     pub(crate) fn branch_refresh_requested(&self) -> bool {
         self.branch_cache.refresh_requested()
     }
+
+    pub(crate) fn set_subagents(&mut self, rows: &[tools::SubagentSnapshot]) {
+        self.subagents = rows.to_vec();
+        self.dirty = true;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn subagent_rows(&self) -> &[tools::SubagentSnapshot] {
+        &self.subagents
+    }
+
+    pub(crate) fn sync_subagent_notices(&mut self, items: &[protocol::ConversationItem]) {
+        self.transcript
+            .sync_subagent_notices(items, &self.subagents);
+        self.note_new_output();
+        self.dirty = true;
+    }
+}
+
+fn upsert_subagent(rows: &mut Vec<tools::SubagentSnapshot>, snapshot: tools::SubagentSnapshot) {
+    if let Some(slot) = rows
+        .iter_mut()
+        .find(|row| row.agent_id == snapshot.agent_id)
+    {
+        *slot = snapshot;
+    } else {
+        rows.push(snapshot);
+    }
 }
 
 impl SessionView for TuiView {
@@ -60,11 +88,19 @@ impl SessionView for TuiView {
                 self.todo_scroll = clamp_todo_scroll(self.todos.len(), self.todo_scroll);
             }
         }
+        if let SessionEvent::SubagentUpdated { snapshot } = event {
+            upsert_subagent(&mut self.subagents, snapshot.clone());
+        }
         let now = Instant::now();
+        let child_permission = self
+            .permission
+            .as_ref()
+            .is_some_and(|card| card.source_agent_id.is_some());
         if matches!(
             event,
             SessionEvent::Error { .. } | SessionEvent::TurnEnded { .. }
         ) && self.permission.is_some()
+            && !child_permission
         {
             permission_overlay::clear_state(self);
             self.transcript.permission_resolved(false);
@@ -92,6 +128,7 @@ impl SessionView for TuiView {
             self.overlays.settings = None;
             self.overlays.copy = None;
             self.overlays.status = None;
+            self.overlays.agents = None;
             self.overlays.model = None;
             self.overlays.effort = None;
             self.overlays.rename = None;
@@ -122,6 +159,7 @@ impl SessionView for TuiView {
         self.overlays.settings = None;
         self.overlays.copy = None;
         self.overlays.status = None;
+        self.overlays.agents = None;
         self.overlays.model = None;
         self.overlays.effort = None;
         self.overlays.rename = None;
@@ -129,6 +167,7 @@ impl SessionView for TuiView {
         permission_overlay::clear_state(self);
         self.transcript.set_permission_preview(name, preview);
         let mut state = PermissionCardState::new(name, &preview.summary);
+        state.source_agent_id = preview.source_agent_id.clone();
         state.command = match &preview.display {
             Some(tools::ToolDisplayData::Execute(display)) => Some(display.command.clone()),
             Some(tools::ToolDisplayData::Mcp(mcp)) if !mcp.arguments_preview.is_empty() => {
@@ -145,8 +184,12 @@ impl SessionView for TuiView {
         }
         self.permission = Some(state);
         self.note_new_output();
-        self.turn_status
-            .set_permission_waiting(true, Instant::now());
+        // A child ask stays on screen after the parent turn ends. It must not
+        // light the parent status line while the session is idle.
+        if preview.source_agent_id.is_none() {
+            self.turn_status
+                .set_permission_waiting(true, Instant::now());
+        }
         self.dirty = true;
     }
 
@@ -295,6 +338,14 @@ impl SessionView for TuiView {
 
     fn clear_todos(&mut self) {
         TuiView::clear_todos(self);
+    }
+
+    fn set_subagents(&mut self, snapshots: &[tools::SubagentSnapshot]) {
+        TuiView::set_subagents(self, snapshots);
+    }
+
+    fn sync_subagent_notices(&mut self, items: &[ConversationItem]) {
+        TuiView::sync_subagent_notices(self, items);
     }
 
     fn replace_items(&mut self, items: &[ConversationItem]) {

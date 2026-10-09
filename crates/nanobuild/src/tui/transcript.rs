@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use protocol::{
-    ConversationItem, InvocationOutcome, InvocationPhase, SkillInvocationDisplay, ToolResultItem,
+    ConversationItem, InvocationOutcome, InvocationPhase, SkillInvocationDisplay,
+    SubagentNoticeItem, SubagentNoticeStatus, ToolResultItem,
 };
 use shell::{SessionEvent, TurnOutcome};
 use tools::{
@@ -26,6 +27,32 @@ static NEXT_RENDER_REVISION: AtomicU64 = AtomicU64::new(1);
 
 fn next_render_revision() -> u64 {
     NEXT_RENDER_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
+fn notice_status_label(status: &SubagentNoticeStatus) -> String {
+    match status {
+        SubagentNoticeStatus::Completed => "completed",
+        SubagentNoticeStatus::Failed => "failed",
+        SubagentNoticeStatus::Cancelled => "cancelled",
+    }
+    .to_string()
+}
+
+fn subagent_notice_entry(
+    id: EntryId,
+    notice: &SubagentNoticeItem,
+    reload_reason: Option<String>,
+) -> TranscriptEntry {
+    TranscriptEntry::SubagentNotice {
+        id,
+        notice_seq: notice.notice_seq,
+        agent_id: notice.agent_id.clone(),
+        status: notice_status_label(&notice.status),
+        submission_id: notice.submission_id.clone(),
+        message: notice.message.clone(),
+        result_truncated: notice.result_truncated,
+        reload_reason,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -82,6 +109,16 @@ pub enum TranscriptEntry {
         text: String,
         kind: SystemKind,
     },
+    SubagentNotice {
+        id: EntryId,
+        notice_seq: u64,
+        agent_id: String,
+        status: String,
+        submission_id: String,
+        message: String,
+        result_truncated: bool,
+        reload_reason: Option<String>,
+    },
 }
 
 impl TranscriptEntry {
@@ -92,7 +129,8 @@ impl TranscriptEntry {
             | Self::Thought { id, .. }
             | Self::Tool { id, .. }
             | Self::Worked { id, .. }
-            | Self::System { id, .. } => *id,
+            | Self::System { id, .. }
+            | Self::SubagentNotice { id, .. } => *id,
         }
     }
 
@@ -527,6 +565,44 @@ impl TranscriptModel {
         }
     }
 
+    pub fn sync_subagent_notices(
+        &mut self,
+        items: &[ConversationItem],
+        rows: &[tools::SubagentSnapshot],
+    ) {
+        let mut changed = false;
+        for item in items {
+            let ConversationItem::SubagentNotice(notice) = item else {
+                continue;
+            };
+            let seen = self.entries.iter().any(|entry| match entry {
+                TranscriptEntry::SubagentNotice { notice_seq, .. } => {
+                    *notice_seq == notice.notice_seq
+                }
+                _ => false,
+            });
+            if seen {
+                continue;
+            }
+            let reload_reason = rows.iter().find_map(|row| {
+                if row.agent_id == notice.agent_id {
+                    row.reload_failure
+                        .as_deref()
+                        .map(crate::tui::overlays::subagents::reload_reason_label)
+                } else {
+                    None
+                }
+            });
+            let id = self.alloc_id();
+            self.entries
+                .push(subagent_notice_entry(id, notice, reload_reason));
+            changed = true;
+        }
+        if changed {
+            self.bump_revision();
+        }
+    }
+
     pub fn replace_items(&mut self, items: &[ConversationItem]) {
         self.pending_permission = None;
         self.turn_started = None;
@@ -549,8 +625,10 @@ impl TranscriptModel {
                 | ConversationItem::BackendToolCall(_)
                 | ConversationItem::ToolResult(_)
                 | ConversationItem::SessionMeta(_)
-                | ConversationItem::Route(_)
-                | ConversationItem::SubagentNotice(_) => {}
+                | ConversationItem::Route(_) => {}
+                ConversationItem::SubagentNotice(notice) => {
+                    entries.push(subagent_notice_entry(self.alloc_id(), notice, None));
+                }
                 ConversationItem::User(user) if item.is_environment_context() => {}
                 ConversationItem::User(user) => {
                     push_user_item(&mut entries, || self.alloc_id(), user, now_local);
@@ -1679,7 +1757,8 @@ mod tests {
             | TranscriptEntry::Thought { id, .. }
             | TranscriptEntry::Tool { id, .. }
             | TranscriptEntry::Worked { id, .. }
-            | TranscriptEntry::System { id, .. } => *id,
+            | TranscriptEntry::System { id, .. }
+            | TranscriptEntry::SubagentNotice { id, .. } => *id,
         }
     }
 

@@ -80,8 +80,8 @@ use super::overlays::{
     mcps as mcps_overlay, model as model_overlay, overlay_blocks_modified_char,
     permission as permission_overlay, queue as queue_overlay, rename as rename_overlay,
     resume as resume_overlay, rewind as rewind_overlay, settings as settings_overlay,
-    skills as skills_overlay, status as status_overlay, OverlayCtx, OverlayHost, OverlayLayout,
-    QueueState, RewindState,
+    skills as skills_overlay, status as status_overlay, subagents as subagents_overlay, OverlayCtx,
+    OverlayHost, OverlayLayout, QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
@@ -267,6 +267,7 @@ pub struct TuiView {
     queued: Vec<QueuedPromptView>,
     pub(crate) editing_queue: Option<QueueEditSession>,
     pub(crate) permission: Option<PermissionCardState>,
+    subagents: Vec<tools::SubagentSnapshot>,
     pub(crate) overlays: OverlayHost,
     skill_slash: Vec<SkillSlashEntry>,
     mention_list: Option<Vec<String>>,
@@ -395,6 +396,7 @@ impl TuiView {
             queued: Vec::new(),
             editing_queue: None,
             permission: None,
+            subagents: Vec::new(),
             overlays: OverlayHost::default(),
             skill_slash: Vec::new(),
             mention_list: None,
@@ -591,6 +593,7 @@ impl TuiView {
             || self.mcps_or_skills_open()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
+            || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()

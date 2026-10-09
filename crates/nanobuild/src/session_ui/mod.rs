@@ -72,13 +72,14 @@ pub(crate) use overlay_build::{
 pub use overlay_build::{rewind_picks_from_items, rewind_preview};
 #[allow(unused_imports)]
 pub(crate) use runtime::{AfterCancel, CancelWait, RouteMemory, SessionRuntime, StatusSnapshot};
+pub(crate) use session_ops::subagent_failure_target;
 #[allow(unused_imports)]
 pub(crate) use session_ops::{
     advance_cancelling_to_creating, apply_replaced_session_to_view, apply_restore_rows,
-    bind_view_session_images, host_session_factory, install_prepared_session,
-    reject_compact_message, session_busy, start_session_replace, PreparedSession, ReplaceBusy,
-    SessionCreateFuture, SessionFactory, SessionReplacePhase, SessionReplaceRequest,
-    UninstalledHandleGuard,
+    bind_view_session_images, confirm_delete, host_session_factory, install_prepared_session,
+    reject_compact_message, session_busy, show_queued_permission, start_session_replace,
+    PreparedSession, ReplaceBusy, SessionCreateFuture, SessionFactory, SessionReplacePhase,
+    SessionReplaceRequest, UninstalledHandleGuard,
 };
 pub use session_ops::{handle_clear, handle_exit};
 
@@ -2887,7 +2888,8 @@ id = "grok-3"
             &mut view,
             prepared,
             None,
-        );
+        )
+        .await;
         assert_empty_config_policy(&handle);
         handle.send(SessionCommand::Shutdown);
     }
@@ -2961,7 +2963,8 @@ id = "grok-3"
             &mut view,
             prepared,
             None,
-        );
+        )
+        .await;
         let percent = handle.auto_compact_threshold_percent().await.unwrap();
         assert_eq!(percent, 90);
         handle.send(SessionCommand::Shutdown);
