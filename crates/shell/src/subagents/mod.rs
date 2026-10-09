@@ -10,4 +10,5 @@ pub use config::{
 };
 pub use factory::{ChildSessionFactory, SpawnPause, SpawnTestGate};
 pub use manager::{SubagentBoot, SubagentManager, SubagentParent, WaitTestHooks};
+pub(crate) use manager::SUBAGENT_TAINT_REASON;
 pub use store::{SubagentRecord, SubagentStore};

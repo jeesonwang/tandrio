@@ -71,6 +71,19 @@ pub struct RewindTestHold {
     pub release: Arc<Notify>,
 }
 
+/// Test gate after rewind closes admission and before the subagent recheck.
+#[derive(Clone)]
+pub struct RewindRecheckHold {
+    pub started: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
+
+pub(crate) type SessionStopHook = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Test gate observed at the start of shutdown, before cleanup replies.
 #[derive(Clone)]
 pub struct ShutdownTestHold {
@@ -227,6 +240,7 @@ pub(crate) struct AdmissionMirror {
     running_key: Mutex<Option<TurnKey>>,
     running_prompt_id: Mutex<Option<String>>,
     queued_pending: AtomicBool,
+    any_queued: AtomicBool,
 }
 
 impl AdmissionMirror {
@@ -235,6 +249,7 @@ impl AdmissionMirror {
             running_key: Mutex::new(None),
             running_prompt_id: Mutex::new(None),
             queued_pending: AtomicBool::new(false),
+            any_queued: AtomicBool::new(false),
         }
     }
 
@@ -243,6 +258,7 @@ impl AdmissionMirror {
         running_prompt_id: Option<String>,
         running_key: Option<TurnKey>,
         queued_pending: bool,
+        any_queued: bool,
     ) {
         *self
             .running_prompt_id
@@ -253,6 +269,7 @@ impl AdmissionMirror {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = running_key;
         self.queued_pending.store(queued_pending, Ordering::SeqCst);
+        self.any_queued.store(any_queued, Ordering::SeqCst);
     }
 
     pub(crate) fn running_key(&self) -> Option<TurnKey> {
@@ -271,6 +288,10 @@ impl AdmissionMirror {
 
     pub(crate) fn queued_pending(&self) -> bool {
         self.queued_pending.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn any_queued(&self) -> bool {
+        self.any_queued.load(Ordering::SeqCst)
     }
 
     pub(crate) fn note_prompt_started(&self, prompt_id: &str) {
@@ -302,6 +323,7 @@ pub(crate) struct SessionHub {
     pub last_accepted: Arc<Mutex<Option<String>>>,
     pub admission: Arc<AdmissionMirror>,
     pub prompt_started: Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>>,
+    pub before_delete: Arc<Mutex<Option<SessionStopHook>>>,
 }
 
 impl SessionHub {
@@ -314,6 +336,7 @@ impl SessionHub {
             last_accepted: Arc::new(Mutex::new(None)),
             admission: Arc::new(AdmissionMirror::new()),
             prompt_started: Arc::new(Mutex::new(None)),
+            before_delete: Arc::new(Mutex::new(None)),
         }
     }
 }

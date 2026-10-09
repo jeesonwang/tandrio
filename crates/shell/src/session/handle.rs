@@ -14,9 +14,9 @@ use protocol::ThinkingLevel;
 
 use super::{
     ExtensionOps, ExtensionSnapshot, FollowUpRoute, InjectTestPause, NoticeBoard,
-    NoticePublishHold, ParentInputWatch, RewindState, RewindTestHold, RouteSnapshot,
-    SessionCommand, SessionEventReceiver, SessionEventSender, SessionHub, ShutdownTestHold,
-    SubagentAcceptSendHold, SubagentTaintTestHold, SubscribeError, TurnOutcome,
+    NoticePublishHold, ParentInputWatch, RewindRecheckHold, RewindState, RewindTestHold,
+    RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender, SessionHub,
+    ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, SubscribeError, TurnOutcome,
 };
 use crate::subagents::ChildSessionConfig;
 
@@ -25,7 +25,7 @@ const SHUTDOWN_STOPPING: u8 = 1;
 const SHUTDOWN_STOPPED: u8 = 2;
 
 struct ShutdownGate {
-    phase: AtomicU8,
+    phase: Arc<AtomicU8>,
     result: watch::Sender<Option<Result<(), String>>>,
     wait: watch::Receiver<Option<Result<(), String>>>,
 }
@@ -34,7 +34,7 @@ impl ShutdownGate {
     fn new() -> Self {
         let (result, wait) = watch::channel(None);
         Self {
-            phase: AtomicU8::new(SHUTDOWN_IDLE),
+            phase: Arc::new(AtomicU8::new(SHUTDOWN_IDLE)),
             result,
             wait,
         }
@@ -168,6 +168,16 @@ impl SessionHandle {
 
     pub fn set_rewind_test_hold(&self, hold: Option<RewindTestHold>) {
         *self.rewind_test_hold.lock().expect("rewind hold") = hold;
+    }
+
+    pub fn set_rewind_recheck_hold(&self, hold: Option<RewindRecheckHold>) {
+        if let Some(rewind) = &self.rewind {
+            rewind.set_recheck_hold(hold);
+        }
+    }
+
+    pub(crate) fn rewind_state(&self) -> Option<Arc<RewindState>> {
+        self.rewind.clone()
     }
 
     pub(crate) fn with_live_route(mut self, live_route: Option<Arc<Mutex<RouteSnapshot>>>) -> Self {
@@ -338,16 +348,33 @@ impl SessionHandle {
         ) {
             Ok(_) => {
                 let (tx, rx) = oneshot::channel();
-                let result = if self
+                if self
                     .cmd_tx
                     .send(SessionCommand::ConfirmShutdown { respond_to: tx })
                     .is_err()
                 {
-                    Ok(())
-                } else {
-                    rx.await.unwrap_or(Ok(()))
+                    let _ = self.shutdown_gate.result.send(Some(Ok(())));
+                    self.shutdown_gate
+                        .phase
+                        .store(SHUTDOWN_STOPPED, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let result_tx = self.shutdown_gate.result.clone();
+                let phase = Arc::clone(&self.shutdown_gate.phase);
+                tokio::spawn(async move {
+                    let result = rx.await.unwrap_or(Ok(()));
+                    let _ = result_tx.send(Some(result));
+                    phase.store(SHUTDOWN_STOPPED, Ordering::SeqCst);
+                });
+                let mut wait = self.shutdown_gate.wait.clone();
+                let result = loop {
+                    if let Some(result) = wait.borrow().clone() {
+                        break result;
+                    }
+                    if wait.changed().await.is_err() {
+                        break Ok(());
+                    }
                 };
-                let _ = self.shutdown_gate.result.send(Some(result.clone()));
                 self.shutdown_gate
                     .phase
                     .store(SHUTDOWN_STOPPED, Ordering::SeqCst);
@@ -358,6 +385,9 @@ impl SessionHandle {
                 loop {
                     if let Some(result) = wait.borrow().clone() {
                         return result;
+                    }
+                    if self.shutdown_gate.phase.load(Ordering::SeqCst) == SHUTDOWN_STOPPED {
+                        return Ok(());
                     }
                     if wait.changed().await.is_err() {
                         return Ok(());

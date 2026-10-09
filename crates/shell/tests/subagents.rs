@@ -1377,7 +1377,8 @@ fn assert_snapshot_matches_switch(
     assert!(snap.route.endpoint.max_completion_tokens_overridden);
     assert_eq!(snap.thinking_level, Some(ThinkingLevel::High));
     assert_eq!(snap.route.startup_thinking, Some(ThinkingLevel::High));
-    assert_eq!(snap.max_turns, 17);
+    // Each child segment caps at 100 sampling loops, not the parent limit of 17.
+    assert_eq!(snap.max_turns, 100);
     assert_eq!(snap.auto_compact_threshold_percent, 42);
     assert!(snap.policy.enforce_workspace_boundary);
     assert_eq!(snap.policy.writable_roots, vec![cwd.join("policy-root")]);
@@ -1838,19 +1839,23 @@ impl ChildConfigResolver for RejectResolver {
 struct ParentFixture {
     _dir: tempfile::TempDir,
     handle: Arc<SessionHandle>,
+    chat: chat::ChatStateHandle,
     turn_started: Arc<Notify>,
     release_turn: Arc<Notify>,
     prompt_done: Mutex<Option<oneshot::Receiver<TurnOutcome>>>,
     prompt_seq: AtomicUsize,
     permission: Arc<dyn PermissionHandle>,
+    counting: Arc<CountingPermission>,
     lock: FileOpLock,
     store_dir: PathBuf,
     factory: ChildSessionFactory,
     saw_taint_at_factory: Arc<AtomicBool>,
+    seen_models: Arc<Mutex<Vec<String>>>,
     observed: Arc<Mutex<Vec<ObservedChild>>>,
     resolver: Arc<dyn ChildConfigResolver>,
     child_accept_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     child_accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    next_shutdown_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
 }
 
 impl ParentFixture {
@@ -1863,10 +1868,14 @@ impl ParentFixture {
     }
 
     async fn boot_with(turns: usize, child_scripts: Vec<ScriptedResponse>) -> Self {
+        Self::boot_with_scripts(turns, vec![child_scripts]).await
+    }
+
+    async fn boot_with_scripts(turns: usize, child_scripts: Vec<Vec<ScriptedResponse>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_path_buf();
-        let permission = Arc::new(AtomicPermission::deny_by_default());
-        let permission_handle: Arc<dyn PermissionHandle> = permission.clone();
+        let counting = Arc::new(CountingPermission::new());
+        let permission_handle: Arc<dyn PermissionHandle> = counting.clone();
         let lock = FileOpLock::new();
         let startup = route_snapshot(
             "startup",
@@ -1927,8 +1936,8 @@ impl ParentFixture {
             cwd,
             agent_definition(agent::PermissionMode::Default),
             sampler,
-            chat,
-            permission_handle,
+            chat.clone(),
+            permission_handle.clone(),
             wiring,
             Some(100),
         ));
@@ -1957,13 +1966,21 @@ impl ParentFixture {
         let accept_hold = Arc::clone(&child_accept_hold);
         let child_accept_send_hold = Arc::new(Mutex::new(None));
         let accept_send_hold = Arc::clone(&child_accept_send_hold);
-        let child_script_queue = Arc::new(Mutex::new(vec![child_scripts]));
+        let child_script_queue = Arc::new(Mutex::new(child_scripts));
+        let seen_models = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_factory = Arc::clone(&seen_models);
+        let next_shutdown_hold = Arc::new(Mutex::new(None));
+        let shutdown_for_child = Arc::clone(&next_shutdown_hold);
         let factory = ChildSessionFactory::new(
-            Arc::clone(&permission) as Arc<dyn PermissionHandle>,
+            Arc::clone(&counting) as Arc<dyn PermissionHandle>,
             lock.clone(),
             store_dir.clone(),
         )
-        .with_sampler_factory(move |_config| {
+        .with_sampler_factory(move |config| {
+            seen_for_factory
+                .lock()
+                .expect("models")
+                .push(config.route.model_id.clone());
             let taints = parent.open_checkpoint_taints().unwrap_or_default();
             if taints.iter().any(|taint| {
                 matches!(
@@ -1991,6 +2008,9 @@ impl ParentFixture {
             sampler
         })
         .on_created(move |child| {
+            if let Some(hold) = shutdown_for_child.lock().expect("shutdown hold").take() {
+                child.set_shutdown_test_hold(Some(hold));
+            }
             if let Some(hold) = accept_hold.lock().expect("accept hold").clone() {
                 child.set_subagent_taint_test_hold(Some(hold));
             }
@@ -2010,19 +2030,23 @@ impl ParentFixture {
         Self {
             _dir: dir,
             handle,
+            chat,
             turn_started,
             release_turn,
             prompt_done: Mutex::new(None),
             prompt_seq: AtomicUsize::new(0),
-            permission,
+            permission: permission_handle,
+            counting,
             lock,
             store_dir,
             factory,
             saw_taint_at_factory,
+            seen_models,
             observed,
             resolver,
             child_accept_hold,
             child_accept_send_hold,
+            next_shutdown_hold,
         }
     }
 
@@ -2383,7 +2407,10 @@ async fn subagent_spawn_admission() {
 }
 
 async fn capacity_admits_four_and_rolls_back() {
-    let fixture = ParentFixture::boot().await;
+    let hangs = (0..12)
+        .map(|_| vec![ScriptedResponse::HangUntilCancel])
+        .collect();
+    let fixture = ParentFixture::boot_with_scripts(1, hangs).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
     let pause = gate(SpawnPause::BeforeFactoryReturn);
@@ -2870,3 +2897,5 @@ async fn cancel_uncommitted_phase(
 
 #[path = "subagent_task4.rs"]
 mod task4;
+#[path = "subagent_task5.rs"]
+mod task5;

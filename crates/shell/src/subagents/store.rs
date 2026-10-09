@@ -56,6 +56,39 @@ impl SubagentStore {
             .map_err(|err| SubagentError::Persistence(err.to_string()))
     }
 
+    pub(crate) fn read_record(&self, agent_id: &str) -> Result<SubagentRecord, SubagentError> {
+        let path = self.meta_path(agent_id)?;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SubagentError::NotFound);
+            }
+            Err(err) => return Err(SubagentError::Persistence(err.to_string())),
+        };
+        serde_json::from_slice(&bytes).map_err(|err| SubagentError::Persistence(err.to_string()))
+    }
+
+    pub(crate) fn list_meta_paths(&self) -> Result<Vec<PathBuf>, SubagentError> {
+        let entries = match std::fs::read_dir(&self.directory) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(SubagentError::Persistence(err.to_string())),
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| SubagentError::Persistence(err.to_string()))?;
+            let path = entry.path();
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.ends_with(".meta.json") {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
     pub(crate) fn remove_record(&self, agent_id: &str) -> Result<(), SubagentError> {
         let path = self.meta_path(agent_id)?;
         match std::fs::remove_file(path) {
@@ -100,12 +133,24 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         tighten_mode(&tmp)?;
         std::fs::rename(&tmp, path)?;
         tighten_mode(path)?;
+        sync_parent_dir(path)?;
         Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let dir = std::fs::File::open(parent)?;
+    dir.sync_all()
 }
 
 fn tighten_mode(path: &Path) -> std::io::Result<()> {

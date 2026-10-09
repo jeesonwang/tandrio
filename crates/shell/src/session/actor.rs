@@ -169,11 +169,13 @@ impl SessionActor {
         let running_prompt_id = self.running.as_ref().map(|run| run.prompt_id.clone());
         let queued: Vec<_> = self.queued.iter().map(queued_prompt_view).collect();
         let parent_input_pending = queued.iter().any(|row| !row.leased);
+        let any_queued = !self.queued.is_empty();
         self.hub.parent_input.set_pending(parent_input_pending);
         self.hub.admission.set_queue(
             running_prompt_id.clone(),
             running_key.clone(),
             parent_input_pending,
+            any_queued,
         );
         let _ = self.turn_ctx.events.send(SessionEvent::PromptQueueState {
             running_prompt_id,
@@ -1588,12 +1590,29 @@ impl SessionActor {
         self.turn_ctx.bridge.kill_all_background().await;
         self.discard_unprocessed();
         if let Some(reply) = self.delete_reply.take() {
-            let result = self
-                .turn_ctx
-                .chat
-                .delete()
-                .await
-                .map_err(|err| err.to_string());
+            let hook = self
+                .hub
+                .before_delete
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let result = if let Some(hook) = hook {
+                match hook().await {
+                    Ok(()) => self
+                        .turn_ctx
+                        .chat
+                        .delete()
+                        .await
+                        .map_err(|err| err.to_string()),
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.turn_ctx
+                    .chat
+                    .delete()
+                    .await
+                    .map_err(|err| err.to_string())
+            };
             let _ = reply.send(result);
         }
         let result = match failure {

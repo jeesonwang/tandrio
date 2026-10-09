@@ -565,6 +565,11 @@ pub(crate) async fn process_conversation_turn(
         Err(error) => return persistence_outcome(&ctx.events, error),
     };
     ctx.rewind.begin_prompt(prompt_index);
+    if ctx.rewind.agents_are_open() {
+        ctx.rewind.mark_taint(CheckpointTaint::Subagent {
+            reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
+        });
+    }
     ctx.compact.begin_prompt();
     let attached = attach_mentions(&ctx.cwd, &ctx.policy, &input.content);
     if let Err(error) = ctx
