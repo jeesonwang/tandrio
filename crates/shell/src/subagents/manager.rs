@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use protocol::{SubagentNoticeDraft, SubagentNoticeStatus};
@@ -399,6 +399,13 @@ enum AdmissionMode {
     Closed,
 }
 
+/// `owner` is who closed admission. Rewind reopens only while that owner is
+/// still current. `Closed` is permanent and is never restored.
+struct AdmissionGate {
+    mode: AdmissionMode,
+    owner: u64,
+}
+
 #[derive(Clone, Copy)]
 enum StopKind {
     Close,
@@ -420,7 +427,7 @@ struct Shared {
     lifetime: CancellationToken,
     taint_lock: tokio::sync::Mutex<()>,
     stop_lock: tokio::sync::Mutex<()>,
-    admission: Mutex<AdmissionMode>,
+    admission: Mutex<AdmissionGate>,
     wait_hooks: Mutex<Option<WaitTestHooks>>,
 }
 
@@ -514,7 +521,10 @@ impl SubagentManager {
             lifetime: lifetime.clone(),
             taint_lock: tokio::sync::Mutex::new(()),
             stop_lock: tokio::sync::Mutex::new(()),
-            admission: Mutex::new(AdmissionMode::Open),
+            admission: Mutex::new(AdmissionGate {
+                mode: AdmissionMode::Open,
+                owner: 0,
+            }),
             wait_hooks: Mutex::new(None),
         });
         install_parent_hooks(&shared);
@@ -2289,31 +2299,53 @@ fn ensure_admitting(shared: &Shared) -> Result<(), SubagentError> {
 }
 
 fn admission_is_open(shared: &Shared) -> bool {
-    *shared
+    shared
         .admission
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .mode
         == AdmissionMode::Open
 }
 
-fn close_admission(shared: &Shared) {
-    let mut mode = shared
+fn admission_gate(shared: &Shared) -> MutexGuard<'_, AdmissionGate> {
+    shared
         .admission
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if *mode != AdmissionMode::Closed {
-        *mode = AdmissionMode::Barrier;
-    }
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn restore_admission(shared: &Shared) {
-    let mut mode = shared
-        .admission
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if *mode != AdmissionMode::Closed {
-        *mode = AdmissionMode::Open;
+/// Takes ownership only from `Open`. A barrier or permanent close already
+/// belongs to someone else, so rewind must not adopt it.
+fn close_admission_for_rewind(shared: &Shared) -> Option<u64> {
+    let mut gate = admission_gate(shared);
+    if gate.mode != AdmissionMode::Open {
+        return None;
     }
+    gate.owner = gate.owner.wrapping_add(1);
+    gate.mode = AdmissionMode::Barrier;
+    Some(gate.owner)
+}
+
+fn claim_stop_admission(shared: &Shared, kind: StopKind) -> u64 {
+    let mut gate = admission_gate(shared);
+    gate.owner = gate.owner.wrapping_add(1);
+    match kind {
+        StopKind::Shutdown => gate.mode = AdmissionMode::Closed,
+        StopKind::Close => {
+            if gate.mode != AdmissionMode::Closed {
+                gate.mode = AdmissionMode::Barrier;
+            }
+        }
+    }
+    gate.owner
+}
+
+fn restore_owned_admission(shared: &Shared, owner: u64) {
+    let mut gate = admission_gate(shared);
+    if gate.mode == AdmissionMode::Closed || gate.owner != owner {
+        return;
+    }
+    gate.mode = AdmissionMode::Open;
 }
 
 fn bump_generation(shared: &Shared) {
@@ -2341,15 +2373,27 @@ fn install_parent_hooks(shared: &Arc<Shared>) {
         let close_shared = Arc::downgrade(shared);
         let restore_shared = Arc::downgrade(shared);
         let cancel_shared = Arc::downgrade(shared);
+        let rewind_owner = Arc::new(Mutex::new(None::<u64>));
+        let close_owner = Arc::clone(&rewind_owner);
+        let restore_owner = Arc::clone(&rewind_owner);
         rewind.set_admission(Some(RewindAdmission {
             close: Arc::new(move || {
                 if let Some(shared) = close_shared.upgrade() {
-                    close_admission(&shared);
+                    let claimed = close_admission_for_rewind(&shared);
+                    *close_owner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = claimed;
                 }
             }),
             restore: Arc::new(move || {
                 if let Some(shared) = restore_shared.upgrade() {
-                    restore_admission(&shared);
+                    let claimed = restore_owner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
+                    if let Some(claimed) = claimed {
+                        restore_owned_admission(&shared, claimed);
+                    }
                 }
             }),
             cancel_uncommitted: Arc::new(move || {
@@ -2508,20 +2552,7 @@ async fn dispatch_stop(shared: Arc<Shared>, kind: StopKind) -> Result<(), Subage
 }
 
 async fn stop_batch(shared: Arc<Shared>, kind: StopKind) -> Result<(), SubagentError> {
-    {
-        let mut mode = shared
-            .admission
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match kind {
-            StopKind::Shutdown => *mode = AdmissionMode::Closed,
-            StopKind::Close => {
-                if *mode != AdmissionMode::Closed {
-                    *mode = AdmissionMode::Barrier;
-                }
-            }
-        }
-    }
+    let owner = claim_stop_admission(&shared, kind);
     bump_generation(&shared);
     if matches!(kind, StopKind::Shutdown) {
         shared.lifetime.cancel();
@@ -2542,7 +2573,11 @@ async fn stop_batch(shared: Arc<Shared>, kind: StopKind) -> Result<(), SubagentE
     for (id, ticket) in tickets {
         let remaining = STOP_BUDGET.saturating_sub(started.elapsed());
         if remaining.is_zero() {
-            errors.push(id);
+            match poll_stop_receipt(&ticket) {
+                Some(Ok(())) => untrack(&shared, &id),
+                Some(Err(message)) => errors.push(format!("{id} {message}")),
+                None => errors.push(id),
+            }
             continue;
         }
         match tokio::time::timeout(remaining, wait_ticket(ticket)).await {
@@ -2555,7 +2590,7 @@ async fn stop_batch(shared: Arc<Shared>, kind: StopKind) -> Result<(), SubagentE
         return Err(SubagentError::Runtime(errors.join(" ")));
     }
     if matches!(kind, StopKind::Close) {
-        restore_admission(&shared);
+        restore_owned_admission(&shared, owner);
     }
     Ok(())
 }
@@ -2569,11 +2604,21 @@ async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {
     let Some(resident) = state.runtimes.get_mut(&id) else {
         return (id, StopWait::Ready(Ok(())));
     };
+    // An Ok already in the watch outranks a cached failure. A stored Err, or
+    // a watch that is still empty, keeps the resident. A second Err does not
+    // free the slot.
+    if let Some(rx) = resident.stop_rx.clone() {
+        let published = rx.borrow().clone();
+        if let Some(Ok(())) = published {
+            return (id, StopWait::Ready(Ok(())));
+        }
+        if let Some(message) = resident.stop_failed.clone() {
+            return (id, StopWait::Ready(Err(message)));
+        }
+        return (id, StopWait::Watch(rx));
+    }
     if let Some(message) = resident.stop_failed.clone() {
         return (id, StopWait::Ready(Err(message)));
-    }
-    if let Some(rx) = resident.stop_rx.clone() {
-        return (id, StopWait::Watch(rx));
     }
     let Some(handle) = resident.handle.take() else {
         return (
@@ -2616,6 +2661,13 @@ fn restore_after_stop_failure(
         resident.stop_failed = Some(format!("{id} {message}"));
     }
     state.stopping.remove(id);
+}
+
+fn poll_stop_receipt(ticket: &StopWait) -> Option<Result<(), String>> {
+    match ticket {
+        StopWait::Ready(result) => Some(result.clone()),
+        StopWait::Watch(rx) => rx.borrow().clone(),
+    }
 }
 
 async fn wait_ticket(ticket: StopWait) -> Result<(), String> {

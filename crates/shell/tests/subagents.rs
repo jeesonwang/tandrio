@@ -347,7 +347,7 @@ async fn cleanup_error_is_returned() {
         .await
         .expect("cleanup shutdown");
     assert_eq!(result.unwrap_err(), "cleanup failed");
-    assert!(handle.shutdown().await.is_ok());
+    assert_eq!(handle.shutdown().await.unwrap_err(), "cleanup failed");
 }
 
 async fn submit_races_shutdown_returns_no_false_receipt() {

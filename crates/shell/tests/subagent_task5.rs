@@ -34,8 +34,10 @@ async fn subagent_shutdown() {
     shutdown_rejects_new_spawns().await;
     dropped_stop_future_still_finishes().await;
     batch_stop_shares_one_budget().await;
+    batch_stop_untracks_finished_child_when_budget_is_spent().await;
     delete_does_not_start_when_shutdown_fails().await;
     dropped_session_shutdown_still_collects().await;
+    failed_session_shutdown_stays_visible().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -46,6 +48,7 @@ async fn subagent_parent_rewind() {
     recheck_mark_refuses_and_restores_admission().await;
     uncommitted_reservation_without_mark_is_cancelled().await;
     open_agents_taint_new_turns_until_unload().await;
+    failed_close_barrier_survives_rewind().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -411,6 +414,80 @@ async fn batch_stop_shares_one_budget() {
     fixture.release_turn.notify_waiters();
 }
 
+async fn batch_stop_untracks_finished_child_when_budget_is_spent() {
+    let fixture = ParentFixture::boot_with_scripts(1, many_completed(2)).await;
+    fixture.open_checkpoint().await;
+    let release = Arc::new(Notify::new());
+    *fixture.next_shutdown_hold.lock().expect("hold") = Some(ShutdownTestHold {
+        started: Arc::new(Notify::new()),
+        release: Arc::clone(&release),
+        fail_with: None,
+    });
+    let manager = fixture.manager();
+    let slow = spawn_ok(&manager, "slow-stop").await;
+    wait_status(&manager, &slow, SubagentStatus::Completed).await;
+    let fast = spawn_ok(&manager, "fast-stop").await;
+    wait_status(&manager, &fast, SubagentStatus::Completed).await;
+    assert!(
+        slow < fast,
+        "slow id must be waited on first so the shared budget is already spent"
+    );
+    let started_at = Instant::now();
+    let error = manager.close_all().await.expect_err("slow child times out");
+    let elapsed = started_at.elapsed();
+    assert!(elapsed < Duration::from_secs(15), "budget too slow: {elapsed:?}");
+    assert!(elapsed >= Duration::from_secs(9), "budget too fast: {elapsed:?}");
+    match error {
+        SubagentError::Runtime(text) => {
+            assert!(text.contains(&slow), "{text}");
+            assert!(!text.contains(&fast), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!manager.lookup(&fast).expect("fast").resident);
+    assert!(manager.lookup(&slow).expect("slow").resident);
+    release.notify_one();
+    let slow_probe = fixture.observed.lock().expect("obs")[0].probe.clone();
+    wait_until(|| slow_probe.exited()).await;
+    manager.close_all().await.expect("late ok untracks");
+    assert!(!manager.lookup(&slow).expect("slow late").resident);
+    fixture.release_turn.notify_waiters();
+}
+
+async fn failed_session_shutdown_stays_visible() {
+    let fixture = ParentFixture::boot().await;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    fixture.handle.set_shutdown_test_hold(Some(ShutdownTestHold {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        fail_with: Some("cleanup failed".into()),
+    }));
+    let first_handle = Arc::clone(&fixture.handle);
+    let first = tokio::spawn(async move { first_handle.shutdown().await });
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("shutdown held");
+    let second_handle = Arc::clone(&fixture.handle);
+    let second = tokio::spawn(async move { second_handle.shutdown().await });
+    tokio::task::yield_now().await;
+    release.notify_one();
+    let first_result = timeout(Duration::from_secs(3), first)
+        .await
+        .expect("first shutdown")
+        .expect("join");
+    let second_result = timeout(Duration::from_secs(3), second)
+        .await
+        .expect("second shutdown")
+        .expect("join");
+    assert_eq!(first_result, Err("cleanup failed".into()));
+    assert_eq!(second_result, Err("cleanup failed".into()));
+    let third = timeout(Duration::from_secs(3), fixture.handle.shutdown())
+        .await
+        .expect("stopped shutdown");
+    assert_eq!(third, Err("cleanup failed".into()));
+}
+
 async fn delete_does_not_start_when_shutdown_fails() {
     let fixture = ParentFixture::boot_with_scripts(1, vec![vec![completed("delete")]]).await;
     fixture.open_checkpoint().await;
@@ -675,6 +752,41 @@ async fn open_agents_taint_new_turns_until_unload() {
     let clean_index = points.last().unwrap().prompt_index;
     let rewound = rewind(&fixture.handle, clean_index).await;
     assert_eq!(rewound.message, "rewound");
+}
+
+async fn failed_close_barrier_survives_rewind() {
+    let fixture = ParentFixture::boot_with_turns(3).await;
+    fixture.open_checkpoint().await;
+    fixture.finish_turn().await;
+    let points = load_points(&rewind_points_path(&fixture.handle.session_path()))
+        .await
+        .expect("points");
+    let target = points[0].prompt_index;
+    fixture.open_checkpoint().await;
+    arm_failed_shutdown(&fixture);
+    let manager = fixture.manager();
+    let id = spawn_ok(&manager, "fails-stop").await;
+    wait_status(&manager, &id, SubagentStatus::Completed).await;
+    let error = manager.close_all().await.expect_err("barrier stays");
+    assert!(
+        matches!(error, SubagentError::Runtime(ref text) if text.contains(&id)),
+        "{error:?}"
+    );
+    assert!(manager.lookup(&id).expect("resident").resident);
+    fixture.finish_turn().await;
+    // Refusal returns before ReopenAdmission runs. Strip the mark so this
+    // rewind reaches Drop and would reopen a barrier it does not own.
+    strip_subagent_taints(&fixture.handle.session_path()).await;
+    let report = rewind(&fixture.handle, target).await;
+    assert_eq!(report.message, "rewound", "rewind must reach admission restore");
+    assert!(manager.lookup(&id).expect("still resident").resident);
+    fixture.open_checkpoint().await;
+    let denied = manager
+        .spawn("after-rewind".into(), &CancellationToken::new())
+        .await
+        .expect_err("barrier");
+    assert_eq!(denied, SubagentError::ShuttingDown);
+    fixture.release_turn.notify_waiters();
 }
 
 async fn subagent_store_recovery_and_reload() {

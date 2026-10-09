@@ -380,21 +380,22 @@ impl SessionHandle {
                     .store(SHUTDOWN_STOPPED, Ordering::SeqCst);
                 result
             }
-            Err(SHUTDOWN_STOPPING) => {
-                let mut wait = self.shutdown_gate.wait.clone();
-                loop {
-                    if let Some(result) = wait.borrow().clone() {
-                        return result;
-                    }
-                    if self.shutdown_gate.phase.load(Ordering::SeqCst) == SHUTDOWN_STOPPED {
-                        return Ok(());
-                    }
-                    if wait.changed().await.is_err() {
-                        return Ok(());
-                    }
-                }
+            Err(_) => self.await_shutdown_receipt().await,
+        }
+    }
+
+    /// Callers that arrive while stopping, or after `STOPPED`, share the
+    /// receipt the collector task stored. An empty watch is waited on; `Ok(())`
+    /// is not invented for a value that is about to be published.
+    async fn await_shutdown_receipt(&self) -> Result<(), String> {
+        let mut wait = self.shutdown_gate.wait.clone();
+        loop {
+            if let Some(result) = wait.borrow().clone() {
+                return result;
             }
-            Err(_) => Ok(()),
+            if wait.changed().await.is_err() {
+                return wait.borrow().clone().unwrap_or(Ok(()));
+            }
         }
     }
 
