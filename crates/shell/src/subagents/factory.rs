@@ -6,6 +6,7 @@ use sampler::SamplerHandle;
 use tokio::sync::Notify;
 use tools::{FileOpLock, PermissionHandle};
 
+use super::permission::ChildPermissionHandle;
 use super::ChildSessionConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,13 +172,22 @@ impl ChildSessionFactory {
         config: ChildSessionConfig,
         slot: Arc<Mutex<Option<SessionHandle>>>,
     ) -> Result<(), HostError> {
+        self.create_tracked_with_id(config, slot, None).await
+    }
+
+    pub(crate) async fn create_tracked_with_id(
+        &self,
+        config: ChildSessionConfig,
+        slot: Arc<Mutex<Option<SessionHandle>>>,
+        agent_id: Option<String>,
+    ) -> Result<(), HostError> {
         self.hooks.create_count.fetch_add(1, Ordering::SeqCst);
         if self.take_injected_failure() {
             return Err(HostError::Resume("injected child create failure".into()));
         }
         chat::ensure_private_session_dir(&self.sessions_dir)?;
         let (_id, path) = chat::create_session_file(&self.sessions_dir)?;
-        let handle = self.start(config, path, false).await?;
+        let handle = self.start(config, path, false, agent_id).await?;
         if let Some(hook) = self
             .hooks
             .on_created
@@ -216,7 +226,16 @@ impl ChildSessionFactory {
         config: ChildSessionConfig,
         session_path: PathBuf,
     ) -> Result<SessionHandle, HostError> {
-        self.start(config, session_path, true).await
+        self.start(config, session_path, true, None).await
+    }
+
+    pub async fn reload_with_id(
+        &self,
+        config: ChildSessionConfig,
+        session_path: PathBuf,
+        agent_id: Option<String>,
+    ) -> Result<SessionHandle, HostError> {
+        self.start(config, session_path, true, agent_id).await
     }
 
     fn take_injected_failure(&self) -> bool {
@@ -259,6 +278,7 @@ impl ChildSessionFactory {
         config: ChildSessionConfig,
         session_path: PathBuf,
         reload: bool,
+        agent_id: Option<String>,
     ) -> Result<SessionHandle, HostError> {
         let sampler = match self
             .hooks
@@ -277,11 +297,18 @@ impl ChildSessionFactory {
                 SamplerHandle::spawn(built)
             }
         };
+        let permission = match agent_id {
+            Some(agent_id) => Arc::new(ChildPermissionHandle::new(
+                Arc::clone(&self.permission),
+                agent_id,
+            )) as Arc<dyn PermissionHandle>,
+            None => Arc::clone(&self.permission),
+        };
         finish_child_session(
             config,
             session_path,
             sampler,
-            Arc::clone(&self.permission),
+            permission,
             self.file_op_lock.clone(),
             reload,
         )

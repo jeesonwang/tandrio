@@ -8,7 +8,9 @@ use chat::ChatStateHandle;
 use protocol::{ConversationItem, ImageSpan, ToolSpec};
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot, watch};
-use tools::{FileOpLock, PermissionHandle, SessionPolicy, ToolBridge};
+use tools::{
+    FileOpLock, PermissionHandle, SessionPolicy, SubagentControl, SubagentError, ToolBridge,
+};
 
 use protocol::ThinkingLevel;
 
@@ -281,6 +283,19 @@ impl SessionHandle {
 
     pub fn subagents_enabled(&self) -> bool {
         self.subagents_enabled
+    }
+
+    pub fn subagent_control(&self) -> Option<Arc<dyn SubagentControl>> {
+        self.bridge
+            .as_ref()
+            .and_then(|bridge| bridge.subagent_control())
+    }
+
+    pub async fn shutdown_subagents(&self) -> Result<(), SubagentError> {
+        match self.subagent_control() {
+            Some(control) => control.shutdown().await,
+            None => Ok(()),
+        }
     }
 
     pub fn tool_names(&self) -> Vec<String> {

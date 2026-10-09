@@ -38,7 +38,7 @@ pub(crate) use route_bind::{
 pub use route_bind::{
     clamp_retained_thinking, route_snapshot_from_sampler, sampler_config_from_route,
 };
-pub(crate) use spawn::spawn;
+pub(crate) use spawn::{prepare_session, spawn, start_prepared, PreparedSession};
 pub use steer::{
     interjection_reminder, InjectTestPause, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
     UNFINISHED_TASKS_REMINDER,

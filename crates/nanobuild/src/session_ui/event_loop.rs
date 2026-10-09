@@ -297,6 +297,30 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     }
 
     loop {
+        let stop_subagents = matches!(
+            rt.replace_phase,
+            Some(SessionReplacePhase::Creating {
+                subagents_stopped: false,
+                ..
+            })
+        );
+        if stop_subagents {
+            match rt.handle.shutdown_subagents().await {
+                Ok(()) => {
+                    if let Some(SessionReplacePhase::Creating {
+                        subagents_stopped, ..
+                    }) = rt.replace_phase.as_mut()
+                    {
+                        *subagents_stopped = true;
+                    }
+                }
+                Err(err) => {
+                    view.system(&err.to_string(), SystemKind::Error);
+                    rt.replace_phase = None;
+                    clear_replace_ui(view);
+                }
+            }
+        }
         tokio::select! {
             biased;
             ask = asks_rx.recv() => if let Some(ask) = ask {
@@ -611,7 +635,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             },
             prepared = async {
                 match rt.replace_phase.as_mut() {
-                    Some(SessionReplacePhase::Creating { future, request }) => {
+                    Some(SessionReplacePhase::Creating { future, request, .. }) => {
                         let abandon_path = request.abandon_path.clone();
                         Some((future.as_mut().await, abandon_path))
                     }

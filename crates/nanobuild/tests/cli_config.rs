@@ -5,14 +5,19 @@ use agent::AgentDefinition;
 use chat::ChatStateHandle;
 use clap::Parser;
 use nanobuild::{
-    handle_clear, launch_plan, load_config, load_model_catalog, lookup_resume_path,
-    resolve_resume_path, run, session_policy_from_app_config, write_config_atomic,
-    write_skills_disabled, ApiBackend, AuthScheme, Cli, ConfigError, EnvSnapshot, FollowUpBehavior,
-    ModelCatalogEntry, ResumeError, SkillsDisabledError,
+    handle_clear, launch_plan, load_config, load_config_from_path, load_model_catalog,
+    lookup_resume_path, resolve_resume_path, run, session_policy_from_app_config,
+    session_wiring_from_app_config, write_config_atomic, write_skills_disabled, ApiBackend,
+    AuthScheme, Cli, ConfigError, EnvSnapshot, FollowUpBehavior, ModelCatalogEntry, ResumeError,
+    SkillsDisabledError,
 };
 use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
-use shell::{AgentHost, FollowUpRoute, SamplerConfig, SessionCommand, SessionWiring, TurnOutcome};
+use shell::{
+    AgentHost, ConfigSourceRef, CredentialRef, FollowUpRoute, PersistedAgentDefinition,
+    PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError,
+    SamplerConfig, SessionCommand, SessionWiring, TurnOutcome,
+};
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 use tools::{AtomicPermission, PolicyVerdict, SessionPolicy, ToolAccess};
@@ -988,4 +993,466 @@ async fn empty_app_config_allows_bash_and_enforces_write_boundary() {
         "denied write_file must not create the file"
     );
     handle.send(SessionCommand::Shutdown);
+}
+
+const TASK6_KEY: &str = "NANOBUILD_TASK6_KEY";
+const ENV_V1: &str = "env-secret-v1";
+const ENV_V2: &str = "env-secret-v2";
+const INLINE_KEY: &str = "inline-api-key-secret";
+const HEADER_SECRET: &str = "header-secret-value";
+const QUERY_SECRET: &str = "query-secret-value";
+const MCP_ARG: &str = "mcp-arg-secret";
+const MCP_ENV: &str = "mcp-env-secret";
+const MCP_HEADER: &str = "mcp-header-secret";
+const MCP_URL_SECRET: &str = "mcp-url-secret";
+
+const SOURCE_FIXTURE: &str = r#"
+[[providers]]
+id = "envy"
+api = "chat_completions"
+base_url = "https://envy.example/v1"
+api_key_env = "NANOBUILD_TASK6_KEY"
+extra_headers = { "x-tenant" = "header-secret-value" }
+query_params = { "token" = "query-secret-value" }
+
+[[providers.models]]
+id = "env-model"
+context_window = 111111
+max_completion_tokens = 2222
+
+[[providers]]
+id = "filed"
+api = "chat_completions"
+base_url = "https://filed.example/v1"
+api_key = "inline-api-key-secret"
+
+[[providers.models]]
+id = "filed-model"
+context_window = 333333
+max_completion_tokens = 4444
+
+[mcp_servers.docs]
+command = "docs-bin"
+args = ["--token", "mcp-arg-secret"]
+env = { DOCS_TOKEN = "mcp-env-secret" }
+startup_timeout_sec = 1
+tool_timeout_sec = 1
+
+[mcp_servers.web]
+url = "http://127.0.0.1:9/mcp-url-secret"
+headers = { Authorization = "Bearer mcp-header-secret" }
+startup_timeout_sec = 1
+tool_timeout_sec = 1
+"#;
+
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<String>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let previous = std::env::var(key).ok();
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.previous {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
+fn blank_env() -> EnvSnapshot {
+    EnvSnapshot {
+        api_key: None,
+        base_url: None,
+        model: None,
+        context_window: None,
+        max_completion_tokens: None,
+        auto_compact_threshold_percent: None,
+    }
+}
+
+fn source_cli() -> Cli {
+    let mut cli = empty_cli();
+    cli.model = Some("envy/env-model".into());
+    cli
+}
+
+fn is_fingerprint(revision: &str) -> bool {
+    revision.len() == 64 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn assert_no_secret_text(label: &str, blob: &str) {
+    for secret in [
+        ENV_V1,
+        ENV_V2,
+        INLINE_KEY,
+        HEADER_SECRET,
+        QUERY_SECRET,
+        MCP_ARG,
+        MCP_ENV,
+        MCP_HEADER,
+        MCP_URL_SECRET,
+        "test-key",
+    ] {
+        assert!(
+            !blob.contains(secret),
+            "{label} contains secret {secret}: {blob}"
+        );
+    }
+}
+
+fn file_source(source: &ConfigSourceRef, path: &Path) -> bool {
+    matches!(source, ConfigSourceRef::File { path: saved } if saved == path)
+}
+
+fn saved_route(
+    provider: &str,
+    model: &str,
+    base_url: &str,
+    context_window: u64,
+) -> PersistedRouteSettings {
+    PersistedRouteSettings {
+        provider_id: provider.into(),
+        model_id: model.into(),
+        api_backend: ApiBackend::ChatCompletions,
+        auth_scheme: AuthScheme::Bearer,
+        base_url: base_url.into(),
+        context_window,
+        max_completion_tokens: 8_192,
+        context_window_overridden: true,
+        max_completion_tokens_overridden: false,
+        accepts_images: true,
+        reasoning: false,
+        thinking_level: None,
+        thinking_map: std::collections::BTreeMap::new(),
+        model_discovery: true,
+        include_stream_options: true,
+    }
+}
+
+fn saved_child(
+    cwd: &Path,
+    route: PersistedRouteSettings,
+    provider: shell::ConfigRef,
+    mcp: std::collections::BTreeMap<String, shell::ConfigRef>,
+    credential_refs: Vec<CredentialRef>,
+) -> PersistedChildConfig {
+    let mut skills = nanobuild::SkillsConfig::default();
+    skills.disabled.push("kept-skill".into());
+    PersistedChildConfig {
+        version: 1,
+        cwd: cwd.to_path_buf(),
+        definition: PersistedAgentDefinition::from_definition(&AgentDefinition::builtin()),
+        policy: PersistedSessionPolicy::from_policy(&SessionPolicy::default()),
+        skills,
+        discovery_roots: skills::DiscoveryRoots {
+            cwd: cwd.to_path_buf(),
+            ..skills::DiscoveryRoots::default()
+        },
+        auto_compact_threshold_percent: 61,
+        max_turns: 77,
+        route,
+        provider,
+        mcp,
+        credential_refs,
+    }
+}
+
+#[tokio::test]
+async fn subagent_config_sources() {
+    let _guard = EnvGuard::set(TASK6_KEY, ENV_V1);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, SOURCE_FIXTURE).unwrap();
+    let cfg = load_config_from_path(&source_cli(), &blank_env(), &path).unwrap();
+    assert_eq!(cfg.api_key.as_deref(), Some(ENV_V1));
+    assert_eq!(cfg.model, "env-model");
+    assert_eq!(cfg.route_name, "envy");
+    assert!(cfg.mcp_diagnostics.is_empty(), "{:?}", cfg.mcp_diagnostics);
+    let filed = cfg
+        .catalog
+        .providers
+        .iter()
+        .find(|provider| provider.route_name == "filed")
+        .unwrap();
+    assert_eq!(filed.api_key.as_deref(), Some(INLINE_KEY));
+
+    let envy = cfg
+        .subagent_origins()
+        .providers
+        .get("envy")
+        .cloned()
+        .expect("envy origin");
+    let filed_origin = cfg
+        .subagent_origins()
+        .providers
+        .get("filed")
+        .cloned()
+        .expect("filed origin");
+    let docs_ref = cfg
+        .subagent_origins()
+        .mcp
+        .get("docs")
+        .cloned()
+        .expect("docs origin");
+    let web_ref = cfg
+        .subagent_origins()
+        .mcp
+        .get("web")
+        .cloned()
+        .expect("web origin");
+    assert!(file_source(&envy.config_ref.source, &path));
+    assert_eq!(envy.config_ref.selector, "provider:envy");
+    assert!(is_fingerprint(&envy.config_ref.revision));
+    assert!(envy.credential_refs.iter().any(|cred| matches!(
+        cred,
+        CredentialRef::Env { name } if name == TASK6_KEY
+    )));
+    assert!(file_source(&filed_origin.config_ref.source, &path));
+    assert_eq!(filed_origin.config_ref.selector, "provider:filed");
+    assert!(is_fingerprint(&filed_origin.config_ref.revision));
+    assert!(filed_origin.credential_refs.iter().any(|cred| matches!(
+        cred,
+        CredentialRef::ConfigEntry { source, selector, revision }
+            if file_source(&source, &path)
+                && selector == "provider:filed"
+                && revision == &filed_origin.config_ref.revision
+    )));
+    assert_eq!(docs_ref.selector, "mcp:docs");
+    assert_eq!(web_ref.selector, "mcp:web");
+    assert!(file_source(&docs_ref.source, &path));
+    assert!(file_source(&web_ref.source, &path));
+    assert!(is_fingerprint(&docs_ref.revision));
+    assert!(is_fingerprint(&web_ref.revision));
+    let again = load_config_from_path(&source_cli(), &blank_env(), &path).unwrap();
+    assert_eq!(
+        again
+            .subagent_origins()
+            .providers
+            .get("envy")
+            .unwrap()
+            .config_ref
+            .revision,
+        envy.config_ref.revision
+    );
+    assert_eq!(
+        again.subagent_origins().mcp.get("docs").unwrap().revision,
+        docs_ref.revision
+    );
+    let origin_blob = format!("{:?}", cfg.subagent_origins());
+    assert_no_secret_text("origins", &origin_blob);
+    assert!(origin_blob.contains(TASK6_KEY));
+
+    let wiring = session_wiring_from_app_config(
+        &cfg,
+        dir.path(),
+        ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
+    )
+    .unwrap();
+    let resolver = wiring.child_config_resolver().expect("resolver");
+    let mut docs_only = std::collections::BTreeMap::new();
+    docs_only.insert("docs".into(), docs_ref.clone());
+    let envy_saved = saved_child(
+        dir.path(),
+        saved_route("envy", "env-model", "https://envy.example/v1", 424242),
+        envy.config_ref.clone(),
+        docs_only,
+        envy.credential_refs.clone(),
+    );
+    let saved_json = serde_json::to_string(&envy_saved).unwrap();
+    assert_no_secret_text("persisted child", &saved_json);
+    let resolved = resolver.resolve(&envy_saved).await.expect("resolve envy");
+    assert_eq!(resolved.route.model_id, "env-model");
+    assert_eq!(resolved.route.route_name, "envy");
+    assert_eq!(resolved.route.endpoint.model, "env-model");
+    assert_eq!(resolved.route.endpoint.context_window, 424242);
+    assert_ne!(resolved.route.endpoint.context_window, 111111);
+    assert_eq!(resolved.route.endpoint.api_key.as_deref(), Some(ENV_V1));
+    assert_eq!(resolved.route.endpoint.base_url, "https://envy.example/v1");
+    assert!(resolved
+        .route
+        .endpoint
+        .headers
+        .iter()
+        .any(|(name, value)| name == "x-tenant" && value == HEADER_SECRET));
+    assert!(resolved
+        .route
+        .endpoint
+        .query_params
+        .iter()
+        .any(|(name, value)| name == "token" && value == QUERY_SECRET));
+    assert_eq!(resolved.max_turns, 77);
+    assert_eq!(resolved.auto_compact_threshold_percent, 61);
+    assert!(resolved
+        .skills
+        .disabled
+        .iter()
+        .any(|name| name == "kept-skill"));
+    assert_eq!(
+        resolved.mcp_servers.keys().collect::<Vec<_>>(),
+        vec!["docs"]
+    );
+    let docs = resolved.mcp_servers.get("docs").unwrap();
+    assert_eq!(docs.command.as_deref(), Some("docs-bin"));
+    assert!(docs.args.iter().any(|arg| arg == MCP_ARG));
+    assert_eq!(
+        docs.env.get("DOCS_TOKEN").map(String::as_str),
+        Some(MCP_ENV)
+    );
+    assert!(docs.url.is_none());
+
+    let filed_saved = saved_child(
+        dir.path(),
+        saved_route("filed", "filed-model", "https://filed.example/v1", 515151),
+        filed_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        filed_origin.credential_refs.clone(),
+    );
+    let filed_resolved = resolver.resolve(&filed_saved).await.expect("resolve filed");
+    assert_eq!(filed_resolved.route.model_id, "filed-model");
+    assert_eq!(filed_resolved.route.endpoint.context_window, 515151);
+    assert_ne!(filed_resolved.route.endpoint.context_window, 333333);
+    assert_eq!(
+        filed_resolved.route.endpoint.api_key.as_deref(),
+        Some(INLINE_KEY)
+    );
+    assert_ne!(
+        filed_resolved.route.endpoint.api_key.as_deref(),
+        Some(ENV_V1)
+    );
+
+    let mut both = std::collections::BTreeMap::new();
+    both.insert("docs".into(), docs_ref.clone());
+    both.insert("web".into(), web_ref.clone());
+    let both_saved = saved_child(
+        dir.path(),
+        saved_route("envy", "env-model", "https://envy.example/v1", 424242),
+        envy.config_ref.clone(),
+        both,
+        envy.credential_refs.clone(),
+    );
+    let both_resolved = resolver
+        .resolve(&both_saved)
+        .await
+        .expect("resolve both mcp");
+    let web = both_resolved.mcp_servers.get("web").unwrap();
+    assert!(web.url.as_deref().unwrap().contains(MCP_URL_SECRET));
+    assert_eq!(
+        web.headers.get("Authorization").map(String::as_str),
+        Some(&format!("Bearer {MCP_HEADER}")[..])
+    );
+    assert_eq!(
+        both_resolved
+            .mcp_servers
+            .get("docs")
+            .unwrap()
+            .command
+            .as_deref(),
+        Some("docs-bin")
+    );
+
+    std::env::set_var(TASK6_KEY, ENV_V2);
+    let rotated = resolver.resolve(&envy_saved).await.expect("rotated env");
+    assert_eq!(rotated.route.endpoint.api_key.as_deref(), Some(ENV_V2));
+    assert_eq!(rotated.route.endpoint.context_window, 424242);
+    let rotated_load = load_config_from_path(&source_cli(), &blank_env(), &path).unwrap();
+    assert_eq!(
+        rotated_load
+            .subagent_origins()
+            .providers
+            .get("envy")
+            .unwrap()
+            .config_ref
+            .revision,
+        envy.config_ref.revision
+    );
+
+    std::env::remove_var(TASK6_KEY);
+    let missing = resolver.resolve(&envy_saved).await.unwrap_err();
+    assert_eq!(missing, ReloadConfigError::CredentialMissing);
+    assert_eq!(missing.to_string(), "credential_missing");
+    assert_no_secret_text("credential error", &missing.to_string());
+
+    std::env::set_var(TASK6_KEY, ENV_V1);
+    let rewritten = SOURCE_FIXTURE.replace("https://envy.example/v1", "https://envy.example/v2");
+    std::fs::write(&path, rewritten).unwrap();
+    let changed = resolver.resolve(&envy_saved).await.unwrap_err();
+    assert_eq!(changed, ReloadConfigError::ConfigChanged);
+    assert_eq!(changed.to_string(), "config_changed");
+    assert_no_secret_text("changed error", &changed.to_string());
+    let changed_load = load_config_from_path(&source_cli(), &blank_env(), &path).unwrap();
+    assert_ne!(
+        changed_load
+            .subagent_origins()
+            .providers
+            .get("envy")
+            .unwrap()
+            .config_ref
+            .revision,
+        envy.config_ref.revision
+    );
+
+    std::fs::remove_file(&path).unwrap();
+    let gone = resolver.resolve(&envy_saved).await.unwrap_err();
+    assert_eq!(gone, ReloadConfigError::SourceMissing);
+    assert_eq!(gone.to_string(), "source_missing");
+
+    let mut cli = empty_cli();
+    cli.base_url = Some("https://cli.example/v1".into());
+    cli.model = Some("cli-only-model".into());
+    let ephemeral = load_config(&cli, &key_env(), None).unwrap();
+    assert_eq!(ephemeral.route_name, "default");
+    assert_eq!(ephemeral.model, "cli-only-model");
+    let ephemeral_origin = ephemeral
+        .subagent_origins()
+        .providers
+        .get("default")
+        .cloned()
+        .expect("ephemeral origin");
+    assert!(matches!(
+        ephemeral_origin.config_ref.source,
+        ConfigSourceRef::Ephemeral
+    ));
+    assert_no_secret_text(
+        "ephemeral origins",
+        &format!("{:?}", ephemeral.subagent_origins()),
+    );
+    let ephemeral_saved = saved_child(
+        dir.path(),
+        saved_route(
+            "default",
+            "cli-only-model",
+            "https://cli.example/v1",
+            424242,
+        ),
+        ephemeral_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        ephemeral_origin.credential_refs.clone(),
+    );
+    let ephemeral_wiring = session_wiring_from_app_config(
+        &ephemeral,
+        dir.path(),
+        ProviderScope::new(
+            ephemeral.api,
+            ephemeral.route_name.clone(),
+            ephemeral.model.clone(),
+        ),
+    )
+    .unwrap();
+    let ephemeral_resolver = ephemeral_wiring
+        .child_config_resolver()
+        .expect("ephemeral resolver");
+    let ephemeral_err = ephemeral_resolver
+        .resolve(&ephemeral_saved)
+        .await
+        .unwrap_err();
+    assert_eq!(ephemeral_err, ReloadConfigError::EphemeralConfig);
+    assert_eq!(ephemeral_err.to_string(), "ephemeral_config");
 }

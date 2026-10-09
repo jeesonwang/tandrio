@@ -36,6 +36,7 @@ pub(crate) enum SessionReplacePhase {
     Creating {
         request: SessionReplaceRequest,
         future: SessionCreateFuture,
+        subagents_stopped: bool,
     },
 }
 
@@ -136,7 +137,11 @@ pub(crate) fn enter_creating(
     factory: &SessionFactory,
 ) -> SessionReplacePhase {
     let future = factory(request.resume_path.clone());
-    SessionReplacePhase::Creating { request, future }
+    SessionReplacePhase::Creating {
+        request,
+        future,
+        subagents_stopped: false,
+    }
 }
 
 pub(crate) fn advance_cancelling_to_creating(
@@ -511,6 +516,10 @@ where
     if turn_running {
         wait_cancel_ack(handle).await;
     }
+    handle
+        .shutdown_subagents()
+        .await
+        .map_err(|err| err.to_string())?;
     let new_handle = create_new().await.map_err(|err| err.to_string())?;
     let mut guard = UninstalledHandleGuard::capture(new_handle);
     let events = guard

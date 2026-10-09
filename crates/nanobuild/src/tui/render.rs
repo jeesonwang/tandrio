@@ -2787,6 +2787,7 @@ mod tests {
         model.set_permission_preview(
             "bash",
             &tools::PermissionPreview {
+                source_agent_id: None,
                 call_id: "bash-1".into(),
                 summary: command.into(),
                 display: Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
@@ -4182,7 +4183,10 @@ mod tests {
             "expanded title stays in the collapsed column: {expanded:?}"
         );
         assert!(
-            expanded.iter().skip(1).all(|line| line == "│" || line.starts_with("│ ")),
+            expanded
+                .iter()
+                .skip(1)
+                .all(|line| line == "│" || line.starts_with("│ ")),
             "body rows keep the rail under the diamond: {expanded:?}"
         );
         assert!(
@@ -4192,7 +4196,10 @@ mod tests {
         let painted = render_entry_painted(&t.entries()[0], 80);
         assert!(matches!(painted[0].frame, ToolFrame::None));
         assert!(
-            painted.iter().skip(1).all(|line| line.frame != ToolFrame::None),
+            painted
+                .iter()
+                .skip(1)
+                .all(|line| line.frame != ToolFrame::None),
             "expanded body rows carry frame metadata"
         );
 

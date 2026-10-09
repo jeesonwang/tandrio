@@ -2534,6 +2534,7 @@ mod tests {
         model.set_permission_preview(
             "search_replace",
             &tools::PermissionPreview {
+                source_agent_id: None,
                 call_id: "edit-1".into(),
                 summary: "docs/CHANGELOG.md".into(),
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {
@@ -2630,6 +2631,7 @@ mod tests {
         model.set_permission_preview(
             "search_replace",
             &tools::PermissionPreview {
+                source_agent_id: None,
                 call_id: "edit-1".into(),
                 summary: "docs/CHANGELOG.md".into(),
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {

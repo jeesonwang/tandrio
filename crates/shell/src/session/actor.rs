@@ -32,6 +32,7 @@ use super::{
 use crate::subagents::{
     definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef, CredentialRef,
     PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
+    SubagentOrigins,
 };
 
 const EXTENSION_BUSY: &str = "busy";
@@ -104,6 +105,7 @@ pub(crate) struct SessionActor {
     exit_after_transition: bool,
     mcp_servers: BTreeMap<String, McpServerConfig>,
     reload_seed: Option<PersistedChildConfig>,
+    origins: SubagentOrigins,
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
@@ -122,6 +124,7 @@ impl SessionActor {
         finished_rx: mpsc::UnboundedReceiver<TurnFinished>,
         mcp_servers: BTreeMap<String, McpServerConfig>,
         reload_seed: Option<PersistedChildConfig>,
+        origins: SubagentOrigins,
         shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
         subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
         accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
@@ -149,6 +152,7 @@ impl SessionActor {
             exit_after_transition: false,
             mcp_servers,
             reload_seed,
+            origins,
             shutdown_test_hold,
             subagent_taint_hold,
             accept_send_hold,
@@ -1465,7 +1469,7 @@ impl SessionActor {
         } else {
             vec![CredentialRef::Unavailable]
         };
-        PersistedChildConfig {
+        let mut spec = PersistedChildConfig {
             version: 1,
             cwd: self.turn_ctx.cwd.clone(),
             definition: PersistedAgentDefinition::from_definition(&self.agent.definition),
@@ -1482,6 +1486,20 @@ impl SessionActor {
             },
             mcp,
             credential_refs,
+        };
+        self.overlay_origins(&mut spec, route);
+        spec
+    }
+
+    fn overlay_origins(&self, spec: &mut PersistedChildConfig, route: &RouteSnapshot) {
+        if let Some(origin) = self.origins.providers.get(&route.route_name) {
+            spec.provider = origin.config_ref.clone();
+            spec.credential_refs = origin.credential_refs.clone();
+        }
+        for (name, mcp_ref) in &self.origins.mcp {
+            if self.mcp_servers.contains_key(name) {
+                spec.mcp.insert(name.clone(), mcp_ref.clone());
+            }
         }
     }
 

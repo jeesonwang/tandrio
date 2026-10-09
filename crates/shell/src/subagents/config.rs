@@ -85,6 +85,18 @@ pub struct PersistedAgentDefinition {
 }
 
 impl PersistedAgentDefinition {
+    pub fn to_definition(&self) -> Result<AgentDefinition, String> {
+        Ok(AgentDefinition {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            prompt_mode: parse_prompt_mode(&self.prompt_mode)?,
+            permission_mode: parse_permission_mode(&self.permission_mode)?,
+            tools: self.tools.clone(),
+            agents_md: self.agents_md,
+            model: self.model.clone(),
+        })
+    }
+
     pub fn from_definition(definition: &AgentDefinition) -> Self {
         Self {
             name: definition.name.clone(),
@@ -208,6 +220,20 @@ pub struct ChildSessionConfig {
     pub reload_spec: PersistedChildConfig,
 }
 
+/// Provenance for one provider route. Secrets stay out of this value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderOrigin {
+    pub config_ref: ConfigRef,
+    pub credential_refs: Vec<CredentialRef>,
+}
+
+/// Provider and MCP origins captured when a root session is configured.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubagentOrigins {
+    pub providers: BTreeMap<String, ProviderOrigin>,
+    pub mcp: BTreeMap<String, ConfigRef>,
+}
+
 #[async_trait]
 pub trait ChildConfigResolver: Send + Sync {
     async fn resolve(
@@ -230,6 +256,23 @@ pub(crate) fn sanitize_base_url(url: &str) -> String {
     match scheme {
         Some(scheme) => format!("{scheme}://{rest}"),
         None => rest.to_string(),
+    }
+}
+
+fn parse_prompt_mode(name: &str) -> Result<PromptMode, String> {
+    match name {
+        "extend" => Ok(PromptMode::Extend),
+        "full" => Ok(PromptMode::Full),
+        other => Err(format!("unknown prompt mode: {other}")),
+    }
+}
+
+fn parse_permission_mode(name: &str) -> Result<PermissionMode, String> {
+    match name {
+        "default" => Ok(PermissionMode::Default),
+        "accept_edits" => Ok(PermissionMode::AcceptEdits),
+        "bypass_permissions" => Ok(PermissionMode::BypassPermissions),
+        other => Err(format!("unknown permission mode: {other}")),
     }
 }
 

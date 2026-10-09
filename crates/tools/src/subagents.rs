@@ -165,7 +165,9 @@ pub(crate) struct SendSubagentMessageArgs {
     )]
     message: String,
     #[serde(default)]
-    #[schemars(description = "steer or queue. Defaults to steer. interject is not supported.")]
+    #[schemars(
+        description = "steer or queue. Defaults to steer. Only steer and queue are accepted."
+    )]
     delivery: SubagentDelivery,
 }
 
@@ -256,7 +258,7 @@ impl Tool for SendSubagentMessageTool {
     fn description(&self) -> &'static str {
         "Send a follow-up to a subagent in this session.\n\n\
          Usage notes:\n\
-         - Pass id and message. delivery is steer or queue and defaults to steer. interject is not supported.\n\
+         - Pass id and message. delivery is steer or queue and defaults to steer. Only steer and queue are accepted.\n\
          - Returns submission_id when the input is accepted. Acceptance does not mean the task has finished."
     }
 

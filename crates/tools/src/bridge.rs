@@ -224,6 +224,10 @@ impl ToolBridge {
             .is_some_and(|control| control.has_open_agents())
     }
 
+    pub fn subagent_control(&self) -> Option<Arc<dyn SubagentControl>> {
+        self.subagents.clone()
+    }
+
     pub fn register<T: Tool>(&mut self, tool: T) {
         let registered = RegisteredTool {
             tool: Arc::new(ToolAdapter(tool)),

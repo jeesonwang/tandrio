@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use protocol::{ImageSpan, InvocationOutcome, InvocationPhase, SkillInvocationDisplay};
 use tokio::sync::mpsc;
-use tools::ToolDisplayData;
+use tools::{SubagentSnapshot, ToolDisplayData};
 
 use super::commands::{ExtensionOperationKind, TurnKey, TurnPreparation};
 use super::TurnOutcome;
@@ -160,6 +160,10 @@ pub enum SessionEvent {
     TurnPreparing {
         prompt_id: String,
         step: TurnPreparation,
+    },
+    /// Aggregate child status. Child text, usage, and turn endings stay off this channel.
+    SubagentUpdated {
+        snapshot: SubagentSnapshot,
     },
 }
 

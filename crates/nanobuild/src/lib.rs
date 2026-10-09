@@ -11,6 +11,7 @@ mod session_ui;
 #[cfg(test)]
 mod session_ui_tests;
 mod settings_menu;
+mod subagent_resolve;
 mod tui;
 mod ui;
 
@@ -50,6 +51,7 @@ pub use session_ui::{
     Submission,
 };
 pub use skills::SkillsConfig;
+pub use subagent_resolve::load_config_from_path;
 
 pub fn session_wiring_from_app_config(
     cfg: &AppConfig,
@@ -66,7 +68,9 @@ pub fn session_wiring_from_app_config(
         .with_route_catalog(routes, cfg.catalog.default_thinking_level)
         .with_route_slots(startup.clone(), live)
         .with_active_route(startup)
-        .with_persisted_routes(true))
+        .with_persisted_routes(true)
+        .with_child_config_resolver(cfg.child_config_resolver())
+        .with_subagent_origins(cfg.subagent_origins().clone()))
 }
 
 fn route_snapshots(cfg: &AppConfig) -> (RouteSnapshot, Vec<RouteSnapshot>) {

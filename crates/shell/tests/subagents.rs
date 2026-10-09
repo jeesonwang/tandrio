@@ -2899,3 +2899,5 @@ async fn cancel_uncommitted_phase(
 mod task4;
 #[path = "subagent_task5.rs"]
 mod task5;
+#[path = "subagent_task6.rs"]
+mod task6;

@@ -5,12 +5,15 @@ use tools::{build_gitignore, startup_dir_chain, ToolBridge, AGENTS_MD_FILENAME};
 
 use crate::agent::Agent;
 use crate::config::AgentDefinition;
-use crate::prompt::{nanobuild_user_dir, render_environment_context, render_system_prompt};
+use crate::prompt::{
+    nanobuild_user_dir, render_delegation_prompt, render_environment_context, DelegationPromptMode,
+};
 
 pub struct AgentBuilder {
     cwd: PathBuf,
     definition: AgentDefinition,
     tools: Option<Arc<ToolBridge>>,
+    delegation: DelegationPromptMode,
 }
 
 impl AgentBuilder {
@@ -19,11 +22,17 @@ impl AgentBuilder {
             cwd,
             definition,
             tools: None,
+            delegation: DelegationPromptMode::Disabled,
         }
     }
 
     pub fn tools(mut self, tools: Arc<ToolBridge>) -> Self {
         self.tools = Some(tools);
+        self
+    }
+
+    pub fn delegation_prompt_mode(mut self, mode: DelegationPromptMode) -> Self {
+        self.delegation = mode;
         self
     }
 
@@ -33,7 +42,8 @@ impl AgentBuilder {
             seed_agents_md_tracker(&tools, &self.cwd);
         }
         let now = chrono::Local::now().date_naive();
-        let system_prompt = render_system_prompt(&self.cwd, &self.definition, now);
+        let system_prompt =
+            render_delegation_prompt(&self.cwd, &self.definition, now, self.delegation);
         let environment_context = render_environment_context(&self.cwd, now);
         Agent {
             definition: self.definition,

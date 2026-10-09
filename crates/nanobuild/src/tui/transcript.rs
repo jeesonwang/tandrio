@@ -335,7 +335,8 @@ impl TranscriptModel {
             SessionEvent::ToolPhaseChanged { .. }
             | SessionEvent::ExtensionOperationUpdated { .. }
             | SessionEvent::McpServersUpdated { .. }
-            | SessionEvent::TurnPreparing { .. } => {}
+            | SessionEvent::TurnPreparing { .. }
+            | SessionEvent::SubagentUpdated { .. } => {}
             SessionEvent::ToolOutputDelta {
                 call_id,
                 name,
@@ -2146,6 +2147,7 @@ mod tests {
 
     fn permission_edit_preview() -> tools::PermissionPreview {
         tools::PermissionPreview {
+            source_agent_id: None,
             call_id: "edit-1".into(),
             summary: "docs/CHANGELOG.md".into(),
             display: Some(ToolDisplayData::Edit(tools::EditDisplay {
@@ -2259,6 +2261,7 @@ mod tests {
     fn structured_permission_preview_merges_by_call_id() {
         let mut t = TranscriptModel::default();
         let preview = tools::PermissionPreview {
+            source_agent_id: None,
             call_id: "edit-1".into(),
             summary: "src/main.rs".into(),
             display: Some(ToolDisplayData::Edit(tools::EditDisplay {
@@ -2304,6 +2307,7 @@ mod tests {
         t.set_permission_preview(
             "search_replace",
             &tools::PermissionPreview {
+                source_agent_id: None,
                 call_id: "edit-1".into(),
                 summary: "src/main.rs".into(),
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {
@@ -2372,6 +2376,7 @@ mod tests {
         t.set_permission_preview(
             "search_replace",
             &tools::PermissionPreview {
+                source_agent_id: None,
                 call_id: "edit-1".into(),
                 summary: "src/main.rs".into(),
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {
@@ -2810,6 +2815,7 @@ mod tests {
 
     fn bash_permission_preview(call_id: &str, summary: &str) -> tools::PermissionPreview {
         tools::PermissionPreview {
+            source_agent_id: None,
             call_id: call_id.into(),
             summary: summary.into(),
             display: Some(ToolDisplayData::Execute(ExecuteDisplay {
@@ -4618,6 +4624,7 @@ mod tests {
         t.set_permission_preview(
             "docs / search",
             &tools::PermissionPreview {
+                source_agent_id: None,
                 call_id: "c1".into(),
                 summary: "MCP · docs / search · running".into(),
                 display: Some(mcp_display("docs", "search", "{}", "", false)),
