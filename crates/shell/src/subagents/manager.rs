@@ -18,9 +18,9 @@ use super::config::{ChildConfigResolver, ChildSessionConfig};
 use super::factory::{ChildSessionFactory, SpawnPause, SpawnTestGate};
 use super::store::{valid_agent_id, SubagentRecord, SubagentStore};
 use crate::session::{
-    AdmissionMirror, FollowUpRoute, NoticeBoard, NoticePublishHold, ParentInputWatch,
-    SessionCommand, SessionEvent, SessionEventReceiver, SessionEventSender, SessionHandle,
-    TurnOutcome,
+    AdmissionMirror, FollowUpRoute, NoticeAnnounceHold, NoticeBoard, NoticePublishHold,
+    ParentInputWatch, SessionCommand, SessionEvent, SessionEventReceiver, SessionEventSender,
+    SessionHandle, TurnOutcome,
 };
 use crate::HostError;
 
@@ -35,6 +35,10 @@ pub struct WaitTestHooks {
     pub timeout_fire: Option<Arc<Notify>>,
     pub before_claim: Option<SpawnTestGate>,
     pub after_subscribe_before_recheck: Option<SpawnTestGate>,
+    /// After a miss and before parking on the futures registered above it.
+    pub after_recheck_before_park: Option<SpawnTestGate>,
+    /// `notify_one` when `wait` is about to park.
+    pub parked: Option<Arc<Notify>>,
     pub on_timeout_before_recheck: Option<SpawnTestGate>,
 }
 
@@ -61,6 +65,7 @@ pub struct SubagentParent {
     notices: Arc<NoticeBoard>,
     parent_input: Arc<ParentInputWatch>,
     notice_hold: Arc<Mutex<Option<NoticePublishHold>>>,
+    announce_hold: Arc<Mutex<Option<NoticeAnnounceHold>>>,
 }
 
 impl SubagentParent {
@@ -86,12 +91,20 @@ impl SubagentParent {
             notices: handle.notice_board(),
             parent_input: handle.parent_input(),
             notice_hold: Arc::clone(&handle.hub().notice_hold),
+            announce_hold: Arc::clone(&handle.hub().announce_hold),
         })
     }
 
     fn set_notice_publish_hold(&self, hold: Option<NoticePublishHold>) {
         *self
             .notice_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
+    }
+
+    fn set_notice_announce_hold(&self, hold: Option<NoticeAnnounceHold>) {
+        *self
+            .announce_hold
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
     }
@@ -408,6 +421,7 @@ impl SubagentManager {
         if !valid_agent_id(id) {
             return Err(SubagentError::NotFound);
         }
+        let _visible = self.shared.parent.notices.lock_visible();
         let state = self
             .shared
             .state
@@ -516,6 +530,10 @@ impl SubagentManager {
 
     pub fn set_notice_publish_hold(&self, hold: Option<NoticePublishHold>) {
         self.shared.parent.set_notice_publish_hold(hold);
+    }
+
+    pub fn set_notice_announce_hold(&self, hold: Option<NoticeAnnounceHold>) {
+        self.shared.parent.set_notice_announce_hold(hold);
     }
 
     pub fn set_resident_accept_send_hold(
@@ -701,11 +719,16 @@ impl SubagentManager {
             return Ok(result);
         }
         let mut saw_subscribe_gate = false;
+        let mut saw_recheck_gap = false;
         loop {
             let notice_notified = board.notify().notified();
             let parent_notified = parent_input.notify().notified();
             tokio::pin!(notice_notified);
             tokio::pin!(parent_notified);
+            // `notify_waiters` keeps no permit. Register both futures before
+            // the recheck, then park on this same pair.
+            let _ = notice_notified.as_mut().enable();
+            let _ = parent_notified.as_mut().enable();
             if !saw_subscribe_gate {
                 if let Some(gate) = hooks.after_subscribe_before_recheck.clone() {
                     saw_subscribe_gate = true;
@@ -714,6 +737,15 @@ impl SubagentManager {
             }
             if let Some(result) = self.claim_ready(&board, timeout_ms, &parent_input) {
                 return Ok(result);
+            }
+            if !saw_recheck_gap {
+                if let Some(gate) = hooks.after_recheck_before_park.clone() {
+                    saw_recheck_gap = true;
+                    park_wait_gate(&gate, cancel, &self.shared.lifetime).await?;
+                }
+            }
+            if let Some(parked) = hooks.parked.clone() {
+                parked.notify_one();
             }
             let timeout_fire = hooks.timeout_fire.clone();
             let sleep_ms = timeout_ms;
@@ -1726,6 +1758,30 @@ fn aggregate_status(status: SubagentNoticeStatus) -> SubagentStatus {
     }
 }
 
+fn settle_segment_status(
+    shared: &Shared,
+    view: &ChildView,
+    agent_id: &str,
+    prompt_id: &str,
+    status: SubagentNoticeStatus,
+) {
+    let current = view.admission.running_prompt_id();
+    let newer = current.as_ref().is_some_and(|id| id != prompt_id);
+    if !newer {
+        if view.admission.queued_pending() {
+            view.set_live(SubagentStatus::Running, None);
+            write_child_status(shared, agent_id, SubagentStatus::Running, None);
+        } else {
+            let terminal = aggregate_status(status);
+            view.set_live(terminal, None);
+            write_child_status(shared, agent_id, terminal, None);
+            view.admission.clear_running();
+        }
+    }
+    view.terminal_seq.fetch_add(1, Ordering::SeqCst);
+    view.status_notify.notify_waiters();
+}
+
 fn resident_record(shared: &Shared, agent_id: &str) -> bool {
     shared
         .state
@@ -1764,13 +1820,25 @@ fn write_child_status(
     let _ = shared.store.write_record(&record);
 }
 
-async fn publish_parent_notice(shared: &Shared, draft: SubagentNoticeDraft) -> Result<(), ()> {
+async fn publish_parent_notice(
+    shared: Arc<Shared>,
+    view: Arc<ChildView>,
+    draft: SubagentNoticeDraft,
+) -> Result<(), ()> {
+    let status = draft.status;
+    let prompt_id = draft.submission_id.clone();
+    let agent_id = draft.agent_id.clone();
+    let status_shared = Arc::clone(&shared);
+    let status_view = Arc::clone(&view);
     let (tx, rx) = oneshot::channel();
     shared
         .parent
         .cmd_tx
         .send(SessionCommand::AppendSubagentNotice {
             notice: draft,
+            before_announce: Some(Box::new(move || {
+                settle_segment_status(&status_shared, &status_view, &agent_id, &prompt_id, status);
+            })),
             respond_to: tx,
         })
         .map_err(|_| ())?;
@@ -1816,9 +1884,9 @@ async fn supervise_child(
 }
 
 async fn apply_child_event(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     agent_id: &str,
-    view: &ChildView,
+    view: &Arc<ChildView>,
     partial: &mut String,
     noticed: &mut BTreeSet<String>,
     event: SessionEvent,
@@ -1853,7 +1921,9 @@ async fn apply_child_event(
                 result_truncated,
             };
             loop {
-                match publish_parent_notice(shared, draft.clone()).await {
+                match publish_parent_notice(Arc::clone(shared), Arc::clone(view), draft.clone())
+                    .await
+                {
                     Ok(()) => break,
                     Err(()) => {
                         if shared.lifetime.is_cancelled() {
@@ -1863,21 +1933,6 @@ async fn apply_child_event(
                     }
                 }
             }
-            let current = view.admission.running_prompt_id();
-            let newer = current.as_ref().is_some_and(|id| id != &prompt_id);
-            if !newer {
-                if view.admission.queued_pending() {
-                    view.set_live(SubagentStatus::Running, None);
-                    write_child_status(shared, agent_id, SubagentStatus::Running, None);
-                } else {
-                    let terminal = aggregate_status(status);
-                    view.set_live(terminal, None);
-                    write_child_status(shared, agent_id, terminal, None);
-                    view.admission.clear_running();
-                }
-            }
-            view.terminal_seq.fetch_add(1, Ordering::SeqCst);
-            view.status_notify.notify_waiters();
             partial.clear();
         }
         SessionEvent::Usage { .. } => {}

@@ -9,8 +9,9 @@ use protocol::{
 };
 use sampler::{scripted_handle_with_limits, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::{
-    AgentHost, NoticePublishHold, SessionCommand, SessionWiring, SpawnPause, SpawnTestGate,
-    SubagentAcceptSendHold, SubagentError, SubagentManager, SubagentStatus, WaitTestHooks,
+    AgentHost, NoticeAnnounceHold, NoticePublishHold, SessionCommand, SessionWiring, SpawnPause,
+    SpawnTestGate, SubagentAcceptSendHold, SubagentError, SubagentManager, SubagentStatus,
+    WaitTestHooks,
 };
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
@@ -133,6 +134,7 @@ async fn append_notice(
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::AppendSubagentNotice {
         notice,
+        before_announce: None,
         respond_to: tx,
     });
     timeout(Duration::from_secs(3), rx)
@@ -887,6 +889,142 @@ async fn subagent_wait_consumes_existing_notice() {
     manager.set_wait_test_hooks(None);
     let still = manager.wait(0, &CancellationToken::new()).await.unwrap();
     assert_eq!(still.updated.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_wait_reads_subagent_notice_terminal_status() {
+    let started = Arc::new(Notify::new());
+    let release_child = Arc::new(Notify::new());
+    let fixture = ParentFixture::boot_with(
+        1,
+        vec![gated(
+            Arc::clone(&started),
+            Arc::clone(&release_child),
+            "segment-done",
+        )],
+    )
+    .await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let parked = Arc::new(Notify::new());
+    manager.set_wait_test_hooks(Some(WaitTestHooks {
+        parked: Some(Arc::clone(&parked)),
+        ..WaitTestHooks::default()
+    }));
+    let announced = Arc::new(Notify::new());
+    let release_announce = Arc::new(Notify::new());
+    manager.set_notice_announce_hold(Some(NoticeAnnounceHold {
+        announced: Arc::clone(&announced),
+        release: Arc::clone(&release_announce),
+    }));
+    let _release_announce = NotifyOnDrop(Arc::clone(&release_announce));
+    let _release_parent = NotifyOnDrop(Arc::clone(&fixture.release_turn));
+    let spawned = manager
+        .spawn("terminal-status".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("segment sampling");
+    let submission = spawned.submission_id.clone();
+    let task_manager = manager.clone();
+    let waiting =
+        tokio::spawn(async move { task_manager.wait(30_000, &CancellationToken::new()).await });
+    let parked_fut = parked.notified();
+    tokio::pin!(parked_fut);
+    if !parked_fut.as_mut().enable() {
+        timeout(Duration::from_secs(3), parked_fut)
+            .await
+            .expect("wait parked");
+    }
+    assert_eq!(
+        manager.lookup(&spawned.agent_id).expect("lookup").status,
+        SubagentStatus::Running
+    );
+    let announced_fut = announced.notified();
+    tokio::pin!(announced_fut);
+    assert!(
+        !announced_fut.as_mut().enable(),
+        "announce hold fired before the segment finished"
+    );
+    release_child.notify_waiters();
+    timeout(Duration::from_secs(3), announced_fut)
+        .await
+        .expect("announced while status is already stored");
+    let waited = timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("wait returned while announce hold is held")
+        .expect("join")
+        .expect("wait");
+    assert!(!waited.timed_out && !waited.interrupted, "{waited:?}");
+    assert_eq!(waited.updated.len(), 1);
+    assert_eq!(waited.updated[0].agent_id, spawned.agent_id);
+    assert_eq!(waited.updated[0].status, SubagentStatus::Completed);
+    let snap = manager.lookup(&spawned.agent_id).expect("lookup");
+    assert_eq!(snap.status, SubagentStatus::Completed);
+    assert_eq!(snap.submission_id.as_deref(), Some(submission.as_str()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_wait_wakes_when_notice_arrives_after_recheck() {
+    let fixture = ParentFixture::boot().await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let _release_parent = NotifyOnDrop(Arc::clone(&fixture.release_turn));
+    let spawned = manager
+        .spawn("recheck-gap".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let drained = manager.wait(0, &CancellationToken::new()).await.unwrap();
+    assert_eq!(drained.updated.len(), 1);
+    let gap = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    let _release_gap = NotifyOnDrop(Arc::clone(&gap.release));
+    manager.set_wait_test_hooks(Some(WaitTestHooks {
+        after_recheck_before_park: Some(gap.clone()),
+        ..WaitTestHooks::default()
+    }));
+    let task_manager = manager.clone();
+    let waiting =
+        tokio::spawn(async move { task_manager.wait(1_500, &CancellationToken::new()).await });
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if gap.entered_count.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("recheck gap");
+    append_notice(
+        &fixture.handle,
+        draft(&spawned.agent_id, "after-recheck", "hidden"),
+    )
+    .await
+    .expect("notice in the recheck gap");
+    gap.release.notify_waiters();
+    let started = std::time::Instant::now();
+    let caught = timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("join")
+        .expect("task")
+        .expect("wait");
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "wait blocked until the deadline: {caught:?}"
+    );
+    assert!(!caught.timed_out && !caught.interrupted, "{caught:?}");
+    assert_eq!(caught.updated.len(), 1);
+    assert_eq!(caught.updated[0].agent_id, spawned.agent_id);
+}
+
+struct NotifyOnDrop(Arc<Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

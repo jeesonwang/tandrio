@@ -290,8 +290,11 @@ pub enum SessionCommand {
     },
     /// Persists one parent notice. The same `(agent_id, submission_id)` returns the
     /// existing receipt and does not append a second item.
+    ///
+    /// `before_announce` runs after the notice is durable and before waiters wake.
     AppendSubagentNotice {
         notice: protocol::SubagentNoticeDraft,
+        before_announce: Option<Box<dyn FnOnce() + Send + Sync>>,
         respond_to: oneshot::Sender<Result<protocol::SubagentNoticeReceipt, String>>,
     },
     /// Waits until cleanup finishes. [`SessionCommand::Shutdown`] stays fire-and-forget.

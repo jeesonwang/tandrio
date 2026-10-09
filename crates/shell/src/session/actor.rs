@@ -1263,6 +1263,7 @@ impl SessionActor {
     async fn append_subagent_notice(
         &self,
         notice: protocol::SubagentNoticeDraft,
+        before_announce: Option<Box<dyn FnOnce() + Send + Sync>>,
         respond_to: oneshot::Sender<Result<protocol::SubagentNoticeReceipt, String>>,
     ) {
         let agent_id = notice.agent_id.clone();
@@ -1278,7 +1279,27 @@ impl SessionActor {
                     hold.persisted.notify_waiters();
                     hold.release.notified().await;
                 }
-                self.hub.notices.announce(receipt.notice_seq, &agent_id);
+                // Persist, then aggregate status, then queue the notice, then wake.
+                // Status and the queue share one lock so a poller cannot see a
+                // terminal status before the notice is claimable.
+                let publish = before_announce;
+                self.hub
+                    .notices
+                    .announce_after(receipt.notice_seq, &agent_id, move || {
+                        if let Some(publish) = publish {
+                            publish();
+                        }
+                    });
+                let announced = self
+                    .hub
+                    .announce_hold
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(announced) = announced {
+                    announced.announced.notify_waiters();
+                    announced.release.notified().await;
+                }
                 let _ = respond_to.send(Ok(receipt));
             }
             Err(error) => {
@@ -2235,8 +2256,12 @@ impl SessionActor {
                         self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
                             .await;
                     }
-                    Some(SessionCommand::AppendSubagentNotice { notice, respond_to }) => {
-                        buffered_notices.push((notice, respond_to));
+                    Some(SessionCommand::AppendSubagentNotice {
+                        notice,
+                        before_announce,
+                        respond_to,
+                    }) => {
+                        buffered_notices.push((notice, before_announce, respond_to));
                     }
                     Some(SessionCommand::SubmitSubagentPrompt {
                         prompt_id,
@@ -2419,8 +2444,9 @@ impl SessionActor {
         for (level, respond_to) in pending_efforts {
             self.apply_set_effort(level, respond_to).await;
         }
-        for (notice, respond_to) in buffered_notices {
-            self.append_subagent_notice(notice, respond_to).await;
+        for (notice, before_announce, respond_to) in buffered_notices {
+            self.append_subagent_notice(notice, before_announce, respond_to)
+                .await;
         }
 
         let batch = quiet_cancel_batch.unwrap_or_default();
@@ -2491,8 +2517,13 @@ impl SessionActor {
                         self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
                             .await;
                     }
-                    Some(SessionCommand::AppendSubagentNotice { notice, respond_to }) => {
-                        self.append_subagent_notice(notice, respond_to).await;
+                    Some(SessionCommand::AppendSubagentNotice {
+                        notice,
+                        before_announce,
+                        respond_to,
+                    }) => {
+                        self.append_subagent_notice(notice, before_announce, respond_to)
+                            .await;
                     }
                     Some(SessionCommand::SubmitSubagentPrompt {
                         prompt_id,
@@ -3019,8 +3050,13 @@ impl SessionActor {
                     self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
                         .await;
                 }
-                Some(SessionCommand::AppendSubagentNotice { notice, respond_to }) => {
-                    self.append_subagent_notice(notice, respond_to).await;
+                Some(SessionCommand::AppendSubagentNotice {
+                    notice,
+                    before_announce,
+                    respond_to,
+                }) => {
+                    self.append_subagent_notice(notice, before_announce, respond_to)
+                        .await;
                 }
                 Some(SessionCommand::SubmitSubagentPrompt {
                     prompt_id,

@@ -101,6 +101,15 @@ pub struct NoticePublishHold {
     pub release: Arc<Notify>,
 }
 
+/// Fires after `announce` and before `AppendSubagentNotice` returns.
+///
+/// `wait` can claim while this is held. Aggregate status must already be stored.
+#[derive(Clone)]
+pub struct NoticeAnnounceHold {
+    pub announced: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
+
 /// Parent prompts that are queued and not yet leased for injection.
 pub struct ParentInputWatch {
     pending: AtomicBool,
@@ -139,6 +148,9 @@ pub(crate) struct NoticeWake {
 }
 
 pub(crate) struct NoticeBoard {
+    /// Held across the status write and the queue push so `lookup` cannot
+    /// observe a terminal status before the notice is claimable.
+    visible: Mutex<()>,
     queue: Mutex<VecDeque<NoticeWake>>,
     announced: Mutex<BTreeSet<u64>>,
     truncated: AtomicBool,
@@ -150,6 +162,7 @@ impl NoticeBoard {
 
     fn new() -> Self {
         Self {
+            visible: Mutex::new(()),
             queue: Mutex::new(VecDeque::new()),
             announced: Mutex::new(BTreeSet::new()),
             truncated: AtomicBool::new(false),
@@ -157,7 +170,16 @@ impl NoticeBoard {
         }
     }
 
-    pub(crate) fn announce(&self, seq: u64, agent_id: &str) {
+    pub(crate) fn lock_visible(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.visible
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `prepare` runs after the notice is accepted and before it is queued.
+    /// Waiters are woken only after both are visible.
+    pub(crate) fn announce_after(&self, seq: u64, agent_id: &str, prepare: impl FnOnce()) {
+        let _visible = self.lock_visible();
         let mut announced = self
             .announced
             .lock()
@@ -165,6 +187,7 @@ impl NoticeBoard {
         if !announced.insert(seq) {
             return;
         }
+        prepare();
         let mut queue = self
             .queue
             .lock()
@@ -179,10 +202,12 @@ impl NoticeBoard {
         }
         drop(queue);
         drop(announced);
+        drop(_visible);
         self.notify.notify_waiters();
     }
 
     pub(crate) fn claim(&self) -> (Vec<NoticeWake>, bool) {
+        let _visible = self.lock_visible();
         let mut queue = self
             .queue
             .lock()
@@ -273,6 +298,7 @@ pub(crate) struct SessionHub {
     pub parent_input: Arc<ParentInputWatch>,
     pub notices: Arc<NoticeBoard>,
     pub notice_hold: Arc<Mutex<Option<NoticePublishHold>>>,
+    pub announce_hold: Arc<Mutex<Option<NoticeAnnounceHold>>>,
     pub last_accepted: Arc<Mutex<Option<String>>>,
     pub admission: Arc<AdmissionMirror>,
     pub prompt_started: Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>>,
@@ -284,6 +310,7 @@ impl SessionHub {
             parent_input: Arc::new(ParentInputWatch::new()),
             notices: Arc::new(NoticeBoard::new()),
             notice_hold: Arc::new(Mutex::new(None)),
+            announce_hold: Arc::new(Mutex::new(None)),
             last_accepted: Arc::new(Mutex::new(None)),
             admission: Arc::new(AdmissionMirror::new()),
             prompt_started: Arc::new(Mutex::new(None)),

@@ -5,7 +5,7 @@ use protocol::{
     SubagentNoticeStatus, TokenUsage, ToolCall, UsageCompleteness,
 };
 
-use crate::persist_fault::{fail_atomic_replace_for, fail_short_append_for};
+use crate::persist_fault::fail_atomic_replace_for;
 use crate::{
     assemble_compacted_history, is_compactable, last_user_index, prepare_compact_history,
     prepare_lossy_history, ChatError, ChatStateHandle, CompactCommitBudget, RequestAnchor,
@@ -257,7 +257,7 @@ async fn subagent_notice_preserves_inflight_usage() {
         .append_subagent_notice(draft("agent", "kept", "kept-notice"))
         .await
         .unwrap();
-    fail_short_append_for(failed.path());
+    fail_atomic_replace_for(failed.path());
     let err = failed
         .commit_sample(
             built.anchor,
@@ -266,7 +266,7 @@ async fn subagent_notice_preserves_inflight_usage() {
             "",
         )
         .await
-        .expect_err("append fault");
+        .expect_err("rewrite fault");
     assert!(matches!(err, ChatError::PersistenceFailed(_)));
     let items = failed.items().await.unwrap();
     assert!(notices(&items)
@@ -275,6 +275,89 @@ async fn subagent_notice_preserves_inflight_usage() {
     assert_eq!(
         failed.usage_snapshot().await.unwrap().authoritative_total,
         None
+    );
+}
+
+#[tokio::test]
+async fn subagent_notice_commit_sample_is_atomic() {
+    let chat = open_chat().await;
+    chat.push_user_message("ask".into()).await.unwrap();
+    let built = chat.build_request(Vec::new(), scope()).await.unwrap();
+    let kept = chat
+        .append_subagent_notice(draft("agent", "kept", "kept-notice"))
+        .await
+        .unwrap();
+    let before_len = chat.items().await.unwrap().len();
+    fail_atomic_replace_for(chat.path());
+    let err = chat
+        .commit_sample(
+            built.anchor.clone(),
+            vec![
+                ConversationItem::assistant("first-half", vec![call("c1")]),
+                ConversationItem::tool_result("c1", "result-half"),
+            ],
+            complete(90),
+            "",
+        )
+        .await
+        .expect_err("atomic rewrite");
+    assert!(matches!(err, ChatError::PersistenceFailed(_)));
+    let items = chat.items().await.unwrap();
+    assert_eq!(items.len(), before_len);
+    assert!(notices(&items)
+        .iter()
+        .any(|notice| notice.notice_seq == kept.notice_seq));
+    assert!(items.iter().all(|item| {
+        !matches!(item, ConversationItem::Assistant(row) if row.content == "first-half")
+            && !matches!(item, ConversationItem::ToolResult(row) if row.content == "result-half")
+    }));
+    assert_eq!(
+        chat.usage_snapshot().await.unwrap().authoritative_total,
+        None
+    );
+    chat.build_request(Vec::new(), scope())
+        .await
+        .expect("poison cleared");
+    chat.commit_sample(
+        built.anchor,
+        vec![
+            ConversationItem::assistant("first-half", vec![call("c1")]),
+            ConversationItem::tool_result("c1", "result-half"),
+        ],
+        complete(90),
+        "",
+    )
+    .await
+    .expect("retry");
+    let stored = chat.items().await.unwrap();
+    assert_eq!(stored.len(), before_len + 2);
+    let assistant_at = stored
+        .iter()
+        .position(
+            |item| matches!(item, ConversationItem::Assistant(row) if row.content == "first-half"),
+        )
+        .expect("assistant");
+    let result_at = stored
+        .iter()
+        .position(|item| {
+            matches!(item, ConversationItem::ToolResult(row) if row.content == "result-half" && row.tool_call_id == "c1")
+        })
+        .expect("tool result");
+    assert!(assistant_at + 1 == result_at);
+    assert!(notices(&stored)
+        .iter()
+        .any(|notice| notice.notice_seq == kept.notice_seq));
+    assert_eq!(
+        chat.usage_snapshot().await.unwrap().authoritative_total,
+        Some(90)
+    );
+    let reloaded = ChatStateHandle::load(chat.path(), "sys".into())
+        .await
+        .unwrap();
+    assert_eq!(reloaded.items().await.unwrap().len(), stored.len());
+    assert_eq!(
+        reloaded.usage_snapshot().await.unwrap().authoritative_total,
+        Some(90)
     );
 }
 

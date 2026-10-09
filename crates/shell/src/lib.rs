@@ -11,13 +11,13 @@ pub use session::{
     clamp_retained_thinking, interjection_reminder, merge_pending_transition,
     route_snapshot_from_sampler, sampler_config_from_route, session_event_channel, CompactPolicy,
     ExtensionOperationKind, ExtensionOps, ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute,
-    InjectTestPause, NoticePublishHold, PendingTurnTransition, QueuedKind, QueuedPromptView,
-    RestoredQueueItem, RewindReport, RewindState, RewindTestHold, RouteSnapshot, RunningTurn,
-    SessionCommand, SessionEvent, SessionEventReceiver, SessionEventSender, SessionHandle,
-    SessionOperation, SharedSamplerEvents, SteerLease, SteerPayload, SteerResolveReason,
-    SubagentAcceptSendHold, SubmittedOperation, SubmittedSkill, SubscribeError, TurnCtx, TurnKey,
-    TurnOutcome, TurnPreparation, TurnRequest, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
-    SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
+    InjectTestPause, NoticeAnnounceHold, NoticePublishHold, PendingTurnTransition, QueuedKind,
+    QueuedPromptView, RestoredQueueItem, RewindReport, RewindState, RewindTestHold, RouteSnapshot,
+    RunningTurn, SessionCommand, SessionEvent, SessionEventReceiver, SessionEventSender,
+    SessionHandle, SessionOperation, SharedSamplerEvents, SteerLease, SteerPayload,
+    SteerResolveReason, SubagentAcceptSendHold, SubmittedOperation, SubmittedSkill, SubscribeError,
+    TurnCtx, TurnKey, TurnOutcome, TurnPreparation, TurnRequest, INTERJECTION_NOTE,
+    SUBAGENT_FOLLOWUP_NOTE, SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
 };
 pub use skills::{SkillDiagnostic, SkillInfo, SkillsConfig};
 pub use subagents::{

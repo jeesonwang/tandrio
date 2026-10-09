@@ -1405,6 +1405,13 @@ async fn append_subagent_notice(
     Ok(SubagentNoticeReceipt { notice_seq })
 }
 
+fn commit_persistence_error(error: ChatError) -> ChatError {
+    match error {
+        ChatError::PersistenceFailed(message) => ChatError::PersistenceFailed(message),
+        other => ChatError::PersistenceFailed(other.to_string()),
+    }
+}
+
 async fn commit_sample(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
@@ -1425,15 +1432,39 @@ async fn commit_sample(
     if !anchor_matches(items, &anchor, history_epoch) {
         return Err(ChatError::ConcurrentMutation);
     }
-    for item in response_items {
-        if let Err(error) = push(persistence, items, ledger, failed, rewind_pause, item).await {
-            // The response item was not stored. Keep the pre-commit transcript,
-            // including notices already receipted, readable.
-            *failed = None;
-            return Err(match error {
-                ChatError::PersistenceFailed(message) => ChatError::PersistenceFailed(message),
-                other => ChatError::PersistenceFailed(other.to_string()),
-            });
+    let previous_items = items.clone();
+    let previous_ledger = ledger.clone();
+    if !response_items.is_empty() {
+        let mut batch = response_items;
+        for item in &mut batch {
+            stamp_created_at(item);
+        }
+        if let Err(error) = persist::validate_jsonl_items(&batch) {
+            return Err(commit_persistence_error(error));
+        }
+        let mut next = items.clone();
+        next.extend(batch.iter().cloned());
+        let rewrite = persistence.rewrite(&next).await;
+        match recover_committed_rewrite(persistence, rewrite, failed).await {
+            Ok(true) => {
+                for item in &batch {
+                    if !is_provider_output_item(item) {
+                        ledger.estimated_since_model = ledger
+                            .estimated_since_model
+                            .saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
+                    }
+                }
+                *items = next;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                // The rewrite did not commit. Drop poison from this attempt so a
+                // receipted notice stays readable and the same anchor can retry.
+                *items = previous_items;
+                *ledger = previous_ledger;
+                *failed = None;
+                return Err(commit_persistence_error(error));
+            }
         }
     }
     if usage.authoritative_context_total().is_some() {
@@ -1445,7 +1476,7 @@ async fn commit_sample(
         );
         ledger.authoritative_notice_seq = anchor.notice_seq;
         ledger.estimated_since_model = delta;
-        let _ = persist_meta(
+        if let Err(error) = persist_meta(
             persistence,
             items,
             ledger,
@@ -1453,7 +1484,32 @@ async fn commit_sample(
             meta_dirty,
             history_epoch,
             notices,
-        );
+        ) {
+            if failed.is_none() {
+                let rollback = persistence.rewrite(&previous_items).await;
+                match recover_committed_rewrite(persistence, rollback, failed).await {
+                    Ok(true) => {
+                        *items = previous_items;
+                        *ledger = previous_ledger;
+                        if failed.is_none() {
+                            *failed = None;
+                        }
+                    }
+                    Ok(false) => {
+                        *ledger = previous_ledger;
+                    }
+                    Err(_) => {
+                        *ledger = previous_ledger;
+                        if failed.is_none() {
+                            *failed = Some(error.to_string());
+                        }
+                    }
+                }
+            } else {
+                *ledger = previous_ledger;
+            }
+            return Err(ChatError::PersistenceFailed(error.to_string()));
+        }
     }
     Ok(())
 }
