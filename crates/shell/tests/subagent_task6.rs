@@ -26,16 +26,24 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tools::{
     AtomicPermission, FileOpLock, PermissionDecision, PermissionGrant, PermissionHandle,
-    PermissionPreview, SubagentDelivery, SubagentSnapshot, SubagentStatus,
+    PermissionPreview, SubagentDelivery, SubagentError, SubagentSnapshot, SubagentStatus,
 };
 
-const ROOT_PHRASES: [&str; 6] = [
+const ROOT_PHRASES: [&str; 14] = [
     "does not include result text",
+    "The result body is in the parent transcript inside `<subagent_notification>`.",
+    "get_task_output waits only for background Bash.",
+    "A positive timeout waits until every requested Bash task finishes.",
+    "The default timeout is 0.",
+    "Subagent ids and Bash task ids cannot be used on each other's tool.",
     "does not free a resident slot",
     "not_resumable",
     "cannot spawn",
     "steer",
     "queue",
+    "enters the current turn at the next safe point",
+    "queue waits for a later turn.",
+    "An unloaded Cancelled subagent is not resumable.",
 ];
 const CHILD_BODY: &str = "CHILD-BODY-UNIQUE";
 const NOTICE_BODY: &str = "NOTICE-BODY-UNIQUE";
@@ -729,6 +737,48 @@ async fn subagent_resume_loads_records() {
         .expect("fresh list");
     assert!(fresh_rows.agents.is_empty());
     fresh.delete().await.expect("delete fresh");
+
+    let bind_dir = tempfile::tempdir().expect("bind");
+    let bind_chat =
+        chat::ChatStateHandle::spawn(bind_dir.path().join("parent.jsonl"), "sys".into())
+            .await
+            .expect("bind chat");
+    let bind_store = shell::SubagentStore::open(bind_chat.path()).expect("bind store");
+    let (bind_sampler, _bind_probe) = scripted_handle(vec![super::completed("unused")]);
+    let bind_wiring = SessionWiring::new(protocol::ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "startup",
+        "startup-model",
+    ))
+    .with_active_route(plain_route("startup", "startup-model", false))
+    .with_file_op_lock(FileOpLock::new())
+    .with_child_config_resolver(Arc::new(SpecResolver))
+    .with_prepared_subagent_boot(shell::SubagentBoot::empty(bind_store))
+    .with_fail_subagent_bind();
+    let bind_handle = AgentHost::new_session_with_handles_and_max_turns(
+        bind_dir.path().to_path_buf(),
+        super::agent_definition(agent::PermissionMode::Default),
+        bind_sampler,
+        bind_chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        bind_wiring,
+        None,
+    );
+    let rejected = bind_handle.submit_prompt("after-bind-failure".into());
+    assert_eq!(rejected.unwrap_err(), "session actor closed");
+    let unbound = bind_handle
+        .subagent_control()
+        .expect("slot stays registered")
+        .list()
+        .await
+        .unwrap_err();
+    match unbound {
+        SubagentError::Runtime(message) => {
+            assert!(message.contains("not bound"), "{message}");
+        }
+        other => panic!("unbound list returned {other:?}"),
+    }
+    bind_handle.shutdown().await.expect("closed bind session");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -825,10 +875,12 @@ async fn subagent_prompt_matches_runtime_tools() {
         resumed_system.contains("spawn_subagent"),
         "{resumed_system}"
     );
-    assert!(
-        resumed_system.contains("does not include result text"),
-        "{resumed_system}"
-    );
+    for phrase in ROOT_PHRASES {
+        assert!(
+            resumed_system.contains(phrase),
+            "resumed missing {phrase}: {resumed_system}"
+        );
+    }
     assert!(!resumed_system.contains("interject"), "{resumed_system}");
 }
 

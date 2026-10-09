@@ -63,6 +63,8 @@ pub struct SessionWiring {
     child_observer: Option<Arc<dyn Fn(&SessionHandle) + Send + Sync>>,
     sampler_override: Arc<Mutex<Option<SamplerHandle>>>,
     prepared_subagent_boot: Arc<Mutex<Option<SubagentBoot>>>,
+    /// Test seam. Production startup leaves this false.
+    fail_subagent_bind: bool,
 }
 
 impl SessionWiring {
@@ -90,6 +92,7 @@ impl SessionWiring {
             child_observer: None,
             sampler_override: Arc::new(Mutex::new(None)),
             prepared_subagent_boot: Arc::new(Mutex::new(None)),
+            fail_subagent_bind: false,
         }
     }
 
@@ -104,6 +107,16 @@ impl SessionWiring {
 
     pub fn with_subagent_origins(mut self, origins: SubagentOrigins) -> Self {
         self.subagent_origins = origins;
+        self
+    }
+
+    pub fn subagent_origins(&self) -> &SubagentOrigins {
+        &self.subagent_origins
+    }
+
+    /// Force `bind_subagent_manager` to fail. The session must not start.
+    pub fn with_fail_subagent_bind(mut self) -> Self {
+        self.fail_subagent_bind = true;
         self
     }
 
@@ -633,7 +646,9 @@ impl AgentHost {
                 if bind_subagent_manager(&prepared.handle, &wiring, subagent_boot, resolver, slot)
                     .is_err()
                 {
-                    return session::start_prepared(prepared);
+                    // Drop the mailbox with the rest of `prepared`. The returned
+                    // handle's command channel is closed, so a prompt fails now.
+                    return prepared.handle;
                 }
             }
         }
@@ -664,6 +679,9 @@ fn bind_subagent_manager(
     resolver: Arc<dyn ChildConfigResolver>,
     slot: Arc<SubagentControlSlot>,
 ) -> Result<(), HostError> {
+    if wiring.fail_subagent_bind {
+        return Err(HostError::Resume("subagent bind failed".into()));
+    }
     let parent = SubagentParent::from_session(handle, resolver)
         .map_err(|err| HostError::Resume(err.to_string()))?;
     let sessions_dir = boot.sessions_dir();

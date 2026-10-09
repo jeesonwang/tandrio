@@ -5,7 +5,7 @@ use agent::AgentDefinition;
 use chat::ChatStateHandle;
 use clap::Parser;
 use nanobuild::{
-    handle_clear, launch_plan, load_config, load_config_from_path, load_model_catalog,
+    config_path, handle_clear, launch_plan, load_config, load_model_catalog, load_startup_config,
     lookup_resume_path, resolve_resume_path, run, session_policy_from_app_config,
     session_wiring_from_app_config, write_config_atomic, write_skills_disabled, ApiBackend,
     AuthScheme, Cli, ConfigError, EnvSnapshot, FollowUpBehavior, ModelCatalogEntry, ResumeError,
@@ -14,9 +14,9 @@ use nanobuild::{
 use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{derive_provider_scope, scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
-    AgentHost, ConfigSourceRef, CredentialRef, FollowUpRoute, PersistedAgentDefinition,
-    PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError,
-    SamplerConfig, SessionCommand, SessionWiring, TurnOutcome,
+    definition_fingerprint, AgentHost, ConfigSourceRef, CredentialRef, FollowUpRoute,
+    PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
+    ReloadConfigError, SamplerConfig, SessionCommand, SessionWiring, TurnOutcome,
 };
 use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
@@ -1100,6 +1100,10 @@ fn assert_no_secret_text(label: &str, blob: &str) {
         MCP_HEADER,
         MCP_URL_SECRET,
         "test-key",
+        "sk-test-secret",
+        "file-key-not-used",
+        "hdr-secret-v1",
+        "hdr-secret-v2",
     ] {
         assert!(
             !blob.contains(secret),
@@ -1165,13 +1169,32 @@ fn saved_child(
     }
 }
 
+fn write_startup_file(home: &Path, text: &str) -> PathBuf {
+    let path = config_path(home);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn startup_cli(model: &str) -> Cli {
+    let mut cli = empty_cli();
+    cli.model = Some(model.into());
+    cli
+}
+
+fn env_snapshot_key(value: &str) -> EnvSnapshot {
+    EnvSnapshot {
+        api_key: Some(value.into()),
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn subagent_config_sources() {
     let _guard = EnvGuard::set(TASK6_KEY, ENV_V1);
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.toml");
-    std::fs::write(&path, SOURCE_FIXTURE).unwrap();
-    let cfg = load_config_from_path(&source_cli(), &blank_env(), &path).unwrap();
+    let path = write_startup_file(dir.path(), SOURCE_FIXTURE);
+    let cfg = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
     assert_eq!(cfg.api_key.as_deref(), Some(ENV_V1));
     assert_eq!(cfg.model, "env-model");
     assert_eq!(cfg.route_name, "envy");
@@ -1231,7 +1254,7 @@ async fn subagent_config_sources() {
     assert!(file_source(&web_ref.source, &path));
     assert!(is_fingerprint(&docs_ref.revision));
     assert!(is_fingerprint(&web_ref.revision));
-    let again = load_config_from_path(&source_cli(), &blank_env(), &path).unwrap();
+    let again = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
     assert_eq!(
         again
             .subagent_origins()
@@ -1256,6 +1279,7 @@ async fn subagent_config_sources() {
         ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
     )
     .unwrap();
+    assert_eq!(wiring.subagent_origins(), cfg.subagent_origins());
     let resolver = wiring.child_config_resolver().expect("resolver");
     let mut docs_only = std::collections::BTreeMap::new();
     docs_only.insert("docs".into(), docs_ref.clone());
@@ -1362,7 +1386,7 @@ async fn subagent_config_sources() {
     let rotated = resolver.resolve(&envy_saved).await.expect("rotated env");
     assert_eq!(rotated.route.endpoint.api_key.as_deref(), Some(ENV_V2));
     assert_eq!(rotated.route.endpoint.context_window, 424242);
-    let rotated_load = load_config_from_path(&source_cli(), &blank_env(), &path).unwrap();
+    let rotated_load = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
     assert_eq!(
         rotated_load
             .subagent_origins()
@@ -1381,13 +1405,89 @@ async fn subagent_config_sources() {
     assert_no_secret_text("credential error", &missing.to_string());
 
     std::env::set_var(TASK6_KEY, ENV_V1);
+    let spaced = SOURCE_FIXTURE.replace(
+        "base_url = \"https://envy.example/v1\"",
+        "base_url  =  \"https://envy.example/v1\"",
+    );
+    std::fs::write(&path, &spaced).unwrap();
+    let spaced_load = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
+    assert_ne!(
+        spaced_load
+            .subagent_origins()
+            .providers
+            .get("envy")
+            .unwrap()
+            .config_ref
+            .revision,
+        envy.config_ref.revision
+    );
+    assert_eq!(
+        spaced_load
+            .subagent_origins()
+            .providers
+            .get("filed")
+            .unwrap()
+            .config_ref
+            .revision,
+        filed_origin.config_ref.revision
+    );
+    assert_eq!(
+        spaced_load
+            .subagent_origins()
+            .mcp
+            .get("docs")
+            .unwrap()
+            .revision,
+        docs_ref.revision
+    );
+    assert_eq!(
+        spaced_load
+            .subagent_origins()
+            .mcp
+            .get("web")
+            .unwrap()
+            .revision,
+        web_ref.revision
+    );
+    let model_only = SOURCE_FIXTURE.replace("context_window = 111111", "context_window = 111112");
+    std::fs::write(&path, &model_only).unwrap();
+    let model_load = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
+    assert_ne!(
+        model_load
+            .subagent_origins()
+            .providers
+            .get("envy")
+            .unwrap()
+            .config_ref
+            .revision,
+        envy.config_ref.revision
+    );
+    assert_eq!(
+        model_load
+            .subagent_origins()
+            .providers
+            .get("filed")
+            .unwrap()
+            .config_ref
+            .revision,
+        filed_origin.config_ref.revision
+    );
+    assert_eq!(
+        model_load
+            .subagent_origins()
+            .mcp
+            .get("docs")
+            .unwrap()
+            .revision,
+        docs_ref.revision
+    );
     let rewritten = SOURCE_FIXTURE.replace("https://envy.example/v1", "https://envy.example/v2");
     std::fs::write(&path, rewritten).unwrap();
     let changed = resolver.resolve(&envy_saved).await.unwrap_err();
     assert_eq!(changed, ReloadConfigError::ConfigChanged);
     assert_eq!(changed.to_string(), "config_changed");
     assert_no_secret_text("changed error", &changed.to_string());
-    let changed_load = load_config_from_path(&source_cli(), &blank_env(), &path).unwrap();
+    let changed_load = load_startup_config(&source_cli(), &blank_env(), Some(dir.path())).unwrap();
     assert_ne!(
         changed_load
             .subagent_origins()
@@ -1398,6 +1498,34 @@ async fn subagent_config_sources() {
             .revision,
         envy.config_ref.revision
     );
+    assert_eq!(
+        changed_load
+            .subagent_origins()
+            .providers
+            .get("filed")
+            .unwrap()
+            .config_ref
+            .revision,
+        filed_origin.config_ref.revision
+    );
+    assert_eq!(
+        changed_load
+            .subagent_origins()
+            .mcp
+            .get("docs")
+            .unwrap()
+            .revision,
+        docs_ref.revision
+    );
+    assert_eq!(
+        changed_load
+            .subagent_origins()
+            .mcp
+            .get("web")
+            .unwrap()
+            .revision,
+        web_ref.revision
+    );
 
     std::fs::remove_file(&path).unwrap();
     let gone = resolver.resolve(&envy_saved).await.unwrap_err();
@@ -1407,7 +1535,7 @@ async fn subagent_config_sources() {
     let mut cli = empty_cli();
     cli.base_url = Some("https://cli.example/v1".into());
     cli.model = Some("cli-only-model".into());
-    let ephemeral = load_config(&cli, &key_env(), None).unwrap();
+    let ephemeral = load_startup_config(&cli, &key_env(), None).unwrap();
     assert_eq!(ephemeral.route_name, "default");
     assert_eq!(ephemeral.model, "cli-only-model");
     let ephemeral_origin = ephemeral
@@ -1455,4 +1583,459 @@ async fn subagent_config_sources() {
         .unwrap_err();
     assert_eq!(ephemeral_err, ReloadConfigError::EphemeralConfig);
     assert_eq!(ephemeral_err.to_string(), "ephemeral_config");
+    let missing_home = tempfile::tempdir().unwrap();
+    let missing = load_startup_config(&cli, &key_env(), Some(missing_home.path())).unwrap();
+    assert!(matches!(
+        missing
+            .subagent_origins()
+            .providers
+            .get("default")
+            .unwrap()
+            .config_ref
+            .source,
+        ConfigSourceRef::Ephemeral
+    ));
+
+    let _header = EnvGuard::set("NANOBUILD_TASK6_HEADER", "hdr-secret-v1");
+    let top_home = tempfile::tempdir().unwrap();
+    let top_text = r#"
+api = "chat_completions"
+base_url = "https://top.example/v1"
+api_key = "sk-test-secret"
+model = "top-model"
+env_http_headers = { "x-env" = "NANOBUILD_TASK6_HEADER" }
+"#;
+    let top_path = write_startup_file(top_home.path(), top_text);
+    let top = load_startup_config(&empty_cli(), &blank_env(), Some(top_home.path())).unwrap();
+    assert_eq!(top.route_name, "default");
+    assert_eq!(top.model, "top-model");
+    assert_eq!(top.api_key.as_deref(), Some("sk-test-secret"));
+    let top_origin = top
+        .subagent_origins()
+        .providers
+        .get("default")
+        .cloned()
+        .expect("default origin");
+    assert!(file_source(&top_origin.config_ref.source, &top_path));
+    assert_eq!(top_origin.config_ref.selector, "provider:default");
+    assert!(is_fingerprint(&top_origin.config_ref.revision));
+    assert_ne!(top_origin.config_ref.revision, definition_fingerprint(""));
+    assert!(top_origin.credential_refs.iter().any(|cred| matches!(
+        cred,
+        CredentialRef::ConfigEntry { source, selector, revision }
+            if file_source(&source, &top_path)
+                && selector == "provider:default"
+                && revision == &top_origin.config_ref.revision
+    )));
+    assert!(!top_origin
+        .credential_refs
+        .iter()
+        .any(|cred| matches!(cred, CredentialRef::Unavailable)));
+    let top_blob = format!("{:?}", top.subagent_origins());
+    assert_no_secret_text("top origins", &top_blob);
+    assert_no_secret_text("top revision", &top_origin.config_ref.revision);
+    let top_wiring = session_wiring_from_app_config(
+        &top,
+        top_home.path(),
+        ProviderScope::new(top.api, top.route_name.clone(), top.model.clone()),
+    )
+    .unwrap();
+    assert_eq!(top_wiring.subagent_origins(), top.subagent_origins());
+    let top_resolver = top_wiring.child_config_resolver().expect("top resolver");
+    let top_saved = saved_child(
+        top_home.path(),
+        saved_route("default", "top-model", "https://top.example/v1", 424242),
+        top_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        top_origin.credential_refs.clone(),
+    );
+    let top_json = serde_json::to_string(&top_saved).unwrap();
+    assert_no_secret_text("top child", &top_json);
+    assert_no_secret_text("top child revision", &top_saved.provider.revision);
+    let top_resolved = top_resolver.resolve(&top_saved).await.expect("resolve top");
+    assert_eq!(
+        top_resolved.route.endpoint.api_key.as_deref(),
+        Some("sk-test-secret")
+    );
+    assert!(top_resolved
+        .route
+        .endpoint
+        .headers
+        .iter()
+        .any(|(name, value)| name == "x-env" && value == "hdr-secret-v1"));
+    std::env::set_var("NANOBUILD_TASK6_HEADER", "hdr-secret-v2");
+    let top_rotated = top_resolver
+        .resolve(&top_saved)
+        .await
+        .expect("rotated header");
+    assert!(top_rotated
+        .route
+        .endpoint
+        .headers
+        .iter()
+        .any(|(name, value)| name == "x-env" && value == "hdr-secret-v2"));
+    let top_again = load_startup_config(&empty_cli(), &blank_env(), Some(top_home.path())).unwrap();
+    assert_eq!(
+        top_again
+            .subagent_origins()
+            .providers
+            .get("default")
+            .unwrap()
+            .config_ref
+            .revision,
+        top_origin.config_ref.revision
+    );
+    std::env::remove_var("NANOBUILD_TASK6_HEADER");
+    let top_missing = top_resolver.resolve(&top_saved).await.unwrap_err();
+    assert_eq!(top_missing, ReloadConfigError::CredentialMissing);
+    std::env::set_var("NANOBUILD_TASK6_HEADER", "hdr-secret-v1");
+    let top_model = top_text.replace("model = \"top-model\"", "model = \"top-model-2\"");
+    std::fs::write(&top_path, top_model).unwrap();
+    let top_changed =
+        load_startup_config(&empty_cli(), &blank_env(), Some(top_home.path())).unwrap();
+    assert_ne!(
+        top_changed
+            .subagent_origins()
+            .providers
+            .get("default")
+            .unwrap()
+            .config_ref
+            .revision,
+        top_origin.config_ref.revision
+    );
+    assert_eq!(
+        top_resolver.resolve(&top_saved).await.unwrap_err(),
+        ReloadConfigError::ConfigChanged
+    );
+
+    let _process_key = EnvGuard::set("NANOBUILD_API_KEY", "sk-test-secret");
+    let env_home = tempfile::tempdir().unwrap();
+    let env_text = r#"
+base_url = "https://envdefault.example/v1"
+model = "envkey-model"
+"#;
+    let env_path = write_startup_file(env_home.path(), env_text);
+    let env_cfg = load_startup_config(
+        &empty_cli(),
+        &env_snapshot_key("sk-test-secret"),
+        Some(env_home.path()),
+    )
+    .unwrap();
+    assert_eq!(env_cfg.api_key.as_deref(), Some("sk-test-secret"));
+    let env_origin = env_cfg
+        .subagent_origins()
+        .providers
+        .get("default")
+        .cloned()
+        .expect("env default");
+    assert!(file_source(&env_origin.config_ref.source, &env_path));
+    assert_ne!(env_origin.config_ref.revision, definition_fingerprint(""));
+    assert_eq!(
+        env_origin.credential_refs,
+        vec![CredentialRef::Env {
+            name: "NANOBUILD_API_KEY".into(),
+        }]
+    );
+    assert_no_secret_text("env origins", &format!("{:?}", env_cfg.subagent_origins()));
+    assert_no_secret_text("env revision", &env_origin.config_ref.revision);
+    let env_wiring = session_wiring_from_app_config(
+        &env_cfg,
+        env_home.path(),
+        ProviderScope::new(
+            env_cfg.api,
+            env_cfg.route_name.clone(),
+            env_cfg.model.clone(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(env_wiring.subagent_origins(), env_cfg.subagent_origins());
+    let env_saved = saved_child(
+        env_home.path(),
+        saved_route(
+            "default",
+            "envkey-model",
+            "https://envdefault.example/v1",
+            424242,
+        ),
+        env_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        env_origin.credential_refs.clone(),
+    );
+    assert_no_secret_text("env child", &serde_json::to_string(&env_saved).unwrap());
+    let env_resolver = env_wiring.child_config_resolver().expect("env resolver");
+    let env_resolved = env_resolver.resolve(&env_saved).await.expect("resolve env");
+    assert_eq!(
+        env_resolved.route.endpoint.api_key.as_deref(),
+        Some("sk-test-secret")
+    );
+    std::env::set_var("NANOBUILD_API_KEY", "rotated-env-key");
+    let env_rotated = env_resolver.resolve(&env_saved).await.expect("rotate env");
+    assert_eq!(
+        env_rotated.route.endpoint.api_key.as_deref(),
+        Some("rotated-env-key")
+    );
+    let env_again = load_startup_config(
+        &empty_cli(),
+        &env_snapshot_key("sk-test-secret"),
+        Some(env_home.path()),
+    )
+    .unwrap();
+    assert_eq!(
+        env_again
+            .subagent_origins()
+            .providers
+            .get("default")
+            .unwrap()
+            .config_ref
+            .revision,
+        env_origin.config_ref.revision
+    );
+    std::env::remove_var("NANOBUILD_API_KEY");
+    assert_eq!(
+        env_resolver.resolve(&env_saved).await.unwrap_err(),
+        ReloadConfigError::CredentialMissing
+    );
+    std::env::set_var("NANOBUILD_API_KEY", "sk-test-secret");
+
+    let both_home = tempfile::tempdir().unwrap();
+    let both_text = r#"
+base_url = "https://both.example/v1"
+api_key = "file-key-not-used"
+model = "both-model"
+"#;
+    let both_path = write_startup_file(both_home.path(), both_text);
+    let both_cfg = load_startup_config(
+        &empty_cli(),
+        &env_snapshot_key("sk-test-secret"),
+        Some(both_home.path()),
+    )
+    .unwrap();
+    assert_eq!(both_cfg.api_key.as_deref(), Some("sk-test-secret"));
+    let both_origin = both_cfg
+        .subagent_origins()
+        .providers
+        .get("default")
+        .cloned()
+        .expect("both origin");
+    assert!(file_source(&both_origin.config_ref.source, &both_path));
+    assert_eq!(
+        both_origin.credential_refs,
+        vec![CredentialRef::Env {
+            name: "NANOBUILD_API_KEY".into(),
+        }]
+    );
+    assert_no_secret_text(
+        "both origins",
+        &format!("{:?}", both_cfg.subagent_origins()),
+    );
+    assert_no_secret_text("both revision", &both_origin.config_ref.revision);
+    let both_wiring = session_wiring_from_app_config(
+        &both_cfg,
+        both_home.path(),
+        ProviderScope::new(
+            both_cfg.api,
+            both_cfg.route_name.clone(),
+            both_cfg.model.clone(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(both_wiring.subagent_origins(), both_cfg.subagent_origins());
+    let both_saved = saved_child(
+        both_home.path(),
+        saved_route("default", "both-model", "https://both.example/v1", 424242),
+        both_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        both_origin.credential_refs.clone(),
+    );
+    assert_no_secret_text("both child", &serde_json::to_string(&both_saved).unwrap());
+    let both_resolved = both_wiring
+        .child_config_resolver()
+        .expect("both resolver")
+        .resolve(&both_saved)
+        .await
+        .expect("resolve both");
+    assert_eq!(
+        both_resolved.route.endpoint.api_key.as_deref(),
+        Some("sk-test-secret")
+    );
+    assert_ne!(
+        both_resolved.route.endpoint.api_key.as_deref(),
+        Some("file-key-not-used")
+    );
+
+    let open_home = tempfile::tempdir().unwrap();
+    let open_text = r#"
+[[providers]]
+id = "open"
+api = "chat_completions"
+base_url = "https://open.example/v1"
+auth_scheme = "none"
+
+[[providers.models]]
+id = "open-model"
+"#;
+    let open_path = write_startup_file(open_home.path(), open_text);
+    let open_cfg = load_startup_config(
+        &startup_cli("open/open-model"),
+        &blank_env(),
+        Some(open_home.path()),
+    )
+    .unwrap();
+    assert_eq!(open_cfg.route_name, "open");
+    assert!(open_cfg.api_key.is_none());
+    let open_origin = open_cfg
+        .subagent_origins()
+        .providers
+        .get("open")
+        .cloned()
+        .expect("open origin");
+    assert!(file_source(&open_origin.config_ref.source, &open_path));
+    assert!(open_origin.credential_refs.is_empty());
+    assert_ne!(open_origin.config_ref.revision, definition_fingerprint(""));
+    let mut open_route = saved_route("open", "open-model", "https://open.example/v1", 424242);
+    open_route.auth_scheme = AuthScheme::None;
+    let open_saved = saved_child(
+        open_home.path(),
+        open_route,
+        open_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        open_origin.credential_refs.clone(),
+    );
+    let open_wiring = session_wiring_from_app_config(
+        &open_cfg,
+        open_home.path(),
+        ProviderScope::new(
+            open_cfg.api,
+            open_cfg.route_name.clone(),
+            open_cfg.model.clone(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(open_wiring.subagent_origins(), open_cfg.subagent_origins());
+    let open_resolved = open_wiring
+        .child_config_resolver()
+        .expect("open resolver")
+        .resolve(&open_saved)
+        .await
+        .expect("resolve open");
+    assert!(open_resolved.route.endpoint.api_key.is_none());
+    assert_eq!(open_resolved.route.endpoint.auth_scheme, AuthScheme::None);
+
+    let inline_home = tempfile::tempdir().unwrap();
+    let inline_text = r#"
+providers = [
+  { id = "inline", api = "chat_completions", base_url = "https://inline.example/v1", api_key = "sk-test-secret", models = [ { id = "inline-model" } ] }
+]
+"#;
+    let inline_path = write_startup_file(inline_home.path(), inline_text);
+    let inline_cfg = load_startup_config(
+        &startup_cli("inline/inline-model"),
+        &blank_env(),
+        Some(inline_home.path()),
+    )
+    .unwrap();
+    let inline_origin = inline_cfg
+        .subagent_origins()
+        .providers
+        .get("inline")
+        .cloned()
+        .expect("inline origin");
+    assert!(file_source(&inline_origin.config_ref.source, &inline_path));
+    assert!(inline_origin.credential_refs.iter().any(|cred| matches!(
+        cred,
+        CredentialRef::ConfigEntry { source, selector, revision }
+            if file_source(&source, &inline_path)
+                && selector == "provider:inline"
+                && revision == &inline_origin.config_ref.revision
+    )));
+    assert_no_secret_text(
+        "inline origins",
+        &format!("{:?}", inline_cfg.subagent_origins()),
+    );
+    assert_no_secret_text("inline revision", &inline_origin.config_ref.revision);
+    let inline_wiring = session_wiring_from_app_config(
+        &inline_cfg,
+        inline_home.path(),
+        ProviderScope::new(
+            inline_cfg.api,
+            inline_cfg.route_name.clone(),
+            inline_cfg.model.clone(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        inline_wiring.subagent_origins(),
+        inline_cfg.subagent_origins()
+    );
+    let inline_saved = saved_child(
+        inline_home.path(),
+        saved_route(
+            "inline",
+            "inline-model",
+            "https://inline.example/v1",
+            424242,
+        ),
+        inline_origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        inline_origin.credential_refs.clone(),
+    );
+    assert_no_secret_text(
+        "inline child",
+        &serde_json::to_string(&inline_saved).unwrap(),
+    );
+    let inline_resolver = inline_wiring
+        .child_config_resolver()
+        .expect("inline resolver");
+    let inline_resolved = inline_resolver
+        .resolve(&inline_saved)
+        .await
+        .expect("resolve inline");
+    assert_eq!(
+        inline_resolved.route.endpoint.api_key.as_deref(),
+        Some("sk-test-secret")
+    );
+    let inline_spaced = inline_text.replace(
+        "base_url = \"https://inline.example/v1\"",
+        "base_url  =  \"https://inline.example/v1\"",
+    );
+    std::fs::write(&inline_path, &inline_spaced).unwrap();
+    let inline_spaced_cfg = load_startup_config(
+        &startup_cli("inline/inline-model"),
+        &blank_env(),
+        Some(inline_home.path()),
+    )
+    .unwrap();
+    assert_ne!(
+        inline_spaced_cfg
+            .subagent_origins()
+            .providers
+            .get("inline")
+            .unwrap()
+            .config_ref
+            .revision,
+        inline_origin.config_ref.revision
+    );
+    let inline_changed =
+        inline_text.replace("https://inline.example/v1", "https://inline.example/v2");
+    std::fs::write(&inline_path, inline_changed).unwrap();
+    let inline_changed_cfg = load_startup_config(
+        &startup_cli("inline/inline-model"),
+        &blank_env(),
+        Some(inline_home.path()),
+    )
+    .unwrap();
+    assert_ne!(
+        inline_changed_cfg
+            .subagent_origins()
+            .providers
+            .get("inline")
+            .unwrap()
+            .config_ref
+            .revision,
+        inline_origin.config_ref.revision
+    );
+    assert_eq!(
+        inline_resolver.resolve(&inline_saved).await.unwrap_err(),
+        ReloadConfigError::ConfigChanged
+    );
 }

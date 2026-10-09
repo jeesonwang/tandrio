@@ -2489,7 +2489,7 @@ fn resolve_headers(file: &FileConfig) -> Result<Vec<(String, String)>, ConfigErr
     resolve_header_maps(&file.extra_headers, &file.env_http_headers)
 }
 
-fn resolve_header_maps(
+pub(crate) fn resolve_header_maps(
     extra_headers: &BTreeMap<String, String>,
     env_http_headers: &BTreeMap<String, String>,
 ) -> Result<Vec<(String, String)>, ConfigError> {

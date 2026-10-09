@@ -11,10 +11,39 @@ use shell::{
     CredentialRef, PersistedChildConfig, ProviderOrigin, ReloadConfigError, RouteSnapshot,
     SubagentOrigins,
 };
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{ImDocument, InlineTable, Item, Table, Value};
 
 use crate::cli::Cli;
-use crate::config::{load_config_with_dir, AppConfig, ConfigError, EnvSnapshot};
+use crate::config::{
+    config_path, load_config_with_dir, resolve_header_maps, AppConfig, ConfigError, EnvSnapshot,
+};
+
+/// Load config the way `run` does. A file that was actually read keeps its path
+/// on provider and MCP origins. A missing file or a path-less load stays ephemeral.
+pub fn load_startup_config(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    home: Option<&Path>,
+) -> Result<AppConfig, ConfigError> {
+    let (text, config_dir, source_path) = match home {
+        Some(home) => {
+            let path = config_path(home);
+            let parent = path.parent().map(PathBuf::from);
+            match std::fs::read_to_string(&path) {
+                Ok(text) => (Some(text), parent, Some(path)),
+                Err(_) => (None, parent, None),
+            }
+        }
+        None => (None, None, None),
+    };
+    load_with_source(
+        cli,
+        env,
+        text.as_deref(),
+        config_dir.as_deref(),
+        source_path.as_deref(),
+    )
+}
 
 pub fn load_config_from_path(
     cli: &Cli,
@@ -23,8 +52,22 @@ pub fn load_config_from_path(
 ) -> Result<AppConfig, ConfigError> {
     let text =
         std::fs::read_to_string(path).map_err(|err| ConfigError::StartupFailed(err.to_string()))?;
-    let mut cfg = load_config_with_dir(cli, env, Some(&text), path.parent())?;
-    cfg.subagent_origins = file_origins(&text, path, &cfg);
+    load_with_source(cli, env, Some(&text), path.parent(), Some(path))
+}
+
+fn load_with_source(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    text: Option<&str>,
+    config_dir: Option<&Path>,
+    source_path: Option<&Path>,
+) -> Result<AppConfig, ConfigError> {
+    let mut cfg = load_config_with_dir(cli, env, text, config_dir)?;
+    if let Some(text) = text {
+        if let Some(path) = source_path {
+            cfg.subagent_origins = file_origins(text, path, &cfg, env);
+        }
+    }
     Ok(cfg)
 }
 
@@ -76,18 +119,15 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             }
         }
         let provider_id = selector_id(&saved.provider.selector, "provider")?;
-        let table = provider_table(&provider_loaded.doc, &provider_id)
+        let view = provider_view(&provider_loaded.doc, &provider_id)
             .ok_or(ReloadConfigError::ConfigChanged)?;
-        let api_key = expanded_api_key(table)?;
+        let api_key = expanded_api_key(view, &saved.credential_refs)?;
         if saved.route.auth_scheme != AuthScheme::None && api_key.is_none() {
             return Err(ReloadConfigError::CredentialMissing);
         }
-        let base_url = table
-            .get("base_url")
-            .and_then(nonempty_item_str)
-            .unwrap_or_else(|| saved.route.base_url.clone());
-        let headers = string_map_item(table.get("extra_headers"));
-        let query_params = string_map_item(table.get("query_params"));
+        let base_url = view_str(view, "base_url").unwrap_or_else(|| saved.route.base_url.clone());
+        let headers = resolved_headers(view)?;
+        let query_params = view_map(view, "query_params").into_iter().collect();
         let definition = saved
             .definition
             .to_definition()
@@ -114,23 +154,39 @@ impl ChildConfigResolver for SourceChildConfigResolver {
 
 struct LoadedFile {
     text: String,
-    doc: DocumentMut,
+    doc: ImDocument<String>,
 }
 
-fn file_origins(text: &str, path: &Path, cfg: &AppConfig) -> SubagentOrigins {
-    let Ok(doc) = text.parse::<DocumentMut>() else {
+/// Top-level keys that build the implicit `default` provider.
+const TOP_LEVEL_DEFINITION_KEYS: &[&str] = &[
+    "api",
+    "base_url",
+    "api_key",
+    "auth_scheme",
+    "extra_headers",
+    "query_params",
+    "env_http_headers",
+    "model_discovery",
+    "models_url",
+    "models_inherit_request_config",
+    "include_stream_options",
+    "models",
+    "context_window",
+    "max_completion_tokens",
+    "model",
+    "provider",
+];
+
+fn file_origins(text: &str, path: &Path, cfg: &AppConfig, env: &EnvSnapshot) -> SubagentOrigins {
+    let Ok(doc) = text.parse::<ImDocument<String>>() else {
         return cfg.subagent_origins.clone();
-    };
-    let loaded = LoadedFile {
-        text: text.to_string(),
-        doc,
     };
     let mut providers = BTreeMap::new();
     for provider in &cfg.catalog.providers {
-        let Some(definition) = provider_definition_text(&loaded, &provider.route_name) else {
+        let Some(definition) = provider_definition(text, &doc, &provider.route_name) else {
             providers.insert(
                 provider.route_name.clone(),
-                ephemeral_provider(&provider.route_name),
+                ephemeral_provider(&provider.route_name, provider.auth),
             );
             continue;
         };
@@ -139,11 +195,26 @@ fn file_origins(text: &str, path: &Path, cfg: &AppConfig) -> SubagentOrigins {
             path: path.to_path_buf(),
         };
         let selector = format!("provider:{}", provider.route_name);
-        let credential_refs = match provider_table(&loaded.doc, &provider.route_name) {
-            Some(table) => {
-                provider_credentials(table, source.clone(), selector.clone(), revision.clone())
+        let credential_refs = if provider.route_name == "default" {
+            implicit_credentials(
+                &doc,
+                env,
+                provider.auth,
+                source.clone(),
+                selector.clone(),
+                revision.clone(),
+            )
+        } else {
+            match provider_view(&doc, &provider.route_name) {
+                Some(view) => named_credentials(
+                    view,
+                    provider.auth,
+                    source.clone(),
+                    selector.clone(),
+                    revision.clone(),
+                ),
+                None => missing_credentials(provider.auth),
             }
-            None => vec![CredentialRef::Unavailable],
         };
         providers.insert(
             provider.route_name.clone(),
@@ -159,7 +230,7 @@ fn file_origins(text: &str, path: &Path, cfg: &AppConfig) -> SubagentOrigins {
     }
     let mut mcp = BTreeMap::new();
     for name in cfg.mcp_servers.keys() {
-        let Some(definition) = mcp_definition_text(&loaded, name) else {
+        let Some(definition) = mcp_definition(text, &doc, name) else {
             continue;
         };
         mcp.insert(
@@ -176,31 +247,81 @@ fn file_origins(text: &str, path: &Path, cfg: &AppConfig) -> SubagentOrigins {
     SubagentOrigins { providers, mcp }
 }
 
-fn ephemeral_provider(route_name: &str) -> ProviderOrigin {
+fn ephemeral_provider(route_name: &str, auth: AuthScheme) -> ProviderOrigin {
     ProviderOrigin {
         config_ref: ConfigRef {
             source: ConfigSourceRef::Ephemeral,
             selector: format!("provider:{route_name}"),
             revision: definition_fingerprint(""),
         },
-        credential_refs: vec![CredentialRef::Unavailable],
+        credential_refs: missing_credentials(auth),
     }
 }
 
-fn provider_credentials(
-    table: &Table,
+fn missing_credentials(auth: AuthScheme) -> Vec<CredentialRef> {
+    if auth == AuthScheme::None {
+        Vec::new()
+    } else {
+        vec![CredentialRef::Unavailable]
+    }
+}
+
+fn config_entry(source: ConfigSourceRef, selector: String, revision: String) -> CredentialRef {
+    CredentialRef::ConfigEntry {
+        source,
+        selector,
+        revision,
+    }
+}
+
+fn implicit_credentials(
+    doc: &ImDocument<String>,
+    env: &EnvSnapshot,
+    auth: AuthScheme,
     source: ConfigSourceRef,
     selector: String,
     revision: String,
 ) -> Vec<CredentialRef> {
-    if table.get("api_key").and_then(nonempty_item_str).is_some() {
-        return vec![CredentialRef::ConfigEntry {
-            source,
-            selector,
-            revision,
+    if auth == AuthScheme::None {
+        return Vec::new();
+    }
+    let file_key = doc.get("api_key").and_then(nonempty_item_str).is_some();
+    let env_key = env
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    let legacy = doc.get("providers").is_none();
+    if legacy && env_key {
+        return vec![CredentialRef::Env {
+            name: "NANOBUILD_API_KEY".to_string(),
         }];
     }
-    if let Some(name) = table.get("api_key_env").and_then(nonempty_item_str) {
+    if file_key {
+        return vec![config_entry(source, selector, revision)];
+    }
+    if env_key {
+        return vec![CredentialRef::Env {
+            name: "NANOBUILD_API_KEY".to_string(),
+        }];
+    }
+    vec![CredentialRef::Unavailable]
+}
+
+fn named_credentials(
+    view: ProviderView<'_>,
+    auth: AuthScheme,
+    source: ConfigSourceRef,
+    selector: String,
+    revision: String,
+) -> Vec<CredentialRef> {
+    if auth == AuthScheme::None {
+        return Vec::new();
+    }
+    if view_str(view, "api_key").is_some() {
+        return vec![config_entry(source, selector, revision)];
+    }
+    if let Some(name) = view_str(view, "api_key_env") {
         return vec![CredentialRef::Env { name }];
     }
     vec![CredentialRef::Unavailable]
@@ -242,7 +363,7 @@ fn verify_ref(config_ref: &ConfigRef) -> Result<LoadedFile, ReloadConfigError> {
     }
     let text = std::fs::read_to_string(path).map_err(|_| ReloadConfigError::SourceMissing)?;
     let doc = text
-        .parse::<DocumentMut>()
+        .parse::<ImDocument<String>>()
         .map_err(|_| ReloadConfigError::ConfigChanged)?;
     let loaded = LoadedFile { text, doc };
     let definition = definition_text(&loaded, &config_ref.selector)?;
@@ -257,24 +378,42 @@ fn definition_text(loaded: &LoadedFile, selector: &str) -> Result<String, Reload
         .split_once(':')
         .ok_or(ReloadConfigError::ConfigChanged)?;
     let text = match kind {
-        "provider" => provider_definition_text(loaded, id),
-        "mcp" => mcp_definition_text(loaded, id),
+        "provider" => provider_definition(&loaded.text, &loaded.doc, id),
+        "mcp" => mcp_definition(&loaded.text, &loaded.doc, id),
         _ => None,
     };
     text.ok_or(ReloadConfigError::ConfigChanged)
 }
 
-fn provider_definition_text(loaded: &LoadedFile, id: &str) -> Option<String> {
-    let table = provider_table(&loaded.doc, id)?;
-    Some(table_text(&loaded.text, table))
+fn provider_definition(text: &str, doc: &ImDocument<String>, id: &str) -> Option<String> {
+    if id == "default" {
+        let definition = top_level_definition(text, doc);
+        if definition.is_empty() {
+            None
+        } else {
+            Some(definition)
+        }
+    } else if let Some(table) = standard_provider(doc, id) {
+        table_definition(text, table)
+    } else if let Some(value) = inline_provider(doc, id) {
+        inline_definition(text, value)
+    } else {
+        None
+    }
 }
 
-fn mcp_definition_text(loaded: &LoadedFile, name: &str) -> Option<String> {
-    let item = mcp_item(&loaded.doc, name)?;
-    Some(item_text(&loaded.text, item))
+fn mcp_definition(text: &str, doc: &ImDocument<String>, name: &str) -> Option<String> {
+    let servers = doc.get("mcp_servers")?.as_table()?;
+    let item = servers.get(name)?;
+    let mut bounds = None;
+    if let Some(key) = servers.key(name) {
+        consider(&mut bounds, key.span());
+    }
+    extend_item(item, &mut bounds);
+    span_text(text, bounds).or_else(|| nonempty_rendered(&item.to_string()))
 }
 
-fn provider_table<'a>(doc: &'a DocumentMut, id: &str) -> Option<&'a Table> {
+fn standard_provider<'a>(doc: &'a ImDocument<String>, id: &str) -> Option<&'a Table> {
     let array = doc.get("providers")?.as_array_of_tables()?;
     for table in array.iter() {
         let found = table.get("id").and_then(|item| item.as_str()).unwrap_or("");
@@ -285,30 +424,22 @@ fn provider_table<'a>(doc: &'a DocumentMut, id: &str) -> Option<&'a Table> {
     None
 }
 
-fn mcp_item<'a>(doc: &'a DocumentMut, name: &str) -> Option<&'a Item> {
+fn inline_provider<'a>(doc: &'a ImDocument<String>, id: &str) -> Option<&'a Value> {
+    let array = doc.get("providers")?.as_array()?;
+    for value in array.iter() {
+        let Some(table) = value.as_inline_table() else {
+            continue;
+        };
+        let found = table.get("id").and_then(|item| item.as_str()).unwrap_or("");
+        if found == id {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn mcp_item<'a>(doc: &'a ImDocument<String>, name: &str) -> Option<&'a Item> {
     doc.get("mcp_servers")?.as_table()?.get(name)
-}
-
-fn table_text(full: &str, table: &Table) -> String {
-    if let Some(span) = table.span() {
-        if let Some(text) = full.get(span.start..span.end) {
-            if !text.is_empty() {
-                return text.to_string();
-            }
-        }
-    }
-    table.to_string()
-}
-
-fn item_text(full: &str, item: &Item) -> String {
-    if let Some(span) = item.span() {
-        if let Some(text) = full.get(span.start..span.end) {
-            if !text.is_empty() {
-                return text.to_string();
-            }
-        }
-    }
-    item.to_string()
 }
 
 fn selector_id(selector: &str, kind: &str) -> Result<String, ReloadConfigError> {
@@ -321,18 +452,195 @@ fn selector_id(selector: &str, kind: &str) -> Result<String, ReloadConfigError> 
     Ok(id.to_string())
 }
 
-fn expanded_api_key(table: &Table) -> Result<Option<String>, ReloadConfigError> {
-    if let Some(inline) = table.get("api_key").and_then(nonempty_item_str) {
-        return Ok(Some(inline));
+fn expanded_api_key(
+    view: ProviderView<'_>,
+    creds: &[CredentialRef],
+) -> Result<Option<String>, ReloadConfigError> {
+    if creds.is_empty() {
+        return Ok(None);
     }
-    if let Some(name) = table.get("api_key_env").and_then(nonempty_item_str) {
-        if env_missing(&name) {
-            return Err(ReloadConfigError::CredentialMissing);
+    for credential in creds {
+        match credential {
+            CredentialRef::Unavailable => return Err(ReloadConfigError::CredentialMissing),
+            CredentialRef::Env { name } => {
+                if env_missing(name) {
+                    return Err(ReloadConfigError::CredentialMissing);
+                }
+                let value = std::env::var(name).unwrap_or_default();
+                return Ok(Some(value));
+            }
+            CredentialRef::ConfigEntry { .. } => return Ok(view_str(view, "api_key")),
         }
-        let value = std::env::var(&name).unwrap_or_default();
-        return Ok(Some(value));
     }
     Ok(None)
+}
+
+fn resolved_headers(view: ProviderView<'_>) -> Result<Vec<(String, String)>, ReloadConfigError> {
+    let extra = view_map(view, "extra_headers");
+    let from_env = view_map(view, "env_http_headers");
+    match resolve_header_maps(&extra, &from_env) {
+        Ok(headers) => Ok(headers),
+        Err(ConfigError::MissingEnvVar { .. }) => Err(ReloadConfigError::CredentialMissing),
+        Err(_) => Err(ReloadConfigError::ConfigChanged),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProviderView<'a> {
+    Table(&'a Table),
+    Inline(&'a InlineTable),
+    Top(&'a ImDocument<String>),
+}
+
+fn provider_view<'a>(doc: &'a ImDocument<String>, id: &str) -> Option<ProviderView<'a>> {
+    if id == "default" {
+        if top_level_definition(doc.raw(), doc).is_empty() {
+            return None;
+        }
+        return Some(ProviderView::Top(doc));
+    }
+    if let Some(table) = standard_provider(doc, id) {
+        return Some(ProviderView::Table(table));
+    }
+    if let Some(value) = inline_provider(doc, id) {
+        if let Some(table) = value.as_inline_table() {
+            return Some(ProviderView::Inline(table));
+        }
+    }
+    None
+}
+
+fn view_str(view: ProviderView<'_>, key: &str) -> Option<String> {
+    let raw = match view {
+        ProviderView::Table(table) => table.get(key).and_then(|item| item.as_str()),
+        ProviderView::Inline(table) => table.get(key).and_then(|value| value.as_str()),
+        ProviderView::Top(doc) => doc.get(key).and_then(|item| item.as_str()),
+    };
+    raw.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn view_map(view: ProviderView<'_>, key: &str) -> BTreeMap<String, String> {
+    match view {
+        ProviderView::Table(table) => map_from_item(table.get(key)),
+        ProviderView::Inline(table) => match table.get(key) {
+            Some(value) => map_from_value(value),
+            None => BTreeMap::new(),
+        },
+        ProviderView::Top(doc) => map_from_item(doc.get(key)),
+    }
+}
+
+fn top_level_definition(text: &str, doc: &ImDocument<String>) -> String {
+    let table = doc.as_table();
+    let mut parts = Vec::new();
+    for (key, item) in table.iter() {
+        if !TOP_LEVEL_DEFINITION_KEYS.contains(&key) {
+            continue;
+        }
+        let mut bounds = None;
+        if let Some(key) = table.key(key) {
+            consider(&mut bounds, key.span());
+        }
+        extend_item(item, &mut bounds);
+        if let Some(slice) = span_text(text, bounds) {
+            parts.push(slice);
+        }
+    }
+    parts.concat()
+}
+
+fn table_definition(text: &str, table: &Table) -> Option<String> {
+    let mut bounds = None;
+    extend_table(table, &mut bounds);
+    span_text(text, bounds).or_else(|| nonempty_rendered(&table.to_string()))
+}
+
+fn inline_definition(text: &str, value: &Value) -> Option<String> {
+    let mut bounds = value.span().map(|span| (span.start, span.end));
+    if let Some(table) = value.as_inline_table() {
+        extend_inline(table, &mut bounds);
+    }
+    span_text(text, bounds).or_else(|| nonempty_rendered(&value.to_string()))
+}
+
+fn span_text(text: &str, bounds: Option<(usize, usize)>) -> Option<String> {
+    let (start, end) = bounds?;
+    text.get(start..end)
+        .filter(|slice| !slice.is_empty())
+        .map(str::to_string)
+}
+
+fn nonempty_rendered(rendered: &str) -> Option<String> {
+    if rendered.is_empty() {
+        None
+    } else {
+        Some(rendered.to_string())
+    }
+}
+
+fn consider(bounds: &mut Option<(usize, usize)>, span: Option<std::ops::Range<usize>>) {
+    let Some(span) = span else {
+        return;
+    };
+    if span.start > span.end {
+        return;
+    }
+    match bounds {
+        Some((start, end)) => {
+            if span.start < *start {
+                *start = span.start;
+            }
+            if span.end > *end {
+                *end = span.end;
+            }
+        }
+        None => *bounds = Some((span.start, span.end)),
+    }
+}
+
+fn extend_item(item: &Item, bounds: &mut Option<(usize, usize)>) {
+    consider(bounds, item.span());
+    if let Some(table) = item.as_table() {
+        extend_table(table, bounds);
+    } else if let Some(tables) = item.as_array_of_tables() {
+        for table in tables.iter() {
+            extend_table(table, bounds);
+        }
+    } else if let Some(array) = item.as_array() {
+        for value in array.iter() {
+            consider(bounds, value.span());
+            if let Some(table) = value.as_inline_table() {
+                extend_inline(table, bounds);
+            }
+        }
+    } else if let Some(table) = item.as_inline_table() {
+        extend_inline(table, bounds);
+    }
+}
+
+fn extend_table(table: &Table, bounds: &mut Option<(usize, usize)>) {
+    consider(bounds, table.span());
+    for (key, child) in table.iter() {
+        if let Some(key) = table.key(key) {
+            consider(bounds, key.span());
+        }
+        extend_item(child, bounds);
+    }
+}
+
+fn extend_inline(table: &InlineTable, bounds: &mut Option<(usize, usize)>) {
+    consider(bounds, table.span());
+    for (key, value) in table.iter() {
+        if let Some(key) = table.key(key) {
+            consider(bounds, key.span());
+        }
+        consider(bounds, value.span());
+        if let Some(nested) = value.as_inline_table() {
+            extend_inline(nested, bounds);
+        }
+    }
 }
 
 fn env_missing(name: &str) -> bool {
@@ -349,25 +657,44 @@ fn nonempty_item_str(item: &Item) -> Option<String> {
         .map(str::to_string)
 }
 
-fn string_map_item(item: Option<&Item>) -> Vec<(String, String)> {
+fn map_from_item(item: Option<&Item>) -> BTreeMap<String, String> {
     let Some(item) = item else {
-        return Vec::new();
+        return BTreeMap::new();
     };
-    let mut pairs = BTreeMap::new();
     if let Some(table) = item.as_inline_table() {
+        return map_from_inline(table);
+    }
+    if let Some(table) = item.as_table() {
+        let mut pairs = BTreeMap::new();
         for (key, value) in table.iter() {
             if let Some(text) = value.as_str() {
                 pairs.insert(key.to_string(), text.to_string());
             }
         }
-    } else if let Some(table) = item.as_table() {
-        for (key, value) in table.iter() {
-            if let Some(text) = value.as_str() {
-                pairs.insert(key.to_string(), text.to_string());
-            }
+        return pairs;
+    }
+    BTreeMap::new()
+}
+
+fn map_from_value(value: &Value) -> BTreeMap<String, String> {
+    match value.as_inline_table() {
+        Some(table) => map_from_inline(table),
+        None => BTreeMap::new(),
+    }
+}
+
+fn map_from_inline(table: &InlineTable) -> BTreeMap<String, String> {
+    let mut pairs = BTreeMap::new();
+    for (key, value) in table.iter() {
+        if let Some(text) = value.as_str() {
+            pairs.insert(key.to_string(), text.to_string());
         }
     }
-    pairs.into_iter().collect()
+    pairs
+}
+
+fn string_map_item(item: Option<&Item>) -> Vec<(String, String)> {
+    map_from_item(item).into_iter().collect()
 }
 
 fn field<'a>(item: &'a Item, key: &str) -> Option<&'a Item> {
