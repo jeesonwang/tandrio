@@ -93,8 +93,8 @@ impl ChildConfigResolver for SourceChildConfigResolver {
         let mut mcp_servers = BTreeMap::new();
         for (name, mcp_ref) in &saved.mcp {
             let loaded = verify_ref(mcp_ref)?;
-            let item = mcp_item(&loaded.doc, name).ok_or(ReloadConfigError::ConfigChanged)?;
-            let value = edit_item_to_toml(item).map_err(|_| ReloadConfigError::ConfigChanged)?;
+            let value = mcp_server_value(&loaded.doc, name)
+                .map_err(|_| ReloadConfigError::ConfigChanged)?;
             let config_dir = match &mcp_ref.source {
                 ConfigSourceRef::File { path } => path.parent(),
                 ConfigSourceRef::Ephemeral | ConfigSourceRef::Builtin { .. } => None,
@@ -436,14 +436,27 @@ fn provider_definition(text: &str, doc: &ImDocument<String>, id: &str) -> Option
 }
 
 fn mcp_definition(text: &str, doc: &ImDocument<String>, name: &str) -> Option<String> {
-    let servers = doc.get("mcp_servers")?.as_table()?;
-    let item = servers.get(name)?;
+    let parent = doc.get("mcp_servers")?;
+    if let Some(servers) = parent.as_table() {
+        let item = servers.get(name)?;
+        let mut bounds = None;
+        if let Some(key) = servers.key(name) {
+            consider(&mut bounds, key.span());
+        }
+        extend_item(item, &mut bounds);
+        return span_text(text, bounds).or_else(|| nonempty_rendered(&item.to_string()));
+    }
+    let servers = parent.as_inline_table()?;
+    let value = servers.get(name)?;
     let mut bounds = None;
     if let Some(key) = servers.key(name) {
         consider(&mut bounds, key.span());
     }
-    extend_item(item, &mut bounds);
-    span_text(text, bounds).or_else(|| nonempty_rendered(&item.to_string()))
+    consider(&mut bounds, value.span());
+    if let Some(nested) = value.as_inline_table() {
+        extend_inline(nested, &mut bounds);
+    }
+    span_text(text, bounds).or_else(|| nonempty_rendered(&value.to_string()))
 }
 
 fn standard_provider<'a>(doc: &'a ImDocument<String>, id: &str) -> Option<&'a Table> {
@@ -471,8 +484,24 @@ fn inline_provider<'a>(doc: &'a ImDocument<String>, id: &str) -> Option<&'a Valu
     None
 }
 
-fn mcp_item<'a>(doc: &'a ImDocument<String>, name: &str) -> Option<&'a Item> {
-    doc.get("mcp_servers")?.as_table()?.get(name)
+fn mcp_server_value(doc: &ImDocument<String>, name: &str) -> Result<toml::Value, ()> {
+    let parent = doc.get("mcp_servers").ok_or(())?;
+    if let Some(servers) = parent.as_table() {
+        let item = servers.get(name).ok_or(())?;
+        return edit_item_to_toml(item);
+    }
+    let servers = parent.as_inline_table().ok_or(())?;
+    let value = servers.get(name).ok_or(())?;
+    toml_value_from_display(value)
+}
+
+fn toml_value_from_display(value: &impl std::fmt::Display) -> Result<toml::Value, ()> {
+    let wrapped = format!("value = {value}");
+    let parsed: toml::Value = toml::from_str(&wrapped).map_err(|_| ())?;
+    match parsed {
+        toml::Value::Table(mut table) => table.remove("value").ok_or(()),
+        other => Ok(other),
+    }
 }
 
 fn edit_item_to_toml(item: &Item) -> Result<toml::Value, ()> {

@@ -996,6 +996,8 @@ impl SubagentManager {
         }
         let mut saw_subscribe_gate = false;
         let mut saw_recheck_gap = false;
+        // A notice consumed by another waiter must not start this budget over.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             let notice_notified = board.notify().notified();
             let parent_notified = parent_input.notify().notified();
@@ -1024,7 +1026,6 @@ impl SubagentManager {
                 parked.notify_one();
             }
             let timeout_fire = hooks.timeout_fire.clone();
-            let sleep_ms = timeout_ms;
             let cancelled = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => true,
@@ -1037,7 +1038,7 @@ impl SubagentManager {
                     if let Some(fire) = timeout_fire {
                         fire.notified().await;
                     } else {
-                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                        tokio::time::sleep_until(deadline).await;
                     }
                 } => {
                     if let Some(gate) = hooks.on_timeout_before_recheck.clone() {
@@ -2178,6 +2179,11 @@ impl Attempt {
         if let Some(handle) = handle {
             let _ = handle.shutdown().await;
         }
+        // Accept already wrote the prompt into the child log. Dropping the
+        // uncommitted runtime must not leave the previous Completed row.
+        if self.preserve_record && self.accepted && !self.committed {
+            self.record_cancelled_reload().await;
+        }
         if let Some(id) = self.agent_id.clone() {
             let mut state = self
                 .shared
@@ -2208,6 +2214,77 @@ impl Attempt {
             }
         }
     }
+
+    /// The accepted reload never became resident. Record the cancelled segment
+    /// and keep the row, but do not offer it for another reload.
+    async fn record_cancelled_reload(&self) {
+        let Some(id) = self.agent_id.clone() else {
+            return;
+        };
+        let submission_id = {
+            let state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state
+                .records
+                .get(&id)
+                .and_then(|record| record.snapshot.submission_id.clone())
+        };
+        let Some(submission_id) = submission_id else {
+            mark_uncommitted_reload_cancelled(&self.shared, &id);
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        let notify_shared = Arc::clone(&shared);
+        let notify_id = id.clone();
+        let (tx, rx) = oneshot::channel();
+        let sent = shared
+            .parent
+            .cmd_tx
+            .send(SessionCommand::AppendSubagentNotice {
+                notice: SubagentNoticeDraft {
+                    agent_id: id.clone(),
+                    status: SubagentNoticeStatus::Cancelled,
+                    submission_id,
+                    message: CANCELLED_BODY.to_string(),
+                    result_truncated: false,
+                },
+                before_announce: Some(Box::new(move || {
+                    mark_uncommitted_reload_cancelled(&notify_shared, &notify_id);
+                })),
+                respond_to: tx,
+            });
+        if sent.is_err() {
+            mark_uncommitted_reload_cancelled(&self.shared, &id);
+            return;
+        }
+        if !matches!(rx.await, Ok(Ok(_))) {
+            mark_uncommitted_reload_cancelled(&self.shared, &id);
+        }
+    }
+}
+
+fn mark_uncommitted_reload_cancelled(shared: &Shared, id: &str) {
+    let record = {
+        let mut state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(record) = state.records.get_mut(id) else {
+            return;
+        };
+        record.snapshot.status = SubagentStatus::Cancelled;
+        record.snapshot.reloadable = false;
+        record.snapshot.resident = false;
+        record.reloadable = false;
+        record.resident = false;
+        record.updated_at = utc_now();
+        record.clone()
+    };
+    let _ = shared.store.write_record(&record);
+    emit_subagent_updated(shared, id);
 }
 
 fn stopped(call: &CancellationToken, caller: &CancellationToken, life: &CancellationToken) -> bool {
@@ -2334,9 +2411,8 @@ fn settle_segment_status(
     prompt_id: &str,
     status: SubagentNoticeStatus,
 ) {
-    let current = view.admission.running_prompt_id();
-    let newer = current.as_ref().is_some_and(|id| id != prompt_id);
-    if !newer {
+    // A delayed terminal notice must not clear a segment that has already started.
+    if segment_still_current(view, prompt_id) {
         if view.admission.queued_pending() {
             view.set_live(SubagentStatus::Running, None);
             write_child_status(shared, agent_id, SubagentStatus::Running, None);
@@ -2350,6 +2426,24 @@ fn settle_segment_status(
     view.terminal_seq.fetch_add(1, Ordering::SeqCst);
     view.status_notify.notify_waiters();
     emit_subagent_updated(shared, agent_id);
+}
+
+fn segment_still_current(view: &ChildView, prompt_id: &str) -> bool {
+    let admission = view.admission.running_prompt_id();
+    if admission
+        .as_deref()
+        .is_some_and(|current| current != prompt_id)
+    {
+        return false;
+    }
+    let published = view
+        .live_submission
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    !published
+        .as_deref()
+        .is_some_and(|current| current != prompt_id)
 }
 
 fn resident_record(shared: &Shared, agent_id: &str) -> bool {
@@ -2504,6 +2598,13 @@ async fn apply_child_event(
     match event {
         SessionEvent::PromptStarted { prompt_id, .. } => {
             partial.clear();
+            // The child actor records the newest start before this task is
+            // polled. Replaying an older start rolls that id back, and the
+            // matching TurnEnded then marks the newer segment finished.
+            let current = view.admission.running_prompt_id();
+            if current.as_deref().is_some_and(|id| id != prompt_id) {
+                return;
+            }
             view.admission.note_prompt_started(&prompt_id);
             view.set_live(SubagentStatus::Running, Some(prompt_id.clone()));
             if resident_record(shared, agent_id) {

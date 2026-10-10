@@ -2217,3 +2217,51 @@ cwd = "rel"
         assert_eq!(server.cwd.as_deref(), Some(expected_cwd.as_path()));
     }
 }
+
+#[tokio::test]
+async fn reload_mcp_keeps_an_outer_inline_table() {
+    let home = tempfile::tempdir().unwrap();
+    let text = r#"
+base_url = "https://file-a.example/v1"
+api_key = "file-key"
+model = "mcp-model"
+mcp_servers = { docs = { command = "docs-bin", args = ["--stdio"], cwd = "rel" } }
+"#;
+    let path = write_startup_file(home.path(), text);
+    let mut cli = empty_cli();
+    cli.model = Some("mcp-model".into());
+    let cfg = load_startup_config(&cli, &blank_env(), Some(home.path())).unwrap();
+    let server = cfg.mcp_servers.get("docs").expect("docs loaded");
+    assert_eq!(server.command.as_deref(), Some("docs-bin"));
+    let origin = cfg.subagent_origins().mcp.get("docs").expect("docs origin");
+    assert!(
+        file_source(&origin.source, &path),
+        "outer inline mcp was marked ephemeral: {origin:?}"
+    );
+    let provider = cfg
+        .subagent_origins()
+        .providers
+        .get("default")
+        .expect("default");
+    let mut mcp = std::collections::BTreeMap::new();
+    mcp.insert("docs".into(), origin.clone());
+    let saved = saved_child(
+        home.path(),
+        saved_route("default", "mcp-model", cfg.base_url.as_str(), 32_000),
+        provider.config_ref.clone(),
+        mcp,
+        provider.credential_refs.clone(),
+    );
+    let resolved = cfg
+        .child_config_resolver()
+        .resolve(&saved)
+        .await
+        .expect("reload outer inline mcp");
+    let reloaded = resolved.mcp_servers.get("docs").expect("reloaded docs");
+    assert_eq!(reloaded.command.as_deref(), Some("docs-bin"));
+    assert_eq!(reloaded.args, vec!["--stdio".to_string()]);
+    assert_eq!(
+        reloaded.cwd.as_deref(),
+        Some(path.parent().unwrap().join("rel").as_path())
+    );
+}

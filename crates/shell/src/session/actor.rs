@@ -26,8 +26,8 @@ use super::turn::{spawn_turn_supervisor, TurnFinished};
 use super::{
     ExtensionOperationKind, ExtensionServerStatus, QueuedKind, QueuedPromptView, RewindReport,
     RouteSnapshot, RunningTurn, SessionCommand, SessionEvent, SessionHub, SessionOperation,
-    ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx, TurnOutcome,
-    TurnRequest,
+    SessionStopHook, ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx,
+    TurnOutcome, TurnRequest,
 };
 use crate::subagents::{
     definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef, CredentialRef,
@@ -1635,7 +1635,7 @@ impl SessionActor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
             let result = if let Some(hook) = hook {
-                match hook().await {
+                match self.drive_delete_hook(hook).await {
                     Ok(()) => self
                         .turn_ctx
                         .chat
@@ -1659,6 +1659,34 @@ impl SessionActor {
         };
         for reply in self.shutdown_replies.drain(..) {
             let _ = reply.send(result.clone());
+        }
+    }
+
+    /// Child shutdown publishes its terminal notice back to this actor.
+    /// Waiting for that shutdown without reading the mailbox deadlocks delete.
+    async fn drive_delete_hook(&mut self, hook: SessionStopHook) -> Result<(), String> {
+        let work = hook();
+        tokio::pin!(work);
+        let mut mailbox_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut work => return result,
+                cmd = self.mailbox.recv(), if mailbox_open => {
+                    match cmd {
+                        Some(SessionCommand::AppendSubagentNotice {
+                            notice,
+                            before_announce,
+                            respond_to,
+                        }) => {
+                            self.append_subagent_notice(notice, before_announce, respond_to)
+                                .await;
+                        }
+                        Some(other) => self.nack_unprocessed(other),
+                        None => mailbox_open = false,
+                    }
+                }
+            }
         }
     }
 
