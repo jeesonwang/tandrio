@@ -3424,6 +3424,93 @@ async fn clear_creation_failure_keeps_old_session_alive() {
     );
 }
 
+struct DenyChildResolver;
+
+#[async_trait::async_trait]
+impl shell::ChildConfigResolver for DenyChildResolver {
+    async fn resolve(
+        &self,
+        _saved: &shell::PersistedChildConfig,
+    ) -> Result<shell::ChildSessionConfig, shell::ReloadConfigError> {
+        Err(shell::ReloadConfigError::ConfigChanged)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clear_failure_keeps_subagent_spawn_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("parent-ok", Vec::<ToolCall>::new()),
+        }],
+    }]);
+    let plans = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("child-ok", Vec::<ToolCall>::new()),
+        }]),
+    ]])));
+    let wiring = test_wiring()
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(DenyChildResolver))
+        .with_child_sampler_factory(move |_config| {
+            let plan = plans.lock().expect("plans").pop_front().unwrap_or_else(|| {
+                vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("child-ok", Vec::<ToolCall>::new()),
+                }])]
+            });
+            scripted_handle(plan).0
+        })
+        .with_sampler_override(sampler);
+    let handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        None,
+        None,
+        wiring,
+    )
+    .await
+    .expect("session");
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "open-checkpoint".into(),
+        text: "hold the checkpoint".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("checkpoint");
+    let err = handle_clear(&handle, false, || async {
+        Err(HostError::Resume("injected failure".into()))
+    })
+    .await;
+    assert!(err.is_err());
+    let control = handle.subagent_control().expect("manager");
+    let spawned = control
+        .spawn(
+            "still-alive".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        !matches!(spawned, Err(tools::SubagentError::ShuttingDown)),
+        "{spawned:?}"
+    );
+    spawned.expect("old manager still accepts spawn");
+    release.notify_waiters();
+    let _ = timeout(Duration::from_secs(3), rx).await;
+}
+
 #[test]
 fn resume_without_print_still_resolves_resume_path() {
     let latest = Some(PathBuf::from("/tmp/sess.jsonl"));
