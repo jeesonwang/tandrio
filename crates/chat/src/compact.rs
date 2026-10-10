@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use protocol::{ConversationItem, ProviderRawItem};
 
 use crate::usage::estimate_items_tokens;
@@ -118,7 +120,7 @@ pub fn fit_conversation_to_budget(
     max_tokens: u64,
 ) -> Vec<ConversationItem> {
     if estimate_items_tokens(&conversation) <= max_tokens {
-        return conversation;
+        return drop_orphan_tool_results(conversation);
     }
     let mut head: Vec<ConversationItem> = Vec::new();
     let mut body = conversation;
@@ -144,7 +146,7 @@ pub fn fit_conversation_to_budget(
     } else {
         head.extend(recover_truncated_tail_unit(body, budget));
     }
-    head
+    drop_orphan_tool_results(head)
 }
 
 fn recover_truncated_tail_unit(
@@ -395,7 +397,7 @@ pub fn select_working_tail(tail: &[ConversationItem], max_tokens: u64) -> Vec<Co
         return Vec::new();
     }
     if estimate_items_tokens(&keepable) <= max_tokens {
-        return keepable;
+        return drop_orphan_tool_results(keepable);
     }
 
     let mut start = keepable.len();
@@ -412,7 +414,26 @@ pub fn select_working_tail(tail: &[ConversationItem], max_tokens: u64) -> Vec<Co
     if start >= keepable.len() {
         return Vec::new();
     }
-    keepable[start..].to_vec()
+    drop_orphan_tool_results(keepable[start..].to_vec())
+}
+
+fn drop_orphan_tool_results(items: Vec<ConversationItem>) -> Vec<ConversationItem> {
+    let mut ids = BTreeSet::new();
+    for item in &items {
+        let ConversationItem::Assistant(assistant) = item else {
+            continue;
+        };
+        for call in &assistant.tool_calls {
+            ids.insert(call.id.clone());
+        }
+    }
+    items
+        .into_iter()
+        .filter(|item| match item {
+            ConversationItem::ToolResult(result) => ids.contains(&result.tool_call_id),
+            _ => true,
+        })
+        .collect()
 }
 
 /// Drop Assistant/Tool/Reasoning/BackendToolCall between the last real User and
@@ -1347,6 +1368,44 @@ mod tests {
         assert!(!out.iter().any(|item| {
             matches!(item, ConversationItem::Assistant(a) if a.content.len() > 100)
         }));
+    }
+
+    #[test]
+    fn tail_drops_tool_result_whose_call_was_cut_with_the_notice() {
+        let assistant = ConversationItem::assistant(
+            "",
+            vec![ToolCall {
+                id: "cut".into(),
+                name: "bash".into(),
+                arguments: "z".repeat(400),
+            }],
+        );
+        let tool = ConversationItem::tool_result("cut", "kept-output");
+        let notice = ConversationItem::SubagentNotice(protocol::SubagentNoticeItem {
+            notice_seq: 1,
+            agent_id: "agent".into(),
+            status: protocol::SubagentNoticeStatus::Completed,
+            submission_id: "sub".into(),
+            message: "still here".into(),
+            result_truncated: false,
+        });
+        let notice_tokens = estimate_items_tokens(std::slice::from_ref(&notice));
+        let tool_tokens = estimate_items_tokens(std::slice::from_ref(&tool));
+        let budget = notice_tokens + tool_tokens;
+        let tail = select_working_tail(&[assistant.clone(), notice.clone(), tool.clone()], budget);
+        assert!(tail.iter().any(|item| item == &notice));
+        assert!(!tail
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_))));
+        let sys = ConversationItem::system("s");
+        let fitted = fit_conversation_to_budget(
+            vec![sys, assistant, notice.clone(), tool],
+            estimate_items_tokens(&[ConversationItem::system("s")]) + budget,
+        );
+        assert!(fitted.iter().any(|item| item == &notice));
+        assert!(!fitted
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(_))));
     }
 
     #[test]

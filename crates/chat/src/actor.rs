@@ -1467,7 +1467,7 @@ async fn commit_sample(
             }
         }
     }
-    if usage.authoritative_context_total().is_some() {
+    {
         let delta = uncovered_notice_tokens(items, anchor.notice_seq);
         ledger.record_usage(
             &usage,

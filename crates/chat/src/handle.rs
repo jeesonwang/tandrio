@@ -575,21 +575,21 @@ fn load_validated_ledger(
                 return fallback();
             }
             let item_count = items.len() as u64;
-            if meta.jsonl_item_count > item_count {
+            if meta.jsonl_item_count > item_count || meta.usage.usage_anchor_item_count > item_count
+            {
                 tracing::warn!(
                     meta_items = meta.jsonl_item_count,
-                    jsonl_items = item_count,
-                    "session meta item count ahead of JSONL; recomputing usage"
-                );
-                return fallback();
-            }
-            if meta.usage.usage_anchor_item_count > item_count {
-                tracing::warn!(
                     anchor = meta.usage.usage_anchor_item_count,
                     jsonl_items = item_count,
-                    "session meta usage anchor past JSONL; recomputing usage"
+                    "session meta item count or usage anchor is ahead of JSONL; keeping notice receipts"
                 );
-                return fallback();
+                let (notices, _) = usage::reconcile_notice_book(&meta, items);
+                return (
+                    TokenLedger::default(),
+                    meta.next_prompt_index.max(1),
+                    meta.history_epoch,
+                    notices,
+                );
             }
             let (notices, invalidate) = usage::reconcile_notice_book(&meta, items);
             let mut ledger = meta.usage;

@@ -279,6 +279,70 @@ async fn subagent_notice_preserves_inflight_usage() {
 }
 
 #[tokio::test]
+async fn incomplete_usage_drops_stale_authoritative_total() {
+    let chat = open_chat().await;
+    chat.push_user_message("ask".into()).await.unwrap();
+    let built = chat.build_request(Vec::new(), scope()).await.unwrap();
+    chat.commit_sample(
+        built.anchor,
+        vec![ConversationItem::assistant("first", Vec::new())],
+        complete(1000),
+        "",
+    )
+    .await
+    .unwrap();
+    let next = chat.build_request(Vec::new(), scope()).await.unwrap();
+    chat.commit_sample(
+        next.anchor,
+        vec![ConversationItem::assistant("b".repeat(8_000), Vec::new())],
+        TokenUsage::default(),
+        "",
+    )
+    .await
+    .unwrap();
+    let ledger = chat.usage_snapshot().await.unwrap();
+    assert_eq!(ledger.authoritative_total, None);
+    let full = crate::estimate_items_tokens(&chat.items().await.unwrap());
+    assert_ne!(full, 1000);
+    assert_eq!(ledger.effective_input_tokens(full), full);
+    let reloaded = ChatStateHandle::load(chat.path(), "sys".into())
+        .await
+        .unwrap();
+    let restored = reloaded.usage_snapshot().await.unwrap();
+    assert_eq!(restored.authoritative_total, None);
+    let restored_full = crate::estimate_items_tokens(&reloaded.items().await.unwrap());
+    assert_eq!(
+        restored.effective_input_tokens(restored_full),
+        restored_full
+    );
+}
+
+#[tokio::test]
+async fn compact_mismatch_keeps_notice_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    std::fs::write(&path, format!("{system}\n")).unwrap();
+    let mut meta = crate::usage::SessionMeta::new(1, 4, crate::usage::TokenLedger::default());
+    meta.usage.authoritative_total = Some(1000);
+    meta.notice_seq_high_water = 1;
+    meta.notice_receipts
+        .insert(crate::usage::notice_key("agent", "sub"), 1);
+    crate::usage::write_meta_atomic(&crate::usage::meta_path_for(&path), &meta).unwrap();
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    assert_eq!(
+        chat.usage_snapshot().await.unwrap().authoritative_total,
+        None
+    );
+    let receipt = chat
+        .append_subagent_notice(draft("agent", "sub", "again"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.notice_seq, 1);
+    assert!(notices(&chat.items().await.unwrap()).is_empty());
+}
+
+#[tokio::test]
 async fn subagent_notice_commit_sample_is_atomic() {
     let chat = open_chat().await;
     chat.push_user_message("ask".into()).await.unwrap();
