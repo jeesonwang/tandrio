@@ -2895,11 +2895,11 @@ async fn cancel_uncommitted_phase(
     manager.set_spawn_test_gate(None);
 }
 
-#[path = "subagent_task4.rs"]
+#[path = "subagent_modules/subagent_task4.rs"]
 mod task4;
-#[path = "subagent_task5.rs"]
+#[path = "subagent_modules/subagent_task5.rs"]
 mod task5;
-#[path = "subagent_task6.rs"]
+#[path = "subagent_modules/subagent_task6.rs"]
 mod task6;
-#[path = "subagent_task8.rs"]
+#[path = "subagent_modules/subagent_task8.rs"]
 mod task8;
