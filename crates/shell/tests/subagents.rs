@@ -2901,3 +2901,5 @@ mod task4;
 mod task5;
 #[path = "subagent_task6.rs"]
 mod task6;
+#[path = "subagent_task8.rs"]
+mod task8;
