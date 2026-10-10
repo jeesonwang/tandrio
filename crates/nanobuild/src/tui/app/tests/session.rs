@@ -679,7 +679,10 @@ fn expanded_thought_lights_the_diamond_and_draws_a_rail() {
     let body = find_row(&v, "secret plan").expect("thought body");
     let body_row = buffer_row(&v, body);
     let rail_x = body_row.find('│').expect("rail");
-    assert_eq!(rail_x, diamond_x, "rail sits under the diamond: {body_row:?}");
+    assert_eq!(
+        rail_x, diamond_x,
+        "rail sits under the diamond: {body_row:?}"
+    );
     assert!(
         body_row.contains("│ secret plan"),
         "body text lines up with the title: {body_row:?}"

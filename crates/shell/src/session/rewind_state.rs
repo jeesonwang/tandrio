@@ -67,11 +67,7 @@ impl RewindState {
     }
 
     pub(crate) async fn wait_recheck_hold(&self) {
-        let hold = self
-            .recheck_hold
-            .lock()
-            .expect("recheck hold")
-            .clone();
+        let hold = self.recheck_hold.lock().expect("recheck hold").clone();
         if let Some(hold) = hold {
             hold.started.notify_one();
             hold.release.notified().await;

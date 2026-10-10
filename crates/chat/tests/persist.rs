@@ -706,7 +706,11 @@ async fn list_session_paths_excludes_subagents() {
     std::fs::write(&session, b"").unwrap();
     let child_dir = dir.path().join("subagents").join(id.to_string());
     std::fs::create_dir_all(&child_dir).unwrap();
-    std::fs::write(child_dir.join(format!("{}.jsonl", uuid::Uuid::now_v7())), b"child").unwrap();
+    std::fs::write(
+        child_dir.join(format!("{}.jsonl", uuid::Uuid::now_v7())),
+        b"child",
+    )
+    .unwrap();
     let nested = dir.path().join("nested.jsonl");
     std::fs::write(&nested, b"not-a-session-name").unwrap();
 
@@ -728,15 +732,22 @@ async fn delete_parent_removes_child_artifacts() {
     std::fs::write(child_dir.join("transcript.jsonl"), b"child").unwrap();
 
     chat::persist_fault::fail_remove_for(child_dir.clone());
-    let error = remove_session_artifacts(&session).await.expect_err("partial delete");
+    let error = remove_session_artifacts(&session)
+        .await
+        .expect_err("partial delete");
     assert!(!error.to_string().is_empty());
-    assert!(session.exists(), "parent jsonl must remain when child delete fails");
+    assert!(
+        session.exists(),
+        "parent jsonl must remain when child delete fails"
+    );
     assert!(child_meta.exists());
 
     remove_session_artifacts(&session).await.expect("retry");
     assert!(!session.exists());
     assert!(!child_dir.exists());
-    remove_session_artifacts(&session).await.expect("idempotent");
+    remove_session_artifacts(&session)
+        .await
+        .expect("idempotent");
 }
 
 #[cfg(unix)]

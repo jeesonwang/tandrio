@@ -47,7 +47,9 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
         (hooks.close)();
     }
     let mut reopen = ReopenAdmission {
-        restore: hooks.as_ref().map(|hooks| std::sync::Arc::clone(&hooks.restore)),
+        restore: hooks
+            .as_ref()
+            .map(|hooks| std::sync::Arc::clone(&hooks.restore)),
     };
     ctx.rewind.wait_recheck_hold().await;
     let points = match load_points(&ctx.rewind.points_path()).await {

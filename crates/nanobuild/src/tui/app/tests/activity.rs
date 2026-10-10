@@ -1639,7 +1639,8 @@ fn tool_frame_selection_and_narrow_layout_regression() {
         v.test_backend()
     );
     assert!(
-        (header + 1..v.test_backend().buffer().area().height).any(|y| buffer_row(&v, y).contains('│')),
+        (header + 1..v.test_backend().buffer().area().height)
+            .any(|y| buffer_row(&v, y).contains('│')),
         "narrow bodies keep the rail\n{}",
         v.test_backend()
     );
