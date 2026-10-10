@@ -2645,7 +2645,7 @@ fn parse_mcp_servers(
     (servers, diagnostics)
 }
 
-fn parse_one_mcp_server(
+pub(crate) fn parse_one_mcp_server(
     name: &str,
     value: toml::Value,
     config_dir: Option<&Path>,

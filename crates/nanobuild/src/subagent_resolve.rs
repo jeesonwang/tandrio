@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mcp::{McpServerConfig, DEFAULT_STARTUP_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC};
 use protocol::AuthScheme;
 use sampler::EndpointUpdate;
 use shell::{
@@ -65,7 +64,7 @@ fn load_with_source(
     let mut cfg = load_config_with_dir(cli, env, text, config_dir)?;
     if let Some(text) = text {
         if let Some(path) = source_path {
-            cfg.subagent_origins = file_origins(text, path, &cfg, env);
+            cfg.subagent_origins = file_origins(text, path, &cfg, env, cli);
         }
     }
     Ok(cfg)
@@ -95,7 +94,14 @@ impl ChildConfigResolver for SourceChildConfigResolver {
         for (name, mcp_ref) in &saved.mcp {
             let loaded = verify_ref(mcp_ref)?;
             let item = mcp_item(&loaded.doc, name).ok_or(ReloadConfigError::ConfigChanged)?;
-            mcp_servers.insert(name.clone(), mcp_from_item(name, item)?);
+            let value = edit_item_to_toml(item).map_err(|_| ReloadConfigError::ConfigChanged)?;
+            let config_dir = match &mcp_ref.source {
+                ConfigSourceRef::File { path } => path.parent(),
+                ConfigSourceRef::Ephemeral | ConfigSourceRef::Builtin { .. } => None,
+            };
+            let server = crate::config::parse_one_mcp_server(name, value, config_dir)
+                .map_err(|_| ReloadConfigError::ConfigChanged)?;
+            mcp_servers.insert(name.clone(), server);
         }
         for credential in &saved.credential_refs {
             match credential {
@@ -177,12 +183,25 @@ const TOP_LEVEL_DEFINITION_KEYS: &[&str] = &[
     "provider",
 ];
 
-fn file_origins(text: &str, path: &Path, cfg: &AppConfig, env: &EnvSnapshot) -> SubagentOrigins {
+fn file_origins(
+    text: &str,
+    path: &Path,
+    cfg: &AppConfig,
+    env: &EnvSnapshot,
+    cli: &Cli,
+) -> SubagentOrigins {
     let Ok(doc) = text.parse::<ImDocument<String>>() else {
         return cfg.subagent_origins.clone();
     };
     let mut providers = BTreeMap::new();
     for provider in &cfg.catalog.providers {
+        if provider.route_name == "default" && process_base_url_override(cli, env) {
+            providers.insert(
+                provider.route_name.clone(),
+                ephemeral_provider(&provider.route_name, provider.auth),
+            );
+            continue;
+        }
         let Some(definition) = provider_definition(text, &doc, &provider.route_name) else {
             providers.insert(
                 provider.route_name.clone(),
@@ -245,6 +264,20 @@ fn file_origins(text: &str, path: &Path, cfg: &AppConfig, env: &EnvSnapshot) -> 
         );
     }
     SubagentOrigins { providers, mcp }
+}
+
+fn process_base_url_override(cli: &Cli, env: &EnvSnapshot) -> bool {
+    let cli_set = cli
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    let env_set = env
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    cli_set || env_set
 }
 
 fn ephemeral_provider(route_name: &str, auth: AuthScheme) -> ProviderOrigin {
@@ -440,6 +473,18 @@ fn inline_provider<'a>(doc: &'a ImDocument<String>, id: &str) -> Option<&'a Valu
 
 fn mcp_item<'a>(doc: &'a ImDocument<String>, name: &str) -> Option<&'a Item> {
     doc.get("mcp_servers")?.as_table()?.get(name)
+}
+
+fn edit_item_to_toml(item: &Item) -> Result<toml::Value, ()> {
+    if item.is_table() {
+        return toml::from_str(&item.to_string()).map_err(|_| ());
+    }
+    let wrapped = format!("value = {item}");
+    let parsed: toml::Value = toml::from_str(&wrapped).map_err(|_| ())?;
+    match parsed {
+        toml::Value::Table(mut table) => table.remove("value").ok_or(()),
+        other => Ok(other),
+    }
 }
 
 fn selector_id(selector: &str, kind: &str) -> Result<String, ReloadConfigError> {
@@ -691,61 +736,6 @@ fn map_from_inline(table: &InlineTable) -> BTreeMap<String, String> {
         }
     }
     pairs
-}
-
-fn string_map_item(item: Option<&Item>) -> Vec<(String, String)> {
-    map_from_item(item).into_iter().collect()
-}
-
-fn field<'a>(item: &'a Item, key: &str) -> Option<&'a Item> {
-    item.as_table().and_then(|table| table.get(key))
-}
-
-fn optional_string(item: &Item, key: &str) -> Option<String> {
-    field(item, key).and_then(nonempty_item_str)
-}
-
-fn string_list(item: Option<&Item>) -> Vec<String> {
-    let Some(item) = item else {
-        return Vec::new();
-    };
-    item.as_array()
-        .map(|array| {
-            array
-                .iter()
-                .filter_map(|value| value.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn mcp_from_item(name: &str, item: &Item) -> Result<McpServerConfig, ReloadConfigError> {
-    let startup_timeout_sec = field(item, "startup_timeout_sec")
-        .and_then(|value| value.as_integer())
-        .map(|value| value as u64)
-        .unwrap_or(DEFAULT_STARTUP_TIMEOUT_SEC);
-    let tool_timeout_sec = field(item, "tool_timeout_sec")
-        .and_then(|value| value.as_integer())
-        .map(|value| value as u64)
-        .unwrap_or(DEFAULT_TOOL_TIMEOUT_SEC);
-    Ok(McpServerConfig {
-        name: name.to_string(),
-        enabled: field(item, "enabled")
-            .and_then(|value| value.as_bool())
-            .unwrap_or(true),
-        command: optional_string(item, "command"),
-        args: string_list(field(item, "args")),
-        cwd: optional_string(item, "cwd").map(PathBuf::from),
-        env: string_map_item(field(item, "env")).into_iter().collect(),
-        env_vars: string_list(field(item, "env_vars")),
-        url: optional_string(item, "url"),
-        headers: string_map_item(field(item, "headers"))
-            .into_iter()
-            .collect(),
-        bearer_token_env_var: optional_string(item, "bearer_token_env_var"),
-        startup_timeout_sec,
-        tool_timeout_sec,
-    })
 }
 
 fn route_from_parts(

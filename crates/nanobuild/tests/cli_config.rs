@@ -2039,3 +2039,181 @@ providers = [
         ReloadConfigError::ConfigChanged
     );
 }
+
+#[tokio::test]
+async fn process_base_url_override_is_not_reloadable() {
+    let home = tempfile::tempdir().unwrap();
+    let text = r#"
+base_url = "https://file-a.example/v1"
+api_key = "file-key"
+model = "override-model"
+
+[[providers]]
+id = "kept"
+api = "chat_completions"
+base_url = "https://kept.example/v1"
+api_key = "file-key"
+
+[[providers.models]]
+id = "kept-model"
+"#;
+    let path = write_startup_file(home.path(), text);
+    let mut cli = empty_cli();
+    cli.model = Some("override-model".into());
+    cli.base_url = Some("https://process-b.example/v1".into());
+    let cfg = load_startup_config(&cli, &blank_env(), Some(home.path())).unwrap();
+    assert_eq!(cfg.base_url, "https://process-b.example/v1");
+    let origin = cfg
+        .subagent_origins()
+        .providers
+        .get("default")
+        .expect("default origin");
+    assert!(matches!(
+        origin.config_ref.source,
+        ConfigSourceRef::Ephemeral
+    ));
+    assert!(file_source(
+        &cfg.subagent_origins()
+            .providers
+            .get("kept")
+            .expect("named provider")
+            .config_ref
+            .source,
+        &path
+    ));
+    let saved = saved_child(
+        home.path(),
+        saved_route(
+            "default",
+            "override-model",
+            "https://process-b.example/v1",
+            32_000,
+        ),
+        origin.config_ref.clone(),
+        std::collections::BTreeMap::new(),
+        origin.credential_refs.clone(),
+    );
+    let mut cleared_cli = empty_cli();
+    cleared_cli.model = Some("override-model".into());
+    let cleared = load_startup_config(&cleared_cli, &blank_env(), Some(home.path())).unwrap();
+    assert_eq!(cleared.base_url, "https://file-a.example/v1");
+    let err = cleared
+        .child_config_resolver()
+        .resolve(&saved)
+        .await
+        .expect_err("override is not reloadable");
+    assert_eq!(err, ReloadConfigError::EphemeralConfig);
+
+    let mut same = empty_cli();
+    same.model = Some("override-model".into());
+    same.base_url = Some("https://file-a.example/v1".into());
+    let matched = load_startup_config(&same, &blank_env(), Some(home.path())).unwrap();
+    assert_eq!(matched.base_url, "https://file-a.example/v1");
+    assert!(matches!(
+        matched
+            .subagent_origins()
+            .providers
+            .get("default")
+            .expect("matched default")
+            .config_ref
+            .source,
+        ConfigSourceRef::Ephemeral
+    ));
+    let matched_saved = saved_child(
+        home.path(),
+        saved_route(
+            "default",
+            "override-model",
+            "https://file-a.example/v1",
+            32_000,
+        ),
+        matched
+            .subagent_origins()
+            .providers
+            .get("default")
+            .unwrap()
+            .config_ref
+            .clone(),
+        std::collections::BTreeMap::new(),
+        matched
+            .subagent_origins()
+            .providers
+            .get("default")
+            .unwrap()
+            .credential_refs
+            .clone(),
+    );
+    let matched_err = cleared
+        .child_config_resolver()
+        .resolve(&matched_saved)
+        .await
+        .expect_err("matching override is still ephemeral");
+    assert_eq!(matched_err, ReloadConfigError::EphemeralConfig);
+}
+
+#[tokio::test]
+async fn reload_mcp_keeps_inline_tables_and_absolute_cwd() {
+    let home = tempfile::tempdir().unwrap();
+    let text = r#"
+base_url = "https://file-a.example/v1"
+api_key = "file-key"
+model = "mcp-model"
+
+[mcp_servers]
+docs = { command = "docs-bin", args = ["--stdio"], cwd = "rel" }
+
+[mcp_servers.tabled]
+command = "docs-bin"
+args = ["--stdio"]
+cwd = "rel"
+"#;
+    let path = write_startup_file(home.path(), text);
+    let mut cli = empty_cli();
+    cli.model = Some("mcp-model".into());
+    let cfg = load_startup_config(&cli, &blank_env(), Some(home.path())).unwrap();
+    let expected_cwd = path.parent().unwrap().join("rel");
+    for name in ["docs", "tabled"] {
+        let server = cfg
+            .mcp_servers
+            .get(name)
+            .unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(server.command.as_deref(), Some("docs-bin"));
+        assert_eq!(server.args, vec!["--stdio".to_string()]);
+        assert_eq!(server.cwd.as_deref(), Some(expected_cwd.as_path()));
+    }
+    let mut mcp = std::collections::BTreeMap::new();
+    mcp.insert(
+        "docs".into(),
+        cfg.subagent_origins().mcp.get("docs").unwrap().clone(),
+    );
+    mcp.insert(
+        "tabled".into(),
+        cfg.subagent_origins().mcp.get("tabled").unwrap().clone(),
+    );
+    let origin = cfg
+        .subagent_origins()
+        .providers
+        .get("default")
+        .expect("default");
+    let saved = saved_child(
+        home.path(),
+        saved_route("default", "mcp-model", cfg.base_url.as_str(), 32_000),
+        origin.config_ref.clone(),
+        mcp,
+        origin.credential_refs.clone(),
+    );
+    let resolved = cfg
+        .child_config_resolver()
+        .resolve(&saved)
+        .await
+        .expect("reload mcp");
+    for name in ["docs", "tabled"] {
+        let server = resolved
+            .mcp_servers
+            .get(name)
+            .unwrap_or_else(|| panic!("reloaded {name}"));
+        assert_eq!(server.command.as_deref(), Some("docs-bin"));
+        assert_eq!(server.args, vec!["--stdio".to_string()]);
+        assert_eq!(server.cwd.as_deref(), Some(expected_cwd.as_path()));
+    }
+}
