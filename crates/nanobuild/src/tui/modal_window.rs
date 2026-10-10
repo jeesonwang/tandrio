@@ -99,6 +99,7 @@ pub struct ModalWindowConfig<'a> {
 
 #[derive(Clone, Debug, Default)]
 pub struct ModalWindowState {
+    pub available_area: Option<Rect>,
     pub popup_area: Option<Rect>,
     pub close_button_rect: Option<Rect>,
     pub search_bar_rect: Option<Rect>,
@@ -748,19 +749,44 @@ fn resume_directory_value(cwd: &Path, home: Option<&Path>) -> String {
     }
 }
 
-fn resume_meta_line(label: &str, value: &str, width: usize) -> Line<'static> {
+fn resume_meta_lines(label: &str, value: &str, width: usize) -> Vec<Line<'static>> {
     let padded = format!("{label:<RESUME_LABEL_WIDTH$}");
     let value_budget = width.saturating_sub(
         UnicodeWidthStr::width(RESUME_TREE)
             .saturating_add(RESUME_LABEL_WIDTH)
             .saturating_add(RESUME_LABEL_GAP),
     );
-    Line::from(vec![
-        Span::styled(RESUME_TREE.to_string(), resume_dim()),
-        Span::styled(padded, resume_dim()),
-        Span::raw(" ".repeat(RESUME_LABEL_GAP)),
-        Span::styled(truncate_ellipsis(value, value_budget), resume_fg()),
-    ])
+    if value_budget < RESUME_LABEL_WIDTH {
+        let wrap_w = width.saturating_sub(UnicodeWidthStr::width(RESUME_TREE));
+        return wrap_card_lines(label, wrap_w)
+            .into_iter()
+            .map(|text| resume_tree_text_line(&text, resume_dim()))
+            .chain(
+                wrap_card_lines(value, wrap_w)
+                    .into_iter()
+                    .map(|text| resume_tree_text_line(&text, resume_fg())),
+            )
+            .collect();
+    }
+    wrap_card_lines(value, value_budget)
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| {
+            Line::from(vec![
+                Span::styled(RESUME_TREE.to_string(), resume_dim()),
+                Span::styled(
+                    if index == 0 {
+                        padded.clone()
+                    } else {
+                        " ".repeat(RESUME_LABEL_WIDTH)
+                    },
+                    resume_dim(),
+                ),
+                Span::raw(" ".repeat(RESUME_LABEL_GAP)),
+                Span::styled(text, resume_fg()),
+            ])
+        })
+        .collect()
 }
 
 fn resume_tree_text_line(text: &str, style: Style) -> Line<'static> {
@@ -799,15 +825,21 @@ pub fn resume_expanded_detail_lines(
         .as_deref()
         .filter(|name| !name.is_empty())
         .unwrap_or("no branch");
-    let mut lines = vec![
-        resume_meta_line("Session:", &session, width),
-        resume_meta_line("Created:", &created, width),
-        resume_meta_line("Updated:", &updated, width),
-        resume_meta_line("Directory:", &directory, width),
-        resume_meta_line("Branch:", branch, width),
-        Line::from(Span::styled(RESUME_TREE_BLANK.to_string(), resume_dim())),
-        resume_tree_text_line("Conversation:", resume_dim()),
-    ];
+    let mut lines = Vec::new();
+    for (label, value) in [
+        ("Session:", session.as_str()),
+        ("Created:", created.as_str()),
+        ("Updated:", updated.as_str()),
+        ("Directory:", directory.as_str()),
+        ("Branch:", branch),
+    ] {
+        lines.extend(resume_meta_lines(label, value, width));
+    }
+    lines.push(Line::from(Span::styled(
+        RESUME_TREE_BLANK.to_string(),
+        resume_dim(),
+    )));
+    lines.push(resume_tree_text_line("Conversation:", resume_dim()));
     let wrap_w = width.saturating_sub(UnicodeWidthStr::width(RESUME_TREE));
     match preview {
         Ok(messages) if !messages.is_empty() => {

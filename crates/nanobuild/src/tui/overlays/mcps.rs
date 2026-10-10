@@ -517,7 +517,7 @@ pub(crate) fn render(
     let groups = mcps_modal_groups(&prep);
     let rows = visible_rows(&groups, list);
     sync_selection(list, &rows);
-    let area = frame.area();
+    let area = chrome.available_area.unwrap_or_else(|| frame.area());
     let all_shortcuts = if list.search_active {
         SEARCH_MODAL_SHORTCUTS
     } else {

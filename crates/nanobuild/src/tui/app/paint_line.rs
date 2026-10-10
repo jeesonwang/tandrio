@@ -45,14 +45,13 @@ pub(super) fn paint_entry_line(
                     blend_channel(FG.2, peak.2, num, 256),
                 ));
             }
-            if pulse_diamond && span.style.role == SpanRole::ToolIndicator {
-                style = style.fg(running_wave_color(animation_tick));
-            } else if running_wave
-                && span.style.role != SpanRole::ToolFailed
-                && matches!(
-                    span.style.role,
-                    SpanRole::ToolRunning | SpanRole::ToolIndicator
-                )
+            if (pulse_diamond && span.style.role == SpanRole::ToolIndicator)
+                || (running_wave
+                    && span.style.role != SpanRole::ToolFailed
+                    && matches!(
+                        span.style.role,
+                        SpanRole::ToolRunning | SpanRole::ToolIndicator
+                    ))
             {
                 style = style.fg(running_wave_color(animation_tick));
             }

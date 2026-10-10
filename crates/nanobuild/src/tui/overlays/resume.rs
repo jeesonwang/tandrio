@@ -604,6 +604,9 @@ pub(crate) fn scroll_details(
         SystemTime::now(),
     );
     let old = modal_list.detail_scroll.min(max);
+    // The selected title occupies one row of every detail page.
+    let visible_details = area.height.saturating_sub(1).max(1) as i32;
+    let delta = delta.clamp(-visible_details, visible_details);
     let next = (old as i64 + delta as i64).clamp(0, max as i64) as usize;
     modal_list.detail_scroll = next;
     max > 0
@@ -628,7 +631,7 @@ pub(crate) fn render(
     let groups = resume_modal_groups(&prep);
     let rows = visible_rows_ex(&groups, list, false);
     sync_selection(list, &rows);
-    let area = frame.area();
+    let area = chrome.available_area.unwrap_or_else(|| frame.area());
     let (title, all_shortcuts) = if state.pending_delete {
         ("Delete this session?", RESUME_DELETE_SHORTCUTS)
     } else if list.search_active {

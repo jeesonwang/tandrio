@@ -37,7 +37,6 @@ impl TuiView {
                 self.scroll = self.scrollback.resolve(&self.transcript, &anchor);
             }
         }
-        let inner_w = width.saturating_sub(2);
         self.sync_mention_list();
         let slash_open = self.slash_card_open();
         let mention_open = self.mention_card_open();
@@ -104,9 +103,11 @@ impl TuiView {
             .turn_status
             .line_for_theme(now, width, self.used_tokens, self.theme);
         let cue_active = self.follow_cue_active();
+        let modal_toast = self.modal_toast_reserved();
+        let overlay_area = Rect::new(0, 0, self.width, self.overlay_view_height());
         let mut screen = allocate_screen(LayoutRequest {
             width: self.width.max(1),
-            height: self.height,
+            height: overlay_area.height,
             permission: self.permission.is_some(),
             permission_body_lines,
             permission_footer_lines,
@@ -120,7 +121,7 @@ impl TuiView {
                 .max(effort_rows)
                 .max(rename_rows)
                 .max(mention_rows),
-            command_menu: slash_open,
+            input_completion: slash_open || mention_open,
             card_footer_rows: self
                 .overlays
                 .model
@@ -130,7 +131,7 @@ impl TuiView {
                 .unwrap_or(0),
             confirmation: false,
             cue: cue_active && !self.card_slot_occupied(),
-            toast: self.toast.is_some(),
+            toast: self.toast.is_some() && !modal_toast,
             toast_urgent: self.toast.as_ref().is_some_and(Toast::urgent),
             status: status_line.is_some(),
             todo_list_rows: self.todo_list_row_budget(),
@@ -138,6 +139,23 @@ impl TuiView {
             queue_focused: self.overlays.queue_focused(),
             input_content_rows: estimated.lines.len() as u16,
         });
+        if modal_toast {
+            screen.toast = Rect::new(screen.input.x, overlay_area.bottom(), screen.input.width, 1);
+        }
+        let mut card_screen = screen.clone();
+        if self.centered_card_open() {
+            let (card_width, _) = super::super::modal_window::compute_modal_dims(
+                overlay_area,
+                &super::super::modal_window::ModalSizing::large(),
+            );
+            let card_height = screen.card.height.min(overlay_area.height);
+            card_screen.card = Rect::new(
+                overlay_area.x + overlay_area.width.saturating_sub(card_width) / 2,
+                overlay_area.y + overlay_area.height.saturating_sub(card_height) / 2,
+                card_width,
+                card_height,
+            );
+        }
         // Keep the pending diff in the uncovered transcript viewport.
         if self
             .permission
@@ -153,11 +171,6 @@ impl TuiView {
         let cue_visible = screen.cue.height > 0 && cue_active && self.can_show_follow_cue();
         let footer_status_line = if screen.footer.height >= 2 {
             Some(self.prepare_status_line(width))
-        } else {
-            None
-        };
-        let action_line = if screen.footer.height > 0 {
-            Some(self.prepare_action_line(width, slash_open, mention_open))
         } else {
             None
         };
@@ -221,8 +234,8 @@ impl TuiView {
             is_permission: card_is_permission,
             scrollbar: card_scrollbar,
         } = self.prepare_card(
-            &screen,
-            inner_w,
+            &card_screen,
+            card_screen.card.width.saturating_sub(2) as usize,
             slash_open,
             &slash_entries,
             mention_open,
@@ -234,6 +247,11 @@ impl TuiView {
             row_hits: queue_row_hits,
         } = self.prepare_queue_list(&screen);
         self.geometry.row_hits = queue_row_hits;
+        let action_line = if screen.footer.height > 0 {
+            Some(self.prepare_action_line(width, slash_open, mention_open))
+        } else {
+            None
+        };
 
         let overlay: Vec<Line<'static>> = Vec::new();
         let input_focused = self.composer_has_focus();
@@ -265,6 +283,7 @@ impl TuiView {
         let box_cells = self.message_selection_box_cells(offset, page as usize, screen.transcript);
         let mut chrome = std::mem::take(&mut self.overlays.modal_chrome);
         chrome.pointer_position = self.pointer_position;
+        chrome.available_area = Some(overlay_area);
         let mut modal_list = std::mem::take(&mut self.overlays.modal_list);
         let mut modal_row_hits = Vec::new();
         let help_session = self

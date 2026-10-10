@@ -1446,6 +1446,99 @@ async fn mouse_drag_copies_cjk_across_markdown_lines() {
     );
 }
 
+#[test]
+fn mouse_drag_on_bottom_gap_stays_inside_transcript_viewport() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    finish_view_tool(&mut v, "select", "read_file", "visible-selection-header");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "offscreen-assistant".into(),
+    });
+    v.draw().expect("initial draw");
+    let tool = tool_id(&v, "select");
+    v.focus = Focus::Scrollback;
+    v.selection = Some(InteractionTarget::Member(tool));
+    v.follow = false;
+    v.new_output = true;
+    v.draw().expect("pinned draw");
+    let header = v
+        .scrollback
+        .target_span(InteractionTarget::Member(tool))
+        .expect("tool header")
+        .0;
+    let gap = (header..v.scrollback.total_lines().saturating_sub(1))
+        .find(|line| v.scrollback.text_point(*line, 0, false).is_none())
+        .expect("separator before the assistant");
+    v.scroll = gap.saturating_sub(v.page.saturating_sub(1) as usize);
+    v.anchor = v.scrollback.anchor_at(v.scroll);
+    v.draw().expect("separator at bottom draw");
+    let area = v.geometry.transcript_area;
+    assert_eq!(v.scroll + area.height as usize - 1, gap);
+    let anchor = (v.scroll..gap)
+        .find_map(|line| v.scrollback.text_point(line, 0, false))
+        .expect("visible starting text");
+
+    let head = v
+        .text_point_at(area.right(), area.bottom(), false, Some(anchor))
+        .expect("drag endpoint");
+    let copied = v
+        .scrollback
+        .selected_text(TextSelection { anchor, head })
+        .expect("selected text");
+
+    assert_eq!(head.line, gap - 1, "drag stops at the last visible text");
+    assert!(copied.contains("visible-selection-header"), "{copied:?}");
+    assert!(!copied.contains("offscreen-assistant"), "{copied:?}");
+}
+
+#[test]
+fn mouse_drag_on_top_gap_stays_inside_transcript_viewport() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    finish_view_tool(&mut v, "select", "read_file", "offscreen-selection-header");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "visible-assistant".into(),
+    });
+    fill_users(&mut v, 40);
+    v.draw().expect("initial draw");
+    let tool = tool_id(&v, "select");
+    v.focus = Focus::Scrollback;
+    v.selection = Some(InteractionTarget::Member(tool));
+    v.follow = false;
+    v.new_output = true;
+    v.draw().expect("pinned draw");
+    let header = v
+        .scrollback
+        .target_span(InteractionTarget::Member(tool))
+        .expect("tool header")
+        .0;
+    let gap = (header..v.scrollback.total_lines().saturating_sub(1))
+        .find(|line| v.scrollback.text_point(*line, 0, false).is_none())
+        .expect("separator before the assistant");
+    v.scroll = gap;
+    v.anchor = v.scrollback.anchor_at(v.scroll);
+    v.draw().expect("separator at top draw");
+    let area = v.geometry.transcript_area;
+    assert_eq!(v.scroll, gap);
+    assert!(v.scrollback.text_point(v.scroll, 0, false).is_none());
+    let anchor = (v.scroll..v.scroll + area.height as usize)
+        .rev()
+        .find_map(|line| v.scrollback.text_point(line, usize::MAX, false))
+        .expect("visible starting text");
+
+    let head = v
+        .text_point_at(area.x, area.y.saturating_sub(1), false, Some(anchor))
+        .expect("drag endpoint");
+    let copied = v
+        .scrollback
+        .selected_text(TextSelection { anchor, head })
+        .expect("selected text");
+
+    assert_eq!(head.line, gap + 1, "drag stops at the first visible text");
+    assert!(copied.contains("visible-assistant"), "{copied:?}");
+    assert!(!copied.contains("offscreen-selection-header"), "{copied:?}");
+}
+
 #[tokio::test]
 async fn transcript_reflow_cancels_an_in_progress_mouse_selection() {
     let clipboard = MemoryClipboard::new();

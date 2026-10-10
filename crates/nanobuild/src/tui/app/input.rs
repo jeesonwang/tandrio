@@ -88,7 +88,7 @@ impl TuiView {
         if self.permission.is_none() && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
             let page = self
                 .overlays
-                .details_view_rows(self.width, self.height)
+                .details_view_rows(self.width, self.overlay_view_height())
                 .max(1) as i32;
             if self.scroll_modal_details(if key.code == KeyCode::PageUp {
                 -page
@@ -108,14 +108,14 @@ impl TuiView {
             let page_step = self.overlay_page_step();
             let ctx = OverlayCtx {
                 width: self.width,
-                height: self.height,
+                height: self.overlay_view_height(),
                 page_step,
                 queued: &self.queued,
                 cwd: &self.cwd,
             };
             return self.overlays.handle_key(key, ctx);
         }
-        if self.modal_is_open() && (self.width < 20 || self.height < 6) {
+        if self.modal_is_open() && (self.width < 20 || self.overlay_view_height() < 6) {
             if key.code == KeyCode::Esc {
                 self.close_modal();
             }
@@ -127,7 +127,7 @@ impl TuiView {
                     let page_step = self.overlay_page_step();
                     let ctx = OverlayCtx {
                         width: self.width,
-                        height: self.height,
+                        height: self.overlay_view_height(),
                         page_step,
                         queued: &self.queued,
                         cwd: &self.cwd,
@@ -141,6 +141,20 @@ impl TuiView {
             }
         }
         let queue_was_focused = self.overlays.queue_focused();
+        if queue_was_focused
+            && !self.queue_actions_visible()
+            && matches!(
+                key.code,
+                KeyCode::Char('d' | 'D' | 'e' | 'E' | 'j' | 'J' | 'k' | 'K') | KeyCode::Enter
+            )
+        {
+            self.toast(
+                "Resize to review queued messages",
+                Duration::from_secs(2),
+                ToastKind::Info,
+            );
+            return None;
+        }
         if self.overlays.resume.is_some()
             || self.overlays.help.is_some()
             || self.overlays.settings.is_some()
@@ -162,7 +176,7 @@ impl TuiView {
             };
             let ctx = OverlayCtx {
                 width: self.width,
-                height: self.height,
+                height: self.overlay_view_height(),
                 page_step,
                 queued: &self.queued,
                 cwd: &self.cwd,

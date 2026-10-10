@@ -708,7 +708,7 @@ pub(crate) fn render(
         },
         sizing: ModalSizing::large(),
     };
-    let area = frame.area();
+    let area = chrome.available_area.unwrap_or_else(|| frame.area());
     let Some(areas) = render_modal_window(frame.buffer_mut(), area, chrome, &cfg) else {
         return;
     };

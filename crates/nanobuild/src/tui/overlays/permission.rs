@@ -123,7 +123,7 @@ pub(crate) fn context_visible(view: &TuiView) -> bool {
         permission_body_lines: body.len(),
         permission_footer_lines: PERMISSION_CHOICES.len() as u16,
         slash_rows: 0,
-        command_menu: false,
+        input_completion: false,
         card_footer_rows: 0,
         confirmation: false,
         cue: !view.follow
@@ -389,8 +389,7 @@ pub(crate) fn handle_release(view: &mut TuiView, pos: Position) -> Option<InputE
         });
     if is_double {
         view.last_permission_click = None;
-        let state = view.permission.as_ref()?;
-        return Some(InputEvent::Line(state.submit_key().into()));
+        return submit_index(view, idx);
     }
     view.last_permission_click = Some((now, idx));
     None

@@ -177,6 +177,62 @@ fn permission_mouse_selects_and_double_click_submits() {
     ));
 }
 
+#[test]
+fn permission_mouse_submission_requires_visible_context() {
+    for (idx, submit) in [(0, "y"), (1, "a"), (2, "w"), (3, "n")] {
+        let mut v = TuiView::headless_for_test(20, 6);
+        v.set_permission_ask(Some(("bash", "critical command context")));
+        v.draw().expect("tiny permission card");
+        assert!(buffer_has(&v, "Resize"));
+        assert!(!permission_overlay::context_visible(&v));
+        let (_, hit) = v
+            .geometry
+            .card_layout
+            .as_ref()
+            .expect("permission card")
+            .row_hits
+            .iter()
+            .find(|(option, _)| *option == idx)
+            .copied()
+            .expect("permission option");
+
+        assert!(v.handle_crossterm(mouse_down(hit.x, hit.y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(hit.x, hit.y)).is_none());
+        assert!(v.handle_crossterm(mouse_down(hit.x, hit.y)).is_none());
+        let result = v.handle_crossterm(mouse_up(hit.x, hit.y));
+        if idx == 3 {
+            assert!(matches!(result, Some(InputEvent::Line(line)) if line == "n"));
+        } else {
+            assert!(
+                result.is_none(),
+                "option {idx} must not approve a command hidden by the tiny layout: {result:?}"
+            );
+            assert!(v.permission.is_some());
+
+            v.test_backend_mut().resize(80, 24);
+            v.handle_crossterm(Event::Resize(80, 24));
+            v.draw().expect("resized permission card");
+            assert!(buffer_has(&v, "critical command context"));
+            let (_, hit) = v
+                .geometry
+                .card_layout
+                .as_ref()
+                .expect("permission card")
+                .row_hits
+                .iter()
+                .find(|(option, _)| *option == idx)
+                .copied()
+                .expect("permission option");
+            assert!(v.handle_crossterm(mouse_down(hit.x, hit.y)).is_none());
+            assert!(v.handle_crossterm(mouse_up(hit.x, hit.y)).is_none());
+            assert!(v.handle_crossterm(mouse_down(hit.x, hit.y)).is_none());
+            assert!(
+                matches!(v.handle_crossterm(mouse_up(hit.x, hit.y)), Some(InputEvent::Line(line)) if line == submit)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn mouse_drag_keeps_permission_selection_until_copy_key() {
     let clipboard = MemoryClipboard::new();
@@ -760,6 +816,85 @@ fn paste_ignored_during_permission_overlay() {
         .handle_crossterm(Event::Paste("should not land\n".into()))
         .is_none());
     assert!(v.input_is_empty());
+}
+
+fn assert_permission_paste_preserves_modal_query(open: OverlayOpen, kind: OverlayKind, row: &str) {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(Event::Paste("draft prompt".into()));
+    assert_eq!(v.overlay(OverlayCommand::Open(open)), OverlayAck::Hosted);
+    type_chars(&mut v, "/rev");
+    v.draw().expect("searchable modal");
+    assert_eq!(v.overlays.modal_list.query, "rev");
+    assert!(buffer_has(&v, row));
+
+    v.set_permission_ask(Some(("bash", "echo hi")));
+    v.draw().expect("permission over modal");
+    assert!(v.overlay_open(kind));
+    assert!(v.overlays.modal_chrome.popup_area.is_none());
+    assert!(v
+        .handle_crossterm(Event::Paste("hidden paste".into()))
+        .is_none());
+    assert_eq!(v.overlays.modal_list.query, "rev");
+    assert_eq!(v.input.buffer(), "draft prompt");
+    assert!(v.permission.is_some());
+
+    v.permission_resolved(false);
+    v.draw().expect("restored searchable modal");
+    assert!(v.overlay_open(kind));
+    assert!(v.overlays.modal_chrome.popup_area.is_some());
+    assert_eq!(v.overlays.modal_list.query, "rev");
+    assert!(buffer_has(&v, row));
+    assert!(v.handle_crossterm(Event::Paste("iew".into())).is_none());
+    v.draw().expect("search resumes after permission");
+    assert_eq!(v.overlays.modal_list.query, "review");
+    assert_eq!(v.input.buffer(), "draft prompt");
+    assert!(buffer_has(&v, row));
+}
+
+#[test]
+fn permission_paste_preserves_hidden_skills_query() {
+    assert_permission_paste_preserves_modal_query(
+        OverlayOpen::Skills {
+            items: vec![SkillsOverlayItem::Skill {
+                skill: overlay_skill(true, true),
+                group: SkillModalGroup::Project,
+            }],
+        },
+        OverlayKind::Skills,
+        "review",
+    );
+}
+
+#[test]
+fn permission_paste_preserves_hidden_mcps_query() {
+    assert_permission_paste_preserves_modal_query(
+        OverlayOpen::Mcps {
+            servers: vec![McpsOverlayRow {
+                name: "review-api".into(),
+                status: McpServerStatus::Ready,
+                tool_count: 1,
+                last_error: None,
+                tools: vec!["review".into()],
+            }],
+        },
+        OverlayKind::Mcps,
+        "review-api",
+    );
+}
+
+#[test]
+fn permission_paste_preserves_hidden_resume_query() {
+    assert_permission_paste_preserves_modal_query(
+        OverlayOpen::Resume {
+            entries: vec![picker_entry(
+                "/tmp/review.jsonl",
+                "review session",
+                "just now",
+            )],
+        },
+        OverlayKind::Resume,
+        "review session",
+    );
 }
 
 #[test]

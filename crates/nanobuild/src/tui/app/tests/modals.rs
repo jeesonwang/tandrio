@@ -2543,6 +2543,142 @@ fn resume_arrow_right_expands_codex_details_and_left_collapses() {
 }
 
 #[test]
+fn resume_narrow_details_keep_session_id_and_branch_visible() {
+    for (width, height) in [(20, 6), (25, 8), (40, 12)] {
+        let mut entry = picker_entry("/tmp/narrow-resume.jsonl", "session", "1h ago");
+        entry.id = Some("IDMARK".into());
+        entry.git_branch = Some("BRANCHMARK".into());
+        let mut v = TuiView::headless_for_test(width, height);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+            entries: vec![entry],
+        }));
+        assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+        let mut session_seen = false;
+        let mut branch_seen = false;
+        for _ in 0..80 {
+            v.draw().unwrap();
+            session_seen |= buffer_has(&v, "IDMARK");
+            branch_seen |= buffer_has(&v, "BRANCHMARK");
+            assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        }
+        assert!(
+            session_seen,
+            "{width}x{height}: scrolling must reveal the session ID\n{}",
+            v.test_backend()
+        );
+        assert!(
+            branch_seen,
+            "{width}x{height}: scrolling must reveal the branch value\n{}",
+            v.test_backend()
+        );
+    }
+}
+
+#[test]
+fn resume_narrow_wrapped_values_remain_complete_and_clickable() {
+    let mut entry = picker_entry("/tmp/wrapped-resume.jsonl", "session", "1h ago");
+    entry.id = Some("IDMARK-SECOND-THIRD".into());
+    entry.git_branch = Some("BRANCHMARK-SECOND-THIRD".into());
+    let mut v = TuiView::headless_for_test(20, 6);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        entries: vec![entry],
+    }));
+    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    let mut text = String::new();
+    for _ in 0..80 {
+        v.draw().unwrap();
+        let old_scroll = v.overlays.modal_list.detail_scroll;
+        let hits = v.geometry.modal_row_hits.clone();
+        for (idx, rect, group) in hits {
+            if group.is_none() {
+                let row = buffer_row(&v, rect.y);
+                if row.contains('│') || row.contains('└') {
+                    text.extend(
+                        row.chars().filter(|ch| {
+                            !ch.is_whitespace() && !matches!(ch, '│' | '└' | '█' | '░')
+                        }),
+                    );
+                    assert_eq!(idx, 0, "wrapped details belong to the selected session");
+                }
+            }
+        }
+        assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+        if v.overlays.modal_list.detail_scroll == old_scroll {
+            break;
+        }
+    }
+    assert!(
+        text.contains("IDMARK-SECOND-THIRD"),
+        "all wrapped session ID fragments must be reachable: {text:?}"
+    );
+    assert!(
+        text.contains("BRANCHMARK-SECOND-THIRD"),
+        "all wrapped branch fragments must be reachable: {text:?}"
+    );
+    for _ in 0..80 {
+        if let Some(y) = find_row(&v, "BRANCHMARK") {
+            let (_, rect, group) = v
+                .geometry
+                .modal_row_hits
+                .iter()
+                .find(|(_, rect, _)| rect.y == y)
+                .expect("wrapped branch row is clickable");
+            assert!(group.is_none(), "details must not toggle a group");
+            assert!(v.handle_crossterm(mouse_down(rect.x + 4, y)).is_none());
+            assert_eq!(v.overlays.modal_list.selected, 0);
+            assert!(v.overlays.resume.as_ref().unwrap().expanded.is_some());
+            return;
+        }
+        assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+        v.draw().unwrap();
+    }
+    panic!("PageUp must return to the wrapped branch value");
+}
+
+#[test]
+fn resume_details_reveal_complete_long_values_on_each_page() {
+    let id = "01234567-89ab-cdef-0123-456789abcdef";
+    let branch = "feature/readable-resume-details";
+    for width in [40, 80] {
+        let mut entry = picker_entry("/tmp/long-resume.jsonl", "session", "1h ago");
+        entry.id = Some(id.into());
+        entry.git_branch = Some(branch.into());
+        let mut v = TuiView::headless_for_test(width, 12);
+        v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+            entries: vec![entry],
+        }));
+        v.handle_crossterm(key_code(KeyCode::Right));
+        let mut text = String::new();
+        for _ in 0..80 {
+            v.draw().unwrap();
+            let old_scroll = v.overlays.modal_list.detail_scroll;
+            for (_, rect, group) in &v.geometry.modal_row_hits {
+                let row = buffer_row(&v, rect.y);
+                if group.is_none() && !row.contains('⌄') && !row.contains('›') {
+                    text.extend(
+                        row.chars().filter(|ch| {
+                            !ch.is_whitespace() && !matches!(ch, '│' | '└' | '█' | '░')
+                        }),
+                    );
+                }
+            }
+            v.handle_crossterm(key_code(KeyCode::PageDown));
+            if v.overlays.modal_list.detail_scroll == old_scroll {
+                break;
+            }
+        }
+        assert!(
+            text.contains(id),
+            "{width} columns: complete ID must be reachable: {text:?}"
+        );
+        assert!(
+            text.contains(branch),
+            "{width} columns: complete branch must be reachable: {text:?}"
+        );
+    }
+}
+
+#[test]
 fn resume_click_maps_through_expanded_detail_height() {
     let first = picker_entry("/tmp/first.jsonl", "First conversation", "1h ago");
     let second = picker_entry("/tmp/second.jsonl", "Second conversation", "2h ago");

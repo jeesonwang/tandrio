@@ -60,6 +60,9 @@ impl TuiView {
                 if self.modal_is_open() {
                     return self.handle_modal_click(mouse.column, mouse.row);
                 }
+                if self.centered_card_open() {
+                    return self.handle_click(mouse.column, mouse.row);
+                }
                 if self.geometry.queue_list_area.height < 3
                     && self.geometry.queue_list_area.contains(pos)
                 {
@@ -218,7 +221,7 @@ impl TuiView {
         let page_step = self.overlay_page_step();
         let ctx = OverlayCtx {
             width: self.width,
-            height: self.height,
+            height: self.overlay_view_height(),
             page_step,
             queued: &self.queued,
             cwd: &self.cwd,
@@ -227,7 +230,7 @@ impl TuiView {
     }
 
     pub(super) fn handle_wheel(&mut self, dir: i32) {
-        if self.modal_is_open() && (self.width < 20 || self.height < 6) {
+        if self.modal_is_open() && (self.width < 20 || self.overlay_view_height() < 6) {
             return;
         }
         if self.permission.as_ref().is_some_and(|s| s.edit_preview) {
@@ -277,7 +280,7 @@ impl TuiView {
             };
             let ctx = OverlayCtx {
                 width: self.width,
-                height: self.height,
+                height: self.overlay_view_height(),
                 page_step,
                 queued: &self.queued,
                 cwd: &self.cwd,

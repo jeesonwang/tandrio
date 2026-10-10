@@ -1,6 +1,45 @@
 use super::*;
 
 #[test]
+fn queue_actions_pause_when_resize_hides_all_messages() {
+    for height in [6, 7, 8] {
+        for action in [
+            KeyCode::Char('d'),
+            KeyCode::Char('e'),
+            KeyCode::Enter,
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+        ] {
+            let mut v = TuiView::headless_for_test(80, 24);
+            seed_two_queued(&mut v);
+            focus_queue(&mut v);
+            v.draw().unwrap();
+            v.test_backend_mut().resize(80, height);
+            v.handle_crossterm(Event::Resize(80, height));
+            v.draw().unwrap();
+            assert_eq!(v.overlays.queue_visible, 0);
+            let selected = v.overlays.queue.as_ref().unwrap().selected;
+            assert!(
+                v.handle_crossterm(key_code(action)).is_none(),
+                "hidden action {action:?} at height {height}"
+            );
+            assert_eq!(v.overlays.queue.as_ref().unwrap().selected, selected);
+            let hints = v.prepare_action_line(80, false, false);
+            assert!(!hints.to_string().contains("delete"));
+            assert!(!hints.to_string().contains("send"));
+            v.test_backend_mut().resize(80, 24);
+            v.handle_crossterm(Event::Resize(80, 24));
+            v.draw().unwrap();
+            assert!(v.overlays.queue_visible > 0);
+            assert!(matches!(
+                v.handle_crossterm(key('d')),
+                Some(InputEvent::QueueRemove(_))
+            ));
+        }
+    }
+}
+
+#[test]
 fn ctrl_enter_while_running_is_steer_submit() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_queue(&PromptQueueView {

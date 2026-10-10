@@ -95,6 +95,7 @@ impl TuiView {
                 let _ = self.terminal.resize(Rect::new(0, 0, w, h));
                 None
             }
+            Event::Paste(_) if self.permission.is_some() => None,
             Event::Paste(text)
                 if self.overlays.resume.is_some()
                     || self.overlays.help.is_some()
@@ -105,7 +106,7 @@ impl TuiView {
                 let page_step = self.overlay_page_step();
                 let ctx = OverlayCtx {
                     width: self.width,
-                    height: self.height,
+                    height: self.overlay_view_height(),
                     page_step,
                     queued: &self.queued,
                     cwd: &self.cwd,
@@ -121,8 +122,7 @@ impl TuiView {
                 None
             }
             Event::Paste(_)
-                if self.permission.is_some()
-                    || self.overlays.delete.is_some()
+                if self.overlays.delete.is_some()
                     || self.overlays.rewind.is_some()
                     || self.overlays.resume.is_some()
                     || self.overlays.copy.is_some()

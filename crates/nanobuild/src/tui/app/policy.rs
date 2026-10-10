@@ -26,15 +26,33 @@ impl TuiView {
     }
 
     pub(super) fn queue_slot_occupied(&self) -> bool {
-        self.modal_card_open() || self.mention_card_open()
+        self.modal_card_open()
     }
 
-    pub(super) fn dropdown_needs_queue_slot(&self) -> bool {
-        if !self.overlays.queue_painted() || self.overlays.queue_focused() || self.modal_card_open()
-        {
-            return false;
-        }
-        self.input.mention_open()
+    pub(super) fn centered_card_open(&self) -> bool {
+        self.permission.is_none()
+            && (self.overlays.model.is_some()
+                || self.overlays.effort.is_some()
+                || self.overlays.copy.is_some()
+                || self.overlays.rename.is_some())
+    }
+
+    pub(super) fn modal_toast_reserved(&self) -> bool {
+        self.permission.is_none()
+            && (self.modal_is_open() || self.centered_card_open())
+            && self.toast.is_some()
+            && self.height > 0
+    }
+
+    pub(super) fn overlay_view_height(&self) -> u16 {
+        self.height
+            .saturating_sub(u16::from(self.modal_toast_reserved()))
+    }
+
+    pub(super) fn queue_actions_visible(&self) -> bool {
+        self.width >= 4
+            && self.height >= 3
+            && (self.geometry.queue_list_area.width == 0 || self.overlays.queue_visible > 0)
     }
 
     pub(super) fn can_show_follow_cue(&self) -> bool {
@@ -58,10 +76,6 @@ impl TuiView {
     }
 
     pub(super) fn sync_queue_card_slot(&mut self) {
-        if self.dropdown_needs_queue_slot() {
-            self.overlays.yield_queue();
-            return;
-        }
         self.restore_queue_if_pending();
     }
 

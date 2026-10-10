@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use super::activity::{scan_activity, ActivityRun, ActivityState, ActivityUnit, InteractionTarget};
@@ -523,28 +524,35 @@ impl ScrollbackCache {
         offset: usize,
         column: usize,
         anchor: TextPoint,
+        visible_lines: Range<usize>,
     ) -> Option<TextPoint> {
+        let start = visible_lines.start;
+        let end = visible_lines.end.min(self.total_lines);
+        if start >= end {
+            return None;
+        }
+        let offset = offset.clamp(start, end - 1);
         if let Some(point) = self.text_point(offset, column, false) {
             return Some(point);
         }
         if offset >= anchor.line {
-            for line in offset.min(self.total_lines)..self.total_lines {
+            for line in offset..end {
                 if let Some(point) = self.text_point(line, column, false) {
                     return Some(point);
                 }
             }
-            for line in (0..offset.min(self.total_lines)).rev() {
+            for line in (start..offset).rev() {
                 if let Some(point) = self.text_point(line, usize::MAX, false) {
                     return Some(point);
                 }
             }
         } else {
-            for line in (0..=offset.min(self.total_lines.saturating_sub(1))).rev() {
+            for line in (start..=offset).rev() {
                 if let Some(point) = self.text_point(line, column, false) {
                     return Some(point);
                 }
             }
-            for line in offset.saturating_add(1)..self.total_lines {
+            for line in offset.saturating_add(1)..end {
                 if let Some(point) = self.text_point(line, 0, false) {
                     return Some(point);
                 }

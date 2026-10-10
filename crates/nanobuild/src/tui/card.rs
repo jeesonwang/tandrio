@@ -195,8 +195,8 @@ pub(crate) struct LayoutRequest {
     pub permission_body_lines: usize,
     pub permission_footer_lines: u16,
     pub slash_rows: usize,
-    /// Reserve command suggestions directly above the input.
-    pub command_menu: bool,
+    /// Reserve input completions directly above the input.
+    pub input_completion: bool,
     /// Rows drawn under the capped list, such as the model name. They do not
     /// consume `MAX_BODY_ROWS`.
     pub card_footer_rows: u16,
@@ -1319,7 +1319,7 @@ pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
         return allocate_stacked_screen(req);
     }
 
-    if req.command_menu && !req.permission {
+    if req.input_completion && !req.permission {
         let mut screen = allocate_stacked_screen(req);
         let height = screen.card.height;
         // The allocator reserves the card before the persistent panels. Move
@@ -1626,7 +1626,7 @@ mod tests {
             permission_body_lines: 0,
             permission_footer_lines: 1,
             slash_rows: 0,
-            command_menu: false,
+            input_completion: false,
             card_footer_rows: 0,
             confirmation: false,
             cue: false,
@@ -2087,7 +2087,7 @@ mod tests {
         ];
         for (w, h) in sizes {
             for permission in [false, true] {
-                for (slash, command_menu) in [(0usize, false), (8, false), (8, true)] {
+                for (slash, input_completion) in [(0usize, false), (8, false), (8, true)] {
                     for confirmation in [false, true] {
                         for cue in [false, true] {
                             for toast in [false, true] {
@@ -2101,8 +2101,8 @@ mod tests {
                                         1
                                     };
                                     r.slash_rows = if permission { 0 } else { slash };
-                                    r.command_menu = command_menu;
-                                    let inline = command_menu && !permission && slash > 0;
+                                    r.input_completion = input_completion;
+                                    let inline = input_completion && !permission && slash > 0;
                                     if inline {
                                         r.todo_list_rows = 3;
                                         r.queue_list_rows = 4;

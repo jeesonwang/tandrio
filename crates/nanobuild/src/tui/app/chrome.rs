@@ -196,6 +196,9 @@ impl TuiView {
     }
 
     fn queue_action_hints(&self) -> ActionHints {
+        if !self.queue_actions_visible() {
+            return ActionHints::new("Resize to review · Esc back", "Esc back");
+        }
         let pane = self.overlays.queue.as_ref().expect("focused queue");
         let selected = self.queued.get(pane.selected).filter(|item| !item.leased);
         let mut full = Vec::new();

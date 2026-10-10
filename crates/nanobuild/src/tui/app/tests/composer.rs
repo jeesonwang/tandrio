@@ -1,4 +1,44 @@
 use super::*;
+
+#[test]
+fn files_completion_stays_next_to_input_with_todos_and_queue() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items: (0..3)
+            .map(|i| tools::TodoItem {
+                id: i.to_string(),
+                content: format!("task-{i}"),
+                status: tools::TodoStatus::Pending,
+            })
+            .collect(),
+        prompt_text: String::new(),
+        generation: 1,
+    });
+    v.set_queue(&PromptQueueView {
+        unconfirmed: Vec::new(),
+        running_prompt_id: Some("running".into()),
+        queued: vec![QueuedPromptView {
+            prompt_id: "queued".into(),
+            text: "queued-follow-up".into(),
+            preview: "queued-follow-up".into(),
+            kind: QueuedKind::Prompt,
+            inject: false,
+            leased: false,
+            image_spans: Vec::new(),
+        }],
+    });
+    v.stub_mention_listing(vec!["src/layout.rs".into()], false);
+    type_chars(&mut v, "@src");
+    v.draw().unwrap();
+    let card = v.geometry.card_layout.as_ref().expect("Files completion");
+    assert_eq!(card.outer.bottom(), v.geometry.input_area.y);
+    assert!(v.geometry.todo_list_area.bottom() <= v.geometry.queue_list_area.y);
+    assert!(v.geometry.queue_list_area.bottom() <= card.outer.y);
+    assert!(buffer_has(&v, "queued-follow-up"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "src/layout.rs"));
+    v.handle_crossterm(key_enter());
+    assert!(v.input.buffer().contains("src/layout.rs"));
+}
 use crate::tui::SCROLLBAR_THUMB;
 
 #[test]

@@ -115,7 +115,12 @@ impl TuiView {
         if exact {
             self.scrollback.text_point(offset, column, true)
         } else {
-            self.scrollback.nearest_text_point(offset, column, anchor?)
+            self.scrollback.nearest_text_point(
+                offset,
+                column,
+                anchor?,
+                self.scroll..self.scroll.saturating_add(area.height as usize),
+            )
         }
     }
 }

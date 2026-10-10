@@ -1,6 +1,152 @@
 use super::*;
 
 #[test]
+fn modal_toasts_have_a_separate_visible_row_without_menu_hits() {
+    for open in [
+        OverlayOpen::Help {
+            session_id: "test".into(),
+        },
+        OverlayOpen::Settings {
+            snapshot: sample_snapshot(),
+        },
+        OverlayOpen::Resume {
+            entries: vec![picker_entry("/tmp/missing.jsonl", "session", "detail")],
+        },
+        OverlayOpen::Skills { items: Vec::new() },
+        OverlayOpen::Mcps {
+            servers: Vec::new(),
+        },
+    ] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: (0..5)
+                .map(|i| tools::TodoItem {
+                    id: i.to_string(),
+                    content: format!("task-{i}"),
+                    status: tools::TodoStatus::Pending,
+                })
+                .collect(),
+            prompt_text: String::new(),
+            generation: 1,
+        });
+        v.overlay(OverlayCommand::Open(open));
+        v.toast(
+            "visible-notification",
+            Duration::from_secs(3),
+            ToastKind::Danger,
+        );
+        v.draw().unwrap();
+        let row = find_row(&v, "visible-notification").expect("toast remains visible");
+        let popup = v.overlays.modal_chrome.popup_area.expect("modal");
+        assert!(
+            row >= popup.bottom(),
+            "toast covers popup\n{}",
+            v.test_backend()
+        );
+        assert!(v
+            .geometry
+            .modal_row_hits
+            .iter()
+            .all(|(_, hit, _)| row < hit.y || row >= hit.bottom()));
+    }
+}
+
+#[test]
+fn operation_cards_are_centered_and_keep_mouse_targets_aligned() {
+    let model = sample_model_overlay();
+    for open in [
+        OverlayOpen::Model {
+            current: model.current,
+            entries: model.entries,
+        },
+        OverlayOpen::Effort {
+            current: "medium".into(),
+            levels: vec!["low".into(), "medium".into(), "high".into()],
+        },
+        OverlayOpen::Copy {
+            items: vec!["first-assistant-text".into(), "last-assistant-text".into()],
+        },
+        OverlayOpen::Rename {
+            initial: "session-title".into(),
+        },
+    ] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: (0..5)
+                .map(|i| tools::TodoItem {
+                    id: i.to_string(),
+                    content: format!("task-{i}"),
+                    status: tools::TodoStatus::Pending,
+                })
+                .collect(),
+            prompt_text: String::new(),
+            generation: 1,
+        });
+        v.overlay(OverlayCommand::Open(open));
+        v.draw().unwrap();
+        let layout = v.geometry.card_layout.as_ref().expect("operation window");
+        assert_eq!(layout.outer.y, (v.height - layout.outer.height) / 2);
+        assert_eq!(layout.outer.x, (v.width - layout.outer.width) / 2);
+        assert!(layout.outer.width < v.width - 4);
+        assert!(layout
+            .row_hits
+            .iter()
+            .all(|(_, hit)| layout.outer.contains(Position::new(hit.x, hit.y))));
+        let selected = layout.row_hits.last().cloned();
+        if let Some((idx, hit)) = selected {
+            v.handle_crossterm(mouse_down(hit.x, hit.y));
+            if let Some(state) = v.overlays.model.as_ref() {
+                assert_eq!(state.selected, idx);
+            }
+            if let Some(state) = v.overlays.effort.as_ref() {
+                assert_eq!(state.selected, idx);
+            }
+            if let Some(state) = v.overlays.copy.as_ref() {
+                assert_eq!(state.selected, idx);
+            }
+        }
+        v.handle_crossterm(key_code(KeyCode::Esc));
+        v.draw().unwrap();
+        assert!(v.geometry.card_layout.is_none());
+    }
+}
+
+#[test]
+fn centered_card_wheel_does_not_scroll_covered_todos() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items: (0..10)
+            .map(|i| tools::TodoItem {
+                id: i.to_string(),
+                content: format!("task-{i}"),
+                status: tools::TodoStatus::Pending,
+            })
+            .collect(),
+        prompt_text: String::new(),
+        generation: 1,
+    });
+    v.overlay(OverlayCommand::Open(OverlayOpen::Copy {
+        items: (0..10).map(|i| format!("assistant-reply-{i}")).collect(),
+    }));
+    v.draw().unwrap();
+    let layout = v.geometry.card_layout.as_ref().unwrap();
+    let overlap = layout.body.intersection(v.geometry.todo_list_area);
+    assert!(overlap.height > 0);
+    let todo_scroll = v.todo_scroll;
+    let selected = v.overlays.copy.as_ref().unwrap().selected;
+    v.handle_crossterm(mouse_scroll(
+        MouseEventKind::ScrollDown,
+        overlap.x,
+        overlap.y,
+    ));
+    assert_eq!(
+        v.todo_scroll, todo_scroll,
+        "wheel must act on the foreground card"
+    );
+    assert_eq!(v.overlays.copy.as_ref().unwrap().selected, selected + 1);
+}
+
+#[test]
 fn bash_bare_arguments_use_secondary_text_in_command_rows() {
     let command = "echo hello --label world 123 ./tmp && printf '%s' \"$HOME\"";
     for theme in [ThemePreference::Oscura, ThemePreference::Terminal] {
