@@ -461,7 +461,10 @@ struct LiveGuard {
 }
 
 impl LiveGuard {
-    fn arm(shared: &Shared) -> Self {
+    /// Increment before the task is spawned. A shutdown that already observed
+    /// `live == 0` must not miss an attempt that starts creating an actor afterwards.
+    fn acquire(shared: &Shared) -> Self {
+        shared.live.fetch_add(1, Ordering::SeqCst);
         Self {
             live: Arc::clone(&shared.live),
             zero: Arc::clone(&shared.live_zero),
@@ -677,12 +680,15 @@ impl SubagentManager {
         let call = CancellationToken::new();
         let abort = CallAbort(call.clone());
         let (tx, rx) = oneshot::channel();
-        self.shared.live.fetch_add(1, Ordering::SeqCst);
+        let live = LiveGuard::acquire(&self.shared);
+        if self.shared.lifetime.is_cancelled() || !admission_is_open(&self.shared) {
+            return Err(SubagentError::ShuttingDown);
+        }
         let shared = Arc::clone(&self.shared);
         let caller = cancel.clone();
         let call_for_task = call.clone();
         tokio::spawn(async move {
-            let _live = LiveGuard::arm(&shared);
+            let _live = live;
             let result = run_spawn(shared, caller, call_for_task, message).await;
             let _ = tx.send(result);
         });
@@ -913,14 +919,17 @@ impl SubagentManager {
         let call = CancellationToken::new();
         let abort = CallAbort(call.clone());
         let (tx, rx) = oneshot::channel();
-        self.shared.live.fetch_add(1, Ordering::SeqCst);
+        let live = LiveGuard::acquire(&self.shared);
+        if self.shared.lifetime.is_cancelled() || !admission_is_open(&self.shared) {
+            return Err(SubagentError::ShuttingDown);
+        }
         let shared = Arc::clone(&self.shared);
         let caller = cancel.clone();
         let call_for_task = call.clone();
         let id = id.to_string();
         tokio::spawn(async move {
             let _guard = guard;
-            let _live = LiveGuard::arm(&shared);
+            let _live = live;
             let result = run_reload(shared, caller, call_for_task, id, message, delivery).await;
             let _ = tx.send(result);
         });
