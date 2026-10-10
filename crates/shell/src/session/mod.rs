@@ -99,7 +99,7 @@ pub struct SubagentTaintTestHold {
     pub release: Arc<Notify>,
 }
 
-/// Blocks the child accept `Ok(())` until `release`. `reached` fires while the oneshot is empty.
+/// Blocks the child accept receipt until `release`. `reached` fires while the oneshot is empty.
 #[derive(Clone)]
 pub struct SubagentAcceptSendHold {
     pub reached: Arc<Notify>,

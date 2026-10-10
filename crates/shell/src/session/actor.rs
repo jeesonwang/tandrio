@@ -1259,7 +1259,7 @@ impl SessionActor {
     }
 
     fn finish_cancelled_subagent_submit(
-        accept: oneshot::Sender<Result<(), String>>,
+        accept: oneshot::Sender<Result<String, String>>,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) {
         let _ = accept.send(Err("cancelled".into()));
@@ -1314,7 +1314,11 @@ impl SessionActor {
         }
     }
 
-    async fn deliver_subagent_accept(&self, accept: oneshot::Sender<Result<(), String>>) -> bool {
+    async fn deliver_subagent_accept(
+        &self,
+        accept: oneshot::Sender<Result<String, String>>,
+        accepted_id: String,
+    ) -> bool {
         let hold = self
             .accept_send_hold
             .lock()
@@ -1325,11 +1329,11 @@ impl SessionActor {
             tokio::pin!(released);
             hold.reached.notify_one();
             released.await;
-            let sent = accept.send(Ok(())).is_ok();
+            let sent = accept.send(Ok(accepted_id)).is_ok();
             hold.sent.notify_one();
             sent
         } else {
-            accept.send(Ok(())).is_ok()
+            accept.send(Ok(accepted_id)).is_ok()
         };
         if sent {
             self.notify_subagent_accept_for_test();
@@ -1343,7 +1347,7 @@ impl SessionActor {
         text: String,
         image_spans: Vec<ImageSpan>,
         route: FollowUpRoute,
-        accept: oneshot::Sender<Result<(), String>>,
+        accept: oneshot::Sender<Result<String, String>>,
         respond_to: oneshot::Sender<TurnOutcome>,
         start_if_idle: bool,
     ) {
@@ -1389,8 +1393,8 @@ impl SessionActor {
             .hub
             .last_accepted
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(accepted_id);
-        if !self.deliver_subagent_accept(accept).await {
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(accepted_id.clone());
+        if !self.deliver_subagent_accept(accept, accepted_id).await {
             let _ = respond_to.send(TurnOutcome::Cancelled);
             return;
         }

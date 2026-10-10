@@ -1467,6 +1467,237 @@ async fn wait_status(manager: &SubagentManager, id: &str, want: SubagentStatus) 
     .unwrap_or_else(|_| panic!("status {want:?} for {id}"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_busy_accept_is_not_evicted() {
+    let scripts = vec![
+        vec![completed("oldest"), completed("follow-up")],
+        vec![completed("b")],
+        vec![completed("c")],
+        vec![completed("d")],
+        vec![completed("fifth")],
+    ];
+    let fixture = ParentFixture::boot_with_scripts(1, scripts).await;
+    fixture.open_checkpoint().await;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *fixture.next_shutdown_hold.lock().expect("hold") = Some(ShutdownTestHold {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        fail_with: None,
+    });
+    let manager = fixture.manager();
+    let oldest = spawn_ok(&manager, "oldest").await;
+    wait_status(&manager, &oldest, SubagentStatus::Completed).await;
+    *fixture.next_shutdown_hold.lock().expect("hold") = None;
+    let mut peers = Vec::new();
+    for index in 0..3 {
+        let id = spawn_ok(&manager, &format!("peer-{index}")).await;
+        wait_status(&manager, &id, SubagentStatus::Completed).await;
+        peers.push(id);
+    }
+    let reached = Arc::new(Notify::new());
+    let accept_release = Arc::new(Notify::new());
+    let sent = Arc::new(Notify::new());
+    manager.set_resident_accept_send_hold(
+        &oldest,
+        Some(shell::SubagentAcceptSendHold {
+            reached: Arc::clone(&reached),
+            release: Arc::clone(&accept_release),
+            sent: Arc::clone(&sent),
+        }),
+    );
+    let send_manager = manager.clone();
+    let send_id = oldest.clone();
+    let send_task = tokio::spawn(async move {
+        send_manager
+            .send_message(
+                &send_id,
+                "keep-this".into(),
+                SubagentDelivery::Queue,
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), reached.notified())
+        .await
+        .expect("accept held");
+    let spawn_manager = manager.clone();
+    let fifth = tokio::spawn(async move {
+        spawn_manager
+            .spawn("fifth".into(), &CancellationToken::new())
+            .await
+    });
+    let mut shutdown_started = std::pin::pin!(started.notified());
+    tokio::select! {
+        _ = &mut shutdown_started => panic!("busy agent was shut down while its accept was in flight"),
+        _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+    }
+    accept_release.notify_waiters();
+    let submission = timeout(Duration::from_secs(3), send_task)
+        .await
+        .expect("send join")
+        .expect("task")
+        .expect("accepted");
+    assert!(!submission.is_empty());
+    let created = timeout(Duration::from_secs(3), fifth)
+        .await
+        .expect("fifth")
+        .expect("join")
+        .expect("evicted an idle sibling");
+    assert_ne!(created.agent_id, oldest);
+    let oldest_snap = manager.lookup(&oldest).expect("oldest");
+    assert!(oldest_snap.resident);
+    assert_eq!(
+        peers
+            .iter()
+            .filter(|id| !manager.lookup(id).expect("peer").resident)
+            .count(),
+        1
+    );
+    let path = oldest_snap.session_path.expect("path");
+    wait_until(|| {
+        std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .contains("keep-this")
+    })
+    .await;
+    assert!(!fixture.observed.lock().expect("obs")[0].probe.exited());
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_cancelled_unload_returns_without_waiting() {
+    let fixture = ParentFixture::boot_with_scripts(1, many_completed(5)).await;
+    fixture.open_checkpoint().await;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *fixture.next_shutdown_hold.lock().expect("hold") = Some(ShutdownTestHold {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        fail_with: None,
+    });
+    let manager = fixture.manager();
+    let oldest = spawn_ok(&manager, "oldest").await;
+    wait_status(&manager, &oldest, SubagentStatus::Completed).await;
+    *fixture.next_shutdown_hold.lock().expect("hold") = None;
+    for index in 0..3 {
+        let id = spawn_ok(&manager, &format!("peer-{index}")).await;
+        wait_status(&manager, &id, SubagentStatus::Completed).await;
+    }
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let worker = manager.clone();
+    let task = tokio::spawn(async move { worker.spawn("fifth".into(), &task_cancel).await });
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("unload shutdown started");
+    let began = Instant::now();
+    cancel.cancel();
+    let error = timeout(Duration::from_secs(2), task)
+        .await
+        .expect("caller returned before the hung shutdown")
+        .expect("join");
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "caller waited for the hung unload"
+    );
+    assert_eq!(error, Err(SubagentError::Cancelled));
+    assert!(manager.lookup(&oldest).expect("tracked").resident);
+    release.notify_waiters();
+    wait_until(|| {
+        manager
+            .lookup(&oldest)
+            .ok()
+            .is_some_and(|snap| !snap.resident)
+    })
+    .await;
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_disk_only_reloadable_record_accepts_send() {
+    let fixture = ParentFixture::boot_with(1, vec![completed("from-disk")]).await;
+    fixture.open_checkpoint().await;
+    let spec = fixture
+        .handle
+        .snapshot_for_subagent()
+        .await
+        .expect("snapshot")
+        .reload_spec;
+    let parent_id = fixture.handle.session_id();
+    let source = fixture.handle.cwd().join("provider.toml");
+    std::fs::write(&source, b"provider").unwrap();
+    let resolver = Arc::new(FlipResolver {
+        template: fixture
+            .handle
+            .snapshot_for_subagent()
+            .await
+            .expect("template"),
+        calls: Arc::new(AtomicUsize::new(0)),
+        fail: Arc::new(AtomicBool::new(false)),
+        revision: "rev-saved".into(),
+        allow_env: Arc::new(AtomicBool::new(true)),
+    });
+    let (_child_id, child_path) = chat::create_session_file(&fixture.store_dir).expect("jsonl");
+    let target_id = "a2000000000000000000000000000001";
+    let target = sample_record(
+        &parent_id,
+        target_id,
+        spec_with(&spec, &source, "rev-saved", "saved-model", vec![]),
+        SubagentStatus::Completed,
+        true,
+        Some(child_path.to_string_lossy().into_owned()),
+        "2020-01-01T00:00:00.000Z",
+    );
+    write_meta(&fixture.store_dir, &target);
+    for index in 1..=64 {
+        let mut filler = target.clone();
+        filler.snapshot.agent_id = format!("{index:032x}");
+        filler.reloadable = false;
+        filler.snapshot.reloadable = false;
+        filler.resident = false;
+        filler.snapshot.resident = false;
+        filler.updated_at = format!("2024-06-01T00:00:{index:02}.000Z");
+        filler.created_at = filler.updated_at.clone();
+        write_meta(&fixture.store_dir, &filler);
+    }
+    let boot = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref())
+        .await
+        .expect("boot");
+    let manager = SubagentManager::new(
+        SubagentParent::from_session(
+            &fixture.handle,
+            resolver.clone() as Arc<dyn ChildConfigResolver>,
+        )
+        .unwrap(),
+        fixture.factory.clone(),
+        boot,
+    );
+    assert!(manager
+        .list()
+        .await
+        .expect("list")
+        .agents
+        .iter()
+        .all(|row| row.agent_id != target_id));
+    let disk = manager.lookup(target_id).expect("disk record");
+    assert!(!disk.resident);
+    assert!(disk.reloadable);
+    let submission = manager
+        .send_message(
+            target_id,
+            "from disk".into(),
+            SubagentDelivery::Steer,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("reload from disk");
+    assert!(!submission.is_empty());
+    let loaded = manager.lookup(target_id).expect("resident");
+    assert!(loaded.resident);
+    fixture.release_turn.notify_waiters();
+}
+
 fn jsonl_count(dir: &Path) -> usize {
     std::fs::read_dir(dir)
         .unwrap()

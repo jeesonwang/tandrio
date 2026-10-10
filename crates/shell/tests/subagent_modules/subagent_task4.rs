@@ -1567,3 +1567,333 @@ async fn subagent_notice_survives_compact_race() {
         .any(|notice| notice.notice_seq == kept.notice_seq));
     let _ = PathBuf::new();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_followup_accept_lets_spawn_commit() {
+    let fixture = ParentFixture::boot_with_scripts(
+        2,
+        vec![
+            vec![completed("first"), completed("follow")],
+            vec![completed("second")],
+        ],
+    )
+    .await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("first".into(), &CancellationToken::new())
+        .await
+        .expect("first");
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    fixture.finish_turn().await;
+    fixture.open_checkpoint().await;
+    let pause = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    manager.set_spawn_test_gate(Some(pause.clone()));
+    let manager_b = manager.clone();
+    let task_b = tokio::spawn(async move {
+        manager_b
+            .spawn("second".into(), &CancellationToken::new())
+            .await
+    });
+    timeout(Duration::from_secs(3), pause.entered.notified())
+        .await
+        .expect("spawn b parked");
+    let (hold, reached, release, sent) = accept_hold();
+    manager.set_resident_accept_send_hold(&spawned.agent_id, Some(hold));
+    let task_manager = manager.clone();
+    let agent_id = spawned.agent_id.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .send_message(
+                &agent_id,
+                "accepted-follow-up".into(),
+                SubagentDelivery::Steer,
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), reached.notified())
+        .await
+        .expect("follow-up held");
+    release.notify_waiters();
+    timeout(Duration::from_secs(3), sent.notified())
+        .await
+        .expect("follow-up accepted");
+    let follow = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("follow-up join")
+        .expect("task")
+        .expect("accepted");
+    assert!(!follow.is_empty());
+    pause.release.notify_waiters();
+    let second = timeout(Duration::from_secs(3), task_b)
+        .await
+        .expect("spawn b")
+        .expect("join")
+        .expect("accepted follow-up must not cancel the parked spawn");
+    assert_ne!(second.agent_id, spawned.agent_id);
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_overlapping_queue_submits_return_distinct_ids() {
+    let fixture = ParentFixture::boot_with_scripts(
+        1,
+        vec![vec![
+            completed("init"),
+            completed("left-answer"),
+            completed("right-answer"),
+        ]],
+    )
+    .await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("initial".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let (hold, reached, release, sent) = accept_hold();
+    manager.set_resident_accept_send_hold(&spawned.agent_id, Some(hold));
+    let left_manager = manager.clone();
+    let right_manager = manager.clone();
+    let left_id = spawned.agent_id.clone();
+    let right_id = spawned.agent_id.clone();
+    let left = tokio::spawn(async move {
+        left_manager
+            .send_message(
+                &left_id,
+                "left-body".into(),
+                SubagentDelivery::Queue,
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    let right = tokio::spawn(async move {
+        right_manager
+            .send_message(
+                &right_id,
+                "right-body".into(),
+                SubagentDelivery::Queue,
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), reached.notified())
+        .await
+        .expect("first accept held");
+    release.notify_waiters();
+    timeout(Duration::from_secs(3), sent.notified())
+        .await
+        .expect("first accept sent");
+    timeout(Duration::from_secs(3), reached.notified())
+        .await
+        .expect("second accept held");
+    release.notify_waiters();
+    let left_id = timeout(Duration::from_secs(3), left)
+        .await
+        .expect("left join")
+        .expect("task")
+        .expect("left");
+    let right_id = timeout(Duration::from_secs(3), right)
+        .await
+        .expect("right join")
+        .expect("task")
+        .expect("right");
+    assert_ne!(left_id, right_id);
+    let notices = timeout(Duration::from_secs(3), async {
+        loop {
+            let notices = parent_notices(&fixture.handle.items().await.unwrap_or_default());
+            let has_left = notices.iter().any(|notice| notice.submission_id == left_id);
+            let has_right = notices
+                .iter()
+                .any(|notice| notice.submission_id == right_id);
+            if has_left && has_right {
+                return notices;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both queued prompt ids");
+    let text = child_text(&fixture);
+    assert!(text.contains("left-body"), "{text}");
+    assert!(text.contains("right-body"), "{text}");
+    let _ = notices;
+    assert!(manager.lookup(&spawned.agent_id).expect("one").resident);
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_concurrent_reload_starts_one_actor() {
+    let fixture = ParentFixture::boot_with_scripts(
+        1,
+        vec![
+            vec![completed("first")],
+            vec![completed("reloaded"), completed("follow")],
+        ],
+    )
+    .await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("initial".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    manager.close_all().await.expect("unload");
+    assert!(!manager.lookup(&spawned.agent_id).expect("disk").resident);
+    let pause = SpawnTestGate::new(SpawnPause::AfterActorCreated);
+    manager.set_spawn_test_gate(Some(pause.clone()));
+    let left_manager = manager.clone();
+    let right_manager = manager.clone();
+    let left_id = spawned.agent_id.clone();
+    let right_id = spawned.agent_id.clone();
+    let left = tokio::spawn(async move {
+        left_manager
+            .send_message(
+                &left_id,
+                "reload-left".into(),
+                SubagentDelivery::Queue,
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    let right = tokio::spawn(async move {
+        right_manager
+            .send_message(
+                &right_id,
+                "reload-right".into(),
+                SubagentDelivery::Queue,
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), pause.entered.notified())
+        .await
+        .expect("reload parked");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        pause
+            .entered_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(fixture.observed.lock().expect("observed").len(), 2);
+    pause.release.notify_waiters();
+    let left_submission = timeout(Duration::from_secs(3), left)
+        .await
+        .expect("left join")
+        .expect("task")
+        .expect("left reload");
+    let right_submission = timeout(Duration::from_secs(3), right)
+        .await
+        .expect("right join")
+        .expect("task")
+        .expect("right submit");
+    assert_ne!(left_submission, right_submission);
+    assert_eq!(fixture.observed.lock().expect("observed").len(), 2);
+    let snap = manager.lookup(&spawned.agent_id).expect("resident");
+    assert!(snap.resident);
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_aborted_reload_shuts_the_child_down() {
+    let fixture = ParentFixture::boot_with_scripts(1, vec![vec![completed("first")]]).await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("initial".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    manager.close_all().await.expect("unload");
+    let pause = SpawnTestGate::new(SpawnPause::AfterActorCreated);
+    manager.set_spawn_test_gate(Some(pause.clone()));
+    let task_manager = manager.clone();
+    let agent_id = spawned.agent_id.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .send_message(
+                &agent_id,
+                "reload-me".into(),
+                SubagentDelivery::Queue,
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), pause.entered.notified())
+        .await
+        .expect("reload parked");
+    let probe = fixture.observed.lock().expect("observed")[1].probe.clone();
+    assert!(!probe.exited());
+    task.abort();
+    let _ = task.await;
+    pause.release.notify_waiters();
+    wait_until(|| probe.exited()).await;
+    wait_until(|| manager.live_supervisors() == 0).await;
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_shutdown_waits_for_paused_reload_cleanup() {
+    let fixture = ParentFixture::boot_with_scripts(1, vec![vec![completed("first")]]).await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("initial".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    manager.close_all().await.expect("unload");
+    let pause = SpawnTestGate::new(SpawnPause::AfterActorCreated);
+    manager.set_spawn_test_gate(Some(pause.clone()));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *fixture.next_shutdown_hold.lock().expect("hold") = Some(shell::session::ShutdownTestHold {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        fail_with: None,
+    });
+    let task_manager = manager.clone();
+    let agent_id = spawned.agent_id.clone();
+    let _reload = tokio::spawn(async move {
+        task_manager
+            .send_message(
+                &agent_id,
+                "reload-me".into(),
+                SubagentDelivery::Queue,
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), pause.entered.notified())
+        .await
+        .expect("reload parked");
+    let probe = fixture.observed.lock().expect("observed")[1].probe.clone();
+    assert!(!probe.exited());
+    let shutdown_manager = manager.clone();
+    let mut shutdown_task = tokio::spawn(async move { shutdown_manager.shutdown().await });
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("child shutdown held");
+    tokio::select! {
+        biased;
+        result = &mut shutdown_task => panic!("shutdown returned while the actor was still up: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+    }
+    assert!(
+        !probe.exited(),
+        "actor exited before shutdown finished cleanup"
+    );
+    release.notify_waiters();
+    timeout(Duration::from_secs(3), shutdown_task)
+        .await
+        .expect("shutdown")
+        .expect("join")
+        .expect("cleanup finished");
+    wait_until(|| probe.exited()).await;
+    assert_eq!(manager.live_supervisors(), 0);
+    fixture.release_turn.notify_waiters();
+}

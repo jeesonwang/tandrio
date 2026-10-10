@@ -905,7 +905,7 @@ impl ChildConfigResolver for GateResolver {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subagent_prompt_matches_runtime_tools() {
-    let public_prompt = include_str!("../../agent/templates/prompt.md");
+    let public_prompt = include_str!("../../../agent/templates/prompt.md");
     assert!(!public_prompt.contains("spawn_subagent"));
 
     let enabled = capture_root_prompt(true, true).await;

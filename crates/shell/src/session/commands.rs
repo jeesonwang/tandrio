@@ -285,7 +285,7 @@ pub enum SessionCommand {
         text: String,
         image_spans: Vec<ImageSpan>,
         route: FollowUpRoute,
-        accept: oneshot::Sender<Result<(), String>>,
+        accept: oneshot::Sender<Result<String, String>>,
         respond_to: oneshot::Sender<TurnOutcome>,
     },
     /// Persists one parent notice. The same `(agent_id, submission_id)` returns the

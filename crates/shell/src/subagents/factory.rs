@@ -188,15 +188,6 @@ impl ChildSessionFactory {
         chat::ensure_private_session_dir(&self.sessions_dir)?;
         let (_id, path) = chat::create_session_file(&self.sessions_dir)?;
         let handle = self.start(config, path, false, agent_id).await?;
-        if let Some(hook) = self
-            .hooks
-            .on_created
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        {
-            hook(&handle);
-        }
         {
             *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
         }
@@ -304,7 +295,7 @@ impl ChildSessionFactory {
             )) as Arc<dyn PermissionHandle>,
             None => Arc::clone(&self.permission),
         };
-        finish_child_session(
+        let handle = finish_child_session(
             config,
             session_path,
             sampler,
@@ -312,6 +303,16 @@ impl ChildSessionFactory {
             self.file_op_lock.clone(),
             reload,
         )
-        .await
+        .await?;
+        if let Some(hook) = self
+            .hooks
+            .on_created
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            hook(&handle);
+        }
+        Ok(handle)
     }
 }

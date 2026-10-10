@@ -447,7 +447,7 @@ async fn submit_during_rewind_stays_queued() {
         .await
         .expect("rewind accept")
         .expect("actor");
-    assert_eq!(receipt, Ok(()));
+    assert_eq!(receipt, Ok(prompt_id.clone()));
     assert!(
         stays_queued(&mut ev, &prompt_id).await,
         "rewind must enqueue the submit and must not start it"
@@ -528,7 +528,7 @@ async fn submit_during_compact_stays_queued() {
         .await
         .expect("compact accept")
         .expect("actor");
-    assert_eq!(receipt, Ok(()));
+    assert_eq!(receipt, Ok(prompt_id.clone()));
     assert!(
         stays_queued(&mut ev, &prompt_id).await,
         "compact must enqueue the submit and must not start it"

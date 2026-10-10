@@ -68,7 +68,7 @@ impl ActorExitProbe {
 
 pub struct SubmittedPrompt {
     pub prompt_id: String,
-    pub accepted: oneshot::Receiver<Result<(), String>>,
+    pub accepted: oneshot::Receiver<Result<String, String>>,
     pub completion: oneshot::Receiver<TurnOutcome>,
 }
 
@@ -260,10 +260,6 @@ impl SessionHandle {
 
     pub(crate) fn parent_input(&self) -> Arc<ParentInputWatch> {
         Arc::clone(&self.hub.parent_input)
-    }
-
-    pub(crate) fn last_accepted_slot(&self) -> Arc<Mutex<Option<String>>> {
-        Arc::clone(&self.hub.last_accepted)
     }
 
     pub fn set_notice_publish_hold(&self, hold: Option<NoticePublishHold>) {
