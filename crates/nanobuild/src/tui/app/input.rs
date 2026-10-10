@@ -155,6 +155,7 @@ impl TuiView {
             || queue_was_focused
         {
             self.cancel_esc_arm();
+            self.sync_agents_row_count();
             let replace_pending = self.replace_pending;
             let page_step = if queue_was_focused {
                 self.overlays.queue_page_step()

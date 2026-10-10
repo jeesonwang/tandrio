@@ -390,7 +390,7 @@ fn dummy_handle() -> SessionHandle {
     )
 }
 
-fn test_runtime() -> SessionRuntime {
+pub(crate) fn test_runtime() -> SessionRuntime {
     let (permission, _asks) = InteractivePermission::pair();
     SessionRuntime {
         handle: dummy_handle(),

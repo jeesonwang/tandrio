@@ -160,7 +160,10 @@ impl OverlayHost {
                 OverlayAck::Hosted
             }
             OverlayOpen::Agents => {
-                self.agents = Some(AgentsState { selected: 0 });
+                self.agents = Some(AgentsState {
+                    selected: 0,
+                    rows: 0,
+                });
                 OverlayAck::Hosted
             }
             OverlayOpen::Model { current, entries } => {
@@ -527,10 +530,12 @@ impl OverlayHost {
             return event;
         }
         if self.agents.is_some() {
-            if !overlay_blocks_modified_char(&key) && matches!(key.code, KeyCode::Esc) {
+            let blocked = overlay_blocks_modified_char(&key);
+            let event = subagents::handle_key(self.agents.as_mut().unwrap(), key, ctx);
+            if !blocked && matches!(key.code, KeyCode::Esc) {
                 self.agents = None;
             }
-            return None;
+            return event;
         }
         if self.status.is_some() {
             let blocked = overlay_blocks_modified_char(&key);
@@ -644,6 +649,8 @@ impl OverlayHost {
             copy::move_selection(state, delta);
         } else if let Some(state) = self.status.as_mut() {
             status::move_selection(state, delta);
+        } else if let Some(state) = self.agents.as_mut() {
+            subagents::move_selection(state, delta);
         } else if let Some(state) = self.model.as_mut() {
             model::move_selection(state, delta);
         } else if let Some(state) = self.effort.as_mut() {

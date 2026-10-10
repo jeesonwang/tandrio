@@ -38,6 +38,15 @@ fn notice_status_label(status: &SubagentNoticeStatus) -> String {
     .to_string()
 }
 
+fn notice_reload_label(rows: &[tools::SubagentSnapshot], agent_id: &str) -> Option<Option<String>> {
+    let row = rows.iter().find(|row| row.agent_id == agent_id)?;
+    Some(
+        row.reload_failure
+            .as_deref()
+            .map(crate::tui::overlays::subagents::reload_reason_label),
+    )
+}
+
 fn subagent_notice_entry(
     id: EntryId,
     notice: &SubagentNoticeItem,
@@ -575,24 +584,32 @@ impl TranscriptModel {
             let ConversationItem::SubagentNotice(notice) = item else {
                 continue;
             };
-            let seen = self.entries.iter().any(|entry| match entry {
-                TranscriptEntry::SubagentNotice { notice_seq, .. } => {
-                    *notice_seq == notice.notice_seq
+            let mut found = false;
+            for entry in &mut self.entries {
+                let TranscriptEntry::SubagentNotice {
+                    notice_seq,
+                    reload_reason,
+                    ..
+                } = entry
+                else {
+                    continue;
+                };
+                if *notice_seq != notice.notice_seq {
+                    continue;
                 }
-                _ => false,
-            });
-            if seen {
+                found = true;
+                if let Some(next) = notice_reload_label(rows, &notice.agent_id) {
+                    if *reload_reason != next {
+                        *reload_reason = next;
+                        changed = true;
+                    }
+                }
+                break;
+            }
+            if found {
                 continue;
             }
-            let reload_reason = rows.iter().find_map(|row| {
-                if row.agent_id == notice.agent_id {
-                    row.reload_failure
-                        .as_deref()
-                        .map(crate::tui::overlays::subagents::reload_reason_label)
-                } else {
-                    None
-                }
-            });
+            let reload_reason = notice_reload_label(rows, &notice.agent_id).flatten();
             let id = self.alloc_id();
             self.entries
                 .push(subagent_notice_entry(id, notice, reload_reason));
@@ -603,7 +620,39 @@ impl TranscriptModel {
         }
     }
 
+    pub fn refresh_subagent_notice_reasons(&mut self, rows: &[tools::SubagentSnapshot]) {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            let TranscriptEntry::SubagentNotice {
+                agent_id,
+                reload_reason,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let Some(next) = notice_reload_label(rows, agent_id) else {
+                continue;
+            };
+            if *reload_reason != next {
+                *reload_reason = next;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_revision();
+        }
+    }
+
     pub fn replace_items(&mut self, items: &[ConversationItem]) {
+        self.replace_items_with_subagents(items, &[]);
+    }
+
+    pub fn replace_items_with_subagents(
+        &mut self,
+        items: &[ConversationItem],
+        rows: &[tools::SubagentSnapshot],
+    ) {
         self.pending_permission = None;
         self.turn_started = None;
         self.thought_started = None;
@@ -627,7 +676,11 @@ impl TranscriptModel {
                 | ConversationItem::SessionMeta(_)
                 | ConversationItem::Route(_) => {}
                 ConversationItem::SubagentNotice(notice) => {
-                    entries.push(subagent_notice_entry(self.alloc_id(), notice, None));
+                    entries.push(subagent_notice_entry(
+                        self.alloc_id(),
+                        notice,
+                        notice_reload_label(rows, &notice.agent_id).flatten(),
+                    ));
                 }
                 ConversationItem::User(user) if item.is_environment_context() => {}
                 ConversationItem::User(user) => {

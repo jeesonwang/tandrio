@@ -167,20 +167,20 @@ impl InteractivePermission {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub enum PermissionSlot {
     Shown,
     Queued,
 }
 
 #[derive(Debug, Default)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub struct PermissionQueue {
     active: Option<PermissionAsk>,
     queued: VecDeque<PermissionAsk>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 impl PermissionQueue {
     pub fn push(&mut self, ask: PermissionAsk) -> PermissionSlot {
         if self.active.is_none() {
@@ -262,7 +262,7 @@ impl PermissionQueue {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 fn permission_agent_id(ask: &PermissionAsk) -> Option<&str> {
     ask.preview
         .as_ref()

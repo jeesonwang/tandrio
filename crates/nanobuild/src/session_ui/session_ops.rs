@@ -740,7 +740,11 @@ pub(crate) fn settle_idle_permissions(rt: &mut SessionRuntime, view: &mut dyn Se
     }
 }
 
-pub(crate) fn drop_agent_permission_asks(rt: &mut SessionRuntime, agent_id: &str) -> bool {
+pub(crate) fn drop_agent_permission_asks(
+    rt: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+    agent_id: &str,
+) -> bool {
     let matches_active = match rt.active_ask.as_ref() {
         Some(ask) => permission_source(ask) == Some(agent_id),
         None => false,
@@ -761,6 +765,9 @@ pub(crate) fn drop_agent_permission_asks(rt: &mut SessionRuntime, agent_id: &str
         }
     }
     rt.queued_asks = kept;
+    if dropped_active {
+        promote_permission_ask(rt, view);
+    }
     dropped_active
 }
 

@@ -349,10 +349,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         }
                         if permission_should_drop(snapshot.status, snapshot.resident) {
                             let dropped =
-                                drop_agent_permission_asks(&mut rt, &snapshot.agent_id);
-                            if dropped {
-                                settle_idle_permissions(&mut rt, view);
-                            } else if rt.active_ask.is_none() {
+                                drop_agent_permission_asks(&mut rt, view, &snapshot.agent_id);
+                            if !dropped && rt.active_ask.is_none() {
                                 settle_idle_permissions(&mut rt, view);
                             }
                         }

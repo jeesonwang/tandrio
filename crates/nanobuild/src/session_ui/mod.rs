@@ -76,10 +76,11 @@ pub(crate) use session_ops::subagent_failure_target;
 #[allow(unused_imports)]
 pub(crate) use session_ops::{
     advance_cancelling_to_creating, apply_replaced_session_to_view, apply_restore_rows,
-    bind_view_session_images, confirm_delete, host_session_factory, install_prepared_session,
-    reject_compact_message, session_busy, show_queued_permission, start_session_replace,
-    PreparedSession, ReplaceBusy, SessionCreateFuture, SessionFactory, SessionReplacePhase,
-    SessionReplaceRequest, UninstalledHandleGuard,
+    bind_view_session_images, confirm_delete, drop_agent_permission_asks, host_session_factory,
+    install_prepared_session, queue_permission_ask, reject_compact_message, session_busy,
+    settle_idle_permissions, show_queued_permission, start_session_replace, PreparedSession,
+    ReplaceBusy, SessionCreateFuture, SessionFactory, SessionReplacePhase, SessionReplaceRequest,
+    UninstalledHandleGuard,
 };
 pub use session_ops::{handle_clear, handle_exit};
 

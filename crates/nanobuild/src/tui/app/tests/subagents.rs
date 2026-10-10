@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::input::{parse_input, ParsedInput, SlashCommand};
-use crate::permission_ui::{PermissionAsk, PermissionQueue, PermissionSlot};
+use crate::permission_ui::PermissionAsk;
 use crate::session_ui::{
-    apply_replaced_session_to_view, confirm_delete, install_prepared_session,
-    show_queued_permission,
+    apply_replaced_session_to_view, confirm_delete, drop_agent_permission_asks,
+    install_prepared_session, queue_permission_ask, settle_idle_permissions,
 };
 use crate::tui::overlays::subagents::render_lines;
 use crate::ui::{OverlayCommand, OverlayOpen, PromptQueueView};
@@ -313,16 +313,15 @@ fn subagent_view_narrow_width_truncates_long_id_and_summary() {
 
 #[test]
 fn subagent_view_permission_queue_keeps_both_and_survives_parent_turn() {
-    let mut queue = PermissionQueue::default();
-    let (first, mut first_rx) = child_ask("bash", "aa11");
-    let (second, mut second_rx) = child_ask("read_file", "bb22");
-    assert!(matches!(queue.push(first), PermissionSlot::Shown));
-    assert!(matches!(queue.push(second), PermissionSlot::Queued));
-    assert_eq!(queue.active().expect("active").name, "bash");
-
+    let mut rt = crate::session_ui_tests::test_runtime();
     let mut v = TuiView::headless_for_test(80, 24);
     assert!(turn_idle(&v));
-    show_queued_permission(&mut v, queue.active());
+    let (first, mut first_rx) = child_ask("bash", "aa11");
+    let (second, mut second_rx) = child_ask("read_file", "bb22");
+    queue_permission_ask(&mut rt, &mut v, first);
+    queue_permission_ask(&mut rt, &mut v, second);
+    assert_eq!(rt.active_ask.as_ref().expect("active").name, "bash");
+    assert_eq!(rt.queued_asks.len(), 1);
     assert_eq!(v.permission.as_ref().expect("card").tool_name, "bash");
     assert_eq!(
         v.permission
@@ -344,37 +343,59 @@ fn subagent_view_permission_queue_keeps_both_and_survives_parent_turn() {
     );
     assert!(turn_idle(&v));
 
-    assert!(queue.resolve_active(PermissionDecision::Cancelled));
+    assert!(drop_agent_permission_asks(&mut rt, &mut v, "aa11"));
     assert_eq!(
         first_rx.try_recv().expect("first decision"),
         PermissionDecision::Cancelled
     );
-    assert_eq!(queue.active().expect("second").name, "read_file");
-    show_queued_permission(&mut v, queue.active());
-    assert_eq!(v.permission.as_ref().expect("next").tool_name, "read_file");
+    assert!(second_rx.try_recv().is_err(), "queued ask was denied");
+    assert_eq!(
+        v.permission.as_ref().expect("promoted card").tool_name,
+        "read_file"
+    );
+    assert_eq!(
+        v.permission
+            .as_ref()
+            .and_then(|card| card.source_agent_id.clone())
+            .as_deref(),
+        Some("bb22")
+    );
     assert_ne!(tool_status(&v, "call-bash"), Some(ToolStatus::Failed));
     assert!(turn_idle(&v), "promoting the queue started a parent turn");
+}
 
-    assert!(!queue.resolve_active(PermissionDecision::Allow));
+#[test]
+fn subagent_view_drop_only_child_ask_clears_card() {
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut v = TuiView::headless_for_test(80, 24);
+    let (only, mut only_rx) = child_ask("bash", "aa11");
+    queue_permission_ask(&mut rt, &mut v, only);
+    assert_eq!(v.permission.as_ref().expect("card").tool_name, "bash");
+    assert!(drop_agent_permission_asks(&mut rt, &mut v, "aa11"));
     assert_eq!(
-        second_rx.try_recv().expect("second decision"),
-        PermissionDecision::Allow
+        only_rx.try_recv().expect("only decision"),
+        PermissionDecision::Cancelled
     );
-    show_queued_permission(&mut v, queue.active());
-    assert!(v.permission.is_none());
-    assert_ne!(tool_status(&v, "call-read_file"), Some(ToolStatus::Failed));
+    assert!(
+        v.permission.is_none(),
+        "dropping the only child ask left the card"
+    );
+    assert!(rt.active_ask.is_none());
+    assert!(rt.queued_asks.is_empty());
+    assert_ne!(tool_status(&v, "call-bash"), Some(ToolStatus::Failed));
 }
 
 #[test]
 fn subagent_view_unload_drops_child_asks_without_deny() {
-    let mut queue = PermissionQueue::default();
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut v = TuiView::headless_for_test(80, 24);
     let (active, mut active_rx) = child_ask("bash", "aa11");
     let (queued, mut queued_rx) = child_ask("read_file", "aa11");
     let (other, mut other_rx) = child_ask("grep", "bb22");
-    queue.push(active);
-    queue.push(queued);
-    queue.push(other);
-    queue.drop_agent("aa11");
+    queue_permission_ask(&mut rt, &mut v, active);
+    queue_permission_ask(&mut rt, &mut v, queued);
+    queue_permission_ask(&mut rt, &mut v, other);
+    assert!(drop_agent_permission_asks(&mut rt, &mut v, "aa11"));
     assert_eq!(
         active_rx.try_recv().expect("active cancel"),
         PermissionDecision::Cancelled
@@ -383,20 +404,23 @@ fn subagent_view_unload_drops_child_asks_without_deny() {
         queued_rx.try_recv().expect("queued cancel"),
         PermissionDecision::Cancelled
     );
-    assert!(other_rx.try_recv().is_err());
-    assert_eq!(queue.active().expect("kept").name, "grep");
-    assert!(!queue.resolve_active(PermissionDecision::Allow));
-    assert!(queue.active().is_none());
+    assert!(other_rx.try_recv().is_err(), "kept ask was denied");
+    assert_eq!(rt.active_ask.as_ref().expect("kept").name, "grep");
+    assert_eq!(v.permission.as_ref().expect("promoted").tool_name, "grep");
+    assert_ne!(tool_status(&v, "call-bash"), Some(ToolStatus::Failed));
+    assert_ne!(tool_status(&v, "call-read_file"), Some(ToolStatus::Failed));
 
     let (closed, closed_rx) = child_ask("bash", "aa11");
     let (kept, mut kept_rx) = child_ask("grep", "bb22");
     drop(closed_rx);
-    let mut queue = PermissionQueue::default();
-    queue.push(closed);
-    queue.push(kept);
-    queue.drop_closed();
-    assert_eq!(queue.active().expect("promoted").name, "grep");
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut v = TuiView::headless_for_test(80, 24);
+    queue_permission_ask(&mut rt, &mut v, closed);
+    queue_permission_ask(&mut rt, &mut v, kept);
+    settle_idle_permissions(&mut rt, &mut v);
+    assert_eq!(v.permission.as_ref().expect("promoted").tool_name, "grep");
     assert!(kept_rx.try_recv().is_err());
+    assert_ne!(tool_status(&v, "call-bash"), Some(ToolStatus::Failed));
 }
 
 #[test]
@@ -418,6 +442,116 @@ fn subagent_view_parent_permission_still_clears_on_turn_end() {
         },
     });
     assert!(v.permission.is_none());
+}
+
+#[test]
+fn subagent_view_existing_notice_picks_up_reload_reason() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.sync_subagent_notices(&[notice(
+        "aa11",
+        SubagentNoticeStatus::Completed,
+        "previous summary",
+    )]);
+    let _ = v.draw().expect("draw");
+    let painted = buffer_text(&v);
+    assert!(painted.contains("previous summary"), "{painted}");
+    assert!(!painted.contains("config changed"), "{painted}");
+
+    let mut changed = snapshot("aa11", SubagentStatus::Completed);
+    changed.resident = false;
+    changed.reloadable = false;
+    changed.message = Some("SNAPSHOT-SUMMARY-SHOULD-NOT-REPLACE".into());
+    changed.reload_failure = Some("config_changed".into());
+    v.set_subagents(std::slice::from_ref(&changed));
+    v.sync_subagent_notices(&[notice(
+        "aa11",
+        SubagentNoticeStatus::Completed,
+        "previous summary",
+    )]);
+    let _ = v.draw().expect("draw");
+    let painted = buffer_text(&v);
+    assert!(painted.contains("previous summary"), "{painted}");
+    assert!(painted.contains("config changed"), "{painted}");
+    assert!(!painted.contains("SNAPSHOT-SUMMARY"), "{painted}");
+    assert!(!painted.contains("config_changed"), "{painted}");
+
+    v.set_subagents(&[]);
+    v.replace_items(&[notice(
+        "aa11",
+        SubagentNoticeStatus::Completed,
+        "previous summary",
+    )]);
+    let _ = v.draw().expect("draw");
+    assert!(
+        !buffer_text(&v).contains("config changed"),
+        "replace rebuilt the reason before the snapshot arrived\n{}",
+        buffer_text(&v)
+    );
+    changed.reload_failure = Some("source_missing".into());
+    v.set_subagents(std::slice::from_ref(&changed));
+    let _ = v.draw().expect("draw");
+    let painted = buffer_text(&v);
+    assert!(painted.contains("previous summary"), "{painted}");
+    assert!(painted.contains("config source missing"), "{painted}");
+    assert!(!painted.contains("source_missing"), "{painted}");
+
+    changed.reload_failure = Some("api_key=sk-live-SECRET".into());
+    v.set_subagents(std::slice::from_ref(&changed));
+    let _ = v.draw().expect("draw");
+    let painted = buffer_text(&v);
+    assert!(painted.contains("config reload failed"), "{painted}");
+    assert!(painted.contains("previous summary"), "{painted}");
+    assert!(!painted.contains("sk-live"), "{painted}");
+    assert!(!painted.contains("api_key"), "{painted}");
+}
+
+#[test]
+fn subagent_view_agents_list_scrolls_to_later_id() {
+    let rows = vec![
+        snapshot("aa11", SubagentStatus::Running),
+        snapshot("bb22", SubagentStatus::Running),
+        snapshot("cc33", SubagentStatus::Running),
+    ];
+    let mut v = TuiView::headless_for_test(80, 24);
+    let width = v.content_cols().saturating_sub(2).max(1);
+    let lines = render_lines(&rows, width);
+    let target = lines
+        .iter()
+        .position(|line| line == "cc33")
+        .expect("later id line");
+    assert!(
+        target >= crate::tui::card::MAX_BODY_ROWS,
+        "fixture fits on one screen: {target} of {}",
+        lines.len()
+    );
+
+    v.set_subagents(&rows);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
+    let _ = v.draw().expect("draw");
+    assert!(buffer_has(&v, "aa11"), "{}", buffer_text(&v));
+    assert!(
+        !buffer_has(&v, "cc33"),
+        "later id was visible before scrolling\n{}",
+        buffer_text(&v)
+    );
+
+    for _ in 0..target {
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    }
+    assert_eq!(v.overlays.agents.as_ref().expect("agents").selected, target);
+    let _ = v.draw().expect("draw");
+    assert!(buffer_has(&v, "cc33"), "{}", buffer_text(&v));
+    let y = find_row(&v, "cc33").expect("later id row");
+    let selected_bg = rgb(crate::tui::SLASH_SEL);
+    let buf = v.test_backend().buffer();
+    assert!(
+        (0..buf.area().width).any(|x| buf[(x, y)].bg == selected_bg),
+        "later id is not the selected row\n{}",
+        buffer_text(&v)
+    );
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(v.overlays.agents.is_none());
 }
 
 #[test]

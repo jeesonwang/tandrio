@@ -2497,24 +2497,36 @@ fn trim_record_cache(state: &mut ManagerState) {
 }
 
 fn note_reload_failure(shared: &Shared, id: &str, error: ReloadConfigError) {
-    let record = {
+    let present = {
         let mut state = shared
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(record) = state.records.get_mut(id) else {
+        if let Some(record) = state.records.get_mut(id) {
+            note_record_reload_failure(record, error);
+            let record = record.clone();
+            drop(state);
+            let _ = shared.store.write_record(&record);
+            true
+        } else {
             drop(state);
             let Ok(mut record) = shared.store.read_record(id) else {
                 return;
             };
             note_record_reload_failure(&mut record, error);
             let _ = shared.store.write_record(&record);
-            return;
-        };
-        note_record_reload_failure(record, error);
-        record.clone()
+            let mut state = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.records.insert(id.to_string(), record);
+            trim_record_cache(&mut state);
+            state.records.contains_key(id)
+        }
     };
-    let _ = shared.store.write_record(&record);
+    if present {
+        emit_subagent_updated(shared, id);
+    }
 }
 
 async fn acquire_slot(shared: &Arc<Shared>) -> Result<(SlotGuard, u64), SubagentError> {

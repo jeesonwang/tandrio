@@ -21,7 +21,27 @@ impl TuiView {
 
     pub(crate) fn set_subagents(&mut self, rows: &[tools::SubagentSnapshot]) {
         self.subagents = rows.to_vec();
+        self.transcript
+            .refresh_subagent_notice_reasons(&self.subagents);
+        self.sync_agents_row_count();
         self.dirty = true;
+    }
+
+    pub(crate) fn sync_agents_row_count(&mut self) {
+        if self.overlays.agents.is_none() {
+            return;
+        }
+        let width = self.content_cols().saturating_sub(2).max(1);
+        let rows = subagents_overlay::render_lines(&self.subagents, width).len();
+        let Some(state) = self.overlays.agents.as_mut() else {
+            return;
+        };
+        state.rows = rows;
+        if rows == 0 {
+            state.selected = 0;
+        } else if state.selected >= rows {
+            state.selected = rows.saturating_sub(1);
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -349,7 +369,8 @@ impl SessionView for TuiView {
     }
 
     fn replace_items(&mut self, items: &[ConversationItem]) {
-        self.transcript.replace_items(items);
+        self.transcript
+            .replace_items_with_subagents(items, &self.subagents);
         self.activity_state.clear();
         self.activity_units.clear();
         self.session_epoch = self.session_epoch.saturating_add(1);

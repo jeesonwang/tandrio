@@ -271,6 +271,7 @@ impl TuiView {
             || self.overlays.rename.is_some()
             || self.overlays.queue_focused()
         {
+            self.sync_agents_row_count();
             let page_step = if self.overlays.queue_focused() {
                 self.overlays.queue_page_step()
             } else {
@@ -314,6 +315,9 @@ impl TuiView {
                 }
             }
         }
+        if self.overlays.agents.is_some() {
+            self.sync_agents_row_count();
+        }
         if let Some(layout) = &self.geometry.card_layout {
             if layout.outer.contains(pos) {
                 if self.permission.is_some() {
@@ -354,6 +358,15 @@ impl TuiView {
                         layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
                     {
                         if !overlay.lines.is_empty() && idx < overlay.lines.len() {
+                            overlay.selected = idx;
+                            self.dirty = true;
+                        }
+                    }
+                } else if let Some(overlay) = self.overlays.agents.as_mut() {
+                    if let Some(&(idx, _)) =
+                        layout.row_hits.iter().find(|(_, rect)| rect.contains(pos))
+                    {
+                        if idx < overlay.rows {
                             overlay.selected = idx;
                             self.dirty = true;
                         }
