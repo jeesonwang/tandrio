@@ -320,6 +320,7 @@ fn note_record_reload_failure(record: &mut SubagentRecord, error: ReloadConfigEr
     record.snapshot.reloadable = false;
     record.reload_failure = Some(error);
     record.snapshot.reload_failure = Some(error.as_str().to_string());
+    record.updated_at = utc_now();
 }
 
 struct CommitGate {

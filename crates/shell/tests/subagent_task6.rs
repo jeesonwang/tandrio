@@ -1,7 +1,7 @@
 //! Task 6: enabled-root assembly, prompts, permission attribution, and resume.
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -779,6 +779,128 @@ async fn subagent_resume_loads_records() {
         other => panic!("unbound list returned {other:?}"),
     }
     bind_handle.shutdown().await.expect("closed bind session");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reload_failure_emits_when_cache_is_full() {
+    let dir = tempfile::tempdir().expect("temp");
+    let cwd = dir.path().to_path_buf();
+    let origin = cwd.join("origin.txt");
+    std::fs::write(&origin, "resume-def").unwrap();
+    let revision = definition_fingerprint("resume-def");
+    let parent_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa10";
+    let parent_path = parent_file(&cwd, parent_id);
+    let store = SubagentStore::open(&parent_path).expect("store");
+    let config = seed_config(&cwd, &origin, &revision);
+    let target = "0000";
+    let mut target_record = seeded(
+        parent_id,
+        target,
+        SubagentStatus::Completed,
+        true,
+        Some(cwd.join("target.jsonl")),
+        &config,
+    );
+    target_record.updated_at = "2026-10-07T00:00:00Z".into();
+    write_meta(store.directory(), &target_record);
+    for index in 1..=64 {
+        let id = format!("{index:04x}");
+        let mut record = seeded(
+            parent_id,
+            &id,
+            SubagentStatus::Completed,
+            true,
+            Some(cwd.join(format!("{id}.jsonl"))),
+            &config,
+        );
+        record.updated_at = "2026-10-08T00:00:00Z".into();
+        write_meta(store.directory(), &record);
+    }
+    let fail = Arc::new(AtomicBool::new(false));
+    let (sampler, _probe) = scripted_handle(vec![super::completed("seed")]);
+    let handle = open_root(
+        &cwd,
+        root_wiring(
+            cwd.clone(),
+            vec![plain_route("startup", "startup-model", false)],
+            plain_route("startup", "startup-model", false),
+            BTreeMap::new(),
+            Arc::new(GateResolver {
+                fail: Arc::clone(&fail),
+            }),
+            origins_for(&origin, "startup", &revision, "docs"),
+            capturing_factory(
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(Mutex::new(VecDeque::new())),
+                Arc::new(Mutex::new(Vec::new())),
+            ),
+            |_child| {},
+            sampler,
+        ),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(parent_path),
+    )
+    .await;
+    let control = handle.subagent_control().expect("control");
+    let before = control.snapshots().await.expect("hot cache");
+    assert_eq!(before.len(), 64);
+    assert!(before.iter().all(|snap| snap.agent_id != target));
+    fail.store(true, Ordering::SeqCst);
+    let mut events = handle.subscribe().expect("events");
+    let failed = control
+        .send_message(
+            target,
+            "reload the child".into(),
+            SubagentDelivery::Queue,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("resolver failure");
+    assert!(
+        matches!(failed, SubagentError::NotResumable),
+        "resolver failure aborted with {failed:?}"
+    );
+    let snaps = control.snapshots().await.expect("snapshots");
+    assert_eq!(snaps.len(), 64, "reload failure emptied the sibling cache");
+    let kept = snaps
+        .iter()
+        .find(|snap| snap.agent_id == target)
+        .expect("target evicted");
+    assert_eq!(kept.reload_failure.as_deref(), Some("config_changed"));
+    assert!(!kept.reloadable);
+    assert!(
+        snaps.iter().any(|snap| snap.agent_id == "0002"),
+        "resolver failure evicted siblings"
+    );
+    let mut updated = None;
+    while let Ok(event) = events.try_recv() {
+        if let SessionEvent::SubagentUpdated { snapshot } = event {
+            if snapshot.agent_id == target {
+                updated = Some(snapshot);
+            }
+        }
+    }
+    let updated = updated.expect("missing SubagentUpdated");
+    assert_eq!(updated.reload_failure.as_deref(), Some("config_changed"));
+    handle.shutdown_subagents().await.expect("children");
+    handle.shutdown().await.expect("parent");
+}
+
+struct GateResolver {
+    fail: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ChildConfigResolver for GateResolver {
+    async fn resolve(
+        &self,
+        saved: &PersistedChildConfig,
+    ) -> Result<ChildSessionConfig, ReloadConfigError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(ReloadConfigError::ConfigChanged);
+        }
+        SpecResolver.resolve(saved).await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
