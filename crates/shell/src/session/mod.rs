@@ -408,6 +408,8 @@ pub struct RunningTurn {
     pub worker_abort: tokio::task::AbortHandle,
     pub cancel_acks: Vec<oneshot::Sender<Vec<RestoredQueueItem>>>,
     pub admission_open: bool,
+    /// Set once the worker has taken the last inject. A later steer starts its own segment.
+    pub injection_closed: bool,
     pub pending: Option<PendingTurnTransition>,
     pub finished_outcome: Option<TurnOutcome>,
 }

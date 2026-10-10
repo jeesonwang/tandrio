@@ -343,6 +343,42 @@ async fn compact_mismatch_keeps_notice_receipt() {
 }
 
 #[tokio::test]
+async fn prompt_index_repair_keeps_notice_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let system = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    let user = serde_json::to_string(&ConversationItem::indexed_user("hi", 3)).unwrap();
+    std::fs::write(&path, format!("{system}\n{user}\n")).unwrap();
+    let mut meta = crate::usage::SessionMeta::new(1, 2, crate::usage::TokenLedger::default());
+    meta.history_epoch = 4;
+    meta.notice_seq_high_water = 9;
+    meta.notice_receipts
+        .insert(crate::usage::notice_key("agent", "sub"), 9);
+    crate::usage::write_meta_atomic(&crate::usage::meta_path_for(&path), &meta).unwrap();
+
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let stored = crate::usage::read_meta(&crate::usage::meta_path_for(&path))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.history_epoch, 4);
+    assert_eq!(stored.notice_seq_high_water, 9);
+    assert_eq!(
+        stored
+            .notice_receipts
+            .get(&crate::usage::notice_key("agent", "sub")),
+        Some(&9)
+    );
+    assert!(stored.next_prompt_index >= 4);
+    let receipt = chat
+        .append_subagent_notice(draft("agent", "sub", "again"))
+        .await
+        .unwrap();
+    assert_eq!(receipt.notice_seq, 9);
+}
+
+#[tokio::test]
 async fn subagent_notice_commit_sample_is_atomic() {
     let chat = open_chat().await;
     chat.push_user_message("ask".into()).await.unwrap();

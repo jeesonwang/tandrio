@@ -163,7 +163,9 @@ impl ChatStateHandle {
             )
         };
         let (ledger, meta_next, history_epoch, notices) = load_validated_ledger(&path, &items);
-        let next_prompt_index = reconcile_prompt_index(&path, &items, &ledger, meta_next).await?;
+        let next_prompt_index =
+            reconcile_prompt_index(&path, &items, &ledger, meta_next, history_epoch, &notices)
+                .await?;
         let persistence = actor::ChatPersistence::File {
             path: path.clone(),
             writer: file,
@@ -616,6 +618,8 @@ async fn reconcile_prompt_index(
     items: &[ConversationItem],
     ledger: &TokenLedger,
     meta_next: u64,
+    history_epoch: u64,
+    notices: &usage::NoticeBook,
 ) -> ChatResult<u64> {
     let jsonl_next = crate::rewind::next_index_from_items(items);
     let rewind_path = crate::rewind::rewind_points_path(path);
@@ -634,10 +638,13 @@ async fn reconcile_prompt_index(
     let rewind_next = crate::rewind::next_index_from_points(&points);
     let next = meta_next.max(jsonl_next).max(rewind_next).max(1);
     if next != meta_next {
-        if let Err(error) = usage::write_meta_atomic(
-            &usage::meta_path_for(path),
-            &usage::SessionMeta::new(next, items.len() as u64, ledger.clone()),
-        ) {
+        if let Err(error) =
+            usage::write_meta_atomic(
+                &usage::meta_path_for(path),
+                &usage::SessionMeta::new(next, items.len() as u64, ledger.clone())
+                    .with_notice_state(history_epoch, notices.high_water, notices.receipts.clone()),
+            )
+        {
             tracing::warn!(error = %error, "failed to persist reconciled prompt index");
         }
     }

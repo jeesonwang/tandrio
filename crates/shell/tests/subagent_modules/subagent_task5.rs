@@ -1673,13 +1673,20 @@ async fn subagent_disk_only_reloadable_record_accepts_send() {
         fixture.factory.clone(),
         boot,
     );
-    assert!(manager
-        .list()
-        .await
-        .expect("list")
+    let listed = manager.list().await.expect("list");
+    assert!(listed.truncated);
+    let target_pos = listed
         .agents
         .iter()
-        .all(|row| row.agent_id != target_id));
+        .position(|row| row.agent_id == target_id)
+        .expect("reloadable row stays ahead of newer tombstones");
+    assert!(listed.agents[target_pos].reloadable);
+    assert!(listed.agents[..target_pos]
+        .iter()
+        .all(|row| row.reloadable || row.resident));
+    assert!(listed.agents[target_pos + 1..]
+        .iter()
+        .all(|row| !row.reloadable));
     let disk = manager.lookup(target_id).expect("disk record");
     assert!(!disk.resident);
     assert!(disk.reloadable);
@@ -1695,6 +1702,9 @@ async fn subagent_disk_only_reloadable_record_accepts_send() {
     assert!(!submission.is_empty());
     let loaded = manager.lookup(target_id).expect("resident");
     assert!(loaded.resident);
+    let listed = manager.list().await.expect("resident first");
+    assert_eq!(listed.agents[0].agent_id, target_id);
+    assert!(listed.agents[0].resident);
     fixture.release_turn.notify_waiters();
 }
 

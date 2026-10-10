@@ -4915,6 +4915,7 @@ async fn lease_pending(h: &SessionHandle, target: TurnKey) -> Option<shell::Stee
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::LeasePendingSteers {
         target,
+        close_if_empty: false,
         respond_to: tx,
     });
     timeout(Duration::from_secs(2), rx)

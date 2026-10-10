@@ -191,7 +191,15 @@ impl SessionActor {
     fn admit_steer_target(&self, expected: &TurnKey) -> bool {
         self.running
             .as_ref()
-            .is_some_and(|run| run.admission_open && run.key == *expected)
+            .is_some_and(|run| run.admission_open && !run.injection_closed && run.key == *expected)
+    }
+
+    fn close_injection(&mut self, target: &TurnKey) {
+        if let Some(run) = self.running.as_mut() {
+            if run.key == *target {
+                run.injection_closed = true;
+            }
+        }
     }
 
     fn close_admission(&mut self) {
@@ -308,8 +316,12 @@ impl SessionActor {
         target: TurnKey,
         respond_to: oneshot::Sender<Option<SteerLease>>,
         allow: bool,
+        close_if_empty: bool,
     ) {
         if !allow || !self.admit_steer_target(&target) {
+            if close_if_empty {
+                self.close_injection(&target);
+            }
             let _ = respond_to.send(None);
             return;
         }
@@ -330,6 +342,9 @@ impl SessionActor {
             }
         }
         if items.is_empty() {
+            if close_if_empty {
+                self.close_injection(&target);
+            }
             let _ = respond_to.send(Some(SteerLease {
                 lease_id,
                 target,
@@ -684,6 +699,7 @@ impl SessionActor {
             worker_abort,
             cancel_acks: Vec::new(),
             admission_open: true,
+            injection_closed: false,
             pending: None,
             finished_outcome: None,
         });
@@ -2369,8 +2385,12 @@ impl SessionActor {
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
                     }
-                    Some(SessionCommand::LeasePendingSteers { target, respond_to }) => {
-                        self.lease_pending_steers(target, respond_to, false);
+                    Some(SessionCommand::LeasePendingSteers {
+                        target,
+                        close_if_empty,
+                        respond_to,
+                    }) => {
+                        self.lease_pending_steers(target, respond_to, false, close_if_empty);
                     }
                     Some(SessionCommand::ResolveSteerLease {
                         lease_id,
@@ -2632,8 +2652,12 @@ impl SessionActor {
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
                     }
-                    Some(SessionCommand::LeasePendingSteers { target, respond_to }) => {
-                        self.lease_pending_steers(target, respond_to, false);
+                    Some(SessionCommand::LeasePendingSteers {
+                        target,
+                        close_if_empty,
+                        respond_to,
+                    }) => {
+                        self.lease_pending_steers(target, respond_to, false, close_if_empty);
                     }
                     Some(SessionCommand::ResolveSteerLease {
                         lease_id,
@@ -2962,8 +2986,12 @@ impl SessionActor {
                 }) => {
                     self.queue_steer(prompt_id, expected_target);
                 }
-                Some(SessionCommand::LeasePendingSteers { target, respond_to }) => {
-                    self.lease_pending_steers(target, respond_to, true);
+                Some(SessionCommand::LeasePendingSteers {
+                    target,
+                    close_if_empty,
+                    respond_to,
+                }) => {
+                    self.lease_pending_steers(target, respond_to, true, close_if_empty);
                 }
                 Some(SessionCommand::ResolveSteerLease {
                     lease_id,

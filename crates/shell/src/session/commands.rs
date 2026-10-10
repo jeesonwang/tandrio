@@ -187,6 +187,8 @@ pub enum SessionCommand {
     },
     LeasePendingSteers {
         target: TurnKey,
+        /// Empty lease closes the running turn's inject window before the worker returns.
+        close_if_empty: bool,
         respond_to: oneshot::Sender<Option<SteerLease>>,
     },
     ResolveSteerLease {

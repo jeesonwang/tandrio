@@ -9,9 +9,9 @@ use protocol::{
 };
 use sampler::{scripted_handle_with_limits, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::{
-    AgentHost, NoticeAnnounceHold, NoticePublishHold, SessionCommand, SessionWiring, SpawnPause,
-    SpawnTestGate, SubagentAcceptSendHold, SubagentError, SubagentManager, SubagentStatus,
-    WaitTestHooks,
+    AgentHost, InjectTestPause, NoticeAnnounceHold, NoticePublishHold, SessionCommand,
+    SessionWiring, SpawnPause, SpawnTestGate, SubagentAcceptSendHold, SubagentError,
+    SubagentManager, SubagentStatus, WaitTestHooks,
 };
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
@@ -1895,5 +1895,102 @@ async fn subagent_shutdown_waits_for_paused_reload_cleanup() {
         .expect("cleanup finished");
     wait_until(|| probe.exited()).await;
     assert_eq!(manager.live_supervisors(), 0);
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_shutdown_keeps_finished_agent_reloadable() {
+    let fixture = ParentFixture::boot_with(1, vec![completed("finished-body")]).await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let persisted = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    manager.set_notice_publish_hold(Some(NoticePublishHold {
+        persisted: Arc::clone(&persisted),
+        release: Arc::clone(&release),
+    }));
+    let spawned = manager
+        .spawn("finish-then-stop".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    timeout(Duration::from_secs(3), persisted.notified())
+        .await
+        .expect("notice persisted before status");
+    let manager_stop = manager.clone();
+    let shutdown_task = tokio::spawn(async move { manager_stop.shutdown().await });
+    tokio::task::yield_now().await;
+    release.notify_waiters();
+    timeout(Duration::from_secs(3), shutdown_task)
+        .await
+        .expect("shutdown join")
+        .expect("task")
+        .expect("shutdown");
+    let snap = manager.lookup(&spawned.agent_id).expect("record");
+    assert_eq!(snap.status, SubagentStatus::Completed);
+    assert!(snap.reloadable, "{snap:?}");
+    assert!(!snap.resident);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_steer_after_last_inject_keeps_its_own_id() {
+    let running_started = Arc::new(Notify::new());
+    let running_release = Arc::new(Notify::new());
+    let fixture = ParentFixture::boot_with(
+        1,
+        vec![
+            gated(
+                Arc::clone(&running_started),
+                Arc::clone(&running_release),
+                "first-answer",
+            ),
+            completed("follow-answer"),
+        ],
+    )
+    .await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let spawned = manager
+        .spawn("late-steer".into(), &CancellationToken::new())
+        .await
+        .expect("spawn");
+    timeout(Duration::from_secs(3), running_started.notified())
+        .await
+        .expect("child sampling");
+    let pause_at = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    manager.set_resident_inject_pause(
+        &spawned.agent_id,
+        Some(InjectTestPause {
+            after_lease: None,
+            after_persist: None,
+            after_empty_lease: Some(Arc::clone(&pause_at)),
+            after_usage: None,
+            resume: Arc::clone(&resume),
+        }),
+    );
+    running_release.notify_waiters();
+    timeout(Duration::from_secs(3), pause_at.notified())
+        .await
+        .expect("final empty lease");
+    let late = manager
+        .send_message(
+            &spawned.agent_id,
+            "after-window".into(),
+            SubagentDelivery::Steer,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("late steer");
+    assert_ne!(late, spawned.submission_id);
+    manager.set_resident_inject_pause(&spawned.agent_id, None);
+    resume.notify_waiters();
+    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    let notices = parent_notices(&fixture.handle.items().await.unwrap());
+    assert!(notices.iter().any(|notice| {
+        notice.submission_id == spawned.submission_id && notice.message == "first-answer"
+    }));
+    assert!(notices
+        .iter()
+        .any(|notice| notice.submission_id == late && notice.message == "follow-answer"));
     fixture.release_turn.notify_waiters();
 }

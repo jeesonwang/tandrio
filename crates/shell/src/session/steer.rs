@@ -96,6 +96,7 @@ pub(crate) async fn inject_pending_steers(
     ctx: &TurnCtx,
     target: &TurnKey,
     cancel: &CancellationToken,
+    close_if_empty: bool,
 ) -> Result<bool, TurnOutcome> {
     if cancel.is_cancelled() {
         return Err(TurnOutcome::Cancelled);
@@ -104,6 +105,7 @@ pub(crate) async fn inject_pending_steers(
     ctx.cmd_tx
         .send(SessionCommand::LeasePendingSteers {
             target: target.clone(),
+            close_if_empty,
             respond_to,
         })
         .map_err(|_| TurnOutcome::Error {

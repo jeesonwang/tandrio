@@ -545,8 +545,9 @@ async fn inject_at_safe_point(
     target: &TurnKey,
     cancel: &CancellationToken,
     identical_tool_calls: &mut IdenticalToolCallRun,
+    close_if_empty: bool,
 ) -> Result<bool, TurnOutcome> {
-    let injected = super::steer::inject_pending_steers(ctx, target, cancel).await?;
+    let injected = super::steer::inject_pending_steers(ctx, target, cancel, close_if_empty).await?;
     if injected {
         identical_tool_calls.reset();
     }
@@ -606,7 +607,7 @@ pub(crate) async fn process_conversation_turn(
     };
     let images_omitted_emitted = AtomicBool::new(false);
     loop {
-        match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
+        match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, false).await {
             Ok(_) => {}
             Err(outcome) => return outcome,
         }
@@ -788,7 +789,9 @@ pub(crate) async fn process_conversation_turn(
         // while a response containing only Reasoning items is Completed.
         // Do not also check final_text.is_empty(), which would misclassify an empty Assistant.
         if response.items.is_empty() {
-            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
+            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
+                .await
+            {
                 Ok(true) => continue,
                 Ok(false) => return TurnOutcome::Empty,
                 Err(outcome) => return outcome,
@@ -845,7 +848,9 @@ pub(crate) async fn process_conversation_turn(
                     HardCompactAction::FallThrough => {}
                 }
             }
-            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
+            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
+                .await
+            {
                 Ok(true) => continue,
                 Ok(false) => return TurnOutcome::Completed { final_text },
                 Err(outcome) => return outcome,
@@ -874,6 +879,7 @@ pub(crate) async fn process_conversation_turn(
                             &target,
                             &cancel,
                             &mut identical_tool_calls,
+                            true,
                         )
                         .await
                         {

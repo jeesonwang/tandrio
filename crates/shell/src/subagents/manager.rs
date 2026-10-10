@@ -378,6 +378,9 @@ impl ChildView {
 struct Resident {
     handle: Option<SessionHandle>,
     events: Option<JoinHandle<()>>,
+    /// Cancelled after a successful session shutdown so the supervisor can drain
+    /// the terminal event and exit without waiting for every sender to drop.
+    events_stop: CancellationToken,
     cmd: tokio::sync::mpsc::UnboundedSender<SessionCommand>,
     view: Arc<ChildView>,
     stop_rx: Option<watch::Receiver<Option<Result<(), String>>>>,
@@ -520,15 +523,8 @@ pub struct SubagentManager {
 impl SubagentManager {
     pub fn new(parent: SubagentParent, factory: ChildSessionFactory, boot: SubagentBoot) -> Self {
         let disk_total = boot.records.len();
-        let mut ranked = boot.records;
-        ranked.sort_by(|left, right| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                .then_with(|| right.snapshot.agent_id.cmp(&left.snapshot.agent_id))
-        });
         let mut records = BTreeMap::new();
-        for record in ranked.into_iter().take(MAX_LIST_ROWS) {
+        for record in retain_hot_cache(boot.records) {
             records.insert(record.snapshot.agent_id.clone(), record);
         }
         let lifetime = CancellationToken::new();
@@ -628,42 +624,63 @@ impl SubagentManager {
     }
 
     pub async fn list(&self) -> Result<SubagentListResult, SubagentError> {
-        let state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut agents: Vec<SubagentListRow> = state
-            .records
-            .values()
+        let (records, truncated) = self.visible_records();
+        let agents = records
+            .into_iter()
             .map(|record| SubagentListRow {
-                agent_id: record.snapshot.agent_id.clone(),
+                agent_id: record.snapshot.agent_id,
                 status: record.snapshot.status,
                 resident: record.resident,
                 reloadable: record.reloadable,
-                submission_id: record.snapshot.submission_id.clone(),
+                submission_id: record.snapshot.submission_id,
             })
             .collect();
-        agents.sort_by(|left, right| left.agent_id.cmp(&right.agent_id));
-        let truncated = state.disk_total > MAX_LIST_ROWS;
-        agents.truncate(MAX_LIST_ROWS);
         Ok(SubagentListResult { agents, truncated })
     }
 
     pub async fn snapshots(&self) -> Result<Vec<SubagentSnapshot>, SubagentError> {
-        let state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut snaps: Vec<SubagentSnapshot> = state
-            .records
-            .values()
-            .map(|record| record.snapshot.clone())
-            .collect();
-        snaps.sort_by(|left, right| left.agent_id.cmp(&right.agent_id));
-        snaps.truncate(MAX_LIST_ROWS);
-        Ok(snaps)
+        let (records, _) = self.visible_records();
+        Ok(records.into_iter().map(|record| record.snapshot).collect())
+    }
+
+    /// Residents, then reloadable unloaded rows, then the newest tombstones.
+    /// Memory wins over disk for the same id. Residents are not truncated.
+    fn visible_records(&self) -> (Vec<SubagentRecord>, bool) {
+        let memory = {
+            let state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.records.values().cloned().collect::<Vec<_>>()
+        };
+        let mut by_id = BTreeMap::new();
+        if let Ok(paths) = self.shared.store.list_meta_paths() {
+            for path in paths {
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Some(agent_id) = name.strip_suffix(".meta.json") else {
+                    continue;
+                };
+                if !valid_agent_id(agent_id) {
+                    continue;
+                }
+                let Ok(record) = self.shared.store.read_record(agent_id) else {
+                    continue;
+                };
+                if record.parent_session_id != self.shared.parent.session_id
+                    || record.snapshot.agent_id != agent_id
+                {
+                    continue;
+                }
+                by_id.insert(agent_id.to_string(), record);
+            }
+        }
+        for record in memory {
+            by_id.insert(record.snapshot.agent_id.clone(), record);
+        }
+        take_visible(by_id.into_values().collect())
     }
 
     pub async fn spawn(
@@ -729,6 +746,19 @@ impl SubagentManager {
         if let Some(resident) = state.runtimes.get(agent_id) {
             if let Some(handle) = resident.handle.as_ref() {
                 handle.set_subagent_accept_send_hold(hold);
+            }
+        }
+    }
+
+    pub fn set_resident_inject_pause(&self, agent_id: &str, pause: Option<crate::InjectTestPause>) {
+        let state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(resident) = state.runtimes.get(agent_id) {
+            if let Some(handle) = resident.handle.as_ref() {
+                handle.set_inject_test_pause(pause);
             }
         }
     }
@@ -1400,6 +1430,7 @@ struct Attempt {
     handle: Option<SessionHandle>,
     slot: Option<Arc<Mutex<Option<SessionHandle>>>>,
     drain: Option<JoinHandle<()>>,
+    events_stop: Option<CancellationToken>,
     commit_gate: Option<Arc<CommitGate>>,
     child_view: Option<Arc<ChildView>>,
     child_cmd: Option<tokio::sync::mpsc::UnboundedSender<SessionCommand>>,
@@ -1425,6 +1456,7 @@ async fn run_spawn(
         handle: None,
         slot: None,
         drain: None,
+        events_stop: None,
         commit_gate: None,
         child_view: None,
         child_cmd: None,
@@ -1459,6 +1491,7 @@ async fn run_reload(
         handle: None,
         slot: None,
         drain: None,
+        events_stop: None,
         commit_gate: None,
         child_view: None,
         child_cmd: None,
@@ -1891,11 +1924,22 @@ impl Attempt {
         let shared = Arc::clone(&self.shared);
         let gate_for_task = Arc::clone(&gate);
         let view_for_task = Arc::clone(&view);
+        let events_stop = CancellationToken::new();
+        let stop_for_task = events_stop.clone();
         self.commit_gate = Some(gate);
         self.child_view = Some(view);
         self.child_cmd = Some(handle.command_sender());
+        self.events_stop = Some(events_stop);
         self.drain = Some(tokio::spawn(async move {
-            supervise_child(shared, agent_id, events, gate_for_task, view_for_task).await;
+            supervise_child(
+                shared,
+                agent_id,
+                events,
+                gate_for_task,
+                view_for_task,
+                stop_for_task,
+            )
+            .await;
         }));
         Ok(())
     }
@@ -2022,6 +2066,10 @@ impl Attempt {
             .drain
             .take()
             .ok_or_else(|| SubagentError::Runtime("child events unavailable".into()))?;
+        let events_stop = self
+            .events_stop
+            .take()
+            .ok_or_else(|| SubagentError::Runtime("child events unavailable".into()))?;
         let cmd = self
             .child_cmd
             .take()
@@ -2047,6 +2095,7 @@ impl Attempt {
                 }
                 self.handle = Some(handle);
                 self.drain = Some(events);
+                self.events_stop = Some(events_stop);
                 self.child_cmd = Some(cmd);
                 self.child_view = Some(view);
                 self.commit_gate = commit_gate;
@@ -2072,6 +2121,7 @@ impl Attempt {
                 Resident {
                     handle: Some(handle),
                     events: Some(events),
+                    events_stop,
                     cmd,
                     view,
                     stop_rx: None,
@@ -2323,7 +2373,14 @@ fn write_child_status(
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.stopping.contains(agent_id) {
+        // A shutdown may already be in flight. Keep the terminal status that
+        // the notice just settled; ignore a late return to Running.
+        if state.stopping.contains(agent_id)
+            && !matches!(
+                status,
+                SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Cancelled
+            )
+        {
             return;
         }
         let Some(record) = state.records.get_mut(agent_id) else {
@@ -2380,16 +2437,18 @@ async fn supervise_child(
     mut events: SessionEventReceiver,
     gate: Arc<CommitGate>,
     view: Arc<ChildView>,
+    stop: CancellationToken,
 ) {
     let mut buffered = Vec::new();
     loop {
         let notified = gate.notify.notified();
         tokio::pin!(notified);
-        if gate.ready.load(Ordering::SeqCst) {
+        if gate.ready.load(Ordering::SeqCst) || stop.is_cancelled() {
             break;
         }
         tokio::select! {
             biased;
+            _ = stop.cancelled() => break,
             event = events.recv() => {
                 match event {
                     Some(event) => buffered.push(event),
@@ -2404,8 +2463,33 @@ async fn supervise_child(
     for event in buffered {
         apply_child_event(&shared, &agent_id, &view, &mut partial, &mut noticed, event).await;
     }
-    while let Some(event) = events.recv().await {
-        apply_child_event(&shared, &agent_id, &view, &mut partial, &mut noticed, event).await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                while let Ok(event) = events.try_recv() {
+                    apply_child_event(&shared, &agent_id, &view, &mut partial, &mut noticed, event)
+                        .await;
+                }
+                return;
+            }
+            event = events.recv() => {
+                match event {
+                    Some(event) => {
+                        apply_child_event(
+                            &shared,
+                            &agent_id,
+                            &view,
+                            &mut partial,
+                            &mut noticed,
+                            event,
+                        )
+                        .await;
+                    }
+                    None => return,
+                }
+            }
+        }
     }
 }
 
@@ -2642,6 +2726,54 @@ fn install_parent_hooks(shared: &Arc<Shared>) {
     }));
 }
 
+fn record_tier(record: &SubagentRecord) -> u8 {
+    if record.resident {
+        0
+    } else if record.reload_failure.is_some() {
+        1
+    } else if record.reloadable {
+        2
+    } else {
+        3
+    }
+}
+
+/// Lower sorts out of the cache first. A reload failure stays ahead of both
+/// plain tombstones and healthy reloadable rows so the full cache can still show it.
+fn trim_class(record: &SubagentRecord) -> u8 {
+    if record.reload_failure.is_some() {
+        2
+    } else if record.reloadable {
+        1
+    } else {
+        0
+    }
+}
+
+fn sort_visible_records(records: &mut [SubagentRecord]) {
+    records.sort_by(|left, right| {
+        record_tier(left)
+            .cmp(&record_tier(right))
+            .then_with(|| right.updated_at.cmp(&left.updated_at))
+            .then_with(|| left.snapshot.agent_id.cmp(&right.snapshot.agent_id))
+    });
+}
+
+/// Keep every resident, then fill the remaining rows with reloadable agents
+/// and only then the newest non-reloadable tombstones.
+fn take_visible(mut records: Vec<SubagentRecord>) -> (Vec<SubagentRecord>, bool) {
+    sort_visible_records(&mut records);
+    let resident_count = records.iter().filter(|record| record.resident).count();
+    let keep = resident_count.max(MAX_LIST_ROWS.min(records.len()));
+    let truncated = records.len() > keep;
+    records.truncate(keep);
+    (records, truncated)
+}
+
+fn retain_hot_cache(records: Vec<SubagentRecord>) -> Vec<SubagentRecord> {
+    take_visible(records).0
+}
+
 fn trim_record_cache(state: &mut ManagerState) {
     while state.records.len() > MAX_LIST_ROWS {
         let victim = state
@@ -2653,9 +2785,9 @@ fn trim_record_cache(state: &mut ManagerState) {
                     && !state.loading.contains(*id)
             })
             .min_by(|left, right| {
-                left.1
-                    .updated_at
-                    .cmp(&right.1.updated_at)
+                trim_class(left.1)
+                    .cmp(&trim_class(right.1))
+                    .then_with(|| left.1.updated_at.cmp(&right.1.updated_at))
                     .then_with(|| left.0.cmp(right.0))
             })
             .map(|(id, _)| id.clone());
@@ -3054,9 +3186,11 @@ async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {
             StopWait::Ready(Err(format!("child handle missing for {id}"))),
         );
     };
-    if let Some(task) = resident.events.take() {
-        task.abort();
-    }
+    // Leave the event supervisor running so a turn that already finished can
+    // still record Completed or Failed. Aborting it here made untrack treat
+    // that agent as a crash.
+    let events_task = resident.events.take();
+    let events_stop = resident.events_stop.clone();
     let (tx, rx) = watch::channel(None::<Result<(), String>>);
     resident.stop_rx = Some(rx.clone());
     state.stopping.insert(id.clone());
@@ -3066,22 +3200,48 @@ async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {
     let id_for_task = id.clone();
     tokio::spawn(async move {
         let result = handle.shutdown().await;
-        let _ = tx.send(Some(result.clone()));
         if let Err(message) = result {
-            restore_after_stop_failure(&shared_for_task, &id_for_task, handle, message);
+            restore_after_stop_failure(
+                &shared_for_task,
+                &id_for_task,
+                handle,
+                events_task,
+                message.clone(),
+            );
+            let _ = tx.send(Some(Err(message)));
+            return;
         }
+        drop(handle);
+        events_stop.cancel();
+        if let Some(task) = events_task {
+            let _ = task.await;
+        }
+        let _ = tx.send(Some(Ok(())));
     });
     (id, StopWait::Watch(rx))
 }
 
-fn restore_after_stop_failure(shared: &Shared, id: &str, handle: SessionHandle, message: String) {
+fn restore_after_stop_failure(
+    shared: &Shared,
+    id: &str,
+    handle: SessionHandle,
+    events: Option<JoinHandle<()>>,
+    message: String,
+) {
     let mut state = shared
         .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(resident) = state.runtimes.get_mut(id) {
         resident.handle = Some(handle);
+        if resident.events.is_none() {
+            resident.events = events;
+        } else if let Some(task) = events {
+            task.abort();
+        }
         resident.stop_failed = Some(format!("{id} {message}"));
+    } else if let Some(task) = events {
+        task.abort();
     }
     state.stopping.remove(id);
 }
@@ -3124,6 +3284,25 @@ fn untrack(shared: &Shared, id: &str) {
         }
         record.resident = false;
         record.snapshot.resident = false;
+        if matches!(
+            record.snapshot.status,
+            SubagentStatus::Pending | SubagentStatus::Running
+        ) {
+            if let Some(live) = state.runtimes.get(id).and_then(|resident| {
+                *resident
+                    .view
+                    .live_status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            }) {
+                if matches!(
+                    live,
+                    SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Cancelled
+                ) {
+                    record.snapshot.status = live;
+                }
+            }
+        }
         match record.snapshot.status {
             SubagentStatus::Pending | SubagentStatus::Running => {
                 record.snapshot.status = SubagentStatus::Interrupted;
