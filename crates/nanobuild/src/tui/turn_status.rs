@@ -180,6 +180,7 @@ impl TurnStatus {
             | SessionEvent::McpServersUpdated { .. }
             | SessionEvent::TurnPreparing { .. }
             | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::SubagentTranscript { .. }
             | SessionEvent::Notice { .. }
             | SessionEvent::TodosUpdated { .. }
             | SessionEvent::ImagesOmitted

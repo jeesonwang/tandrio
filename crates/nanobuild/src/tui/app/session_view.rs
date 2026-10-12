@@ -90,6 +90,10 @@ impl SessionView for TuiView {
     }
 
     fn apply_event(&mut self, event: &SessionEvent) {
+        // The wrapper is the child stream. Do not apply its text or tools here.
+        if matches!(event, SessionEvent::SubagentTranscript { .. }) {
+            return;
+        }
         if let SessionEvent::Notice { text } = event {
             self.toast(text, Duration::from_secs(2), ToastKind::Info);
             return;

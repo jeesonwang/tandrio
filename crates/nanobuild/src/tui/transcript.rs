@@ -383,7 +383,8 @@ impl TranscriptModel {
             | SessionEvent::ExtensionOperationUpdated { .. }
             | SessionEvent::McpServersUpdated { .. }
             | SessionEvent::TurnPreparing { .. }
-            | SessionEvent::SubagentUpdated { .. } => {}
+            | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::SubagentTranscript { .. } => {}
             SessionEvent::ToolOutputDelta {
                 call_id,
                 name,

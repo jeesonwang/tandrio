@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use protocol::ConversationItem;
 use tokio_util::sync::CancellationToken;
 use tools::{
     SubagentControl, SubagentDelivery, SubagentError, SubagentInterruptResult, SubagentListResult,
@@ -99,5 +100,9 @@ impl SubagentControl for SubagentControlSlot {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .is_some_and(|control| control.has_open_agents())
+    }
+
+    fn read_transcript(&self, id: &str) -> Result<Vec<ConversationItem>, SubagentError> {
+        self.bound()?.read_transcript(id)
     }
 }

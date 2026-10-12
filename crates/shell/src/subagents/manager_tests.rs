@@ -1219,3 +1219,154 @@ async fn segment_display_tracks_the_accepted_task() {
     answers.abort();
     fixture.stop().await;
 }
+
+fn transcript_scratch() -> tempfile::TempDir {
+    if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
+        if let Ok(dir) = tempfile::TempDir::new_in(target) {
+            return dir;
+        }
+    }
+    tempfile::TempDir::new_in(std::env::current_dir().expect("cwd")).expect("scratch")
+}
+
+fn set_session_path(fixture: &Fixture, id: &str, path: &std::path::Path) {
+    let mut state = fixture.manager.shared.state.lock().unwrap();
+    let record = state.records.get_mut(id).expect("record");
+    record.snapshot.session_path = Some(path.display().to_string());
+}
+
+#[tokio::test]
+async fn child_transcript_is_mirrored_without_parent_text() {
+    let fixture = Fixture::new().await;
+    install_resident(&fixture, "aa", "seg").await;
+    let mut events = fixture.handle.subscribe().expect("events");
+    let child_text = "child-only transcript line";
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::TextDelta {
+            text: child_text.into(),
+        },
+    )
+    .await;
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::ToolStarted {
+            call_id: "gated".into(),
+            name: "read_file".into(),
+            summary: "src/auth.rs".into(),
+            display: None,
+        },
+    )
+    .await;
+    push_child(&fixture, "aa", SessionEvent::Usage { used_tokens: 9 }).await;
+
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(
+        snap.activity_name, None,
+        "a tool the snapshot gate drops is still mirrored"
+    );
+    let mut mirrored = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let SessionEvent::SubagentTranscript { agent_id, event } = event {
+            assert_eq!(agent_id, "aa");
+            mirrored.push(*event);
+        }
+    }
+    assert!(
+        mirrored.iter().any(|event| matches!(
+            event,
+            SessionEvent::TextDelta { text } if text == child_text
+        )),
+        "missing mirrored text: {mirrored:?}"
+    );
+    assert!(
+        mirrored.iter().any(|event| matches!(
+            event,
+            SessionEvent::ToolStarted { name, summary, .. }
+                if name == "read_file" && summary == "src/auth.rs"
+        )),
+        "missing mirrored tool: {mirrored:?}"
+    );
+    assert!(
+        !mirrored
+            .iter()
+            .any(|event| matches!(event, SessionEvent::Usage { .. })),
+        "usage was forwarded: {mirrored:?}"
+    );
+    let items = fixture.handle.items().await.expect("items");
+    let rendered = format!("{items:?}");
+    assert!(
+        !rendered.contains(child_text),
+        "parent items contain child text: {rendered}"
+    );
+
+    assert!(
+        fixture.manager.read_transcript("aa").is_err(),
+        "a session path that has not been written must fail"
+    );
+    assert!(matches!(
+        fixture.manager.read_transcript("zz"),
+        Err(SubagentError::NotFound)
+    ));
+
+    let scratch = transcript_scratch();
+    let replayed = "replayed child line";
+    let item = protocol::ConversationItem::user(replayed);
+    let line = serde_json::to_string(&item).expect("item");
+    let body = format!("{{\"schema_version\":2}}\n{line}\n");
+    let real = scratch.path().join("child.jsonl");
+    std::fs::write(&real, &body).expect("jsonl");
+    set_session_path(&fixture, "aa", &real);
+    let loaded = fixture.manager.read_transcript("aa").expect("replay");
+    assert_eq!(loaded.len(), 1);
+    match &loaded[0] {
+        protocol::ConversationItem::User(user) => assert_eq!(user.content, replayed),
+        other => panic!("expected user item, got {other:?}"),
+    }
+
+    let linked_file = scratch.path().join("linked.jsonl");
+    std::os::unix::fs::symlink(&real, &linked_file).expect("symlink");
+    set_session_path(&fixture, "aa", &linked_file);
+    let err = fixture
+        .manager
+        .read_transcript("aa")
+        .expect_err("leaf symlink");
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains(replayed), "{shown}");
+    assert!(!shown.contains("linked.jsonl"), "{shown}");
+    assert_eq!(std::fs::read(&real).expect("target"), body.as_bytes());
+
+    let real_dir = scratch.path().join("real-dir");
+    std::fs::create_dir(&real_dir).expect("dir");
+    let nested = real_dir.join("nested.jsonl");
+    std::fs::write(&nested, &body).expect("nested");
+    let linked_dir = scratch.path().join("linked-dir");
+    std::os::unix::fs::symlink(&real_dir, &linked_dir).expect("dir symlink");
+    set_session_path(&fixture, "aa", &linked_dir.join("nested.jsonl"));
+    let err = fixture
+        .manager
+        .read_transcript("aa")
+        .expect_err("intermediate symlink");
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains(replayed), "{shown}");
+    assert_eq!(
+        std::fs::read(&nested).expect("nested target"),
+        body.as_bytes()
+    );
+
+    let damaged = scratch.path().join("damaged.jsonl");
+    let payload = "SECRET_TRANSCRIPT_BYTES";
+    std::fs::write(&damaged, format!("{{{payload}}}\n")).expect("damaged");
+    set_session_path(&fixture, "aa", &damaged);
+    let err = fixture
+        .manager
+        .read_transcript("aa")
+        .expect_err("damaged jsonl");
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains(payload), "{shown}");
+    assert!(damaged.is_file());
+
+    fixture.stop().await;
+}

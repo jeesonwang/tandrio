@@ -161,9 +161,15 @@ pub enum SessionEvent {
         prompt_id: String,
         step: TurnPreparation,
     },
-    /// Aggregate child status. Child text, usage, and turn endings stay off this channel.
+    /// Aggregate child status. Child display events travel as `SubagentTranscript`
+    /// and are not parent text. Usage stays off this channel.
     SubagentUpdated {
         snapshot: SubagentSnapshot,
+    },
+    /// One child display event. The inner event is boxed so it cannot nest directly.
+    SubagentTranscript {
+        agent_id: String,
+        event: Box<SessionEvent>,
     },
 }
 

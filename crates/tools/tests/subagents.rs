@@ -172,6 +172,10 @@ impl SubagentControl for FakeControl {
     fn has_open_agents(&self) -> bool {
         self.open.load(Ordering::SeqCst)
     }
+
+    fn read_transcript(&self, _id: &str) -> Result<Vec<protocol::ConversationItem>, SubagentError> {
+        Err(SubagentError::NotFound)
+    }
 }
 
 fn ctx() -> ToolContext {

@@ -186,6 +186,7 @@ fn write_headless_event(
                 snapshot.agent_id, snapshot.status
             )?;
         }
+        // SubagentTranscript stays in this arm. Do not print the inner text or agent id.
         _ => {}
     }
     Ok(false)

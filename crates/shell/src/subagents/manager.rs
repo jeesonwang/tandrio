@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::io::{BufRead, Read};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use protocol::{SubagentNoticeDraft, SubagentNoticeStatus};
+use protocol::{ConversationItem, SubagentNoticeDraft, SubagentNoticeStatus};
 use tokio::sync::{oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -638,6 +639,29 @@ impl SubagentManager {
 
     pub fn live_supervisors(&self) -> usize {
         self.shared.live.load(Ordering::SeqCst)
+    }
+
+    pub fn read_transcript(&self, id: &str) -> Result<Vec<ConversationItem>, SubagentError> {
+        if !valid_agent_id(id) {
+            return Err(SubagentError::NotFound);
+        }
+        let path = {
+            let state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(record) = state.records.get(id) {
+                record.snapshot.session_path.clone()
+            } else {
+                drop(state);
+                self.shared.store.read_record(id)?.snapshot.session_path
+            }
+        };
+        let Some(path) = path else {
+            return Err(transcript_unavailable());
+        };
+        read_transcript_file(Path::new(&path))
     }
 
     pub fn lookup(&self, id: &str) -> Result<SubagentSnapshot, SubagentError> {
@@ -1543,6 +1567,10 @@ impl SubagentControl for SubagentManager {
 
     fn has_open_agents(&self) -> bool {
         SubagentManager::has_open_agents(self)
+    }
+
+    fn read_transcript(&self, id: &str) -> Result<Vec<ConversationItem>, SubagentError> {
+        SubagentManager::read_transcript(self, id)
     }
 }
 
@@ -2957,6 +2985,8 @@ async fn apply_child_event(
     noticed: &mut BTreeSet<String>,
     event: SessionEvent,
 ) {
+    // The snapshot gate below can drop a tool. The mirror is the child stream.
+    mirror_child_display(shared, agent_id, &event);
     match event {
         SessionEvent::PromptStarted { prompt_id, .. } => {
             partial.clear();
@@ -3054,6 +3084,128 @@ async fn apply_child_event(
         }
         _ => {}
     }
+}
+
+fn mirror_child_display(shared: &Shared, agent_id: &str, event: &SessionEvent) {
+    if !mirrored_child_event(event) {
+        return;
+    }
+    let _ = shared.parent.events.send(SessionEvent::SubagentTranscript {
+        agent_id: agent_id.to_string(),
+        event: Box::new(event.clone()),
+    });
+}
+
+fn mirrored_child_event(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::PromptStarted { .. }
+            | SessionEvent::TextDelta { .. }
+            | SessionEvent::ReasoningDelta { .. }
+            | SessionEvent::ToolCallPrepared { .. }
+            | SessionEvent::ToolStarted { .. }
+            | SessionEvent::ToolFinished { .. }
+            | SessionEvent::TurnEnded { .. }
+    )
+}
+
+fn transcript_unavailable() -> SubagentError {
+    SubagentError::Persistence("transcript unavailable".into())
+}
+
+/// Highest header `chat` currently accepts. A newer header is damaged.
+const TRANSCRIPT_SCHEMA_VERSION: u32 = 3;
+const TRANSCRIPT_LINE_MAX: usize = 16 * 1024 * 1024;
+
+fn read_transcript_file(path: &Path) -> Result<Vec<ConversationItem>, SubagentError> {
+    if path.as_os_str().is_empty() {
+        return Err(transcript_unavailable());
+    }
+    reject_symlink_components(path)?;
+    let file = std::fs::File::open(path).map_err(|_| transcript_unavailable())?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut items = Vec::new();
+    let mut saw_content = false;
+    let mut header_pending = true;
+    loop {
+        buf.clear();
+        let mut limited = reader.by_ref().take((TRANSCRIPT_LINE_MAX + 2) as u64);
+        let n = limited
+            .read_until(b'\n', &mut buf)
+            .map_err(|_| transcript_unavailable())?;
+        if n == 0 {
+            break;
+        }
+        let has_newline = buf.last() == Some(&b'\n');
+        if !has_newline || buf.len() > TRANSCRIPT_LINE_MAX + 2 {
+            return Err(transcript_unavailable());
+        }
+        let mut end = buf.len() - 1;
+        if end > 0 && buf[end - 1] == b'\r' {
+            end -= 1;
+        }
+        if end > TRANSCRIPT_LINE_MAX {
+            return Err(transcript_unavailable());
+        }
+        let text = std::str::from_utf8(&buf[..end]).map_err(|_| transcript_unavailable())?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_content = true;
+        if header_pending {
+            header_pending = false;
+            if let Some(version) = schema_header_version(trimmed) {
+                if version > TRANSCRIPT_SCHEMA_VERSION {
+                    return Err(transcript_unavailable());
+                }
+                continue;
+            }
+        }
+        let item = serde_json::from_str::<ConversationItem>(trimmed)
+            .map_err(|_| transcript_unavailable())?;
+        items.push(item);
+    }
+    if !saw_content {
+        return Err(transcript_unavailable());
+    }
+    Ok(items)
+}
+
+fn schema_header_version(trimmed: &str) -> Option<u32> {
+    let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let obj = value.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let version = obj.get("schema_version")?.as_u64()?;
+    u32::try_from(version).ok()
+}
+
+/// Every component, including the leaf. `symlink_metadata` on the full path
+/// would follow an intermediate link, so stop at the first symlink and do not open it.
+fn reject_symlink_components(path: &Path) -> Result<(), SubagentError> {
+    let mut acc = PathBuf::new();
+    let mut saw = false;
+    for component in path.components() {
+        saw = true;
+        match component {
+            std::path::Component::Prefix(prefix) => acc.push(prefix.as_os_str()),
+            std::path::Component::RootDir => acc.push(component.as_os_str()),
+            std::path::Component::CurDir => acc.push("."),
+            std::path::Component::ParentDir => acc.push(".."),
+            std::path::Component::Normal(part) => acc.push(part),
+        }
+        let meta = std::fs::symlink_metadata(&acc).map_err(|_| transcript_unavailable())?;
+        if meta.file_type().is_symlink() {
+            return Err(transcript_unavailable());
+        }
+    }
+    if !saw {
+        return Err(transcript_unavailable());
+    }
+    Ok(())
 }
 
 fn ensure_admitting(shared: &Shared) -> Result<(), SubagentError> {

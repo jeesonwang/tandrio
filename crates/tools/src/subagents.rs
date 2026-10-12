@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use protocol::InvocationOutcome;
+use protocol::{ConversationItem, InvocationOutcome};
 
 use crate::presentation::MAX_DISPLAY_BYTES;
 use crate::schema::IntegerSchema;
@@ -155,6 +155,10 @@ pub trait SubagentControl: Send + Sync {
     async fn shutdown(&self) -> Result<(), SubagentError>;
     async fn snapshots(&self) -> Result<Vec<SubagentSnapshot>, SubagentError>;
     fn has_open_agents(&self) -> bool;
+    /// Child JSONL for a closed view. A symlink at any path component, a missing
+    /// file, or a damaged line is an error. The error does not include the path
+    /// or file bytes.
+    fn read_transcript(&self, id: &str) -> Result<Vec<ConversationItem>, SubagentError>;
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
