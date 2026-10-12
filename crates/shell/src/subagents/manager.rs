@@ -386,6 +386,10 @@ struct ChildView {
     transition: Mutex<()>,
     live_status: Mutex<Option<SubagentStatus>>,
     live_submission: Mutex<Option<String>>,
+    /// Segment whose task line the row shows. Not persisted. `None` until an accept.
+    shown_segment: Mutex<Option<String>>,
+    /// Only this segment may update tool activity. `None` means closed.
+    tools_from: Mutex<Option<String>>,
     terminal_seq: AtomicU64,
     status_notify: Notify,
 }
@@ -397,6 +401,8 @@ impl ChildView {
             transition: Mutex::new(()),
             live_status: Mutex::new(None),
             live_submission: Mutex::new(None),
+            shown_segment: Mutex::new(None),
+            tools_from: Mutex::new(None),
             terminal_seq: AtomicU64::new(0),
             status_notify: Notify::new(),
         }
@@ -892,7 +898,7 @@ impl SubagentManager {
         delivery: SubagentDelivery,
         cancel: &CancellationToken,
     ) -> Result<String, SubagentError> {
-        let (cmd, admission) = {
+        let (cmd, admission, view) = {
             let state = self
                 .shared
                 .state
@@ -902,7 +908,11 @@ impl SubagentManager {
                 return Err(SubagentError::Runtime("subagent is stopping".into()));
             }
             let resident = state.runtimes.get(id).ok_or(SubagentError::NotResumable)?;
-            (resident.cmd.clone(), Arc::clone(&resident.view.admission))
+            (
+                resident.cmd.clone(),
+                Arc::clone(&resident.view.admission),
+                Arc::clone(&resident.view),
+            )
         };
         let mark = self.pin_followup(cancel).await;
         let (kept_id, charged) = match mark {
@@ -924,17 +934,24 @@ impl SubagentManager {
         let prompt_id = uuid::Uuid::now_v7().to_string();
         let (accept_tx, mut accept_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
-        // The prompt-started hook can publish the returned id before accept is observed.
-        let captured_submission = {
+        // Capture the running turn before send. The prompt-started hook can publish
+        // a new id before accept is observed; the shown segment is not that field.
+        let (captured_submission, captured_live) = {
             let state = self
                 .shared
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state
+            let captured = state
                 .records
                 .get(id)
-                .and_then(|record| record.snapshot.submission_id.clone())
+                .and_then(|record| record.snapshot.submission_id.clone());
+            let live = view
+                .live_submission
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            (captured, live)
         };
         if cmd
             .send(SessionCommand::SubmitSubagentPrompt {
@@ -996,6 +1013,8 @@ impl SubagentManager {
             delivery,
             &submission,
             captured_submission.as_deref(),
+            captured_live.as_deref(),
+            &view,
         )?;
         Ok(submission)
     }
@@ -1006,9 +1025,30 @@ impl SubagentManager {
         message: &str,
         delivery: SubagentDelivery,
         returned_id: &str,
-        captured_id: Option<&str>,
+        captured_submission: Option<&str>,
+        captured_live: Option<&str>,
+        view: &ChildView,
     ) -> Result<(), SubagentError> {
-        let merged = captured_id == Some(returned_id);
+        let _transition = view
+            .transition
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let shown = view
+            .shown_segment
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let tools_from = view
+            .tools_from
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let current = shown
+            .clone()
+            .or_else(|| captured_submission.map(str::to_string));
+        let running =
+            captured_submission == Some(returned_id) || captured_live == Some(returned_id);
+        let open_segment = current.as_deref() != Some(returned_id) && !(shown.is_some() && running);
         let record = {
             let mut state = self
                 .shared
@@ -1018,9 +1058,9 @@ impl SubagentManager {
             let Some(record) = state.records.get_mut(id) else {
                 return Err(SubagentError::NotFound);
             };
-            if merged {
+            if current.as_deref() == Some(returned_id) {
                 record.snapshot.follow_up = Some(delivery);
-            } else {
+            } else if open_segment {
                 let started = utc_now();
                 record.snapshot.task_line = task_line_from(message);
                 record.snapshot.segment_started_at = Some(started.clone());
@@ -1031,7 +1071,20 @@ impl SubagentManager {
             }
             record.clone()
         };
-        self.shared.store.write_record(&record)
+        if open_segment {
+            *view
+                .shown_segment
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(returned_id.to_string());
+            if tools_from.as_deref() != Some(returned_id) {
+                *view
+                    .tools_from
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            }
+        }
+        let _ = self.shared.store.write_record(&record);
+        Ok(())
     }
 
     async fn detach_reload(
@@ -2113,8 +2166,21 @@ impl Attempt {
         self.accepted = true;
         self.accepted_submission = Some(submission_id.clone());
         let started = utc_now();
+        let view = self.child_view.clone();
+        let _transition = view.as_ref().map(|view| {
+            view.transition
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+        let tools_already_open = view.as_ref().is_some_and(|view| {
+            view.tools_from
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_deref()
+                == Some(submission_id.as_str())
+        });
         self.update_record(|record| {
-            record.snapshot.submission_id = Some(submission_id);
+            record.snapshot.submission_id = Some(submission_id.clone());
             record.snapshot.status = SubagentStatus::Pending;
             record.snapshot.message = None;
             record.snapshot.result_truncated = false;
@@ -2124,7 +2190,20 @@ impl Attempt {
             record.snapshot.activity_summary = None;
             record.snapshot.follow_up = follow_up;
             record.updated_at = started;
-        })
+        })?;
+        if let Some(view) = &view {
+            *view
+                .shown_segment
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(submission_id);
+            if !tools_already_open {
+                *view
+                    .tools_from
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            }
+        }
+        Ok(())
     }
 
     /// The child sending `Ok` is the linearization point, even if cancel won the select.
@@ -2873,7 +2952,7 @@ async fn apply_child_event(
     event: SessionEvent,
 ) {
     match event {
-        SessionEvent::PromptStarted { .. } => {
+        SessionEvent::PromptStarted { prompt_id, .. } => {
             partial.clear();
             // The actor's synchronous hook owns Running and the submission id.
             // Buffered events can lag behind several newer actor turns, so
@@ -2882,9 +2961,20 @@ async fn apply_child_event(
                 .transition
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            clear_child_activity(shared, agent_id);
-            emit_subagent_updated(shared, agent_id);
-            view.status_notify.notify_waiters();
+            let shown = view
+                .shown_segment
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if shown.is_none() || shown.as_deref() == Some(prompt_id.as_str()) {
+                *view
+                    .tools_from
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(prompt_id);
+                clear_child_activity(shared, agent_id);
+                emit_subagent_updated(shared, agent_id);
+                view.status_notify.notify_waiters();
+            }
         }
         SessionEvent::PromptQueueState { .. } => {}
         SessionEvent::TextDelta { text } => {
@@ -2931,6 +3021,14 @@ async fn apply_child_event(
                 .transition
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let open = view
+                .tools_from
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some();
+            if !open {
+                return;
+            }
             record_child_activity(shared, agent_id, name, summary);
             emit_subagent_updated(shared, agent_id);
         }

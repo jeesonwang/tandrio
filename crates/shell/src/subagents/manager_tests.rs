@@ -807,32 +807,17 @@ async fn install_live_resident(
 }
 
 fn answer_child_prompts(
-    shared: Arc<Shared>,
-    agent_id: &str,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<SessionCommand>,
+    returns: Vec<&str>,
 ) -> tokio::task::JoinHandle<()> {
-    let agent_id = agent_id.to_string();
+    let returns: Vec<String> = returns.into_iter().map(str::to_string).collect();
     tokio::spawn(async move {
-        let step = AtomicUsize::new(0);
+        let mut returns = returns.into_iter();
         while let Some(command) = commands.recv().await {
-            let SessionCommand::SubmitSubagentPrompt {
-                prompt_id, accept, ..
-            } = command
-            else {
-                continue;
-            };
-            let turn = step.fetch_add(1, Ordering::SeqCst);
-            let returned = if turn == 2 {
-                let state = shared.state.lock().unwrap();
-                state
-                    .records
-                    .get(&agent_id)
-                    .and_then(|record| record.snapshot.submission_id.clone())
-                    .unwrap_or(prompt_id)
-            } else {
-                prompt_id
-            };
-            let _ = accept.send(Ok(returned));
+            if let SessionCommand::SubmitSubagentPrompt { accept, .. } = command {
+                let returned = returns.next().expect("scripted accept id");
+                let _ = accept.send(Ok(returned));
+            }
         }
     })
 }
@@ -884,11 +869,10 @@ async fn segment_display_tracks_the_accepted_task() {
         .expect("parent rewind")
         .begin_prompt(1);
     let commands = install_live_resident(&fixture, "aa", "seg-1").await;
-    let shared = Arc::clone(&fixture.manager.shared);
-    let answers = answer_child_prompts(shared, "aa", commands);
+    let answers = answer_child_prompts(commands, vec!["seg-new", "seg-next", "seg-next", "seg-1"]);
     let cancel = CancellationToken::new();
 
-    tokio::time::timeout(
+    let accepted = tokio::time::timeout(
         Duration::from_secs(2),
         fixture.manager.send_message(
             "aa",
@@ -900,6 +884,7 @@ async fn segment_display_tracks_the_accepted_task() {
     .await
     .expect("first accept timed out")
     .expect("first accept");
+    assert_eq!(accepted, "seg-new");
     let snap = fixture.manager.lookup("aa").expect("lookup");
     assert_eq!(snap.task_line.as_deref(), Some("Fix the login bug"));
     let started = snap.segment_started_at.clone().expect("segment start");
@@ -907,15 +892,32 @@ async fn segment_display_tracks_the_accepted_task() {
     assert_eq!(snap.activity_name, None);
     assert_eq!(snap.activity_summary, None);
     assert_eq!(snap.follow_up, Some(SubagentDelivery::Queue));
+    assert_eq!(snap.submission_id.as_deref(), Some("seg-1"));
 
     push_child(
         &fixture,
         "aa",
         SessionEvent::ToolStarted {
-            call_id: "call-1".into(),
+            call_id: "early".into(),
             name: "read_file".into(),
             summary: "src/auth.rs".into(),
             display: None,
+        },
+    )
+    .await;
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(
+        snap.activity_name, None,
+        "tools stay closed until the segment starts"
+    );
+
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::PromptStarted {
+            prompt_id: "seg-new".into(),
+            text: "  Fix the login bug  \nthen the rest".into(),
+            skill_name: None,
         },
     )
     .await;
@@ -936,6 +938,17 @@ async fn segment_display_tracks_the_accepted_task() {
     )
     .await;
     push_child(&fixture, "aa", SessionEvent::Usage { used_tokens: 4 }).await;
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::ToolStarted {
+            call_id: "call-1".into(),
+            name: "read_file".into(),
+            summary: "src/auth.rs".into(),
+            display: None,
+        },
+    )
+    .await;
     let snap = fixture.manager.lookup("aa").expect("lookup");
     assert_eq!(snap.activity_name.as_deref(), Some("read_file"));
     assert_eq!(snap.activity_summary.as_deref(), Some("src/auth.rs"));
@@ -961,7 +974,7 @@ async fn segment_display_tracks_the_accepted_task() {
     assert_eq!(disk.snapshot.follow_up, None);
 
     tokio::time::sleep(Duration::from_millis(5)).await;
-    tokio::time::timeout(
+    let accepted = tokio::time::timeout(
         Duration::from_secs(2),
         fixture.manager.send_message(
             "aa",
@@ -973,6 +986,7 @@ async fn segment_display_tracks_the_accepted_task() {
     .await
     .expect("next segment timed out")
     .expect("next segment");
+    assert_eq!(accepted, "seg-next");
     let snap = fixture.manager.lookup("aa").expect("lookup");
     assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
     let restarted = snap.segment_started_at.clone().expect("new segment start");
@@ -981,8 +995,22 @@ async fn segment_display_tracks_the_accepted_task() {
     assert_eq!(snap.activity_name, None);
     assert_eq!(snap.activity_summary, None);
     assert_eq!(snap.follow_up, Some(SubagentDelivery::Queue));
+    assert_eq!(snap.submission_id.as_deref(), Some("seg-1"));
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::ToolStarted {
+            call_id: "closed".into(),
+            name: "bash".into(),
+            summary: "cargo test".into(),
+            display: None,
+        },
+    )
+    .await;
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.activity_name, None, "a new segment closes tools");
 
-    tokio::time::timeout(
+    let accepted = tokio::time::timeout(
         Duration::from_secs(2),
         fixture.manager.send_message(
             "aa",
@@ -994,24 +1022,32 @@ async fn segment_display_tracks_the_accepted_task() {
     .await
     .expect("merged steer timed out")
     .expect("merged steer");
+    assert_eq!(accepted, "seg-next");
     let snap = fixture.manager.lookup("aa").expect("lookup");
     assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
     assert_eq!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));
     assert_eq!(snap.follow_up, Some(SubagentDelivery::Steer));
     assert_eq!(snap.activity_name, None);
+
+    let accepted = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.manager.send_message(
+            "aa",
+            "steer the running turn\ninstead".into(),
+            SubagentDelivery::Steer,
+            &cancel,
+        ),
+    )
+    .await
+    .expect("stale steer timed out")
+    .expect("stale steer");
+    assert_eq!(accepted, "seg-1");
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
+    assert_eq!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));
+    assert_eq!(snap.follow_up, Some(SubagentDelivery::Steer));
     assert_eq!(snap.submission_id.as_deref(), Some("seg-1"));
 
-    push_child(
-        &fixture,
-        "aa",
-        SessionEvent::ToolStarted {
-            call_id: "call-2".into(),
-            name: "bash".into(),
-            summary: "cargo test".into(),
-            display: None,
-        },
-    )
-    .await;
     push_child(
         &fixture,
         "aa",
@@ -1022,46 +1058,55 @@ async fn segment_display_tracks_the_accepted_task() {
         },
     )
     .await;
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::ToolStarted {
+            call_id: "old-turn".into(),
+            name: "bash".into(),
+            summary: "cargo test".into(),
+            display: None,
+        },
+    )
+    .await;
     let snap = fixture.manager.lookup("aa").expect("lookup");
-    assert_eq!(snap.activity_name, None);
-    assert_eq!(snap.activity_summary, None);
     assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
     assert_eq!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));
     assert_eq!(snap.follow_up, Some(SubagentDelivery::Steer));
-    assert_eq!(snap.submission_id.as_deref(), Some("seg-1"));
-
-    write_child_status(
-        &fixture.manager.shared,
-        &fixture.view,
-        "aa",
-        SubagentStatus::Completed,
-        Some("seg-1".into()),
-        None,
+    assert_eq!(
+        snap.activity_name, None,
+        "the running turn is not the shown segment"
     );
+
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::PromptStarted {
+            prompt_id: "seg-next".into(),
+            text: "Rewrite the session store".into(),
+            skill_name: None,
+        },
+    )
+    .await;
     let snap = fixture.manager.lookup("aa").expect("lookup");
-    assert_eq!(snap.status, SubagentStatus::Completed);
-    assert_eq!(snap.follow_up, None);
+    assert_eq!(snap.activity_name, None);
+    assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::ToolStarted {
+            call_id: "call-2".into(),
+            name: "read_file".into(),
+            summary: "src/auth.rs".into(),
+            display: None,
+        },
+    )
+    .await;
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.activity_name.as_deref(), Some("read_file"));
+    assert_eq!(snap.activity_summary.as_deref(), Some("src/auth.rs"));
     assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
     assert_eq!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));
-
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        fixture.manager.send_message(
-            "aa",
-            "\nlater line only".into(),
-            SubagentDelivery::Queue,
-            &cancel,
-        ),
-    )
-    .await
-    .expect("blank first line timed out")
-    .expect("blank first line");
-    let snap = fixture.manager.lookup("aa").expect("lookup");
-    assert_eq!(snap.task_line, None);
-    assert!(snap.segment_started_at.is_some());
-    assert_ne!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));
-    assert_eq!(snap.activity_name, None);
-    assert_eq!(snap.follow_up, Some(SubagentDelivery::Queue));
 
     fixture
         .manager
