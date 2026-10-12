@@ -692,21 +692,9 @@ impl TranscriptModel {
                 }
             }
             SubagentToolKind::Send => {
-                let parsed = index.and_then(|index| match &self.entries[index] {
-                    TranscriptEntry::SubagentSlot {
-                        agent_id,
-                        task_line,
-                        delivery,
-                        ..
-                    } => Some((agent_id.clone(), task_line.clone(), *delivery)),
-                    _ => None,
-                });
                 if let Some(index) = index {
                     self.entries.remove(index);
                     self.bump_revision();
-                }
-                if let Some((agent_id, task_line, delivery)) = parsed {
-                    self.apply_send_success(agent_id.as_deref(), task_line, delivery, preview);
                 }
             }
             SubagentToolKind::Spawn => self.finish_spawn(index, call_id, preview, now),
@@ -767,73 +755,6 @@ impl TranscriptModel {
             self.bump_revision();
         } else {
             self.push_entry(entry);
-        }
-    }
-
-    fn apply_send_success(
-        &mut self,
-        agent_id: Option<&str>,
-        task_line: Option<String>,
-        delivery: Option<tools::SubagentDelivery>,
-        preview: &str,
-    ) {
-        let Some(agent_id) = agent_id else {
-            return;
-        };
-        let Some(index) = self.row_index(agent_id) else {
-            return;
-        };
-        let submission_id = serde_json::from_str::<serde_json::Value>(preview)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("submission_id")
-                    .and_then(|value| value.as_str())
-                    .map(str::to_string)
-            });
-        let changed = match &mut self.entries[index] {
-            TranscriptEntry::SubagentRow {
-                submission_id: current,
-                task_line: quote,
-                status,
-                activity_name,
-                activity_summary,
-                follow_up,
-                segment_started_at,
-                elapsed,
-                ..
-            } => {
-                let merged = match (&submission_id, current.as_ref()) {
-                    (Some(next), Some(current)) => next == current,
-                    _ => false,
-                };
-                if merged {
-                    if delivery.is_some() {
-                        *follow_up = delivery;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    if let Some(task_line) = task_line {
-                        *quote = Some(task_line);
-                    }
-                    *status = tools::SubagentStatus::Running;
-                    *activity_name = None;
-                    *activity_summary = None;
-                    *follow_up = delivery;
-                    if submission_id.is_some() {
-                        *current = submission_id;
-                    }
-                    *segment_started_at = None;
-                    *elapsed = None;
-                    true
-                }
-            }
-            _ => false,
-        };
-        if changed {
-            self.bump_revision();
         }
     }
 
@@ -1137,7 +1058,7 @@ impl TranscriptModel {
                 self.place_history_spawn(entries, agents, &parsed, preview, &call.id, now);
             }
             SubagentToolKind::Send => {
-                self.place_history_send(entries, agents, &parsed, preview, &call.id, now);
+                Self::place_history_send(entries, agents, &parsed, preview);
             }
         }
     }
@@ -1200,13 +1121,10 @@ impl TranscriptModel {
     }
 
     fn place_history_send(
-        &mut self,
-        entries: &mut Vec<TranscriptEntry>,
+        entries: &mut [TranscriptEntry],
         agents: &mut HashMap<String, AgentHist>,
         parsed: &ParsedSubagentArgs,
         preview: &str,
-        call_id: &str,
-        now: DateTime<Local>,
     ) {
         let Some(agent_id) = parsed.agent_id.clone() else {
             return;
@@ -1235,52 +1153,41 @@ impl TranscriptModel {
             hist.status = tools::SubagentStatus::Running;
             hist.follow_up = parsed.delivery;
             if submission_id.is_some() {
-                hist.submission_id = submission_id.clone();
+                hist.submission_id = submission_id;
             }
         }
         let follow_up = hist.follow_up;
         let status = hist.status;
         let task_line = hist.task_line.clone();
         let stored_submission = hist.submission_id.clone();
-        if let Some(entry) = row_entry_mut(entries, &agent_id) {
-            if let TranscriptEntry::SubagentRow {
-                task_line: quote,
-                status: row_status,
-                follow_up: row_follow,
-                submission_id: row_submission,
-                activity_name,
-                activity_summary,
-                segment_started_at,
-                elapsed,
-                ..
-            } = entry
-            {
-                *quote = task_line;
-                *row_status = status;
-                *row_follow = follow_up;
-                *row_submission = stored_submission;
-                if !merged {
-                    *activity_name = None;
-                    *activity_summary = None;
-                    *segment_started_at = None;
-                    *elapsed = None;
-                }
-            }
-            hist.placed = true;
+        // A surviving send can fill the quote. Only a spawn call, or the latest
+        // notice when that call was compacted away, chooses the row position.
+        let Some(entry) = row_entry_mut(entries, &agent_id) else {
             return;
+        };
+        if let TranscriptEntry::SubagentRow {
+            task_line: quote,
+            status: row_status,
+            follow_up: row_follow,
+            submission_id: row_submission,
+            activity_name,
+            activity_summary,
+            segment_started_at,
+            elapsed,
+            ..
+        } = entry
+        {
+            *quote = task_line;
+            *row_status = status;
+            *row_follow = follow_up;
+            *row_submission = stored_submission;
+            if !merged {
+                *activity_name = None;
+                *activity_summary = None;
+                *segment_started_at = None;
+                *elapsed = None;
+            }
         }
-        hist.placed = true;
-        entries.push(subagent_row_entry(
-            self.alloc_id(),
-            Some(call_id.to_string()),
-            agent_id,
-            stored_submission,
-            status,
-            task_line,
-            follow_up,
-            None,
-            now,
-        ));
     }
 
     fn history_row(

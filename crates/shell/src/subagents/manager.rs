@@ -1076,6 +1076,7 @@ impl SubagentManager {
         let running =
             captured_submission == Some(returned_id) || captured_live == Some(returned_id);
         let open_segment = current.as_deref() != Some(returned_id) && !(shown.is_some() && running);
+        let mut published = false;
         let record = {
             let mut state = self
                 .shared
@@ -1087,6 +1088,7 @@ impl SubagentManager {
             };
             if current.as_deref() == Some(returned_id) {
                 record.snapshot.follow_up = Some(delivery);
+                published = true;
             } else if open_segment {
                 let started = utc_now();
                 record.snapshot.task_line = task_line_from(message);
@@ -1095,6 +1097,7 @@ impl SubagentManager {
                 record.snapshot.activity_summary = None;
                 record.snapshot.follow_up = Some(delivery);
                 record.updated_at = started;
+                published = true;
             }
             record.clone()
         };
@@ -1114,6 +1117,9 @@ impl SubagentManager {
                 };
         }
         let _ = self.shared.store.write_record(&record);
+        if published {
+            emit_subagent_updated(&self.shared, id);
+        }
         Ok(())
     }
 
@@ -2236,6 +2242,9 @@ impl Attempt {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             }
+        }
+        if let Some(id) = self.agent_id.clone() {
+            emit_subagent_updated(&self.shared, &id);
         }
         Ok(())
     }

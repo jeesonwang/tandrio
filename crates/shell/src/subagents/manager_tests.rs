@@ -71,6 +71,31 @@ impl Fixture {
     }
 }
 
+async fn recv_subagent_update(
+    events: &mut crate::session::SessionEventReceiver,
+    agent_id: &str,
+    task_line: Option<&str>,
+    follow_up: Option<SubagentDelivery>,
+) -> SubagentSnapshot {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::SubagentUpdated { snapshot })
+                    if snapshot.agent_id == agent_id
+                        && snapshot.task_line.as_deref() == task_line
+                        && snapshot.follow_up == follow_up =>
+                {
+                    return snapshot;
+                }
+                Some(_) => {}
+                None => panic!("event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("subagent update")
+}
+
 #[tokio::test]
 async fn replayed_start_does_not_resurrect_an_actor_finished_turn() {
     let fixture = Fixture::new().await;
@@ -903,6 +928,7 @@ async fn segment_display_tracks_the_accepted_task() {
         vec!["seg-race"],
     );
     let cancel = CancellationToken::new();
+    let mut events = fixture.handle.subscribe().expect("events");
 
     let accepted = tokio::time::timeout(
         Duration::from_secs(2),
@@ -917,6 +943,15 @@ async fn segment_display_tracks_the_accepted_task() {
     .expect("first accept timed out")
     .expect("first accept");
     assert_eq!(accepted, "seg-new");
+    let published = recv_subagent_update(
+        &mut events,
+        "aa",
+        Some("Fix the login bug"),
+        Some(SubagentDelivery::Queue),
+    )
+    .await;
+    assert_eq!(published.task_line.as_deref(), Some("Fix the login bug"));
+    assert_eq!(published.follow_up, Some(SubagentDelivery::Queue));
     let snap = fixture.manager.lookup("aa").expect("lookup");
     assert_eq!(snap.task_line.as_deref(), Some("Fix the login bug"));
     let started = snap.segment_started_at.clone().expect("segment start");
@@ -1019,6 +1054,18 @@ async fn segment_display_tracks_the_accepted_task() {
     .expect("next segment timed out")
     .expect("next segment");
     assert_eq!(accepted, "seg-next");
+    let published = recv_subagent_update(
+        &mut events,
+        "aa",
+        Some("Rewrite the session store"),
+        Some(SubagentDelivery::Queue),
+    )
+    .await;
+    assert_eq!(
+        published.task_line.as_deref(),
+        Some("Rewrite the session store")
+    );
+    assert_eq!(published.follow_up, Some(SubagentDelivery::Queue));
     let snap = fixture.manager.lookup("aa").expect("lookup");
     assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
     let restarted = snap.segment_started_at.clone().expect("new segment start");
@@ -1055,6 +1102,18 @@ async fn segment_display_tracks_the_accepted_task() {
     .expect("merged steer timed out")
     .expect("merged steer");
     assert_eq!(accepted, "seg-next");
+    let published = recv_subagent_update(
+        &mut events,
+        "aa",
+        Some("Rewrite the session store"),
+        Some(SubagentDelivery::Steer),
+    )
+    .await;
+    assert_eq!(
+        published.task_line.as_deref(),
+        Some("Rewrite the session store")
+    );
+    assert_eq!(published.follow_up, Some(SubagentDelivery::Steer));
     let snap = fixture.manager.lookup("aa").expect("lookup");
     assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
     assert_eq!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));

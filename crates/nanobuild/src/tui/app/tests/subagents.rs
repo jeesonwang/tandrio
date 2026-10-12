@@ -168,11 +168,7 @@ fn subagent_view_isolated_from_parent() {
     v.apply_event(&SessionEvent::TextDelta {
         text: "PARENT-VISIBLE".into(),
     });
-    v.apply_event(&prepared(
-        "spawn-1",
-        "spawn_subagent",
-        &serde_json::json!({ "message": "Inspect auth middleware" }).to_string(),
-    ));
+    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
     v.apply_event(&finished(
         "spawn-1",
         "spawn_subagent",
@@ -668,12 +664,7 @@ fn subagent_view_agents_command_is_read_only() {
 #[test]
 fn subagent_row_replaces_the_tool_card() {
     let mut v = TuiView::headless_for_test(80, 24);
-    let task = "Inspect auth middleware\nthen the session store";
-    v.apply_event(&prepared(
-        "spawn-1",
-        "spawn_subagent",
-        &serde_json::json!({ "message": task }).to_string(),
-    ));
+    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
     v.apply_event(&SessionEvent::TextDelta {
         text: "PARENT-AFTER-SLOT".into(),
     });
@@ -683,6 +674,29 @@ fn subagent_row_replaces_the_tool_card() {
         true,
         &spawn_preview("agent-aa11-secret", "pending", "sub-1"),
     ));
+    v.draw().expect("draw");
+    let painted = buffer_text(&v);
+    let row = row_text(&v, "Subagent");
+    assert!(row.contains("running"), "{row}");
+    assert!(!row.contains("Inspect auth middleware"), "{row}");
+    assert!(
+        !painted.contains("spawn_subagent"),
+        "tool name leaked\n{painted}"
+    );
+    assert!(
+        !painted.contains("agent-aa11-secret"),
+        "agent id leaked\n{painted}"
+    );
+    assert!(!painted.contains("agent_id"), "{painted}");
+    let row_y = find_row(&v, "Subagent").expect("row");
+    let after_y = find_row(&v, "PARENT-AFTER-SLOT").expect("later parent text");
+    assert!(
+        row_y < after_y,
+        "reserved slot fell to the end: row {row_y} text {after_y}\n{painted}"
+    );
+    let mut accepted = snapshot("agent-aa11-secret", SubagentStatus::Pending);
+    accepted.task_line = Some("Inspect auth middleware".into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: accepted });
     v.draw().expect("draw");
     let painted = buffer_text(&v);
     let row = row_text(&v, "Inspect auth middleware");
@@ -765,17 +779,72 @@ fn subagent_row_replaces_the_tool_card() {
     assert!(row.contains("“Snapshot task”"), "{row}");
     assert!(!painted.contains("NOTICE-BODY-NOT-QUOTE"), "{painted}");
     assert!(!painted.contains("completed"), "{painted}");
+
+    let send_args = serde_json::json!({
+        "id": "notice-agent",
+        "message": "Send quote line\nmore",
+        "delivery": "steer"
+    })
+    .to_string();
+    let send_items = [
+        ConversationItem::user("ask"),
+        ConversationItem::assistant("BEFORE-NOTICE", Vec::new()),
+        notice(
+            "notice-agent",
+            SubagentNoticeStatus::Completed,
+            "NOTICE-BODY-NOT-QUOTE",
+        ),
+        ConversationItem::assistant("BETWEEN-NOTICE-AND-SEND", Vec::new()),
+        ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "send-h".into(),
+                name: "send_subagent_message".into(),
+                arguments: send_args,
+            }],
+        ),
+        ConversationItem::tool_result(
+            "send-h",
+            serde_json::json!({ "submission_id": "sub-s" }).to_string(),
+        ),
+        ConversationItem::assistant("AFTER-SEND", Vec::new()),
+    ];
+    let mut anchored = TuiView::headless_for_test(80, 24);
+    anchored.replace_items(&send_items);
+    anchored.draw().expect("draw");
+    let painted = buffer_text(&anchored);
+    let row = row_text(&anchored, "Send quote line");
+    assert!(row.contains("“Send quote line”"), "{row}");
+    assert!(!row.contains("more"), "{row}");
+    assert!(!painted.contains("NOTICE-BODY-NOT-QUOTE"), "{painted}");
+    assert!(
+        find_row(&anchored, "Send quote line").unwrap()
+            < find_row(&anchored, "BETWEEN-NOTICE-AND-SEND").unwrap(),
+        "send call chose the row position\n{painted}"
+    );
+
+    let mut snap = snapshot("notice-agent", SubagentStatus::Running);
+    snap.task_line = Some("Snapshot wins".into());
+    let mut with_snap = TuiView::headless_for_test(80, 24);
+    with_snap.set_subagents(std::slice::from_ref(&snap));
+    with_snap.replace_items(&send_items);
+    with_snap.draw().expect("draw");
+    let painted = buffer_text(&with_snap);
+    let row = row_text(&with_snap, "Snapshot wins");
+    assert!(row.contains("“Snapshot wins”"), "{row}");
+    assert!(!painted.contains("Send quote line"), "{painted}");
+    assert!(!painted.contains("NOTICE-BODY-NOT-QUOTE"), "{painted}");
+    assert!(
+        find_row(&with_snap, "Snapshot wins").unwrap()
+            < find_row(&with_snap, "BETWEEN-NOTICE-AND-SEND").unwrap(),
+        "snapshot row left the notice\n{painted}"
+    );
 }
 
 #[test]
 fn subagent_row_updates_in_place() {
     let mut v = TuiView::headless_for_test(90, 24);
-    let task = "Inspect auth middleware";
-    v.apply_event(&prepared(
-        "spawn-1",
-        "spawn_subagent",
-        &serde_json::json!({ "message": task }).to_string(),
-    ));
+    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
     v.apply_event(&SessionEvent::TextDelta {
         text: "PARENT-VISIBLE".into(),
     });
@@ -786,7 +855,7 @@ fn subagent_row_updates_in_place() {
         &spawn_preview("aa11", "running", "sub-1"),
     ));
     let mut child = snapshot("aa11", SubagentStatus::Running);
-    child.task_line = None;
+    child.task_line = Some("Inspect auth middleware".into());
     child.message = Some("CHILD-STREAM-BODY".into());
     child.activity_name = Some("read_file".into());
     child.activity_summary = Some("src/auth.rs".into());
@@ -851,12 +920,7 @@ fn subagent_row_updates_in_place() {
     v.apply_event(&prepared(
         "send-1",
         "send_subagent_message",
-        &serde_json::json!({
-            "id": "aa11",
-            "message": "Add the missing tests\nsecond line",
-            "delivery": "steer"
-        })
-        .to_string(),
+        "send_subagent_message",
     ));
     v.apply_event(&SessionEvent::TextDelta {
         text: "PARENT-AFTER-SEND".into(),
@@ -867,6 +931,19 @@ fn subagent_row_updates_in_place() {
         true,
         &serde_json::json!({ "submission_id": "sub-2" }).to_string(),
     ));
+    v.draw().expect("draw");
+    let held = row_text(&v, "Inspect auth middleware");
+    assert!(
+        held.contains("“Inspect auth middleware”"),
+        "send success changed the quote before the snapshot\n{held}"
+    );
+    assert!(!held.contains("Add the missing tests"), "{held}");
+    assert!(
+        find_row(&v, "Inspect auth middleware").unwrap()
+            < find_row(&v, "PARENT-AFTER-SEND").unwrap(),
+        "send placeholder stayed visible\n{}",
+        buffer_text(&v)
+    );
     let mut running = child.clone();
     running.status = SubagentStatus::Running;
     running.task_line = Some("Add the missing tests".into());
@@ -893,12 +970,7 @@ fn subagent_row_updates_in_place() {
     v.apply_event(&prepared(
         "send-2",
         "send_subagent_message",
-        &serde_json::json!({
-            "id": "aa11",
-            "message": "Also check logs",
-            "delivery": "steer"
-        })
-        .to_string(),
+        "send_subagent_message",
     ));
     v.apply_event(&finished(
         "send-2",
@@ -969,17 +1041,16 @@ fn subagent_row_updates_in_place() {
 #[test]
 fn subagent_row_wait_does_not_open() {
     let mut v = TuiView::headless_for_test(80, 24);
-    v.apply_event(&prepared(
-        "spawn-1",
-        "spawn_subagent",
-        &serde_json::json!({ "message": "Inspect auth middleware" }).to_string(),
-    ));
+    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
     v.apply_event(&finished(
         "spawn-1",
         "spawn_subagent",
         true,
         &spawn_preview("aa11", "running", "sub-1"),
     ));
+    let mut spawned = snapshot("aa11", SubagentStatus::Running);
+    spawned.task_line = Some("Inspect auth middleware".into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: spawned });
     v.apply_event(&prepared("wait-1", "wait_subagent", "{}"));
     v.draw().expect("draw");
     let waiting = row_text(&v, "waiting");
@@ -1125,12 +1196,7 @@ fn subagent_row_list_adds_no_row() {
     v.apply_event(&prepared(
         "send-1",
         "send_subagent_message",
-        &serde_json::json!({
-            "id": "missing",
-            "message": "hi",
-            "delivery": "steer"
-        })
-        .to_string(),
+        "send_subagent_message",
     ));
     v.apply_event(&finished(
         "send-1",
