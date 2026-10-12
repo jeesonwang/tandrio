@@ -2090,8 +2090,7 @@ impl Attempt {
         };
         match outcome {
             Ok(Ok(Ok(admitted))) => {
-                self.record_accept(admitted)?;
-                self.record_segment_open(&message, follow_up)
+                self.record_accept(admitted, task_line_from(&message), follow_up)
             }
             Ok(Ok(Err(message))) => Err(SubagentError::Runtime(message)),
             Ok(Err(_)) => Err(SubagentError::Runtime("session actor closed".into())),
@@ -2102,28 +2101,23 @@ impl Attempt {
         }
     }
 
-    fn record_accept(&mut self, submission_id: String) -> Result<(), SubagentError> {
+    /// One metadata write. The message stays with the caller; only its task line is stored.
+    fn record_accept(
+        &mut self,
+        submission_id: String,
+        task_line: Option<String>,
+        follow_up: Option<SubagentDelivery>,
+    ) -> Result<(), SubagentError> {
         // Keep both if the metadata write fails: cleanup must still retain
         // the accepted input and identify it in the cancellation notice.
         self.accepted = true;
         self.accepted_submission = Some(submission_id.clone());
+        let started = utc_now();
         self.update_record(|record| {
             record.snapshot.submission_id = Some(submission_id);
             record.snapshot.status = SubagentStatus::Pending;
             record.snapshot.message = None;
             record.snapshot.result_truncated = false;
-            record.updated_at = utc_now();
-        })
-    }
-
-    fn record_segment_open(
-        &mut self,
-        message: &str,
-        follow_up: Option<SubagentDelivery>,
-    ) -> Result<(), SubagentError> {
-        let task_line = task_line_from(message);
-        let started = utc_now();
-        self.update_record(|record| {
             record.snapshot.task_line = task_line;
             record.snapshot.segment_started_at = Some(started.clone());
             record.snapshot.activity_name = None;
@@ -2149,8 +2143,7 @@ impl Attempt {
             .await;
         match accepted.try_recv() {
             Ok(Ok(admitted)) => {
-                self.record_accept(admitted)?;
-                self.record_segment_open(message, follow_up)?;
+                self.record_accept(admitted, task_line_from(message), follow_up)?;
                 Err(SubagentError::Cancelled)
             }
             Ok(Err(message)) => Err(SubagentError::Runtime(message)),
@@ -2574,6 +2567,7 @@ fn mark_unfinished_stop(shared: &Shared, view: &ChildView, agent_id: &str) {
         }
         view.set_live(SubagentStatus::Interrupted, None);
         record.snapshot.status = SubagentStatus::Interrupted;
+        record.snapshot.follow_up = None;
         record.reloadable = false;
         record.snapshot.reloadable = false;
         record.updated_at = utc_now();
@@ -3692,6 +3686,7 @@ fn untrack(shared: &Shared, id: &str) {
         match record.snapshot.status {
             SubagentStatus::Pending | SubagentStatus::Running => {
                 record.snapshot.status = SubagentStatus::Interrupted;
+                record.snapshot.follow_up = None;
                 record.reloadable = false;
                 record.snapshot.reloadable = false;
             }
