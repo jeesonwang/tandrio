@@ -9,7 +9,7 @@ use super::text_selection::{
 };
 use super::{
     render_activity_group, render_entry_painted_members, EntryId, LineStyle, PaintedLine,
-    ToolFrame, ToolStatus, TranscriptEntry, TranscriptModel,
+    SubagentWaitPhase, ToolFrame, ToolStatus, TranscriptEntry, TranscriptModel,
 };
 
 const RENDERER_STYLE_GENERATION: u64 = 2;
@@ -800,6 +800,9 @@ fn display_entries<'a>(
     for unit in units {
         match unit {
             ActivityUnit::Single(index) => {
+                if matches!(entries[*index], TranscriptEntry::SubagentSlot { .. }) {
+                    continue;
+                }
                 display.push(single_display_entry(*index, &entries[*index]));
             }
             ActivityUnit::Group(run) => {
@@ -883,13 +886,21 @@ fn group_status(members: &[&TranscriptEntry]) -> ToolStatus {
 }
 
 fn tool_is_running(entry: &TranscriptEntry) -> bool {
-    matches!(
-        entry,
+    match entry {
         TranscriptEntry::Tool {
             status: ToolStatus::Running,
             ..
-        }
-    )
+        } => true,
+        TranscriptEntry::SubagentRow { status, .. } => matches!(
+            status,
+            tools::SubagentStatus::Pending | tools::SubagentStatus::Running
+        ),
+        TranscriptEntry::SubagentWait {
+            phase: SubagentWaitPhase::Waiting,
+            ..
+        } => true,
+        _ => false,
+    }
 }
 
 fn thought_is_live(entry: &TranscriptEntry) -> bool {
@@ -1093,6 +1104,9 @@ mod tests {
                 Some(TranscriptEntry::System { .. }) => "system",
                 Some(TranscriptEntry::Worked { .. }) => "worked",
                 Some(TranscriptEntry::SubagentNotice { .. }) => "notice",
+                Some(TranscriptEntry::SubagentRow { .. }) => "subagent",
+                Some(TranscriptEntry::SubagentWait { .. }) => "wait",
+                Some(TranscriptEntry::SubagentSlot { .. }) => "slot",
                 None => "missing",
             })
             .collect();

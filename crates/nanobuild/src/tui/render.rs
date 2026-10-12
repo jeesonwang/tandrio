@@ -23,9 +23,9 @@ use super::transcript::sanitize_user_visible;
 use super::wrap::{wrap_spans_with_options, WrapOptions};
 use super::{
     content_width, format_thought, format_worked, wrap_spans_with_joiners, AnchorPoint,
-    BranchSegment, ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SystemKind, ToastKind,
-    ToolStatus, TranscriptEntry, TranscriptModel, WrappedRow, ACCENT_ERROR, ACCENT_PRIMARY, DIM,
-    TIMESTAMP_COLS, TOOL_PATH, WRITING,
+    BranchSegment, ContentRegion, EntryId, MdSpan, SpanRole, SpanStyle, SubagentWaitPhase,
+    SystemKind, ToastKind, ToolStatus, TranscriptEntry, TranscriptModel, WrappedRow, ACCENT_ERROR,
+    ACCENT_PRIMARY, DIM, TIMESTAMP_COLS, TOOL_PATH, WRITING,
 };
 
 const TOOL_OUTPUT_VISIBLE_LINES: usize = 8;
@@ -554,6 +554,25 @@ pub(crate) fn render_entry_painted_members(
             reload_reason,
             ..
         } => painted_subagent_notice(agent_id, status, message, reload_reason.as_deref(), width),
+        TranscriptEntry::SubagentRow {
+            status,
+            task_line,
+            activity_name,
+            activity_summary,
+            elapsed,
+            follow_up,
+            ..
+        } => painted_subagent_row(
+            *status,
+            task_line.as_deref(),
+            activity_name.as_deref(),
+            activity_summary.as_deref(),
+            *elapsed,
+            *follow_up,
+            width,
+        ),
+        TranscriptEntry::SubagentWait { phase, .. } => painted_subagent_wait(*phase, width),
+        TranscriptEntry::SubagentSlot { .. } => Vec::new(),
     };
     normalize_entry_selection_joiners(&mut lines);
     annotate_card_lines(&mut lines, snapshot);
@@ -809,12 +828,15 @@ fn tool_header_text(
 
 fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
     let target = match entry {
-        TranscriptEntry::Thought { .. } | TranscriptEntry::Tool { .. } => {
-            Some(InteractionTarget::Member(entry.id()))
-        }
+        TranscriptEntry::Thought { .. }
+        | TranscriptEntry::Tool { .. }
+        | TranscriptEntry::SubagentRow { .. }
+        | TranscriptEntry::SubagentWait { .. } => Some(InteractionTarget::Member(entry.id())),
         _ => None,
     };
     let header = match entry {
+        TranscriptEntry::SubagentRow { status, .. } => Some(subagent_row_header(*status)),
+        TranscriptEntry::SubagentWait { phase, .. } => Some(subagent_wait_header(*phase)),
         TranscriptEntry::Tool {
             name, collapsed, ..
         } => Some(HeaderPresentation {
@@ -857,7 +879,9 @@ fn annotate_card_lines(lines: &mut [PaintedLine], entry: &TranscriptEntry) {
 
 fn is_card_header_line(entry: &TranscriptEntry, line: &PaintedLine) -> bool {
     match entry {
-        TranscriptEntry::Tool { .. } => matches!(line.style, LineStyle::ToolHeader(_)),
+        TranscriptEntry::Tool { .. }
+        | TranscriptEntry::SubagentRow { .. }
+        | TranscriptEntry::SubagentWait { .. } => matches!(line.style, LineStyle::ToolHeader(_)),
         TranscriptEntry::Thought { .. } => {
             matches!(line.anchor, AnchorPoint::Header)
                 && !line
@@ -1253,6 +1277,199 @@ fn painted_subagent_notice(
         }
     }
     lines
+}
+
+fn subagent_row_header(status: tools::SubagentStatus) -> HeaderPresentation {
+    let running = matches!(
+        status,
+        tools::SubagentStatus::Pending | tools::SubagentStatus::Running
+    );
+    let colored = running
+        || matches!(
+            status,
+            tools::SubagentStatus::Completed
+                | tools::SubagentStatus::Failed
+                | tools::SubagentStatus::Cancelled
+        );
+    HeaderPresentation {
+        expanded: false,
+        group: false,
+        status_diamond: colored,
+        pulse_diamond: running,
+        keep_expanded_bright: false,
+    }
+}
+
+fn subagent_wait_header(phase: SubagentWaitPhase) -> HeaderPresentation {
+    let waiting = phase == SubagentWaitPhase::Waiting;
+    HeaderPresentation {
+        expanded: false,
+        group: false,
+        status_diamond: waiting,
+        pulse_diamond: waiting,
+        keep_expanded_bright: false,
+    }
+}
+
+fn painted_subagent_row(
+    status: tools::SubagentStatus,
+    task_line: Option<&str>,
+    activity_name: Option<&str>,
+    activity_summary: Option<&str>,
+    elapsed: Option<std::time::Duration>,
+    follow_up: Option<tools::SubagentDelivery>,
+    width: usize,
+) -> Vec<PaintedLine> {
+    let tool_status = match status {
+        tools::SubagentStatus::Pending | tools::SubagentStatus::Running => ToolStatus::Running,
+        tools::SubagentStatus::Failed | tools::SubagentStatus::Cancelled => ToolStatus::Failed,
+        tools::SubagentStatus::Completed | tools::SubagentStatus::Interrupted => ToolStatus::Ok,
+    };
+    let status_role = match status {
+        tools::SubagentStatus::Pending | tools::SubagentStatus::Running => SpanRole::ToolRunning,
+        tools::SubagentStatus::Failed | tools::SubagentStatus::Cancelled => SpanRole::ToolFailed,
+        tools::SubagentStatus::Interrupted => SpanRole::ToolAuxiliary,
+        tools::SubagentStatus::Completed => SpanRole::Plain,
+    };
+    let mut detail = Vec::new();
+    push_subagent_piece(
+        &mut detail,
+        &subagent_status_text(status, elapsed),
+        status_role,
+    );
+    if let Some(task) = task_line
+        .map(first_render_line)
+        .filter(|line| !line.is_empty())
+    {
+        push_subagent_piece(&mut detail, &format!("“{task}”"), SpanRole::Plain);
+    }
+    if let Some(activity) = subagent_activity_text(activity_name, activity_summary) {
+        push_subagent_piece(&mut detail, &format!("· {activity}"), SpanRole::Plain);
+    }
+    if let Some(delivery) = subagent_delivery_text(status, follow_up) {
+        push_subagent_piece(
+            &mut detail,
+            &format!("· {delivery}"),
+            SpanRole::ToolAuxiliary,
+        );
+    }
+    painted_subagent_header(detail, width, tool_status)
+}
+
+fn painted_subagent_wait(phase: SubagentWaitPhase, width: usize) -> Vec<PaintedLine> {
+    let (text, role, tool_status) = match phase {
+        SubagentWaitPhase::Waiting => ("waiting", SpanRole::ToolRunning, ToolStatus::Running),
+        SubagentWaitPhase::Finished => ("wait finished", SpanRole::Plain, ToolStatus::Ok),
+        SubagentWaitPhase::TimedOut => ("wait timed out", SpanRole::Plain, ToolStatus::Ok),
+        SubagentWaitPhase::Interrupted => {
+            ("wait interrupted", SpanRole::ToolAuxiliary, ToolStatus::Ok)
+        }
+    };
+    let mut detail = Vec::new();
+    push_subagent_piece(&mut detail, text, role);
+    painted_subagent_header(detail, width, tool_status)
+}
+
+fn painted_subagent_header(
+    detail: Vec<MdSpan>,
+    width: usize,
+    status: ToolStatus,
+) -> Vec<PaintedLine> {
+    let mut spans = vec![
+        indicator_span(),
+        md_plain(" "),
+        MdSpan {
+            text: "Subagent".to_string(),
+            style: SpanStyle {
+                role: SpanRole::Plain,
+                bold: true,
+                ..SpanStyle::default()
+            },
+            source_range: None,
+        },
+    ];
+    spans.extend(detail);
+    if spans
+        .iter()
+        .map(|span| display_cols(&span.text))
+        .sum::<usize>()
+        > width
+    {
+        let flat = spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect::<String>();
+        spans = vec![md_plain(truncate_ellipsis(&flat, width))];
+    }
+    painted_single_header(spans, status, width)
+}
+
+fn push_subagent_piece(spans: &mut Vec<MdSpan>, text: &str, role: SpanRole) {
+    if text.is_empty() {
+        return;
+    }
+    spans.push(md_plain("  "));
+    spans.push(md_role(text, role));
+}
+
+fn subagent_status_text(
+    status: tools::SubagentStatus,
+    elapsed: Option<std::time::Duration>,
+) -> String {
+    let verb = match status {
+        tools::SubagentStatus::Pending | tools::SubagentStatus::Running => "running",
+        tools::SubagentStatus::Completed => "completed",
+        tools::SubagentStatus::Failed => "failed",
+        tools::SubagentStatus::Cancelled => "cancelled",
+        tools::SubagentStatus::Interrupted => "interrupted",
+    };
+    let terminal = matches!(
+        status,
+        tools::SubagentStatus::Completed
+            | tools::SubagentStatus::Failed
+            | tools::SubagentStatus::Cancelled
+            | tools::SubagentStatus::Interrupted
+    );
+    if terminal {
+        if let Some(elapsed) = elapsed {
+            return format!("{verb} in {}", format_thought(elapsed));
+        }
+    }
+    verb.to_string()
+}
+
+fn subagent_activity_text(name: Option<&str>, summary: Option<&str>) -> Option<String> {
+    let name = name.filter(|name| !name.is_empty())?;
+    let summary = summary?;
+    if summary.is_empty() {
+        Some(tool_label(name).to_string())
+    } else {
+        Some(format!("{} {summary}", tool_label(name)))
+    }
+}
+
+fn subagent_delivery_text(
+    status: tools::SubagentStatus,
+    follow_up: Option<tools::SubagentDelivery>,
+) -> Option<&'static str> {
+    if matches!(
+        status,
+        tools::SubagentStatus::Completed
+            | tools::SubagentStatus::Failed
+            | tools::SubagentStatus::Cancelled
+            | tools::SubagentStatus::Interrupted
+    ) {
+        return None;
+    }
+    match follow_up {
+        Some(tools::SubagentDelivery::Steer) => Some("steer"),
+        Some(tools::SubagentDelivery::Queue) => Some("queue"),
+        None => None,
+    }
+}
+
+fn first_render_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").trim().to_string()
 }
 
 fn wrap_plain(

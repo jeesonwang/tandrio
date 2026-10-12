@@ -323,6 +323,8 @@ pub struct TuiView {
     /// Header already selected in scrollback on mouse-down. Release toggles
     /// that header only; a click that merely selects does not.
     header_toggle_arm: Option<InteractionTarget>,
+    /// Scrollback asked to open this subagent's record. Task 5 paints it.
+    subagent_open_request: Option<String>,
     modal_pointer_capture: bool,
     #[cfg(test)]
     draw_count: usize,
@@ -449,6 +451,7 @@ impl TuiView {
             pointer_dragged: false,
             pointer_position: None,
             header_toggle_arm: None,
+            subagent_open_request: None,
             modal_pointer_capture: false,
             #[cfg(test)]
             draw_count: 0,

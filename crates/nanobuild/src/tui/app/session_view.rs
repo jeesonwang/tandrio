@@ -21,8 +21,7 @@ impl TuiView {
 
     pub(crate) fn set_subagents(&mut self, rows: &[tools::SubagentSnapshot]) {
         self.subagents = rows.to_vec();
-        self.transcript
-            .refresh_subagent_notice_reasons(&self.subagents);
+        self.transcript.sync_subagent_rows(&self.subagents);
         self.sync_agents_row_count();
         self.dirty = true;
     }
@@ -47,6 +46,11 @@ impl TuiView {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn subagent_rows(&self) -> &[tools::SubagentSnapshot] {
         &self.subagents
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn subagent_open_request(&self) -> Option<&str> {
+        self.subagent_open_request.as_deref()
     }
 
     pub(crate) fn sync_subagent_notices(&mut self, items: &[protocol::ConversationItem]) {

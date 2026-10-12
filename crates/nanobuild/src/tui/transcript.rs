@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use protocol::{
     ConversationItem, InvocationOutcome, InvocationPhase, SkillInvocationDisplay,
-    SubagentNoticeItem, SubagentNoticeStatus, ToolResultItem,
+    SubagentNoticeStatus, ToolResultItem,
 };
 use shell::{SessionEvent, TurnOutcome};
 use tools::{
@@ -27,41 +27,6 @@ static NEXT_RENDER_REVISION: AtomicU64 = AtomicU64::new(1);
 
 fn next_render_revision() -> u64 {
     NEXT_RENDER_REVISION.fetch_add(1, Ordering::Relaxed)
-}
-
-fn notice_status_label(status: &SubagentNoticeStatus) -> String {
-    match status {
-        SubagentNoticeStatus::Completed => "completed",
-        SubagentNoticeStatus::Failed => "failed",
-        SubagentNoticeStatus::Cancelled => "cancelled",
-    }
-    .to_string()
-}
-
-fn notice_reload_label(rows: &[tools::SubagentSnapshot], agent_id: &str) -> Option<Option<String>> {
-    let row = rows.iter().find(|row| row.agent_id == agent_id)?;
-    Some(
-        row.reload_failure
-            .as_deref()
-            .map(crate::tui::overlays::subagents::reload_reason_label),
-    )
-}
-
-fn subagent_notice_entry(
-    id: EntryId,
-    notice: &SubagentNoticeItem,
-    reload_reason: Option<String>,
-) -> TranscriptEntry {
-    TranscriptEntry::SubagentNotice {
-        id,
-        notice_seq: notice.notice_seq,
-        agent_id: notice.agent_id.clone(),
-        status: notice_status_label(&notice.status),
-        submission_id: notice.submission_id.clone(),
-        message: notice.message.clone(),
-        result_truncated: notice.result_truncated,
-        reload_reason,
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -118,6 +83,8 @@ pub enum TranscriptEntry {
         text: String,
         kind: SystemKind,
     },
+    // Parent scrollback no longer constructs this card.
+    #[allow(dead_code)]
     SubagentNotice {
         id: EntryId,
         notice_seq: u64,
@@ -128,6 +95,50 @@ pub enum TranscriptEntry {
         result_truncated: bool,
         reload_reason: Option<String>,
     },
+    SubagentRow {
+        id: EntryId,
+        call_id: Option<String>,
+        agent_id: String,
+        submission_id: Option<String>,
+        status: tools::SubagentStatus,
+        task_line: Option<String>,
+        activity_name: Option<String>,
+        activity_summary: Option<String>,
+        segment_started_at: Option<String>,
+        elapsed: Option<Duration>,
+        follow_up: Option<tools::SubagentDelivery>,
+    },
+    SubagentWait {
+        id: EntryId,
+        call_id: Option<String>,
+        phase: SubagentWaitPhase,
+    },
+    /// Hidden call slot. Later parent output stays after this index.
+    SubagentSlot {
+        id: EntryId,
+        call_id: String,
+        kind: SubagentToolKind,
+        agent_id: Option<String>,
+        task_line: Option<String>,
+        delivery: Option<tools::SubagentDelivery>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubagentWaitPhase {
+    Waiting,
+    Finished,
+    TimedOut,
+    Interrupted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubagentToolKind {
+    Spawn,
+    Send,
+    Wait,
+    Interrupt,
+    List,
 }
 
 impl TranscriptEntry {
@@ -139,14 +150,22 @@ impl TranscriptEntry {
             | Self::Tool { id, .. }
             | Self::Worked { id, .. }
             | Self::System { id, .. }
-            | Self::SubagentNotice { id, .. } => *id,
+            | Self::SubagentNotice { id, .. }
+            | Self::SubagentRow { id, .. }
+            | Self::SubagentWait { id, .. }
+            | Self::SubagentSlot { id, .. } => *id,
         }
     }
 
     pub(crate) fn is_interactive(&self) -> bool {
         matches!(
             self,
-            Self::User { .. } | Self::Assistant { .. } | Self::Thought { .. } | Self::Tool { .. }
+            Self::User { .. }
+                | Self::Assistant { .. }
+                | Self::Thought { .. }
+                | Self::Tool { .. }
+                | Self::SubagentRow { .. }
+                | Self::SubagentWait { .. }
         )
     }
 }
@@ -164,6 +183,7 @@ pub struct TranscriptModel {
     running_prompt_id: Option<String>,
     run_edit_cards: RunEditCards,
     show_timestamps: bool,
+    subagent_snapshots: HashMap<String, tools::SubagentSnapshot>,
 }
 
 impl Default for TranscriptModel {
@@ -180,6 +200,7 @@ impl Default for TranscriptModel {
             running_prompt_id: None,
             run_edit_cards: RunEditCards::Expanded,
             show_timestamps: true,
+            subagent_snapshots: HashMap::new(),
         }
     }
 }
@@ -339,6 +360,10 @@ impl TranscriptModel {
                 if name == "todo_write" {
                     return;
                 }
+                if subagent_tool(name).is_some() {
+                    self.reserve_subagent_call(call_id, name, summary);
+                    return;
+                }
                 self.tool_started(call_id, name, summary, display.clone());
             }
             SessionEvent::ToolFinished {
@@ -352,6 +377,10 @@ impl TranscriptModel {
                 ..
             } => {
                 if name == "todo_write" {
+                    return;
+                }
+                if subagent_tool(name).is_some() {
+                    self.finish_subagent_call(call_id, name, *outcome, preview, now);
                     return;
                 }
                 self.finish_running(
@@ -379,18 +408,20 @@ impl TranscriptModel {
                     error.clone(),
                 );
             }
+            SessionEvent::SubagentUpdated { snapshot } => {
+                self.apply_subagent_snapshot(snapshot, now);
+            }
             SessionEvent::ToolPhaseChanged { .. }
             | SessionEvent::ExtensionOperationUpdated { .. }
             | SessionEvent::McpServersUpdated { .. }
             | SessionEvent::TurnPreparing { .. }
-            | SessionEvent::SubagentUpdated { .. }
             | SessionEvent::SubagentTranscript { .. } => {}
             SessionEvent::ToolOutputDelta {
                 call_id,
                 name,
                 text,
             } => {
-                if name == "todo_write" {
+                if name == "todo_write" || subagent_tool(name).is_some() {
                     return;
                 }
                 self.append_tool_output(call_id, name, text);
@@ -577,72 +608,296 @@ impl TranscriptModel {
 
     pub fn sync_subagent_notices(
         &mut self,
-        items: &[ConversationItem],
-        rows: &[tools::SubagentSnapshot],
+        _items: &[ConversationItem],
+        _rows: &[tools::SubagentSnapshot],
     ) {
-        let mut changed = false;
-        for item in items {
-            let ConversationItem::SubagentNotice(notice) = item else {
-                continue;
-            };
-            let mut found = false;
-            for entry in &mut self.entries {
-                let TranscriptEntry::SubagentNotice {
-                    notice_seq,
-                    reload_reason,
-                    ..
-                } = entry
-                else {
-                    continue;
-                };
-                if *notice_seq != notice.notice_seq {
-                    continue;
-                }
-                found = true;
-                if let Some(next) = notice_reload_label(rows, &notice.agent_id) {
-                    if *reload_reason != next {
-                        *reload_reason = next;
-                        changed = true;
-                    }
-                }
-                break;
-            }
-            if found {
-                continue;
-            }
-            let reload_reason = notice_reload_label(rows, &notice.agent_id).flatten();
-            let id = self.alloc_id();
-            self.entries
-                .push(subagent_notice_entry(id, notice, reload_reason));
-            changed = true;
+        // Notices stay in the session items. The parent scrollback does not
+        // grow a card for them.
+    }
+
+    pub fn sync_subagent_rows(&mut self, rows: &[tools::SubagentSnapshot]) {
+        self.subagent_snapshots.clear();
+        let now = Local::now();
+        for row in rows {
+            self.apply_subagent_snapshot(row, now);
         }
+    }
+
+    fn reserve_subagent_call(&mut self, call_id: &str, name: &str, summary: &str) {
+        if self.subagent_call_index(call_id).is_some() {
+            return;
+        }
+        let Some(kind) = subagent_tool(name) else {
+            return;
+        };
+        let parsed = parse_subagent_args(name, summary);
+        let id = self.alloc_id();
+        if kind == SubagentToolKind::Wait {
+            self.push_entry(TranscriptEntry::SubagentWait {
+                id,
+                call_id: Some(call_id.to_string()),
+                phase: SubagentWaitPhase::Waiting,
+            });
+            return;
+        }
+        self.push_entry(TranscriptEntry::SubagentSlot {
+            id,
+            call_id: call_id.to_string(),
+            kind,
+            agent_id: parsed.agent_id,
+            task_line: parsed.task_line,
+            delivery: parsed.delivery,
+        });
+    }
+
+    fn finish_subagent_call(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        outcome: InvocationOutcome,
+        preview: &str,
+        now: DateTime<Local>,
+    ) {
+        let Some(kind) = subagent_tool(name) else {
+            return;
+        };
+        let index = self.subagent_call_index(call_id);
+        if outcome != InvocationOutcome::Succeeded {
+            self.replace_subagent_failure(index, call_id, &subagent_failure_text(preview));
+            return;
+        }
+        match kind {
+            SubagentToolKind::List | SubagentToolKind::Interrupt => {
+                if let Some(index) = index {
+                    self.entries.remove(index);
+                    self.bump_revision();
+                }
+            }
+            SubagentToolKind::Wait => {
+                let phase = wait_phase_from_preview(preview);
+                if let Some(index) = index {
+                    if let TranscriptEntry::SubagentWait { phase: slot, .. } =
+                        &mut self.entries[index]
+                    {
+                        *slot = phase;
+                        self.bump_revision();
+                    }
+                } else {
+                    let id = self.alloc_id();
+                    self.push_entry(TranscriptEntry::SubagentWait {
+                        id,
+                        call_id: Some(call_id.to_string()),
+                        phase,
+                    });
+                }
+            }
+            SubagentToolKind::Send => {
+                let parsed = index.and_then(|index| match &self.entries[index] {
+                    TranscriptEntry::SubagentSlot {
+                        agent_id,
+                        task_line,
+                        delivery,
+                        ..
+                    } => Some((agent_id.clone(), task_line.clone(), *delivery)),
+                    _ => None,
+                });
+                if let Some(index) = index {
+                    self.entries.remove(index);
+                    self.bump_revision();
+                }
+                if let Some((agent_id, task_line, delivery)) = parsed {
+                    self.apply_send_success(agent_id.as_deref(), task_line, delivery, preview);
+                }
+            }
+            SubagentToolKind::Spawn => self.finish_spawn(index, call_id, preview, now),
+        }
+    }
+
+    fn finish_spawn(
+        &mut self,
+        index: Option<usize>,
+        call_id: &str,
+        preview: &str,
+        now: DateTime<Local>,
+    ) {
+        let parsed = serde_json::from_str::<serde_json::Value>(preview).ok();
+        let agent_id = parsed.as_ref().and_then(|value| {
+            value
+                .get("agent_id")
+                .and_then(|value| value.as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        });
+        let Some(agent_id) = agent_id else {
+            self.replace_subagent_failure(index, call_id, "failed");
+            return;
+        };
+        let submission_id = parsed.as_ref().and_then(|value| {
+            value
+                .get("submission_id")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        });
+        let status = parsed
+            .as_ref()
+            .and_then(|value| parse_subagent_status(value.get("status")))
+            .unwrap_or(tools::SubagentStatus::Running);
+        let (task_line, entry_id) = match index.and_then(|index| self.entries.get(index)) {
+            Some(TranscriptEntry::SubagentSlot { id, task_line, .. }) => (task_line.clone(), *id),
+            _ => (None, self.alloc_id()),
+        };
+        let mut entry = subagent_row_entry(
+            entry_id,
+            Some(call_id.to_string()),
+            agent_id,
+            submission_id,
+            status,
+            task_line,
+            None,
+            None,
+            now,
+        );
+        if let Some(snapshot) =
+            entry_agent_id(&entry).and_then(|id| self.subagent_snapshots.get(id).cloned())
+        {
+            apply_snapshot_to_entry(&mut entry, &snapshot, now);
+        }
+        if let Some(index) = index {
+            self.entries[index] = entry;
+            self.bump_revision();
+        } else {
+            self.push_entry(entry);
+        }
+    }
+
+    fn apply_send_success(
+        &mut self,
+        agent_id: Option<&str>,
+        task_line: Option<String>,
+        delivery: Option<tools::SubagentDelivery>,
+        preview: &str,
+    ) {
+        let Some(agent_id) = agent_id else {
+            return;
+        };
+        let Some(index) = self.row_index(agent_id) else {
+            return;
+        };
+        let submission_id = serde_json::from_str::<serde_json::Value>(preview)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("submission_id")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            });
+        let changed = match &mut self.entries[index] {
+            TranscriptEntry::SubagentRow {
+                submission_id: current,
+                task_line: quote,
+                status,
+                activity_name,
+                activity_summary,
+                follow_up,
+                segment_started_at,
+                elapsed,
+                ..
+            } => {
+                let merged = match (&submission_id, current.as_ref()) {
+                    (Some(next), Some(current)) => next == current,
+                    _ => false,
+                };
+                if merged {
+                    if delivery.is_some() {
+                        *follow_up = delivery;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    if let Some(task_line) = task_line {
+                        *quote = Some(task_line);
+                    }
+                    *status = tools::SubagentStatus::Running;
+                    *activity_name = None;
+                    *activity_summary = None;
+                    *follow_up = delivery;
+                    if submission_id.is_some() {
+                        *current = submission_id;
+                    }
+                    *segment_started_at = None;
+                    *elapsed = None;
+                    true
+                }
+            }
+            _ => false,
+        };
         if changed {
             self.bump_revision();
         }
     }
 
-    pub fn refresh_subagent_notice_reasons(&mut self, rows: &[tools::SubagentSnapshot]) {
-        let mut changed = false;
-        for entry in &mut self.entries {
-            let TranscriptEntry::SubagentNotice {
-                agent_id,
-                reload_reason,
-                ..
-            } = entry
-            else {
-                continue;
-            };
-            let Some(next) = notice_reload_label(rows, agent_id) else {
-                continue;
-            };
-            if *reload_reason != next {
-                *reload_reason = next;
-                changed = true;
-            }
-        }
-        if changed {
+    fn apply_subagent_snapshot(
+        &mut self,
+        snapshot: &tools::SubagentSnapshot,
+        now: DateTime<Local>,
+    ) {
+        self.subagent_snapshots
+            .insert(snapshot.agent_id.clone(), snapshot.clone());
+        let Some(index) = self.row_index(&snapshot.agent_id) else {
+            return;
+        };
+        apply_snapshot_to_entry(&mut self.entries[index], snapshot, now);
+        self.bump_revision();
+    }
+
+    fn replace_subagent_failure(&mut self, index: Option<usize>, call_id: &str, message: &str) {
+        let id = index
+            .and_then(|index| self.entries.get(index).map(TranscriptEntry::id))
+            .unwrap_or_else(|| self.alloc_id());
+        let entry = TranscriptEntry::Tool {
+            id,
+            call_id: Some(call_id.to_string()),
+            name: "Subagent".to_string(),
+            summary: message.to_string(),
+            output: String::new(),
+            output_base_offset: 0,
+            output_truncated: false,
+            collapsed: true,
+            status: ToolStatus::Failed,
+            display: None,
+        };
+        if let Some(index) = index {
+            self.entries[index] = entry;
             self.bump_revision();
+        } else {
+            self.push_entry(entry);
         }
+    }
+
+    fn subagent_call_index(&self, call_id: &str) -> Option<usize> {
+        self.entries.iter().rposition(|entry| match entry {
+            TranscriptEntry::SubagentSlot { call_id: id, .. } if id == call_id => true,
+            TranscriptEntry::SubagentWait {
+                call_id: Some(id), ..
+            } if id == call_id => true,
+            TranscriptEntry::SubagentRow {
+                call_id: Some(id), ..
+            } if id == call_id => true,
+            _ => false,
+        })
+    }
+
+    fn row_index(&self, agent_id: &str) -> Option<usize> {
+        self.entries.iter().position(|entry| {
+            matches!(
+                entry,
+                TranscriptEntry::SubagentRow {
+                    agent_id: id,
+                    ..
+                } if id == agent_id
+            )
+        })
     }
 
     pub fn replace_items(&mut self, items: &[ConversationItem]) {
@@ -658,7 +913,12 @@ impl TranscriptModel {
         self.turn_started = None;
         self.thought_started = None;
         self.running_prompt_id = None;
+        self.subagent_snapshots = rows
+            .iter()
+            .map(|row| (row.agent_id.clone(), row.clone()))
+            .collect();
         let now_local = Local::now();
+        let mut agents: HashMap<String, AgentHist> = HashMap::new();
 
         let mut results = HashMap::new();
         for item in items {
@@ -677,11 +937,13 @@ impl TranscriptModel {
                 | ConversationItem::SessionMeta(_)
                 | ConversationItem::Route(_) => {}
                 ConversationItem::SubagentNotice(notice) => {
-                    entries.push(subagent_notice_entry(
-                        self.alloc_id(),
-                        notice,
-                        notice_reload_label(rows, &notice.agent_id).flatten(),
-                    ));
+                    let hist = agents
+                        .entry(notice.agent_id.clone())
+                        .or_insert_with(AgentHist::new);
+                    if !hist.placed {
+                        hist.notice_index = Some(entries.len());
+                        hist.status = notice_status_to_subagent(&notice.status);
+                    }
                 }
                 ConversationItem::User(user) if item.is_environment_context() => {}
                 ConversationItem::User(user) => {
@@ -714,6 +976,17 @@ impl TranscriptModel {
                     }
                     for call in &assistant.tool_calls {
                         if call.name == "todo_write" {
+                            continue;
+                        }
+                        if subagent_tool(&call.name).is_some() {
+                            let result = results.get(call.id.as_str()).copied();
+                            self.project_history_call(
+                                &mut entries,
+                                &mut agents,
+                                call,
+                                result,
+                                now_local,
+                            );
                             continue;
                         }
                         let status = match results.get(call.id.as_str()) {
@@ -798,8 +1071,235 @@ impl TranscriptModel {
                 }
             }
         }
+        let mut late = Vec::new();
+        for (agent_id, hist) in agents {
+            if hist.placed {
+                continue;
+            }
+            let Some(index) = hist.notice_index else {
+                continue;
+            };
+            late.push((index, self.history_row(agent_id, &hist, now_local)));
+        }
+        late.sort_by(|left, right| right.0.cmp(&left.0));
+        for (index, entry) in late {
+            let index = index.min(entries.len());
+            entries.insert(index, entry);
+        }
+        for entry in &mut entries {
+            let Some(agent_id) = entry_agent_id(entry) else {
+                continue;
+            };
+            let Some(snapshot) = self.subagent_snapshots.get(agent_id).cloned() else {
+                continue;
+            };
+            apply_snapshot_to_entry(entry, &snapshot, now_local);
+        }
         self.entries = entries;
         self.bump_revision();
+    }
+
+    fn project_history_call(
+        &mut self,
+        entries: &mut Vec<TranscriptEntry>,
+        agents: &mut HashMap<String, AgentHist>,
+        call: &protocol::ToolCall,
+        result: Option<&ToolResultItem>,
+        now: DateTime<Local>,
+    ) {
+        let Some(kind) = subagent_tool(&call.name) else {
+            return;
+        };
+        let ok = match result {
+            Some(result) => tool_status_from_result(result) == ToolStatus::Ok,
+            None => false,
+        };
+        let preview = result.map(|result| result.content.as_str()).unwrap_or("");
+        if !ok {
+            entries.push(subagent_failure_entry(
+                self.alloc_id(),
+                &call.id,
+                &subagent_failure_text(preview),
+            ));
+            return;
+        }
+        let parsed = parse_subagent_args(&call.name, &call.arguments);
+        match kind {
+            SubagentToolKind::List | SubagentToolKind::Interrupt => {}
+            SubagentToolKind::Wait => {
+                entries.push(TranscriptEntry::SubagentWait {
+                    id: self.alloc_id(),
+                    call_id: Some(call.id.clone()),
+                    phase: wait_phase_from_preview(preview),
+                });
+            }
+            SubagentToolKind::Spawn => {
+                self.place_history_spawn(entries, agents, &parsed, preview, &call.id, now);
+            }
+            SubagentToolKind::Send => {
+                self.place_history_send(entries, agents, &parsed, preview, &call.id, now);
+            }
+        }
+    }
+
+    fn place_history_spawn(
+        &mut self,
+        entries: &mut Vec<TranscriptEntry>,
+        agents: &mut HashMap<String, AgentHist>,
+        parsed: &ParsedSubagentArgs,
+        preview: &str,
+        call_id: &str,
+        now: DateTime<Local>,
+    ) {
+        let value = serde_json::from_str::<serde_json::Value>(preview).ok();
+        let agent_id = value.as_ref().and_then(|value| {
+            value
+                .get("agent_id")
+                .and_then(|value| value.as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        });
+        let Some(agent_id) = agent_id else {
+            entries.push(subagent_failure_entry(self.alloc_id(), call_id, "failed"));
+            return;
+        };
+        let submission_id = value.as_ref().and_then(|value| {
+            value
+                .get("submission_id")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        });
+        let status = value
+            .as_ref()
+            .and_then(|value| parse_subagent_status(value.get("status")))
+            .unwrap_or(tools::SubagentStatus::Running);
+        let hist = agents
+            .entry(agent_id.clone())
+            .or_insert_with(AgentHist::new);
+        if parsed.task_line.is_some() {
+            hist.task_line = parsed.task_line.clone();
+        }
+        hist.status = status;
+        hist.submission_id = submission_id.clone();
+        hist.placed = true;
+        if row_index_in(entries, &agent_id).is_some() {
+            return;
+        }
+        let task_line = hist.task_line.clone();
+        entries.push(subagent_row_entry(
+            self.alloc_id(),
+            Some(call_id.to_string()),
+            agent_id,
+            submission_id,
+            status,
+            task_line,
+            None,
+            None,
+            now,
+        ));
+    }
+
+    fn place_history_send(
+        &mut self,
+        entries: &mut Vec<TranscriptEntry>,
+        agents: &mut HashMap<String, AgentHist>,
+        parsed: &ParsedSubagentArgs,
+        preview: &str,
+        call_id: &str,
+        now: DateTime<Local>,
+    ) {
+        let Some(agent_id) = parsed.agent_id.clone() else {
+            return;
+        };
+        let submission_id = serde_json::from_str::<serde_json::Value>(preview)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("submission_id")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string)
+            });
+        let hist = agents
+            .entry(agent_id.clone())
+            .or_insert_with(AgentHist::new);
+        let merged = match (&submission_id, hist.submission_id.as_ref()) {
+            (Some(next), Some(current)) => next == current,
+            _ => false,
+        };
+        if merged {
+            hist.follow_up = parsed.delivery.or(hist.follow_up);
+        } else {
+            if parsed.task_line.is_some() {
+                hist.task_line = parsed.task_line.clone();
+            }
+            hist.status = tools::SubagentStatus::Running;
+            hist.follow_up = parsed.delivery;
+            if submission_id.is_some() {
+                hist.submission_id = submission_id.clone();
+            }
+        }
+        let follow_up = hist.follow_up;
+        let status = hist.status;
+        let task_line = hist.task_line.clone();
+        let stored_submission = hist.submission_id.clone();
+        if let Some(entry) = row_entry_mut(entries, &agent_id) {
+            if let TranscriptEntry::SubagentRow {
+                task_line: quote,
+                status: row_status,
+                follow_up: row_follow,
+                submission_id: row_submission,
+                activity_name,
+                activity_summary,
+                segment_started_at,
+                elapsed,
+                ..
+            } = entry
+            {
+                *quote = task_line;
+                *row_status = status;
+                *row_follow = follow_up;
+                *row_submission = stored_submission;
+                if !merged {
+                    *activity_name = None;
+                    *activity_summary = None;
+                    *segment_started_at = None;
+                    *elapsed = None;
+                }
+            }
+            hist.placed = true;
+            return;
+        }
+        hist.placed = true;
+        entries.push(subagent_row_entry(
+            self.alloc_id(),
+            Some(call_id.to_string()),
+            agent_id,
+            stored_submission,
+            status,
+            task_line,
+            follow_up,
+            None,
+            now,
+        ));
+    }
+
+    fn history_row(
+        &mut self,
+        agent_id: String,
+        hist: &AgentHist,
+        now: DateTime<Local>,
+    ) -> TranscriptEntry {
+        subagent_row_entry(
+            self.alloc_id(),
+            None,
+            agent_id,
+            hist.submission_id.clone(),
+            hist.status,
+            hist.task_line.clone(),
+            hist.follow_up,
+            None,
+            now,
+        )
     }
 
     pub fn begin_turn(&mut self, at: Instant) {
@@ -1454,6 +1954,300 @@ fn format_replay_clock(created_at: &str, now_local: DateTime<Local>) -> Option<S
     }
 }
 
+struct AgentHist {
+    task_line: Option<String>,
+    status: tools::SubagentStatus,
+    submission_id: Option<String>,
+    follow_up: Option<tools::SubagentDelivery>,
+    notice_index: Option<usize>,
+    placed: bool,
+}
+
+impl AgentHist {
+    fn new() -> Self {
+        Self {
+            task_line: None,
+            status: tools::SubagentStatus::Running,
+            submission_id: None,
+            follow_up: None,
+            notice_index: None,
+            placed: false,
+        }
+    }
+}
+
+struct ParsedSubagentArgs {
+    agent_id: Option<String>,
+    task_line: Option<String>,
+    delivery: Option<tools::SubagentDelivery>,
+}
+
+fn subagent_tool(name: &str) -> Option<SubagentToolKind> {
+    match name {
+        "spawn_subagent" => Some(SubagentToolKind::Spawn),
+        "send_subagent_message" => Some(SubagentToolKind::Send),
+        "wait_subagent" => Some(SubagentToolKind::Wait),
+        "interrupt_subagent" => Some(SubagentToolKind::Interrupt),
+        "list_subagents" => Some(SubagentToolKind::List),
+        _ => None,
+    }
+}
+
+fn first_task_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").trim().to_string()
+}
+
+fn parse_subagent_args(name: &str, raw: &str) -> ParsedSubagentArgs {
+    let value = serde_json::from_str::<serde_json::Value>(raw).ok();
+    let task_from_json = value.as_ref().and_then(|value| {
+        value
+            .get("message")
+            .and_then(|message| message.as_str())
+            .map(first_task_line)
+            .filter(|line| !line.is_empty())
+    });
+    let task_line = task_from_json.or_else(|| {
+        if name == "spawn_subagent" && value.is_none() && raw != name {
+            let line = first_task_line(raw);
+            if line.is_empty() {
+                None
+            } else {
+                Some(line)
+            }
+        } else {
+            None
+        }
+    });
+    let agent_id = value.as_ref().and_then(|value| {
+        value
+            .get("id")
+            .and_then(|id| id.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    });
+    let delivery = value.as_ref().and_then(|value| {
+        value
+            .get("delivery")
+            .and_then(|delivery| delivery.as_str())
+            .and_then(parse_delivery)
+    });
+    let delivery = if name == "send_subagent_message" && value.is_some() && delivery.is_none() {
+        Some(tools::SubagentDelivery::Steer)
+    } else {
+        delivery
+    };
+    ParsedSubagentArgs {
+        agent_id,
+        task_line,
+        delivery,
+    }
+}
+
+fn parse_delivery(raw: &str) -> Option<tools::SubagentDelivery> {
+    match raw {
+        "steer" => Some(tools::SubagentDelivery::Steer),
+        "queue" => Some(tools::SubagentDelivery::Queue),
+        _ => None,
+    }
+}
+
+fn parse_subagent_status(value: Option<&serde_json::Value>) -> Option<tools::SubagentStatus> {
+    match value.and_then(|value| value.as_str()) {
+        Some("pending") => Some(tools::SubagentStatus::Pending),
+        Some("running") => Some(tools::SubagentStatus::Running),
+        Some("completed") => Some(tools::SubagentStatus::Completed),
+        Some("failed") => Some(tools::SubagentStatus::Failed),
+        Some("cancelled") => Some(tools::SubagentStatus::Cancelled),
+        Some("interrupted") => Some(tools::SubagentStatus::Interrupted),
+        _ => None,
+    }
+}
+
+fn status_is_terminal(status: tools::SubagentStatus) -> bool {
+    matches!(
+        status,
+        tools::SubagentStatus::Completed
+            | tools::SubagentStatus::Failed
+            | tools::SubagentStatus::Cancelled
+            | tools::SubagentStatus::Interrupted
+    )
+}
+
+fn notice_status_to_subagent(status: &SubagentNoticeStatus) -> tools::SubagentStatus {
+    match status {
+        SubagentNoticeStatus::Completed => tools::SubagentStatus::Completed,
+        SubagentNoticeStatus::Failed => tools::SubagentStatus::Failed,
+        SubagentNoticeStatus::Cancelled => tools::SubagentStatus::Cancelled,
+    }
+}
+
+fn subagent_failure_text(preview: &str) -> String {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(preview) else {
+        return "failed".to_string();
+    };
+    if value.get("error").and_then(|error| error.as_str()) == Some("not_resumable") {
+        return "not resumable".to_string();
+    }
+    value
+        .get("message")
+        .and_then(|message| message.as_str())
+        .filter(|message| !message.is_empty())
+        .unwrap_or("failed")
+        .to_string()
+}
+
+fn wait_phase_from_preview(preview: &str) -> SubagentWaitPhase {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(preview) else {
+        return SubagentWaitPhase::Finished;
+    };
+    if value.get("interrupted").and_then(|flag| flag.as_bool()) == Some(true) {
+        SubagentWaitPhase::Interrupted
+    } else if value.get("timed_out").and_then(|flag| flag.as_bool()) == Some(true) {
+        SubagentWaitPhase::TimedOut
+    } else {
+        SubagentWaitPhase::Finished
+    }
+}
+
+fn elapsed_since(started: &Option<String>, now: DateTime<Local>) -> Option<Duration> {
+    let raw = started.as_deref()?;
+    let started = DateTime::parse_from_rfc3339(raw).ok()?;
+    let now = now.with_timezone(started.offset());
+    now.signed_duration_since(started).to_std().ok()
+}
+
+fn refresh_elapsed(
+    status: &tools::SubagentStatus,
+    started: &Option<String>,
+    elapsed: &mut Option<Duration>,
+    now: DateTime<Local>,
+) {
+    if !status_is_terminal(*status) {
+        *elapsed = None;
+        return;
+    }
+    if elapsed.is_some() {
+        return;
+    }
+    *elapsed = elapsed_since(started, now);
+}
+
+fn subagent_failure_entry(id: EntryId, call_id: &str, message: &str) -> TranscriptEntry {
+    TranscriptEntry::Tool {
+        id,
+        call_id: Some(call_id.to_string()),
+        name: "Subagent".to_string(),
+        summary: message.to_string(),
+        output: String::new(),
+        output_base_offset: 0,
+        output_truncated: false,
+        collapsed: true,
+        status: ToolStatus::Failed,
+        display: None,
+    }
+}
+
+fn subagent_row_entry(
+    id: EntryId,
+    call_id: Option<String>,
+    agent_id: String,
+    submission_id: Option<String>,
+    status: tools::SubagentStatus,
+    task_line: Option<String>,
+    follow_up: Option<tools::SubagentDelivery>,
+    segment_started_at: Option<String>,
+    now: DateTime<Local>,
+) -> TranscriptEntry {
+    let task_line = task_line
+        .map(|line| first_task_line(&line))
+        .filter(|line| !line.is_empty());
+    let mut elapsed = None;
+    refresh_elapsed(&status, &segment_started_at, &mut elapsed, now);
+    TranscriptEntry::SubagentRow {
+        id,
+        call_id,
+        agent_id,
+        submission_id,
+        status,
+        task_line,
+        activity_name: None,
+        activity_summary: None,
+        segment_started_at,
+        elapsed,
+        follow_up,
+    }
+}
+
+fn entry_agent_id(entry: &TranscriptEntry) -> Option<&str> {
+    match entry {
+        TranscriptEntry::SubagentRow { agent_id, .. } => Some(agent_id.as_str()),
+        _ => None,
+    }
+}
+
+fn row_index_in(entries: &[TranscriptEntry], agent_id: &str) -> Option<usize> {
+    entries.iter().position(|entry| {
+        matches!(
+            entry,
+            TranscriptEntry::SubagentRow { agent_id: id, .. } if id == agent_id
+        )
+    })
+}
+
+fn row_entry_mut<'a>(
+    entries: &'a mut [TranscriptEntry],
+    agent_id: &str,
+) -> Option<&'a mut TranscriptEntry> {
+    entries.iter_mut().find(|entry| {
+        matches!(
+            entry,
+            TranscriptEntry::SubagentRow { agent_id: id, .. } if id == agent_id
+        )
+    })
+}
+
+fn apply_snapshot_to_entry(
+    entry: &mut TranscriptEntry,
+    snapshot: &tools::SubagentSnapshot,
+    now: DateTime<Local>,
+) {
+    let TranscriptEntry::SubagentRow {
+        status,
+        task_line,
+        activity_name,
+        activity_summary,
+        segment_started_at,
+        elapsed,
+        follow_up,
+        submission_id,
+        ..
+    } = entry
+    else {
+        return;
+    };
+    let started_changed = segment_started_at.as_deref() != snapshot.segment_started_at.as_deref();
+    *status = snapshot.status;
+    if let Some(task) = snapshot
+        .task_line
+        .as_deref()
+        .map(first_task_line)
+        .filter(|line| !line.is_empty())
+    {
+        *task_line = Some(task);
+    }
+    *activity_name = snapshot.activity_name.clone();
+    *activity_summary = snapshot.activity_summary.clone();
+    *follow_up = snapshot.follow_up;
+    if snapshot.submission_id.is_some() {
+        *submission_id = snapshot.submission_id.clone();
+    }
+    if started_changed {
+        *segment_started_at = snapshot.segment_started_at.clone();
+        *elapsed = None;
+    }
+    refresh_elapsed(status, segment_started_at, elapsed, now);
+}
+
 fn tool_status_from_outcome(outcome: InvocationOutcome) -> ToolStatus {
     if outcome == InvocationOutcome::Succeeded {
         ToolStatus::Ok
@@ -1812,7 +2606,10 @@ mod tests {
             | TranscriptEntry::Tool { id, .. }
             | TranscriptEntry::Worked { id, .. }
             | TranscriptEntry::System { id, .. }
-            | TranscriptEntry::SubagentNotice { id, .. } => *id,
+            | TranscriptEntry::SubagentNotice { id, .. }
+            | TranscriptEntry::SubagentRow { id, .. }
+            | TranscriptEntry::SubagentWait { id, .. }
+            | TranscriptEntry::SubagentSlot { id, .. } => *id,
         }
     }
 
