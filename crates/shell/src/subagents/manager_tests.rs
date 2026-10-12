@@ -807,15 +807,34 @@ async fn install_live_resident(
 }
 
 fn answer_child_prompts(
+    shared: Arc<Shared>,
+    view: Arc<ChildView>,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<SessionCommand>,
     returns: Vec<&str>,
+    early_start: Vec<&str>,
 ) -> tokio::task::JoinHandle<()> {
     let returns: Vec<String> = returns.into_iter().map(str::to_string).collect();
+    let early_start: BTreeSet<String> = early_start.into_iter().map(str::to_string).collect();
     tokio::spawn(async move {
         let mut returns = returns.into_iter();
         while let Some(command) = commands.recv().await {
             if let SessionCommand::SubmitSubagentPrompt { accept, .. } = command {
                 let returned = returns.next().expect("scripted accept id");
+                if early_start.contains(&returned) {
+                    apply_child_event(
+                        &shared,
+                        "aa",
+                        &view,
+                        &mut String::new(),
+                        &mut BTreeSet::new(),
+                        SessionEvent::PromptStarted {
+                            prompt_id: returned.clone(),
+                            text: String::new(),
+                            skill_name: None,
+                        },
+                    )
+                    .await;
+                }
                 let _ = accept.send(Ok(returned));
             }
         }
@@ -869,7 +888,20 @@ async fn segment_display_tracks_the_accepted_task() {
         .expect("parent rewind")
         .begin_prompt(1);
     let commands = install_live_resident(&fixture, "aa", "seg-1").await;
-    let answers = answer_child_prompts(commands, vec!["seg-new", "seg-next", "seg-next", "seg-1"]);
+    let answers = answer_child_prompts(
+        Arc::clone(&fixture.manager.shared),
+        Arc::clone(&fixture.view),
+        commands,
+        vec![
+            "seg-new",
+            "seg-next",
+            "seg-next",
+            "seg-1",
+            "seg-race",
+            "seg-blank",
+        ],
+        vec!["seg-race"],
+    );
     let cancel = CancellationToken::new();
 
     let accepted = tokio::time::timeout(
@@ -1033,8 +1065,8 @@ async fn segment_display_tracks_the_accepted_task() {
         Duration::from_secs(2),
         fixture.manager.send_message(
             "aa",
-            "steer the running turn\ninstead".into(),
-            SubagentDelivery::Steer,
+            "queue behind the running turn\ninstead".into(),
+            SubagentDelivery::Queue,
             &cancel,
         ),
     )
@@ -1107,6 +1139,74 @@ async fn segment_display_tracks_the_accepted_task() {
     assert_eq!(snap.activity_summary.as_deref(), Some("src/auth.rs"));
     assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
     assert_eq!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));
+
+    write_child_status(
+        &fixture.manager.shared,
+        &fixture.view,
+        "aa",
+        SubagentStatus::Completed,
+        Some("seg-1".into()),
+        None,
+    );
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.status, SubagentStatus::Completed);
+    assert_eq!(snap.follow_up, None);
+    assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
+    assert_eq!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));
+
+    let accepted = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.manager.send_message(
+            "aa",
+            "Ship the race\nbefore the row".into(),
+            SubagentDelivery::Queue,
+            &cancel,
+        ),
+    )
+    .await
+    .expect("early start timed out")
+    .expect("early start");
+    assert_eq!(accepted, "seg-race");
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.task_line.as_deref(), Some("Ship the race"));
+    assert_eq!(snap.submission_id.as_deref(), Some("seg-1"));
+    assert_eq!(snap.follow_up, Some(SubagentDelivery::Queue));
+    assert_eq!(snap.activity_name, None);
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::ToolStarted {
+            call_id: "race".into(),
+            name: "bash".into(),
+            summary: "cargo test".into(),
+            display: None,
+        },
+    )
+    .await;
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.activity_name.as_deref(), Some("bash"));
+    assert_eq!(snap.activity_summary.as_deref(), Some("cargo test"));
+    assert_eq!(snap.task_line.as_deref(), Some("Ship the race"));
+
+    let accepted = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.manager.send_message(
+            "aa",
+            "\nlater line only".into(),
+            SubagentDelivery::Queue,
+            &cancel,
+        ),
+    )
+    .await
+    .expect("blank first line timed out")
+    .expect("blank first line");
+    assert_eq!(accepted, "seg-blank");
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.task_line, None);
+    assert!(snap.segment_started_at.is_some());
+    assert_ne!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));
+    assert_eq!(snap.activity_name, None);
+    assert_eq!(snap.follow_up, Some(SubagentDelivery::Queue));
 
     fixture
         .manager

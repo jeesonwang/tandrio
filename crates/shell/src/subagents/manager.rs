@@ -390,6 +390,8 @@ struct ChildView {
     shown_segment: Mutex<Option<String>>,
     /// Only this segment may update tool activity. `None` means closed.
     tools_from: Mutex<Option<String>>,
+    /// Latest `PromptStarted` id, including one that arrived before it was shown.
+    last_started: Mutex<Option<String>>,
     terminal_seq: AtomicU64,
     status_notify: Notify,
 }
@@ -403,6 +405,7 @@ impl ChildView {
             live_submission: Mutex::new(None),
             shown_segment: Mutex::new(None),
             tools_from: Mutex::new(None),
+            last_started: Mutex::new(None),
             terminal_seq: AtomicU64::new(0),
             status_notify: Notify::new(),
         }
@@ -1038,8 +1041,8 @@ impl SubagentManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let tools_from = view
-            .tools_from
+        let last_started = view
+            .last_started
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
@@ -1076,12 +1079,15 @@ impl SubagentManager {
                 .shown_segment
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(returned_id.to_string());
-            if tools_from.as_deref() != Some(returned_id) {
-                *view
-                    .tools_from
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-            }
+            *view
+                .tools_from
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                if last_started.as_deref() == Some(returned_id) {
+                    Some(returned_id.to_string())
+                } else {
+                    None
+                };
         }
         let _ = self.shared.store.write_record(&record);
         Ok(())
@@ -2966,6 +2972,10 @@ async fn apply_child_event(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
+            *view
+                .last_started
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(prompt_id.clone());
             if shown.is_none() || shown.as_deref() == Some(prompt_id.as_str()) {
                 *view
                     .tools_from
@@ -3021,11 +3031,21 @@ async fn apply_child_event(
                 .transition
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let open = view
+            let tools_from = view
                 .tools_from
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_some();
+                .clone();
+            let shown = view
+                .shown_segment
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let open = match (&tools_from, &shown) {
+                (Some(tools), Some(shown)) => tools == shown,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
             if !open {
                 return;
             }
