@@ -217,6 +217,11 @@ async fn install_resident(fixture: &Fixture, id: &str, submission: &str) {
             result_truncated: false,
             session_path: None,
             reload_failure: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+            follow_up: None,
         },
     };
     fixture
@@ -371,6 +376,11 @@ async fn cancelled_reload_retries_a_rejected_notice_before_the_tombstone() {
             result_truncated: false,
             session_path: None,
             reload_failure: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+            follow_up: None,
         },
     };
     fixture
@@ -727,5 +737,340 @@ async fn pending_cache_protection_survives_pressure_and_cleanup_releases_the_slo
         SubagentError::NotFound,
         "failed creation left metadata that boot would recover"
     );
+    fixture.stop().await;
+}
+
+async fn install_live_resident(
+    fixture: &Fixture,
+    id: &str,
+    submission: &str,
+) -> tokio::sync::mpsc::UnboundedReceiver<SessionCommand> {
+    let spec = fixture
+        .manager
+        .shared
+        .parent
+        .snapshot()
+        .await
+        .expect("parent snapshot")
+        .reload_spec;
+    let now = utc_now();
+    let record = SubagentRecord {
+        version: 1,
+        parent_session_id: fixture.manager.shared.parent.session_id.clone(),
+        depth: 1,
+        created_at: now.clone(),
+        updated_at: now,
+        resident: true,
+        reloadable: true,
+        creation_config: spec,
+        reload_failure: None,
+        snapshot: SubagentSnapshot {
+            agent_id: id.to_string(),
+            submission_id: Some(submission.to_string()),
+            status: SubagentStatus::Running,
+            resident: true,
+            reloadable: true,
+            message: None,
+            result_truncated: false,
+            session_path: None,
+            reload_failure: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+            follow_up: None,
+        },
+    };
+    fixture
+        .manager
+        .shared
+        .store
+        .write_record(&record)
+        .expect("record");
+    let (cmd, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = fixture.manager.shared.state.lock().unwrap();
+    state.resident = 1;
+    state.records.insert(id.to_string(), record);
+    state.runtimes.insert(
+        id.to_string(),
+        Resident {
+            handle: None,
+            events: None,
+            events_stop: CancellationToken::new(),
+            cmd,
+            view: Arc::clone(&fixture.view),
+            stop_rx: None,
+            stop_failed: None,
+        },
+    );
+    rx
+}
+
+fn answer_child_prompts(
+    shared: Arc<Shared>,
+    agent_id: &str,
+    mut commands: tokio::sync::mpsc::UnboundedReceiver<SessionCommand>,
+) -> tokio::task::JoinHandle<()> {
+    let agent_id = agent_id.to_string();
+    tokio::spawn(async move {
+        let step = AtomicUsize::new(0);
+        while let Some(command) = commands.recv().await {
+            let SessionCommand::SubmitSubagentPrompt {
+                prompt_id, accept, ..
+            } = command
+            else {
+                continue;
+            };
+            let turn = step.fetch_add(1, Ordering::SeqCst);
+            let returned = if turn == 2 {
+                let state = shared.state.lock().unwrap();
+                state
+                    .records
+                    .get(&agent_id)
+                    .and_then(|record| record.snapshot.submission_id.clone())
+                    .unwrap_or(prompt_id)
+            } else {
+                prompt_id
+            };
+            let _ = accept.send(Ok(returned));
+        }
+    })
+}
+
+async fn push_child(fixture: &Fixture, id: &str, event: SessionEvent) {
+    apply_child_event(
+        &fixture.manager.shared,
+        id,
+        &fixture.view,
+        &mut String::new(),
+        &mut BTreeSet::new(),
+        event,
+    )
+    .await;
+}
+
+fn assert_segment_stamp(stamp: &str) {
+    chrono::DateTime::parse_from_rfc3339(stamp).unwrap_or_else(|_| panic!("segment stamp {stamp}"));
+    assert!(stamp.ends_with('Z'), "{stamp}");
+}
+
+#[tokio::test]
+async fn segment_display_tracks_the_accepted_task() {
+    let old = r#"{
+        "agent_id": "aa",
+        "submission_id": "seg-1",
+        "status": "running",
+        "resident": true,
+        "reloadable": true,
+        "message": null,
+        "result_truncated": false,
+        "session_path": null,
+        "reload_failure": null
+    }"#;
+    let old: SubagentSnapshot = serde_json::from_str(old).expect("old snapshot");
+    assert_eq!(old.task_line, None);
+    assert_eq!(old.activity_name, None);
+    assert_eq!(old.activity_summary, None);
+    assert_eq!(old.segment_started_at, None);
+    assert_eq!(old.follow_up, None);
+
+    let fixture = Fixture::new().await;
+    fixture
+        .manager
+        .shared
+        .parent
+        .rewind
+        .as_ref()
+        .expect("parent rewind")
+        .begin_prompt(1);
+    let commands = install_live_resident(&fixture, "aa", "seg-1").await;
+    let shared = Arc::clone(&fixture.manager.shared);
+    let answers = answer_child_prompts(shared, "aa", commands);
+    let cancel = CancellationToken::new();
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.manager.send_message(
+            "aa",
+            "  Fix the login bug  \nthen the rest".into(),
+            SubagentDelivery::Queue,
+            &cancel,
+        ),
+    )
+    .await
+    .expect("first accept timed out")
+    .expect("first accept");
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.task_line.as_deref(), Some("Fix the login bug"));
+    let started = snap.segment_started_at.clone().expect("segment start");
+    assert_segment_stamp(&started);
+    assert_eq!(snap.activity_name, None);
+    assert_eq!(snap.activity_summary, None);
+    assert_eq!(snap.follow_up, Some(SubagentDelivery::Queue));
+
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::ToolStarted {
+            call_id: "call-1".into(),
+            name: "read_file".into(),
+            summary: "src/auth.rs".into(),
+            display: None,
+        },
+    )
+    .await;
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::TextDelta {
+            text: "not in the parent snapshot".into(),
+        },
+    )
+    .await;
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::ReasoningDelta {
+            text: "still not in the snapshot".into(),
+        },
+    )
+    .await;
+    push_child(&fixture, "aa", SessionEvent::Usage { used_tokens: 4 }).await;
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.activity_name.as_deref(), Some("read_file"));
+    assert_eq!(snap.activity_summary.as_deref(), Some("src/auth.rs"));
+    assert_eq!(snap.task_line.as_deref(), Some("Fix the login bug"));
+    assert_eq!(snap.segment_started_at.as_deref(), Some(started.as_str()));
+    assert_eq!(snap.submission_id.as_deref(), Some("seg-1"));
+    let disk = fixture
+        .manager
+        .shared
+        .store
+        .read_record("aa")
+        .expect("disk record");
+    assert_eq!(
+        disk.snapshot.task_line.as_deref(),
+        Some("Fix the login bug")
+    );
+    assert_eq!(
+        disk.snapshot.segment_started_at.as_deref(),
+        Some(started.as_str())
+    );
+    assert_eq!(disk.snapshot.activity_name, None);
+    assert_eq!(disk.snapshot.activity_summary, None);
+    assert_eq!(disk.snapshot.follow_up, None);
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.manager.send_message(
+            "aa",
+            "Rewrite the session store\nand the row".into(),
+            SubagentDelivery::Queue,
+            &cancel,
+        ),
+    )
+    .await
+    .expect("next segment timed out")
+    .expect("next segment");
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
+    let restarted = snap.segment_started_at.clone().expect("new segment start");
+    assert_ne!(restarted, started);
+    assert_segment_stamp(&restarted);
+    assert_eq!(snap.activity_name, None);
+    assert_eq!(snap.activity_summary, None);
+    assert_eq!(snap.follow_up, Some(SubagentDelivery::Queue));
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.manager.send_message(
+            "aa",
+            "nudge the same segment\nplease".into(),
+            SubagentDelivery::Steer,
+            &cancel,
+        ),
+    )
+    .await
+    .expect("merged steer timed out")
+    .expect("merged steer");
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
+    assert_eq!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));
+    assert_eq!(snap.follow_up, Some(SubagentDelivery::Steer));
+    assert_eq!(snap.activity_name, None);
+    assert_eq!(snap.submission_id.as_deref(), Some("seg-1"));
+
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::ToolStarted {
+            call_id: "call-2".into(),
+            name: "bash".into(),
+            summary: "cargo test".into(),
+            display: None,
+        },
+    )
+    .await;
+    push_child(
+        &fixture,
+        "aa",
+        SessionEvent::PromptStarted {
+            prompt_id: "seg-1".into(),
+            text: "must not replace the task line".into(),
+            skill_name: None,
+        },
+    )
+    .await;
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.activity_name, None);
+    assert_eq!(snap.activity_summary, None);
+    assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
+    assert_eq!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));
+    assert_eq!(snap.follow_up, Some(SubagentDelivery::Steer));
+    assert_eq!(snap.submission_id.as_deref(), Some("seg-1"));
+
+    write_child_status(
+        &fixture.manager.shared,
+        &fixture.view,
+        "aa",
+        SubagentStatus::Completed,
+        Some("seg-1".into()),
+        None,
+    );
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.status, SubagentStatus::Completed);
+    assert_eq!(snap.follow_up, None);
+    assert_eq!(snap.task_line.as_deref(), Some("Rewrite the session store"));
+    assert_eq!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.manager.send_message(
+            "aa",
+            "\nlater line only".into(),
+            SubagentDelivery::Queue,
+            &cancel,
+        ),
+    )
+    .await
+    .expect("blank first line timed out")
+    .expect("blank first line");
+    let snap = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(snap.task_line, None);
+    assert!(snap.segment_started_at.is_some());
+    assert_ne!(snap.segment_started_at.as_deref(), Some(restarted.as_str()));
+    assert_eq!(snap.activity_name, None);
+    assert_eq!(snap.follow_up, Some(SubagentDelivery::Queue));
+
+    fixture
+        .manager
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .runtimes
+        .remove("aa");
+    answers.abort();
     fixture.stop().await;
 }

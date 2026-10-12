@@ -157,6 +157,11 @@ fn seed_completed_record(
             result_truncated: false,
             session_path: Some(child_path.display().to_string()),
             reload_failure: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+            follow_up: None,
         },
     };
     let meta_path = store.directory().join(format!("{agent_id}.meta.json"));

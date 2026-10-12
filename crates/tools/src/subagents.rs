@@ -93,6 +93,17 @@ pub struct SubagentSnapshot {
     pub result_truncated: bool,
     pub session_path: Option<String>,
     pub reload_failure: Option<String>,
+    #[serde(default)]
+    pub task_line: Option<String>,
+    // Tool activity and the latest follow-up stay in memory. Metadata skips them.
+    #[serde(default, skip_serializing)]
+    pub activity_name: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub activity_summary: Option<String>,
+    #[serde(default)]
+    pub segment_started_at: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub follow_up: Option<SubagentDelivery>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

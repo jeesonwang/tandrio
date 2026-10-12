@@ -1659,6 +1659,11 @@ fn seeded(
             result_truncated: false,
             session_path: session_path.map(|path| path.display().to_string()),
             reload_failure: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+            follow_up: None,
         },
     }
 }

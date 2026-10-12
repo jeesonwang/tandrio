@@ -1621,6 +1621,11 @@ fn sample_record(
             result_truncated: false,
             session_path,
             reload_failure: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+            follow_up: None,
         },
     }
 }

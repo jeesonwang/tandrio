@@ -34,6 +34,11 @@ fn snapshot(id: &str, status: SubagentStatus) -> SubagentSnapshot {
         result_truncated: false,
         session_path: None,
         reload_failure: None,
+        task_line: None,
+        activity_name: None,
+        activity_summary: None,
+        segment_started_at: None,
+        follow_up: None,
     }
 }
 

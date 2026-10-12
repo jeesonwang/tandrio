@@ -919,11 +919,23 @@ impl SubagentManager {
         };
         let text = match delivery {
             SubagentDelivery::Queue => format!("{QUEUE_PREFIX}\n\n{message}"),
-            SubagentDelivery::Steer => message,
+            SubagentDelivery::Steer => message.clone(),
         };
         let prompt_id = uuid::Uuid::now_v7().to_string();
         let (accept_tx, mut accept_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
+        // The prompt-started hook can publish the returned id before accept is observed.
+        let captured_submission = {
+            let state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state
+                .records
+                .get(id)
+                .and_then(|record| record.snapshot.submission_id.clone())
+        };
         if cmd
             .send(SessionCommand::SubmitSubagentPrompt {
                 prompt_id,
@@ -978,7 +990,48 @@ impl SubagentManager {
             }
         };
         drop(done_rx);
+        self.record_resident_segment(
+            id,
+            &message,
+            delivery,
+            &submission,
+            captured_submission.as_deref(),
+        )?;
         Ok(submission)
+    }
+
+    fn record_resident_segment(
+        &self,
+        id: &str,
+        message: &str,
+        delivery: SubagentDelivery,
+        returned_id: &str,
+        captured_id: Option<&str>,
+    ) -> Result<(), SubagentError> {
+        let merged = captured_id == Some(returned_id);
+        let record = {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(record) = state.records.get_mut(id) else {
+                return Err(SubagentError::NotFound);
+            };
+            if merged {
+                record.snapshot.follow_up = Some(delivery);
+            } else {
+                let started = utc_now();
+                record.snapshot.task_line = task_line_from(message);
+                record.snapshot.segment_started_at = Some(started.clone());
+                record.snapshot.activity_name = None;
+                record.snapshot.activity_summary = None;
+                record.snapshot.follow_up = Some(delivery);
+                record.updated_at = started;
+            }
+            record.clone()
+        };
+        self.shared.store.write_record(&record)
     }
 
     async fn detach_reload(
@@ -1577,7 +1630,7 @@ impl Attempt {
         self.subscribe()?;
         self.pause(SpawnPause::BeforeInitialSubmit, call, caller)
             .await?;
-        self.accept_initial(message, call, caller).await?;
+        self.accept_initial(message, None, call, caller).await?;
         self.pause(SpawnPause::AfterAcceptBeforeCommit, call, caller)
             .await?;
         self.commit(generation)
@@ -1589,6 +1642,7 @@ impl Attempt {
         caller: &CancellationToken,
         config: ChildSessionConfig,
         message: String,
+        follow_up: Option<SubagentDelivery>,
     ) -> Result<SubagentSpawnResult, SubagentError> {
         self.mark(call, caller).await?;
         let (guard, generation) = acquire_slot(&self.shared, call, caller).await?;
@@ -1599,7 +1653,8 @@ impl Attempt {
         self.subscribe()?;
         self.pause(SpawnPause::BeforeInitialSubmit, call, caller)
             .await?;
-        self.accept_initial(message, call, caller).await?;
+        self.accept_initial(message, follow_up, call, caller)
+            .await?;
         self.pause(SpawnPause::AfterAcceptBeforeCommit, call, caller)
             .await?;
         self.commit(generation)
@@ -1658,11 +1713,9 @@ impl Attempt {
             return Err(SubagentError::NotResumable);
         }
         self.config = Some(config.clone());
-        let text = match delivery {
-            SubagentDelivery::Queue => format!("{QUEUE_PREFIX}\n\n{message}"),
-            SubagentDelivery::Steer => message,
-        };
-        let spawned = self.execute_reload(call, caller, config, text).await?;
+        let spawned = self
+            .execute_reload(call, caller, config, message, Some(delivery))
+            .await?;
         Ok(spawned.submission_id)
     }
 
@@ -1757,6 +1810,11 @@ impl Attempt {
                 result_truncated: false,
                 session_path: None,
                 reload_failure: None,
+                task_line: None,
+                activity_name: None,
+                activity_summary: None,
+                segment_started_at: None,
+                follow_up: None,
             },
         };
         self.shared.store.write_record(&record)?;
@@ -1998,6 +2056,7 @@ impl Attempt {
     async fn accept_initial(
         &mut self,
         message: String,
+        follow_up: Option<SubagentDelivery>,
         call: &CancellationToken,
         caller: &CancellationToken,
     ) -> Result<(), SubagentError> {
@@ -2005,15 +2064,22 @@ impl Attempt {
             .handle
             .as_ref()
             .ok_or_else(|| SubagentError::Runtime("child session handle missing".into()))?;
+        let prompt_text = if follow_up == Some(SubagentDelivery::Queue) {
+            format!("{QUEUE_PREFIX}\n\n{message}")
+        } else {
+            message.clone()
+        };
         let submitted = handle
-            .submit_prompt(message)
+            .submit_prompt(prompt_text)
             .map_err(SubagentError::Runtime)?;
         let mut accepted = submitted.accepted;
         if let Err(err) = self
             .pause(SpawnPause::BeforeAcceptObserve, call, caller)
             .await
         {
-            return self.note_cancelled_accept(accepted, err).await;
+            return self
+                .note_cancelled_accept(accepted, err, &message, follow_up)
+                .await;
         }
         let outcome = tokio::select! {
             biased;
@@ -2023,10 +2089,16 @@ impl Attempt {
             value = &mut accepted => Ok(value),
         };
         match outcome {
-            Ok(Ok(Ok(admitted))) => self.record_accept(admitted),
+            Ok(Ok(Ok(admitted))) => {
+                self.record_accept(admitted)?;
+                self.record_segment_open(&message, follow_up)
+            }
             Ok(Ok(Err(message))) => Err(SubagentError::Runtime(message)),
             Ok(Err(_)) => Err(SubagentError::Runtime("session actor closed".into())),
-            Err(err) => self.note_cancelled_accept(accepted, err).await,
+            Err(err) => {
+                self.note_cancelled_accept(accepted, err, &message, follow_up)
+                    .await
+            }
         }
     }
 
@@ -2044,12 +2116,31 @@ impl Attempt {
         })
     }
 
+    fn record_segment_open(
+        &mut self,
+        message: &str,
+        follow_up: Option<SubagentDelivery>,
+    ) -> Result<(), SubagentError> {
+        let task_line = task_line_from(message);
+        let started = utc_now();
+        self.update_record(|record| {
+            record.snapshot.task_line = task_line;
+            record.snapshot.segment_started_at = Some(started.clone());
+            record.snapshot.activity_name = None;
+            record.snapshot.activity_summary = None;
+            record.snapshot.follow_up = follow_up;
+            record.updated_at = started;
+        })
+    }
+
     /// The child sending `Ok` is the linearization point, even if cancel won the select.
     /// `close` leaves a value sent before it visible to `try_recv` and rejects a later send.
     async fn note_cancelled_accept(
         &mut self,
         mut accepted: oneshot::Receiver<Result<String, String>>,
         err: SubagentError,
+        message: &str,
+        follow_up: Option<SubagentDelivery>,
     ) -> Result<(), SubagentError> {
         self.park_spawn_gate(SpawnPause::CancelledAcceptBeforeClose)
             .await;
@@ -2059,6 +2150,7 @@ impl Attempt {
         match accepted.try_recv() {
             Ok(Ok(admitted)) => {
                 self.record_accept(admitted)?;
+                self.record_segment_open(message, follow_up)?;
                 Err(SubagentError::Cancelled)
             }
             Ok(Err(message)) => Err(SubagentError::Runtime(message)),
@@ -2338,6 +2430,7 @@ fn mark_uncommitted_reload_cancelled(shared: &Shared, id: &str) {
             return;
         };
         record.snapshot.status = SubagentStatus::Cancelled;
+        record.snapshot.follow_up = None;
         record.snapshot.reloadable = false;
         record.snapshot.resident = false;
         record.reloadable = false;
@@ -2376,6 +2469,40 @@ fn utc_now() -> String {
     chrono::Utc::now()
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string()
+}
+
+fn task_line_from(message: &str) -> Option<String> {
+    let line = message.lines().next()?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn clear_child_activity(shared: &Shared, agent_id: &str) {
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(record) = state.records.get_mut(agent_id) else {
+        return;
+    };
+    record.snapshot.activity_name = None;
+    record.snapshot.activity_summary = None;
+}
+
+fn record_child_activity(shared: &Shared, agent_id: &str, name: String, summary: String) {
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(record) = state.records.get_mut(agent_id) else {
+        return;
+    };
+    record.snapshot.activity_name = Some(name);
+    record.snapshot.activity_summary = Some(summary);
 }
 
 async fn note_followup_cancelled(
@@ -2617,6 +2744,9 @@ fn write_child_status(
             // with the previous status, or the reverse.
             view.set_live(status, submission_id.clone());
             record.snapshot.status = status;
+            if status_is_terminal(status) {
+                record.snapshot.follow_up = None;
+            }
             if let Some(submission_id) = submission_id {
                 record.snapshot.submission_id = Some(submission_id);
             }
@@ -2758,6 +2888,7 @@ async fn apply_child_event(
                 .transition
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            clear_child_activity(shared, agent_id);
             emit_subagent_updated(shared, agent_id);
             view.status_notify.notify_waiters();
         }
@@ -2801,6 +2932,14 @@ async fn apply_child_event(
             partial.clear();
         }
         SessionEvent::Usage { .. } => {}
+        SessionEvent::ToolStarted { name, summary, .. } => {
+            let _transition = view
+                .transition
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            record_child_activity(shared, agent_id, name, summary);
+            emit_subagent_updated(shared, agent_id);
+        }
         _ => {}
     }
 }
@@ -3561,6 +3700,9 @@ fn untrack(shared: &Shared, id: &str) {
                 record.snapshot.reloadable = false;
             }
             _ => {}
+        }
+        if status_is_terminal(record.snapshot.status) {
+            record.snapshot.follow_up = None;
         }
         record.updated_at = utc_now();
         state.resident = state.resident.saturating_sub(1);
