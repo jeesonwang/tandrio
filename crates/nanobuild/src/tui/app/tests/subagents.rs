@@ -1567,6 +1567,109 @@ fn subagent_transcript_opens_and_returns() {
     assert!(!painted.contains("fd156033"), "{painted}");
 }
 
+#[test]
+fn subagent_transcript_keeps_parent_composer_keys() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.input.remember("earlier parent".into());
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(SubagentStatus::Running),
+    });
+    push_live_child_stream(&mut v);
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert!(buffer_has(&v, "SCROLL-TAIL"), "{}", buffer_text(&v));
+    assert_eq!(v.focus, Focus::Scrollback);
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Home)).is_none());
+    v.draw().expect("draw");
+    assert!(buffer_has(&v, "SCROLL-HEAD"), "{}", buffer_text(&v));
+    assert!(!buffer_has(&v, "SCROLL-TAIL"), "{}", buffer_text(&v));
+    assert!(v.handle_crossterm(key_code(KeyCode::End)).is_none());
+    v.draw().expect("draw");
+    assert!(buffer_has(&v, "SCROLL-TAIL"), "{}", buffer_text(&v));
+    assert!(!buffer_has(&v, "SCROLL-HEAD"), "{}", buffer_text(&v));
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('d'))).is_none());
+    assert_eq!(v.focus, Focus::Input);
+    assert_eq!(v.input.buffer(), "d");
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    assert_eq!(v.input.buffer(), "earlier parent");
+    assert_eq!(v.focus, Focus::Input);
+    v.draw().expect("draw");
+    assert!(
+        buffer_has(&v, "SCROLL-TAIL"),
+        "composer Up scrolled the child\n{}",
+        buffer_text(&v)
+    );
+    assert!(!buffer_has(&v, "SCROLL-HEAD"), "{}", buffer_text(&v));
+
+    let end = v.input.cursor();
+    assert!(end > 0);
+    assert!(v.handle_crossterm(key_code(KeyCode::Home)).is_none());
+    assert_eq!(v.input.cursor(), 0);
+    assert!(v.handle_crossterm(key_code(KeyCode::End)).is_none());
+    assert_eq!(v.input.cursor(), end);
+    v.draw().expect("draw");
+    assert!(buffer_has(&v, "SCROLL-TAIL"), "{}", buffer_text(&v));
+
+    v.input.clear();
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('/'))).is_none());
+    assert!(v.slash_card_open());
+    let first = v
+        .input
+        .selected_slash()
+        .expect("slash")
+        .command()
+        .to_string();
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    let second = v
+        .input
+        .selected_slash()
+        .expect("slash")
+        .command()
+        .to_string();
+    assert_ne!(first, second, "slash Down did not move the card");
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    assert_eq!(
+        v.input.selected_slash().expect("slash").command(),
+        first.as_str()
+    );
+    v.draw().expect("draw");
+    assert!(
+        buffer_has(&v, "SCROLL-TAIL"),
+        "slash Up/Down scrolled the child\n{}",
+        buffer_text(&v)
+    );
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(!v.slash_card_open());
+    v.draw().expect("draw");
+    assert!(
+        buffer_has(&v, "Inspect auth middleware"),
+        "slash Esc closed the child view\n{}",
+        buffer_text(&v)
+    );
+
+    v.stub_mention_listing(vec!["src/a.rs".into(), "src/b.rs".into()], false);
+    v.input.clear();
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('@'))).is_none());
+    assert!(v.mention_card_open(), "{}", v.input.buffer());
+    assert_eq!(v.input.mention_index(2), 0);
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert_eq!(v.input.mention_index(2), 1);
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    assert_eq!(v.input.mention_index(2), 0);
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(!v.mention_card_open());
+    assert!(v.handle_crossterm(key_code(KeyCode::Tab)).is_none());
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert!(v.handle_crossterm(key_code(KeyCode::Home)).is_none());
+    v.draw().expect("draw");
+    assert!(buffer_has(&v, "SCROLL-HEAD"), "{}", buffer_text(&v));
+    assert!(!buffer_has(&v, "SCROLL-TAIL"), "{}", buffer_text(&v));
+}
+
 fn route() -> RouteSnapshot {
     RouteSnapshot {
         route_name: "startup".into(),

@@ -126,10 +126,24 @@ impl TuiView {
         if self.subagent_view.is_none() || !key.modifiers.is_empty() {
             return false;
         }
+        // The composer, slash card, and mention card keep their own keys.
+        let parent_nav =
+            self.focus == Focus::Input || self.slash_card_open() || self.mention_card_open();
         match key.code {
             KeyCode::Esc => {
                 self.close_subagent_view();
                 true
+            }
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Tab
+                if parent_nav =>
+            {
+                false
             }
             KeyCode::Up => {
                 self.scroll_subagent_view(-1);
@@ -156,8 +170,8 @@ impl TuiView {
                 true
             }
             KeyCode::Enter if self.focus != Focus::Input => true,
-            // Left/Right and Tab would change the hidden parent selection.
-            // A letter, including `[` and `]`, goes to the parent composer.
+            // Left/Right would collapse a hidden parent row. A letter, including
+            // `[` and `]`, goes to the parent composer.
             KeyCode::Left | KeyCode::Right if self.focus != Focus::Input => true,
             KeyCode::Tab => true,
             KeyCode::Char(c) if !c.is_control() && self.focus != Focus::Input => {
