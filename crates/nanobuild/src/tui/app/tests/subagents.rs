@@ -7,8 +7,9 @@ use super::*;
 use crate::input::{parse_input, ParsedInput, SlashCommand};
 use crate::permission_ui::PermissionAsk;
 use crate::session_ui::{
-    apply_replaced_session_to_view, confirm_delete, drop_agent_permission_asks,
-    install_prepared_session, queue_permission_ask, settle_idle_permissions,
+    apply_replaced_session_to_view, confirm_delete, current_agent_should_drop_permissions,
+    drop_agent_permission_asks, install_prepared_session, queue_permission_ask,
+    settle_idle_permissions,
 };
 use crate::tui::overlays::subagents::render_lines;
 use crate::ui::{OverlayCommand, OverlayOpen, PromptQueueView};
@@ -309,6 +310,20 @@ fn subagent_view_narrow_width_truncates_long_id_and_summary() {
     assert!(buffer_has(&v, "Running"), "{}", buffer_text(&v));
     assert!(buffer_has(&v, "…"), "{}", buffer_text(&v));
     assert!(!buffer_has(&v, &"S".repeat(40)));
+}
+
+#[test]
+fn stale_cancelled_row_does_not_drop_a_live_permission() {
+    let mut stale = snapshot("aa11", SubagentStatus::Cancelled);
+    stale.resident = false;
+    let mut live = snapshot("aa11", SubagentStatus::Running);
+    live.resident = true;
+    assert!(current_agent_should_drop_permissions(
+        &[stale.clone()],
+        "aa11"
+    ));
+    assert!(!current_agent_should_drop_permissions(&[live], "aa11"));
+    assert!(!current_agent_should_drop_permissions(&[], "aa11"));
 }
 
 #[test]

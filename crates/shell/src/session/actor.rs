@@ -1234,7 +1234,7 @@ impl SessionActor {
         }
         let _ = run.supervisor_join.await;
         let outcome = TurnOutcome::Error {
-            message: "session shut down".into(),
+            message: super::SHUTDOWN_TURN_ERROR.into(),
         };
         self.turn_ctx.emit_usage().await;
         let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {

@@ -134,6 +134,16 @@ async fn remove_subagent_tree(path: &Path) -> io::Result<()> {
     if fault::take_fail_remove(path) {
         return Err(io::Error::other("injected remove failure"));
     }
+    // `symlink_metadata` on the leaf still follows an intermediate `subagents`
+    // link. Do not walk through that link into another directory.
+    if let Some(parent) = path.parent() {
+        match tokio::fs::symlink_metadata(parent).await {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
     let meta = match tokio::fs::symlink_metadata(path).await {
         Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),

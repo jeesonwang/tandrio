@@ -473,6 +473,86 @@ async fn resident_cancelled_send_returns_to_running() {
     fixture.release_turn.notify_waiters();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_internal_stop_of_running_turn_is_not_reloadable() {
+    let fixture =
+        ParentFixture::boot_with_scripts(1, vec![vec![ScriptedResponse::HangUntilCancel]]).await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let id = spawn_ok(&manager, "unfinished").await;
+    wait_status(&manager, &id, SubagentStatus::Running).await;
+    manager.close_all().await.expect("stop");
+    let snapshot = manager.lookup(&id).expect("stopped");
+    let send = manager
+        .send_message(
+            &id,
+            "must be rejected".into(),
+            SubagentDelivery::Queue,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("unfinished stop");
+    assert_eq!(snapshot.status, SubagentStatus::Interrupted);
+    assert!(!snapshot.resident);
+    assert!(!snapshot.reloadable);
+    assert_eq!(send, SubagentError::NotResumable);
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_internal_stop_cancelled_crash_is_not_reloadable() {
+    let fixture = ParentFixture::boot().await;
+    let spec = fixture
+        .handle
+        .snapshot_for_subagent()
+        .await
+        .unwrap()
+        .reload_spec;
+    let id = "a4000000000000000000000000000001";
+    let mut record = sample_record(
+        &fixture.handle.session_id(),
+        id,
+        spec,
+        SubagentStatus::Cancelled,
+        true,
+        Some(fixture.store_dir.join("child.jsonl").display().to_string()),
+        "2026-10-12T00:00:00.000Z",
+    );
+    record.resident = true;
+    record.snapshot.resident = true;
+    record.reloadable = true;
+    record.snapshot.reloadable = true;
+    write_meta(&fixture.store_dir, &record);
+
+    for pass in 1..=2 {
+        let boot = SubagentBoot::load(fixture.handle.session_path(), fixture.resolver.as_ref())
+            .await
+            .unwrap_or_else(|err| panic!("recovery pass {pass}: {err:?}"));
+        let manager = SubagentManager::new(
+            SubagentParent::from_session(&fixture.handle, fixture.resolver.clone()).unwrap(),
+            fixture.factory.clone(),
+            boot,
+        );
+        let recovered = manager.lookup(id).expect("cancelled tombstone");
+        assert_eq!(recovered.status, SubagentStatus::Cancelled);
+        assert!(!recovered.resident);
+        assert!(!recovered.reloadable);
+        let send = manager
+            .send_message(
+                id,
+                "must be rejected".into(),
+                SubagentDelivery::Steer,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("recovered cancelled");
+        assert_eq!(send, SubagentError::NotResumable);
+        manager.shutdown().await.expect("recovered manager");
+    }
+    assert_eq!(fixture.factory.create_count(), 0);
+    fixture.handle.shutdown().await.unwrap();
+}
+
 async fn close_all_aggregates_and_reopens() {
     let fixture = ParentFixture::boot_with_scripts(1, many_completed(4)).await;
     fixture.open_checkpoint().await;

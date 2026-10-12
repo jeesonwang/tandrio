@@ -342,6 +342,12 @@ async fn normalize_recovered(record: &mut SubagentRecord, resolver: &dyn ChildCo
                 Err(error) => note_record_reload_failure(record, error),
             }
         }
+        // A resident Cancelled can accept another send only while that runtime
+        // is still in this process. Crash recovery has already lost it.
+        SubagentStatus::Cancelled => {
+            record.reloadable = false;
+            record.snapshot.reloadable = false;
+        }
         _ => {}
     }
 }
@@ -1961,6 +1967,7 @@ impl Attempt {
                 &hook_agent,
                 SubagentStatus::Running,
                 Some(prompt_id.to_string()),
+                None,
             );
             emit_subagent_updated(&hook_shared, &hook_agent);
             hook_view.status_notify.notify_waiters();
@@ -2419,6 +2426,36 @@ fn cap_notice(text: &str) -> (String, bool) {
     (text[..end].to_string(), true)
 }
 
+/// Internal session shutdown is not a model failure. Keep the row, but do not
+/// offer the unfinished turn for another reload.
+fn mark_unfinished_stop(shared: &Shared, view: &ChildView, agent_id: &str) {
+    let _transition = view
+        .transition
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let record = {
+        let mut state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(record) = state.records.get_mut(agent_id) else {
+            view.set_live(SubagentStatus::Interrupted, None);
+            return;
+        };
+        if !record.resident {
+            return;
+        }
+        view.set_live(SubagentStatus::Interrupted, None);
+        record.snapshot.status = SubagentStatus::Interrupted;
+        record.reloadable = false;
+        record.snapshot.reloadable = false;
+        record.updated_at = utc_now();
+        record.clone()
+    };
+    let _ = shared.store.write_record(&record);
+    emit_subagent_updated(shared, agent_id);
+}
+
 fn notice_from_outcome(
     outcome: &TurnOutcome,
     partial: &str,
@@ -2434,6 +2471,7 @@ fn notice_from_outcome(
                 Some((SubagentNoticeStatus::Cancelled, partial.to_string()))
             }
         }
+        TurnOutcome::Error { message } if message == crate::session::SHUTDOWN_TURN_ERROR => None,
         TurnOutcome::Error { message } => Some((SubagentNoticeStatus::Failed, message.clone())),
         TurnOutcome::Empty => Some((
             SubagentNoticeStatus::Failed,
@@ -2465,6 +2503,7 @@ fn settle_segment_status(
     agent_id: &str,
     prompt_id: &str,
     status: SubagentNoticeStatus,
+    summary: Option<(String, bool)>,
 ) {
     // Keep the freshness check and publication together. A newer actor
     // start must either precede this check or publish after this settlement.
@@ -2478,7 +2517,14 @@ fn settle_segment_status(
         } else {
             aggregate_status(status)
         };
-        write_child_status(shared, view, agent_id, status, Some(prompt_id.to_string()));
+        write_child_status(
+            shared,
+            view,
+            agent_id,
+            status,
+            Some(prompt_id.to_string()),
+            summary,
+        );
     }
     view.terminal_seq.fetch_add(1, Ordering::SeqCst);
     view.status_notify.notify_waiters();
@@ -2535,6 +2581,7 @@ fn write_child_status(
     agent_id: &str,
     status: SubagentStatus,
     submission_id: Option<String>,
+    summary: Option<(String, bool)>,
 ) {
     let record = {
         let mut state = shared
@@ -2573,6 +2620,10 @@ fn write_child_status(
             if let Some(submission_id) = submission_id {
                 record.snapshot.submission_id = Some(submission_id);
             }
+            if let Some((message, truncated)) = summary {
+                record.snapshot.message = Some(message);
+                record.snapshot.result_truncated = truncated;
+            }
             record.resident = true;
             record.reloadable = true;
             record.snapshot.resident = true;
@@ -2592,6 +2643,7 @@ async fn publish_parent_notice(
     let status = draft.status;
     let prompt_id = draft.submission_id.clone();
     let agent_id = draft.agent_id.clone();
+    let summary = (draft.message.clone(), draft.result_truncated);
     let status_shared = Arc::clone(&shared);
     let status_view = Arc::clone(&view);
     let (tx, rx) = oneshot::channel();
@@ -2601,7 +2653,14 @@ async fn publish_parent_notice(
         .send(SessionCommand::AppendSubagentNotice {
             notice: draft,
             before_announce: Some(Box::new(move || {
-                settle_segment_status(&status_shared, &status_view, &agent_id, &prompt_id, status);
+                settle_segment_status(
+                    &status_shared,
+                    &status_view,
+                    &agent_id,
+                    &prompt_id,
+                    status,
+                    Some(summary),
+                );
             })),
             respond_to: tx,
         })
@@ -2707,6 +2766,13 @@ async fn apply_child_event(
             partial.push_str(&text);
         }
         SessionEvent::TurnEnded { prompt_id, outcome } => {
+            if matches!(
+                &outcome,
+                TurnOutcome::Error { message } if message == crate::session::SHUTDOWN_TURN_ERROR
+            ) {
+                mark_unfinished_stop(shared, view, agent_id);
+                return;
+            }
             let Some((status, message)) = notice_from_outcome(&outcome, partial) else {
                 return;
             };

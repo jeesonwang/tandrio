@@ -23,6 +23,10 @@ pub use commands::{
     SteerPayload, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
 };
 pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
+
+/// `shutdown_running` emits this as `TurnOutcome::Error`. It is an internal
+/// stop, not a model failure the parent can reload.
+pub(crate) const SHUTDOWN_TURN_ERROR: &str = "session shut down";
 pub use compact_policy::CompactPolicy;
 pub(crate) use events::WeakSessionEventSender;
 pub use events::{

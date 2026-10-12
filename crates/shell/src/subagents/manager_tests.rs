@@ -125,6 +125,7 @@ async fn terminal_notice_does_not_clear_actor_admission() {
         "aa",
         "a",
         SubagentNoticeStatus::Completed,
+        None,
     );
 
     let actor_key = fixture.view.admission.running_key();
@@ -158,6 +159,7 @@ async fn terminal_publication_waits_for_snapshot_readers() {
                 "aa",
                 "a",
                 SubagentNoticeStatus::Completed,
+                None,
             );
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -255,6 +257,7 @@ async fn stop_keeps_the_submission_id_of_a_turn_already_queued() {
         "aa",
         SubagentStatus::Running,
         Some("new".into()),
+        None,
     );
     let listed = fixture.manager.list().await.expect("list");
     let looked = fixture.manager.lookup("aa").expect("lookup");
@@ -273,6 +276,7 @@ async fn stop_keeps_the_submission_id_of_a_turn_already_queued() {
         "aa",
         "new",
         SubagentNoticeStatus::Completed,
+        None,
     );
     fixture
         .manager
@@ -478,6 +482,91 @@ async fn unload_publishes_the_unresident_snapshot() {
     fixture.stop().await;
     assert!(!looked.resident);
     assert_eq!(looked.status, SubagentStatus::Interrupted);
+}
+
+#[tokio::test]
+async fn internal_shutdown_does_not_make_a_running_turn_reloadable() {
+    let fixture = Fixture::new().await;
+    install_resident(&fixture, "aa", "seg").await;
+    fixture
+        .view
+        .set_live(SubagentStatus::Running, Some("seg".into()));
+    let mut partial = String::new();
+    apply_child_event(
+        &fixture.manager.shared,
+        "aa",
+        &fixture.view,
+        &mut partial,
+        &mut BTreeSet::new(),
+        SessionEvent::TurnEnded {
+            prompt_id: "seg".into(),
+            outcome: TurnOutcome::Error {
+                message: "session shut down".into(),
+            },
+        },
+    )
+    .await;
+    let during = fixture.manager.lookup("aa").expect("stopped turn");
+    assert_eq!(during.status, SubagentStatus::Interrupted);
+    assert!(during.resident);
+    assert!(!during.reloadable);
+    untrack(&fixture.manager.shared, "aa");
+    let after = fixture.manager.lookup("aa").expect("tombstone");
+    let items = fixture.handle.items().await.expect("items");
+    let noticed = items.iter().any(|item| {
+        matches!(item, protocol::ConversationItem::SubagentNotice(notice) if notice.agent_id == "aa")
+    });
+    fixture.stop().await;
+    assert_eq!(after.status, SubagentStatus::Interrupted);
+    assert!(!after.resident);
+    assert!(!after.reloadable);
+    assert!(!noticed, "an internal stop published a reloadable failure");
+}
+
+#[tokio::test]
+async fn terminal_summary_follows_the_current_segment() {
+    let fixture = Fixture::new().await;
+    install_resident(&fixture, "aa", "seg").await;
+    fixture
+        .view
+        .admission
+        .set_queue(Some("seg".into()), None, false, false);
+    fixture
+        .view
+        .set_live(SubagentStatus::Running, Some("seg".into()));
+    settle_segment_status(
+        &fixture.manager.shared,
+        &fixture.view,
+        "aa",
+        "seg",
+        SubagentNoticeStatus::Completed,
+        Some(("finished segment".into(), false)),
+    );
+    let current = fixture.manager.lookup("aa").expect("current");
+    assert_eq!(current.message.as_deref(), Some("finished segment"));
+    assert!(!current.result_truncated);
+
+    fixture
+        .view
+        .admission
+        .set_queue(Some("next".into()), None, false, false);
+    fixture
+        .view
+        .set_live(SubagentStatus::Running, Some("next".into()));
+    settle_segment_status(
+        &fixture.manager.shared,
+        &fixture.view,
+        "aa",
+        "seg",
+        SubagentNoticeStatus::Failed,
+        Some(("stale failure".into(), true)),
+    );
+    let kept = fixture.manager.lookup("aa").expect("newer segment");
+    fixture.stop().await;
+    assert_eq!(kept.submission_id.as_deref(), Some("next"));
+    assert_eq!(kept.status, SubagentStatus::Running);
+    assert_eq!(kept.message.as_deref(), Some("finished segment"));
+    assert!(!kept.result_truncated);
 }
 
 #[tokio::test]

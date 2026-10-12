@@ -782,3 +782,28 @@ async fn delete_child_symlink_does_not_follow_target() {
     assert_eq!(std::fs::read(&nested_keep).unwrap(), b"keep");
     assert!(!real_dir.exists());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delete_subagents_directory_symlink_does_not_follow_target() {
+    let parent_dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::now_v7();
+    let session = parent_dir.path().join(format!("{id}.jsonl"));
+    std::fs::write(&session, b"parent").unwrap();
+    let outside_child = outside.path().join(id.to_string());
+    std::fs::create_dir(&outside_child).unwrap();
+    let sentinel = outside_child.join("must-stay.txt");
+    std::fs::write(&sentinel, b"outside data").unwrap();
+    let link = parent_dir.path().join("subagents");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+    remove_session_artifacts(&session).await.unwrap();
+
+    assert!(!session.exists());
+    assert!(sentinel.exists(), "delete followed the subagents symlink");
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}

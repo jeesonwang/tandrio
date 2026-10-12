@@ -29,12 +29,12 @@ use super::runtime::{
     publish_model_footer, AfterCancel, RouteMemory, SessionRuntime, StatusSnapshot,
 };
 use super::session_ops::{
-    apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui, delete_pending,
-    dismiss_delete_overlay, drop_agent_permission_asks, finish_session_loop, handle_exit,
-    host_session_factory, install_prepared_session, maybe_enter_creating_from_cancel,
-    maybe_enter_creating_from_waiting, permission_should_drop, queue_permission_ask,
-    remember_exit_after_cancel, settle_idle_permissions, take_turn_ended_restore, SessionFactory,
-    SessionReplacePhase, TurnEndedRestore,
+    apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui,
+    current_agent_should_drop_permissions, delete_pending, dismiss_delete_overlay,
+    drop_agent_permission_asks, finish_session_loop, handle_exit, host_session_factory,
+    install_prepared_session, maybe_enter_creating_from_cancel, maybe_enter_creating_from_waiting,
+    queue_permission_ask, remember_exit_after_cancel, settle_idle_permissions,
+    take_turn_ended_restore, SessionFactory, SessionReplacePhase, TurnEndedRestore,
 };
 use super::TerminalEvents;
 
@@ -314,16 +314,24 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 Some(event) => {
                     view.apply_event(&event);
                     if let SessionEvent::SubagentUpdated { snapshot } = &event {
-                        match rt.handle.subagents().await {
-                            Ok(rows) => view.set_subagents(&rows),
+                        let drop_permissions = match rt.handle.subagents().await {
+                            Ok(rows) => {
+                                let drop = current_agent_should_drop_permissions(
+                                    &rows,
+                                    &snapshot.agent_id,
+                                );
+                                view.set_subagents(&rows);
+                                drop
+                            }
                             Err(_) => {
                                 view.system("subagent list unavailable", SystemKind::Error);
+                                false
                             }
-                        }
+                        };
                         if let Ok(items) = rt.handle.items().await {
                             view.sync_subagent_notices(&items);
                         }
-                        if permission_should_drop(snapshot.status, snapshot.resident) {
+                        if drop_permissions {
                             let dropped =
                                 drop_agent_permission_asks(&mut rt, view, &snapshot.agent_id);
                             if !dropped && rt.active_ask.is_none() {
