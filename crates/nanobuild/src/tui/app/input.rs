@@ -265,6 +265,9 @@ impl TuiView {
             self.sync_mention_list();
             return None;
         }
+        if self.handle_subagent_view_key(&key) {
+            return None;
+        }
         match self.try_handle_esc_policy(&key) {
             EscPolicy::Handled(outcome) => return outcome,
             EscPolicy::NotEsc => {}

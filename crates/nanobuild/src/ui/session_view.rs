@@ -61,6 +61,9 @@ pub trait SessionView: Send {
     fn set_subagents(&mut self, snapshots: &[tools::SubagentSnapshot]) {
         let _ = snapshots;
     }
+    fn bind_subagent_reader(&mut self, reader: Option<std::sync::Arc<dyn tools::SubagentControl>>) {
+        let _ = reader;
+    }
     fn sync_subagent_notices(&mut self, items: &[ConversationItem]) {
         let _ = items;
     }

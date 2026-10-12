@@ -289,6 +289,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         Ok(rows) => view.set_subagents(&rows),
         Err(_) => view.system("subagent list unavailable", SystemKind::Error),
     }
+    view.bind_subagent_reader(rt.handle.subagent_control());
 
     if let Some(text) = first_prompt {
         if !text.is_empty() {
@@ -692,6 +693,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         rt.running_key = None;
                         rt.status.used_tokens = None;
                         refresh_route_chrome(&mut rt, view);
+                        view.bind_subagent_reader(rt.handle.subagent_control());
                     }
                     Err(err) => {
                         view.system(&err, SystemKind::Error);

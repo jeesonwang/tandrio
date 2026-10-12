@@ -22,6 +22,7 @@ impl TuiView {
     pub(crate) fn set_subagents(&mut self, rows: &[tools::SubagentSnapshot]) {
         self.subagents = rows.to_vec();
         self.transcript.sync_subagent_rows(&self.subagents);
+        self.reconcile_subagent_mirrors();
         self.sync_agents_row_count();
         self.dirty = true;
     }
@@ -111,8 +112,9 @@ impl SessionView for TuiView {
     }
 
     fn apply_event(&mut self, event: &SessionEvent) {
-        // The wrapper is the child stream. Do not apply its text or tools here.
-        if matches!(event, SessionEvent::SubagentTranscript { .. }) {
+        // The wrapper is the child stream. Keep it off the parent transcript.
+        if let SessionEvent::SubagentTranscript { agent_id, event } = event {
+            self.note_subagent_transcript(agent_id, event);
             return;
         }
         if let SessionEvent::Notice { text } = event {
@@ -135,6 +137,7 @@ impl SessionView for TuiView {
         }
         if let SessionEvent::SubagentUpdated { snapshot } = event {
             upsert_subagent(&mut self.subagents, snapshot.clone());
+            self.note_subagent_unloaded(snapshot);
         }
         let now = Instant::now();
         let child_permission = self
@@ -267,11 +270,13 @@ impl SessionView for TuiView {
     fn set_run_edit_cards(&mut self, cards: RunEditCards) {
         self.run_edit = cards;
         self.transcript.set_run_edit_cards(cards);
+        self.sync_open_child_settings();
         self.dirty = true;
     }
 
     fn set_show_timestamps(&mut self, show: ShowTimestamps) {
         self.transcript.set_show_timestamps(show.enabled());
+        self.sync_open_child_settings();
         self.dirty = true;
     }
 
@@ -365,6 +370,7 @@ impl SessionView for TuiView {
         let _ = branch;
         self.cwd = cwd.to_path_buf();
         self.transcript.set_cwd(cwd);
+        self.sync_open_child_settings();
         self.cwd_disp = shorten_cwd(cwd, dirs::home_dir().as_deref());
         self.branch_cache.set_cwd(cwd);
         self.branch_cache.request_refresh();
@@ -387,6 +393,10 @@ impl SessionView for TuiView {
 
     fn set_subagents(&mut self, snapshots: &[tools::SubagentSnapshot]) {
         TuiView::set_subagents(self, snapshots);
+    }
+
+    fn bind_subagent_reader(&mut self, reader: Option<Arc<dyn tools::SubagentControl>>) {
+        self.subagent_reader = reader;
     }
 
     fn sync_subagent_notices(&mut self, items: &[ConversationItem]) {

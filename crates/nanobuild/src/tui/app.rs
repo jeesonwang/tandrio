@@ -19,6 +19,7 @@ mod queue_edit;
 mod selection;
 mod session_view;
 mod style;
+mod subagent_transcript;
 mod terminal_event;
 mod viewport_render;
 
@@ -30,7 +31,7 @@ use self::selection::*;
 pub(crate) use self::style::compose_style;
 use self::style::*;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
@@ -323,8 +324,11 @@ pub struct TuiView {
     /// Header already selected in scrollback on mouse-down. Release toggles
     /// that header only; a click that merely selects does not.
     header_toggle_arm: Option<InteractionTarget>,
-    /// Scrollback asked to open this subagent's record. Task 5 paints it.
+    /// Parent row or `/agents` asked to open this agent. The next frame consumes it.
     subagent_open_request: Option<String>,
+    subagent_mirrors: HashMap<String, Vec<SessionEvent>>,
+    subagent_view: Option<subagent_transcript::SubagentTranscriptView>,
+    subagent_reader: Option<Arc<dyn tools::SubagentControl>>,
     modal_pointer_capture: bool,
     #[cfg(test)]
     draw_count: usize,
@@ -452,6 +456,9 @@ impl TuiView {
             pointer_position: None,
             header_toggle_arm: None,
             subagent_open_request: None,
+            subagent_mirrors: HashMap::new(),
+            subagent_view: None,
+            subagent_reader: None,
             modal_pointer_capture: false,
             #[cfg(test)]
             draw_count: 0,

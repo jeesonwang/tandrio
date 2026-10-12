@@ -290,6 +290,10 @@ impl TuiView {
             }
             return;
         }
+        if self.subagent_view.is_some() {
+            self.scroll_subagent_view(dir.saturating_mul(3));
+            return;
+        }
         self.scroll_by(dir.saturating_mul(3));
     }
 

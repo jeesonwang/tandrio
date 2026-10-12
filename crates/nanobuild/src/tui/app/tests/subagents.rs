@@ -1374,6 +1374,199 @@ fn subagent_row_list_adds_no_row() {
     assert!(!painted.contains("send_subagent_message"), "{painted}");
 }
 
+const OPEN_AGENT: &str = "aa11fd156033";
+
+fn running_snapshot(status: SubagentStatus) -> SubagentSnapshot {
+    let mut child = snapshot(OPEN_AGENT, status);
+    child.task_line = Some("Inspect auth middleware".into());
+    child.resident = true;
+    child
+}
+
+fn push_parent_row(v: &mut TuiView) {
+    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
+    v.apply_event(&finished(
+        "spawn-1",
+        "spawn_subagent",
+        true,
+        &spawn_preview(OPEN_AGENT, "pending", "sub-1"),
+    ));
+}
+
+fn child_stream_event(event: SessionEvent) -> SessionEvent {
+    SessionEvent::SubagentTranscript {
+        agent_id: OPEN_AGENT.into(),
+        event: Box::new(event),
+    }
+}
+
+fn push_live_child_stream(v: &mut TuiView) {
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "child-prompt".into(),
+        text: "CHILD-TASK".into(),
+        skill_name: None,
+    }));
+    let mut filler = String::from("SCROLL-HEAD\n");
+    for index in 0..80 {
+        filler.push_str(&format!("filler-{index}\n"));
+    }
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: filler,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::ToolStarted {
+        call_id: "read-1".into(),
+        name: "read_file".into(),
+        summary: "src/auth.rs".into(),
+        display: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "CHILD-BODY\nSCROLL-TAIL".into(),
+    }));
+}
+
+fn selected_subagent(v: &TuiView) -> Option<&str> {
+    let id = v.selection?.entry_id();
+    v.transcript.entries().iter().find_map(|entry| match entry {
+        TranscriptEntry::SubagentRow {
+            id: entry_id,
+            agent_id,
+            ..
+        } if *entry_id == id => Some(agent_id.as_str()),
+        _ => None,
+    })
+}
+
+fn open_selected_row(v: &mut TuiView, agent_id: &str) {
+    assert!(v.handle_crossterm(key_code(KeyCode::Tab)).is_none());
+    assert_eq!(v.focus, Focus::Scrollback);
+    for _ in 0..8 {
+        if selected_subagent(v) == Some(agent_id) {
+            break;
+        }
+        assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    }
+    assert_eq!(selected_subagent(v), Some(agent_id), "{}", buffer_text(v));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw");
+}
+
+#[test]
+fn subagent_transcript_opens_and_returns() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(SubagentStatus::Pending),
+    });
+    push_live_child_stream(&mut v);
+    v.draw().expect("draw");
+    let parent = buffer_text(&v);
+    assert!(parent.contains("Subagent"), "{parent}");
+    assert!(parent.contains("running"), "{parent}");
+    assert!(parent.contains("“Inspect auth middleware”"), "{parent}");
+    assert!(!parent.contains("CHILD-BODY"), "{parent}");
+    assert!(!parent.contains("CHILD-TASK"), "{parent}");
+    assert!(!parent.contains("SCROLL-HEAD"), "{parent}");
+    assert!(!parent.contains("fd156033"), "{parent}");
+    assert!(!parent.contains("Pending"), "{parent}");
+
+    open_selected_row(&mut v, OPEN_AGENT);
+    assert_eq!(v.subagent_open_request(), None);
+    let painted = buffer_text(&v);
+    let header = row_text(&v, "Inspect auth middleware");
+    assert!(header.contains("· running"), "{header}");
+    assert!(header.contains("fd156033"), "{header}");
+    assert!(
+        header.find("running").unwrap() < header.find("fd156033").unwrap(),
+        "{header}"
+    );
+    assert!(!header.contains('“'), "{header}");
+    assert!(!header.contains('"'), "{header}");
+    assert!(!painted.contains("Pending"), "{painted}");
+    assert!(painted.contains("CHILD-BODY"), "{painted}");
+    assert!(painted.contains("SCROLL-TAIL"), "{painted}");
+    assert!(painted.contains("Read"), "{painted}");
+    assert!(painted.contains("auth.rs"), "{painted}");
+    assert!(!painted.contains("SCROLL-HEAD"), "{painted}");
+    assert!(!painted.contains("CHILD-TASK"), "{painted}");
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Home)).is_none());
+    v.draw().expect("draw");
+    let top = buffer_text(&v);
+    assert!(top.contains("SCROLL-HEAD"), "{top}");
+    assert!(top.contains("CHILD-TASK"), "{top}");
+    assert!(!top.contains("SCROLL-TAIL"), "{top}");
+    assert!(v.handle_crossterm(key_code(KeyCode::End)).is_none());
+    v.draw().expect("draw");
+    assert!(buffer_has(&v, "SCROLL-TAIL"), "{}", buffer_text(&v));
+
+    let ctrl_c = v.handle_crossterm(crate::tui::test_support::key_mod(
+        KeyCode::Char('c'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
+    assert!(
+        matches!(ctrl_c, Some(crate::ui::InputEvent::CtrlC { .. })),
+        "{ctrl_c:?}"
+    );
+    v.draw().expect("draw");
+    assert!(buffer_has(&v, "SCROLL-TAIL"), "{}", buffer_text(&v));
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('p'))).is_none());
+    assert_eq!(v.focus, Focus::Input);
+    assert_eq!(v.input.buffer(), "p");
+    v.input.insert_str("arent next");
+    let submitted = v.handle_crossterm(key_code(KeyCode::Enter));
+    assert_eq!(
+        submitted,
+        Some(crate::ui::InputEvent::Line("parent next".into()))
+    );
+    v.draw().expect("draw");
+    let painted = buffer_text(&v);
+    assert!(painted.contains("SCROLL-TAIL"), "{painted}");
+    assert!(!painted.contains("parent next"), "{painted}");
+
+    v.set_permission_ask(Some(("read_file", "allow child read")));
+    v.draw().expect("draw");
+    assert!(buffer_has(&v, "allow child read"), "{}", buffer_text(&v));
+    v.permission_resolved(true);
+    v.draw().expect("draw");
+    let painted = buffer_text(&v);
+    assert!(!painted.contains("allow child read"), "{painted}");
+    assert!(painted.contains("Inspect auth middleware"), "{painted}");
+    assert!(painted.contains("SCROLL-TAIL"), "{painted}");
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("draw");
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(selected_subagent(&v), Some(OPEN_AGENT));
+    let parent = buffer_text(&v);
+    assert!(parent.contains("“Inspect auth middleware”"), "{parent}");
+    assert!(!parent.contains("SCROLL-TAIL"), "{parent}");
+    assert!(!parent.contains("CHILD-BODY"), "{parent}");
+    assert!(!parent.contains("fd156033"), "{parent}");
+
+    v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
+    assert!(v.overlays.agents.is_some());
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    assert!(v.overlays.agents.is_none());
+    v.draw().expect("draw");
+    let painted = buffer_text(&v);
+    assert!(painted.contains("· running"), "{painted}");
+    assert!(painted.contains("SCROLL-TAIL"), "{painted}");
+    assert!(!painted.contains("No subagents"), "{painted}");
+
+    let mut narrow = TuiView::headless_for_test(24, 24);
+    push_parent_row(&mut narrow);
+    narrow.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(SubagentStatus::Running),
+    });
+    open_selected_row(&mut narrow, OPEN_AGENT);
+    let painted = buffer_text(&narrow);
+    assert!(painted.contains("running"), "{painted}");
+    assert!(painted.contains('·'), "{painted}");
+    assert!(!painted.contains("middleware"), "{painted}");
+    assert!(!painted.contains("fd156033"), "{painted}");
+}
+
 fn route() -> RouteSnapshot {
     RouteSnapshot {
         route_name: "startup".into(),
@@ -1819,4 +2012,163 @@ async fn subagent_view_exit_waits_for_resident_stop() {
         .await
         .expect("exit join")
         .expect("exit task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_transcript_replays_file() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir
+        .path()
+        .join("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1.jsonl");
+    write_parent(&path, Some("resumed parent"));
+    let store = shell::SubagentStore::open(&path).expect("store");
+    let transcript_path = store.directory().join("child.jsonl");
+    let user = ConversationItem::user("FILE-REPLAY");
+    let assistant = ConversationItem::assistant(
+        "FILE-ASSIST",
+        vec![protocol::ToolCall {
+            id: "call-read".into(),
+            name: "read_file".into(),
+            arguments: "{\"target_file\":\"src/auth.rs\"}".into(),
+        }],
+    );
+    let body = format!(
+        "{}\n{}\n{}\n",
+        "{\"schema_version\":2}",
+        serde_json::to_string(&user).unwrap(),
+        serde_json::to_string(&assistant).unwrap(),
+    );
+    std::fs::write(&transcript_path, body).expect("jsonl");
+    assert!(
+        store.directory().starts_with(dir.path().join("subagents")),
+        "replay file must live under the subagent store"
+    );
+    let mut record = shell::SubagentRecord {
+        version: 1,
+        parent_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
+        depth: 1,
+        created_at: "2026-10-12T00:00:00Z".into(),
+        updated_at: "2026-10-12T00:00:00Z".into(),
+        resident: false,
+        reloadable: false,
+        creation_config: seed_config(dir.path()),
+        reload_failure: None,
+        snapshot: snapshot(OPEN_AGENT, SubagentStatus::Completed),
+    };
+    record.snapshot.resident = false;
+    record.snapshot.reloadable = false;
+    record.snapshot.task_line = Some("Inspect auth middleware".into());
+    record.snapshot.session_path = Some(transcript_path.display().to_string());
+    std::fs::write(
+        store.directory().join(format!("{OPEN_AGENT}.meta.json")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    let sampler = shell::sampler_config_from_route(&route(), 85).expect("sampler");
+    let (parent_sampler, _probe) =
+        sampler::scripted_handle(vec![sampler::ScriptedResponse::HangUntilCancel]);
+    let wiring = shell::SessionWiring::new(protocol::ProviderScope::new(
+        protocol::ApiBackend::ChatCompletions,
+        "startup",
+        "startup-model",
+    ))
+    .with_active_route(route())
+    .with_file_op_lock(tools::FileOpLock::new())
+    .with_child_config_resolver(Arc::new(DenyResolver))
+    .with_sampler_override(parent_sampler);
+    let handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        agent::AgentDefinition::builtin(),
+        sampler,
+        Arc::new(tools::AtomicPermission::deny_by_default()),
+        Some(path),
+        None,
+        wiring,
+    )
+    .await
+    .expect("parent");
+    let control = handle.subagent_control().expect("control");
+    let loaded = control.read_transcript(OPEN_AGENT).expect("file replay");
+    assert!(
+        loaded.iter().any(|item| {
+            matches!(item, ConversationItem::User(user) if user.content == "FILE-REPLAY")
+        }),
+        "{loaded:?}"
+    );
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.bind_subagent_reader(Some(Arc::clone(&control)));
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(SubagentStatus::Running),
+    });
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "CHILD-LIVE".into(),
+    }));
+    open_selected_row(&mut v, OPEN_AGENT);
+    let painted = buffer_text(&v);
+    assert!(painted.contains("CHILD-LIVE"), "{painted}");
+    assert!(painted.contains("· running"), "{painted}");
+    assert!(!painted.contains("FILE-REPLAY"), "{painted}");
+
+    let mut unloaded = running_snapshot(SubagentStatus::Completed);
+    unloaded.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "CHILD-AFTER".into(),
+    }));
+    v.draw().expect("draw");
+    let frozen = buffer_text(&v);
+    assert!(frozen.contains("CHILD-LIVE"), "{frozen}");
+    assert!(frozen.contains("· completed"), "{frozen}");
+    assert!(!frozen.contains("CHILD-AFTER"), "{frozen}");
+    assert!(!frozen.contains("FILE-REPLAY"), "{frozen}");
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("draw");
+    assert_eq!(selected_subagent(&v), Some(OPEN_AGENT));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw");
+    let replayed = buffer_text(&v);
+    assert!(replayed.contains("FILE-REPLAY"), "{replayed}");
+    assert!(replayed.contains("FILE-ASSIST"), "{replayed}");
+    assert!(replayed.contains("Read"), "{replayed}");
+    assert!(replayed.contains("auth.rs"), "{replayed}");
+    assert!(!replayed.contains("CHILD-LIVE"), "{replayed}");
+    assert!(!replayed.contains("CHILD-AFTER"), "{replayed}");
+    assert!(
+        !replayed.contains(&transcript_path.display().to_string()),
+        "{replayed}"
+    );
+
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "CHILD-GROW".into(),
+    }));
+    v.draw().expect("draw");
+    let held = buffer_text(&v);
+    assert!(held.contains("FILE-REPLAY"), "{held}");
+    assert!(!held.contains("CHILD-GROW"), "{held}");
+
+    let mut missing = snapshot("bb22", SubagentStatus::Failed);
+    missing.resident = false;
+    missing.task_line = Some("Missing file".into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: missing });
+    v.subagent_open_request = Some("bb22".into());
+    v.draw().expect("draw");
+    let missing_paint = buffer_text(&v);
+    assert!(missing_paint.contains("No transcript"), "{missing_paint}");
+    assert!(missing_paint.contains("Missing file"), "{missing_paint}");
+    assert!(missing_paint.contains("failed"), "{missing_paint}");
+    assert!(!missing_paint.contains("FILE-REPLAY"), "{missing_paint}");
+    assert!(!missing_paint.contains("not found"), "{missing_paint}");
+    assert!(!missing_paint.contains(".jsonl"), "{missing_paint}");
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("draw");
+    let closed = buffer_text(&v);
+    assert!(!closed.contains("No transcript"), "{closed}");
+    assert_ne!(selected_subagent(&v), Some("bb22"));
+    assert!(closed.contains("“Inspect auth middleware”"), "{closed}");
+    handle.shutdown().await.expect("shutdown");
 }
