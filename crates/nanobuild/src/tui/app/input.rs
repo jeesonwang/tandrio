@@ -156,6 +156,13 @@ impl TuiView {
         {
             self.cancel_esc_arm();
             self.sync_agents_row_count();
+            if self.overlays.agents.is_some()
+                && key.code == KeyCode::Enter
+                && key.modifiers.is_empty()
+            {
+                self.record_selected_subagent_open();
+                return None;
+            }
             let replace_pending = self.replace_pending;
             let page_step = if queue_was_focused {
                 self.overlays.queue_page_step()

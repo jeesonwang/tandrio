@@ -53,6 +53,23 @@ impl TuiView {
         self.subagent_open_request.as_deref()
     }
 
+    pub(super) fn record_selected_subagent_open(&mut self) {
+        if self.overlays.agents.is_none() {
+            return;
+        }
+        self.sync_agents_row_count();
+        let selected = match self.overlays.agents.as_ref() {
+            Some(state) => state.selected,
+            None => return,
+        };
+        let agent_id = match self.subagents.get(selected) {
+            Some(snap) => snap.agent_id.clone(),
+            None => return,
+        };
+        self.overlays.agents = None;
+        self.subagent_open_request = Some(agent_id);
+    }
+
     pub(crate) fn sync_subagent_notices(&mut self, items: &[protocol::ConversationItem]) {
         self.transcript
             .sync_subagent_notices(items, &self.subagents);

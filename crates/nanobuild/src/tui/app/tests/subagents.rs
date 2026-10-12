@@ -281,18 +281,23 @@ fn subagent_view_segment_notice_keeps_running_list() {
     let mut running = snapshot("aa11", SubagentStatus::Running);
     running.message = Some("segment A summary".into());
     running.submission_id = Some("sub-b".into());
+    running.task_line = Some("Segment task".into());
+    running.session_path = Some("/tmp/aa11.jsonl".into());
     let lines = render_lines(std::slice::from_ref(&running), 80);
+    assert_eq!(lines.len(), 1, "{lines:?}");
     let blob = lines.join("\n");
-    assert!(blob.contains("aa11"), "{blob}");
-    assert!(blob.contains("Running"), "{blob}");
-    assert!(blob.contains("sub-b"), "{blob}");
-    assert!(blob.contains("segment A summary"), "{blob}");
+    assert!(blob.contains("running"), "{blob}");
+    assert!(blob.contains("“Segment task”"), "{blob}");
+    assert!(blob.contains("resident"), "{blob}");
+    assert!(!blob.contains("aa11"), "{blob}");
+    assert!(!blob.contains("sub-b"), "{blob}");
+    assert!(!blob.contains("segment A summary"), "{blob}");
+    assert!(!blob.contains("reloadable"), "{blob}");
+    assert!(!blob.contains("/tmp/"), "{blob}");
     assert!(
-        !blob.contains("Completed"),
+        !blob.contains("completed"),
         "list followed the segment notice\n{blob}"
     );
-    assert!(blob.contains("resident"), "{blob}");
-    assert!(blob.contains("reloadable"), "{blob}");
 
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_subagents(&[running]);
@@ -311,8 +316,12 @@ fn subagent_view_segment_notice_keeps_running_list() {
     );
     v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
     v.draw().expect("draw");
-    assert!(buffer_has(&v, "Running"), "{}", buffer_text(&v));
-    assert!(buffer_has(&v, "aa11"), "{}", buffer_text(&v));
+    let painted = buffer_text(&v);
+    assert!(painted.contains("running"), "{painted}");
+    assert!(painted.contains("“Segment task”"), "{painted}");
+    assert!(!painted.contains("aa11"), "{painted}");
+    assert!(!painted.contains("segment A summary"), "{painted}");
+    assert!(!painted.contains("completed"), "{painted}");
 }
 
 #[test]
@@ -331,15 +340,19 @@ fn subagent_view_reload_failure_keeps_summary_and_hides_secret() {
     secret.session_path = Some("/tmp/agent-bb22.jsonl".into());
 
     let lines = render_lines(&[changed.clone(), secret.clone()], 100);
+    assert_eq!(lines.len(), 2, "{lines:?}");
     let blob = lines.join("\n");
     assert!(blob.contains("config changed"), "{blob}");
-    assert!(blob.contains("previous summary"), "{blob}");
-    assert!(blob.contains("kept secret summary"), "{blob}");
     assert!(blob.contains("config reload failed"), "{blob}");
+    assert!(!blob.contains("previous summary"), "{blob}");
+    assert!(!blob.contains("kept secret summary"), "{blob}");
     assert!(!blob.contains("sk-live"), "{blob}");
     assert!(!blob.contains("api_key"), "{blob}");
     assert!(!blob.contains("config_changed"), "{blob}");
-    assert!(blob.contains("/tmp/agent-aa11.jsonl"), "{blob}");
+    assert!(!blob.contains("/tmp/"), "{blob}");
+    assert!(!blob.contains("resident"), "{blob}");
+    assert!(!blob.contains("aa11"), "{blob}");
+    assert!(!blob.contains("bb22"), "{blob}");
 
     let mut v = TuiView::headless_for_test(100, 24);
     v.set_subagents(&[changed, secret]);
@@ -362,17 +375,23 @@ fn subagent_view_reload_failure_keeps_summary_and_hides_secret() {
 fn subagent_view_narrow_width_truncates_long_id_and_summary() {
     let mut row = snapshot(&"abcd".repeat(16), SubagentStatus::Running);
     let summary = "S".repeat(500);
+    let task = "T".repeat(500);
     row.message = Some(summary.clone());
+    row.task_line = Some(task.clone());
     row.submission_id = Some("sub-1".into());
+    row.session_path = Some("/tmp/long-session.jsonl".into());
     let lines = render_lines(std::slice::from_ref(&row), 18);
+    assert_eq!(lines.len(), 1, "{lines:?}");
     let blob = lines.join("\n");
-    assert!(lines.iter().any(|line| line.contains("Running")), "{blob}");
-    assert!(lines.iter().any(|line| line.contains('…')), "{blob}");
-    assert!(blob.contains("abcd"), "{blob}");
+    assert!(blob.contains("running"), "{blob}");
+    assert!(blob.contains('…'), "{blob}");
     assert!(!blob.contains(&row.agent_id), "{blob}");
+    assert!(!blob.contains("abcdabcd"), "{blob}");
+    assert!(!blob.contains(&task[..40]), "{blob}");
     assert!(!blob.contains(&summary[..40]), "{blob}");
-    assert!(blob.contains("resident"), "{blob}");
-    assert!(blob.contains("reloadable"), "{blob}");
+    assert!(!blob.contains("reloadable"), "{blob}");
+    assert!(!blob.contains("sub-1"), "{blob}");
+    assert!(!blob.contains("/tmp/"), "{blob}");
     assert!(
         lines.iter().all(|line| line.chars().count() <= 18),
         "{blob}"
@@ -382,9 +401,12 @@ fn subagent_view_narrow_width_truncates_long_id_and_summary() {
     v.set_subagents(&[row]);
     v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
     v.draw().expect("draw");
-    assert!(buffer_has(&v, "Running"), "{}", buffer_text(&v));
-    assert!(buffer_has(&v, "…"), "{}", buffer_text(&v));
-    assert!(!buffer_has(&v, &"S".repeat(40)));
+    let painted = buffer_text(&v);
+    assert!(painted.contains("running"), "{painted}");
+    assert!(painted.contains('…'), "{painted}");
+    assert!(!painted.contains(&"T".repeat(40)), "{painted}");
+    assert!(!painted.contains(&"S".repeat(40)), "{painted}");
+    assert!(!painted.contains("abcdabcd"), "{painted}");
 }
 
 #[test]
@@ -592,19 +614,152 @@ fn subagent_view_existing_notice_picks_up_reload_reason() {
 }
 
 #[test]
-fn subagent_view_agents_list_scrolls_to_later_id() {
+fn subagent_agents_list_is_one_row() {
+    let mut running = snapshot("agent-run", SubagentStatus::Running);
+    running.task_line = Some("Inspect auth middleware".into());
+    running.activity_name = Some("read_file".into());
+    running.activity_summary = Some("src/auth.rs".into());
+    running.reload_failure = Some("source_missing".into());
+    running.follow_up = Some(tools::SubagentDelivery::Steer);
+    running.session_path = Some("/tmp/agent-run.jsonl".into());
+    running.submission_id = Some("sub-run".into());
+    running.message = Some("should not show the summary".into());
+    running.resident = true;
+
+    let mut pending = snapshot("agent-pending", SubagentStatus::Pending);
+    pending.task_line = Some("Wait for the review".into());
+    pending.resident = false;
+    pending.activity_name = None;
+    pending.activity_summary = None;
+    pending.reload_failure = None;
+    pending.session_path = Some("/tmp/pending.jsonl".into());
+    pending.submission_id = Some("sub-pending".into());
+
+    let mut label_only = snapshot("agent-label", SubagentStatus::Running);
+    label_only.task_line = None;
+    label_only.activity_name = Some("bash".into());
+    label_only.activity_summary = Some(String::new());
+    label_only.resident = true;
+    label_only.follow_up = Some(tools::SubagentDelivery::Queue);
+    label_only.session_path = Some("/tmp/label.jsonl".into());
+
+    let mut completed = snapshot("agent-done", SubagentStatus::Completed);
+    completed.task_line = Some("Add the missing tests".into());
+    completed.resident = true;
+    completed.activity_name = None;
+    completed.activity_summary = None;
+    completed.follow_up = Some(tools::SubagentDelivery::Queue);
+    completed.session_path = Some("/tmp/done.jsonl".into());
+
+    let mut failed = snapshot("agent-fail", SubagentStatus::Failed);
+    failed.task_line = Some("Check the config".into());
+    failed.resident = true;
+    failed.reload_failure = Some("config_changed".into());
+    failed.session_path = Some("/tmp/fail.jsonl".into());
+
+    let mut cancelled = snapshot("agent-cancel", SubagentStatus::Cancelled);
+    cancelled.task_line = None;
+    cancelled.resident = false;
+    cancelled.reload_failure = Some("credential_missing".into());
+    cancelled.session_path = Some("/tmp/cancel.jsonl".into());
+
+    let mut interrupted = snapshot("agent-stop", SubagentStatus::Interrupted);
+    interrupted.task_line = Some("   \nsecond line secret".into());
+    interrupted.resident = false;
+    interrupted.follow_up = Some(tools::SubagentDelivery::Steer);
+    interrupted.session_path = Some("/tmp/stop.jsonl".into());
+
     let rows = vec![
-        snapshot("aa11", SubagentStatus::Running),
-        snapshot("bb22", SubagentStatus::Running),
-        snapshot("cc33", SubagentStatus::Running),
+        running,
+        pending,
+        label_only,
+        completed,
+        failed,
+        cancelled,
+        interrupted,
     ];
+    let lines = render_lines(&rows, 100);
+    assert_eq!(
+        lines,
+        vec![
+            "running  “Inspect auth middleware”  · Read src/auth.rs".to_string(),
+            "running  “Wait for the review”".to_string(),
+            "running  · Run".to_string(),
+            "completed  “Add the missing tests”  resident".to_string(),
+            "failed  “Check the config”  config changed".to_string(),
+            "cancelled  credential missing".to_string(),
+            "interrupted".to_string(),
+        ]
+    );
+    let blob = lines.join("\n");
+    assert!(!blob.contains("/tmp/"), "{blob}");
+    assert!(!blob.contains("agent-run"), "{blob}");
+    assert!(!blob.contains("agent-pending"), "{blob}");
+    assert!(!blob.contains("sub-run"), "{blob}");
+    assert!(!blob.contains("sub-pending"), "{blob}");
+    assert!(!blob.contains("sub-1"), "{blob}");
+    assert!(!blob.contains("should not show"), "{blob}");
+    assert!(!blob.contains("steer"), "{blob}");
+    assert!(!blob.contains("queue"), "{blob}");
+    assert!(!blob.contains("reloadable"), "{blob}");
+    assert!(!blob.contains("source_missing"), "{blob}");
+    assert!(!blob.contains("second line"), "{blob}");
+    assert!(!blob.contains("Pending"), "{blob}");
+    assert_eq!(render_lines(&[], 40), vec!["No subagents".to_string()]);
+    assert!(render_lines(&rows, 0).is_empty());
+
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.set_subagents(&rows);
+    v.input.insert_str("parent next");
+    v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
+    v.draw().expect("draw");
+    let painted = buffer_text(&v);
+    assert!(painted.contains("Subagents"), "{painted}");
+    assert!(painted.contains("“Inspect auth middleware”"), "{painted}");
+    assert!(painted.contains("· Read src/auth.rs"), "{painted}");
+    assert!(painted.contains("resident"), "{painted}");
+    assert!(!painted.contains("/tmp/"), "{painted}");
+    assert!(!painted.contains("agent-run"), "{painted}");
+    assert!(!painted.contains("steer"), "{painted}");
+    assert!(!painted.contains("queue"), "{painted}");
+    assert_eq!(v.subagent_open_request(), None);
+
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    let event = v.handle_crossterm(key_code(KeyCode::Enter));
+    assert!(
+        event.is_none(),
+        "enter submitted the parent composer: {event:?}"
+    );
+    assert!(v.overlays.agents.is_none(), "enter left the card open");
+    assert_eq!(v.subagent_open_request(), Some("agent-pending"));
+    assert_eq!(v.input.buffer(), "parent next");
+}
+
+#[test]
+fn subagent_view_agents_list_scrolls_to_later_id() {
+    let count = crate::tui::card::MAX_BODY_ROWS + 1;
+    let rows: Vec<_> = (0..count)
+        .map(|index| {
+            let mut row = snapshot(&format!("agent-{index}"), SubagentStatus::Running);
+            row.resident = false;
+            row.task_line = Some(if index + 1 == count {
+                "Omega target".into()
+            } else if index == 0 {
+                "Alpha first".into()
+            } else {
+                format!("Middle {index}")
+            });
+            row
+        })
+        .collect();
     let mut v = TuiView::headless_for_test(80, 24);
     let width = v.content_cols().saturating_sub(2).max(1);
     let lines = render_lines(&rows, width);
     let target = lines
         .iter()
-        .position(|line| line == "cc33")
-        .expect("later id line");
+        .position(|line| line.contains("“Omega target”"))
+        .expect("later row");
+    assert_eq!(lines.len(), rows.len(), "{lines:?}");
     assert!(
         target >= crate::tui::card::MAX_BODY_ROWS,
         "fixture fits on one screen: {target} of {}",
@@ -614,10 +769,10 @@ fn subagent_view_agents_list_scrolls_to_later_id() {
     v.set_subagents(&rows);
     v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
     v.draw().expect("draw");
-    assert!(buffer_has(&v, "aa11"), "{}", buffer_text(&v));
+    assert!(buffer_has(&v, "Alpha first"), "{}", buffer_text(&v));
     assert!(
-        !buffer_has(&v, "cc33"),
-        "later id was visible before scrolling\n{}",
+        !buffer_has(&v, "Omega target"),
+        "later row was visible before scrolling\n{}",
         buffer_text(&v)
     );
 
@@ -626,13 +781,13 @@ fn subagent_view_agents_list_scrolls_to_later_id() {
     }
     assert_eq!(v.overlays.agents.as_ref().expect("agents").selected, target);
     v.draw().expect("draw");
-    assert!(buffer_has(&v, "cc33"), "{}", buffer_text(&v));
-    let y = find_row(&v, "cc33").expect("later id row");
+    assert!(buffer_has(&v, "Omega target"), "{}", buffer_text(&v));
+    let y = find_row(&v, "Omega target").expect("later row");
     let selected_bg = rgb(crate::tui::SLASH_SEL);
     let buf = v.test_backend().buffer();
     assert!(
         (0..buf.area().width).any(|x| buf[(x, y)].bg == selected_bg),
-        "later id is not the selected row\n{}",
+        "later row is not the selected row\n{}",
         buffer_text(&v)
     );
 

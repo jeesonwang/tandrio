@@ -170,7 +170,7 @@ impl TuiView {
             ));
             card_selected = (!overlay.lines.is_empty()).then_some(selected);
         } else if self.overlays.agents.is_some() && screen.card.height > 0 {
-            let lines = subagents_overlay::render_lines(&self.subagents, inner_w.max(1));
+            let lines = subagents_overlay::render_rows(&self.subagents, inner_w.max(1));
             let selected = self
                 .overlays
                 .agents
@@ -183,11 +183,11 @@ impl TuiView {
             let lines = if content_w == inner_w {
                 lines
             } else {
-                subagents_overlay::render_lines(&self.subagents, content_w.max(1))
+                subagents_overlay::render_rows(&self.subagents, content_w.max(1))
             };
             let n = lines.len();
             card_title = "Subagents".to_string();
-            card_body_lines = lines.into_iter().map(Line::from).collect();
+            card_body_lines = lines;
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {
