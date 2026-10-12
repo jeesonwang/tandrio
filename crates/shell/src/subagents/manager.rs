@@ -3180,13 +3180,20 @@ fn schema_header_version(trimmed: &str) -> Option<u32> {
     u32::try_from(version).ok()
 }
 
-/// The store directory and every component of `path` below it. Ancestors above
-/// the store are not walked. A symlink is not opened.
+/// `subagents`, the store directory, and every component of `path` below the store.
+/// Ancestors above `subagents` are not walked. A symlink is not opened.
+///
+/// `symlink_metadata` on the store alone still follows an intermediate
+/// `subagents` link, so that directory is checked first.
 fn checked_transcript_path(store: &Path, path: &Path) -> Result<PathBuf, SubagentError> {
-    let store_meta = std::fs::symlink_metadata(store).map_err(|_| transcript_unavailable())?;
-    if store_meta.file_type().is_symlink() || !store_meta.is_dir() {
+    let Some(subagents) = store.parent() else {
+        return Err(transcript_unavailable());
+    };
+    if subagents.as_os_str().is_empty() {
         return Err(transcript_unavailable());
     }
+    reject_symlink_dir(subagents)?;
+    reject_symlink_dir(store)?;
     let below = components_inside_store(store, path)?;
     let mut acc = store.to_path_buf();
     for (index, part) in below.iter().enumerate() {
@@ -3204,6 +3211,14 @@ fn checked_transcript_path(store: &Path, path: &Path) -> Result<PathBuf, Subagen
         }
     }
     Ok(acc)
+}
+
+fn reject_symlink_dir(path: &Path) -> Result<(), SubagentError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| transcript_unavailable())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(transcript_unavailable());
+    }
+    Ok(())
 }
 
 fn components_inside_store(

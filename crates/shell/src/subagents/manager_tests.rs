@@ -1383,5 +1383,23 @@ async fn child_transcript_is_mirrored_without_parent_text() {
     assert!(!shown.contains(payload), "{shown}");
     assert!(damaged.is_file());
 
+    let layout = tempfile::tempdir().expect("subagents layout");
+    let real_root = layout.path().join("real-subagents");
+    let stem = real_root.join("stem");
+    std::fs::create_dir_all(&stem).expect("stem");
+    let beyond = stem.join("child.jsonl");
+    std::fs::write(&beyond, &body).expect("beyond link");
+    let subagents = layout.path().join("subagents");
+    std::os::unix::fs::symlink(&real_root, &subagents).expect("subagents link");
+    let linked_store = subagents.join("stem");
+    let err = super::checked_transcript_path(&linked_store, &linked_store.join("child.jsonl"))
+        .expect_err("symlinked subagents directory");
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains(replayed), "{shown}");
+    assert_eq!(
+        std::fs::read(&beyond).expect("file beyond the subagents link"),
+        body.as_bytes()
+    );
+
     fixture.stop().await;
 }
