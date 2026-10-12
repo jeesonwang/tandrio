@@ -157,11 +157,16 @@ fn activity_tail(snap: &SubagentSnapshot) -> Option<String> {
         .filter(|name| !name.is_empty())?;
     let summary = snap.activity_summary.as_deref()?;
     let label = tool_label(name);
+    let summary = first_summary_line(summary);
     if summary.is_empty() {
         Some(format!("· {label}"))
     } else {
         Some(format!("· {label} {summary}"))
     }
+}
+
+fn first_summary_line(summary: &str) -> &str {
+    summary.lines().next().unwrap_or("").trim()
 }
 
 fn status_word(status: SubagentStatus) -> &'static str {

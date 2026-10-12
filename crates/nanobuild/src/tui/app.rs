@@ -327,6 +327,9 @@ pub struct TuiView {
     /// Parent row or `/agents` asked to open this agent. The next frame consumes it.
     subagent_open_request: Option<String>,
     subagent_mirrors: HashMap<String, Vec<SessionEvent>>,
+    /// Agents this view has already observed as resident. A `resident: false`
+    /// snapshot before that is the pre-commit row, not an unload.
+    subagent_seen_resident: HashSet<String>,
     subagent_view: Option<subagent_transcript::SubagentTranscriptView>,
     subagent_reader: Option<Arc<dyn tools::SubagentControl>>,
     modal_pointer_capture: bool,
@@ -457,6 +460,7 @@ impl TuiView {
             header_toggle_arm: None,
             subagent_open_request: None,
             subagent_mirrors: HashMap::new(),
+            subagent_seen_resident: HashSet::new(),
             subagent_view: None,
             subagent_reader: None,
             modal_pointer_capture: false,

@@ -1194,6 +1194,57 @@ fn subagent_row_updates_in_place() {
 }
 
 #[test]
+fn subagent_row_activity_summary_uses_the_first_line() {
+    let mut child = snapshot("aa11", SubagentStatus::Running);
+    child.task_line = Some("Inspect auth middleware".into());
+    child.activity_name = Some("bash".into());
+    child.activity_summary = Some("list files\n$ ls -la".into());
+    let lines = render_lines(std::slice::from_ref(&child), 100);
+    assert_eq!(
+        lines,
+        vec!["running  “Inspect auth middleware”  · Run list files".to_string()]
+    );
+    assert!(!lines[0].contains('\n'));
+    assert!(!lines[0].contains("$ ls"));
+    assert_eq!(
+        child.activity_summary.as_deref(),
+        Some("list files\n$ ls -la"),
+        "painting must not rewrite the snapshot"
+    );
+
+    let mut command_only = child.clone();
+    command_only.activity_summary = Some("\n$ ls -la".into());
+    let blank = render_lines(std::slice::from_ref(&command_only), 100);
+    assert_eq!(
+        blank,
+        vec!["running  “Inspect auth middleware”  · Run".to_string()],
+        "{blank:?}"
+    );
+
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
+    v.apply_event(&finished(
+        "spawn-1",
+        "spawn_subagent",
+        true,
+        &spawn_preview("aa11", "running", "sub-1"),
+    ));
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: child.clone(),
+    });
+    v.draw().expect("draw");
+    let row = row_text(&v, "Inspect auth middleware");
+    assert!(row.contains("· Run list files"), "{row}");
+    assert!(!row.contains("$ ls"), "{row}");
+    let painted = buffer_text(&v);
+    assert!(!painted.contains("$ ls"), "{painted}");
+    assert_eq!(
+        v.subagent_rows()[0].activity_summary.as_deref(),
+        Some("list files\n$ ls -la")
+    );
+}
+
+#[test]
 fn subagent_row_wait_does_not_open() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
@@ -1257,6 +1308,8 @@ fn subagent_row_wait_does_not_open() {
     assert!(v.handle_crossterm(mouse_down(2, quote_y)).is_none());
     assert!(v.handle_crossterm(mouse_up(2, quote_y)).is_none());
     assert_eq!(v.subagent_open_request(), Some("aa11"));
+    // The next draw would open the child and cover the parent wait row.
+    v.subagent_open_request = None;
 
     v.apply_event(&finished(
         "wait-1",
@@ -1565,6 +1618,48 @@ fn subagent_transcript_opens_and_returns() {
     assert!(painted.contains('·'), "{painted}");
     assert!(!painted.contains("middleware"), "{painted}");
     assert!(!painted.contains("fd156033"), "{painted}");
+}
+
+#[test]
+fn subagent_transcript_keeps_prompt_before_first_resident_snapshot() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    push_parent_row(&mut v);
+
+    let mut pending = running_snapshot(SubagentStatus::Pending);
+    pending.resident = false;
+    pending.task_line = Some("Inspect auth middleware".into());
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: pending.clone(),
+    });
+    v.set_subagents(std::slice::from_ref(&pending));
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "child-prompt".into(),
+        text: "USER-TASK".into(),
+        skill_name: None,
+    }));
+
+    let mut resident = running_snapshot(SubagentStatus::Running);
+    resident.resident = true;
+    resident.task_line = Some("Inspect auth middleware".into());
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: resident.clone(),
+    });
+    v.set_subagents(std::slice::from_ref(&resident));
+
+    open_selected_row(&mut v, OPEN_AGENT);
+    let painted = buffer_text(&v);
+    assert!(
+        painted.contains("USER-TASK"),
+        "prompt dropped before the first resident snapshot\n{painted}"
+    );
+
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "LIVE-DELTA".into(),
+    }));
+    v.draw().expect("draw");
+    let painted = buffer_text(&v);
+    assert!(painted.contains("USER-TASK"), "{painted}");
+    assert!(painted.contains("LIVE-DELTA"), "{painted}");
 }
 
 #[test]

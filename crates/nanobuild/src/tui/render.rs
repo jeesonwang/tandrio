@@ -1440,12 +1440,17 @@ fn subagent_status_text(
 
 fn subagent_activity_text(name: Option<&str>, summary: Option<&str>) -> Option<String> {
     let name = name.filter(|name| !name.is_empty())?;
-    let summary = summary?;
+    let summary = summary.map(first_summary_line)?;
     if summary.is_empty() {
         Some(tool_label(name).to_string())
     } else {
         Some(format!("{} {summary}", tool_label(name)))
     }
+}
+
+/// Paint only the first line. Bash summaries are `description\n$ command`.
+fn first_summary_line(summary: &str) -> &str {
+    summary.lines().next().unwrap_or("").trim()
 }
 
 fn subagent_delivery_text(

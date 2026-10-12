@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 
 /// One resident child's display events. Dropped when that child unloads
@@ -40,12 +42,21 @@ impl TuiView {
 
     pub(super) fn note_subagent_unloaded(&mut self, snapshot: &tools::SubagentSnapshot) {
         if snapshot.resident {
+            self.subagent_seen_resident
+                .insert(snapshot.agent_id.clone());
+            return;
+        }
+        // `record_accept` publishes this row before commit, while `resident`
+        // is still false. That is not an unload until a resident snapshot
+        // has already been seen; the following `PromptStarted` must land.
+        if !self.subagent_seen_resident.contains(&snapshot.agent_id) {
             return;
         }
         self.freeze_or_drop_mirror(&snapshot.agent_id);
     }
 
     pub(super) fn reconcile_subagent_mirrors(&mut self) {
+        self.sync_seen_resident();
         if let Some(request) = self.subagent_open_request.clone() {
             let known = self.subagents.iter().any(|row| row.agent_id == request);
             if !known {
@@ -67,7 +78,9 @@ impl TuiView {
                     .subagents
                     .iter()
                     .any(|row| row.agent_id == id && row.resident);
-                if !resident {
+                // Only a fall from resident freezes an open view. The first
+                // non-resident snapshot still accepts the child stream.
+                if !resident && self.subagent_seen_resident.contains(&id) {
                     if let Some(view) = self.subagent_view.as_mut() {
                         view.live = false;
                     }
@@ -82,10 +95,26 @@ impl TuiView {
             if open.as_deref() == Some(id.as_str()) {
                 return true;
             }
-            self.subagents
-                .iter()
-                .any(|row| row.agent_id == *id && row.resident)
+            match self.subagents.iter().find(|row| row.agent_id == *id) {
+                Some(row) if row.resident => true,
+                Some(_) => !self.subagent_seen_resident.contains(id),
+                None => false,
+            }
         });
+    }
+
+    fn sync_seen_resident(&mut self) {
+        let listed: HashSet<String> = self
+            .subagents
+            .iter()
+            .map(|row| row.agent_id.clone())
+            .collect();
+        self.subagent_seen_resident.retain(|id| listed.contains(id));
+        for row in &self.subagents {
+            if row.resident {
+                self.subagent_seen_resident.insert(row.agent_id.clone());
+            }
+        }
     }
 
     pub(super) fn sync_open_child_settings(&mut self) {
@@ -271,17 +300,13 @@ impl TuiView {
     }
 
     fn accepts_subagent_mirror(&self, agent_id: &str) -> bool {
-        if self
+        // An open view that already unloaded stays frozen: no live events,
+        // and no file reread. A closed view, and any agent not yet seen
+        // resident, still takes the stream (including `PromptStarted`).
+        !self
             .subagent_view
             .as_ref()
             .is_some_and(|view| view.agent_id == agent_id && !view.live)
-        {
-            return false;
-        }
-        match self.subagents.iter().find(|row| row.agent_id == agent_id) {
-            Some(row) => row.resident,
-            None => true,
-        }
     }
 
     fn freeze_or_drop_mirror(&mut self, agent_id: &str) {
@@ -388,9 +413,10 @@ impl TuiView {
             .subagents
             .iter()
             .any(|row| row.agent_id == agent_id && row.resident);
-        if !resident {
-            self.subagent_mirrors.remove(agent_id);
+        if resident || !self.subagent_seen_resident.contains(agent_id) {
+            return;
         }
+        self.subagent_mirrors.remove(agent_id);
     }
 
     fn subagent_body_rows(&self) -> usize {
