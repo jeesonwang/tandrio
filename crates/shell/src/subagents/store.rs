@@ -65,7 +65,12 @@ impl SubagentStore {
             }
             Err(err) => return Err(SubagentError::Persistence(err.to_string())),
         };
-        serde_json::from_slice(&bytes).map_err(|err| SubagentError::Persistence(err.to_string()))
+        let record: SubagentRecord = serde_json::from_slice(&bytes)
+            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+        if record.snapshot.agent_id != agent_id {
+            return Err(SubagentError::NotFound);
+        }
+        Ok(record)
     }
 
     pub(crate) fn list_meta_paths(&self) -> Result<Vec<PathBuf>, SubagentError> {

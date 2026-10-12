@@ -15,6 +15,7 @@ use toml_edit::{ImDocument, InlineTable, Item, Table, Value};
 use crate::cli::Cli;
 use crate::config::{
     config_path, load_config_with_dir, resolve_header_maps, AppConfig, ConfigError, EnvSnapshot,
+    ProviderCatalog,
 };
 
 /// Load config the way `run` does. A file that was actually read keeps its path
@@ -101,6 +102,9 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             };
             let server = crate::config::parse_one_mcp_server(name, value, config_dir)
                 .map_err(|_| ReloadConfigError::ConfigChanged)?;
+            if mcp_credentials_missing(&server) {
+                return Err(ReloadConfigError::CredentialMissing);
+            }
             mcp_servers.insert(name.clone(), server);
         }
         for credential in &saved.credential_refs {
@@ -134,6 +138,9 @@ impl ChildConfigResolver for SourceChildConfigResolver {
         let base_url = view_str(view, "base_url").unwrap_or_else(|| saved.route.base_url.clone());
         let headers = resolved_headers(view)?;
         let query_params = view_map(view, "query_params").into_iter().collect();
+        let models_url = view_str(view, "models_url");
+        let models_inherit_request_config =
+            view_bool(view, "models_inherit_request_config").unwrap_or(false);
         let definition = saved
             .definition
             .to_definition()
@@ -145,7 +152,15 @@ impl ChildConfigResolver for SourceChildConfigResolver {
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
             definition,
-            route: route_from_parts(&saved.route, base_url, api_key, headers, query_params),
+            route: route_from_parts(
+                &saved.route,
+                base_url,
+                api_key,
+                headers,
+                query_params,
+                models_url,
+                models_inherit_request_config,
+            ),
             thinking_level: saved.route.thinking_level,
             policy,
             mcp_servers,
@@ -156,6 +171,23 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             reload_spec: saved.clone(),
         })
     }
+
+    fn preflight_runtime(&self, config: &ChildSessionConfig) -> Result<(), ReloadConfigError> {
+        if config.mcp_servers.values().any(mcp_credentials_missing) {
+            Err(ReloadConfigError::CredentialMissing)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn mcp_credentials_missing(server: &shell::McpServerConfig) -> bool {
+    server.enabled
+        && (server
+            .bearer_token_env_var
+            .as_deref()
+            .is_some_and(env_missing)
+            || (server.url.is_none() && server.env_vars.iter().any(|name| env_missing(name))))
 }
 
 struct LoadedFile {
@@ -193,8 +225,43 @@ fn file_origins(
     let Ok(doc) = text.parse::<ImDocument<String>>() else {
         return cfg.subagent_origins.clone();
     };
+    let providers = provider_origins_from_catalog(Some(text), Some(path), &cfg.catalog, env, cli);
+    let mut mcp = BTreeMap::new();
+    for name in cfg.mcp_servers.keys() {
+        let Some(definition) = mcp_definition(text, &doc, name) else {
+            continue;
+        };
+        mcp.insert(
+            name.clone(),
+            ConfigRef {
+                source: ConfigSourceRef::File {
+                    path: path.to_path_buf(),
+                },
+                selector: format!("mcp:{name}"),
+                revision: definition_fingerprint(&definition),
+            },
+        );
+    }
+    SubagentOrigins { providers, mcp }
+}
+
+pub(crate) fn provider_origins_from_catalog(
+    text: Option<&str>,
+    path: Option<&Path>,
+    catalog: &ProviderCatalog,
+    env: &EnvSnapshot,
+    cli: &Cli,
+) -> BTreeMap<String, ProviderOrigin> {
+    let doc = text.and_then(|text| text.parse::<ImDocument<String>>().ok());
     let mut providers = BTreeMap::new();
-    for provider in &cfg.catalog.providers {
+    for provider in &catalog.providers {
+        let (Some(text), Some(path), Some(doc)) = (text, path, doc.as_ref()) else {
+            providers.insert(
+                provider.route_name.clone(),
+                ephemeral_provider(&provider.route_name, provider.auth),
+            );
+            continue;
+        };
         if provider.route_name == "default" && process_base_url_override(cli, env) {
             providers.insert(
                 provider.route_name.clone(),
@@ -202,7 +269,7 @@ fn file_origins(
             );
             continue;
         }
-        let Some(definition) = provider_definition(text, &doc, &provider.route_name) else {
+        let Some(definition) = provider_definition(text, doc, &provider.route_name) else {
             providers.insert(
                 provider.route_name.clone(),
                 ephemeral_provider(&provider.route_name, provider.auth),
@@ -216,7 +283,7 @@ fn file_origins(
         let selector = format!("provider:{}", provider.route_name);
         let credential_refs = if provider.route_name == "default" {
             implicit_credentials(
-                &doc,
+                doc,
                 env,
                 provider.auth,
                 source.clone(),
@@ -224,7 +291,7 @@ fn file_origins(
                 revision.clone(),
             )
         } else {
-            match provider_view(&doc, &provider.route_name) {
+            match provider_view(doc, &provider.route_name) {
                 Some(view) => named_credentials(
                     view,
                     provider.auth,
@@ -247,23 +314,7 @@ fn file_origins(
             },
         );
     }
-    let mut mcp = BTreeMap::new();
-    for name in cfg.mcp_servers.keys() {
-        let Some(definition) = mcp_definition(text, &doc, name) else {
-            continue;
-        };
-        mcp.insert(
-            name.clone(),
-            ConfigRef {
-                source: ConfigSourceRef::File {
-                    path: path.to_path_buf(),
-                },
-                selector: format!("mcp:{name}"),
-                revision: definition_fingerprint(&definition),
-            },
-        );
-    }
-    SubagentOrigins { providers, mcp }
+    providers
 }
 
 fn process_base_url_override(cli: &Cli, env: &EnvSnapshot) -> bool {
@@ -530,23 +581,20 @@ fn expanded_api_key(
     view: ProviderView<'_>,
     creds: &[CredentialRef],
 ) -> Result<Option<String>, ReloadConfigError> {
-    if creds.is_empty() {
+    let Some(credential) = creds.first() else {
         return Ok(None);
-    }
-    for credential in creds {
-        match credential {
-            CredentialRef::Unavailable => return Err(ReloadConfigError::CredentialMissing),
-            CredentialRef::Env { name } => {
-                if env_missing(name) {
-                    return Err(ReloadConfigError::CredentialMissing);
-                }
-                let value = std::env::var(name).unwrap_or_default();
-                return Ok(Some(value));
+    };
+    match credential {
+        CredentialRef::Unavailable => Err(ReloadConfigError::CredentialMissing),
+        CredentialRef::Env { name } => {
+            if env_missing(name) {
+                return Err(ReloadConfigError::CredentialMissing);
             }
-            CredentialRef::ConfigEntry { .. } => return Ok(view_str(view, "api_key")),
+            let value = std::env::var(name).unwrap_or_default();
+            Ok(Some(value))
         }
+        CredentialRef::ConfigEntry { .. } => Ok(view_str(view, "api_key")),
     }
-    Ok(None)
 }
 
 fn resolved_headers(view: ProviderView<'_>) -> Result<Vec<(String, String)>, ReloadConfigError> {
@@ -603,6 +651,14 @@ fn view_map(view: ProviderView<'_>, key: &str) -> BTreeMap<String, String> {
             None => BTreeMap::new(),
         },
         ProviderView::Top(doc) => map_from_item(doc.get(key)),
+    }
+}
+
+fn view_bool(view: ProviderView<'_>, key: &str) -> Option<bool> {
+    match view {
+        ProviderView::Table(table) => table.get(key).and_then(Item::as_bool),
+        ProviderView::Inline(table) => table.get(key).and_then(Value::as_bool),
+        ProviderView::Top(doc) => doc.get(key).and_then(Item::as_bool),
     }
 }
 
@@ -773,6 +829,8 @@ fn route_from_parts(
     api_key: Option<String>,
     headers: Vec<(String, String)>,
     query_params: Vec<(String, String)>,
+    models_url: Option<String>,
+    models_inherit_request_config: bool,
 ) -> RouteSnapshot {
     RouteSnapshot {
         route_name: route.provider_id.clone(),
@@ -790,8 +848,8 @@ fn route_from_parts(
             context_window_overridden: route.context_window_overridden,
             max_completion_tokens_overridden: route.max_completion_tokens_overridden,
             model_discovery: route.model_discovery,
-            models_url: None,
-            models_inherit_request_config: false,
+            models_url,
+            models_inherit_request_config,
             include_stream_options: route.include_stream_options,
             accepts_images: route.accepts_images,
         },

@@ -205,6 +205,7 @@ pub(crate) fn ctrl_c_work_outstanding(
     queue.running_prompt_id.is_some() || compact_rx.is_some() || has_ask || extension_busy
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_ctrl_c(
     handle: &SessionHandle,
     active_ask: &mut Option<PermissionAsk>,
@@ -460,15 +461,16 @@ pub(crate) fn host_session_factory(
         let live = live.clone();
         Box::pin(async move {
             let resume = resume_path.is_some();
-            let chosen = memory.for_call(resume);
+            let config = memory.configuration_for_call(resume);
             let percent = live.load(Ordering::SeqCst);
-            let sampler = sampler_config_from_route(&chosen, percent)?;
+            let sampler = sampler_config_from_route(&config.chosen, percent)?;
             let mut wiring = wiring;
-            wiring.routes = memory.routes();
-            wiring.default_thinking_level = memory.default_thinking_level();
+            wiring.routes = config.routes.clone();
+            wiring.default_thinking_level = config.default_thinking_level;
             wiring.startup_route = Some(memory.startup.clone());
             wiring.live_route = Some(memory.live.clone());
-            wiring.active_route = Some(chosen);
+            wiring.active_route = Some(config.chosen);
+            wiring = wiring.with_subagent_origins(config.origins);
             let handle = AgentHost::new_session_with_max_turns(
                 cwd,
                 definition,
@@ -480,7 +482,34 @@ pub(crate) fn host_session_factory(
             )
             .await
             .map_err(|err| err.to_string())?;
-            PreparedSession::from_handle(handle).await
+            let prepared = PreparedSession::from_handle(handle).await?;
+            let bind_active = resume.then(|| {
+                let recorded = prepared.items.iter().rev().find_map(|item| match item {
+                    ConversationItem::Route(route) => Some(route),
+                    _ => None,
+                });
+                if recorded.is_some_and(|recorded| {
+                    config.routes.iter().any(|route| {
+                        route.route_name == recorded.provider && route.model_id == recorded.model
+                    })
+                }) {
+                    shell::session::RouteOriginBinding::Catalog
+                } else {
+                    shell::session::RouteOriginBinding::Startup
+                }
+            });
+            prepared
+                .guard
+                .handle
+                .as_ref()
+                .ok_or_else(|| "replacement handle missing".to_string())?
+                .replace_routes_with_provider_origins(
+                    config.routes,
+                    config.default_thinking_level,
+                    memory.route_catalog_origins(config.catalog_provider_origins, bind_active),
+                )
+                .await;
+            Ok(prepared)
         })
     })
 }

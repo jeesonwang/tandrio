@@ -198,6 +198,14 @@ pub struct SessionEventSender {
     max_pending_tool_output_cost: usize,
 }
 
+/// Observers can publish while the actor is alive without keeping its stream open.
+#[derive(Clone)]
+pub(crate) struct WeakSessionEventSender {
+    tx: mpsc::WeakUnboundedSender<SessionEvent>,
+    pending_tool_output_cost: Arc<AtomicUsize>,
+    max_pending_tool_output_cost: usize,
+}
+
 pub struct SessionEventReceiver {
     rx: mpsc::UnboundedReceiver<SessionEvent>,
     pending_tool_output_cost: Arc<AtomicUsize>,
@@ -226,6 +234,14 @@ fn session_event_channel_with_limit(
 }
 
 impl SessionEventSender {
+    pub(crate) fn downgrade(&self) -> WeakSessionEventSender {
+        WeakSessionEventSender {
+            tx: self.tx.downgrade(),
+            pending_tool_output_cost: self.pending_tool_output_cost.clone(),
+            max_pending_tool_output_cost: self.max_pending_tool_output_cost,
+        }
+    }
+
     #[allow(clippy::result_large_err)]
     pub fn send(&self, event: SessionEvent) -> Result<(), mpsc::error::SendError<SessionEvent>> {
         let cost = tool_output_cost(&event);
@@ -252,6 +268,24 @@ impl SessionEventSender {
                     .filter(|next| *next <= self.max_pending_tool_output_cost)
             })
             .is_ok()
+    }
+}
+
+impl WeakSessionEventSender {
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn send(
+        &self,
+        event: SessionEvent,
+    ) -> Result<(), mpsc::error::SendError<SessionEvent>> {
+        let Some(tx) = self.tx.upgrade() else {
+            return Err(mpsc::error::SendError(event));
+        };
+        SessionEventSender {
+            tx,
+            pending_tool_output_cost: self.pending_tool_output_cost.clone(),
+            max_pending_tool_output_cost: self.max_pending_tool_output_cost,
+        }
+        .send(event)
     }
 }
 
@@ -294,6 +328,28 @@ pub enum SubscribeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn weak_observer_does_not_keep_the_event_stream_open() {
+        let (tx, mut rx) = session_event_channel();
+        let observer = tx.downgrade();
+        observer
+            .send(SessionEvent::Notice {
+                text: "live".into(),
+            })
+            .unwrap();
+        drop(tx);
+        assert!(matches!(rx.recv().await, Some(SessionEvent::Notice { text }) if text == "live"));
+        assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(observer
+            .send(SessionEvent::Notice {
+                text: "stopped".into()
+            })
+            .is_err());
+    }
 
     #[tokio::test]
     async fn pending_tool_output_is_bounded_and_capacity_recovers() {

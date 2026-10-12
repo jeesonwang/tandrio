@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use chat::rewind::{CheckpointTaint, Conflict};
 use protocol::{ImageRef, ImageSpan, ThinkingLevel};
@@ -7,6 +8,7 @@ use sampler::EndpointUpdate;
 use tokio::sync::oneshot;
 
 use super::ExtensionServerStatus;
+use crate::subagents::{ProviderOrigin, SubagentOrigins};
 
 pub(crate) fn image_refs_in_span_order(spans: &[ImageSpan]) -> Vec<ImageRef> {
     let mut images = Vec::with_capacity(spans.len());
@@ -134,6 +136,31 @@ pub struct RouteSnapshot {
     pub thinking_map: BTreeMap<ThinkingLevel, String>,
 }
 
+/// The effective route and its source are published together for a replacement
+/// root session. Catalog refreshes do not change this active configuration.
+#[derive(Clone, Debug)]
+pub struct RouteConfigSnapshot {
+    pub route: RouteSnapshot,
+    pub origins: SubagentOrigins,
+}
+
+pub type LiveRouteConfig = Arc<Mutex<Option<RouteConfigSnapshot>>>;
+
+#[derive(Clone, Copy)]
+pub enum RouteOriginBinding {
+    Catalog,
+    Startup,
+}
+
+pub struct RouteCatalogOrigins {
+    pub providers: BTreeMap<String, ProviderOrigin>,
+    pub startup: Option<ProviderOrigin>,
+    pub live: LiveRouteConfig,
+    /// Replacement-session boot has already bound its stored or fallback route.
+    /// A picker refresh leaves this unset and keeps the current source.
+    pub bind_active: Option<RouteOriginBinding>,
+}
+
 pub enum SessionCommand {
     Prompt {
         prompt_id: String,
@@ -246,6 +273,7 @@ pub enum SessionCommand {
     ReplaceRoutes {
         routes: Vec<RouteSnapshot>,
         default_thinking_level: ThinkingLevel,
+        origins: Option<RouteCatalogOrigins>,
         respond_to: oneshot::Sender<()>,
     },
     SetAutoCompactThreshold {

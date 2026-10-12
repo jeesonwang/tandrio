@@ -433,6 +433,7 @@ async fn load_user_skill(
         None,
     );
     Ok(PreparedTurnInput {
+        persisted_prompt_index: None,
         content: skill_user_content(&loaded, args),
         images: Vec::new(),
         skill_invocation: Some(display),
@@ -534,7 +535,13 @@ pub(crate) struct TurnExecution {
     extension_context: String,
 }
 
+pub(crate) struct TurnStart {
+    pub request: TurnRequest,
+    pub persisted_prompt_index: Option<u64>,
+}
+
 pub(crate) struct PreparedTurnInput {
+    persisted_prompt_index: Option<u64>,
     content: String,
     images: Vec<ImageRef>,
     skill_invocation: Option<SkillInvocationDisplay>,
@@ -561,9 +568,12 @@ pub(crate) async fn process_conversation_turn(
     exec: TurnExecution,
     target: TurnKey,
 ) -> TurnOutcome {
-    let prompt_index = match ctx.chat.reserve_prompt_index().await {
-        Ok(index) => index,
-        Err(error) => return persistence_outcome(&ctx.events, error),
+    let prompt_index = match input.persisted_prompt_index {
+        Some(index) => index,
+        None => match ctx.chat.reserve_prompt_index().await {
+            Ok(index) => index,
+            Err(error) => return persistence_outcome(&ctx.events, error),
+        },
     };
     ctx.rewind.begin_prompt(prompt_index);
     if ctx.rewind.agents_are_open() {
@@ -573,28 +583,30 @@ pub(crate) async fn process_conversation_turn(
     }
     ctx.compact.begin_prompt();
     let attached = attach_mentions(&ctx.cwd, &ctx.policy, &input.content);
-    if let Err(error) = ctx
-        .chat
-        .push_item(ConversationItem::User(UserItem {
-            content: input.content,
-            images: input.images,
-            prompt_index: Some(prompt_index),
-            skill_invocation: input.skill_invocation,
-            created_at: None,
-            interjection: false,
-        }))
-        .await
-    {
-        ctx.rewind
-            .mark_taint(CheckpointTaint::IncompleteCheckpoint {
-                reason: "indexed user persistence failed".into(),
-            });
-        if let Err(rewind_error) = ctx.rewind.finalize().await {
-            return TurnOutcome::Error {
-                message: rewind_error.to_string(),
-            };
+    if input.persisted_prompt_index.is_none() {
+        if let Err(error) = ctx
+            .chat
+            .push_item(ConversationItem::User(UserItem {
+                content: input.content,
+                images: input.images,
+                prompt_index: Some(prompt_index),
+                skill_invocation: input.skill_invocation,
+                created_at: None,
+                interjection: false,
+            }))
+            .await
+        {
+            ctx.rewind
+                .mark_taint(CheckpointTaint::IncompleteCheckpoint {
+                    reason: "indexed user persistence failed".into(),
+                });
+            if let Err(rewind_error) = ctx.rewind.finalize().await {
+                return TurnOutcome::Error {
+                    message: rewind_error.to_string(),
+                };
+            }
+            return persistence_outcome(&ctx.events, error);
         }
-        return persistence_outcome(&ctx.events, error);
     }
     emit_attach_skip_notices(&ctx.events, &attached.skips);
 
@@ -1072,12 +1084,16 @@ impl Drop for FinishGuard {
 pub(crate) fn spawn_turn_supervisor(
     prompt_id: String,
     key: TurnKey,
-    request: TurnRequest,
+    start_input: TurnStart,
     cancel: CancellationToken,
     finished_tx: mpsc::UnboundedSender<TurnFinished>,
     ctx: TurnCtx,
     start: oneshot::Receiver<()>,
 ) -> (JoinHandle<()>, AbortHandle) {
+    let TurnStart {
+        request,
+        persisted_prompt_index,
+    } = start_input;
     let rewind = ctx.rewind.clone();
     let worker_prompt_id = prompt_id.clone();
     let worker = tokio::spawn(async move {
@@ -1095,6 +1111,7 @@ pub(crate) fn spawn_turn_supervisor(
         }
         let input = match request {
             TurnRequest::Prompt { text, image_spans } => PreparedTurnInput {
+                persisted_prompt_index,
                 content: text,
                 images: super::commands::image_refs_in_span_order(&image_spans),
                 skill_invocation: None,

@@ -1,0 +1,642 @@
+use std::sync::atomic::AtomicUsize;
+
+use super::*;
+use crate::subagents::PersistedChildConfig;
+use crate::{AgentHost, SessionWiring};
+use agent::AgentDefinition;
+use chat::ChatStateHandle;
+use protocol::{ApiBackend, ProviderScope};
+use sampler::scripted_handle;
+use tools::AtomicPermission;
+
+struct UnusedResolver;
+
+#[async_trait]
+impl ChildConfigResolver for UnusedResolver {
+    async fn resolve(
+        &self,
+        _saved: &PersistedChildConfig,
+    ) -> Result<ChildSessionConfig, ReloadConfigError> {
+        Err(ReloadConfigError::EphemeralConfig)
+    }
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    handle: SessionHandle,
+    manager: SubagentManager,
+    view: Arc<ChildView>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("parent.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(Vec::new());
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::deny_by_default()),
+            SessionWiring::new(ProviderScope::new(
+                ApiBackend::ChatCompletions,
+                "test",
+                "test",
+            ))
+            .with_file_op_lock(FileOpLock::new())
+            .with_subagents(false),
+        );
+        let parent = SubagentParent::from_session(&handle, Arc::new(UnusedResolver)).unwrap();
+        let store = SubagentStore::open(handle.session_path()).unwrap();
+        let factory = ChildSessionFactory::new(
+            handle.permission(),
+            handle.file_op_lock().unwrap(),
+            store.directory().to_path_buf(),
+        );
+        let manager = SubagentManager::new(parent, factory, SubagentBoot::empty(store));
+        let view = Arc::new(ChildView::new(Arc::clone(&handle.hub().admission)));
+        Self {
+            _dir: dir,
+            handle,
+            manager,
+            view,
+        }
+    }
+
+    async fn stop(self) {
+        self.handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn replayed_start_does_not_resurrect_an_actor_finished_turn() {
+    let fixture = Fixture::new().await;
+    // B has finished in the actor, but its parent notice is still pending.
+    fixture
+        .view
+        .set_live(SubagentStatus::Running, Some("b".into()));
+    fixture.view.admission.set_queue(None, None, false, false);
+    let mut partial = "old partial output".to_string();
+    apply_child_event(
+        &fixture.manager.shared,
+        "aa",
+        &fixture.view,
+        &mut partial,
+        &mut BTreeSet::new(),
+        SessionEvent::PromptStarted {
+            prompt_id: "a".into(),
+            text: "old task".into(),
+            skill_name: None,
+        },
+    )
+    .await;
+
+    let actor_id = fixture.view.admission.running_prompt_id();
+    let published_id = fixture.view.live_submission.lock().unwrap().clone();
+    fixture.stop().await;
+    assert_eq!(
+        actor_id, None,
+        "event replay must not write actor admission"
+    );
+    assert_eq!(published_id.as_deref(), Some("b"));
+    assert!(partial.is_empty());
+}
+
+#[tokio::test]
+async fn terminal_notice_does_not_clear_actor_admission() {
+    let fixture = Fixture::new().await;
+    let key = crate::session::TurnKey {
+        prompt_id: "a".into(),
+        generation: 1,
+    };
+    fixture
+        .view
+        .admission
+        .set_queue(Some("a".into()), Some(key.clone()), false, false);
+    fixture
+        .view
+        .set_live(SubagentStatus::Running, Some("a".into()));
+    settle_segment_status(
+        &fixture.manager.shared,
+        &fixture.view,
+        "aa",
+        "a",
+        SubagentNoticeStatus::Completed,
+    );
+
+    let actor_key = fixture.view.admission.running_key();
+    let status = *fixture.view.live_status.lock().unwrap();
+    fixture.stop().await;
+    assert_eq!(
+        actor_key,
+        Some(key),
+        "only the actor may clear its turn key"
+    );
+    assert_eq!(status, Some(SubagentStatus::Completed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_publication_waits_for_snapshot_readers() {
+    let fixture = Fixture::new().await;
+    fixture
+        .view
+        .set_live(SubagentStatus::Running, Some("a".into()));
+    let shared = Arc::clone(&fixture.manager.shared);
+    let view = Arc::clone(&fixture.view);
+    let changed_during_read = {
+        let state = shared.state.lock().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let thread_shared = Arc::clone(&shared);
+        let terminal = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            settle_segment_status(
+                &thread_shared,
+                &view,
+                "aa",
+                "a",
+                SubagentNoticeStatus::Completed,
+            );
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // lookup/list hold this state lock while reading the live id and status.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut changed_during_read = false;
+        while Instant::now() < deadline {
+            if *fixture.view.live_status.lock().unwrap() != Some(SubagentStatus::Running) {
+                changed_during_read = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(state);
+        terminal.join().unwrap();
+        changed_during_read
+    };
+    let status = *fixture.view.live_status.lock().unwrap();
+    fixture.stop().await;
+
+    assert!(
+        !changed_during_read,
+        "live state changed halfway through a snapshot read"
+    );
+    assert_eq!(status, Some(SubagentStatus::Completed));
+}
+
+async fn install_resident(fixture: &Fixture, id: &str, submission: &str) {
+    let spec = fixture
+        .manager
+        .shared
+        .parent
+        .snapshot()
+        .await
+        .expect("parent snapshot")
+        .reload_spec;
+    let now = utc_now();
+    let record = SubagentRecord {
+        version: 1,
+        parent_session_id: fixture.manager.shared.parent.session_id.clone(),
+        depth: 1,
+        created_at: now.clone(),
+        updated_at: now,
+        resident: true,
+        reloadable: true,
+        creation_config: spec,
+        reload_failure: None,
+        snapshot: SubagentSnapshot {
+            agent_id: id.to_string(),
+            submission_id: Some(submission.to_string()),
+            status: SubagentStatus::Running,
+            resident: true,
+            reloadable: true,
+            message: None,
+            result_truncated: false,
+            session_path: None,
+            reload_failure: None,
+        },
+    };
+    fixture
+        .manager
+        .shared
+        .store
+        .write_record(&record)
+        .expect("record");
+    let (cmd, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = fixture.manager.shared.state.lock().unwrap();
+    state.resident = 1;
+    state.records.insert(id.to_string(), record);
+    state.runtimes.insert(
+        id.to_string(),
+        Resident {
+            handle: None,
+            events: None,
+            events_stop: CancellationToken::new(),
+            cmd,
+            view: Arc::clone(&fixture.view),
+            stop_rx: None,
+            stop_failed: None,
+        },
+    );
+    state.stopping.insert(id.to_string());
+}
+
+#[tokio::test]
+async fn stop_keeps_the_submission_id_of_a_turn_already_queued() {
+    let fixture = Fixture::new().await;
+    install_resident(&fixture, "aa", "old").await;
+    fixture
+        .view
+        .set_live(SubagentStatus::Running, Some("old".into()));
+    write_child_status(
+        &fixture.manager.shared,
+        &fixture.view,
+        "aa",
+        SubagentStatus::Running,
+        Some("new".into()),
+    );
+    let listed = fixture.manager.list().await.expect("list");
+    let looked = fixture.manager.lookup("aa").expect("lookup");
+    assert_eq!(listed.agents[0].status, SubagentStatus::Running);
+    assert_eq!(listed.agents[0].submission_id.as_deref(), Some("new"));
+    assert_eq!(looked.status, SubagentStatus::Running);
+    assert_eq!(looked.submission_id.as_deref(), Some("new"));
+
+    fixture
+        .view
+        .admission
+        .set_queue(Some("new".into()), None, false, false);
+    settle_segment_status(
+        &fixture.manager.shared,
+        &fixture.view,
+        "aa",
+        "new",
+        SubagentNoticeStatus::Completed,
+    );
+    fixture
+        .manager
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .runtimes
+        .remove("aa");
+    let listed = fixture.manager.list().await.expect("list");
+    let looked = fixture.manager.lookup("aa").expect("lookup");
+    fixture.stop().await;
+
+    assert_eq!(listed.agents[0].status, SubagentStatus::Completed);
+    assert_eq!(listed.agents[0].submission_id.as_deref(), Some("new"));
+    assert_eq!(looked.status, SubagentStatus::Completed);
+    assert_eq!(looked.submission_id.as_deref(), Some("new"));
+}
+
+#[tokio::test]
+async fn shutdown_retries_a_rejected_terminal_notice() {
+    let fixture = Fixture::new().await;
+    fixture
+        .handle
+        .hub()
+        .notice_failures
+        .store(1, Ordering::SeqCst);
+    fixture.manager.shared.lifetime.cancel();
+    fixture
+        .view
+        .set_live(SubagentStatus::Running, Some("seg".into()));
+    let mut partial = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        apply_child_event(
+            &fixture.manager.shared,
+            "aa",
+            &fixture.view,
+            &mut partial,
+            &mut BTreeSet::new(),
+            SessionEvent::TurnEnded {
+                prompt_id: "seg".into(),
+                outcome: TurnOutcome::Completed {
+                    final_text: "done".into(),
+                },
+            },
+        ),
+    )
+    .await
+    .expect("notice publish stopped retrying after shutdown");
+    let items = fixture.handle.items().await.expect("items");
+    let found = items.iter().any(|item| {
+        matches!(
+            item,
+            protocol::ConversationItem::SubagentNotice(notice)
+                if notice.agent_id == "aa" && notice.submission_id == "seg"
+        )
+    });
+    fixture.stop().await;
+    assert!(found, "terminal notice was dropped after shutdown");
+}
+
+#[tokio::test]
+async fn cancelled_reload_retries_a_rejected_notice_before_the_tombstone() {
+    let fixture = Fixture::new().await;
+    let spec = fixture
+        .manager
+        .shared
+        .parent
+        .snapshot()
+        .await
+        .expect("snapshot")
+        .reload_spec;
+    let now = utc_now();
+    let record = SubagentRecord {
+        version: 1,
+        parent_session_id: fixture.manager.shared.parent.session_id.clone(),
+        depth: 1,
+        created_at: now.clone(),
+        updated_at: now,
+        resident: false,
+        reloadable: true,
+        creation_config: spec,
+        reload_failure: None,
+        snapshot: SubagentSnapshot {
+            agent_id: "aa".into(),
+            submission_id: None,
+            status: SubagentStatus::Completed,
+            resident: false,
+            reloadable: true,
+            message: None,
+            result_truncated: false,
+            session_path: None,
+            reload_failure: None,
+        },
+    };
+    fixture
+        .manager
+        .shared
+        .store
+        .write_record(&record)
+        .expect("record");
+    fixture
+        .manager
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .records
+        .insert("aa".into(), record);
+    fixture
+        .handle
+        .hub()
+        .notice_failures
+        .store(1, Ordering::SeqCst);
+    let persisted = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    fixture
+        .manager
+        .shared
+        .parent
+        .set_notice_publish_hold(Some(NoticePublishHold {
+            persisted: Arc::clone(&persisted),
+            release: Arc::clone(&release),
+        }));
+    let shared = Arc::clone(&fixture.manager.shared);
+    let task = tokio::spawn(async move {
+        let attempt = Attempt {
+            shared,
+            guard: None,
+            agent_id: Some("aa".into()),
+            handle: None,
+            slot: None,
+            drain: None,
+            events_stop: None,
+            commit_gate: None,
+            child_view: None,
+            child_cmd: None,
+            pinned: false,
+            checkpoint_id: None,
+            accepted: true,
+            accepted_submission: Some("seg".into()),
+            config: None,
+            preserve_record: true,
+            committed: false,
+            reload_path: None,
+        };
+        attempt.record_cancelled_reload().await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), persisted.notified())
+        .await
+        .expect("durable notice");
+    let during = fixture.manager.lookup("aa").expect("row during publish");
+    assert_ne!(
+        during.status,
+        SubagentStatus::Cancelled,
+        "tombstone was written before the notice was durable"
+    );
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("reload cancel finished")
+        .expect("join");
+    let snapshot = fixture.manager.lookup("aa").expect("tombstone");
+    assert_eq!(snapshot.status, SubagentStatus::Cancelled);
+    assert!(!snapshot.reloadable);
+    let items = fixture.handle.items().await.expect("items");
+    let found = items.iter().any(|item| {
+        matches!(
+            item,
+            protocol::ConversationItem::SubagentNotice(notice)
+                if notice.agent_id == "aa"
+                    && notice.submission_id == "seg"
+                    && notice.message == CANCELLED_BODY
+        )
+    });
+    fixture.stop().await;
+    assert!(found, "cancelled reload dropped its notice");
+}
+
+#[tokio::test]
+async fn unload_publishes_the_unresident_snapshot() {
+    let fixture = Fixture::new().await;
+    install_resident(&fixture, "aa", "seg").await;
+    let mut events = fixture.handle.subscribe().expect("events");
+    untrack(&fixture.manager.shared, "aa");
+    let snapshot = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::SubagentUpdated { snapshot }) if snapshot.agent_id == "aa" => {
+                    break snapshot;
+                }
+                Some(_) => {}
+                None => panic!("event channel closed"),
+            }
+        }
+    })
+    .await
+    .expect("unload event");
+    assert!(!snapshot.resident);
+    assert_eq!(snapshot.status, SubagentStatus::Interrupted);
+    let looked = fixture.manager.lookup("aa").expect("lookup");
+    fixture.stop().await;
+    assert!(!looked.resident);
+    assert_eq!(looked.status, SubagentStatus::Interrupted);
+}
+
+#[tokio::test]
+async fn failed_session_load_does_not_spawn_a_sampler() {
+    let fixture = Fixture::new().await;
+    let config = fixture
+        .manager
+        .shared
+        .parent
+        .snapshot()
+        .await
+        .expect("snapshot");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_factory = Arc::clone(&calls);
+    let factory = fixture
+        .manager
+        .shared
+        .factory
+        .clone()
+        .with_sampler_factory(move |_| {
+            calls_for_factory.fetch_add(1, Ordering::SeqCst);
+            scripted_handle(Vec::new()).0
+        });
+    let missing = fixture._dir.path().join("missing.jsonl");
+    let error = factory.reload(config, missing).await.expect_err("load");
+    fixture.stop().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "sampler spawned: {error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_does_not_mix_an_unloaded_record_with_a_reloaded_view() {
+    assert_reload_snapshot(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshots_do_not_mix_an_unloaded_record_with_a_reloaded_view() {
+    assert_reload_snapshot(true).await;
+}
+
+async fn assert_reload_snapshot(read_snapshots: bool) {
+    let fixture = Fixture::new().await;
+    install_resident(&fixture, "aa", "old").await;
+    {
+        let mut state = fixture.manager.shared.state.lock().unwrap();
+        state.runtimes.remove("aa");
+        state.stopping.remove("aa");
+        state.resident = 0;
+        let record = state.records.get_mut("aa").unwrap();
+        record.resident = false;
+        record.snapshot.resident = false;
+        record.snapshot.status = SubagentStatus::Completed;
+    }
+    let gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    fixture.manager.set_spawn_test_gate(Some(gate.clone()));
+    let read = {
+        let manager = fixture.manager.clone();
+        tokio::spawn(async move {
+            if read_snapshots {
+                let snapshot = manager.snapshots().await.unwrap().remove(0);
+                SubagentListRow {
+                    agent_id: snapshot.agent_id,
+                    status: snapshot.status,
+                    resident: snapshot.resident,
+                    reloadable: snapshot.reloadable,
+                    submission_id: snapshot.submission_id,
+                }
+            } else {
+                manager.list().await.unwrap().agents.remove(0)
+            }
+        })
+    };
+    gate.entered.notified().await;
+    // Reload commits a newer resident while list is outside the state lock.
+    install_resident(&fixture, "aa", "new").await;
+    fixture
+        .view
+        .set_live(SubagentStatus::Running, Some("new".into()));
+    gate.release.notify_waiters();
+    let row = read.await.unwrap();
+    let current = fixture.manager.lookup("aa").unwrap();
+    assert!(current.resident);
+    fixture.manager.set_spawn_test_gate(None);
+    fixture
+        .manager
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .runtimes
+        .remove("aa");
+    fixture.stop().await;
+    assert_eq!(row.status, SubagentStatus::Running);
+    assert_eq!(row.submission_id.as_deref(), Some("new"));
+    assert!(
+        row.resident,
+        "list combined Running/new with the old resident=false record"
+    );
+}
+
+#[tokio::test]
+async fn pending_cache_protection_survives_pressure_and_cleanup_releases_the_slot() {
+    let fixture = Fixture::new().await;
+    let config = fixture.manager.shared.parent.snapshot().await.unwrap();
+    let mut attempt = Attempt {
+        shared: Arc::clone(&fixture.manager.shared),
+        guard: None,
+        agent_id: None,
+        handle: None,
+        slot: None,
+        drain: None,
+        events_stop: None,
+        commit_gate: None,
+        child_view: None,
+        child_cmd: None,
+        pinned: false,
+        checkpoint_id: None,
+        accepted: false,
+        accepted_submission: None,
+        config: Some(config.clone()),
+        preserve_record: false,
+        committed: false,
+        reload_path: None,
+    };
+    attempt.remember_pending(&config).expect("staged creation");
+    let id = attempt.agent_id.clone().unwrap();
+    {
+        let mut state = fixture.manager.shared.state.lock().unwrap();
+        let mut historical = state.records.get(&id).unwrap().clone();
+        historical.snapshot.status = SubagentStatus::Completed;
+        historical.reloadable = true;
+        historical.snapshot.reloadable = true;
+        historical.snapshot.session_path = Some("historical.jsonl".into());
+        for index in 0..64 {
+            let historical_id = format!("{index:032x}");
+            historical.snapshot.agent_id = historical_id.clone();
+            state.records.insert(historical_id, historical.clone());
+        }
+        trim_record_cache(&mut state);
+        assert!(
+            state.records.contains_key(&id),
+            "cache pressure evicted the creation before its session path was recorded"
+        );
+        assert_eq!(state.records.len(), 64);
+    }
+    let (guard, _) = try_reserve(&fixture.manager.shared).expect("creation slot");
+    attempt.guard = Some(guard);
+    attempt.cleanup(false).await;
+    {
+        let state = fixture.manager.shared.state.lock().unwrap();
+        assert!(state.loading.is_empty(), "failed creation stayed protected");
+        assert_eq!(state.reserved, 0, "failed creation leaked its reservation");
+        assert_eq!(state.resident, 0);
+        assert!(!state.records.contains_key(&id));
+        assert!(state.records.len() <= 64);
+    }
+    assert_eq!(
+        fixture.manager.shared.store.read_record(&id).unwrap_err(),
+        SubagentError::NotFound,
+        "failed creation left metadata that boot would recover"
+    );
+    fixture.stop().await;
+}

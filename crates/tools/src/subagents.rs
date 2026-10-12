@@ -237,7 +237,7 @@ impl Tool for SpawnSubagentTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         if let Err(rejected) = validate_message(&args.message) {
-            return rejected;
+            return invalid_arguments(rejected);
         }
         match self.control.spawn(args.message, &ctx.cancel).await {
             Ok(result) => success_json(&result, "spawn_subagent"),
@@ -264,10 +264,10 @@ impl Tool for SendSubagentMessageTool {
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         if let Err(rejected) = validate_id(&args.id) {
-            return rejected;
+            return invalid_arguments(rejected);
         }
         if let Err(rejected) = validate_message(&args.message) {
-            return rejected;
+            return invalid_arguments(rejected);
         }
         match self
             .control
@@ -302,7 +302,7 @@ impl Tool for WaitSubagentTool {
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let timeout_ms = match validate_timeout(args.timeout_ms) {
             Ok(timeout_ms) => timeout_ms,
-            Err(rejected) => return rejected,
+            Err(rejected) => return invalid_arguments(rejected),
         };
         match self.control.wait(timeout_ms, &ctx.cancel).await {
             Ok(result) => success_json(&bound_wait(result), "wait_subagent"),
@@ -329,7 +329,7 @@ impl Tool for InterruptSubagentTool {
 
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         if let Err(rejected) = validate_id(&args.id) {
-            return rejected;
+            return invalid_arguments(rejected);
         }
         match self.control.interrupt(&args.id).await {
             Ok(result) => success_json(&result, "interrupt_subagent"),
@@ -362,27 +362,27 @@ impl Tool for ListSubagentsTool {
     }
 }
 
-fn validate_message(message: &str) -> Result<(), ToolRunResult> {
+fn validate_message(message: &str) -> Result<(), &'static str> {
     // Whitespace-only text is blank. Any accepted message is passed through unchanged.
     if message.trim().is_empty() {
-        return Err(invalid_arguments("Message must not be blank."));
+        return Err("Message must not be blank.");
     }
     if message.len() > MAX_MESSAGE_BYTES {
-        return Err(invalid_arguments("Message exceeds 64 KiB."));
+        return Err("Message exceeds 64 KiB.");
     }
     Ok(())
 }
 
-fn validate_id(id: &str) -> Result<(), ToolRunResult> {
+fn validate_id(id: &str) -> Result<(), &'static str> {
     if id.trim().is_empty() {
-        return Err(invalid_arguments("ID must not be blank."));
+        return Err("ID must not be blank.");
     }
     Ok(())
 }
 
-fn validate_timeout(timeout_ms: i64) -> Result<u64, ToolRunResult> {
-    if timeout_ms < 0 || timeout_ms > MAX_WAIT_MS {
-        return Err(invalid_arguments("timeout_ms must be from 0 to 300000."));
+fn validate_timeout(timeout_ms: i64) -> Result<u64, &'static str> {
+    if !(0..=MAX_WAIT_MS).contains(&timeout_ms) {
+        return Err("timeout_ms must be from 0 to 300000.");
     }
     Ok(timeout_ms as u64)
 }

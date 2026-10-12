@@ -631,6 +631,7 @@ pub mod fault {
     use std::sync::Mutex;
 
     static FAIL_ATOMIC_REPLACE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+    static FAIL_ROUTE_SAVE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
     static FAIL_REOPEN_AFTER_REWRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static SHORT_APPEND: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static FAIL_REMOVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -675,6 +676,29 @@ pub mod fault {
             .lock()
             .expect("persist fault")
             .push((path, skip));
+    }
+
+    /// Fail a route save before any bytes are written, after `skip` successful attempts.
+    pub fn fail_route_save_after(path: PathBuf, skip: usize) {
+        FAIL_ROUTE_SAVE
+            .lock()
+            .expect("persist fault")
+            .push((path, skip));
+    }
+
+    pub fn take_fail_route_save(path: &Path) -> bool {
+        let mut pending = FAIL_ROUTE_SAVE.lock().expect("persist fault");
+        if let Some(index) = pending.iter().position(|(candidate, _)| candidate == path) {
+            if pending[index].1 == 0 {
+                pending.remove(index);
+                true
+            } else {
+                pending[index].1 -= 1;
+                false
+            }
+        } else {
+            false
+        }
     }
 
     pub fn fail_short_append_for(path: PathBuf) {

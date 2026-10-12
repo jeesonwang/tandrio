@@ -240,6 +240,12 @@ pub trait ChildConfigResolver: Send + Sync {
         &self,
         saved: &PersistedChildConfig,
     ) -> Result<ChildSessionConfig, ReloadConfigError>;
+
+    /// Validate current runtime dependencies of a cached creation config without
+    /// replacing its provider configuration from disk.
+    fn preflight_runtime(&self, _config: &ChildSessionConfig) -> Result<(), ReloadConfigError> {
+        Ok(())
+    }
 }
 
 pub(crate) fn sanitize_base_url(url: &str) -> String {

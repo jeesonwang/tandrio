@@ -56,6 +56,205 @@ async fn subagent_store() {
     subagent_store_recovery_and_reload().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_spawn_remains_available_after_64_healthy_records() {
+    let fixture = ParentFixture::boot_with_scripts(1, many_completed(68)).await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let mut ids = Vec::new();
+    for index in 0..64 {
+        let id = spawn_ok(&manager, &format!("healthy-{index}")).await;
+        wait_status(&manager, &id, SubagentStatus::Completed).await;
+        ids.push(id);
+    }
+    let listed = manager.list().await.expect("64 healthy records");
+    assert_eq!(listed.agents.len(), 64);
+    assert!(listed.agents.iter().all(|row| row.reloadable));
+
+    let id = spawn_ok(&manager, "sixty-fifth").await;
+    wait_status(&manager, &id, SubagentStatus::Completed).await;
+    ids.push(id);
+    fixture.factory.fail_next_creates(1);
+    let failed = manager
+        .spawn(
+            "factory failure at full cache".into(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("factory failure");
+    assert!(matches!(failed, SubagentError::Runtime(_)));
+    let id = spawn_ok(&manager, "after factory failure").await;
+    wait_status(&manager, &id, SubagentStatus::Completed).await;
+    ids.push(id);
+
+    let pause = gate(SpawnPause::AfterActorCreated);
+    manager.set_spawn_test_gate(Some(pause.clone()));
+    let cancel = CancellationToken::new();
+    let cancelled = {
+        let manager = manager.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move { manager.spawn("cancel at full cache".into(), &cancel).await })
+    };
+    timeout(Duration::from_secs(5), pause.entered.notified())
+        .await
+        .expect("child actor created");
+    cancel.cancel();
+    assert_eq!(
+        timeout(Duration::from_secs(5), cancelled)
+            .await
+            .expect("cancelled spawn settled")
+            .expect("spawn task")
+            .expect_err("cancelled spawn"),
+        SubagentError::Cancelled
+    );
+    manager.set_spawn_test_gate(None);
+    let id = spawn_ok(&manager, "after cancelled create").await;
+    wait_status(&manager, &id, SubagentStatus::Completed).await;
+    ids.push(id);
+
+    let listed = manager.list().await.expect("bounded visible history");
+    assert_eq!(listed.agents.len(), 64);
+    assert!(listed.truncated);
+    assert_eq!(listed.agents.iter().filter(|row| row.resident).count(), 4);
+    for id in ids {
+        assert!(manager.lookup(&id).expect("historical identity").reloadable);
+    }
+    manager.shutdown().await.expect("shutdown after retries");
+    assert!(!manager.has_open_agents());
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_pending_recovery_is_idempotent() {
+    let fixture = ParentFixture::boot().await;
+    let spec = fixture
+        .handle
+        .snapshot_for_subagent()
+        .await
+        .unwrap()
+        .reload_spec;
+    let id = "a3000000000000000000000000000001";
+    let mut record = sample_record(
+        &fixture.handle.session_id(),
+        id,
+        spec,
+        SubagentStatus::Pending,
+        false,
+        None,
+        "2026-10-11T00:00:00.000Z",
+    );
+    record.resident = false;
+    record.snapshot.resident = false;
+    write_meta(&fixture.store_dir, &record);
+
+    for pass in 1..=3 {
+        let boot = SubagentBoot::load(fixture.handle.session_path(), fixture.resolver.as_ref())
+            .await
+            .unwrap_or_else(|err| panic!("recovery pass {pass}: {err:?}"));
+        let manager = SubagentManager::new(
+            SubagentParent::from_session(&fixture.handle, fixture.resolver.clone()).unwrap(),
+            fixture.factory.clone(),
+            boot,
+        );
+        let recovered = manager.lookup(id).expect("uncommitted tombstone");
+        assert_eq!(recovered.status, SubagentStatus::Interrupted);
+        assert!(!recovered.resident);
+        assert!(!recovered.reloadable);
+        assert!(recovered.session_path.is_none());
+        let send = manager
+            .send_message(
+                id,
+                "cannot resume an uncommitted child".into(),
+                SubagentDelivery::Steer,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("uncommitted tombstone");
+        assert_eq!(send, SubagentError::NotResumable);
+        manager.shutdown().await.expect("empty recovered manager");
+    }
+    assert_eq!(fixture.factory.create_count(), 0);
+    fixture.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_recovery_rejects_missing_paths_outside_uncommitted_tombstones() {
+    let fixture = ParentFixture::boot().await;
+    let spec = fixture
+        .handle
+        .snapshot_for_subagent()
+        .await
+        .unwrap()
+        .reload_spec;
+    let id = "a3000000000000000000000000000002";
+    let base = sample_record(
+        &fixture.handle.session_id(),
+        id,
+        spec,
+        SubagentStatus::Interrupted,
+        false,
+        None,
+        "2026-10-11T00:00:00.000Z",
+    );
+    let mut cases = Vec::new();
+    for status in [
+        SubagentStatus::Completed,
+        SubagentStatus::Failed,
+        SubagentStatus::Running,
+        SubagentStatus::Cancelled,
+    ] {
+        for reloadable in [false, true] {
+            let mut record = base.clone();
+            record.snapshot.status = status;
+            record.resident = false;
+            record.snapshot.resident = false;
+            record.reloadable = reloadable;
+            record.snapshot.reloadable = reloadable;
+            cases.push(record);
+        }
+    }
+    cases.push(base.clone()); // Resident Interrupted is not an uncommitted tombstone.
+    let mut snapshot_resident = base.clone();
+    snapshot_resident.resident = false;
+    cases.push(snapshot_resident);
+    let mut record_resident = base.clone();
+    record_resident.snapshot.resident = false;
+    cases.push(record_resident);
+    let mut submitted = base.clone();
+    submitted.resident = false;
+    submitted.snapshot.resident = false;
+    submitted.snapshot.submission_id = Some("accepted-without-transcript".into());
+    cases.push(submitted);
+    for reloadable_snapshot in [false, true] {
+        let mut reloadable = base.clone();
+        reloadable.resident = false;
+        reloadable.snapshot.resident = false;
+        reloadable.reloadable = !reloadable_snapshot;
+        reloadable.snapshot.reloadable = reloadable_snapshot;
+        cases.push(reloadable);
+    }
+    let mut record_failure = base.clone();
+    record_failure.resident = false;
+    record_failure.snapshot.resident = false;
+    record_failure.reload_failure = Some(ReloadConfigError::SourceMissing);
+    cases.push(record_failure);
+    let mut snapshot_failure = base;
+    snapshot_failure.resident = false;
+    snapshot_failure.snapshot.resident = false;
+    snapshot_failure.snapshot.reload_failure = Some("source_missing".into());
+    cases.push(snapshot_failure);
+
+    for record in cases {
+        write_meta(&fixture.store_dir, &record);
+        let error = SubagentBoot::load(fixture.handle.session_path(), fixture.resolver.as_ref())
+            .await
+            .err()
+            .expect("missing transcript is corrupt");
+        assert!(matches!(error, SubagentError::Persistence(_)), "{record:?}");
+    }
+    fixture.handle.shutdown().await.unwrap();
+}
+
 async fn double_unload_frees_one_slot() {
     let fixture = ParentFixture::boot_with_scripts(1, many_completed(8)).await;
     fixture.open_checkpoint().await;
@@ -287,7 +486,7 @@ async fn close_all_aggregates_and_reopens() {
     match error {
         SubagentError::Runtime(text) => {
             assert!(text.contains(&failed), "{text}");
-            assert!(text.contains(&stopped) || manager.lookup(&stopped).unwrap().resident == false);
+            assert!(text.contains(&stopped) || !manager.lookup(&stopped).unwrap().resident);
         }
         other => panic!("expected runtime aggregate, got {other:?}"),
     }
@@ -930,6 +1129,9 @@ async fn subagent_store_recovery_and_reload() {
         Some(child_path_text.clone()),
         "2026-03-01T00:00:15.000Z",
     );
+    // Both records are reloaded into live actors; their transcripts must be distinct.
+    let (_env_child_id, env_child_path) =
+        chat::create_session_file(&fixture.store_dir).expect("env credential jsonl");
     let env_rotated = sample_record(
         &parent_id,
         "a100000000000000000000000000000b",
@@ -944,7 +1146,7 @@ async fn subagent_store_recovery_and_reload() {
         ),
         SubagentStatus::Completed,
         true,
-        Some(child_path_text),
+        Some(child_path_display(&env_child_path)),
         "2026-03-01T00:00:19.000Z",
     );
     let pending = sample_record(
@@ -1112,10 +1314,10 @@ async fn subagent_store_recovery_and_reload() {
         SubagentError::NotFound
     );
     assert_eq!(
-        manager.lookup(&pending_id()).expect("pending").status,
+        manager.lookup(pending_id()).expect("pending").status,
         SubagentStatus::Interrupted
     );
-    assert!(!manager.lookup(&pending_id()).unwrap().reloadable);
+    assert!(!manager.lookup(pending_id()).unwrap().reloadable);
     assert_eq!(
         manager
             .lookup("a1000000000000000000000000000008")
@@ -1501,6 +1703,7 @@ async fn subagent_busy_accept_is_not_evicted() {
     manager.set_resident_accept_send_hold(
         &oldest,
         Some(shell::SubagentAcceptSendHold {
+            after_sent: None,
             reached: Arc::clone(&reached),
             release: Arc::clone(&accept_release),
             sent: Arc::clone(&sent),

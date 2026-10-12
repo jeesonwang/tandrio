@@ -22,6 +22,10 @@ pub enum SpawnPause {
     BeforeAcceptObserve,
     /// Cancel won and the accept receiver is still open. `try_recv` here is empty.
     CancelledAcceptBeforeClose,
+    /// Cancel won and the accept receiver has been closed.
+    CancelledAcceptAfterClose,
+    /// Records have been scanned, before assembling a list snapshot.
+    BeforeListMerge,
 }
 
 #[derive(Clone)]
@@ -42,13 +46,17 @@ impl SpawnTestGate {
         }
     }
 }
-use crate::host::finish_child_session;
+use crate::host::{finish_child_session, load_child_chat};
 use crate::session::SessionHandle;
 use crate::HostError;
 
+pub(crate) type ChildSamplerFactory =
+    Arc<dyn Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync>;
+pub(crate) type ChildSessionObserver = Arc<dyn Fn(&SessionHandle) + Send + Sync>;
+
 struct FactoryHooks {
-    sampler_factory: Mutex<Option<Arc<dyn Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync>>>,
-    on_created: Mutex<Option<Arc<dyn Fn(&SessionHandle) + Send + Sync>>>,
+    sampler_factory: Mutex<Option<ChildSamplerFactory>>,
+    on_created: Mutex<Option<ChildSessionObserver>>,
     create_count: AtomicUsize,
     fail_remaining: AtomicUsize,
     shutdown_before_return: AtomicBool,
@@ -202,10 +210,7 @@ impl ChildSessionFactory {
                 handle,
             };
             if let Some(handle) = parked.handle.as_ref() {
-                handle
-                    .shutdown()
-                    .await
-                    .map_err(|err| HostError::Resume(err))?;
+                handle.shutdown().await.map_err(HostError::Resume)?;
             }
             drop(parked);
         }
@@ -271,6 +276,25 @@ impl ChildSessionFactory {
         reload: bool,
         agent_id: Option<String>,
     ) -> Result<SessionHandle, HostError> {
+        let endpoint = &config.route.endpoint;
+        let provider_scope = sampler::derive_provider_scope(
+            endpoint.api_backend,
+            None,
+            config.route.model_id.clone(),
+            &endpoint.base_url,
+        )
+        .map_err(|err| HostError::Resume(err.to_string()))?;
+        let permission = match agent_id {
+            Some(agent_id) => Arc::new(ChildPermissionHandle::new(
+                Arc::clone(&self.permission),
+                agent_id,
+            )) as Arc<dyn PermissionHandle>,
+            None => Arc::clone(&self.permission),
+        };
+        // Cancel drops this future at the load await. The sampler is created on the
+        // synchronous path below, so that drop cannot leave its actor running.
+        let loaded =
+            load_child_chat(&config, session_path, self.file_op_lock.clone(), reload).await?;
         let sampler = match self
             .hooks
             .sampler_factory
@@ -288,22 +312,7 @@ impl ChildSessionFactory {
                 SamplerHandle::spawn(built)
             }
         };
-        let permission = match agent_id {
-            Some(agent_id) => Arc::new(ChildPermissionHandle::new(
-                Arc::clone(&self.permission),
-                agent_id,
-            )) as Arc<dyn PermissionHandle>,
-            None => Arc::clone(&self.permission),
-        };
-        let handle = finish_child_session(
-            config,
-            session_path,
-            sampler,
-            permission,
-            self.file_op_lock.clone(),
-            reload,
-        )
-        .await?;
+        let handle = finish_child_session(config, loaded, sampler, permission, provider_scope);
         if let Some(hook) = self
             .hooks
             .on_created

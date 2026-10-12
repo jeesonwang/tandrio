@@ -17,12 +17,14 @@ pub mod tool_calls;
 pub mod turn;
 
 pub use commands::{
-    merge_pending_transition, ExtensionOperationKind, FollowUpRoute, PendingTurnTransition,
-    RestoredQueueItem, RewindReport, RouteSnapshot, SessionCommand, SteerLease, SteerPayload,
-    SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
+    merge_pending_transition, ExtensionOperationKind, FollowUpRoute, LiveRouteConfig,
+    PendingTurnTransition, RestoredQueueItem, RewindReport, RouteCatalogOrigins,
+    RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot, SessionCommand, SteerLease,
+    SteerPayload, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
 };
 pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
 pub use compact_policy::CompactPolicy;
+pub(crate) use events::WeakSessionEventSender;
 pub use events::{
     session_event_channel, QueuedKind, QueuedPromptView, SessionEvent, SessionEventReceiver,
     SessionEventSender, SessionOperation, SubscribeError,
@@ -46,7 +48,7 @@ pub use steer::{
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use chat::ChatStateHandle;
@@ -102,6 +104,8 @@ pub struct SubagentTaintTestHold {
 /// Blocks the child accept receipt until `release`. `reached` fires while the oneshot is empty.
 #[derive(Clone)]
 pub struct SubagentAcceptSendHold {
+    /// Optional pause after the receipt, before the accepted turn starts.
+    pub after_sent: Option<SubagentTaintTestHold>,
     pub reached: Arc<Notify>,
     pub release: Arc<Notify>,
     pub sent: Arc<Notify>,
@@ -300,18 +304,9 @@ impl AdmissionMirror {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(prompt_id.to_string());
     }
-
-    pub(crate) fn clear_running(&self) {
-        *self
-            .running_prompt_id
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        *self
-            .running_key
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    }
 }
+
+type PromptStartedHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Shared session objects the manager observes without taking the actor mailbox.
 #[derive(Clone)]
@@ -322,8 +317,10 @@ pub(crate) struct SessionHub {
     pub announce_hold: Arc<Mutex<Option<NoticeAnnounceHold>>>,
     pub last_accepted: Arc<Mutex<Option<String>>>,
     pub admission: Arc<AdmissionMirror>,
-    pub prompt_started: Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>>,
+    pub prompt_started: Arc<Mutex<Option<PromptStartedHook>>>,
     pub before_delete: Arc<Mutex<Option<SessionStopHook>>>,
+    /// Test hook. The next N parent notice appends fail before they touch the transcript.
+    pub notice_failures: Arc<AtomicUsize>,
 }
 
 impl SessionHub {
@@ -337,6 +334,23 @@ impl SessionHub {
             admission: Arc::new(AdmissionMirror::new()),
             prompt_started: Arc::new(Mutex::new(None)),
             before_delete: Arc::new(Mutex::new(None)),
+            notice_failures: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn take_injected_notice_failure(&self) -> bool {
+        loop {
+            let current = self.notice_failures.load(Ordering::SeqCst);
+            if current == 0 {
+                return false;
+            }
+            if self
+                .notice_failures
+                .compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
         }
     }
 }

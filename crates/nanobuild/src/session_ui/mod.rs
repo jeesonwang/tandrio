@@ -59,14 +59,15 @@ pub use event_loop::run_session_loop;
 pub(crate) use event_loop::run_session_loop_with_factory;
 #[allow(unused_imports)]
 pub(crate) use event_loop::{run_session_loop_with_max_turns, spawn_crossterm_events};
+#[cfg(test)]
+pub(crate) use overlay_build::reload_model_catalog;
 #[allow(unused_imports)]
 pub(crate) use overlay_build::{
     cached_skill, copy_overlay_from_items, finish_skills_reload, handle_model_command,
     model_overlay_from, open_mcps_overlay, open_session_picker, open_skills_overlay,
-    preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay, reload_model_catalog,
-    rename_overlay_from, resume_picker_entries, skills_overlay_items, status_overlay_from,
-    toggle_skill_enabled, try_invoke_skill, unknown_skill_parts, SkillReloadContext,
-    SkillToggleContext,
+    preview_skill_invoke, refresh_mcps_overlay, refresh_skills_overlay, rename_overlay_from,
+    resume_picker_entries, skills_overlay_items, status_overlay_from, toggle_skill_enabled,
+    try_invoke_skill, unknown_skill_parts, SkillReloadContext, SkillToggleContext,
 };
 #[allow(unused_imports)]
 pub use overlay_build::{rewind_picks_from_items, rewind_preview};

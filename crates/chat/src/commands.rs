@@ -62,6 +62,12 @@ pub(crate) enum ChatCommand {
         keep_last_route: bool,
         reply: oneshot::Sender<ChatResult<()>>,
     },
+    DiscardUnacceptedPrompt {
+        prompt_index: u64,
+        previous_items: Vec<ConversationItem>,
+        previous_ledger: TokenLedger,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
     RecordUsage {
         usage: TokenUsage,
         reply: oneshot::Sender<ChatResult<()>>,

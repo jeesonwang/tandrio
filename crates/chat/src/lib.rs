@@ -59,9 +59,12 @@ pub struct CompactSnapshot {
     pub notice_seq: u64,
 }
 
+/// Estimates the request tokens of a compaction candidate.
+pub type CompactTokenEstimator = Arc<dyn Fn(&[ConversationItem]) -> u64 + Send + Sync>;
+
 pub struct CompactCommitBudget {
     pub context_window: u64,
-    pub estimate: Arc<dyn Fn(&[ConversationItem]) -> u64 + Send + Sync>,
+    pub estimate: CompactTokenEstimator,
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -206,6 +206,7 @@ impl ChatStateHandle {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start(
         path: PathBuf,
         persistent_path: Option<PathBuf>,
@@ -429,6 +430,26 @@ impl ChatStateHandle {
                 response_items,
                 usage,
                 extension_context: extension_context.to_string(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Roll back an idle prompt whose accept receiver closed during persistence.
+    /// Refuses to overwrite a transcript that has advanced beyond that prompt.
+    pub async fn discard_unaccepted_prompt(
+        &self,
+        prompt_index: u64,
+        previous_items: Vec<ConversationItem>,
+        previous_ledger: TokenLedger,
+    ) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::DiscardUnacceptedPrompt {
+                prompt_index,
+                previous_items,
+                previous_ledger,
                 reply,
             })
             .map_err(|_| ChatError::ActorClosed)?;
@@ -662,6 +683,96 @@ mod tests {
     use super::ChatStateHandle;
     use crate::persist;
     use crate::usage::{self, SessionMeta, TokenLedger};
+
+    #[tokio::test]
+    async fn discard_unaccepted_prompt_restores_transcript_and_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::user("old")).await.unwrap();
+        chat.record_usage(Some(complete_usage(42))).await.unwrap();
+        let previous_items = chat.items().await.unwrap();
+        let previous_ledger = chat.usage_snapshot().await.unwrap();
+        let index = chat.reserve_prompt_index().await.unwrap();
+        chat.push_item(ConversationItem::indexed_user("not accepted", index))
+            .await
+            .unwrap();
+        chat.discard_unaccepted_prompt(index, previous_items.clone(), previous_ledger.clone())
+            .await
+            .unwrap();
+        assert_eq!(chat.items().await.unwrap(), previous_items);
+        assert_eq!(chat.usage_snapshot().await.unwrap(), previous_ledger);
+        assert_eq!(persist::read_jsonl(&path).unwrap().1, previous_items);
+        assert_eq!(
+            usage::read_meta(&usage::meta_path_for(&path))
+                .unwrap()
+                .unwrap()
+                .usage,
+            previous_ledger
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_unaccepted_prompt_refuses_an_advanced_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("chat.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let previous_items = chat.items().await.unwrap();
+        let previous_ledger = chat.usage_snapshot().await.unwrap();
+        let index = chat.reserve_prompt_index().await.unwrap();
+        chat.push_item(ConversationItem::indexed_user("input", index))
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::assistant("later output", Vec::new()))
+            .await
+            .unwrap();
+        let current_items = chat.items().await.unwrap();
+        let current_ledger = chat.usage_snapshot().await.unwrap();
+        let error = chat
+            .discard_unaccepted_prompt(index, previous_items, previous_ledger)
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("no longer at the transcript tail"));
+        assert_eq!(chat.items().await.unwrap(), current_items);
+        assert_eq!(chat.usage_snapshot().await.unwrap(), current_ledger);
+    }
+
+    #[tokio::test]
+    async fn discard_unaccepted_prompt_restores_pending_tool_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "pending".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        ))
+        .await
+        .unwrap();
+        let previous_items = chat.items().await.unwrap();
+        let previous_ledger = chat.usage_snapshot().await.unwrap();
+        let index = chat.reserve_prompt_index().await.unwrap();
+        chat.push_item(ConversationItem::indexed_user("not accepted", index))
+            .await
+            .unwrap();
+        assert_eq!(chat.items().await.unwrap().len(), previous_items.len() + 2);
+        chat.discard_unaccepted_prompt(index, previous_items.clone(), previous_ledger.clone())
+            .await
+            .unwrap();
+        assert_eq!(chat.items().await.unwrap(), previous_items);
+        assert_eq!(persist::read_jsonl(&path).unwrap().1, previous_items);
+        assert_eq!(chat.usage_snapshot().await.unwrap(), previous_ledger);
+    }
 
     fn complete_usage(total: u64) -> TokenUsage {
         TokenUsage {
@@ -1377,6 +1488,11 @@ mod tests {
         .unwrap();
         let before_len = written.lock().expect("recording writer").len();
         let before_items = chat.items().await.unwrap();
+        let before_usage = chat.usage_snapshot().await.unwrap();
+        chat.push_items_batch(Vec::new()).await.unwrap();
+        assert_eq!(written.lock().expect("recording writer").len(), before_len);
+        assert_eq!(chat.items().await.unwrap(), before_items);
+        assert_eq!(chat.usage_snapshot().await.unwrap(), before_usage);
         let err = chat
             .push_items_batch(vec![
                 ConversationItem::system_reminder("reminder"),

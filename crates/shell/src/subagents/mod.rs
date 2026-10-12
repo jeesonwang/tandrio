@@ -11,6 +11,7 @@ pub use config::{
     PersistedSessionPolicy, ProviderOrigin, ReloadConfigError, SubagentOrigins,
 };
 pub use control_slot::SubagentControlSlot;
+pub(crate) use factory::{ChildSamplerFactory, ChildSessionObserver};
 pub use factory::{ChildSessionFactory, SpawnPause, SpawnTestGate};
 pub(crate) use manager::SUBAGENT_TAINT_REASON;
 pub use manager::{SubagentBoot, SubagentManager, SubagentParent, WaitTestHooks};

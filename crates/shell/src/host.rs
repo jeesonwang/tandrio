@@ -19,8 +19,9 @@ use tokio::sync::mpsc;
 use tools::{FileOpLock, PermissionHandle, SessionPolicy, SubagentControl, ToolBridge};
 
 use crate::subagents::{
-    ChildConfigResolver, ChildSessionConfig, ChildSessionFactory, SubagentBoot,
-    SubagentControlSlot, SubagentManager, SubagentOrigins, SubagentParent,
+    ChildConfigResolver, ChildSamplerFactory, ChildSessionConfig, ChildSessionFactory,
+    ChildSessionObserver, SubagentBoot, SubagentControlSlot, SubagentManager, SubagentOrigins,
+    SubagentParent,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -59,8 +60,8 @@ pub struct SessionWiring {
     file_op_lock: Option<FileOpLock>,
     child_config_resolver: Option<Arc<dyn ChildConfigResolver>>,
     subagent_origins: SubagentOrigins,
-    child_sampler_factory: Option<Arc<dyn Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync>>,
-    child_observer: Option<Arc<dyn Fn(&SessionHandle) + Send + Sync>>,
+    child_sampler_factory: Option<ChildSamplerFactory>,
+    child_observer: Option<ChildSessionObserver>,
     sampler_override: Arc<Mutex<Option<SamplerHandle>>>,
     prepared_subagent_boot: Arc<Mutex<Option<SubagentBoot>>>,
     /// Test seam. Production startup leaves this false.
@@ -353,23 +354,18 @@ fn finish_session(
     )
 }
 
-pub(crate) async fn finish_child_session(
-    mut config: ChildSessionConfig,
+pub(crate) struct LoadedChildChat {
+    agent: Agent,
+    chat: ChatStateHandle,
+    bridge: Arc<ToolBridge>,
+}
+
+pub(crate) async fn load_child_chat(
+    config: &ChildSessionConfig,
     session_path: PathBuf,
-    sampler: SamplerHandle,
-    permission: Arc<dyn PermissionHandle>,
     file_op_lock: FileOpLock,
     reload: bool,
-) -> Result<SessionHandle, HostError> {
-    let endpoint = &config.route.endpoint;
-    let provider_scope = sampler::derive_provider_scope(
-        endpoint.api_backend,
-        None,
-        config.route.model_id.clone(),
-        &endpoint.base_url,
-    )
-    .map_err(|err| HostError::Resume(err.to_string()))?;
-    sampler.set_auto_compact_threshold_percent(config.auto_compact_threshold_percent);
+) -> Result<LoadedChildChat, HostError> {
     let bridge = Arc::new(ToolBridge::mvp().with_file_op_lock(file_op_lock));
     let agent = AgentBuilder::new(config.cwd.clone(), config.definition.clone())
         .tools(bridge.clone())
@@ -390,6 +386,26 @@ pub(crate) async fn finish_child_session(
         )
         .await?
     };
+    Ok(LoadedChildChat {
+        agent,
+        chat,
+        bridge,
+    })
+}
+
+pub(crate) fn finish_child_session(
+    mut config: ChildSessionConfig,
+    loaded: LoadedChildChat,
+    sampler: SamplerHandle,
+    permission: Arc<dyn PermissionHandle>,
+    provider_scope: ProviderScope,
+) -> SessionHandle {
+    let LoadedChildChat {
+        agent,
+        chat,
+        bridge,
+    } = loaded;
+    sampler.set_auto_compact_threshold_percent(config.auto_compact_threshold_percent);
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
     let (event_tx, event_rx) = session_event_channel();
     let rewind = Arc::new(
@@ -446,14 +462,14 @@ pub(crate) async fn finish_child_session(
         steer_note: SUBAGENT_FOLLOWUP_NOTE,
         resume_queue_after_cancel: true,
     };
-    Ok(session::spawn(
+    session::spawn(
         agent,
         turn_ctx,
         event_rx,
         mcp_servers,
         Some(config.reload_spec),
         false,
-    ))
+    )
 }
 
 impl AgentHost {
@@ -685,7 +701,7 @@ fn bind_subagent_manager(
     let parent = SubagentParent::from_session(handle, resolver)
         .map_err(|err| HostError::Resume(err.to_string()))?;
     let sessions_dir = boot.sessions_dir();
-    let lock = handle.file_op_lock().unwrap_or_else(FileOpLock::new);
+    let lock = handle.file_op_lock().unwrap_or_default();
     let mut factory = ChildSessionFactory::new(handle.permission(), lock, sessions_dir);
     if let Some(make) = wiring.child_sampler_factory.clone() {
         factory = factory.with_sampler_factory(move |config| make(config));

@@ -241,7 +241,7 @@ pub(crate) async fn run(
                     replace(
                         &mut persistence,
                         &mut items,
-                        &mut ledger,
+                        &ledger,
                         &mut failed,
                         &mut meta_dirty,
                         &rewind_pause,
@@ -252,6 +252,43 @@ pub(crate) async fn run(
                     )
                     .await,
                 );
+            }
+            ChatCommand::DiscardUnacceptedPrompt {
+                prompt_index,
+                previous_items,
+                previous_ledger,
+                reply,
+            } => {
+                let mut expected_prefix = previous_items.clone();
+                persist::fill_missing_tool_results(&mut expected_prefix);
+                let is_tail = matches!(items.last(), Some(ConversationItem::User(user))
+                    if user.prompt_index == Some(prompt_index))
+                    && items.len() == expected_prefix.len() + 1
+                    && items[..expected_prefix.len()] == expected_prefix;
+                let result = if is_tail {
+                    let result = replace(
+                        &mut persistence,
+                        &mut items,
+                        &previous_ledger,
+                        &mut failed,
+                        &mut meta_dirty,
+                        &rewind_pause,
+                        &mut history_epoch,
+                        &notices,
+                        next_prompt_index,
+                        previous_items,
+                    )
+                    .await;
+                    if result.is_ok() {
+                        ledger = previous_ledger;
+                    }
+                    result
+                } else {
+                    Err(ChatError::PersistenceFailed(
+                        "unaccepted prompt is no longer at the transcript tail".into(),
+                    ))
+                };
+                let _ = reply.send(result);
             }
             ChatCommand::RecordUsage { usage, reply } => {
                 let _ = reply.send(record_usage(
@@ -551,11 +588,11 @@ async fn push_batch(
     if let Some(msg) = failed.as_ref() {
         return Err(ChatError::PersistenceFailed(msg.clone()));
     }
-    if matches!(persistence, ChatPersistence::Injected(_)) {
-        return Err(ChatError::AtomicBatchUnsupported);
-    }
     if batch.is_empty() {
         return Ok(());
+    }
+    if matches!(persistence, ChatPersistence::Injected(_)) {
+        return Err(ChatError::AtomicBatchUnsupported);
     }
     for item in &mut batch {
         stamp_created_at(item);
@@ -600,6 +637,14 @@ async fn append_route(
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
+    if persistence
+        .session_path()
+        .is_some_and(persist::fault::take_fail_route_save)
+    {
+        return Err(ChatError::PersistenceFailed(
+            "injected route save failure before write".into(),
+        ));
+    }
     let route = ConversationItem::Route(item);
     if route_file_needs_upgrade(persistence) {
         let mut next = items.clone();
@@ -704,6 +749,7 @@ async fn push(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn replace(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
@@ -870,6 +916,7 @@ fn reseed_after_compaction(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reseed_for_rewind(
     persistence: &ChatPersistence,
     items: &[ConversationItem],
@@ -896,6 +943,7 @@ fn reseed_for_rewind(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reserve_prompt_index(
     persistence: &ChatPersistence,
     items: &[ConversationItem],
@@ -989,6 +1037,7 @@ async fn prepare_rewind(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_rewind(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
@@ -1100,6 +1149,7 @@ async fn commit_rewind(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn restore_after_rewind_rollback(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
@@ -1303,11 +1353,16 @@ fn merge_compact_candidate(
             .filter(|item| matches!(item, ConversationItem::SessionMeta(_)))
             .cloned(),
     );
+    candidate.retain(|item| !matches!(item, ConversationItem::SessionMeta(_)));
     if !metas.is_empty() {
-        let insert_at = match candidate.first() {
-            Some(ConversationItem::System(_)) => 1,
-            _ => 0,
-        };
+        let insert_at = candidate
+            .iter()
+            .position(ConversationItem::is_environment_context)
+            .map(|index| index + 1)
+            .unwrap_or_else(|| match candidate.first() {
+                Some(ConversationItem::System(_)) => 1,
+                _ => 0,
+            });
         candidate.splice(insert_at..insert_at, metas);
     }
     let mut seen_seq = std::collections::BTreeSet::new();
@@ -1362,6 +1417,7 @@ fn snapshot_for_compact(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn append_subagent_notice(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
@@ -1412,6 +1468,7 @@ fn commit_persistence_error(error: ChatError) -> ChatError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_sample(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
@@ -1514,6 +1571,7 @@ async fn commit_sample(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_compact(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,

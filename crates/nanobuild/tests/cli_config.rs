@@ -1244,7 +1244,7 @@ async fn subagent_config_sources() {
     assert!(filed_origin.credential_refs.iter().any(|cred| matches!(
         cred,
         CredentialRef::ConfigEntry { source, selector, revision }
-            if file_source(&source, &path)
+            if file_source(source, &path)
                 && selector == "provider:filed"
                 && revision == &filed_origin.config_ref.revision
     )));
@@ -1623,7 +1623,7 @@ env_http_headers = { "x-env" = "NANOBUILD_TASK6_HEADER" }
     assert!(top_origin.credential_refs.iter().any(|cred| matches!(
         cred,
         CredentialRef::ConfigEntry { source, selector, revision }
-            if file_source(&source, &top_path)
+            if file_source(source, &top_path)
                 && selector == "provider:default"
                 && revision == &top_origin.config_ref.revision
     )));
@@ -1944,7 +1944,7 @@ providers = [
     assert!(inline_origin.credential_refs.iter().any(|cred| matches!(
         cred,
         CredentialRef::ConfigEntry { source, selector, revision }
-            if file_source(&source, &inline_path)
+            if file_source(source, &inline_path)
                 && selector == "provider:inline"
                 && revision == &inline_origin.config_ref.revision
     )));

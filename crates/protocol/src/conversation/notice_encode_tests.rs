@@ -131,7 +131,7 @@ fn subagent_notice_encodes_reversed_results() {
                 .expect("encode"),
         );
         let encoded = encode_all(backend, &items);
-        let body = blob(&encoded[0].as_ref().expect("messages"));
+        let body = blob(encoded[0].as_ref().expect("messages"));
         let _ = encoded;
         let result_b = body.find("result-b").expect(&body);
         let result_a = body.find("result-a").expect(&body);
@@ -236,7 +236,7 @@ fn subagent_notice_encodes_reasoning_prefix() {
             scope: chat_scope.clone(),
             id: "backend-1".into(),
             name: "web_search".into(),
-            raw: raw,
+            raw,
             summary: None,
         }),
         notice(8, "notice-prefix"),

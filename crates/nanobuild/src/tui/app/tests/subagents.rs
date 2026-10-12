@@ -142,7 +142,7 @@ fn subagent_view_isolated_from_parent() {
     assert!(!parent.contains("CHILD-RESULT"), "{parent}");
     assert!(!parent.contains("CHILD-STREAM"), "{parent}");
     assert_eq!(notice_message(&v).as_deref(), Some("CHILD-RESULT"));
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(painted.contains("CHILD-RESULT"), "{painted}");
     assert!(painted.contains("Subagent"), "{painted}");
@@ -166,7 +166,7 @@ fn subagent_view_idle_completion_stays_idle() {
     assert_eq!(v.used_tokens, None);
     assert!(assistant_text(&v).is_empty());
     assert_eq!(notice_message(&v).as_deref(), Some("IDLE-CHILD-RESULT"));
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(painted.contains("IDLE-CHILD-RESULT"), "{painted}");
     assert!(painted.contains("Subagent"), "{painted}");
@@ -182,7 +182,7 @@ fn subagent_view_replace_items_paints_notice_card() {
     ]);
     assert_eq!(notice_message(&v).as_deref(), Some("SEGMENT-BODY"));
     assert!(!assistant_text(&v).contains("SEGMENT-BODY"));
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     assert!(buffer_has(&v, "SEGMENT-BODY"));
     assert!(buffer_has(&v, "Subagent"));
 }
@@ -236,7 +236,7 @@ fn subagent_view_segment_notice_keeps_running_list() {
         None => panic!("segment notice was not a card"),
     }
     v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     assert!(buffer_has(&v, "Running"), "{}", buffer_text(&v));
     assert!(buffer_has(&v, "aa11"), "{}", buffer_text(&v));
 }
@@ -274,7 +274,7 @@ fn subagent_view_reload_failure_keeps_summary_and_hides_secret() {
         SubagentNoticeStatus::Completed,
         "previous summary",
     )]);
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(painted.contains("previous summary"), "{painted}");
     assert!(painted.contains("config changed"), "{painted}");
@@ -305,7 +305,7 @@ fn subagent_view_narrow_width_truncates_long_id_and_summary() {
     let mut v = TuiView::headless_for_test(24, 30);
     v.set_subagents(&[row]);
     v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     assert!(buffer_has(&v, "Running"), "{}", buffer_text(&v));
     assert!(buffer_has(&v, "…"), "{}", buffer_text(&v));
     assert!(!buffer_has(&v, &"S".repeat(40)));
@@ -452,7 +452,7 @@ fn subagent_view_existing_notice_picks_up_reload_reason() {
         SubagentNoticeStatus::Completed,
         "previous summary",
     )]);
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(painted.contains("previous summary"), "{painted}");
     assert!(!painted.contains("config changed"), "{painted}");
@@ -468,7 +468,7 @@ fn subagent_view_existing_notice_picks_up_reload_reason() {
         SubagentNoticeStatus::Completed,
         "previous summary",
     )]);
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(painted.contains("previous summary"), "{painted}");
     assert!(painted.contains("config changed"), "{painted}");
@@ -481,7 +481,7 @@ fn subagent_view_existing_notice_picks_up_reload_reason() {
         SubagentNoticeStatus::Completed,
         "previous summary",
     )]);
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     assert!(
         !buffer_text(&v).contains("config changed"),
         "replace rebuilt the reason before the snapshot arrived\n{}",
@@ -489,7 +489,7 @@ fn subagent_view_existing_notice_picks_up_reload_reason() {
     );
     changed.reload_failure = Some("source_missing".into());
     v.set_subagents(std::slice::from_ref(&changed));
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(painted.contains("previous summary"), "{painted}");
     assert!(painted.contains("config source missing"), "{painted}");
@@ -497,7 +497,7 @@ fn subagent_view_existing_notice_picks_up_reload_reason() {
 
     changed.reload_failure = Some("api_key=sk-live-SECRET".into());
     v.set_subagents(std::slice::from_ref(&changed));
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(painted.contains("config reload failed"), "{painted}");
     assert!(painted.contains("previous summary"), "{painted}");
@@ -527,7 +527,7 @@ fn subagent_view_agents_list_scrolls_to_later_id() {
 
     v.set_subagents(&rows);
     v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     assert!(buffer_has(&v, "aa11"), "{}", buffer_text(&v));
     assert!(
         !buffer_has(&v, "cc33"),
@@ -539,7 +539,7 @@ fn subagent_view_agents_list_scrolls_to_later_id() {
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
     }
     assert_eq!(v.overlays.agents.as_ref().expect("agents").selected, target);
-    let _ = v.draw().expect("draw");
+    v.draw().expect("draw");
     assert!(buffer_has(&v, "cc33"), "{}", buffer_text(&v));
     let y = find_row(&v, "cc33").expect("later id row");
     let selected_bg = rgb(crate::tui::SLASH_SEL);

@@ -18,8 +18,9 @@ use protocol::ThinkingLevel;
 use super::{
     ExtensionOps, ExtensionSnapshot, FollowUpRoute, InjectTestPause, NoticeBoard,
     NoticePublishHold, ParentInputWatch, RewindRecheckHold, RewindState, RewindTestHold,
-    RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender, SessionHub,
-    ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, SubscribeError, TurnOutcome,
+    RouteCatalogOrigins, RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender,
+    SessionHub, ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, SubscribeError,
+    TurnOutcome,
 };
 use crate::subagents::ChildSessionConfig;
 
@@ -96,7 +97,7 @@ pub struct SessionHandle {
     rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
     live_route: Option<Arc<Mutex<RouteSnapshot>>>,
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
-    events: Option<SessionEventSender>,
+    events: Option<super::WeakSessionEventSender>,
     rewind: Option<Arc<RewindState>>,
     subagents_enabled: bool,
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
@@ -201,7 +202,7 @@ impl SessionHandle {
     }
 
     pub(crate) fn with_event_sender(mut self, events: SessionEventSender) -> Self {
-        self.events = Some(events);
+        self.events = Some(events.downgrade());
         self
     }
 
@@ -274,7 +275,7 @@ impl SessionHandle {
         self.cmd_tx.clone()
     }
 
-    pub(crate) fn event_sender(&self) -> Option<SessionEventSender> {
+    pub(crate) fn event_sender(&self) -> Option<super::WeakSessionEventSender> {
         self.events.clone()
     }
 
@@ -577,6 +578,23 @@ impl SessionHandle {
         self.send(SessionCommand::ReplaceRoutes {
             routes,
             default_thinking_level,
+            origins: None,
+            respond_to: tx,
+        });
+        let _ = rx.await;
+    }
+
+    pub async fn replace_routes_with_provider_origins(
+        &self,
+        routes: Vec<RouteSnapshot>,
+        default_thinking_level: ThinkingLevel,
+        origins: RouteCatalogOrigins,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::ReplaceRoutes {
+            routes,
+            default_thinking_level,
+            origins: Some(origins),
             respond_to: tx,
         });
         let _ = rx.await;

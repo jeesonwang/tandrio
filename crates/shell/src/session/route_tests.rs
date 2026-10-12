@@ -150,45 +150,6 @@ struct FailCompensatingWriter {
     armed: bool,
 }
 
-struct FailOnceAfterBeta {
-    armed: bool,
-    tripped: bool,
-}
-
-impl AsyncWrite for FailOnceAfterBeta {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        let text = std::str::from_utf8(buf).unwrap_or("");
-        if self.armed && !self.tripped && text.contains("\"model\":\"alpha-model\"") {
-            self.tripped = true;
-            return std::task::Poll::Ready(Err(std::io::Error::other(
-                "injected compensating failure",
-            )));
-        }
-        if text.contains("\"model\":\"beta-model\"") {
-            self.armed = true;
-        }
-        std::task::Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::task::Poll::Ready(Ok(()))
-    }
-}
-
 impl AsyncWrite for FailCompensatingWriter {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
@@ -411,16 +372,10 @@ async fn session_route_compensating_append_failure_skips_submit() {
 async fn session_route_blocked_same_route_realigns_sampling() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
-    let chat = ChatStateHandle::spawn_with_writer(
-        cwd.join("session.jsonl"),
-        FailOnceAfterBeta {
-            armed: false,
-            tripped: false,
-        },
-        "sys".into(),
-    )
-    .await
-    .unwrap();
+    let path = cwd.join("session.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
     let (sampler, probe) = scripted_handle(vec![completed("after-realign")]);
     let watch = sampler.clone();
     let handle = AgentHost::new_session_with_handles(
@@ -472,6 +427,8 @@ async fn session_route_blocked_same_route_realigns_sampling() {
         .set_route("alpha".into(), "alpha-model".into())
         .await
         .unwrap();
+    // Let beta persist, then fail the compensating alpha save before writing.
+    chat::persist_fault::fail_route_save_after(path, 1);
     probe.reject_endpoint_updates.store(true, Ordering::SeqCst);
     assert_eq!(
         handle.set_route("beta".into(), "beta-model".into()).await,
@@ -1067,16 +1024,10 @@ async fn session_route_failed_rewind_bind_does_not_publish_live() {
 async fn session_route_effort_align_clears_sampling_blocked() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
-    let chat = ChatStateHandle::spawn_with_writer(
-        cwd.join("session.jsonl"),
-        FailOnceAfterBeta {
-            armed: false,
-            tripped: false,
-        },
-        "sys".into(),
-    )
-    .await
-    .unwrap();
+    let path = cwd.join("session.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
     let (sampler, probe) = scripted_handle(vec![completed("after-effort")]);
     let handle = AgentHost::new_session_with_handles(
         cwd,
@@ -1130,6 +1081,8 @@ async fn session_route_effort_align_clears_sampling_blocked() {
         .set_route("alpha".into(), "alpha-model".into())
         .await
         .unwrap();
+    // Let beta persist, then fail the compensating alpha save before writing.
+    chat::persist_fault::fail_route_save_after(path, 1);
     probe.reject_endpoint_updates.store(true, Ordering::SeqCst);
     assert_eq!(
         handle.set_route("beta".into(), "beta-model".into()).await,

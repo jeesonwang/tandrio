@@ -154,6 +154,7 @@ fn accept_hold() -> (
     let sent = Arc::new(Notify::new());
     (
         SubagentAcceptSendHold {
+            after_sent: None,
             reached: Arc::clone(&reached),
             release: Arc::clone(&release),
             sent: Arc::clone(&sent),
@@ -429,9 +430,9 @@ async fn subagent_followup_cancel_before_accept() {
         .unwrap();
     assert_eq!(error, Err(SubagentError::Cancelled));
     release.notify_waiters();
-    assert_eq!(
-        false,
-        has_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default())
+    assert!(
+        has_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default()),
+        "a resident still taints this turn after the unaccepted follow-up"
     );
     assert!(!child_text(&fixture).contains("fresh-checkpoint"));
     fixture.release_turn.notify_waiters();
@@ -1388,6 +1389,7 @@ async fn subagent_notice_survives_compact() {
     );
     let captured = format!("{:?}", probe.captured_requests());
     assert_eq!(captured.matches("early-notice-body").count(), 1);
+    assert!(!captured.contains("tail-notice-body"));
     assert!(items.iter().any(|item| matches!(item, ConversationItem::SessionMeta(meta) if meta.title.as_deref() == Some("kept-title"))));
     assert!(items.iter().any(
         |item| matches!(item, ConversationItem::Route(route) if route.provider == "kept-provider")
@@ -1410,6 +1412,163 @@ async fn subagent_notice_survives_compact() {
         .unwrap();
     let next = format!("{:?}", probe.captured_requests());
     assert_eq!(next.matches("tail-notice-body").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_notice_enters_summary_when_working_tail_exceeds_budget() {
+    const MARKER: &str = "CHILD_RESULT_MUST_SURVIVE_COMPACT";
+    // The smaller window also forces fitted summarizer input; the notice must
+    // survive that fit even though the surrounding assistant history cannot.
+    for window in [256_000, 12_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let summary = format!("<summary>\n{MARKER}\n{}\n</summary>", "y".repeat(520));
+        let (handle, probe) = compact_session(
+            dir.path(),
+            "long-tail.jsonl",
+            vec![completed(&summary), completed("next-parent")],
+            window,
+        )
+        .await;
+        seed_compact_history(&handle).await;
+        append_notice(&handle, draft("agent-1", "over-budget-tail", MARKER))
+            .await
+            .unwrap();
+        // This final item alone uses 16,001 local tokens, exceeding the 16,000
+        // working-tail budget and evicting the earlier notice from the raw tail.
+        handle
+            .push_item(ConversationItem::assistant("x".repeat(64_001), Vec::new()))
+            .await
+            .unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: tx,
+        });
+        assert!(timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("compact")
+            .unwrap()
+            .unwrap());
+        let compact_requests = probe.captured_requests();
+        assert!(
+            format!("{:?}", compact_requests[0].items).contains(MARKER),
+            "a notice removed from the working tail must reach the summarizer"
+        );
+        let items = handle.items().await.unwrap();
+        assert!(!parent_notices(&items)
+            .iter()
+            .any(|notice| notice.message == MARKER));
+        assert!(items.iter().any(|item| matches!(
+            item,
+            ConversationItem::SystemReminder(reminder) if reminder.content.contains(MARKER)
+        )));
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "after-long-tail-compact".into(),
+            text: "continue".into(),
+            image_spans: Vec::new(),
+            route: shell::FollowUpRoute::Queue,
+            respond_to: tx,
+        });
+        timeout(Duration::from_secs(3), rx)
+            .await
+            .expect("next")
+            .unwrap();
+        let requests = probe.captured_requests();
+        assert!(format!("{:?}", requests.last().unwrap().items).contains(MARKER));
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_notice_enters_summary_when_final_fit_drops_it() {
+    const MARKER: &str = "CHILD_RESULT_MUST_SURVIVE_FINAL_FIT";
+    let dir = tempfile::tempdir().unwrap();
+    let first_summary = format!("<summary>\n{}\n</summary>", "y".repeat(3_500));
+    let second_summary = format!("<summary>\n{MARKER}\n{}\n</summary>", "y".repeat(520));
+    let (handle, probe) = compact_session(
+        dir.path(),
+        "fitted-tail.jsonl",
+        vec![completed(&first_summary), completed(&second_summary)],
+        17_000,
+    )
+    .await;
+    seed_compact_history(&handle).await;
+    append_notice(&handle, draft("agent-1", "final-fit-tail", MARKER))
+        .await
+        .unwrap();
+    // The notice and this assistant fit the 16,000-token working tail. The
+    // first summary and the request envelope then push that tail over the window.
+    handle
+        .push_item(ConversationItem::assistant("x".repeat(56_001), Vec::new()))
+        .await
+        .unwrap();
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    assert!(timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("compact")
+        .unwrap()
+        .unwrap());
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 2, "a lost notice requires a fresh summary");
+    assert!(!format!("{:?}", requests[0].items).contains(MARKER));
+    assert!(format!("{:?}", requests[1].items).contains(MARKER));
+    let items = handle.items().await.unwrap();
+    assert!(!parent_notices(&items)
+        .iter()
+        .any(|notice| notice.message == MARKER));
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(reminder) if reminder.content.contains(MARKER)
+    )));
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_notice_survives_compact_when_summary_input_cannot_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, probe) = compact_session(
+        dir.path(),
+        "notice-input-too-large.jsonl",
+        vec![ScriptedResponse::Events(vec![summary_event()])],
+        4_000,
+    )
+    .await;
+    seed_compact_history(&handle).await;
+    let body = "n".repeat(8 * 1024);
+    let receipt = append_notice(&handle, draft("agent-1", "large-summary-input", &body))
+        .await
+        .unwrap();
+    handle
+        .push_item(ConversationItem::assistant("x".repeat(64_001), Vec::new()))
+        .await
+        .unwrap();
+    let original = handle.items().await.unwrap();
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    let error = timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("compact")
+        .unwrap()
+        .expect_err("compaction must fail rather than omit an unsummarized notice");
+    assert!(
+        error.to_ascii_lowercase().contains("context window"),
+        "{error}"
+    );
+    let after = handle.items().await.unwrap();
+    assert_eq!(after, original);
+    assert!(parent_notices(&after)
+        .iter()
+        .any(|notice| notice.notice_seq == receipt.notice_seq && notice.message == body));
+    assert!(probe.captured_requests().is_empty());
+    handle.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2197,6 +2356,14 @@ async fn subagent_cancelled_reload_becomes_a_tombstone() {
             scripted_handle_with_limits(vec![ScriptedResponse::HangUntilCancel], 1_000_000, 8192);
         handle
     });
+    let after_accept = Arc::new(Notify::new());
+    let start_release = Arc::new(Notify::new());
+    let (mut hold, reached, release, _) = accept_hold();
+    hold.after_sent = Some(shell::session::SubagentTaintTestHold {
+        started: after_accept.clone(),
+        release: start_release.clone(),
+    });
+    *fixture.child_accept_send_hold.lock().unwrap() = Some(hold);
     let gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
     manager.set_spawn_test_gate(Some(gate.clone()));
     let cancel = CancellationToken::new();
@@ -2215,10 +2382,24 @@ async fn subagent_cancelled_reload_becomes_a_tombstone() {
                 .await
         })
     };
+    timeout(Duration::from_secs(3), reached.notified())
+        .await
+        .unwrap();
+    release.notify_waiters();
+    timeout(Duration::from_secs(3), after_accept.notified())
+        .await
+        .unwrap();
     timeout(Duration::from_secs(3), gate.entered.notified())
         .await
         .expect("accepted");
+    let accepted_snapshot = manager.lookup(&child.agent_id).unwrap();
+    let pending_at_accept = accepted_snapshot.status;
+    let path = accepted_snapshot.session_path.unwrap();
+    let durable_at_accept = std::fs::read_to_string(path)
+        .unwrap()
+        .contains("accepted-reload");
     cancel.cancel();
+    start_release.notify_waiters();
     let result = timeout(Duration::from_secs(3), waiter)
         .await
         .expect("reload finished")
@@ -2227,7 +2408,12 @@ async fn subagent_cancelled_reload_becomes_a_tombstone() {
     let snapshot = manager.lookup(&child.agent_id).expect("lookup");
     let path = snapshot.session_path.clone().expect("session path");
     let transcript = std::fs::read_to_string(path).expect("transcript");
-    assert!(transcript.contains("accepted-reload"));
+    assert_eq!(pending_at_accept, SubagentStatus::Pending);
+    assert!(
+        durable_at_accept,
+        "accept acknowledged before the input was durable"
+    );
+    assert_eq!(transcript.matches("accepted-reload").count(), 1);
     assert_eq!(snapshot.status, SubagentStatus::Cancelled);
     assert!(!snapshot.reloadable);
     assert!(!snapshot.resident);
@@ -2241,4 +2427,127 @@ async fn subagent_cancelled_reload_becomes_a_tombstone() {
     manager.set_spawn_test_gate(None);
     let _ = manager.shutdown().await;
     fixture.release_turn.notify_waiters();
+}
+
+struct SnapshotResolver(shell::ChildSessionConfig);
+#[async_trait::async_trait]
+impl shell::ChildConfigResolver for SnapshotResolver {
+    async fn resolve(
+        &self,
+        _saved: &shell::PersistedChildConfig,
+    ) -> Result<shell::ChildSessionConfig, shell::ReloadConfigError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_case_alias_cannot_create_a_second_actor() {
+    let mut fixture = ParentFixture::boot_with(1, vec![ScriptedResponse::HangUntilCancel]).await;
+    fixture.open_checkpoint().await;
+    let (tx, rx) = oneshot::channel();
+    fixture
+        .handle
+        .send(SessionCommand::SnapshotForSubagent { respond_to: tx });
+    fixture.resolver = Arc::new(SnapshotResolver(rx.await.unwrap().unwrap()));
+    let manager = fixture.manager();
+    let child = manager
+        .spawn("original".into(), &CancellationToken::new())
+        .await
+        .unwrap();
+    let alias = child.agent_id.to_ascii_uppercase();
+    assert_ne!(alias, child.agent_id);
+    let alias_path = fixture.store_dir.join(format!("{alias}.meta.json"));
+    if !alias_path.exists() {
+        // Exercise the same record/path identity mismatch on case-sensitive filesystems.
+        std::fs::copy(
+            fixture
+                .store_dir
+                .join(format!("{}.meta.json", child.agent_id)),
+            &alias_path,
+        )
+        .unwrap();
+    }
+    let result = manager
+        .send_message(
+            &alias,
+            "alias must not run".into(),
+            SubagentDelivery::Queue,
+            &CancellationToken::new(),
+        )
+        .await;
+    let actors = fixture.factory.create_count();
+    manager.shutdown().await.unwrap();
+    fixture.release_turn.notify_waiters();
+    assert_eq!(result, Err(SubagentError::NotFound));
+    assert_eq!(actors, 1, "case-changed ID created a second actor");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_rejected_reload_preserves_the_last_submission() {
+    let fixture = ParentFixture::boot().await;
+    fixture.open_checkpoint().await;
+    let manager = fixture.manager();
+    let child = manager
+        .spawn("first".into(), &CancellationToken::new())
+        .await
+        .unwrap();
+    wait_status(&manager, &child.agent_id, SubagentStatus::Completed).await;
+    manager.close_all().await.unwrap();
+    let original = manager.lookup(&child.agent_id).unwrap();
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let sent = Arc::new(Notify::new());
+    *fixture.child_accept_send_hold.lock().unwrap() = Some(SubagentAcceptSendHold {
+        after_sent: None,
+        reached: reached.clone(),
+        release: release.clone(),
+        sent: sent.clone(),
+    });
+    let window = SpawnTestGate::new(SpawnPause::CancelledAcceptAfterClose);
+    manager.set_spawn_test_gate(Some(window.clone()));
+    let cancel = CancellationToken::new();
+    let task = {
+        let manager = manager.clone();
+        let id = child.agent_id.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            manager
+                .send_message(
+                    &id,
+                    "never-accepted".into(),
+                    SubagentDelivery::Queue,
+                    &cancel,
+                )
+                .await
+        })
+    };
+    timeout(Duration::from_secs(3), reached.notified())
+        .await
+        .unwrap();
+    cancel.cancel();
+    timeout(Duration::from_secs(3), window.entered.notified())
+        .await
+        .unwrap();
+    release.notify_waiters();
+    timeout(Duration::from_secs(3), sent.notified())
+        .await
+        .unwrap();
+    window.release.notify_waiters();
+    let result = timeout(Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, Err(SubagentError::Cancelled));
+    let after = manager.lookup(&child.agent_id).unwrap();
+    let transcript = std::fs::read_to_string(after.session_path.clone().unwrap()).unwrap();
+    assert!(!transcript.contains("never-accepted"));
+    assert_eq!(after.status, SubagentStatus::Completed);
+    assert!(after.reloadable);
+    manager.set_spawn_test_gate(None);
+    manager.shutdown().await.unwrap();
+    fixture.release_turn.notify_waiters();
+    assert_eq!(
+        after.submission_id, original.submission_id,
+        "rejected input changed the id of the previous Completed segment"
+    );
 }

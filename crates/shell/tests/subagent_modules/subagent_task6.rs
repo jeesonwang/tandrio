@@ -1092,10 +1092,8 @@ async fn subagent_prompt_wait_notice_tool_pairing() {
                     );
                 }
             }
-            ConversationItem::SubagentNotice(notice) => {
-                if notice.message.contains(NOTICE_BODY) {
-                    saw_notice = true;
-                }
+            ConversationItem::SubagentNotice(notice) if notice.message.contains(NOTICE_BODY) => {
+                saw_notice = true;
             }
             _ => {}
         }
@@ -1436,6 +1434,8 @@ fn origins_for(path: &Path, route: &str, revision: &str, mcp_name: &str) -> Suba
     SubagentOrigins { providers, mcp }
 }
 
+// Keep the independently varied fixture snapshots explicit.
+#[allow(clippy::too_many_arguments)]
 fn root_wiring(
     _cwd: PathBuf,
     routes: Vec<RouteSnapshot>,

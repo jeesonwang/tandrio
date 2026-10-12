@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -11,15 +12,14 @@ use chat::rewind::{
 };
 use tools::{normalize_path, resolve_path, CaptureStatus, SnapshotObserver};
 
+type CancellationFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+type CancellationHook = Arc<dyn Fn() -> CancellationFuture + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct RewindAdmission {
     pub close: Arc<dyn Fn() + Send + Sync>,
     pub restore: Arc<dyn Fn() + Send + Sync>,
-    pub cancel_uncommitted: Arc<
-        dyn Fn() -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
-            + Send
-            + Sync,
-    >,
+    pub cancel_uncommitted: CancellationHook,
 }
 
 pub struct RewindState {

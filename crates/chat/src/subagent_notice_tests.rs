@@ -507,10 +507,9 @@ async fn subagent_notice_survives_commit_rules() {
     assert!(is_compactable(&snapshot.items));
     let assembled = assemble_compacted_history(&snapshot.items, "summary text").unwrap();
     assert!(
-        notices(&assembled)
+        !notices(&assembled)
             .iter()
             .any(|notice| notice.message == "early-notice")
-            == false
             || notices(&assembled)
                 .iter()
                 .all(|notice| notice.notice_seq != early.notice_seq)

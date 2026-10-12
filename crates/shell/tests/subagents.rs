@@ -1297,7 +1297,7 @@ async fn child_reload_config_preserves_source() {
     assert_eq!(rebuilt.auto_compact_threshold_percent, 42);
 
     let mut changed = config.reload_spec.clone();
-    changed.provider.revision = definition_fingerprint("edited definition").into();
+    changed.provider.revision = definition_fingerprint("edited definition");
     assert_eq!(
         resolver.resolve(&changed).await.unwrap_err(),
         ReloadConfigError::ConfigChanged
@@ -1682,7 +1682,7 @@ async fn prompt(handle: &SessionHandle, text: &str) -> TurnOutcome {
 
 fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
     let waker = std::task::Waker::noop();
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(waker);
     future.poll(&mut cx)
 }
 
@@ -2303,6 +2303,7 @@ async fn late_accept_after_cancel_keeps_taint_without_registration() {
     let release = Arc::new(Notify::new());
     let sent = Arc::new(Notify::new());
     *fixture.child_accept_send_hold.lock().expect("accept send") = Some(SubagentAcceptSendHold {
+        after_sent: None,
         reached: Arc::clone(&reached),
         release: Arc::clone(&release),
         sent: Arc::clone(&sent),
@@ -2474,22 +2475,24 @@ async fn capacity_admits_four_and_rolls_back() {
             .expect("spawn task")
             .expect("join");
     }
-    let finished = outcomes.lock().expect("outcomes");
-    let admitted = finished
-        .iter()
-        .filter(|item| matches!(item, Some(Ok(_))))
-        .count();
-    let rejected = finished
-        .iter()
-        .filter(|item| matches!(item, Some(Err(SubagentError::CapacityExceeded))))
-        .count();
-    let cancelled = finished
-        .iter()
-        .filter(|item| matches!(item, Some(Err(SubagentError::Cancelled))))
-        .count();
-    assert_eq!(admitted, 3);
-    assert_eq!(rejected, 4);
-    assert_eq!(cancelled, 1);
+    {
+        let finished = outcomes.lock().expect("outcomes");
+        let admitted = finished
+            .iter()
+            .filter(|item| matches!(item, Some(Ok(_))))
+            .count();
+        let rejected = finished
+            .iter()
+            .filter(|item| matches!(item, Some(Err(SubagentError::CapacityExceeded))))
+            .count();
+        let cancelled = finished
+            .iter()
+            .filter(|item| matches!(item, Some(Err(SubagentError::Cancelled))))
+            .count();
+        assert_eq!(admitted, 3);
+        assert_eq!(rejected, 4);
+        assert_eq!(cancelled, 1);
+    }
     assert!(manager.has_open_agents());
     let overflow = manager
         .spawn("fifth-resident".into(), &CancellationToken::new())
@@ -2512,18 +2515,21 @@ async fn admitted_child_is_owned_and_cannot_spawn() {
     assert!(spawned.reloadable);
     assert!(!spawned.submission_id.is_empty());
     assert!(spawned.agent_id.len() > 8);
-    let observed = fixture.observed.lock().expect("observed");
-    assert!(!observed.is_empty());
-    for child in observed.iter() {
-        assert!(!child.subagents_enabled);
-        for name in SUBAGENT_TOOLS {
-            assert!(
-                !child.tool_names.iter().any(|tool| tool == name),
-                "child bridge registered {name}"
-            );
+    let (child_parent, child_session_path) = {
+        let observed = fixture.observed.lock().expect("observed");
+        assert!(!observed.is_empty());
+        for child in observed.iter() {
+            assert!(!child.subagents_enabled);
+            for name in SUBAGENT_TOOLS {
+                assert!(
+                    !child.tool_names.iter().any(|tool| tool == name),
+                    "child bridge registered {name}"
+                );
+            }
         }
-    }
-    let child = &observed[0];
+        let child = &observed[0];
+        (child.parent.clone(), child.session_path.clone())
+    };
     let nested_factory = ChildSessionFactory::new(
         Arc::clone(&fixture.permission),
         fixture.lock.clone(),
@@ -2534,9 +2540,9 @@ async fn admitted_child_is_owned_and_cannot_spawn() {
         sampler
     });
     let nested = SubagentManager::new(
-        child.parent.clone(),
+        child_parent,
         nested_factory.clone(),
-        SubagentBoot::empty(SubagentStore::open(&child.session_path).unwrap()),
+        SubagentBoot::empty(SubagentStore::open(&child_session_path).unwrap()),
     );
     let denied = nested
         .spawn("child must not spawn".into(), &CancellationToken::new())
@@ -2546,7 +2552,6 @@ async fn admitted_child_is_owned_and_cannot_spawn() {
     assert!(!format!("{denied:?}").contains(SECRET));
     assert_eq!(nested_factory.create_count(), 0);
     assert!(!nested.has_open_agents());
-    drop(observed);
 
     let listed = manager.list().await.expect("list");
     assert_eq!(listed.agents.len(), 1);
@@ -2841,7 +2846,7 @@ async fn cancel_uncommitted_phase(
     if drop_future {
         let manager = manager.clone();
         let token = token.clone();
-        let mut fut = std::pin::pin!(manager.spawn(format!("drop-{phase:?}"), &token));
+        let mut fut = Box::pin(manager.spawn(format!("drop-{phase:?}"), &token));
         tokio::select! {
             result = &mut fut => panic!("spawn finished before the gate: {result:?}"),
             _ = pause.entered.notified() => {}

@@ -22,17 +22,18 @@ use super::route_bind::{
     thinking_for_snapshot, RouteBind, RouteMemoryState,
 };
 use super::steer::await_inject_pause;
-use super::turn::{spawn_turn_supervisor, TurnFinished};
+use super::turn::{spawn_turn_supervisor, TurnFinished, TurnStart};
 use super::{
-    ExtensionOperationKind, ExtensionServerStatus, QueuedKind, QueuedPromptView, RewindReport,
-    RouteSnapshot, RunningTurn, SessionCommand, SessionEvent, SessionHub, SessionOperation,
-    SessionStopHook, ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx,
-    TurnOutcome, TurnRequest,
+    ExtensionOperationKind, ExtensionServerStatus, LiveRouteConfig, QueuedKind, QueuedPromptView,
+    RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot,
+    RunningTurn, SessionCommand, SessionEvent, SessionHub, SessionOperation, SessionStopHook,
+    ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx, TurnOutcome,
+    TurnRequest,
 };
 use crate::subagents::{
     definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef, CredentialRef,
     PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
-    SubagentOrigins,
+    ProviderOrigin, SubagentOrigins,
 };
 
 const EXTENSION_BUSY: &str = "busy";
@@ -106,6 +107,9 @@ pub(crate) struct SessionActor {
     mcp_servers: BTreeMap<String, McpServerConfig>,
     reload_seed: Option<PersistedChildConfig>,
     origins: SubagentOrigins,
+    catalog_provider_origins: BTreeMap<String, ProviderOrigin>,
+    startup_provider_origin: Option<ProviderOrigin>,
+    live_config: Option<LiveRouteConfig>,
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
@@ -115,6 +119,7 @@ pub(crate) struct SessionActor {
 }
 
 impl SessionActor {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         agent: Agent,
         turn_ctx: TurnCtx,
@@ -130,6 +135,11 @@ impl SessionActor {
         accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
         hub: SessionHub,
     ) -> Self {
+        let catalog_provider_origins = origins.providers.clone();
+        let startup_provider_origin = turn_ctx
+            .startup_route
+            .as_ref()
+            .and_then(|route| origins.providers.get(&route.route_name).cloned());
         let mut actor = Self {
             agent,
             turn_ctx,
@@ -153,6 +163,9 @@ impl SessionActor {
             mcp_servers,
             reload_seed,
             origins,
+            catalog_provider_origins,
+            startup_provider_origin,
+            live_config: None,
             shutdown_test_hold,
             subagent_taint_hold,
             accept_send_hold,
@@ -637,6 +650,23 @@ impl SessionActor {
         request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) -> bool {
+        self.start_turn_input(
+            prompt_id,
+            TurnStart {
+                request,
+                persisted_prompt_index: None,
+            },
+            respond_to,
+        )
+    }
+
+    fn start_turn_input(
+        &mut self,
+        prompt_id: String,
+        start_input: TurnStart,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    ) -> bool {
+        let request = &start_input.request;
         if self.turn_ctx.sampling_blocked {
             let _ = respond_to.send(TurnOutcome::Error {
                 message: "model switch failed".into(),
@@ -644,13 +674,13 @@ impl SessionActor {
             self.fail_blocked_queue();
             return false;
         }
-        if !turn_request_spans_ok(&request) {
+        if !turn_request_spans_ok(request) {
             let _ = respond_to.send(TurnOutcome::Error {
                 message: "image attachment state invalid".into(),
             });
             return false;
         }
-        let (text, skill_name) = match &request {
+        let (text, skill_name) = match request {
             TurnRequest::Prompt { text, .. } => (text.clone(), None),
             TurnRequest::Skill {
                 name,
@@ -684,7 +714,7 @@ impl SessionActor {
         let (supervisor_join, worker_abort) = spawn_turn_supervisor(
             prompt_id.clone(),
             key.clone(),
-            request,
+            start_input,
             cancel.clone(),
             self.finished_tx.clone(),
             self.turn_ctx.clone(),
@@ -1288,6 +1318,10 @@ impl SessionActor {
         before_announce: Option<Box<dyn FnOnce() + Send + Sync>>,
         respond_to: oneshot::Sender<Result<protocol::SubagentNoticeReceipt, String>>,
     ) {
+        if self.hub.take_injected_notice_failure() {
+            let _ = respond_to.send(Err("injected notice failure".into()));
+            return;
+        }
         let agent_id = notice.agent_id.clone();
         match self.turn_ctx.chat.append_subagent_notice(notice).await {
             Ok(receipt) => {
@@ -1334,19 +1368,19 @@ impl SessionActor {
         &self,
         accept: oneshot::Sender<Result<String, String>>,
         accepted_id: String,
+        hold: Option<SubagentAcceptSendHold>,
     ) -> bool {
-        let hold = self
-            .accept_send_hold
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
         let sent = if let Some(hold) = hold {
-            let released = hold.release.notified();
-            tokio::pin!(released);
-            hold.reached.notify_one();
-            released.await;
             let sent = accept.send(Ok(accepted_id)).is_ok();
             hold.sent.notify_one();
+            if sent {
+                if let Some(after) = hold.after_sent {
+                    let release = after.release.notified();
+                    tokio::pin!(release);
+                    after.started.notify_one();
+                    release.await;
+                }
+            }
             sent
         } else {
             accept.send(Ok(accepted_id)).is_ok()
@@ -1360,8 +1394,7 @@ impl SessionActor {
     async fn admit_subagent_prompt(
         &mut self,
         prompt_id: String,
-        text: String,
-        image_spans: Vec<ImageSpan>,
+        request: TurnRequest,
         route: FollowUpRoute,
         accept: oneshot::Sender<Result<String, String>>,
         respond_to: oneshot::Sender<TurnOutcome>,
@@ -1383,7 +1416,6 @@ impl SessionActor {
             });
             return;
         }
-        let request = TurnRequest::Prompt { text, image_spans };
         if !turn_request_spans_ok(&request) {
             let _ = accept.send(Err("image attachment state invalid".into()));
             let _ = respond_to.send(TurnOutcome::Error {
@@ -1405,20 +1437,100 @@ impl SessionActor {
         } else {
             prompt_id.clone()
         };
+        let hold = self
+            .accept_send_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hold) = &hold {
+            let release = hold.release.notified();
+            tokio::pin!(release);
+            hold.reached.notify_one();
+            release.await;
+        }
+        if accept.is_closed() {
+            if let Some(hold) = &hold {
+                hold.sent.notify_one();
+            }
+            Self::finish_cancelled_subagent_submit(accept, respond_to);
+            return;
+        }
+        // Only idle input can be appended without changing queue/steer ordering.
+        // New and reloaded children enter through this path before MCP preparation.
+        let registered = if self.running.is_none() && start_if_idle {
+            let registration = async {
+                let previous_items = self.turn_ctx.chat.items().await?;
+                let previous_ledger = self.turn_ctx.chat.usage_snapshot().await?;
+                let index = self.turn_ctx.chat.reserve_prompt_index().await?;
+                let TurnRequest::Prompt { text, image_spans } = &request else {
+                    unreachable!()
+                };
+                self.turn_ctx
+                    .chat
+                    .push_item(protocol::ConversationItem::User(protocol::UserItem {
+                        content: text.clone(),
+                        images: super::commands::image_refs_in_span_order(image_spans),
+                        prompt_index: Some(index),
+                        skill_invocation: None,
+                        created_at: None,
+                        interjection: false,
+                    }))
+                    .await?;
+                Ok::<_, chat::ChatError>((index, previous_items, previous_ledger))
+            }
+            .await;
+            match registration {
+                Ok(registered) => Some(registered),
+                Err(error) => {
+                    let message = error.to_string();
+                    let _ = accept.send(Err(message.clone()));
+                    let _ = respond_to.send(TurnOutcome::Error { message });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if !self
+            .deliver_subagent_accept(accept, accepted_id.clone(), hold)
+            .await
+        {
+            let outcome = if let Some((index, items, ledger)) = registered {
+                match self
+                    .turn_ctx
+                    .chat
+                    .discard_unaccepted_prompt(index, items, ledger)
+                    .await
+                {
+                    Ok(()) => TurnOutcome::Cancelled,
+                    Err(error) => TurnOutcome::Error {
+                        message: error.to_string(),
+                    },
+                }
+            } else {
+                TurnOutcome::Cancelled
+            };
+            let _ = respond_to.send(outcome);
+            return;
+        }
         *self
             .hub
             .last_accepted
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(accepted_id.clone());
-        if !self.deliver_subagent_accept(accept, accepted_id).await {
-            let _ = respond_to.send(TurnOutcome::Cancelled);
-            return;
-        }
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(accepted_id);
         if self.running.is_some() || !start_if_idle {
             let _ = self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
             return;
         }
-        if self.start_turn(prompt_id, request, respond_to) {
+        let persisted_prompt_index = registered.map(|(index, _, _)| index);
+        if self.start_turn_input(
+            prompt_id,
+            TurnStart {
+                request,
+                persisted_prompt_index,
+            },
+            respond_to,
+        ) {
             self.publish_queue_state();
         }
     }
@@ -1427,16 +1539,8 @@ impl SessionActor {
         if self.turn_ctx.sampling_blocked {
             return Err("route is not sampleable".into());
         }
-        let endpoint = in_effect_endpoint(&self.turn_ctx.sampler, self.turn_ctx.accepts_images);
         let thinking = self.stored_thinking();
-        let route = RouteSnapshot {
-            route_name: self.turn_ctx.route_name.clone(),
-            model_id: endpoint.model.clone(),
-            endpoint,
-            reasoning: self.turn_ctx.reasoning,
-            startup_thinking: thinking,
-            thinking_map: self.turn_ctx.thinking_map.clone(),
-        };
+        let route = self.effective_route();
         let definition = self.agent.definition.clone();
         let policy = self.turn_ctx.policy.clone();
         let skills = self.turn_ctx.extensions.skills_config();
@@ -1521,6 +1625,77 @@ impl SessionActor {
                 spec.mcp.insert(name.clone(), mcp_ref.clone());
             }
         }
+    }
+
+    fn effective_route(&self) -> RouteSnapshot {
+        let endpoint = in_effect_endpoint(&self.turn_ctx.sampler, self.turn_ctx.accepts_images);
+        RouteSnapshot {
+            route_name: self.turn_ctx.route_name.clone(),
+            model_id: endpoint.model.clone(),
+            endpoint,
+            reasoning: self.turn_ctx.reasoning,
+            startup_thinking: self.stored_thinking(),
+            thinking_map: self.turn_ctx.thinking_map.clone(),
+        }
+    }
+
+    fn publish_live_config(&self) {
+        if self.turn_ctx.sampling_blocked {
+            return;
+        }
+        if let Some(slot) = &self.live_config {
+            *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(RouteConfigSnapshot {
+                    route: self.effective_route(),
+                    origins: self.origins.clone(),
+                });
+        }
+    }
+
+    fn bind_provider_origin(&mut self, origin: Option<ProviderOrigin>) {
+        let route_name = self.turn_ctx.route_name.clone();
+        match origin {
+            Some(origin) => {
+                self.origins.providers.insert(route_name, origin);
+            }
+            None => {
+                self.origins.providers.remove(&route_name);
+            }
+        }
+        self.publish_live_config();
+    }
+
+    fn bind_catalog_provider_origin(&mut self) {
+        self.bind_provider_origin(
+            self.catalog_provider_origins
+                .get(&self.turn_ctx.route_name)
+                .cloned(),
+        );
+    }
+
+    fn replace_route_catalog(
+        &mut self,
+        routes: Vec<RouteSnapshot>,
+        default_thinking_level: protocol::ThinkingLevel,
+        origins: Option<RouteCatalogOrigins>,
+    ) {
+        self.turn_ctx.routes = routes;
+        self.turn_ctx.default_thinking_level = default_thinking_level;
+        if let Some(origins) = origins {
+            self.catalog_provider_origins = origins.providers;
+            self.startup_provider_origin = origins.startup;
+            self.live_config = Some(origins.live);
+            match origins.bind_active {
+                Some(RouteOriginBinding::Catalog) => self.bind_catalog_provider_origin(),
+                Some(RouteOriginBinding::Startup) => {
+                    self.bind_provider_origin(self.startup_provider_origin.clone())
+                }
+                None => {}
+            }
+        }
+        // Opening a refreshed picker does not apply its endpoint. Keep the
+        // published active source paired with the sampler until a successful bind.
+        self.publish_live_config();
     }
 
     fn discard_unprocessed(&mut self) {
@@ -1929,6 +2104,7 @@ impl SessionActor {
             && self.turn_ctx.provider_scope.model == model_id;
         if same && !self.turn_ctx.sampling_blocked {
             if self.turn_ctx.sampler.current_endpoint() == snapshot.endpoint {
+                self.bind_catalog_provider_origin();
                 let _ = respond_to.send(Ok(()));
                 return;
             }
@@ -1966,6 +2142,7 @@ impl SessionActor {
             self.turn_ctx.reasoning = snapshot.reasoning;
             self.turn_ctx.accepts_images = snapshot.endpoint.accepts_images;
             self.turn_ctx.provider_scope = scope;
+            self.bind_catalog_provider_origin();
             self.turn_ctx.compact.clear_sticky();
             self.note_runtime_windows();
             let _ = respond_to.send(Ok(()));
@@ -2022,6 +2199,7 @@ impl SessionActor {
         self.turn_ctx.route_name = snapshot.route_name;
         self.turn_ctx.provider_scope = scope;
         self.turn_ctx.sampling_blocked = false;
+        self.bind_catalog_provider_origin();
         self.turn_ctx.compact.clear_sticky();
         self.note_runtime_windows();
         let _ = respond_to.send(Ok(()));
@@ -2050,6 +2228,7 @@ impl SessionActor {
             }
         };
         if changed {
+            self.publish_live_config();
             let _ = self.turn_ctx.events.send(SessionEvent::ModelWindows {
                 context_window,
                 max_completion_tokens,
@@ -2243,7 +2422,7 @@ impl SessionActor {
         )
     }
 
-    fn apply_route_bind(&mut self, bind: RouteBind) {
+    fn apply_route_bind(&mut self, bind: RouteBind, origin: Option<ProviderOrigin>) {
         self.turn_ctx.route_name = bind.state.route_name;
         self.turn_ctx.provider_scope = bind.state.provider_scope;
         self.turn_ctx.accepts_images = bind.state.accepts_images;
@@ -2252,6 +2431,7 @@ impl SessionActor {
         self.store_thinking(bind.state.thinking);
         self.turn_ctx.sampling_blocked = bind.sampling_blocked;
         if !bind.sampling_blocked {
+            self.bind_provider_origin(origin);
             self.publish_bound_live();
         }
         for text in bind.notices {
@@ -2280,18 +2460,33 @@ impl SessionActor {
             in_effect_endpoint(&self.turn_ctx.sampler, state.accepts_images),
             &self.turn_ctx.sampler.model(),
         );
+        self.publish_live_config();
     }
 
     async fn poll_rewind(&mut self, target: Option<u64>) -> (bool, RewindReport) {
         let ctx = self.turn_ctx.clone();
         let current = self.current_route_memory();
+        let provider_origins = self.catalog_provider_origins.clone();
+        let startup_origin = self.startup_provider_origin.clone();
         let work = async move {
             await_rewind_test_hold(&ctx).await;
             let report = run_rewind(&ctx, target).await;
+            let mut origin = None;
             let bind = if report.message == "rewound" {
                 let recorded = match ctx.chat.items().await {
                     Ok(items) => last_route(&items),
                     Err(_) => None,
+                };
+                origin = match recorded.as_ref() {
+                    Some(recorded)
+                        if ctx.routes.iter().any(|route| {
+                            route.route_name == recorded.provider
+                                && route.model_id == recorded.model
+                        }) =>
+                    {
+                        provider_origins.get(&recorded.provider).cloned()
+                    }
+                    _ => startup_origin,
                 };
                 Some(bind_recorded_route(
                     &ctx.sampler,
@@ -2304,7 +2499,7 @@ impl SessionActor {
             } else {
                 None
             };
-            (report, bind)
+            (report, bind, origin)
         };
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();
@@ -2314,7 +2509,7 @@ impl SessionActor {
         let mut pending_efforts = Vec::new();
         let mut buffered_notices = Vec::new();
 
-        let (report, bind) = loop {
+        let (report, bind, origin) = loop {
             tokio::select! {
                 finished = &mut work => break finished,
                 cmd = self.mailbox.recv(), if !shutting_down => match cmd {
@@ -2358,8 +2553,7 @@ impl SessionActor {
                     }) => {
                         self.admit_subagent_prompt(
                             prompt_id,
-                            text,
-                            image_spans,
+                            TurnRequest::Prompt { text, image_spans },
                             route,
                             accept,
                             respond_to,
@@ -2489,10 +2683,10 @@ impl SessionActor {
                     Some(SessionCommand::ReplaceRoutes {
                         routes,
                         default_thinking_level,
+                        origins,
                         respond_to,
                     }) => {
-                        self.turn_ctx.routes = routes;
-                        self.turn_ctx.default_thinking_level = default_thinking_level;
+                        self.replace_route_catalog(routes, default_thinking_level, origins);
                         let _ = respond_to.send(());
                     }
                     Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
@@ -2528,7 +2722,7 @@ impl SessionActor {
             }
         };
         if let Some(bind) = bind {
-            self.apply_route_bind(bind);
+            self.apply_route_bind(bind, origin);
         }
         for (level, respond_to) in pending_efforts {
             self.apply_set_effort(level, respond_to).await;
@@ -2624,8 +2818,7 @@ impl SessionActor {
                     }) => {
                         self.admit_subagent_prompt(
                             prompt_id,
-                            text,
-                            image_spans,
+                            TurnRequest::Prompt { text, image_spans },
                             route,
                             accept,
                             respond_to,
@@ -2757,10 +2950,10 @@ impl SessionActor {
                     Some(SessionCommand::ReplaceRoutes {
                         routes,
                         default_thinking_level,
+                        origins,
                         respond_to,
                     }) => {
-                        self.turn_ctx.routes = routes;
-                        self.turn_ctx.default_thinking_level = default_thinking_level;
+                        self.replace_route_catalog(routes, default_thinking_level, origins);
                         let _ = respond_to.send(());
                     }
                     Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
@@ -3095,10 +3288,10 @@ impl SessionActor {
                 Some(SessionCommand::ReplaceRoutes {
                     routes,
                     default_thinking_level,
+                    origins,
                     respond_to,
                 }) => {
-                    self.turn_ctx.routes = routes;
-                    self.turn_ctx.default_thinking_level = default_thinking_level;
+                    self.replace_route_catalog(routes, default_thinking_level, origins);
                     let _ = respond_to.send(());
                 }
                 Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
@@ -3165,8 +3358,7 @@ impl SessionActor {
                 }) => {
                     self.admit_subagent_prompt(
                         prompt_id,
-                        text,
-                        image_spans,
+                        TurnRequest::Prompt { text, image_spans },
                         route,
                         accept,
                         respond_to,

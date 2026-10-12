@@ -1,13 +1,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::AsyncWrite;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
@@ -943,59 +940,6 @@ async fn spawn_session_with_chat(
     let cwd = dir.path().to_path_buf();
     std::fs::write(cwd.join("README"), "readme body\n").unwrap();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
-        .await
-        .unwrap();
-    let (sampler, probe) = scripted_handle(scripts);
-    let handle = AgentHost::new_session_with_handles(
-        cwd,
-        AgentDefinition::builtin(),
-        sampler,
-        chat.clone(),
-        Arc::new(AtomicPermission::deny_by_default()),
-        test_wiring(),
-    );
-    std::mem::forget(dir);
-    (handle, probe, chat)
-}
-
-struct FailAfterNWriter {
-    remaining_ok: usize,
-}
-
-impl AsyncWrite for FailAfterNWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        if self.remaining_ok == 0 {
-            return Poll::Ready(Err(std::io::Error::other("injected write failure")));
-        }
-        self.remaining_ok -= 1;
-        Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        if self.remaining_ok == 0 {
-            return Poll::Ready(Err(std::io::Error::other("injected flush failure")));
-        }
-        self.remaining_ok -= 1;
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
-async fn spawn_session_with_injected_writer(
-    scripts: Vec<ScriptedResponse>,
-    writer: FailAfterNWriter,
-) -> (SessionHandle, ScriptedProbe, ChatStateHandle) {
-    let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path().to_path_buf();
-    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
-    let chat = ChatStateHandle::spawn_with_writer(cwd.join("session.jsonl"), writer, "sys".into())
         .await
         .unwrap();
     let (sampler, probe) = scripted_handle(scripts);
@@ -5759,10 +5703,11 @@ async fn queue_steer_ignored_when_idle() {
 }
 
 #[tokio::test]
-async fn late_steer_after_final_lease_downgrades_at_finish() {
+async fn late_steer_after_final_lease_queues_in_fifo_order() {
     let started_a = Arc::new(Notify::new());
     let release_a = Arc::new(Notify::new());
     let started_b = Arc::new(Notify::new());
+    let release_b = Arc::new(Notify::new());
     let after_empty = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
     let (h, probe, _) = spawn_session(vec![
@@ -5773,9 +5718,10 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
         },
         ScriptedResponse::Gated {
             started: started_b.clone(),
-            release: Arc::new(Notify::new()),
+            release: release_b.clone(),
             events: vec![completed_event("from-b")],
         },
+        completed_text("from-s"),
     ])
     .await;
     let mut ev = h.subscribe().unwrap();
@@ -5804,7 +5750,7 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
         .await
         .expect("Completed empty lease should pause");
 
-    let mut s_rx = send_prompt(
+    let s_rx = send_prompt(
         &h,
         "S",
         "late-steer",
@@ -5815,9 +5761,9 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
     wait_queue_snapshot(&mut ev, |running, queued| {
         running.as_ref() == Some(&a_key)
             && queued.len() == 2
-            && queued[0].prompt_id == "S"
-            && queued[0].inject
-            && queued[1].prompt_id == "B"
+            && queued[0].prompt_id == "B"
+            && !queued[0].inject
+            && queued[1].prompt_id == "S"
             && !queued[1].inject
     })
     .await;
@@ -5836,21 +5782,40 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
     );
     timeout(Duration::from_secs(2), started_b.notified())
         .await
-        .expect("downgraded S should start as the next ordinary turn");
+        .expect("B should retain its FIFO position");
     let (_, queued) = wait_queue_snapshot(&mut ev, |running, queued| {
-        running.as_ref().is_some_and(|key| key.prompt_id == "S")
+        running.as_ref().is_some_and(|key| key.prompt_id == "B")
             && queued.len() == 1
-            && queued[0].prompt_id == "B"
+            && queued[0].prompt_id == "S"
             && !queued[0].inject
             && !queued[0].leased
     })
     .await;
-    assert_eq!(queued[0].prompt_id, "B");
+    assert_eq!(queued[0].prompt_id, "S");
     assert!(!queued[0].inject);
-    assert!(matches!(
-        s_rx.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
+    let requests = probe.captured_requests();
+    assert!(requests
+        .iter()
+        .all(|request| !request_has_text(request, "late-steer")));
+    release_b.notify_one();
+    assert_eq!(
+        timeout(Duration::from_secs(5), b_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "from-b".into()
+        }
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), s_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Completed {
+            final_text: "from-s".into()
+        }
+    );
     let requests = probe.captured_requests();
     assert!(
         requests.iter().all(|request| {
@@ -5876,13 +5841,7 @@ async fn late_steer_after_final_lease_downgrades_at_finish() {
             })),
         "downgraded S must sample as its own turn: {requests:?}"
     );
-    assert!(
-        requests
-            .iter()
-            .all(|request| !request_has_text(request, "next")),
-        "B must stay queued behind the downgraded steer: {requests:?}"
-    );
-    drop(b_rx);
+
     h.send(SessionCommand::Shutdown);
 }
 
@@ -6091,20 +6050,17 @@ async fn terminal_error_provider_state_preserves_targeted_steer_as_waiting() {
 async fn terminal_error_tool_stop_preserves_targeted_steer_as_waiting() {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let (h, _, _) = spawn_session_with_injected_writer(
-        vec![ScriptedResponse::Gated {
-            started: started.clone(),
-            release: release.clone(),
-            events: vec![SamplingEvent::Completed {
-                request_id: String::new(),
-                response: ConversationResponse::assistant(
-                    "",
-                    vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
-                ),
-            }],
+    let (h, _, cwd) = spawn_session(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![tool_call("c1", "read_file", r#"{"target_file":"README"}"#)],
+            ),
         }],
-        FailAfterNWriter { remaining_ok: 6 },
-    )
+    }])
     .await;
     let mut ev = h.subscribe().unwrap();
     let a_rx = send_prompt(&h, "A", "boom", FollowUpRoute::Queue);
@@ -6129,6 +6085,8 @@ async fn terminal_error_tool_stop_preserves_targeted_steer_as_waiting() {
             && !queued[1].inject
     })
     .await;
+    // Atomic model output must succeed; only the following tool result append fails.
+    chat::persist_fault::fail_short_append_for(cwd.join("session.jsonl"));
     release.notify_one();
     let a_outcome = timeout(Duration::from_secs(5), a_rx)
         .await
