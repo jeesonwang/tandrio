@@ -1220,15 +1220,6 @@ async fn segment_display_tracks_the_accepted_task() {
     fixture.stop().await;
 }
 
-fn transcript_scratch() -> tempfile::TempDir {
-    if let Some(target) = std::env::var_os("CARGO_TARGET_DIR") {
-        if let Ok(dir) = tempfile::TempDir::new_in(target) {
-            return dir;
-        }
-    }
-    tempfile::TempDir::new_in(std::env::current_dir().expect("cwd")).expect("scratch")
-}
-
 fn set_session_path(fixture: &Fixture, id: &str, path: &std::path::Path) {
     let mut state = fixture.manager.shared.state.lock().unwrap();
     let record = state.records.get_mut(id).expect("record");
@@ -1311,12 +1302,16 @@ async fn child_transcript_is_mirrored_without_parent_text() {
         Err(SubagentError::NotFound)
     ));
 
-    let scratch = transcript_scratch();
+    let store = fixture.manager.shared.store.directory().to_path_buf();
+    assert!(
+        store.starts_with(fixture._dir.path()),
+        "replay must use the temp store, not a symlink-free scratch dir"
+    );
     let replayed = "replayed child line";
     let item = protocol::ConversationItem::user(replayed);
     let line = serde_json::to_string(&item).expect("item");
     let body = format!("{{\"schema_version\":2}}\n{line}\n");
-    let real = scratch.path().join("child.jsonl");
+    let real = store.join("child.jsonl");
     std::fs::write(&real, &body).expect("jsonl");
     set_session_path(&fixture, "aa", &real);
     let loaded = fixture.manager.read_transcript("aa").expect("replay");
@@ -1326,7 +1321,27 @@ async fn child_transcript_is_mirrored_without_parent_text() {
         other => panic!("expected user item, got {other:?}"),
     }
 
-    let linked_file = scratch.path().join("linked.jsonl");
+    let escaped = store.join("nested").join("..").join("child.jsonl");
+    set_session_path(&fixture, "aa", &escaped);
+    assert!(
+        fixture.manager.read_transcript("aa").is_err(),
+        "a .. component must not be followed"
+    );
+    let outside = fixture._dir.path().join("outside.jsonl");
+    std::fs::write(&outside, &body).expect("outside");
+    set_session_path(&fixture, "aa", &outside);
+    let err = fixture
+        .manager
+        .read_transcript("aa")
+        .expect_err("path outside the store");
+    let shown = format!("{err} {err:?}");
+    assert!(!shown.contains(replayed), "{shown}");
+    assert_eq!(
+        std::fs::read(&outside).expect("outside target"),
+        body.as_bytes()
+    );
+
+    let linked_file = store.join("linked.jsonl");
     std::os::unix::fs::symlink(&real, &linked_file).expect("symlink");
     set_session_path(&fixture, "aa", &linked_file);
     let err = fixture
@@ -1338,11 +1353,11 @@ async fn child_transcript_is_mirrored_without_parent_text() {
     assert!(!shown.contains("linked.jsonl"), "{shown}");
     assert_eq!(std::fs::read(&real).expect("target"), body.as_bytes());
 
-    let real_dir = scratch.path().join("real-dir");
+    let real_dir = store.join("real-dir");
     std::fs::create_dir(&real_dir).expect("dir");
     let nested = real_dir.join("nested.jsonl");
     std::fs::write(&nested, &body).expect("nested");
-    let linked_dir = scratch.path().join("linked-dir");
+    let linked_dir = store.join("linked-dir");
     std::os::unix::fs::symlink(&real_dir, &linked_dir).expect("dir symlink");
     set_session_path(&fixture, "aa", &linked_dir.join("nested.jsonl"));
     let err = fixture
@@ -1356,7 +1371,7 @@ async fn child_transcript_is_mirrored_without_parent_text() {
         body.as_bytes()
     );
 
-    let damaged = scratch.path().join("damaged.jsonl");
+    let damaged = store.join("damaged.jsonl");
     let payload = "SECRET_TRANSCRIPT_BYTES";
     std::fs::write(&damaged, format!("{{{payload}}}\n")).expect("damaged");
     set_session_path(&fixture, "aa", &damaged);

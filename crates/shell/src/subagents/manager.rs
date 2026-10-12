@@ -661,7 +661,7 @@ impl SubagentManager {
         let Some(path) = path else {
             return Err(transcript_unavailable());
         };
-        read_transcript_file(Path::new(&path))
+        read_transcript_file(self.shared.store.directory(), Path::new(&path))
     }
 
     pub fn lookup(&self, id: &str) -> Result<SubagentSnapshot, SubagentError> {
@@ -3117,12 +3117,9 @@ fn transcript_unavailable() -> SubagentError {
 const TRANSCRIPT_SCHEMA_VERSION: u32 = 3;
 const TRANSCRIPT_LINE_MAX: usize = 16 * 1024 * 1024;
 
-fn read_transcript_file(path: &Path) -> Result<Vec<ConversationItem>, SubagentError> {
-    if path.as_os_str().is_empty() {
-        return Err(transcript_unavailable());
-    }
-    reject_symlink_components(path)?;
-    let file = std::fs::File::open(path).map_err(|_| transcript_unavailable())?;
+fn read_transcript_file(store: &Path, path: &Path) -> Result<Vec<ConversationItem>, SubagentError> {
+    let checked = checked_transcript_path(store, path)?;
+    let file = std::fs::File::open(&checked).map_err(|_| transcript_unavailable())?;
     let mut reader = std::io::BufReader::new(file);
     let mut buf = Vec::new();
     let mut items = Vec::new();
@@ -3183,29 +3180,68 @@ fn schema_header_version(trimmed: &str) -> Option<u32> {
     u32::try_from(version).ok()
 }
 
-/// Every component, including the leaf. `symlink_metadata` on the full path
-/// would follow an intermediate link, so stop at the first symlink and do not open it.
-fn reject_symlink_components(path: &Path) -> Result<(), SubagentError> {
-    let mut acc = PathBuf::new();
-    let mut saw = false;
-    for component in path.components() {
-        saw = true;
-        match component {
-            std::path::Component::Prefix(prefix) => acc.push(prefix.as_os_str()),
-            std::path::Component::RootDir => acc.push(component.as_os_str()),
-            std::path::Component::CurDir => acc.push("."),
-            std::path::Component::ParentDir => acc.push(".."),
-            std::path::Component::Normal(part) => acc.push(part),
-        }
+/// The store directory and every component of `path` below it. Ancestors above
+/// the store are not walked. A symlink is not opened.
+fn checked_transcript_path(store: &Path, path: &Path) -> Result<PathBuf, SubagentError> {
+    let store_meta = std::fs::symlink_metadata(store).map_err(|_| transcript_unavailable())?;
+    if store_meta.file_type().is_symlink() || !store_meta.is_dir() {
+        return Err(transcript_unavailable());
+    }
+    let below = components_inside_store(store, path)?;
+    let mut acc = store.to_path_buf();
+    for (index, part) in below.iter().enumerate() {
+        acc.push(part);
         let meta = std::fs::symlink_metadata(&acc).map_err(|_| transcript_unavailable())?;
         if meta.file_type().is_symlink() {
             return Err(transcript_unavailable());
         }
+        let last = index + 1 == below.len();
+        if last && !meta.is_file() {
+            return Err(transcript_unavailable());
+        }
+        if !last && !meta.is_dir() {
+            return Err(transcript_unavailable());
+        }
     }
-    if !saw {
-        return Err(transcript_unavailable());
+    Ok(acc)
+}
+
+fn components_inside_store(
+    store: &Path,
+    path: &Path,
+) -> Result<Vec<std::ffi::OsString>, SubagentError> {
+    let mut store_parts = store.components();
+    let mut path_parts = path.components();
+    loop {
+        match (store_parts.next(), path_parts.next()) {
+            (Some(left), Some(right)) if left == right => {}
+            (None, Some(component)) => {
+                let mut below = Vec::new();
+                push_store_component(&mut below, component)?;
+                for component in path_parts {
+                    push_store_component(&mut below, component)?;
+                }
+                if below.is_empty() {
+                    return Err(transcript_unavailable());
+                }
+                return Ok(below);
+            }
+            _ => return Err(transcript_unavailable()),
+        }
     }
-    Ok(())
+}
+
+fn push_store_component(
+    below: &mut Vec<std::ffi::OsString>,
+    component: std::path::Component<'_>,
+) -> Result<(), SubagentError> {
+    match component {
+        std::path::Component::Normal(part) => {
+            below.push(part.to_os_string());
+            Ok(())
+        }
+        _ => Err(transcript_unavailable()),
+    }
 }
 
 fn ensure_admitting(shared: &Shared) -> Result<(), SubagentError> {
