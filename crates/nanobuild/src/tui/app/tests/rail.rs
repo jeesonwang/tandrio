@@ -1574,3 +1574,376 @@ fn rail_modal_keeps_the_hit_above_the_column() {
     );
     assert_eq!(v.todo_scroll, todo_scroll);
 }
+
+fn painted_rail_rows(v: &TuiView) -> Vec<String> {
+    let rail = v.geometry.rail_area;
+    if rail.width < 2 || rail.height == 0 {
+        return Vec::new();
+    }
+    let start = usize::from(rail.x.saturating_add(1));
+    let mut rows = Vec::new();
+    for y in rail.y..rail.bottom() {
+        let row = buffer_row(v, y);
+        let text: String = row.chars().skip(start).collect();
+        let trimmed = text.trim_end();
+        if !trimmed.is_empty() {
+            rows.push(trimmed.to_string());
+        }
+    }
+    rows
+}
+
+fn rail_plan(
+    height: u16,
+    todo_hidden: bool,
+    subagents: &[tools::SubagentSnapshot],
+    todos: &[TodoItem],
+    changes: &SessionChangesSnapshot,
+    running: &[tools::RunningTaskSnapshot],
+) -> crate::tui::rail::RailFrame {
+    use crate::tui::rail::{plan_rail, RailInput};
+
+    plan_rail(&RailInput {
+        now: chrono::Utc::now(),
+        height,
+        todo_hidden,
+        subagents,
+        todos,
+        changes,
+        running,
+    })
+}
+
+fn rail_plan_changes(frame: &crate::tui::rail::RailFrame) -> Vec<String> {
+    use crate::tui::rail::RailBlock;
+
+    frame
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            RailBlock::Changes(lines) => Some(lines.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn rail_closes_when_nothing_is_live() {
+    use crate::tui::rail::RailTodoMode;
+
+    let mut done = running_agent("completed task should hide");
+    done.status = SubagentStatus::Completed;
+    let remembered = vec![FileChangeSnapshot {
+        path: "secret.rs".to_string(),
+        status: FileChangeStatus::Added,
+        additions: Some(4),
+        deletions: Some(1),
+    }];
+    let mut view = TuiView::headless_for_test(80, 24);
+    view.subagents = vec![done.clone()];
+    view.changes = changes_snapshot(ChangesAvailability::Ready, true, Vec::new());
+    view.set_running_tasks(&[]);
+    view.draw().unwrap();
+    assert_eq!(view.geometry.rail_area.width, 0, "{}", view.test_backend());
+    assert_eq!(view.geometry.rail_area.height, 0, "{}", view.test_backend());
+    assert_eq!(
+        view.geometry.transcript_area.width,
+        view.geometry.footer_area.width,
+        "a wide terminal with nothing live keeps one column\n{}",
+        view.test_backend()
+    );
+    assert!(!rail_is_open(&view), "{}", view.test_backend());
+    assert!(!buffer_has(&view, "Subagents"), "{}", view.test_backend());
+    assert!(!buffer_has(&view, "Changes"), "{}", view.test_backend());
+    assert!(!buffer_has(&view, "Running"), "{}", view.test_backend());
+    assert!(
+        !buffer_has(&view, "completed task should hide"),
+        "{}",
+        view.test_backend()
+    );
+
+    let statuses = [
+        (ChangesAvailability::Loading, true, "Changes loading"),
+        (
+            ChangesAvailability::Unavailable,
+            false,
+            "Changes unavailable",
+        ),
+        (ChangesAvailability::Ready, false, "Changes not saved"),
+    ];
+    for (availability, durable, label) in statuses {
+        view.changes = changes_snapshot(availability, durable, remembered.clone());
+        view.draw().unwrap();
+        assert!(
+            rail_is_open(&view),
+            "{label} must open the wide rail\n{}",
+            view.test_backend()
+        );
+        assert_eq!(
+            view.geometry.transcript_area.width,
+            46,
+            "{}",
+            view.test_backend()
+        );
+        assert_eq!(
+            view.geometry.footer_area.width,
+            76,
+            "{}",
+            view.test_backend()
+        );
+        assert!(
+            view.geometry.rail_area.height > 1,
+            "{label} is one content row inside the column, not a one-row rail"
+        );
+        assert_eq!(
+            painted_rail_rows(&view),
+            vec![label.to_string()],
+            "{label} must be the only rail line\n{}",
+            view.test_backend()
+        );
+        assert!(!buffer_has(&view, "secret.rs"), "{}", view.test_backend());
+        assert!(!buffer_has(&view, "+4 -1"), "{}", view.test_backend());
+
+        let todos = vec![todo("ship the rail")];
+        let open = rail_plan(4, false, &[], &todos, &view.changes, &[]);
+        assert!(!open.closed);
+        assert_eq!(open.todo, RailTodoMode::Card);
+        assert_eq!(open.todo_rows, 3);
+        assert!(!open.separate_blocks);
+        assert_eq!(rail_plan_changes(&open), vec![label.to_string()]);
+        assert_eq!(open.occupied_rows(), 4);
+
+        let squeezed = rail_plan(3, false, &[], &todos, &view.changes, &[]);
+        assert!(!squeezed.closed);
+        assert_eq!(squeezed.todo, RailTodoMode::Card);
+        assert!(rail_plan_changes(&squeezed).is_empty());
+        assert_eq!(squeezed.occupied_rows(), 3);
+
+        let one = rail_plan(1, false, &[], &[], &view.changes, &[]);
+        assert!(!one.closed);
+        assert_eq!(one.todo, RailTodoMode::Absent);
+        assert_eq!(rail_plan_changes(&one), vec![label.to_string()]);
+        assert_eq!(one.occupied_rows(), 1);
+
+        let none = rail_plan(0, false, &[], &[], &view.changes, &[]);
+        assert!(none.closed);
+        assert!(none.blocks.is_empty());
+        assert_eq!(none.occupied_rows(), 0);
+    }
+
+    view.changes = changes_snapshot(ChangesAvailability::Ready, true, Vec::new());
+    view.draw().unwrap();
+    assert!(!rail_is_open(&view), "{}", view.test_backend());
+    assert_eq!(view.geometry.rail_area.width, 0);
+    assert_eq!(view.geometry.rail_area.height, 0);
+
+    let empty = changes_snapshot(ChangesAvailability::Ready, true, Vec::new());
+    let closed = rail_plan(24, false, &[done], &[], &empty, &[]);
+    assert!(closed.closed);
+    assert_eq!(closed.todo, RailTodoMode::Absent);
+    assert!(closed.blocks.is_empty());
+    assert_eq!(closed.occupied_rows(), 0);
+}
+
+#[test]
+fn rail_child_view_keeps_the_parent_column() {
+    let mut view = TuiView::headless_for_test(80, 24);
+    fill_users(&mut view, 40);
+    show_todos(&mut view, vec![todo("parent todo")]);
+    view.subagents = vec![running_agent("parent task")];
+    view.changes = changes_snapshot(
+        ChangesAvailability::Ready,
+        true,
+        vec![FileChangeSnapshot {
+            path: "parent-kept.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            additions: Some(4),
+            deletions: Some(1),
+        }],
+    );
+    view.changes.parent_session_id = "parent-session".to_string();
+    view.set_running_tasks(&[tools::RunningTaskSnapshot {
+        id: "task-parent".to_string(),
+        command: "cargo test".to_string(),
+    }]);
+    view.draw().expect("parent rail");
+    assert!(rail_is_open(&view), "{}", view.test_backend());
+    assert!(buffer_has(&view, "parent task"), "{}", view.test_backend());
+    assert!(buffer_has(&view, "parent todo"), "{}", view.test_backend());
+    assert!(
+        buffer_has(&view, "parent-kept.rs"),
+        "{}",
+        view.test_backend()
+    );
+    assert!(
+        buffer_has(&view, "Run cargo test"),
+        "{}",
+        view.test_backend()
+    );
+    let parent_subagents = view.subagents.clone();
+    let parent_todos = view.todos.clone();
+    let parent_changes = view.changes.clone();
+    let parent_running = view.running.clone();
+    assert!(!view.todo_hidden);
+
+    let mut child_agent = running_agent("child task should stay off the rail");
+    child_agent.agent_id = "agent-1".to_string();
+    view.apply_event(&SessionEvent::SubagentTranscript {
+        agent_id: "agent-1".into(),
+        event: Box::new(SessionEvent::SubagentUpdated {
+            snapshot: child_agent,
+        }),
+    });
+    view.apply_event(&SessionEvent::SubagentTranscript {
+        agent_id: "agent-1".into(),
+        event: Box::new(SessionEvent::TodosUpdated {
+            items: vec![todo("child-only todo")],
+            prompt_text: String::new(),
+            generation: 9,
+        }),
+    });
+    view.apply_event(&child_prompt("agent-1"));
+    let mut body = String::new();
+    for index in 0..60 {
+        body.push_str(&format!("CHILD{index:02}\n"));
+    }
+    body.push_str("CHILDTAIL");
+    view.apply_event(&child_text("agent-1", &body));
+    view.subagent_open_request = Some("agent-1".into());
+    view.draw().expect("open child");
+    assert!(view.subagent_view.is_some());
+    assert!(view.child_is_following());
+    assert!(
+        transcript_has(&view, "CHILDTAIL"),
+        "the child transcript should be on screen\n{}",
+        view.test_backend()
+    );
+    assert!(
+        !transcript_has(&view, "line 39"),
+        "the open child replaced the parent transcript\n{}",
+        view.test_backend()
+    );
+    let rail = painted_rail_rows(&view);
+    assert!(
+        rail.iter().any(|row| row.contains("Subagents")),
+        "parent subagents left the rail: {rail:?}\n{}",
+        view.test_backend()
+    );
+    assert!(
+        rail.iter().any(|row| row.contains("parent task")),
+        "parent task left the rail: {rail:?}\n{}",
+        view.test_backend()
+    );
+    assert!(
+        rail.iter().any(|row| row.contains("parent todo")),
+        "parent todos left the rail: {rail:?}\n{}",
+        view.test_backend()
+    );
+    assert!(
+        rail.iter().any(|row| row.contains("parent-kept.rs")),
+        "parent changes left the rail: {rail:?}\n{}",
+        view.test_backend()
+    );
+    assert!(
+        rail.iter().any(|row| row.contains("Changes 1 file")),
+        "parent changes summary left the rail: {rail:?}\n{}",
+        view.test_backend()
+    );
+    assert!(
+        rail.iter().any(|row| row.contains("+4 -1")),
+        "parent totals left the rail: {rail:?}\n{}",
+        view.test_backend()
+    );
+    assert!(
+        rail.iter().any(|row| row.contains("Running 1")),
+        "parent running tasks left the rail: {rail:?}\n{}",
+        view.test_backend()
+    );
+    assert!(
+        rail.iter().any(|row| row.contains("Run cargo test")),
+        "parent command left the rail: {rail:?}\n{}",
+        view.test_backend()
+    );
+    assert!(
+        rail.iter().all(|row| !row.contains("CHILD")),
+        "child transcript text entered the rail: {rail:?}"
+    );
+    assert!(
+        !buffer_has(&view, "child-only todo"),
+        "child todos replaced the parent column\n{}",
+        view.test_backend()
+    );
+    assert!(
+        !buffer_has(&view, "child task should stay off the rail"),
+        "child subagent snapshot replaced the parent column\n{}",
+        view.test_backend()
+    );
+    assert_eq!(view.subagents, parent_subagents);
+    assert_eq!(view.todos, parent_todos);
+    assert_eq!(view.changes, parent_changes);
+    assert_eq!(view.running, parent_running);
+    assert!(!view.todo_hidden);
+
+    let parent_scroll = view.scroll;
+    let parent_follow = view.follow;
+    assert!(
+        parent_scroll > 0,
+        "parent follow offset should be past the top"
+    );
+    let title_y = find_row(&view, "Subagents").expect("parent subagent title");
+    let title_x = rail_column(&view, title_y, "Subagents");
+    for _ in 0..30 {
+        assert!(view
+            .handle_crossterm(mouse_scroll(title_x, title_y, false))
+            .is_none());
+        assert_eq!(view.scroll, parent_scroll);
+        assert_eq!(view.follow, parent_follow);
+    }
+    assert!(!view.child_is_following());
+    assert_eq!(view.todo_scroll, 0);
+    assert!(!view.todo_scroll_manual);
+    view.draw().expect("scrolled child");
+    assert_eq!(view.scroll, parent_scroll);
+    assert_eq!(view.follow, parent_follow);
+    assert!(
+        transcript_has(&view, "CHILD00"),
+        "child wheel did not scroll the child transcript\n{}",
+        view.test_backend()
+    );
+    assert!(
+        !transcript_has(&view, "CHILDTAIL"),
+        "child wheel left the child tail on screen\n{}",
+        view.test_backend()
+    );
+    assert!(
+        !transcript_has(&view, "line 39"),
+        "child wheel revealed the parent transcript\n{}",
+        view.test_backend()
+    );
+    let rail = painted_rail_rows(&view);
+    assert!(
+        rail.iter().any(|row| row.contains("parent task")),
+        "scrolling the child dropped the parent task: {rail:?}\n{}",
+        view.test_backend()
+    );
+    assert!(
+        rail.iter().any(|row| row.contains("parent todo")),
+        "scrolling the child dropped the parent todo: {rail:?}\n{}",
+        view.test_backend()
+    );
+    assert!(
+        rail.iter().any(|row| row.contains("parent-kept.rs")),
+        "scrolling the child dropped parent changes: {rail:?}\n{}",
+        view.test_backend()
+    );
+    assert!(
+        rail.iter().any(|row| row.contains("Run cargo test")),
+        "scrolling the child dropped the parent command: {rail:?}\n{}",
+        view.test_backend()
+    );
+    assert_eq!(view.subagents, parent_subagents);
+    assert_eq!(view.todos, parent_todos);
+    assert_eq!(view.changes, parent_changes);
+    assert_eq!(view.running, parent_running);
+    assert_eq!(view.changes.parent_session_id, "parent-session");
+}

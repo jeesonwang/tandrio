@@ -1297,4 +1297,125 @@ mod tests {
         assert!(!flat.contains("second"));
         assert!(!flat.contains("mary"));
     }
+
+    #[test]
+    fn rail_restores_sections_when_height_returns() {
+        let subagents = vec![agent(
+            "agent-1",
+            SubagentStatus::Running,
+            Some("parent task"),
+            None,
+            None,
+            None,
+        )];
+        let todos = vec![todo("ship the rail")];
+        let changes = changes(
+            ChangesAvailability::Ready,
+            true,
+            vec![file("only.rs", FileChangeStatus::Added, Some(3), Some(1))],
+        );
+        let running = vec![task("b-1", "cargo test")];
+        let full_changes = vec![
+            "Changes 1 file".to_string(),
+            "+3 -1".to_string(),
+            "A only.rs +3 -1".to_string(),
+        ];
+
+        let roomy = show(14, &subagents, &todos, false, &changes, &running);
+        assert!(!roomy.closed);
+        assert_eq!(roomy.todo, RailTodoMode::Card);
+        assert!(roomy.separate_blocks);
+        assert_eq!(roomy.occupied_rows(), 14);
+        assert_eq!(
+            subagent_lines(&roomy),
+            vec![
+                "Subagents 1".to_string(),
+                "parent task".to_string(),
+                "running".to_string(),
+            ]
+        );
+        assert_eq!(changes_lines(&roomy), full_changes);
+        assert_eq!(
+            running_lines(&roomy),
+            vec!["Running 1".to_string(), "Run cargo test".to_string()]
+        );
+
+        let blanks_only = show(13, &subagents, &todos, false, &changes, &running);
+        assert!(!blanks_only.closed);
+        assert_eq!(blanks_only.todo, RailTodoMode::Card);
+        assert!(!blanks_only.separate_blocks);
+        assert!(has_running(&blanks_only));
+        assert_eq!(changes_lines(&blanks_only), full_changes);
+        assert!(!subagent_lines(&blanks_only).is_empty());
+        assert_eq!(blanks_only.occupied_rows(), 11);
+
+        let dropped_running = show(10, &subagents, &todos, false, &changes, &running);
+        assert!(!dropped_running.closed);
+        assert_eq!(dropped_running.todo, RailTodoMode::Card);
+        assert!(!dropped_running.separate_blocks);
+        assert!(!has_running(&dropped_running));
+        assert_eq!(changes_lines(&dropped_running), full_changes);
+        assert_eq!(dropped_running.occupied_rows(), 9);
+
+        let summarized = show(8, &subagents, &todos, false, &changes, &running);
+        assert!(!summarized.closed);
+        assert_eq!(summarized.todo, RailTodoMode::Card);
+        assert!(!has_running(&summarized));
+        assert_eq!(
+            changes_lines(&summarized),
+            vec!["Changes 1 file".to_string()]
+        );
+        assert_eq!(summarized.occupied_rows(), 7);
+
+        let changes_gone = show(6, &subagents, &todos, false, &changes, &running);
+        assert!(!changes_gone.closed);
+        assert_eq!(changes_gone.todo, RailTodoMode::Card);
+        assert!(changes_lines(&changes_gone).is_empty());
+        assert!(!has_running(&changes_gone));
+        assert_eq!(changes_gone.occupied_rows(), 6);
+
+        let todo_summary = show(4, &subagents, &todos, false, &changes, &running);
+        assert!(!todo_summary.closed);
+        assert_eq!(todo_summary.todo, RailTodoMode::Summary);
+        assert_eq!(todo_summary.todo_rows, 1);
+        assert!(todo_summary.blocks.len() == 1);
+        assert!(!subagent_lines(&todo_summary).is_empty());
+        assert!(changes_lines(&todo_summary).is_empty());
+        assert!(!has_running(&todo_summary));
+        assert_eq!(todo_summary.occupied_rows(), 4);
+
+        let shut = show(3, &subagents, &todos, false, &changes, &running);
+        assert!(shut.closed);
+        assert_eq!(shut.todo, RailTodoMode::LeftStack);
+        assert!(shut.blocks.is_empty());
+        assert_eq!(shut.occupied_rows(), 0);
+
+        let restored = show(14, &subagents, &todos, false, &changes, &running);
+        assert!(!restored.closed);
+        assert_eq!(restored.todo, RailTodoMode::Card);
+        assert!(restored.separate_blocks);
+        assert_eq!(restored.occupied_rows(), 14);
+        assert_eq!(changes_lines(&restored), full_changes);
+        assert!(has_running(&restored));
+        assert_eq!(running_lines(&restored).len(), 2);
+        assert_eq!(subagent_lines(&restored).len(), 3);
+
+        let preferred = show(14, &subagents, &todos, true, &changes, &running);
+        assert!(!preferred.closed);
+        assert_eq!(preferred.todo, RailTodoMode::Summary);
+        assert_eq!(preferred.todo_rows, 1);
+        assert!(preferred.separate_blocks);
+        assert_eq!(changes_lines(&preferred), full_changes);
+        assert!(has_running(&preferred));
+        assert_eq!(preferred.occupied_rows(), 12);
+
+        let preferred_shut = show(3, &subagents, &todos, true, &changes, &running);
+        assert!(preferred_shut.closed);
+        assert_eq!(preferred_shut.todo, RailTodoMode::LeftStack);
+        let preferred_back = show(14, &subagents, &todos, true, &changes, &running);
+        assert_eq!(preferred_back.todo, RailTodoMode::Summary);
+        assert!(preferred_back.separate_blocks);
+        assert_eq!(changes_lines(&preferred_back), full_changes);
+        assert!(has_running(&preferred_back));
+    }
 }
