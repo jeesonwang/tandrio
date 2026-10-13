@@ -243,7 +243,8 @@ impl ChangesLedger {
             }
             // The token is process-local. Restoring it would collide with fresh().
             let _token = pending.token;
-            let before = decode_body_limited(pending.before)?;
+            // Over 1 MiB is still Budget. The body is not a confirmed version.
+            decode_body_limited(pending.before)?;
             let origin = match (
                 pending.executor_session_id,
                 pending.turn_id,
@@ -258,23 +259,22 @@ impl ChangesLedger {
                 (None, None, None) => None,
                 _ => return Err(ChangesError::Invalid),
             };
+            if let Some(origin) = origin {
+                inner.completed.insert(origin);
+            }
             if inner.files.contains_key(&pending.path) {
-                {
-                    let file = inner
-                        .files
-                        .get_mut(&pending.path)
-                        .expect("pending path was present");
-                    mark_unconfirmed(file);
-                }
-                if let Some(origin) = origin {
-                    inner.completed.insert(origin);
-                }
+                let file = inner
+                    .files
+                    .get_mut(&pending.path)
+                    .expect("pending path was present");
+                mark_unconfirmed(file);
             } else {
-                account_body(&mut inner.text_bytes, &before)?;
+                // No confirmed baseline or latest version, so the text does not
+                // count toward the 16 MiB session budget. The row stays `?`.
                 inner.files.insert(
                     pending.path.clone(),
                     FileRec {
-                        baseline: before,
+                        baseline: Body::Unreadable,
                         latest: Body::Unreadable,
                         broken: true,
                         additions: None,
@@ -1682,6 +1682,92 @@ mod tests {
         assert_eq!(file(&later, "f01.txt").deletions, Some(0));
         assert_eq!(file(&later, "f00.txt").status, FileChangeStatus::Unknown);
         assert_eq!(file(&later, "f00.txt").additions, None);
+    }
+
+    #[tokio::test]
+    async fn session_changes_pending_first_write_on_a_full_ledger_stays_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ChangesLedger::new("parent-first".into(), dir.path().to_path_buf());
+        let chunk = "q".repeat(1024 * 1024);
+        for index in 0..16 {
+            let name = format!("f{index:02}.txt");
+            assert!(
+                commit(
+                    &ledger,
+                    dir.path(),
+                    &name,
+                    &chunk,
+                    call("parent-first", "t1", &name)
+                )
+                .await,
+                "{name}"
+            );
+        }
+        let full = settled(&ledger).await;
+        assert_eq!(file(&full, "f00.txt").additions, Some(1));
+        assert_eq!(file(&full, "f15.txt").additions, Some(1));
+        assert!(full.totals().is_some(), "16 MiB stays exact: {full:?}");
+
+        let origin = call("parent-first", "t2", "fresh");
+        let ctx = context(dir.path(), &ledger, &origin);
+        let pending_path = dir.path().join("fresh.txt");
+        std::fs::write(&pending_path, "before-image\n").unwrap();
+        assert!(ledger.before_write(&ctx, &pending_path).await.is_some());
+        let bytes = ledger.encode().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            value["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["path"] != "fresh.txt"),
+            "first observation is still in flight"
+        );
+        let pending_text = value["pending"][0]["before"]["text"]
+            .as_str()
+            .expect("in-flight first before-image is encoded as text");
+        assert!(pending_text.len() < 1024 * 1024);
+        assert!(pending_text.contains("before-image"));
+
+        let restored = ChangesLedger::restore("parent-first", dir.path(), &bytes)
+            .expect("unconfirmed before-image must not drop confirmed rows");
+        let snap = settled(&restored).await;
+        let pending = file(&snap, "fresh.txt");
+        assert_eq!(pending.status, FileChangeStatus::Unknown);
+        assert_eq!(pending.additions, None);
+        assert_eq!(pending.deletions, None);
+        assert_eq!(file(&snap, "f00.txt").additions, Some(1));
+        assert_eq!(file(&snap, "f15.txt").additions, Some(1));
+        assert_eq!(snap.totals(), None);
+
+        assert!(restored.before_write(&ctx, &pending_path).await.is_none());
+        let replayed = restored.snapshot();
+        assert_eq!(replayed.revision, snap.revision);
+        assert_eq!(
+            file(&replayed, "fresh.txt").status,
+            FileChangeStatus::Unknown
+        );
+        assert_eq!(file(&replayed, "fresh.txt").additions, None);
+
+        let restored_text = String::from_utf8(restored.encode().unwrap()).unwrap();
+        assert!(
+            !restored_text.contains("before-image"),
+            "unconfirmed before-image must not stay in the ledger"
+        );
+
+        let mut hostile = value;
+        hostile["pending"][0]["before"] = serde_json::json!({
+            "kind": "Text",
+            "text": "z".repeat(1024 * 1024 + 1)
+        });
+        assert!(matches!(
+            ChangesLedger::restore(
+                "parent-first",
+                dir.path(),
+                &serde_json::to_vec(&hostile).unwrap()
+            ),
+            Err(super::ChangesError::Budget)
+        ));
     }
 
     #[tokio::test]
