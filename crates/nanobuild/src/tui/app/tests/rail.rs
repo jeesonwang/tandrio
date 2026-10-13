@@ -1,8 +1,13 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::super::clipboard::{Clipboard, MemoryClipboard};
 use super::super::TextSelectionState;
 use super::*;
 use crate::tui::text_selection::{TextPoint, TextSelection};
 use crate::ui::SessionView;
 use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
+use protocol::InvocationOutcome;
 use ratatui::style::Modifier;
 use tools::{
     ChangesAvailability, FileChangeSnapshot, FileChangeStatus, SessionChangesSnapshot,
@@ -425,4 +430,429 @@ fn rail_paints_changes_and_running() {
         unsaved.test_backend()
     );
     assert!(!buffer_has(&unsaved, "src/session.rs"));
+}
+
+fn set_todos(v: &mut TuiView, generation: u64, items: Vec<TodoItem>) {
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items,
+        prompt_text: String::new(),
+        generation,
+    });
+}
+
+fn resize_view(v: &mut TuiView, width: u16, height: u16) {
+    v.test_backend_mut().resize(width, height);
+    assert!(v.handle_crossterm(Event::Resize(width, height)).is_none());
+    v.draw().expect("resize draw");
+}
+
+fn transcript_row(v: &TuiView, offset: u16) -> String {
+    let area = v.geometry.transcript_area;
+    assert!(area.height > offset, "transcript {:?}", area);
+    buffer_row(v, area.y.saturating_add(offset))
+}
+
+fn transcript_has(v: &TuiView, needle: &str) -> bool {
+    let area = v.geometry.transcript_area;
+    (area.y..area.bottom()).any(|y| buffer_row(v, y).contains(needle))
+}
+
+fn painted_line_index(v: &TuiView, needle: &str) -> usize {
+    v.scrollback
+        .visible_painted(0, v.scrollback.total_lines())
+        .iter()
+        .position(|line| line.visual_text().contains(needle))
+        .unwrap_or_else(|| panic!("missing {needle} in scrollback"))
+}
+
+fn pin_reading(v: &mut TuiView, needle: &str) -> (ScrollAnchor, usize) {
+    let line = painted_line_index(v, needle);
+    v.follow = false;
+    v.seen_revision = v.transcript.content_revision();
+    v.scroll = line;
+    v.anchor = v.scrollback.anchor_at(line);
+    v.draw().expect("pin draw");
+    let anchor = v.anchor.expect("reading anchor");
+    let (_, source_offset) = content_anchor(anchor);
+    assert!(
+        top_line_covers(v, source_offset),
+        "pinned line does not cover source {source_offset}"
+    );
+    assert!(
+        transcript_row(v, 0).contains(needle),
+        "pinned row should show {needle}, scroll {} row {:?}\n{}",
+        v.scroll,
+        transcript_row(v, 0),
+        v.test_backend()
+    );
+    assert!(!v.follow);
+    (anchor, v.scroll)
+}
+
+fn content_anchor(anchor: ScrollAnchor) -> (crate::tui::ContentRegion, u64) {
+    match anchor.point {
+        AnchorPoint::Content {
+            region,
+            source_offset,
+        } => (region, source_offset),
+        other => panic!("expected a content anchor, got {other:?}"),
+    }
+}
+
+fn top_line_covers(v: &TuiView, offset: u64) -> bool {
+    v.scrollback
+        .visible_painted(v.scroll, 1)
+        .first()
+        .is_some_and(|line| {
+            line.spans.iter().any(|span| {
+                span.source_range
+                    .as_ref()
+                    .is_some_and(|range| range.start <= offset && offset < range.end)
+            })
+        })
+}
+
+fn assert_anchor_held(v: &TuiView, pinned: ScrollAnchor) {
+    assert!(!v.follow, "resize must not resume following");
+    let anchor = v.anchor.expect("anchor after resize");
+    assert_eq!(
+        anchor.target, pinned.target,
+        "resize must keep the same message"
+    );
+    let (region, source_offset) = content_anchor(pinned);
+    let (got_region, _) = content_anchor(anchor);
+    assert_eq!(got_region, region);
+    assert!(
+        top_line_covers(v, source_offset),
+        "text position {source_offset} left the top row, scroll {}, row {:?}\n{}",
+        v.scroll,
+        transcript_row(v, 0),
+        v.test_backend()
+    );
+}
+
+fn assert_same_reading(v: &TuiView, pinned: ScrollAnchor, old_scroll: usize) {
+    assert_anchor_held(v, pinned);
+    assert_ne!(
+        v.scroll, old_scroll,
+        "resize must not keep visual line {old_scroll}"
+    );
+}
+
+fn assert_following_bottom(v: &TuiView, bottom: &str, hidden: &str) {
+    assert!(v.follow, "rail width change must keep follow");
+    assert!(
+        transcript_has(v, bottom),
+        "bottom {bottom:?} left the transcript\n{}",
+        v.test_backend()
+    );
+    assert!(
+        !transcript_has(v, hidden),
+        "follow jumped away from the bottom; {hidden:?} is visible\n{}",
+        v.test_backend()
+    );
+}
+
+fn rail_is_open(v: &TuiView) -> bool {
+    v.geometry.transcript_area.width + 30 == v.geometry.footer_area.width
+        && v.geometry.transcript_area.width < v.geometry.footer_area.width
+}
+
+fn spawn_subagent(v: &mut TuiView, call_id: &str, agent_id: &str, task: &str) {
+    v.apply_event(&SessionEvent::ToolCallPrepared {
+        call_id: call_id.into(),
+        name: "spawn_subagent".into(),
+        summary: serde_json::json!({ "message": task, "id": agent_id }).to_string(),
+        display: None,
+    });
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: call_id.into(),
+        name: "spawn_subagent".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: "spawn_subagent".into(),
+        preview: serde_json::json!({
+            "agent_id": agent_id,
+            "submission_id": call_id,
+            "status": "running",
+            "resident": true,
+            "reloadable": true,
+        })
+        .to_string(),
+        preview_truncated: false,
+        display: None,
+    });
+    let mut snapshot = running_agent(task);
+    snapshot.agent_id = agent_id.to_string();
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot });
+}
+
+fn child_text(agent_id: &str, text: &str) -> SessionEvent {
+    SessionEvent::SubagentTranscript {
+        agent_id: agent_id.to_string(),
+        event: Box::new(SessionEvent::TextDelta {
+            text: text.to_string(),
+        }),
+    }
+}
+
+fn child_prompt(agent_id: &str) -> SessionEvent {
+    SessionEvent::SubagentTranscript {
+        agent_id: agent_id.to_string(),
+        event: Box::new(SessionEvent::PromptStarted {
+            prompt_id: format!("prompt-{agent_id}"),
+            text: format!("task-{agent_id}"),
+            skill_name: None,
+        }),
+    }
+}
+
+#[test]
+fn rail_resize_keeps_the_reading_anchor() {
+    let mut followed = TuiView::headless_for_test(80, 24);
+    fill_users(&mut followed, 40);
+    followed.draw().expect("follow draw");
+    assert_following_bottom(&followed, "line 39", "line 0");
+    assert!(!rail_is_open(&followed));
+
+    set_todos(&mut followed, 1, vec![todo("ship the rail")]);
+    followed.draw().expect("rail open");
+    assert!(rail_is_open(&followed), "{}", followed.test_backend());
+    assert_following_bottom(&followed, "line 39", "line 0");
+
+    set_todos(&mut followed, 2, Vec::new());
+    followed.draw().expect("rail close");
+    assert!(!rail_is_open(&followed), "{}", followed.test_backend());
+    assert_following_bottom(&followed, "line 39", "line 0");
+
+    set_todos(&mut followed, 3, vec![todo("ship the rail")]);
+    resize_view(&mut followed, 78, 24);
+    assert!(
+        rail_is_open(&followed),
+        "78 columns open the rail\n{}",
+        followed.test_backend()
+    );
+    assert_following_bottom(&followed, "line 39", "line 0");
+    resize_view(&mut followed, 77, 24);
+    assert!(
+        !rail_is_open(&followed),
+        "77 columns keep a single column\n{}",
+        followed.test_backend()
+    );
+    assert_following_bottom(&followed, "line 39", "line 0");
+    resize_view(&mut followed, 78, 24);
+    assert!(rail_is_open(&followed));
+    assert_following_bottom(&followed, "line 39", "line 0");
+
+    let mut reading = TuiView::headless_for_test(80, 24);
+    let head = "headword ".repeat(80);
+    let tail = " tailword".repeat(80);
+    reading.echo_user(&format!("{head}ANCHORTOKEN{tail}"));
+    fill_users(&mut reading, 30);
+    reading.draw().expect("history draw");
+    let (pinned, scroll) = pin_reading(&mut reading, "ANCHORTOKEN");
+    set_todos(&mut reading, 1, vec![todo("ship the rail")]);
+    reading.draw().expect("narrow draw");
+    assert!(rail_is_open(&reading));
+    assert_same_reading(&reading, pinned, scroll);
+    let narrowed = reading.anchor.expect("narrow anchor");
+    let narrow_scroll = reading.scroll;
+    set_todos(&mut reading, 2, Vec::new());
+    reading.draw().expect("wide draw");
+    assert!(!rail_is_open(&reading));
+    assert_same_reading(&reading, narrowed, narrow_scroll);
+
+    let widened = reading.anchor.expect("wide anchor");
+    set_todos(&mut reading, 3, vec![todo("ship the rail")]);
+    resize_view(&mut reading, 78, 24);
+    assert!(rail_is_open(&reading));
+    assert_anchor_held(&reading, widened);
+    let at_78 = reading.anchor.expect("78 anchor");
+    let at_78_scroll = reading.scroll;
+    resize_view(&mut reading, 77, 24);
+    assert!(!rail_is_open(&reading));
+    assert_same_reading(&reading, at_78, at_78_scroll);
+
+    let mut tools = TuiView::headless_for_test(80, 24);
+    tools.apply_event(&SessionEvent::ToolStarted {
+        call_id: "keep".into(),
+        name: "bash".into(),
+        summary: "KEEPTOOL".into(),
+        display: None,
+    });
+    tools.draw().expect("tool draw");
+    let tool = tool_id(&tools, "keep");
+    let tool_target = InteractionTarget::Member(tool);
+    tools.focus = Focus::Scrollback;
+    tools.selection = Some(tool_target);
+    tools.draw().expect("tool select");
+    set_todos(&mut tools, 1, vec![todo("ship the rail")]);
+    tools.draw().expect("tool rail");
+    assert_eq!(tools.selection, Some(tool_target));
+    resize_view(&mut tools, 77, 24);
+    assert_eq!(
+        tools.selection,
+        Some(tool_target),
+        "77 columns must keep the tool row"
+    );
+    resize_view(&mut tools, 78, 24);
+    assert_eq!(tools.selection, Some(tool_target));
+
+    let mut agents = TuiView::headless_for_test(80, 24);
+    spawn_subagent(&mut agents, "spawn-a", "agent-a", "alpha task");
+    spawn_subagent(&mut agents, "spawn-b", "agent-b", "beta task");
+    agents.draw().expect("rows");
+    let agent_a = entry_id_of(
+        &agents,
+        |entry| matches!(entry, TranscriptEntry::SubagentRow { agent_id, .. } if agent_id == "agent-a"),
+    );
+    let row_target = InteractionTarget::Member(agent_a);
+    agents.focus = Focus::Scrollback;
+    agents.selection = Some(row_target);
+    agents.draw().expect("row select");
+    resize_view(&mut agents, 77, 24);
+    assert_eq!(agents.selection, Some(row_target));
+    assert!(agents.subagent_view.is_none());
+    assert_eq!(agents.subagent_open_request(), None);
+    resize_view(&mut agents, 80, 24);
+    assert_eq!(agents.selection, Some(row_target));
+    assert!(agents.subagent_view.is_none());
+
+    let mut child = TuiView::headless_for_test(80, 24);
+    spawn_subagent(&mut child, "spawn-a", "agent-a", "alpha task");
+    spawn_subagent(&mut child, "spawn-b", "agent-b", "beta task");
+    child.apply_event(&child_prompt("agent-a"));
+    let mut body = "beforeword ".repeat(80);
+    body.push_str("CHILDANCHOR ");
+    body.push_str(&"afterword ".repeat(160));
+    body.push_str("CHILDTAIL");
+    child.apply_event(&child_text("agent-a", &body));
+    child.apply_event(&child_prompt("agent-b"));
+    child.apply_event(&child_text("agent-b", "CHILD-B-ONLY"));
+    child.subagent_open_request = Some("agent-a".into());
+    child.draw().expect("open child");
+    assert!(child.subagent_view.is_some());
+    assert!(
+        transcript_has(&child, "CHILDTAIL"),
+        "open child should follow its own tail\n{}",
+        child.test_backend()
+    );
+    assert!(!transcript_has(&child, "CHILD-B-ONLY"));
+    assert!(
+        !transcript_has(&child, "CHILDANCHOR"),
+        "open child is not pinned to its tail\n{}",
+        child.test_backend()
+    );
+    resize_view(&mut child, 77, 24);
+    assert!(
+        transcript_has(&child, "CHILDTAIL"),
+        "follow must stay on the open child's tail\n{}",
+        child.test_backend()
+    );
+    assert!(
+        !transcript_has(&child, "CHILD-B-ONLY"),
+        "rewrap opened a different child\n{}",
+        child.test_backend()
+    );
+    assert!(!transcript_has(&child, "CHILDANCHOR"));
+    resize_view(&mut child, 80, 24);
+    assert!(transcript_has(&child, "CHILDTAIL"));
+    assert!(!transcript_has(&child, "CHILD-B-ONLY"));
+
+    child.focus = Focus::Scrollback;
+    assert!(child.handle_crossterm(key_code(KeyCode::Home)).is_none());
+    child.draw().expect("child home");
+    for _ in 0..80 {
+        if transcript_row(&child, 1).contains("CHILDANCHOR") {
+            break;
+        }
+        assert!(child.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        child.draw().expect("child line");
+    }
+    assert!(
+        transcript_row(&child, 1).contains("CHILDANCHOR"),
+        "failed to reach the child anchor\n{}",
+        child.test_backend()
+    );
+    resize_view(&mut child, 77, 24);
+    assert!(
+        transcript_row(&child, 1).contains("CHILDANCHOR"),
+        "child rewrap kept the visual line, not the text\n{}",
+        child.test_backend()
+    );
+    assert!(!transcript_has(&child, "CHILD-B-ONLY"));
+    assert!(child.subagent_view.is_some());
+    resize_view(&mut child, 78, 24);
+    let child_top = transcript_row(&child, 1);
+    let child_next = transcript_row(&child, 2);
+    assert!(
+        child_top.contains("CHILDANCHOR") || child_next.contains("CHILDANCHOR"),
+        "78-column rail must keep the child text position\n{}",
+        child.test_backend()
+    );
+    assert!(
+        child_top.contains("beforeword") || child_top.contains("CHILDANCHOR"),
+        "78-column rail jumped off the anchored child line\n{}",
+        child.test_backend()
+    );
+    assert!(!transcript_has(&child, "CHILD-B-ONLY"));
+}
+
+#[tokio::test]
+async fn rail_resize_drops_a_stale_text_selection_without_copying() {
+    let clipboard = MemoryClipboard::new();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    v.echo_user("alpha beta gamma");
+    v.draw().expect("text draw");
+    assert!(!rail_is_open(&v));
+    let row = find_row(&v, "alpha beta gamma").expect("user row");
+    let start = content_x(&v).saturating_add(2);
+    let end = start + 4;
+    assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+    assert!(v.handle_crossterm(mouse_drag(end, row)).is_none());
+    assert!(v.text_selection.is_some_and(|state| state.dragging));
+
+    spawn_subagent(&mut v, "spawn-a", "agent-a", "alpha task");
+    spawn_subagent(&mut v, "spawn-b", "agent-b", "beta task");
+    v.apply_event(&child_prompt("agent-a"));
+    v.apply_event(&child_text("agent-a", "CHILD-A-ONLY"));
+    v.apply_event(&child_prompt("agent-b"));
+    v.apply_event(&child_text("agent-b", "CHILD-B-ONLY"));
+    v.draw().expect("rail opens under the drag");
+    assert!(rail_is_open(&v), "{}", v.test_backend());
+    assert!(
+        v.text_selection.is_none(),
+        "a width change must drop the text selection"
+    );
+
+    let agent_row = find_row(&v, "alpha task").expect("subagent row");
+    let agent_x = column_of(&v, agent_row, "alpha task");
+    assert!(v.handle_crossterm(mouse_drag(agent_x, agent_row)).is_none());
+    assert!(v.handle_crossterm(mouse_up(agent_x, agent_row)).is_none());
+    v.tick(Instant::now());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    v.tick(Instant::now());
+
+    assert_eq!(v.copy_in_flight, 0);
+    assert!(
+        clipboard.texts().is_empty(),
+        "mouse-up after a width change copied {:?}",
+        clipboard.texts()
+    );
+    assert_eq!(v.subagent_open_request(), None);
+    assert!(v.subagent_view.is_none(), "mouse-up opened a subagent");
+    assert!(v.text_selection.is_none());
+
+    v.draw().expect("settled layout");
+    let row = find_row(&v, "alpha beta gamma").expect("rewrapped user row");
+    let start = content_x(&v).saturating_add(2);
+    let end = start + 4;
+    assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+    assert!(v.handle_crossterm(mouse_drag(end, row)).is_none());
+    assert!(v.handle_crossterm(mouse_up(end, row)).is_none());
+    wait_clipboard(&mut v, &clipboard, 1).await;
+    assert_eq!(clipboard.texts(), vec!["alpha".to_string()]);
+    assert!(v.subagent_view.is_none());
+    assert_eq!(v.subagent_open_request(), None);
 }

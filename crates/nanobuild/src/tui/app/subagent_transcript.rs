@@ -13,6 +13,8 @@ pub(super) struct SubagentTranscriptView {
     missing: bool,
     follow: bool,
     scroll: usize,
+    /// Source position of `scroll`. `None` while following the tail.
+    anchor: Option<ScrollAnchor>,
     scrollback: ScrollbackCache,
 }
 
@@ -239,6 +241,11 @@ impl TuiView {
                 view.follow = true;
             }
         }
+        if view.follow {
+            view.anchor = None;
+        } else {
+            view.anchor = view.scrollback.anchor_at(view.scroll);
+        }
         self.dirty = true;
     }
 
@@ -265,13 +272,17 @@ impl TuiView {
         }
         self.sync_child_scrollback(width);
         let painted = {
-            let view = self.subagent_view.as_ref().expect("child view");
+            let view = self.subagent_view.as_mut().expect("child view");
             let total = view.scrollback.total_lines();
             let max_off = total.saturating_sub(body_rows);
             let offset = if view.follow {
+                view.anchor = None;
                 view.scrollback.follow_offset(body_rows)
             } else {
-                view.scroll.min(max_off)
+                let offset = view.scroll.min(max_off);
+                view.scroll = offset;
+                view.anchor = view.scrollback.anchor_at(offset);
+                offset
             };
             view.scrollback
                 .visible_painted(offset, body_rows)
@@ -369,6 +380,7 @@ impl TuiView {
             missing,
             follow: true,
             scroll: 0,
+            anchor: None,
             scrollback: ScrollbackCache::new(),
         });
         self.dirty = true;
@@ -427,9 +439,12 @@ impl TuiView {
         if self.subagent_view.as_ref().is_some_and(|view| view.missing) {
             return;
         }
+        let width = self.painted_column_width();
+        self.sync_child_scrollback(width);
         if let Some(view) = self.subagent_view.as_mut() {
             view.follow = false;
             view.scroll = 0;
+            view.anchor = view.scrollback.anchor_at(0);
             self.dirty = true;
         }
     }
@@ -437,12 +452,14 @@ impl TuiView {
     fn subagent_view_end(&mut self) {
         if let Some(view) = self.subagent_view.as_mut() {
             view.follow = true;
+            view.anchor = None;
             self.dirty = true;
         }
     }
 
     fn sync_child_scrollback(&mut self, width: usize) {
         let cwd = self.cwd.clone();
+        let page = self.subagent_body_rows();
         let Some(view) = self.subagent_view.as_mut() else {
             return;
         };
@@ -459,6 +476,16 @@ impl TuiView {
             &state,
             0,
         );
+        if view.follow {
+            view.anchor = None;
+            return;
+        }
+        let Some(anchor) = view.anchor else {
+            return;
+        };
+        let resolved = view.scrollback.resolve(&view.transcript, &anchor);
+        let max = view.scrollback.total_lines().saturating_sub(page);
+        view.scroll = resolved.min(max);
     }
 
     fn subagent_header_line(&self, width: usize) -> Line<'static> {
