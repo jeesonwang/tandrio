@@ -701,13 +701,15 @@ impl ChangesLedger {
         };
         {
             let mut inner = self.lock();
-            if let Some(store) = inner.store.as_mut() {
-                if !store.unavailable {
-                    if let Some(applied) = applied {
-                        if applied {
-                            clear_saved_failure(store, &id);
-                        }
-                    } else {
+            let open = inner.store.as_ref().is_some_and(|store| !store.unavailable);
+            if open {
+                if applied == Some(true) {
+                    let versions = versions_for_clear(&id, &inner.files);
+                    if let Some(store) = inner.store.as_mut() {
+                        clear_saved_failure(store, &id, &versions);
+                    }
+                } else if applied.is_none() {
+                    if let Some(store) = inner.store.as_mut() {
                         store.failed.insert(id);
                         store.save_failed = true;
                     }
@@ -720,8 +722,11 @@ impl ChangesLedger {
 }
 
 /// A confirm covers that write's pending id too. A diff covers older failed
-/// diffs of the same path. Callers must not use this when `apply_diff` declined.
-fn clear_saved_failure(store: &mut StoreState, id: &PersistId) {
+/// diffs of the same path. A confirm or rewind also drops a failed diff whose
+/// version is behind that file's current version. An equal version is still
+/// the outstanding stats save: the new diff may not be scheduled yet.
+/// Callers must not use this when `apply_diff` declined.
+fn clear_saved_failure(store: &mut StoreState, id: &PersistId, versions: &[(String, u64)]) {
     match id {
         PersistId::Confirm(key) => {
             store.failed.remove(&PersistId::Pending(key.clone()));
@@ -740,10 +745,43 @@ fn clear_saved_failure(store: &mut StoreState, id: &PersistId) {
             store.failed.remove(other);
         }
     }
+    if !versions.is_empty() {
+        store.failed.retain(|failed| match failed {
+            PersistId::Diff {
+                path,
+                version: failed_version,
+            } => !versions
+                .iter()
+                .any(|(cleared, version)| path == cleared && *failed_version < *version),
+            _ => true,
+        });
+    }
     store.save_failed = !store.failed.is_empty();
     if !store.save_failed {
         store.durable_ok = true;
     }
+}
+
+/// File versions a successful confirm or rewind may supersede. Captured after
+/// the in-memory bump, before this save's diff is required to exist.
+fn versions_for_clear(id: &PersistId, files: &BTreeMap<String, FileRec>) -> Vec<(String, u64)> {
+    let mut paths = Vec::new();
+    match id {
+        PersistId::Confirm(key) => paths.push(key.path.as_str()),
+        PersistId::Rewind(ops) => {
+            for (path, _) in ops {
+                paths.push(path.as_str());
+            }
+        }
+        _ => {}
+    }
+    let mut versions = Vec::new();
+    for path in paths {
+        if let Some(file) = files.get(path) {
+            versions.push((path.to_string(), file.version));
+        }
+    }
+    versions
 }
 
 #[async_trait]
@@ -1941,6 +1979,16 @@ mod tests {
                 panic!(
                     "changes did not reach {path} additions={additions:?} durable={durable}: {snap:?}"
                 );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_diff_computing(ledger: &ChangesLedger) {
+        let started = tokio::time::Instant::now();
+        while !ledger.diff_computing() {
+            if started.elapsed() > Duration::from_secs(5) {
+                panic!("diff did not start computing");
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -3609,6 +3657,132 @@ mod tests {
             "failed confirm landed on disk: {stored:?}"
         );
         assert!(stored.iter().any(|path| path == "a.txt"), "{stored:?}");
+    }
+
+    #[tokio::test]
+    async fn session_changes_superseded_confirm_or_rewind_clears_an_older_failed_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let session = cwd.join("parent.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        let ledger = ChangesLedger::open_new("parent".into(), cwd.clone(), session.clone()).await;
+        ledger.wait_saves().await;
+        let changes = chat::changes_path_for(&session);
+        let path = cwd.join("a.txt");
+
+        ledger.hold_diffs_for_test(true);
+        assert!(commit(&ledger, &cwd, "a.txt", "A\n", call("parent", "t1", "a")).await);
+        wait_diff_computing(&ledger).await;
+        chat::persist_fault::fail_atomic_replace_for(changes.clone());
+        ledger.hold_diffs_for_test(false);
+        let failed = until_saved(&ledger, "a.txt", Some(1), false).await;
+        assert_eq!(file(&failed, "a.txt").additions, Some(1));
+        assert_eq!(ledger.version_of("a.txt"), Some(1));
+
+        // Same bytes do not bump the version, so this diff is still outstanding.
+        let same_origin = call("parent", "t1", "a-same");
+        let same_ctx = context(&cwd, &ledger, &same_origin);
+        let same_token = ledger.before_write(&same_ctx, &path).await.expect("token");
+        ledger.after_write(&same_ctx, same_token, true).await;
+        ledger.wait_saves().await;
+        let same = ledger.snapshot();
+        assert_eq!(ledger.version_of("a.txt"), Some(1));
+        assert!(
+            !same.durable,
+            "equal-version diff is still the stats save: {same:?}"
+        );
+
+        // Deleting back to the absent baseline bumps the version and queues no diff.
+        let zero_origin = call("parent", "t2", "a-zero");
+        let zero_ctx = context(&cwd, &ledger, &zero_origin);
+        let zero_token = ledger.before_write(&zero_ctx, &path).await.expect("token");
+        std::fs::remove_file(&path).unwrap();
+        ledger.after_write(&zero_ctx, zero_token, true).await;
+        ledger.wait_saves().await;
+        let cleared = settled(&ledger).await;
+        assert_eq!(ledger.version_of("a.txt"), Some(2));
+        assert!(
+            cleared.files.iter().all(|file| file.path != "a.txt"),
+            "{cleared:?}"
+        );
+        assert!(
+            cleared.durable,
+            "zero-net confirm should clear the older failed diff: {cleared:?}"
+        );
+
+        ledger.hold_diffs_for_test(true);
+        assert!(commit(&ledger, &cwd, "a.txt", "A\n", call("parent", "t3", "a2")).await);
+        wait_diff_computing(&ledger).await;
+        chat::persist_fault::fail_atomic_replace_for(changes.clone());
+        ledger.hold_diffs_for_test(false);
+        let failed_again = until_saved(&ledger, "a.txt", Some(1), false).await;
+        assert_eq!(ledger.version_of("a.txt"), Some(3));
+        assert!(!failed_again.durable, "{failed_again:?}");
+
+        let other = call("parent", "t4", "b");
+        let other_ctx = context(&cwd, &ledger, &other);
+        let other_path = cwd.join("b.txt");
+        let other_token = ledger
+            .before_write(&other_ctx, &other_path)
+            .await
+            .expect("token");
+        chat::persist_fault::fail_atomic_replace_for(changes);
+        std::fs::write(&other_path, "B\n").unwrap();
+        ledger.after_write(&other_ctx, other_token, true).await;
+        settled(&ledger).await;
+        ledger.wait_saves().await;
+        assert!(
+            !ledger.snapshot().durable,
+            "failed confirm on b.txt must stay"
+        );
+        let stored = disk_paths(&session);
+        assert!(
+            !stored.iter().any(|item| item == "b.txt"),
+            "failed confirm landed on disk: {stored:?}"
+        );
+
+        ledger
+            .apply_rewind(&[RewindRestore::Confirmed {
+                path: path.clone(),
+                bytes: None,
+            }])
+            .await;
+        settled(&ledger).await;
+        ledger.wait_saves().await;
+        let after_rewind = ledger.snapshot();
+        assert_eq!(ledger.version_of("a.txt"), Some(4));
+        assert!(
+            after_rewind.files.iter().all(|file| file.path != "a.txt"),
+            "{after_rewind:?}"
+        );
+        assert!(
+            !after_rewind.durable,
+            "rewind cleared another path's failed confirm: {after_rewind:?}"
+        );
+
+        ledger
+            .save_now(super::PersistOp::Confirm {
+                path: "b.txt".into(),
+                executor: Some("parent".into()),
+                turn: Some("t4".into()),
+                call: Some("b".into()),
+                before: super::RawSnap::Absent,
+                after: super::RawSnap::Bytes(b"B\n".to_vec()),
+                write_ok: true,
+            })
+            .await;
+        ledger.wait_saves().await;
+        let saved = ledger.snapshot();
+        assert!(
+            saved.durable,
+            "older failed diff survived rewind to baseline: {saved:?}"
+        );
+        let stored = disk_paths(&session);
+        assert!(stored.iter().any(|item| item == "b.txt"), "{stored:?}");
+        assert!(
+            saved.files.iter().any(|file| file.path == "b.txt"),
+            "{saved:?}"
+        );
     }
 
     #[tokio::test]
