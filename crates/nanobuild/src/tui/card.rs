@@ -211,6 +211,8 @@ pub(crate) struct LayoutRequest {
     pub queue_list_rows: u16,
     pub queue_focused: bool,
     pub input_content_rows: u16,
+    /// Right-rail columns. `0` keeps the full inner width.
+    pub rail_cols: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,10 +229,13 @@ pub(crate) struct ScreenLayout {
     pub queue_list: Rect,
     pub input: Rect,
     pub footer: Rect,
+    /// Right rail beside the left stack. Not included in `heights_sum`.
+    pub rail: Rect,
 }
 
 impl ScreenLayout {
     pub(crate) fn heights_sum(&self) -> u16 {
+        // The rail sits beside the stack, so its rows are not part of the sum.
         let stacked = self
             .header
             .height
@@ -830,7 +835,24 @@ fn useful_card_height(req: &LayoutRequest) -> u16 {
     }
 }
 
-fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 11]) -> ScreenLayout {
+fn rail_split_width(mode: LayoutMode, inner_w: u16, rail_cols: u16) -> u16 {
+    // Tiny modes stay full width. A left stack under 44 columns is not split.
+    if mode != LayoutMode::Normal || rail_cols == 0 {
+        return 0;
+    }
+    if inner_w.saturating_sub(rail_cols) < 44 {
+        return 0;
+    }
+    rail_cols
+}
+
+fn stack_screen(
+    mode: LayoutMode,
+    width: u16,
+    height: u16,
+    mut parts: [u16; 11],
+    rail_cols: u16,
+) -> ScreenLayout {
     // Tall screens keep a one-row top inset. The footer occupies the last row.
     let top = if mode == LayoutMode::Normal {
         outer_vpad(height)
@@ -861,13 +883,29 @@ fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 11])
     let pad = outer_hpad(width);
     let inner_w = width.saturating_sub(pad.saturating_mul(2));
     let x = if inner_w == 0 { 0 } else { pad };
+    let rail_w = rail_split_width(mode, inner_w, rail_cols);
+    let stack_w = inner_w.saturating_sub(rail_w);
     let mut y = top;
     let mut rects = [Rect::default(); 11];
     for (i, part) in parts.into_iter().enumerate() {
         let h = part.min(height.saturating_sub(y));
-        rects[i] = Rect::new(x, y, inner_w, h);
+        // Band 10 is the footer. It keeps the full inner width under both columns.
+        let band_w = if i == 10 { inner_w } else { stack_w };
+        rects[i] = Rect::new(x, y, band_w, h);
         y = y.saturating_add(h);
     }
+    let rail_top = rects[1].y;
+    let input_bottom = rects[9].y.saturating_add(rects[9].height);
+    let rail = if rail_w == 0 {
+        Rect::default()
+    } else {
+        Rect::new(
+            x.saturating_add(stack_w),
+            rail_top,
+            rail_w,
+            input_bottom.saturating_sub(rail_top),
+        )
+    };
     ScreenLayout {
         mode,
         header: rects[0],
@@ -881,6 +919,7 @@ fn stack_screen(mode: LayoutMode, width: u16, height: u16, mut parts: [u16; 11])
         queue_list: rects[8],
         input: rects[9],
         footer: rects[10],
+        rail,
     }
 }
 
@@ -935,7 +974,7 @@ fn allocate_stacked_screen_inner(req: LayoutRequest) -> ScreenLayout {
     let h = req.height;
     let w = req.width;
     if h == 0 {
-        return stack_screen(LayoutMode::Normal, w, h, [0; 11]);
+        return stack_screen(LayoutMode::Normal, w, h, [0; 11], req.rail_cols);
     }
 
     let has_perm = req.permission;
@@ -1158,6 +1197,7 @@ fn allocate_stacked_screen_inner(req: LayoutRequest) -> ScreenLayout {
             w,
             h,
             [0, 0, card_h, confirmation, 0, 0, 0, 0, 0, 0, 0],
+            req.rail_cols,
         );
     }
 
@@ -1177,6 +1217,7 @@ fn allocate_stacked_screen_inner(req: LayoutRequest) -> ScreenLayout {
             w,
             h,
             [0, 0, card_h, confirmation, 0, 0, 0, 0, 0, input, 0],
+            req.rail_cols,
         );
     }
 
@@ -1250,6 +1291,7 @@ fn allocate_stacked_screen_inner(req: LayoutRequest) -> ScreenLayout {
             input,
             footer,
         ],
+        req.rail_cols,
     ))
 }
 
@@ -1273,6 +1315,7 @@ fn fold_header_into_status_row(mut screen: ScreenLayout) -> ScreenLayout {
         &mut screen.queue_list,
         &mut screen.input,
         &mut screen.footer,
+        &mut screen.rail,
     ] {
         if band.y >= header_bottom {
             band.y = band.y.saturating_sub(lift);
@@ -1312,7 +1355,7 @@ fn restack_overlay_fallback_as_tiny(req: &LayoutRequest, stacked: ScreenLayout) 
             parts[2] = extra;
         }
     }
-    stack_screen(mode, req.width, req.height, parts)
+    stack_screen(mode, req.width, req.height, parts, req.rail_cols)
 }
 
 pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
@@ -1639,6 +1682,7 @@ mod tests {
             queue_focused: false,
             todo_list_rows: 0,
             input_content_rows: 1,
+            rail_cols: 0,
         }
     }
 
@@ -1852,6 +1896,173 @@ mod tests {
         if tiny.header.height > 0 {
             assert_eq!(tiny.header.width, 1);
         }
+    }
+
+    fn left_stack_bands(screen: &ScreenLayout) -> [(&'static str, Rect); 9] {
+        [
+            ("transcript", screen.transcript),
+            ("card", screen.card),
+            ("confirmation", screen.confirmation),
+            ("cue", screen.cue),
+            ("toast", screen.toast),
+            ("status", screen.status),
+            ("todo_list", screen.todo_list),
+            ("queue_list", screen.queue_list),
+            ("input", screen.input),
+        ]
+    }
+
+    #[test]
+    fn allocate_screen_opens_a_30_col_rail_at_80() {
+        let mut open = req(80, 24);
+        open.rail_cols = 30;
+        let screen = allocate_screen(open);
+        let pad = outer_hpad(80);
+        assert_eq!(pad, 2);
+        assert_eq!(outer_vpad(24), 1);
+        assert_eq!(
+            screen.transcript.y, 1,
+            "rail starts under the one-row blank"
+        );
+        for (name, rect) in left_stack_bands(&screen) {
+            assert_eq!(rect.x, pad, "{name} keeps the single outer pad");
+            assert_eq!(rect.width, 46, "{name} uses the left stack");
+        }
+        assert_eq!(screen.rail.x, screen.transcript.right());
+        assert_eq!(screen.rail.width, 30);
+        assert_eq!(screen.rail.y, screen.transcript.y);
+        assert_eq!(screen.rail.bottom(), screen.input.bottom());
+        assert!(screen.footer.height > 0);
+        assert_eq!(screen.rail.bottom(), screen.footer.y);
+
+        let closed = allocate_screen(req(80, 24));
+        assert_eq!(closed.rail.width, 0);
+        assert_eq!(closed.rail.height, 0);
+        assert_eq!(closed.transcript.width, 76);
+    }
+
+    #[test]
+    fn allocate_screen_keeps_the_footer_on_the_full_inner_width() {
+        let mut open = req(80, 24);
+        open.rail_cols = 30;
+        let screen = allocate_screen(open);
+        assert_eq!(screen.footer.x, outer_hpad(80));
+        assert_eq!(screen.footer.width, 76);
+        assert_eq!(screen.footer.right(), screen.rail.right());
+        assert!(screen.transcript.width < screen.footer.width);
+        assert_eq!(
+            screen.footer.height,
+            allocate_screen(req(80, 24)).footer.height
+        );
+    }
+
+    #[test]
+    fn allocate_screen_hides_the_rail_when_the_left_stack_would_be_under_44() {
+        for width in 1..=77 {
+            let mut squeezed = req(width, 24);
+            squeezed.rail_cols = 30;
+            let screen = allocate_screen(squeezed);
+            assert_eq!(screen.rail.width, 0, "width {width}");
+            assert_eq!(screen.rail.height, 0, "width {width}");
+            let plain = allocate_screen(req(width, 24));
+            assert_eq!(screen.transcript, plain.transcript, "width {width}");
+            assert_eq!(screen.input, plain.input, "width {width}");
+            assert_eq!(screen.footer, plain.footer, "width {width}");
+            assert_eq!(screen.card, plain.card, "width {width}");
+        }
+
+        let mut fits = req(78, 24);
+        fits.rail_cols = 30;
+        let screen = allocate_screen(fits);
+        let pad = outer_hpad(78);
+        let inner = 78u16.saturating_sub(pad.saturating_mul(2));
+        assert_eq!(pad, 2);
+        assert_eq!(inner, 74);
+        assert_eq!(screen.transcript.x, pad);
+        assert_eq!(screen.transcript.width, 44);
+        assert_eq!(screen.input.width, 44);
+        assert_eq!(screen.footer.x, pad);
+        assert_eq!(screen.footer.width, inner);
+        assert_eq!(screen.rail.x, screen.transcript.right());
+        assert_eq!(screen.rail.width, 30);
+        assert!(screen.rail.height > 0);
+        assert_eq!(screen.rail.y, screen.transcript.y);
+        assert_eq!(screen.rail.bottom(), screen.input.bottom());
+        assert_eq!(screen.rail.bottom(), screen.footer.y);
+    }
+
+    #[test]
+    fn allocate_screen_rail_is_outside_heights_sum() {
+        let mut open = req(80, 24);
+        open.rail_cols = 30;
+        let screen = allocate_screen(open);
+        let plain = allocate_screen(req(80, 24));
+        assert!(screen.rail.height > 0);
+        assert_eq!(screen.heights_sum(), plain.heights_sum());
+        assert_eq!(screen.transcript.height, plain.transcript.height);
+        assert_eq!(screen.input.height, plain.input.height);
+        assert_eq!(screen.footer.height, plain.footer.height);
+        assert_eq!(screen.transcript.y, plain.transcript.y);
+        assert_eq!(screen.input.y, plain.input.y);
+        assert_eq!(screen.footer.y, plain.footer.y);
+        let stacked = screen
+            .header
+            .height
+            .saturating_add(screen.transcript.height)
+            .saturating_add(screen.confirmation.height)
+            .saturating_add(screen.cue.height)
+            .saturating_add(screen.toast.height)
+            .saturating_add(screen.status.height)
+            .saturating_add(screen.todo_list.height)
+            .saturating_add(screen.queue_list.height)
+            .saturating_add(screen.input.height)
+            .saturating_add(screen.footer.height);
+        assert_eq!(screen.heights_sum(), stacked);
+        assert!(stacked.saturating_add(screen.rail.height) > stacked);
+        assert!(screen.heights_sum() <= 24);
+    }
+
+    #[test]
+    fn allocate_screen_hides_the_rail_for_tiny_modes() {
+        let mut perm = req(80, 16);
+        perm.rail_cols = 30;
+        perm.permission = true;
+        perm.permission_body_lines = 8;
+        perm.permission_footer_lines = PERMISSION_CHOICES.len() as u16;
+        perm.cue = true;
+        perm.toast = true;
+        perm.status = true;
+        perm.input_content_rows = 6;
+        let screen = allocate_screen(perm);
+        assert_eq!(screen.mode, LayoutMode::PermissionTiny);
+        assert_eq!(screen.rail.width, 0);
+        assert_eq!(screen.rail.height, 0);
+        assert_eq!(screen.card.width, 76);
+
+        let mut slash = req(80, 16);
+        slash.rail_cols = 30;
+        slash.slash_rows = 8;
+        slash.cue = true;
+        slash.toast = true;
+        slash.status = true;
+        slash.input_content_rows = 6;
+        let screen = allocate_screen(slash);
+        assert_eq!(screen.mode, LayoutMode::SlashTiny);
+        assert_eq!(screen.rail.width, 0);
+        assert_eq!(screen.rail.height, 0);
+        assert_eq!(screen.input.width, 76);
+
+        let mut normal = req(80, 24);
+        normal.rail_cols = 30;
+        normal.permission = true;
+        normal.permission_body_lines = 4;
+        normal.permission_footer_lines = 4;
+        let screen = allocate_screen(normal);
+        assert_eq!(screen.mode, LayoutMode::Normal);
+        assert_eq!(screen.rail.width, 30);
+        assert_eq!(screen.transcript.width, 46);
+        assert_eq!(screen.card.width, 46);
+        assert!(screen.card.bottom() <= screen.transcript.bottom());
     }
 
     #[test]

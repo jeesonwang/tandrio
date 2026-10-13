@@ -146,6 +146,7 @@ impl TuiView {
             queue_list_rows: self.overlays.queue_list_rows(self.queued.len()),
             queue_focused: self.overlays.queue_focused(),
             input_content_rows: estimated.lines.len() as u16,
+            rail_cols: 0,
         });
         if modal_toast {
             screen.toast = Rect::new(screen.input.x, overlay_area.bottom(), screen.input.width, 1);
