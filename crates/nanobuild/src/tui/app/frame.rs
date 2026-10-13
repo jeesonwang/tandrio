@@ -68,6 +68,7 @@ impl TuiView {
             rewind_rows,
             delete_rows,
         } = self.overlays.layout();
+        let inner_w = width.saturating_sub(2);
         let agents_rows = if self.overlays.agents.is_some() {
             subagents_overlay::render_lines(&self.subagents, inner_w.max(1)).len()
         } else {
