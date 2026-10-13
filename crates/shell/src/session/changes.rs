@@ -479,6 +479,16 @@ impl ChangesLedger {
         self.lock().inflight > 0
     }
 
+    /// Popped diffs have reached the save gate, and every save has finished.
+    #[cfg(test)]
+    fn persist_idle(&self) -> bool {
+        let inner = self.lock();
+        inner.inflight == 0
+            && inner.unscheduled_diffs == 0
+            && inner.jobs.is_empty()
+            && self.saves.inflight.load(Ordering::SeqCst) == 0
+    }
+
     #[cfg(test)]
     fn persists_closed(&self) -> bool {
         self.lock().persist_closed
@@ -703,12 +713,13 @@ impl ChangesLedger {
             let mut inner = self.lock();
             let open = inner.store.as_ref().is_some_and(|store| !store.unavailable);
             if open {
+                let superseded = diff_failure_already_superseded(&id, &inner.files);
                 if applied == Some(true) {
                     let versions = versions_for_clear(&id, &inner.files);
                     if let Some(store) = inner.store.as_mut() {
                         clear_saved_failure(store, &id, &versions);
                     }
-                } else if applied.is_none() {
+                } else if applied.is_none() && !superseded {
                     if let Some(store) = inner.store.as_mut() {
                         store.failed.insert(id);
                         store.save_failed = true;
@@ -718,6 +729,19 @@ impl ChangesLedger {
             publish(&mut inner, &self.parent_session_id);
         }
         self.note_inflight(-1);
+    }
+}
+
+/// A failed diff is already stale when this file's version moved on before
+/// the replace finished. The newer commit's clear has run, and no later save
+/// of this path is guaranteed to drop the id. An equal version is still the
+/// outstanding stats save.
+fn diff_failure_already_superseded(id: &PersistId, files: &BTreeMap<String, FileRec>) -> bool {
+    match id {
+        PersistId::Diff { path, version } => {
+            files.get(path).is_some_and(|file| file.version > *version)
+        }
+        _ => false,
     }
 }
 
@@ -1053,6 +1077,11 @@ fn commit_op(
             })?,
         };
         let applied = apply_persist(&mut inner, op);
+        if !applied {
+            // apply_diff rejected this diff. The decoded ledger did not change,
+            // so replacing the sidecar can only fail and record the stale id.
+            return Ok(false);
+        }
         let encoded = inner.encode(parent_id, cwd);
         let bytes = serde_json::to_vec(&encoded).map_err(|err| std::io::Error::other(err))?;
         chat::write_changes_bytes_atomic(session_path, &bytes)?;
@@ -3783,6 +3812,110 @@ mod tests {
             saved.files.iter().any(|file| file.path == "b.txt"),
             "{saved:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn session_changes_held_diff_replace_after_supersede_does_not_stick() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let session = cwd.join("parent.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        let ledger = ChangesLedger::open_new("parent".into(), cwd.clone(), session.clone()).await;
+        ledger.wait_saves().await;
+        let changes = chat::changes_path_for(&session);
+        let path = cwd.join("a.txt");
+
+        ledger.hold_diffs_for_test(true);
+        assert!(commit(&ledger, &cwd, "a.txt", "A\n", call("parent", "t1", "a")).await);
+        wait_diff_computing(&ledger).await;
+        assert_eq!(ledger.version_of("a.txt"), Some(1));
+
+        // Version moves on while the popped diff is still held, and that
+        // confirm commits before the old replace runs.
+        let zero_origin = call("parent", "t2", "a-zero");
+        let zero_ctx = context(&cwd, &ledger, &zero_origin);
+        let zero_token = ledger.before_write(&zero_ctx, &path).await.expect("token");
+        std::fs::remove_file(&path).unwrap();
+        ledger.after_write(&zero_ctx, zero_token, true).await;
+        ledger.wait_saves().await;
+        assert_eq!(ledger.version_of("a.txt"), Some(2));
+        let hidden = ledger.snapshot();
+        assert!(
+            hidden.files.iter().all(|file| file.path != "a.txt"),
+            "{hidden:?}"
+        );
+        assert!(
+            hidden.durable,
+            "zero-net confirm should be saved: {hidden:?}"
+        );
+
+        chat::persist_fault::fail_atomic_replace_for(changes.clone());
+        ledger.hold_diffs_for_test(false);
+        let started = tokio::time::Instant::now();
+        while !ledger.persist_idle() {
+            if started.elapsed() > Duration::from_secs(5) {
+                panic!("held diff save did not finish");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let snap = ledger.snapshot();
+        assert!(
+            snap.durable,
+            "superseded diff replace stuck Changes not saved: {snap:?}"
+        );
+        assert_eq!(ledger.version_of("a.txt"), Some(2));
+        assert!(
+            snap.files.iter().all(|file| file.path != "a.txt"),
+            "{snap:?}"
+        );
+        let bytes = chat::read_changes_bytes(&session)
+            .unwrap()
+            .expect("sidecar");
+        let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let disk_version = stored["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|file| {
+                if file["path"].as_str() == Some("a.txt") {
+                    file["version"].as_u64()
+                } else {
+                    None
+                }
+            });
+        assert_eq!(
+            disk_version,
+            Some(2),
+            "sidecar is not the superseded version"
+        );
+        let _ = chat::persist_fault::take_fail_atomic_replace(&changes);
+
+        // The stats save for the current version must still stay failed.
+        ledger.hold_diffs_for_test(true);
+        assert!(commit(&ledger, &cwd, "b.txt", "B\n", call("parent", "t3", "b")).await);
+        wait_diff_computing(&ledger).await;
+        assert_eq!(ledger.version_of("b.txt"), Some(1));
+        chat::persist_fault::fail_atomic_replace_for(changes);
+        ledger.hold_diffs_for_test(false);
+        let failed = until_saved(&ledger, "b.txt", Some(1), false).await;
+        assert_eq!(ledger.version_of("b.txt"), Some(1));
+        assert!(!failed.durable, "{failed:?}");
+
+        ledger
+            .save_now(super::PersistOp::Diff {
+                path: "b.txt".into(),
+                version: 1,
+                added: 1,
+                removed: 0,
+            })
+            .await;
+        ledger.wait_saves().await;
+        let saved = ledger.snapshot();
+        assert!(
+            saved.durable,
+            "older superseded diff was recorded after its version moved on: {saved:?}"
+        );
+        assert_eq!(file(&saved, "b.txt").additions, Some(1));
     }
 
     #[tokio::test]
