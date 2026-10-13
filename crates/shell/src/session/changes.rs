@@ -2838,6 +2838,21 @@ mod tests {
         assert_eq!(row.deletions, Some(0));
     }
 
+    fn bash_background_script(command: &str, call_id: &str) -> ScriptedResponse {
+        let arguments = serde_json::json!({ "command": command, "background": true }).to_string();
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: call_id.into(),
+                    name: "bash".into(),
+                    arguments,
+                }],
+            ),
+        }])
+    }
+
     fn write_script(path: &str, content: &str, call_id: &str) -> ScriptedResponse {
         let arguments = serde_json::json!({ "path": path, "content": content }).to_string();
         ScriptedResponse::Events(vec![SamplingEvent::Completed {
@@ -3178,18 +3193,24 @@ mod tests {
         let first = ready_changes(&parent).await;
         assert_eq!(file(&first, "shared.txt").additions, Some(1));
         let config = parent.snapshot_for_subagent().await.expect("child config");
-        let child = crate::ChildSessionFactory::new(
+        let factory = crate::ChildSessionFactory::new(
             parent.permission(),
             parent.file_op_lock().expect("lock"),
             cwd.join("children"),
         )
-        .with_changes(parent.changes_ledger().expect("ledger"))
-        .create(config)
-        .await
-        .expect("child");
+        .with_changes(parent.changes_ledger().expect("ledger"));
+        let child = factory.create(config.clone()).await.expect("child");
+        let child_b = factory.create(config).await.expect("second child");
+        assert_ne!(child.session_id(), parent.session_id());
+        assert_ne!(child_b.session_id(), parent.session_id());
+        assert_ne!(child.session_id(), child_b.session_id());
         assert!(Arc::ptr_eq(
             &parent.changes_ledger().expect("parent ledger"),
             &child.changes_ledger().expect("child ledger"),
+        ));
+        assert!(Arc::ptr_eq(
+            &parent.changes_ledger().expect("parent ledger"),
+            &child_b.changes_ledger().expect("second ledger"),
         ));
         let ledger = child.changes_ledger().expect("ledger");
         assert!(
@@ -3202,16 +3223,38 @@ mod tests {
             )
             .await
         );
+        let absolute = cwd.join("shared.txt");
+        assert!(absolute.is_absolute());
+        assert!(
+            commit(
+                &ledger,
+                &cwd,
+                absolute.to_str().expect("utf8 path"),
+                "parent\nchild\nabsolute\n",
+                call(&child_b.session_id(), "1", "child-2"),
+            )
+            .await
+        );
         let snap = settled(&ledger).await;
         assert_eq!(snap.files.len(), 1, "{snap:?}");
+        assert!(
+            snap.files.iter().all(|row| row.path == "shared.txt"),
+            "relative and absolute writes became two rows: {snap:?}"
+        );
         assert_eq!(file(&snap, "shared.txt").status, FileChangeStatus::Added);
-        assert_eq!(file(&snap, "shared.txt").additions, Some(2));
+        assert_eq!(file(&snap, "shared.txt").additions, Some(3));
         assert_eq!(parent.changes().files.len(), 1);
+        assert_eq!(
+            disk_paths(&parent.session_path()),
+            vec!["shared.txt".to_string()]
+        );
+        child_b.shutdown().await.unwrap();
         child.shutdown().await.unwrap();
         parent.shutdown().await.unwrap();
         let resumed = open_resume(&cwd, Vec::new()).await;
         let loaded = ready_changes(&resumed).await;
-        assert_eq!(file(&loaded, "shared.txt").additions, Some(2));
+        assert_eq!(loaded.files.len(), 1, "{loaded:?}");
+        assert_eq!(file(&loaded, "shared.txt").additions, Some(3));
         resumed.shutdown().await.unwrap();
     }
 
@@ -3392,7 +3435,11 @@ mod tests {
         let cwd = std::fs::canonicalize(dir.path()).unwrap();
         let handle = open_new(
             &cwd,
-            vec![write_script("note.txt", "one\ntwo\n", "c1"), text_script("wrote")],
+            vec![
+                write_script("note.txt", "one\ntwo\n", "c1"),
+                bash_background_script("sleep 30", "c2"),
+                text_script("wrote"),
+            ],
         )
         .await;
         let mut events = handle.subscribe().expect("events");
@@ -3400,6 +3447,11 @@ mod tests {
             prompt(&handle, "p1", "write").await,
             TurnOutcome::Completed { .. }
         ));
+        let running = handle.running_tasks();
+        assert!(
+            running.iter().any(|task| task.command == "sleep 30"),
+            "background command must stay running without an extra poll: {running:?}"
+        );
         let first = ready_changes(&handle).await;
         assert_eq!(first.totals(), Some((2, 0)));
         while let Ok(event) = events.try_recv() {
