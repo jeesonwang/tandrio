@@ -60,6 +60,9 @@ struct Inner {
     completed: HashSet<OpKey>,
     jobs: VecDeque<DiffJob>,
     inflight: usize,
+    /// Popped diffs that have not reached the save gate yet.
+    unscheduled_diffs: usize,
+    persist_closed: bool,
     display: Vec<mpsc::UnboundedSender<SessionChangesSnapshot>>,
     store: Option<StoreState>,
 }
@@ -69,6 +72,8 @@ struct StoreState {
     unavailable: bool,
     save_failed: bool,
     durable_ok: bool,
+    /// Operations whose memory update never landed. Cleared one id at a time.
+    failed: HashSet<PersistId>,
 }
 
 struct FileRec {
@@ -132,6 +137,15 @@ enum RewindOp {
     Unconfirmed {
         path: String,
     },
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum PersistId {
+    EnsureEmpty,
+    Pending(OpKey),
+    Confirm(OpKey),
+    Diff { path: String, version: u64 },
+    Rewind(Vec<(String, u8)>),
 }
 
 enum PersistOp {
@@ -291,6 +305,7 @@ impl ChangesLedger {
                 unavailable: false,
                 save_failed: false,
                 durable_ok: false,
+                failed: HashSet::new(),
             });
             let ledger = Self::boot(parent_session_id, cwd, inner);
             ledger.persist_now(PersistOp::EnsureEmpty);
@@ -311,6 +326,7 @@ impl ChangesLedger {
                     unavailable: false,
                     save_failed: false,
                     durable_ok: true,
+                    failed: HashSet::new(),
                 });
                 ledger
             }
@@ -325,6 +341,7 @@ impl ChangesLedger {
             unavailable: true,
             save_failed: false,
             durable_ok: false,
+            failed: HashSet::new(),
         });
         Self::boot(parent_session_id, cwd, inner)
     }
@@ -336,6 +353,30 @@ impl ChangesLedger {
                 return;
             }
             notified.await;
+        }
+    }
+
+    pub(crate) fn stores_session(&self, session_path: &Path) -> bool {
+        self.lock()
+            .store
+            .as_ref()
+            .is_some_and(|store| store.session_path == session_path)
+    }
+
+    /// Refuse new saves, wait for in-flight saves and diffs already computing,
+    /// and return before the sidecar is removed.
+    pub(crate) async fn quiesce_for_delete(&self) {
+        self.close_persists();
+        loop {
+            let saves_done = self.saves.done.notified();
+            let work_done = self.work.notified();
+            if self.delete_idle() {
+                return;
+            }
+            tokio::select! {
+                _ = saves_done => {}
+                _ = work_done => {}
+            }
         }
     }
 
@@ -381,6 +422,16 @@ impl ChangesLedger {
         if !hold {
             self.work.notify_waiters();
         }
+    }
+
+    #[cfg(test)]
+    fn diff_computing(&self) -> bool {
+        self.lock().inflight > 0
+    }
+
+    #[cfg(test)]
+    fn persists_closed(&self) -> bool {
+        self.lock().persist_closed
     }
 
     pub fn subscribe_display(&self) -> mpsc::UnboundedReceiver<SessionChangesSnapshot> {
@@ -435,7 +486,66 @@ impl ChangesLedger {
 
     fn enqueue(&self, job: DiffJob) {
         self.lock().jobs.push_back(job);
-        self.work.notify_one();
+        self.work.notify_waiters();
+    }
+
+    fn close_persists(&self) {
+        {
+            let mut inner = self.lock();
+            inner.persist_closed = true;
+            inner.jobs.clear();
+        }
+        self.work.notify_waiters();
+    }
+
+    fn delete_idle(&self) -> bool {
+        let inner = self.lock();
+        inner.persist_closed
+            && inner.unscheduled_diffs == 0
+            && self.saves.inflight.load(Ordering::SeqCst) == 0
+    }
+
+    fn is_persist_closed(&self) -> bool {
+        self.lock().persist_closed
+    }
+
+    /// Pop one diff, or drop queued work once persists are closed.
+    /// The popped job stays in `unscheduled_diffs` until the save gate.
+    fn take_diff_job(&self) -> Option<DiffJob> {
+        let mut inner = self.lock();
+        if inner.persist_closed {
+            inner.jobs.clear();
+            return None;
+        }
+        let job = inner.jobs.pop_front()?;
+        inner.inflight += 1;
+        inner.unscheduled_diffs += 1;
+        Some(job)
+    }
+
+    fn abandon_held_diff(&self) {
+        {
+            let mut inner = self.lock();
+            inner.inflight = inner.inflight.saturating_sub(1);
+            inner.unscheduled_diffs = inner.unscheduled_diffs.saturating_sub(1);
+        }
+        self.work.notify_waiters();
+    }
+
+    fn begin_save(&self) -> Option<PathBuf> {
+        let inner = self.lock();
+        if inner.persist_closed {
+            return None;
+        }
+        let Some(store) = inner.store.as_ref() else {
+            return None;
+        };
+        if store.unavailable {
+            return None;
+        }
+        let path = store.session_path.clone();
+        self.saves.inflight.fetch_add(1, Ordering::SeqCst);
+        Some(path)
     }
 
     fn complete_job(&self, job: DiffJob, added: usize, removed: usize) {
@@ -454,17 +564,6 @@ impl ChangesLedger {
             .is_some_and(|store| store.unavailable)
     }
 
-    fn persisting(&self) -> bool {
-        self.lock()
-            .store
-            .as_ref()
-            .is_some_and(|store| !store.unavailable)
-    }
-
-    fn store_path(&self) -> Option<PathBuf> {
-        self.lock().store.as_ref().map(|store| store.session_path.clone())
-    }
-
     fn note_inflight(&self, delta: isize) {
         if delta > 0 {
             self.saves.inflight.fetch_add(delta as usize, Ordering::SeqCst);
@@ -480,62 +579,77 @@ impl ChangesLedger {
     }
 
     fn persist_now(&self, op: PersistOp) {
-        if !self.persisting() {
-            return;
-        }
-        let Some(path) = self.store_path() else {
+        let id = persist_id(&op);
+        let Some(path) = self.begin_save() else {
             return;
         };
         let parent_id = self.parent_session_id.clone();
         let cwd = self.cwd_canon.clone();
-        self.note_inflight(1);
         let result = commit_op(&path, &parent_id, &cwd, op);
-        self.finish_save(Ok(result));
+        self.finish_save(id, Ok(result));
     }
 
     async fn save_now(&self, op: PersistOp) {
-        if !self.persisting() {
-            return;
-        }
-        let Some(path) = self.store_path() else {
+        let id = persist_id(&op);
+        let Some(path) = self.begin_save() else {
             return;
         };
         let parent_id = self.parent_session_id.clone();
         let cwd = self.cwd_canon.clone();
-        self.note_inflight(1);
         let result =
             tokio::task::spawn_blocking(move || commit_op(&path, &parent_id, &cwd, op)).await;
-        self.finish_save(result);
+        self.finish_save(id, result);
     }
 
     fn schedule_diff_save(self: &Arc<Self>, op: PersistOp) {
-        if !self.persisting() {
-            return;
-        }
-        let Some(path) = self.store_path() else {
-            return;
-        };
+        let id = persist_id(&op);
         let parent_id = self.parent_session_id.clone();
         let cwd = self.cwd_canon.clone();
+        let path = {
+            let mut inner = self.lock();
+            inner.unscheduled_diffs = inner.unscheduled_diffs.saturating_sub(1);
+            if inner.persist_closed {
+                None
+            } else {
+                match inner.store.as_ref() {
+                    Some(store) if !store.unavailable => {
+                        self.saves.inflight.fetch_add(1, Ordering::SeqCst);
+                        Some(store.session_path.clone())
+                    }
+                    _ => None,
+                }
+            }
+        };
+        self.work.notify_waiters();
+        let Some(path) = path else {
+            return;
+        };
         let ledger = Arc::clone(self);
-        ledger.note_inflight(1);
         tokio::spawn(async move {
             let result =
                 tokio::task::spawn_blocking(move || commit_op(&path, &parent_id, &cwd, op)).await;
-            ledger.finish_save(result);
+            ledger.finish_save(id, result);
         });
     }
 
-    fn finish_save(&self, result: Result<std::io::Result<()>, tokio::task::JoinError>) {
+    fn finish_save(
+        &self,
+        id: PersistId,
+        result: Result<std::io::Result<()>, tokio::task::JoinError>,
+    ) {
         let saved = matches!(result, Ok(Ok(())));
         {
             let mut inner = self.lock();
             if let Some(store) = inner.store.as_mut() {
                 if !store.unavailable {
                     if saved {
-                        store.save_failed = false;
-                        store.durable_ok = true;
+                        store.failed.remove(&id);
+                        store.save_failed = !store.failed.is_empty();
+                        if !store.save_failed {
+                            store.durable_ok = true;
+                        }
                     } else {
+                        store.failed.insert(id);
                         store.save_failed = true;
                     }
                 }
@@ -653,22 +767,29 @@ async fn diff_worker(weak: Weak<ChangesLedger>) {
         let Some(ledger) = weak.upgrade() else {
             return;
         };
-        if ledger.hold_diffs.load(Ordering::SeqCst) {
-            let work = Arc::clone(&ledger.work);
-            drop(ledger);
-            work.notified().await;
-            continue;
-        }
-        let job = {
-            let mut inner = ledger.lock();
-            if let Some(job) = inner.jobs.pop_front() {
-                inner.inflight += 1;
-                Some(job)
-            } else {
-                None
-            }
-        };
+        let job = ledger.take_diff_job();
         if let Some(job) = job {
+            let mut ledger = ledger;
+            loop {
+                if !ledger.hold_diffs.load(Ordering::SeqCst) || ledger.is_persist_closed() {
+                    break;
+                }
+                let work = Arc::clone(&ledger.work);
+                let notified = work.notified();
+                if !ledger.hold_diffs.load(Ordering::SeqCst) || ledger.is_persist_closed() {
+                    break;
+                }
+                drop(ledger);
+                notified.await;
+                let Some(next) = weak.upgrade() else {
+                    return;
+                };
+                ledger = next;
+            }
+            if ledger.is_persist_closed() {
+                ledger.abandon_held_diff();
+                continue;
+            }
             let (added, removed) = text_line_delta(&job.before, &job.after);
             let save = PersistOp::Diff {
                 path: job.path.clone(),
@@ -943,6 +1064,52 @@ fn restore_latest(inner: &mut Inner, path: &str, bytes: Option<&[u8]>) -> Option
         before,
         after: after_text,
     })
+}
+
+fn persist_id(op: &PersistOp) -> PersistId {
+    match op {
+        PersistOp::EnsureEmpty => PersistId::EnsureEmpty,
+        PersistOp::Pending {
+            path,
+            executor,
+            turn,
+            call,
+            ..
+        } => PersistId::Pending(fallback_key(executor, turn, call, path)),
+        PersistOp::Confirm {
+            path,
+            executor,
+            turn,
+            call,
+            ..
+        } => PersistId::Confirm(fallback_key(executor, turn, call, path)),
+        PersistOp::Diff { path, version, .. } => PersistId::Diff {
+            path: path.clone(),
+            version: *version,
+        },
+        PersistOp::Rewind(ops) => PersistId::Rewind(
+            ops.iter()
+                .map(|op| match op {
+                    RewindOp::Confirmed { path, .. } => (path.clone(), 1),
+                    RewindOp::Unconfirmed { path } => (path.clone(), 0),
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn fallback_key(
+    executor: &Option<String>,
+    turn: &Option<String>,
+    call: &Option<String>,
+    path: &str,
+) -> OpKey {
+    OpKey {
+        executor: executor.clone().unwrap_or_default(),
+        turn: turn.clone().unwrap_or_default(),
+        call: call.clone().unwrap_or_default(),
+        path: path.to_string(),
+    }
 }
 
 fn op_key(
@@ -3040,6 +3207,135 @@ mod tests {
         assert_eq!(file(&next, "note.txt").additions, Some(1));
         assert_eq!(next.totals(), Some((1, 0)));
         resumed.shutdown().await.unwrap();
+    }
+
+    fn disk_paths(session: &Path) -> Vec<String> {
+        let bytes = chat::read_changes_bytes(session).unwrap().expect("sidecar");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|file| file["path"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn session_changes_delete_while_diff_computes_leaves_no_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let handle = open_new(&cwd, Vec::new()).await;
+        let ledger = handle.changes_ledger().expect("ledger");
+        ledger.hold_diffs_for_test(true);
+        assert!(commit(
+            &ledger,
+            &cwd,
+            "note.txt",
+            "a\nb\n",
+            call("parent", "t1", "c1"),
+        )
+        .await);
+        let started = tokio::time::Instant::now();
+        while !ledger.diff_computing() {
+            if started.elapsed() > Duration::from_secs(5) {
+                panic!("diff did not start computing");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let sidecar = chat::changes_path_for(&handle.session_path());
+        assert!(
+            sidecar.exists(),
+            "confirmed version is durable before delete"
+        );
+
+        let release = Arc::clone(&ledger);
+        let releaser = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            while !release.persists_closed() {
+                if started.elapsed() > Duration::from_secs(5) {
+                    panic!("delete did not stop persists");
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            release.hold_diffs_for_test(false);
+        });
+        timeout(Duration::from_secs(5), handle.delete())
+            .await
+            .expect("delete timed out")
+            .expect("delete reply");
+        releaser.await.expect("releaser");
+        let settle = tokio::time::Instant::now();
+        while settle.elapsed() < Duration::from_millis(200) {
+            assert!(
+                !sidecar.exists(),
+                "in-flight diff recreated the changes sidecar after delete"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn session_changes_failed_save_stays_unsaved_until_that_op_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let session = cwd.join("parent.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        let ledger = ChangesLedger::open_new("parent".into(), cwd.clone(), session.clone()).await;
+        ledger.wait_saves().await;
+        assert!(ledger.snapshot().durable, "empty ledger should be durable");
+
+        // Pending save succeeds; the confirm of a.txt fails once.
+        chat::persist_fault::fail_atomic_replace_after(chat::changes_path_for(&session), 1);
+        assert!(commit(&ledger, &cwd, "a.txt", "A\n", call("parent", "t1", "a")).await);
+        settled(&ledger).await;
+        ledger.wait_saves().await;
+        assert!(
+            !ledger.snapshot().durable,
+            "failed confirm must stay not saved after its own diff save"
+        );
+
+        assert!(commit(&ledger, &cwd, "b.txt", "B\n", call("parent", "t1", "b")).await);
+        settled(&ledger).await;
+        ledger.wait_saves().await;
+        let snap = ledger.snapshot();
+        assert!(
+            !snap.durable,
+            "a later save of another path cleared the failed save: {snap:?}"
+        );
+        assert!(
+            snap.files.iter().any(|file| file.path == "a.txt"),
+            "{snap:?}"
+        );
+        assert!(
+            snap.files.iter().any(|file| file.path == "b.txt"),
+            "{snap:?}"
+        );
+        let stored = disk_paths(&session);
+        assert!(
+            !stored.iter().any(|path| path == "a.txt"),
+            "failed path landed on disk: {stored:?}"
+        );
+        assert!(stored.iter().any(|path| path == "b.txt"), "{stored:?}");
+
+        ledger
+            .save_now(super::PersistOp::Confirm {
+                path: "a.txt".into(),
+                executor: Some("parent".into()),
+                turn: Some("t1".into()),
+                call: Some("a".into()),
+                before: super::RawSnap::Absent,
+                after: super::RawSnap::Bytes(b"A\n".to_vec()),
+                write_ok: true,
+            })
+            .await;
+        ledger.wait_saves().await;
+        assert!(
+            ledger.snapshot().durable,
+            "committing the failed operation should clear the flag"
+        );
+        let stored = disk_paths(&session);
+        assert!(stored.iter().any(|path| path == "a.txt"), "{stored:?}");
+        assert!(stored.iter().any(|path| path == "b.txt"), "{stored:?}");
     }
 
     #[tokio::test]
