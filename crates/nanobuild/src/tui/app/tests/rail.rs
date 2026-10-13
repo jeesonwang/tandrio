@@ -431,6 +431,141 @@ fn rail_paints_changes_and_running() {
     assert!(!buffer_has(&unsaved, "src/session.rs"));
 }
 
+#[test]
+fn rail_paints_known_diff_counts_without_path_tokens() {
+    let mut elapsed = running_agent("ship");
+    elapsed.segment_started_at = Some(chrono::Utc::now().to_rfc3339());
+    elapsed.follow_up = Some(tools::SubagentDelivery::Steer);
+    let mut queued = running_agent("");
+    queued.agent_id = "agent-2".to_string();
+    queued.task_line = None;
+    queued.follow_up = Some(tools::SubagentDelivery::Queue);
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.subagents = vec![elapsed, queued];
+    v.changes = changes_snapshot(
+        ChangesAvailability::Ready,
+        true,
+        vec![
+            FileChangeSnapshot {
+                path: "foo-2".to_string(),
+                status: FileChangeStatus::Modified,
+                additions: Some(3),
+                deletions: Some(1),
+            },
+            FileChangeSnapshot {
+                path: "2026-10-13".to_string(),
+                status: FileChangeStatus::Added,
+                additions: Some(4),
+                deletions: Some(0),
+            },
+            FileChangeSnapshot {
+                path: "src/a.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                additions: Some(1404),
+                deletions: Some(5),
+            },
+            FileChangeSnapshot {
+                path: "src/b.rs".to_string(),
+                status: FileChangeStatus::Added,
+                additions: Some(2),
+                deletions: Some(1),
+            },
+        ],
+    );
+    v.draw().unwrap();
+
+    let status_y = find_row(&v, "running \u{00b7}").expect("elapsed status");
+    assert_rail_fg(&v, status_y, "running", rgb(RUNNING));
+    assert_rail_fg(&v, status_y, "\u{00b7}", rgb(DIM));
+    let elapsed_text = buffer_row(&v, status_y)
+        .split('\u{00b7}')
+        .nth(1)
+        .expect("elapsed")
+        .split_whitespace()
+        .next()
+        .expect("elapsed token")
+        .to_string();
+    assert_rail_fg(&v, status_y, &elapsed_text, rgb(MUTED));
+    let steer_y = find_row(&v, "steer").expect("steer");
+    assert_rail_fg(&v, steer_y, "steer", rgb(MUTED));
+    let queue_y = find_row(&v, "queue").expect("queue");
+    assert_rail_fg(&v, queue_y, "queue", rgb(MUTED));
+
+    let totals_y = find_row(&v, "+1,413 -7").expect("totals");
+    assert_rail_fg(&v, totals_y, "+1,413", rgb(DIFF_INSERT));
+    assert_rail_fg(&v, totals_y, "-7", rgb(DIFF_DELETE));
+    let dated_y = find_row(&v, "2026-10-13").expect("dated path");
+    assert_rail_fg(&v, dated_y, "A", rgb(FG));
+    assert_rail_fg(&v, dated_y, "2026-10-13", rgb(FG));
+    assert_rail_fg(&v, dated_y, "+4", rgb(DIFF_INSERT));
+    assert_rail_fg(&v, dated_y, "-0", rgb(DIFF_DELETE));
+    let dashed_y = find_row(&v, "foo-2").expect("dashed path");
+    assert_rail_fg(&v, dashed_y, "M", rgb(FG));
+    assert_rail_fg(&v, dashed_y, "foo-2", rgb(FG));
+    assert_rail_fg(&v, dashed_y, "+3", rgb(DIFF_INSERT));
+    assert_rail_fg(&v, dashed_y, "-1", rgb(DIFF_DELETE));
+    let wide_y = find_row(&v, "src/a.rs").expect("comma counts");
+    assert_rail_fg(&v, wide_y, "+1,404", rgb(DIFF_INSERT));
+    assert_rail_fg(&v, wide_y, "-5", rgb(DIFF_DELETE));
+    let more_y = find_row(&v, "+1 more").expect("more");
+    assert_rail_fg(&v, more_y, "+1 more", rgb(MUTED));
+
+    let mut unknown = TuiView::headless_for_test(80, 24);
+    unknown.changes = changes_snapshot(
+        ChangesAvailability::Ready,
+        true,
+        vec![FileChangeSnapshot {
+            path: "notes".to_string(),
+            status: FileChangeStatus::Unknown,
+            additions: None,
+            deletions: None,
+        }],
+    );
+    unknown.draw().unwrap();
+    let unknown_totals = find_row(&unknown, "+? -?").expect("unknown totals");
+    assert_rail_fg(&unknown, unknown_totals, "+? -?", rgb(MUTED));
+    let notes_y = find_row(&unknown, "notes").expect("unknown file");
+    assert_rail_fg(&unknown, notes_y, "?", rgb(MUTED));
+    assert_rail_fg(&unknown, notes_y, "notes", rgb(FG));
+}
+
+fn assert_rail_fg(v: &TuiView, y: u16, needle: &str, color: ratatui::style::Color) {
+    let colors = rail_fgs(v, y, needle);
+    assert!(
+        colors.iter().all(|item| *item == color),
+        "{needle:?} on row {y} is {colors:?}, want {color:?}\n{}",
+        v.test_backend()
+    );
+}
+
+fn rail_fgs(v: &TuiView, y: u16, needle: &str) -> Vec<ratatui::style::Color> {
+    let buf = v.test_backend().buffer();
+    let start_x = v.geometry.transcript_area.right().saturating_add(1);
+    let mut assembled = String::new();
+    let mut starts = Vec::new();
+    for x in start_x..buf.area().width {
+        let symbol = buf[(x, y)].symbol();
+        if symbol.is_empty() {
+            continue;
+        }
+        starts.push((assembled.len(), x));
+        assembled.push_str(symbol);
+    }
+    let byte_at = assembled.find(needle).unwrap_or_else(|| {
+        panic!(
+            "missing {needle:?} in rail row {assembled:?}\n{}",
+            v.test_backend()
+        );
+    });
+    let end = byte_at + needle.len();
+    starts
+        .into_iter()
+        .filter(|(start, _)| *start >= byte_at && *start < end)
+        .map(|(_, x)| buf[(x, y)].fg)
+        .collect()
+}
+
 fn bound_changes(
     id: &str,
     availability: ChangesAvailability,

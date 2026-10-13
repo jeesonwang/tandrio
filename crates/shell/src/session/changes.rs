@@ -616,9 +616,9 @@ impl ChangesLedger {
         Some(path)
     }
 
-    fn complete_job(&self, job: DiffJob, added: usize, removed: usize) {
+    fn complete_job(&self, path: &str, version: u64, added: usize, removed: usize) {
         let mut inner = self.lock();
-        if apply_diff(&mut inner, &job.path, job.version, added, removed) {
+        if apply_diff(&mut inner, path, version, added, removed) {
             inner.revision = inner.revision.saturating_add(1);
             publish(&mut inner, &self.parent_session_id);
         }
@@ -942,14 +942,23 @@ async fn diff_worker(weak: Weak<ChangesLedger>) {
                 ledger.abandon_held_diff();
                 continue;
             }
-            let (added, removed) = text_line_delta(&job.before, &job.after);
+            let DiffJob {
+                path,
+                version,
+                before,
+                after,
+            } = job;
+            let (added, removed) =
+                tokio::task::spawn_blocking(move || text_line_delta(&before, &after))
+                    .await
+                    .expect("diff line count");
             let save = PersistOp::Diff {
-                path: job.path.clone(),
-                version: job.version,
+                path: path.clone(),
+                version,
                 added,
                 removed,
             };
-            ledger.complete_job(job, added, removed);
+            ledger.complete_job(&path, version, added, removed);
             ledger.schedule_diff_save(save);
             continue;
         }
@@ -1802,29 +1811,64 @@ fn relative_path(cwd_lex: &Path, cwd_canon: &Path, path: &Path) -> Option<String
         }
         return None;
     }
-    let parent = path.parent()?;
-    if parent.as_os_str().is_empty() {
+    // before_write runs before missing directories exist. /var and /private/var
+    // only meet after walking up to an ancestor that canonicalize can see.
+    let (ancestor, suffix) = existing_ancestor(&lex)?;
+    let canon_ancestor = std::fs::canonicalize(&ancestor).ok()?;
+    if !canon_ancestor.starts_with(cwd_canon) {
         return None;
     }
-    let canon_parent = std::fs::canonicalize(parent).ok()?;
-    if !canon_parent.starts_with(cwd_canon) {
-        return None;
-    }
-    // The file sits in the workspace root when /var and /private/var differ.
-    let mut parts = if canon_parent == cwd_canon {
+    let mut parts = if canon_ancestor == cwd_canon {
         Vec::new()
     } else {
-        parts_under(&canon_parent, cwd_canon)?
+        parts_under(&canon_ancestor, cwd_canon)?
     };
-    let name = path.file_name()?.to_str()?.to_string();
-    if !valid_part(&name) {
-        return None;
-    }
-    parts.push(name);
+    parts.extend(suffix);
+    // The not-yet-created suffix is accepted only when none of it is a symlink.
     if !walk_regular(cwd_canon, &parts) {
         return None;
     }
     Some(parts.join("/"))
+}
+
+fn existing_ancestor(lex: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let mut suffix = Vec::new();
+    let mut cursor = lex.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(_) => {
+                if suffix.is_empty() {
+                    let name = os_part(cursor.file_name()?)?;
+                    let parent = cursor.parent()?.to_path_buf();
+                    if parent.as_os_str().is_empty() {
+                        return None;
+                    }
+                    return Some((parent, vec![name]));
+                }
+                suffix.reverse();
+                return Some((cursor, suffix));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let name = os_part(cursor.file_name()?)?;
+                suffix.push(name);
+                let parent = cursor.parent()?.to_path_buf();
+                if parent.as_os_str().is_empty() {
+                    return None;
+                }
+                cursor = parent;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn os_part(name: &std::ffi::OsStr) -> Option<String> {
+    let name = name.to_str()?.to_string();
+    if valid_part(&name) {
+        Some(name)
+    } else {
+        None
+    }
 }
 
 fn parts_under(path: &Path, root: &Path) -> Option<Vec<String>> {
@@ -2834,6 +2878,45 @@ mod tests {
         let snap = settled(&ledger).await;
         let row = file(&snap, "root.txt");
         assert_eq!(row.status, FileChangeStatus::Modified);
+        assert_eq!(row.additions, Some(1));
+        assert_eq!(row.deletions, Some(0));
+    }
+
+    #[tokio::test]
+    async fn session_changes_observes_alias_path_before_parent_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(dir.path()).unwrap();
+        let canon_text = canon.to_string_lossy().into_owned();
+        let rest = canon_text.strip_prefix("/private").unwrap_or_else(|| {
+            panic!("this host did not canonicalize the workspace to /private/var: {canon_text}")
+        });
+        let alias = std::path::PathBuf::from(rest);
+        assert!(
+            alias.is_dir(),
+            "cwd is canonical {}, but {} is not a directory",
+            canon.display(),
+            alias.display()
+        );
+        assert!(
+            !alias.join("new-dir").exists(),
+            "the parent directory must not exist before before_write"
+        );
+        let ledger = ChangesLedger::new("parent-var-missing".into(), canon);
+        assert!(
+            commit(
+                &ledger,
+                &alias,
+                "new-dir/file.txt",
+                "A\n",
+                call("parent-var-missing", "t1", "c1")
+            )
+            .await,
+            "alias path whose parent does not exist yet must still be observed"
+        );
+        let snap = settled(&ledger).await;
+        assert_eq!(snap.files.len(), 1, "{snap:?}");
+        let row = file(&snap, "new-dir/file.txt");
+        assert_eq!(row.status, FileChangeStatus::Added);
         assert_eq!(row.additions, Some(1));
         assert_eq!(row.deletions, Some(0));
     }

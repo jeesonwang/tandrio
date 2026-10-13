@@ -971,88 +971,157 @@ fn style_subagent_line(text: &str, index: usize) -> Line<'static> {
     if index == 0 {
         return plain_line(text, FG);
     }
-    if let Some(rest) = text.strip_prefix("running") {
-        let mut spans = vec![Span::styled(
-            "running".to_string(),
-            Style::default().fg(rgb(RUNNING)),
-        )];
-        if !rest.is_empty() {
-            spans.push(Span::styled(rest.to_string(), Style::default().fg(rgb(FG))));
-        }
-        return Line::from(spans);
+    if text == "steer" || text == "queue" {
+        return plain_line(text, MUTED);
+    }
+    if text == "running" {
+        return plain_line(text, RUNNING);
+    }
+    const ELAPSED_PREFIX: &str = "running \u{00b7} ";
+    if let Some(elapsed) = text.strip_prefix(ELAPSED_PREFIX) {
+        return Line::from(vec![
+            Span::styled("running".to_string(), Style::default().fg(rgb(RUNNING))),
+            Span::styled(" \u{00b7} ".to_string(), Style::default().fg(rgb(DIM))),
+            Span::styled(elapsed.to_string(), Style::default().fg(rgb(MUTED))),
+        ]);
     }
     plain_line(text, FG)
 }
 
 fn style_changes_line(text: &str) -> Line<'static> {
     if text.starts_with("Changes") {
-        plain_line(text, FG)
-    } else {
-        style_diff_counts(text)
+        return plain_line(text, FG);
     }
+    if text == "+? -?" || is_more_line(text) {
+        return plain_line(text, MUTED);
+    }
+    if let Some(line) = style_totals_line(text) {
+        return line;
+    }
+    style_file_row(text)
 }
 
-fn style_diff_counts(text: &str) -> Line<'static> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut spans = Vec::new();
-    let mut plain = String::new();
-    let mut index = 0;
-    while index < chars.len() {
-        let ch = chars[index];
-        if ch == '+' || ch == '-' {
-            let color = if ch == '+' { DIFF_INSERT } else { DIFF_DELETE };
-            let next = chars.get(index + 1).copied();
-            if next == Some('?') {
-                flush_plain(&mut spans, &mut plain);
-                spans.push(Span::styled(
-                    ch.to_string(),
-                    Style::default().fg(rgb(color)),
-                ));
-                spans.push(Span::styled(
-                    "?".to_string(),
-                    Style::default().fg(rgb(MUTED)),
-                ));
-                index += 2;
-                continue;
-            }
-            if next.is_some_and(|item| item.is_ascii_digit()) {
-                flush_plain(&mut spans, &mut plain);
-                let mut token = String::new();
-                token.push(ch);
-                index += 1;
-                while index < chars.len() && (chars[index].is_ascii_digit() || chars[index] == ',')
-                {
-                    token.push(chars[index]);
-                    index += 1;
-                }
-                spans.push(Span::styled(token, Style::default().fg(rgb(color))));
-                continue;
-            }
-        }
-        if ch == '?' {
-            flush_plain(&mut spans, &mut plain);
-            spans.push(Span::styled(
-                "?".to_string(),
-                Style::default().fg(rgb(MUTED)),
-            ));
-            index += 1;
-            continue;
-        }
-        plain.push(ch);
-        index += 1;
+fn is_more_line(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('+') else {
+        return false;
+    };
+    let Some((count, label)) = rest.split_once(' ') else {
+        return false;
+    };
+    label == "more" && !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn style_totals_line(text: &str) -> Option<Line<'static>> {
+    let rest = text.strip_prefix('+')?;
+    let (added, removed) = rest.split_once(" -")?;
+    if !is_grouped_number(added) || !is_grouped_number(removed) {
+        return None;
     }
-    flush_plain(&mut spans, &mut plain);
+    Some(Line::from(vec![
+        Span::styled(format!("+{added}"), Style::default().fg(rgb(DIFF_INSERT))),
+        Span::styled(" ".to_string(), Style::default().fg(rgb(FG))),
+        Span::styled(format!("-{removed}"), Style::default().fg(rgb(DIFF_DELETE))),
+    ]))
+}
+
+fn style_file_row(text: &str) -> Line<'static> {
+    let Some(status) = text.chars().next() else {
+        return plain_line(text, FG);
+    };
+    let rest = &text[status.len_utf8()..];
+    let status_color = if status == '?' { MUTED } else { FG };
+    let mut spans = vec![Span::styled(
+        status.to_string(),
+        Style::default().fg(rgb(status_color)),
+    )];
+    if let Some((path, added, removed)) = split_trailing_counts(rest) {
+        if !path.is_empty() {
+            spans.push(Span::styled(path.to_string(), Style::default().fg(rgb(FG))));
+        }
+        spans.push(Span::styled(" ".to_string(), Style::default().fg(rgb(FG))));
+        spans.push(Span::styled(
+            format!("+{added}"),
+            Style::default().fg(rgb(DIFF_INSERT)),
+        ));
+        spans.push(Span::styled(" ".to_string(), Style::default().fg(rgb(FG))));
+        spans.push(Span::styled(
+            format!("-{removed}"),
+            Style::default().fg(rgb(DIFF_DELETE)),
+        ));
+        return Line::from(spans);
+    }
+    if !rest.is_empty() {
+        spans.push(Span::styled(rest.to_string(), Style::default().fg(rgb(FG))));
+    }
     Line::from(spans)
 }
 
-fn flush_plain(spans: &mut Vec<Span<'static>>, plain: &mut String) {
-    if plain.is_empty() {
-        return;
+/// File-row counts are only the trailing ` +N -M`. Digits inside the path stay put.
+fn split_trailing_counts(text: &str) -> Option<(&str, &str, &str)> {
+    let removed_at = trailing_grouped(text)?;
+    let bytes = text.as_bytes();
+    let minus_at = removed_at.checked_sub(1)?;
+    if bytes.get(minus_at) != Some(&b'-') {
+        return None;
     }
-    spans.push(Span::styled(
-        std::mem::take(plain),
-        Style::default().fg(rgb(FG)),
-    ));
+    let gap_at = minus_at.checked_sub(1)?;
+    if bytes.get(gap_at) != Some(&b' ') {
+        return None;
+    }
+    let added_at = trailing_grouped(&text[..gap_at])?;
+    let plus_at = added_at.checked_sub(1)?;
+    if bytes.get(plus_at) != Some(&b'+') {
+        return None;
+    }
+    let space_at = plus_at.checked_sub(1)?;
+    if bytes.get(space_at) != Some(&b' ') {
+        return None;
+    }
+    Some((
+        &text[..space_at],
+        &text[added_at..gap_at],
+        &text[removed_at..],
+    ))
+}
+
+fn trailing_grouped(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = bytes.len();
+    let mut seen = 0usize;
+    while index > 0 {
+        let ch = bytes[index - 1];
+        if seen % 4 == 3 {
+            if ch != b',' {
+                break;
+            }
+        } else if !ch.is_ascii_digit() {
+            break;
+        }
+        index -= 1;
+        seen += 1;
+    }
+    if seen == 0 || !is_grouped_number(&text[index..]) {
+        return None;
+    }
+    Some(index)
+}
+
+fn is_grouped_number(text: &str) -> bool {
+    if text.is_empty() || text.starts_with(',') || text.ends_with(',') {
+        return false;
+    }
+    let mut index = 0usize;
+    for ch in text.chars().rev() {
+        if index % 4 == 3 {
+            if ch != ',' {
+                return false;
+            }
+        } else if !ch.is_ascii_digit() {
+            return false;
+        }
+        index += 1;
+    }
+    true
 }
 
 fn plain_line(text: &str, color: (u8, u8, u8)) -> Line<'static> {
