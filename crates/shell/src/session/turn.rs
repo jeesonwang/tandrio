@@ -575,6 +575,9 @@ pub(crate) async fn process_conversation_turn(
             Err(error) => return persistence_outcome(&ctx.events, error),
         },
     };
+    if let Ok(mut turn) = ctx.change_turn.lock() {
+        *turn = prompt_index.to_string();
+    }
     ctx.rewind.begin_prompt(prompt_index);
     if ctx.rewind.agents_are_open() {
         ctx.rewind.mark_taint(CheckpointTaint::Subagent {

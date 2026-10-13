@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
@@ -40,6 +41,13 @@ pub struct ChangesLedger {
     cwd_canon: PathBuf,
     inner: Mutex<Inner>,
     work: Arc<Notify>,
+    saves: Arc<SaveGate>,
+    hold_diffs: AtomicBool,
+}
+
+struct SaveGate {
+    inflight: AtomicUsize,
+    done: Notify,
 }
 
 #[derive(Default)]
@@ -53,6 +61,14 @@ struct Inner {
     jobs: VecDeque<DiffJob>,
     inflight: usize,
     display: Vec<mpsc::UnboundedSender<SessionChangesSnapshot>>,
+    store: Option<StoreState>,
+}
+
+struct StoreState {
+    session_path: PathBuf,
+    unavailable: bool,
+    save_failed: bool,
+    durable_ok: bool,
 }
 
 struct FileRec {
@@ -89,11 +105,60 @@ struct DiffJob {
     after: String,
 }
 
+#[derive(Clone)]
 enum RawSnap {
     Absent,
     Bytes(Vec<u8>),
     Digest { len: u64, sha256: [u8; 32] },
     Unreadable,
+}
+
+#[derive(Clone)]
+pub enum RewindRestore {
+    Confirmed {
+        path: PathBuf,
+        bytes: Option<Vec<u8>>,
+    },
+    Unconfirmed {
+        path: PathBuf,
+    },
+}
+
+enum RewindOp {
+    Confirmed {
+        path: String,
+        bytes: Option<Vec<u8>>,
+    },
+    Unconfirmed {
+        path: String,
+    },
+}
+
+enum PersistOp {
+    EnsureEmpty,
+    Pending {
+        path: String,
+        executor: Option<String>,
+        turn: Option<String>,
+        call: Option<String>,
+        before: RawSnap,
+    },
+    Confirm {
+        path: String,
+        executor: Option<String>,
+        turn: Option<String>,
+        call: Option<String>,
+        before: RawSnap,
+        after: RawSnap,
+        write_ok: bool,
+    },
+    Diff {
+        path: String,
+        version: u64,
+        added: usize,
+        removed: usize,
+    },
+    Rewind(Vec<RewindOp>),
 }
 
 #[derive(Clone)]
@@ -181,126 +246,141 @@ impl ChangesLedger {
         cwd: &Path,
         bytes: &[u8],
     ) -> Result<Arc<Self>, ChangesError> {
-        let encoded: EncodedLedger =
-            serde_json::from_slice(bytes).map_err(|_| ChangesError::Invalid)?;
-        if encoded.schema != SCHEMA {
-            return Err(ChangesError::Schema);
-        }
-        if encoded.parent_session_id != parent_session_id {
-            return Err(ChangesError::Identity);
-        }
         let cwd_canon = canonical_cwd(cwd);
-        if encoded.cwd != path_key(&cwd_canon) {
-            return Err(ChangesError::Workspace);
-        }
-        let mut inner = Inner::default();
-        inner.revision = encoded.revision;
-        for file in encoded.files {
-            if !valid_rel(&file.path) || inner.files.contains_key(&file.path) {
-                return Err(ChangesError::Path);
-            }
-            let broken = match file.continuity.as_str() {
-                "intact" => false,
-                "broken" => true,
-                _ => return Err(ChangesError::Invalid),
-            };
-            let baseline = decode_body(file.baseline, &mut inner.text_bytes)?;
-            let latest = decode_body(file.latest, &mut inner.text_bytes)?;
-            let precise = file.precise
-                && !broken
-                && diff_text(&baseline).is_some()
-                && diff_text(&latest).is_some();
-            let diff_ready =
-                precise && file.diff_ready && file.additions.is_some() && file.deletions.is_some();
-            if file.visible && precise && !diff_ready {
-                if let (Some(before), Some(after)) = (diff_text(&baseline), diff_text(&latest)) {
-                    inner.jobs.push_back(DiffJob {
-                        path: file.path.clone(),
-                        version: file.version,
-                        before,
-                        after,
-                    });
-                }
-            }
-            inner.files.insert(
-                file.path,
-                FileRec {
-                    baseline,
-                    latest,
-                    broken,
-                    additions: if diff_ready { file.additions } else { None },
-                    deletions: if diff_ready { file.deletions } else { None },
-                    version: file.version,
-                    visible: file.visible,
-                    precise,
-                    diff_ready,
-                },
-            );
-        }
-        for pending in encoded.pending {
-            if !valid_rel(&pending.path) {
-                return Err(ChangesError::Path);
-            }
-            // The token is process-local. Restoring it would collide with fresh().
-            let _token = pending.token;
-            // Over 1 MiB is still Budget. The body is not a confirmed version.
-            decode_body_limited(pending.before)?;
-            let origin = match (
-                pending.executor_session_id,
-                pending.turn_id,
-                pending.call_id,
-            ) {
-                (Some(executor), Some(turn), Some(call)) => Some(OpKey {
-                    executor,
-                    turn,
-                    call,
-                    path: pending.path.clone(),
-                }),
-                (None, None, None) => None,
-                _ => return Err(ChangesError::Invalid),
-            };
-            if let Some(origin) = origin {
-                inner.completed.insert(origin);
-            }
-            if inner.files.contains_key(&pending.path) {
-                let file = inner
-                    .files
-                    .get_mut(&pending.path)
-                    .expect("pending path was present");
-                mark_unconfirmed(file);
-            } else {
-                // No confirmed baseline or latest version, so the text does not
-                // count toward the 16 MiB session budget. The row stays `?`.
-                inner.files.insert(
-                    pending.path.clone(),
-                    FileRec {
-                        baseline: Body::Unreadable,
-                        latest: Body::Unreadable,
-                        broken: true,
-                        additions: None,
-                        deletions: None,
-                        version: 1,
-                        visible: true,
-                        precise: false,
-                        diff_ready: false,
-                    },
-                );
-            }
-        }
-        for op in encoded.completed {
-            if !valid_rel(&op.path) {
-                return Err(ChangesError::Path);
-            }
-            inner.completed.insert(OpKey {
-                executor: op.executor_session_id,
-                turn: op.turn_id,
-                call: op.call_id,
-                path: op.path,
-            });
-        }
+        let mut inner = decode_bytes(bytes, parent_session_id, &cwd_canon)?;
+        collapse_pending(&mut inner);
         let ledger = Self::boot(parent_session_id.to_string(), cwd.to_path_buf(), inner);
         ledger.work.notify_one();
         Ok(ledger)
+    }
+
+    pub async fn open_new(
+        parent_session_id: String,
+        cwd: PathBuf,
+        session_path: PathBuf,
+    ) -> Arc<Self> {
+        tokio::task::spawn_blocking(move || {
+            Self::open_stored(false, parent_session_id, cwd, session_path)
+        })
+        .await
+        .expect("changes ledger open")
+    }
+
+    pub async fn open_resume(
+        parent_session_id: String,
+        cwd: PathBuf,
+        session_path: PathBuf,
+    ) -> Arc<Self> {
+        tokio::task::spawn_blocking(move || {
+            Self::open_stored(true, parent_session_id, cwd, session_path)
+        })
+        .await
+        .expect("changes ledger open")
+    }
+
+    pub(crate) fn open_stored(
+        resume: bool,
+        parent_session_id: String,
+        cwd: PathBuf,
+        session_path: PathBuf,
+    ) -> Arc<Self> {
+        if !resume {
+            let mut inner = Inner::default();
+            inner.store = Some(StoreState {
+                session_path,
+                unavailable: false,
+                save_failed: false,
+                durable_ok: false,
+            });
+            let ledger = Self::boot(parent_session_id, cwd, inner);
+            ledger.persist_now(PersistOp::EnsureEmpty);
+            return ledger;
+        }
+        let bytes = chat::read_changes_bytes(&session_path);
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(_) => return Self::unavailable(parent_session_id, cwd, session_path),
+        };
+        let Some(bytes) = bytes else {
+            return Self::unavailable(parent_session_id, cwd, session_path);
+        };
+        match Self::restore(&parent_session_id, &cwd, &bytes) {
+            Ok(ledger) => {
+                ledger.lock().store = Some(StoreState {
+                    session_path,
+                    unavailable: false,
+                    save_failed: false,
+                    durable_ok: true,
+                });
+                ledger
+            }
+            Err(_) => Self::unavailable(parent_session_id, cwd, session_path),
+        }
+    }
+
+    fn unavailable(parent_session_id: String, cwd: PathBuf, session_path: PathBuf) -> Arc<Self> {
+        let mut inner = Inner::default();
+        inner.store = Some(StoreState {
+            session_path,
+            unavailable: true,
+            save_failed: false,
+            durable_ok: false,
+        });
+        Self::boot(parent_session_id, cwd, inner)
+    }
+
+    pub async fn wait_saves(&self) {
+        loop {
+            let notified = self.saves.done.notified();
+            if self.saves.inflight.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub async fn apply_rewind(&self, updates: &[RewindRestore]) {
+        if updates.is_empty() || self.is_unavailable() {
+            return;
+        }
+        let mut ops = Vec::new();
+        for update in updates {
+            let (path, confirmed) = match update {
+                RewindRestore::Confirmed { path, bytes } => (path, Some(bytes.clone())),
+                RewindRestore::Unconfirmed { path } => (path, None),
+            };
+            let Some(rel) = relative_path(&self.cwd_lex, &self.cwd_canon, path) else {
+                continue;
+            };
+            if !self.lock().files.contains_key(&rel) {
+                continue;
+            }
+            ops.push(match confirmed {
+                Some(bytes) => RewindOp::Confirmed { path: rel, bytes },
+                None => RewindOp::Unconfirmed { path: rel },
+            });
+        }
+        if ops.is_empty() {
+            return;
+        }
+        let jobs = {
+            let mut inner = self.lock();
+            let jobs = apply_rewind_ops(&mut inner, &ops);
+            publish(&mut inner, &self.parent_session_id);
+            jobs
+        };
+        for job in jobs {
+            self.enqueue(job);
+        }
+        self.save_now(PersistOp::Rewind(ops)).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_diffs_for_test(&self, hold: bool) {
+        self.hold_diffs.store(hold, Ordering::SeqCst);
+        if !hold {
+            self.work.notify_waiters();
+        }
     }
 
     pub fn subscribe_display(&self) -> mpsc::UnboundedReceiver<SessionChangesSnapshot> {
@@ -316,6 +396,11 @@ impl ChangesLedger {
             cwd_canon: canonical_cwd(&cwd),
             inner: Mutex::new(inner),
             work: Arc::new(Notify::new()),
+            saves: Arc::new(SaveGate {
+                inflight: AtomicUsize::new(0),
+                done: Notify::new(),
+            }),
+            hold_diffs: AtomicBool::new(false),
         });
         spawn_worker(&ledger);
         ledger
@@ -361,11 +446,112 @@ impl ChangesLedger {
         }
         inner.inflight = inner.inflight.saturating_sub(1);
     }
+
+    fn is_unavailable(&self) -> bool {
+        self.lock()
+            .store
+            .as_ref()
+            .is_some_and(|store| store.unavailable)
+    }
+
+    fn persisting(&self) -> bool {
+        self.lock()
+            .store
+            .as_ref()
+            .is_some_and(|store| !store.unavailable)
+    }
+
+    fn store_path(&self) -> Option<PathBuf> {
+        self.lock().store.as_ref().map(|store| store.session_path.clone())
+    }
+
+    fn note_inflight(&self, delta: isize) {
+        if delta > 0 {
+            self.saves.inflight.fetch_add(delta as usize, Ordering::SeqCst);
+            return;
+        }
+        let previous = self
+            .saves
+            .inflight
+            .fetch_sub((-delta) as usize, Ordering::SeqCst);
+        if previous == 1 {
+            self.saves.done.notify_waiters();
+        }
+    }
+
+    fn persist_now(&self, op: PersistOp) {
+        if !self.persisting() {
+            return;
+        }
+        let Some(path) = self.store_path() else {
+            return;
+        };
+        let parent_id = self.parent_session_id.clone();
+        let cwd = self.cwd_canon.clone();
+        self.note_inflight(1);
+        let result = commit_op(&path, &parent_id, &cwd, op);
+        self.finish_save(Ok(result));
+    }
+
+    async fn save_now(&self, op: PersistOp) {
+        if !self.persisting() {
+            return;
+        }
+        let Some(path) = self.store_path() else {
+            return;
+        };
+        let parent_id = self.parent_session_id.clone();
+        let cwd = self.cwd_canon.clone();
+        self.note_inflight(1);
+        let result =
+            tokio::task::spawn_blocking(move || commit_op(&path, &parent_id, &cwd, op)).await;
+        self.finish_save(result);
+    }
+
+    fn schedule_diff_save(self: &Arc<Self>, op: PersistOp) {
+        if !self.persisting() {
+            return;
+        }
+        let Some(path) = self.store_path() else {
+            return;
+        };
+        let parent_id = self.parent_session_id.clone();
+        let cwd = self.cwd_canon.clone();
+        let ledger = Arc::clone(self);
+        ledger.note_inflight(1);
+        tokio::spawn(async move {
+            let result =
+                tokio::task::spawn_blocking(move || commit_op(&path, &parent_id, &cwd, op)).await;
+            ledger.finish_save(result);
+        });
+    }
+
+    fn finish_save(&self, result: Result<std::io::Result<()>, tokio::task::JoinError>) {
+        let saved = matches!(result, Ok(Ok(())));
+        {
+            let mut inner = self.lock();
+            if let Some(store) = inner.store.as_mut() {
+                if !store.unavailable {
+                    if saved {
+                        store.save_failed = false;
+                        store.durable_ok = true;
+                    } else {
+                        store.save_failed = true;
+                    }
+                }
+            }
+            publish(&mut inner, &self.parent_session_id);
+        }
+        self.note_inflight(-1);
+    }
 }
 
 #[async_trait]
 impl FileChangeObserver for ChangesLedger {
     async fn before_write(&self, ctx: &ToolContext, path: &Path) -> Option<FileChangeToken> {
+        if self.is_unavailable() {
+            return None;
+        }
         let rel = relative_path(&self.cwd_lex, &self.cwd_canon, path)?;
         let origin = ctx.change_call.as_ref().map(|call| OpKey {
             executor: call.executor_session_id.clone(),
@@ -382,23 +568,38 @@ impl FileChangeObserver for ChangesLedger {
             }
         }
         let before = read_snap(ctx, path);
-        let mut inner = self.lock();
-        if let Some(origin) = &origin {
-            if inner.completed.contains(origin) || inner.inflight_ops.contains(origin) {
-                return None;
+        let prepared = {
+            let mut inner = self.lock();
+            if let Some(origin) = &origin {
+                if inner.completed.contains(origin) || inner.inflight_ops.contains(origin) {
+                    return None;
+                }
+                inner.inflight_ops.insert(origin.clone());
             }
-            inner.inflight_ops.insert(origin.clone());
-        }
-        let token = FileChangeToken::fresh();
-        inner.pending.insert(
-            token.raw(),
-            Pending {
-                origin,
-                path: rel,
-                absolute: path.to_path_buf(),
-                before,
-            },
-        );
+            let token = FileChangeToken::fresh();
+            let save_origin = origin.clone();
+            inner.pending.insert(
+                token.raw(),
+                Pending {
+                    origin,
+                    path: rel.clone(),
+                    absolute: path.to_path_buf(),
+                    before: before.clone(),
+                },
+            );
+            (
+                token,
+                PersistOp::Pending {
+                    path: rel,
+                    executor: save_origin.as_ref().map(|key| key.executor.clone()),
+                    turn: save_origin.as_ref().map(|key| key.turn.clone()),
+                    call: save_origin.as_ref().map(|key| key.call.clone()),
+                    before,
+                },
+            )
+        };
+        let (token, save) = prepared;
+        self.save_now(save).await;
         Some(token)
     }
 
@@ -408,6 +609,15 @@ impl FileChangeObserver for ChangesLedger {
             return;
         };
         let after = read_snap(ctx, &pending.absolute);
+        let save = PersistOp::Confirm {
+            path: pending.path.clone(),
+            executor: pending.origin.as_ref().map(|key| key.executor.clone()),
+            turn: pending.origin.as_ref().map(|key| key.turn.clone()),
+            call: pending.origin.as_ref().map(|key| key.call.clone()),
+            before: pending.before.clone(),
+            after: after.clone(),
+            write_ok,
+        };
         let job = {
             let mut inner = self.lock();
             if let Some(origin) = pending.origin.clone() {
@@ -423,6 +633,7 @@ impl FileChangeObserver for ChangesLedger {
                 job
             }
         };
+        self.save_now(save).await;
         if let Some(job) = job {
             self.enqueue(job);
         }
@@ -442,6 +653,12 @@ async fn diff_worker(weak: Weak<ChangesLedger>) {
         let Some(ledger) = weak.upgrade() else {
             return;
         };
+        if ledger.hold_diffs.load(Ordering::SeqCst) {
+            let work = Arc::clone(&ledger.work);
+            drop(ledger);
+            work.notified().await;
+            continue;
+        }
         let job = {
             let mut inner = ledger.lock();
             if let Some(job) = inner.jobs.pop_front() {
@@ -453,7 +670,14 @@ async fn diff_worker(weak: Weak<ChangesLedger>) {
         };
         if let Some(job) = job {
             let (added, removed) = text_line_delta(&job.before, &job.after);
+            let save = PersistOp::Diff {
+                path: job.path.clone(),
+                version: job.version,
+                added,
+                removed,
+            };
             ledger.complete_job(job, added, removed);
+            ledger.schedule_diff_save(save);
             continue;
         }
         let work = Arc::clone(&ledger.work);
@@ -555,6 +779,336 @@ fn publish(inner: &mut Inner, parent_session_id: &str) {
     inner.display.retain(|tx| tx.send(snap.clone()).is_ok());
 }
 
+fn commit_op(session_path: &Path, parent_id: &str, cwd: &Path, op: PersistOp) -> std::io::Result<()> {
+    chat::with_changes_lock(session_path, || {
+        if matches!(op, PersistOp::EnsureEmpty) {
+            if chat::read_changes_bytes(session_path)?.is_some() {
+                return Ok(());
+            }
+            let encoded = Inner::default().encode(parent_id, cwd);
+            let bytes = serde_json::to_vec(&encoded).map_err(|err| std::io::Error::other(err))?;
+            return chat::write_changes_bytes_atomic(session_path, &bytes);
+        }
+        let existing = chat::read_changes_bytes(session_path)?;
+        let mut inner = match existing {
+            None => Inner::default(),
+            Some(bytes) => decode_bytes(&bytes, parent_id, cwd).map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
+            })?,
+        };
+        apply_persist(&mut inner, op);
+        let encoded = inner.encode(parent_id, cwd);
+        let bytes = serde_json::to_vec(&encoded).map_err(|err| std::io::Error::other(err))?;
+        chat::write_changes_bytes_atomic(session_path, &bytes)
+    })
+}
+
+fn apply_persist(inner: &mut Inner, op: PersistOp) {
+    match op {
+        PersistOp::EnsureEmpty => {}
+        PersistOp::Pending {
+            path,
+            executor,
+            turn,
+            call,
+            before,
+        } => {
+            let origin = op_key(executor, turn, call, &path);
+            let token = FileChangeToken::fresh().raw();
+            inner.pending.insert(
+                token,
+                Pending {
+                    origin,
+                    path,
+                    absolute: PathBuf::new(),
+                    before,
+                },
+            );
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        PersistOp::Confirm {
+            path,
+            executor,
+            turn,
+            call,
+            before,
+            after,
+            write_ok,
+        } => {
+            let origin = op_key(executor, turn, call, &path);
+            inner.pending.retain(|_, pending| {
+                pending.path != path || pending.origin != origin
+            });
+            if let Some(origin) = origin.clone() {
+                inner.inflight_ops.remove(&origin);
+                inner.completed.insert(origin);
+            }
+            if should_record(&before, &after, write_ok) {
+                let pending = Pending {
+                    origin,
+                    path,
+                    absolute: PathBuf::new(),
+                    before,
+                };
+                let _job = record(inner, pending, after);
+                inner.jobs.clear();
+            }
+            inner.revision = inner.revision.saturating_add(1);
+        }
+        PersistOp::Diff {
+            path,
+            version,
+            added,
+            removed,
+        } => {
+            if apply_diff(inner, &path, version, added, removed) {
+                inner.revision = inner.revision.saturating_add(1);
+            }
+        }
+        PersistOp::Rewind(ops) => {
+            let _jobs = apply_rewind_ops(inner, &ops);
+        }
+    }
+}
+
+fn apply_rewind_ops(inner: &mut Inner, ops: &[RewindOp]) -> Vec<DiffJob> {
+    let mut jobs = Vec::new();
+    let mut changed = false;
+    for op in ops {
+        match op {
+            RewindOp::Confirmed { path, bytes } => {
+                if !inner.files.contains_key(path) {
+                    continue;
+                }
+                changed = true;
+                if let Some(job) = restore_latest(inner, path, bytes.as_deref()) {
+                    jobs.push(job);
+                }
+            }
+            RewindOp::Unconfirmed { path } => {
+                if !inner.files.contains_key(path) {
+                    continue;
+                }
+                changed = true;
+                {
+                    let file = inner
+                        .files
+                        .get_mut(path)
+                        .expect("unconfirmed path was present");
+                    mark_unconfirmed(file);
+                    file.version = file.version.saturating_add(1);
+                }
+                inner.jobs.retain(|job| &job.path != path);
+            }
+        }
+    }
+    if changed {
+        inner.revision = inner.revision.saturating_add(1);
+    }
+    jobs
+}
+
+fn restore_latest(inner: &mut Inner, path: &str, bytes: Option<&[u8]>) -> Option<DiffJob> {
+    let after = match bytes {
+        None => RawSnap::Absent,
+        Some(bytes) => RawSnap::Bytes(bytes.to_vec()),
+    };
+    let previous = {
+        let file = inner
+            .files
+            .get_mut(path)
+            .expect("restored path was present");
+        std::mem::replace(&mut file.latest, Body::Absent)
+    };
+    release_body(&mut inner.text_bytes, &previous);
+    let stored = store_raw(&mut inner.text_bytes, &after);
+    let (version, texts) = {
+        let file = inner
+            .files
+            .get_mut(path)
+            .expect("restored path was present");
+        file.latest = stored;
+        file.version = file.version.saturating_add(1);
+        if matches!(file.baseline, Body::Unreadable) {
+            file.broken = true;
+        }
+        let zero = raw_matches(&after, &file.baseline);
+        let version = file.version;
+        (version, apply_visibility(file, zero))
+    };
+    inner.jobs.retain(|job| job.path != path);
+    texts.map(|(before, after_text)| DiffJob {
+        path: path.to_string(),
+        version,
+        before,
+        after: after_text,
+    })
+}
+
+fn op_key(
+    executor: Option<String>,
+    turn: Option<String>,
+    call: Option<String>,
+    path: &str,
+) -> Option<OpKey> {
+    match (executor, turn, call) {
+        (Some(executor), Some(turn), Some(call)) => Some(OpKey {
+            executor,
+            turn,
+            call,
+            path: path.to_string(),
+        }),
+        _ => None,
+    }
+}
+
+fn decode_bytes(bytes: &[u8], parent_session_id: &str, cwd_canon: &Path) -> Result<Inner, ChangesError> {
+    let encoded: EncodedLedger = serde_json::from_slice(bytes).map_err(|_| ChangesError::Invalid)?;
+    if encoded.schema != SCHEMA {
+        return Err(ChangesError::Schema);
+    }
+    if encoded.parent_session_id != parent_session_id {
+        return Err(ChangesError::Identity);
+    }
+    if encoded.cwd != path_key(cwd_canon) {
+        return Err(ChangesError::Workspace);
+    }
+    let mut inner = Inner::default();
+    inner.revision = encoded.revision;
+    for file in encoded.files {
+        if !valid_rel(&file.path) || inner.files.contains_key(&file.path) {
+            return Err(ChangesError::Path);
+        }
+        let broken = match file.continuity.as_str() {
+            "intact" => false,
+            "broken" => true,
+            _ => return Err(ChangesError::Invalid),
+        };
+        let baseline = decode_body(file.baseline, &mut inner.text_bytes)?;
+        let latest = decode_body(file.latest, &mut inner.text_bytes)?;
+        let precise = file.precise
+            && !broken
+            && diff_text(&baseline).is_some()
+            && diff_text(&latest).is_some();
+        let diff_ready =
+            precise && file.diff_ready && file.additions.is_some() && file.deletions.is_some();
+        if file.visible && precise && !diff_ready {
+            if let (Some(before), Some(after)) = (diff_text(&baseline), diff_text(&latest)) {
+                inner.jobs.push_back(DiffJob {
+                    path: file.path.clone(),
+                    version: file.version,
+                    before,
+                    after,
+                });
+            }
+        }
+        inner.files.insert(
+            file.path,
+            FileRec {
+                baseline,
+                latest,
+                broken,
+                additions: if diff_ready { file.additions } else { None },
+                deletions: if diff_ready { file.deletions } else { None },
+                version: file.version,
+                visible: file.visible,
+                precise,
+                diff_ready,
+            },
+        );
+    }
+    for pending in encoded.pending {
+        if !valid_rel(&pending.path) {
+            return Err(ChangesError::Path);
+        }
+        let before = raw_from_encoded(pending.before)?;
+        let origin = match (
+            pending.executor_session_id,
+            pending.turn_id,
+            pending.call_id,
+        ) {
+            (Some(executor), Some(turn), Some(call)) => Some(OpKey {
+                executor,
+                turn,
+                call,
+                path: pending.path.clone(),
+            }),
+            (None, None, None) => None,
+            _ => return Err(ChangesError::Invalid),
+        };
+        if let Some(origin) = origin.clone() {
+            inner.completed.insert(origin);
+        }
+        let token = FileChangeToken::fresh().raw();
+        inner.pending.insert(
+            token,
+            Pending {
+                origin,
+                path: pending.path,
+                absolute: PathBuf::new(),
+                before,
+            },
+        );
+    }
+    for op in encoded.completed {
+        if !valid_rel(&op.path) {
+            return Err(ChangesError::Path);
+        }
+        inner.completed.insert(OpKey {
+            executor: op.executor_session_id,
+            turn: op.turn_id,
+            call: op.call_id,
+            path: op.path,
+        });
+    }
+    Ok(inner)
+}
+
+fn collapse_pending(inner: &mut Inner) {
+    let pending: Vec<Pending> = inner.pending.drain().map(|(_, pending)| pending).collect();
+    for pending in pending {
+        if let Some(origin) = pending.origin {
+            inner.completed.insert(origin);
+        }
+        if inner.files.contains_key(&pending.path) {
+            let file = inner
+                .files
+                .get_mut(&pending.path)
+                .expect("pending path was present");
+            mark_unconfirmed(file);
+        } else {
+            // No confirmed baseline or latest version, so the text does not
+            // count toward the 16 MiB session budget. The row stays `?`.
+            inner.files.insert(
+                pending.path,
+                FileRec {
+                    baseline: Body::Unreadable,
+                    latest: Body::Unreadable,
+                    broken: true,
+                    additions: None,
+                    deletions: None,
+                    version: 1,
+                    visible: true,
+                    precise: false,
+                    diff_ready: false,
+                },
+            );
+        }
+    }
+}
+
+fn raw_from_encoded(body: EncodedBody) -> Result<RawSnap, ChangesError> {
+    match decode_body_limited(body)? {
+        Body::Absent => Ok(RawSnap::Absent),
+        Body::Unreadable => Ok(RawSnap::Unreadable),
+        Body::Text(text) => Ok(RawSnap::Bytes(text.into_bytes())),
+        Body::Digest { len, sha256 } => {
+            let sha256 = parse_sha(&sha256).ok_or(ChangesError::Invalid)?;
+            Ok(RawSnap::Digest { len, sha256 })
+        }
+    }
+}
+
 impl Inner {
     fn view(&self, parent_session_id: &str) -> SessionChangesSnapshot {
         let mut files = Vec::new();
@@ -585,11 +1139,19 @@ impl Inner {
                 deletions,
             });
         }
+        let (availability, durable) = match &self.store {
+            Some(store) if store.unavailable => (ChangesAvailability::Unavailable, false),
+            Some(store) => (
+                ChangesAvailability::Ready,
+                store.durable_ok && !store.save_failed,
+            ),
+            None => (ChangesAvailability::Ready, false),
+        };
         SessionChangesSnapshot {
             parent_session_id: parent_session_id.to_string(),
             revision: self.revision,
-            availability: ChangesAvailability::Ready,
-            durable: false,
+            availability,
+            durable,
             files,
         }
     }
@@ -1027,14 +1589,21 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use agent::AgentDefinition;
+    use chat::ChatStateHandle;
+    use protocol::{ApiBackend, ConversationResponse, ProviderScope, ToolCall};
+    use sampler::{scripted_handle, SamplerConfig, SamplingEvent, ScriptedResponse};
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
     use tokio_util::sync::CancellationToken;
     use tools::{
-        BashEnforcement, FileChangeCall, FileChangeObserver, FileChangeStatus, PermissionPolicy,
-        PermissionRule, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool,
-        SessionChangesSnapshot, SessionPolicy, ToolContext,
+        AtomicPermission, BashEnforcement, ChangesAvailability, FileChangeCall, FileChangeObserver,
+        FileChangeStatus, PermissionPolicy, PermissionRule, ReadGuardPhase, ReadPathGuard,
+        RuleAction, RuleTool, SessionChangesSnapshot, SessionPolicy, ToolContext,
     };
 
-    use super::ChangesLedger;
+    use super::{ChangesLedger, RewindRestore};
+    use crate::session::{FollowUpRoute, SessionCommand, SessionHandle, TurnOutcome};
 
     fn call(executor: &str, turn: &str, id: &str) -> FileChangeCall {
         FileChangeCall {
@@ -1884,5 +2453,618 @@ mod tests {
         assert_eq!(row.status, FileChangeStatus::Modified);
         assert_eq!(row.additions, Some(1));
         assert_eq!(row.deletions, Some(0));
+    }
+
+    fn write_script(path: &str, content: &str, call_id: &str) -> ScriptedResponse {
+        let arguments = serde_json::json!({ "path": path, "content": content }).to_string();
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: call_id.into(),
+                    name: "write_file".into(),
+                    arguments,
+                }],
+            ),
+        }])
+    }
+
+    fn text_script(text: &str) -> ScriptedResponse {
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(text, Vec::<ToolCall>::new()),
+        }])
+    }
+
+    fn wiring() -> crate::SessionWiring {
+        crate::SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "test",
+        ))
+    }
+
+    async fn open_new(cwd: &Path, scripts: Vec<ScriptedResponse>) -> SessionHandle {
+        let chat = ChatStateHandle::spawn(cwd.join("parent.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = scripted_handle(scripts);
+        crate::AgentHost::new_session_with_handles(
+            cwd.to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::allow_all()),
+            wiring(),
+        )
+    }
+
+    async fn open_resume(cwd: &Path, scripts: Vec<ScriptedResponse>) -> SessionHandle {
+        let (sampler, _) = scripted_handle(scripts);
+        let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "test");
+        crate::AgentHost::new_session_with_max_turns(
+            cwd.to_path_buf(),
+            AgentDefinition::builtin(),
+            SamplerConfig {
+                base_url: "https://example.invalid/v1".into(),
+                api_key: None,
+                model: "test".into(),
+                api_backend: ApiBackend::ChatCompletions,
+                auth_scheme: protocol::AuthScheme::None,
+                headers: Vec::new(),
+                query_params: Vec::new(),
+                context_window: 256_000,
+                context_window_overridden: true,
+                max_completion_tokens: 1024,
+                max_completion_tokens_overridden: true,
+                auto_compact_threshold_percent: 85,
+                model_discovery: false,
+                models_url: None,
+                models_inherit_request_config: false,
+                include_stream_options: true,
+                accepts_images: false,
+                generation: 0,
+                provider_scope: scope.clone(),
+            },
+            Arc::new(AtomicPermission::allow_all()),
+            Some(cwd.join("parent.jsonl")),
+            None,
+            wiring().with_sampler_override(sampler),
+        )
+        .await
+        .expect("resume session")
+    }
+
+    async fn prompt(handle: &SessionHandle, id: &str, text: &str) -> TurnOutcome {
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: id.into(),
+            text: text.into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: tx,
+        });
+        timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("prompt timed out")
+            .expect("prompt reply")
+    }
+
+    async fn ready_changes(handle: &SessionHandle) -> SessionChangesSnapshot {
+        let start = tokio::time::Instant::now();
+        loop {
+            let snap = handle.changes();
+            if snap.availability == ChangesAvailability::Ready
+                && snap.durable
+                && snap.files.iter().all(|file| {
+                    file.status == FileChangeStatus::Unknown
+                        || (file.additions.is_some() && file.deletions.is_some())
+                })
+            {
+                return snap;
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                panic!("changes did not become durable: {snap:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn session_changes_resume_keeps_original_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let handle = open_new(
+            &cwd,
+            vec![
+                write_script("note.txt", "one\ntwo\n", "c1"),
+                text_script("wrote"),
+            ],
+        )
+        .await;
+        let outcome = prompt(&handle, "p1", "write").await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        let first = ready_changes(&handle).await;
+        assert_eq!(file(&first, "note.txt").status, FileChangeStatus::Added);
+        assert_eq!(file(&first, "note.txt").additions, Some(2));
+        assert_eq!(first.totals(), Some((2, 0)));
+        let path = handle.session_path();
+        handle.shutdown().await.unwrap();
+        drop(handle);
+
+        let resumed = open_resume(
+            &cwd,
+            vec![write_script("note.txt", "one\n", "c2"), text_script("again")],
+        )
+        .await;
+        let loaded = ready_changes(&resumed).await;
+        assert_eq!(loaded.parent_session_id, "parent");
+        assert_eq!(file(&loaded, "note.txt").status, FileChangeStatus::Added);
+        assert_eq!(file(&loaded, "note.txt").additions, Some(2));
+        assert_eq!(loaded.totals(), Some((2, 0)));
+        let outcome = prompt(&resumed, "p2", "edit").await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        let next = ready_changes(&resumed).await;
+        let note = file(&next, "note.txt");
+        assert_eq!(note.status, FileChangeStatus::Added);
+        assert_eq!(note.additions, Some(1));
+        assert_eq!(note.deletions, Some(0));
+        assert_eq!(next.totals(), Some((1, 0)));
+        assert_eq!(resumed.session_path(), path);
+        resumed.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_changes_resume_keeps_zero_net_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(cwd.join("keep.txt"), "base\n").unwrap();
+        let handle = open_new(
+            &cwd,
+            vec![
+                write_script("keep.txt", "mid\n", "c1"),
+                write_script("keep.txt", "base\n", "c2"),
+                text_script("back"),
+            ],
+        )
+        .await;
+        let outcome = prompt(&handle, "p1", "edit").await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        let snap = handle.changes();
+        assert!(snap.files.iter().all(|item| item.path != "keep.txt"), "{snap:?}");
+        handle.shutdown().await.unwrap();
+        drop(handle);
+
+        let bytes = chat::read_changes_bytes(&cwd.join("parent.jsonl"))
+            .unwrap()
+            .expect("zero-net baseline is durable");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let saved = value["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == "keep.txt")
+            .expect("baseline row");
+        assert_eq!(saved["baseline"]["text"], "base\n");
+        assert_eq!(saved["visible"], false);
+
+        let resumed = open_resume(
+            &cwd,
+            vec![write_script("keep.txt", "mid\n", "c3"), text_script("mid")],
+        )
+        .await;
+        let loaded = resumed.changes();
+        assert!(loaded.files.is_empty(), "{loaded:?}");
+        let outcome = prompt(&resumed, "p2", "again").await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        let next = ready_changes(&resumed).await;
+        let row = file(&next, "keep.txt");
+        assert_eq!(row.status, FileChangeStatus::Modified);
+        assert_eq!(row.additions, Some(1));
+        assert_eq!(row.deletions, Some(1));
+        resumed.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_changes_resume_recomputes_pending_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let handle = open_new(
+            &cwd,
+            vec![write_script("diff.txt", "a\nb\n", "c1"), text_script("wrote")],
+        )
+        .await;
+        handle
+            .changes_ledger()
+            .expect("ledger")
+            .hold_diffs_for_test(true);
+        let outcome = prompt(&handle, "p1", "write").await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        let bytes = chat::read_changes_bytes(&handle.session_path())
+            .unwrap()
+            .expect("confirmed version saved before the diff");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let saved = &value["files"][0];
+        assert_eq!(saved["path"], "diff.txt");
+        assert_eq!(saved["diff_ready"], false);
+        assert!(saved["additions"].is_null());
+        handle.shutdown().await.unwrap();
+        drop(handle);
+
+        let resumed = open_resume(&cwd, Vec::new()).await;
+        let start = tokio::time::Instant::now();
+        let loaded = loop {
+            let snap = resumed.changes();
+            if snap
+                .files
+                .iter()
+                .any(|item| item.path == "diff.txt" && item.status == FileChangeStatus::Added)
+            {
+                break snap;
+            }
+            if start.elapsed() > Duration::from_secs(5) {
+                panic!("pending diff was not recomputed: {snap:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let row = file(&loaded, "diff.txt");
+        assert_eq!(row.status, FileChangeStatus::Added);
+        assert_eq!(row.additions, Some(2));
+        assert_eq!(row.deletions, Some(0));
+        resumed.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_changes_resume_pending_write_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let handle = open_new(&cwd, Vec::new()).await;
+        let ledger = handle.changes_ledger().expect("ledger");
+        let path = cwd.join("pending.txt");
+        let ctx = ToolContext::new(cwd.clone(), CancellationToken::new()).with_change_call(call(
+            "parent",
+            "t1",
+            "c1",
+        ));
+        let token = ledger.before_write(&ctx, &path).await.expect("pending");
+        std::fs::write(&path, "disk\ncontents\n").unwrap();
+        drop(token);
+        handle.shutdown().await.unwrap();
+        drop(handle);
+        drop(ledger);
+
+        let resumed = open_resume(&cwd, Vec::new()).await;
+        let snap = resumed.changes();
+        let row = file(&snap, "pending.txt");
+        assert_eq!(row.status, FileChangeStatus::Unknown);
+        assert_eq!(row.additions, None);
+        assert_eq!(row.deletions, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "disk\ncontents\n");
+        resumed.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_changes_invalid_store_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let session = cwd.join("parent.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        let sidecar = chat::changes_path_for(&session);
+        std::fs::write(&sidecar, b"not-json").unwrap();
+        let before = std::fs::read(&sidecar).unwrap();
+        let resumed = open_resume(&cwd, vec![write_script("x.txt", "nope\n", "c1"), text_script("x")])
+            .await;
+        let snap = resumed.changes();
+        assert_eq!(snap.availability, ChangesAvailability::Unavailable);
+        assert!(snap.files.is_empty(), "{snap:?}");
+        let outcome = prompt(&resumed, "p1", "write").await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), before);
+        assert_eq!(resumed.changes().availability, ChangesAvailability::Unavailable);
+        resumed.shutdown().await.unwrap();
+
+        let missing = tempfile::tempdir().unwrap();
+        let missing_cwd = std::fs::canonicalize(missing.path()).unwrap();
+        std::fs::write(missing_cwd.join("parent.jsonl"), "{\"schema_version\":2}\n").unwrap();
+        let opened = open_resume(&missing_cwd, Vec::new()).await;
+        assert_eq!(
+            opened.changes().availability,
+            ChangesAvailability::Unavailable
+        );
+        assert!(chat::read_changes_bytes(&opened.session_path())
+            .unwrap()
+            .is_none());
+        opened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_changes_parent_and_children_share_durable_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let parent = open_new(
+            &cwd,
+            vec![
+                write_script("shared.txt", "parent\n", "c1"),
+                text_script("wrote"),
+            ],
+        )
+        .await;
+        let outcome = prompt(&parent, "p1", "write").await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        let first = ready_changes(&parent).await;
+        assert_eq!(file(&first, "shared.txt").additions, Some(1));
+        let config = parent.snapshot_for_subagent().await.expect("child config");
+        let child = crate::ChildSessionFactory::new(
+            parent.permission(),
+            parent.file_op_lock().expect("lock"),
+            cwd.join("children"),
+        )
+        .with_changes(parent.changes_ledger().expect("ledger"))
+        .create(config)
+        .await
+        .expect("child");
+        assert!(Arc::ptr_eq(
+            &parent.changes_ledger().expect("parent ledger"),
+            &child.changes_ledger().expect("child ledger"),
+        ));
+        let ledger = child.changes_ledger().expect("ledger");
+        assert!(
+            commit(
+                &ledger,
+                &cwd,
+                "shared.txt",
+                "parent\nchild\n",
+                call(&child.session_id(), "1", "child-1"),
+            )
+            .await
+        );
+        let snap = settled(&ledger).await;
+        assert_eq!(snap.files.len(), 1, "{snap:?}");
+        assert_eq!(file(&snap, "shared.txt").status, FileChangeStatus::Added);
+        assert_eq!(file(&snap, "shared.txt").additions, Some(2));
+        assert_eq!(parent.changes().files.len(), 1);
+        child.shutdown().await.unwrap();
+        parent.shutdown().await.unwrap();
+        let resumed = open_resume(&cwd, Vec::new()).await;
+        let loaded = ready_changes(&resumed).await;
+        assert_eq!(file(&loaded, "shared.txt").additions, Some(2));
+        resumed.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_changes_old_parent_cannot_overwrite_current_view() {
+        let older = tempfile::tempdir().unwrap();
+        let older_cwd = std::fs::canonicalize(older.path()).unwrap();
+        let parent = open_new(
+            &older_cwd,
+            vec![write_script("kept.txt", "old\n", "c1"), text_script("old")],
+        )
+        .await;
+        assert!(matches!(
+            prompt(&parent, "p1", "write").await,
+            TurnOutcome::Completed { .. }
+        ));
+        let saved = ready_changes(&parent).await;
+        assert_eq!(file(&saved, "kept.txt").additions, Some(1));
+        let mut old_events = parent
+            .changes_ledger()
+            .expect("ledger")
+            .subscribe_display();
+
+        let newer = tempfile::tempdir().unwrap();
+        let newer_cwd = std::fs::canonicalize(newer.path()).unwrap();
+        let switched = open_new(&newer_cwd, Vec::new()).await;
+        let current = switched.changes();
+        assert!(current.files.is_empty(), "{current:?}");
+        assert!(
+            commit(
+                &parent.changes_ledger().expect("ledger"),
+                &older_cwd,
+                "kept.txt",
+                "old\nmore\n",
+                call("parent", "2", "c2"),
+            )
+            .await
+        );
+        let parent_snap = settled(&parent.changes_ledger().expect("ledger")).await;
+        assert_eq!(file(&parent_snap, "kept.txt").additions, Some(2));
+        assert!(switched.changes().files.is_empty(), "old parent updated the new view");
+        let _ = old_events.try_recv();
+        let bytes = chat::read_changes_bytes(&parent.session_path())
+            .unwrap()
+            .expect("old ledger saved");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(value["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "kept.txt"));
+        assert!(chat::read_changes_bytes(&switched.session_path())
+            .unwrap()
+            .is_some_and(|bytes| !std::str::from_utf8(&bytes).unwrap_or("").contains("kept.txt")));
+
+        let broken = tempfile::tempdir().unwrap();
+        let broken_cwd = std::fs::canonicalize(broken.path()).unwrap();
+        let broken_session = broken_cwd.join("parent.jsonl");
+        std::fs::write(&broken_session, "{\"schema_version\":2}\n").unwrap();
+        std::fs::write(chat::changes_path_for(&broken_session), b"{").unwrap();
+        let failed = crate::AgentHost::new_session_with_max_turns(
+            broken_cwd,
+            AgentDefinition::builtin(),
+            SamplerConfig {
+                base_url: "https://example.invalid/v1".into(),
+                api_key: None,
+                model: "test".into(),
+                api_backend: ApiBackend::ChatCompletions,
+                auth_scheme: protocol::AuthScheme::None,
+                headers: Vec::new(),
+                query_params: Vec::new(),
+                context_window: 8_192,
+                context_window_overridden: true,
+                max_completion_tokens: 128,
+                max_completion_tokens_overridden: true,
+                auto_compact_threshold_percent: 85,
+                model_discovery: false,
+                models_url: None,
+                models_inherit_request_config: false,
+                include_stream_options: true,
+                accepts_images: false,
+                generation: 0,
+                provider_scope: ProviderScope::new(ApiBackend::ChatCompletions, "test", "test"),
+            },
+            Arc::new(AtomicPermission::allow_all()),
+            Some(broken_session.clone()),
+            None,
+            wiring(),
+        )
+        .await
+        .expect("failed resume still returns a handle");
+        assert_eq!(
+            failed.changes().availability,
+            ChangesAvailability::Unavailable
+        );
+        assert_eq!(parent.changes().files.len(), 1);
+        assert_eq!(std::fs::read(chat::changes_path_for(&broken_session)).unwrap(), b"{");
+        failed.shutdown().await.unwrap();
+        switched.shutdown().await.unwrap();
+        parent.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_changes_rewind_follows_restored_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(cwd.join("a.txt"), "base\n").unwrap();
+        std::fs::write(cwd.join("b.txt"), "stay\n").unwrap();
+        let handle = open_new(
+            &cwd,
+            vec![
+                write_script("a.txt", "next\n", "c1"),
+                write_script("b.txt", "changed\n", "c2"),
+                text_script("wrote"),
+            ],
+        )
+        .await;
+        assert!(matches!(
+            prompt(&handle, "p1", "write").await,
+            TurnOutcome::Completed { .. }
+        ));
+        let before = ready_changes(&handle).await;
+        assert_eq!(before.files.len(), 2, "{before:?}");
+        let (tx, rx) = oneshot::channel();
+        handle.send(SessionCommand::Rewind {
+            target: None,
+            respond_to: tx,
+        });
+        let report = timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("rewind")
+            .expect("reply");
+        assert_eq!(report.message, "rewound");
+        let after_transcript = handle.changes();
+        assert_eq!(after_transcript.files.len(), 2, "{after_transcript:?}");
+        let ledger = handle.changes_ledger().expect("ledger");
+        ledger
+            .apply_rewind(&[
+                RewindRestore::Confirmed {
+                    path: cwd.join("a.txt"),
+                    bytes: Some(b"base\n".to_vec()),
+                },
+                RewindRestore::Unconfirmed {
+                    path: cwd.join("b.txt"),
+                },
+                RewindRestore::Confirmed {
+                    path: cwd.join("never.txt"),
+                    bytes: Some(b"new\n".to_vec()),
+                },
+            ])
+            .await;
+        let snap = settled(&ledger).await;
+        assert!(snap.files.iter().all(|file| file.path != "a.txt"), "{snap:?}");
+        assert_eq!(file(&snap, "b.txt").status, FileChangeStatus::Unknown);
+        assert!(snap.files.iter().all(|file| file.path != "never.txt"), "{snap:?}");
+        std::fs::write(cwd.join("a.txt"), "base\n").unwrap();
+        assert!(
+            commit(
+                &ledger,
+                &cwd,
+                "a.txt",
+                "end\n",
+                call("parent", "9", "later"),
+            )
+            .await
+        );
+        let later = settled(&ledger).await;
+        let row = file(&later, "a.txt");
+        assert_eq!(row.status, FileChangeStatus::Modified);
+        assert_eq!(row.additions, Some(1));
+        assert_eq!(row.deletions, Some(1));
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_changes_headless_continues_same_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let handle = open_new(
+            &cwd,
+            vec![write_script("note.txt", "one\ntwo\n", "c1"), text_script("wrote")],
+        )
+        .await;
+        let mut events = handle.subscribe().expect("events");
+        assert!(matches!(
+            prompt(&handle, "p1", "write").await,
+            TurnOutcome::Completed { .. }
+        ));
+        let first = ready_changes(&handle).await;
+        assert_eq!(first.totals(), Some((2, 0)));
+        while let Ok(event) = events.try_recv() {
+            let rendered = format!("{event:?}");
+            assert!(
+                !rendered.contains("Changes "),
+                "headless session events must not carry rail text: {rendered}"
+            );
+        }
+        handle.shutdown().await.unwrap();
+        drop(handle);
+        let resumed = open_resume(
+            &cwd,
+            vec![write_script("note.txt", "one\n", "c2"), text_script("again")],
+        )
+        .await;
+        let outcome = prompt(&resumed, "p2", "edit").await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        let next = ready_changes(&resumed).await;
+        assert_eq!(file(&next, "note.txt").status, FileChangeStatus::Added);
+        assert_eq!(file(&next, "note.txt").additions, Some(1));
+        assert_eq!(next.totals(), Some((1, 0)));
+        resumed.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_changes_concurrent_writers_do_not_lose_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let session = cwd.join("parent.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        let created = ChangesLedger::open_new("parent".into(), cwd.clone(), session.clone()).await;
+        created.wait_saves().await;
+        drop(created);
+        let left = ChangesLedger::open_resume("parent".into(), cwd.clone(), session.clone()).await;
+        let right = ChangesLedger::open_resume("parent".into(), cwd.clone(), session.clone()).await;
+        let left_write = commit(&left, &cwd, "left.txt", "L\n", call("parent", "1", "left"));
+        let right_write = commit(&right, &cwd, "right.txt", "R\n", call("parent", "1", "right"));
+        let (left_ok, right_ok) = tokio::join!(left_write, right_write);
+        assert!(left_ok && right_ok);
+        left.wait_saves().await;
+        right.wait_saves().await;
+        drop(left);
+        drop(right);
+        let resumed = ChangesLedger::open_resume("parent".into(), cwd.clone(), session).await;
+        let snap = settled(&resumed).await;
+        assert_eq!(file(&snap, "left.txt").status, FileChangeStatus::Added);
+        assert_eq!(file(&snap, "right.txt").status, FileChangeStatus::Added);
+        assert_eq!(snap.files.len(), 2, "{snap:?}");
     }
 }

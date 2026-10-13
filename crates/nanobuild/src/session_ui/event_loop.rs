@@ -49,6 +49,18 @@ fn publish_running_tasks(view: &mut dyn SessionView, handle: &SessionHandle) {
     view.set_running_tasks(&tasks);
 }
 
+fn publish_bound_changes(
+    view: &mut dyn SessionView,
+    handle: &SessionHandle,
+    changes_rx: &mut tokio::sync::mpsc::UnboundedReceiver<tools::SessionChangesSnapshot>,
+) {
+    view.bind_changes(&handle.session_id());
+    view.set_changes(&handle.changes());
+    while let Ok(snapshot) = changes_rx.try_recv() {
+        view.set_changes(&snapshot);
+    }
+}
+
 fn clear_unconfirmed_on_ack(queue: &mut PromptQueueView, view: &mut dyn SessionView, clear: bool) {
     if !clear {
         return;
@@ -296,6 +308,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     }
     view.bind_subagent_reader(rt.handle.subagent_control());
     publish_running_tasks(view, &rt.handle);
+    let mut changes_rx = rt.handle.subscribe_changes();
+    publish_bound_changes(view, &rt.handle, &mut changes_rx);
 
     if let Some(text) = first_prompt {
         if !text.is_empty() {
@@ -702,6 +716,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         rt.status.used_tokens = None;
                         refresh_route_chrome(&mut rt, view);
                         view.bind_subagent_reader(rt.handle.subagent_control());
+                        changes_rx = rt.handle.subscribe_changes();
+                        publish_bound_changes(view, &rt.handle, &mut changes_rx);
                     }
                     Err(err) => {
                         view.system(&err, SystemKind::Error);
@@ -752,6 +768,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         handle_exit(&rt.handle, cancellable_busy(&rt.queue, &rt.compact_rx)).await;
                         return finish_session_loop(view, rt.replace_phase, 0);
                     }
+                }
+            },
+            snapshot = changes_rx.recv() => {
+                if let Some(snapshot) = snapshot {
+                    view.set_changes(&snapshot);
                 }
             },
             _ = ticks.tick(), if view.needs_frame() || view.needs_running_task_poll() => {

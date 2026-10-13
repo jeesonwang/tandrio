@@ -64,6 +64,12 @@ pub trait SessionView: Send {
     fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
         let _ = tasks;
     }
+    fn bind_changes(&mut self, session_id: &str) {
+        let _ = session_id;
+    }
+    fn set_changes(&mut self, snapshot: &tools::SessionChangesSnapshot) {
+        let _ = snapshot;
+    }
     fn needs_running_task_poll(&self) -> bool {
         false
     }

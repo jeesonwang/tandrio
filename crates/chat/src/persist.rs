@@ -91,13 +91,15 @@ pub(crate) fn load_rewind_history(session: &Path) -> Vec<ConversationItem> {
     }
 }
 
-/// JSONL plus usage / rewind sidecars that belong to one session file.
-pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 5] {
+/// JSONL plus usage / rewind / changes sidecars that belong to one session file.
+pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 7] {
     [
         crate::usage::meta_path_for(session_path),
         crate::rewind::rewind_points_path(session_path),
         crate::rewind_txn::rewind_txn_path(session_path),
         rewind_history_path(session_path),
+        crate::changes::changes_path_for(session_path),
+        crate::changes::changes_lock_path(session_path),
         session_path.to_path_buf(),
     ]
 }
@@ -118,7 +120,35 @@ pub async fn remove_session_artifacts(session_path: &Path) -> io::Result<()> {
             Err(error) => return Err(error),
         }
     }
+    remove_changes_temps(session_path).await?;
     remove_image_dir(&crate::images::image_dir_for(session_path)).await
+}
+
+async fn remove_changes_temps(session_path: &Path) -> io::Result<()> {
+    let Some(dir) = session_path.parent() else {
+        return Ok(());
+    };
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let prefix = crate::changes::changes_temp_prefix(session_path);
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&prefix) && name.ends_with(".tmp") {
+            match tokio::fs::remove_file(entry.path()).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn subagent_dir_for(session_path: &Path) -> Option<PathBuf> {

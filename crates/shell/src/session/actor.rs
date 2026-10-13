@@ -1828,6 +1828,9 @@ impl SessionActor {
             };
             let _ = reply.send(result);
         }
+        if let Some(ledger) = &self.turn_ctx.changes {
+            ledger.wait_saves().await;
+        }
         let result = match failure {
             Some(message) => Err(message),
             None => Ok(()),

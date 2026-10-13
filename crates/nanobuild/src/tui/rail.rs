@@ -13,6 +13,19 @@ use crate::tui::todo_list::todo_list_rows;
 
 pub(crate) const RAIL_CONTENT_COLS: usize = 29;
 
+/// A display event applies only to the bound parent session and generation.
+/// The generation is not part of the durable ledger identity.
+pub(crate) fn changes_snapshot_applies(
+    bound_session: &str,
+    bound_generation: u64,
+    event_generation: u64,
+    snapshot: &SessionChangesSnapshot,
+) -> bool {
+    !bound_session.is_empty()
+        && bound_generation == event_generation
+        && snapshot.parent_session_id == bound_session
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RailTodoMode {
     Absent,

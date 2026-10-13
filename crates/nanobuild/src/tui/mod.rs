@@ -29,6 +29,7 @@ mod transcript;
 mod turn_status;
 mod wrap;
 pub use app::TuiView;
+pub(crate) use rail::changes_snapshot_applies;
 pub(crate) use clipboard::prewarm_image_pasteboard;
 pub use git_header::*;
 pub use input_box::*;

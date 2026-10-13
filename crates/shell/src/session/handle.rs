@@ -104,6 +104,7 @@ pub struct SessionHandle {
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
     shutdown_gate: ShutdownGate,
+    changes: Option<Arc<super::ChangesLedger>>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -147,6 +148,36 @@ impl SessionHandle {
             accept_send_hold: Arc::new(Mutex::new(None)),
             hub: SessionHub::new(),
             shutdown_gate: ShutdownGate::new(),
+            changes: None,
+        }
+    }
+
+    pub(crate) fn with_changes(mut self, changes: Option<Arc<super::ChangesLedger>>) -> Self {
+        self.changes = changes;
+        self
+    }
+
+    pub fn changes(&self) -> tools::SessionChangesSnapshot {
+        match &self.changes {
+            Some(ledger) => ledger.snapshot(),
+            None => tools::SessionChangesSnapshot {
+                parent_session_id: self.session_id.clone(),
+                revision: 0,
+                availability: tools::ChangesAvailability::Unavailable,
+                durable: false,
+                files: Vec::new(),
+            },
+        }
+    }
+
+    pub(crate) fn changes_ledger(&self) -> Option<Arc<super::ChangesLedger>> {
+        self.changes.clone()
+    }
+
+    pub fn subscribe_changes(&self) -> mpsc::UnboundedReceiver<tools::SessionChangesSnapshot> {
+        match &self.changes {
+            Some(ledger) => ledger.subscribe_display(),
+            None => mpsc::unbounded_channel().1,
         }
     }
 

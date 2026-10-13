@@ -272,6 +272,8 @@ pub struct TuiView {
     pub(crate) permission: Option<PermissionCardState>,
     subagents: Vec<tools::SubagentSnapshot>,
     changes: tools::SessionChangesSnapshot,
+    bound_changes_session: String,
+    changes_generation: u64,
     running: Vec<tools::RunningTaskSnapshot>,
     /// Rail body height from the last layout trial. Zero before the rail is measured.
     rail_budget_height: u16,
@@ -424,6 +426,8 @@ impl TuiView {
             permission: None,
             subagents: Vec::new(),
             changes: empty_session_changes(),
+            bound_changes_session: String::new(),
+            changes_generation: 0,
             running: Vec::new(),
             rail_budget_height: 0,
             rail_layout_suppressed: false,

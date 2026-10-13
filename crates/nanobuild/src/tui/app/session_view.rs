@@ -1,6 +1,54 @@
 use super::*;
 
+fn changes_paint_key(snapshot: &tools::SessionChangesSnapshot) -> (tools::ChangesAvailability, bool, Vec<tools::FileChangeSnapshot>) {
+    (
+        snapshot.availability,
+        snapshot.durable,
+        snapshot.files.clone(),
+    )
+}
+
 impl TuiView {
+    pub(crate) fn bind_changes(&mut self, session_id: &str) {
+        self.changes_generation = self.changes_generation.saturating_add(1);
+        self.bound_changes_session = session_id.to_string();
+        self.changes = tools::SessionChangesSnapshot {
+            parent_session_id: session_id.to_string(),
+            revision: 0,
+            availability: tools::ChangesAvailability::Loading,
+            durable: false,
+            files: Vec::new(),
+        };
+        self.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn changes_generation(&self) -> u64 {
+        self.changes_generation
+    }
+
+    pub(crate) fn set_changes(&mut self, snapshot: &tools::SessionChangesSnapshot) {
+        if !crate::tui::changes_snapshot_applies(
+            &self.bound_changes_session,
+            self.changes_generation,
+            self.changes_generation,
+            snapshot,
+        ) {
+            return;
+        }
+        if snapshot.revision < self.changes.revision {
+            return;
+        }
+        if snapshot == &self.changes {
+            return;
+        }
+        let paint_changed = changes_paint_key(&self.changes) != changes_paint_key(snapshot);
+        self.changes = snapshot.clone();
+        if paint_changed {
+            self.dirty = true;
+        }
+    }
+
     pub(crate) fn set_branch_segment(&mut self, segment: Option<BranchSegment>) {
         self.branch_segment = segment;
         self.dirty = true;
@@ -436,6 +484,14 @@ impl SessionView for TuiView {
 
     fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
         self.replace_running_tasks(tasks);
+    }
+
+    fn bind_changes(&mut self, session_id: &str) {
+        TuiView::bind_changes(self, session_id);
+    }
+
+    fn set_changes(&mut self, snapshot: &tools::SessionChangesSnapshot) {
+        TuiView::set_changes(self, snapshot);
     }
 
     fn needs_running_task_poll(&self) -> bool {

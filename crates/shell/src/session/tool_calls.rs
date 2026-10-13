@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use protocol::{
     repaired_tool_arguments, ConversationItem, ImageRef, InvocationOutcome, InvocationPhase,
     ToolCall, ToolResultItem,
@@ -860,12 +862,22 @@ async fn execute_prepared(
             }
         })),
     };
+    let turn_id = ctx
+        .change_turn
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
     let tool_ctx = guarded_context(
         &ctx,
         &cancel,
         Some(out_tx.clone()),
         ReadGuardPhase::Execute(approved),
-    );
+    )
+    .with_change_call(tools::FileChangeCall {
+        executor_session_id: ctx.executor_session_id.clone(),
+        turn_id,
+        call_id: call_id.clone(),
+    });
     let result = match prepared.invocation {
         PreparedInvocation::ToolArgs(args) => tools.call(tool_ctx, &prepared.call.name, args).await,
         PreparedInvocation::Skill(skill) => {
@@ -953,13 +965,16 @@ fn guarded_context(
     output: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
     phase: ReadGuardPhase,
 ) -> ToolContext {
-    let context = ToolContext::new(ctx.cwd.clone(), cancel.clone())
+    let mut context = ToolContext::new(ctx.cwd.clone(), cancel.clone())
         .with_output(output)
         .with_read_phase(phase)
         .with_guards(
             Some(ReadPathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
             Some(WritePathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
         );
+    if let Some(ledger) = &ctx.changes {
+        context = context.with_changes(Arc::clone(ledger) as Arc<dyn tools::FileChangeObserver>);
+    }
     match ctx.chat.image_store() {
         Some(store) => context.with_image_store(store),
         None => context,
@@ -1353,6 +1368,9 @@ mod tests {
             rewind_test_hold: TurnCtx::idle_rewind_hold(),
             steer_note: crate::session::INTERJECTION_NOTE,
             resume_queue_after_cancel: false,
+            changes: None,
+            executor_session_id: String::new(),
+            change_turn: crate::session::TurnCtx::idle_change_turn(),
         };
         (ctx, chat)
     }

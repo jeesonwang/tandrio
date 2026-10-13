@@ -431,6 +431,167 @@ fn rail_paints_changes_and_running() {
     assert!(!buffer_has(&unsaved, "src/session.rs"));
 }
 
+fn bound_changes(
+    id: &str,
+    availability: ChangesAvailability,
+    durable: bool,
+    revision: u64,
+    files: Vec<FileChangeSnapshot>,
+) -> SessionChangesSnapshot {
+    let mut snap = changes_snapshot(availability, durable, files);
+    snap.parent_session_id = id.to_string();
+    snap.revision = revision;
+    snap
+}
+
+#[test]
+fn rail_changes_resume_first_snapshot_has_saved_totals() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.changes = changes_snapshot(
+        ChangesAvailability::Ready,
+        true,
+        vec![FileChangeSnapshot {
+            path: "stale.rs".to_string(),
+            status: FileChangeStatus::Added,
+            additions: Some(1),
+            deletions: Some(0),
+        }],
+    );
+    v.bind_changes("parent-a");
+    assert_eq!(v.changes.availability, ChangesAvailability::Loading);
+    assert!(v.changes.files.is_empty());
+    assert_ne!(v.changes.availability, ChangesAvailability::Ready);
+    let restored = bound_changes(
+        "parent-a",
+        ChangesAvailability::Ready,
+        true,
+        4,
+        vec![
+            FileChangeSnapshot {
+                path: "src/a.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                additions: Some(12),
+                deletions: Some(3),
+            },
+            FileChangeSnapshot {
+                path: "src/b.rs".to_string(),
+                status: FileChangeStatus::Added,
+                additions: Some(4),
+                deletions: Some(1),
+            },
+        ],
+    );
+    v.set_changes(&restored);
+    assert_eq!(v.changes.availability, ChangesAvailability::Ready);
+    assert_eq!(v.changes.files.len(), 2);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Changes 2 files"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "+16 -4"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "src/a.rs"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "Changes 0"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "stale.rs"), "{}", v.test_backend());
+}
+
+#[test]
+fn rail_changes_switch_and_return_keeps_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let sidecar = dir.path().join("old.jsonl.changes.json");
+    std::fs::write(&sidecar, b"{\"files\":1}").unwrap();
+    let old = bound_changes(
+        "old",
+        ChangesAvailability::Ready,
+        true,
+        3,
+        vec![FileChangeSnapshot {
+            path: "kept.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            additions: Some(8),
+            deletions: Some(2),
+        }],
+    );
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.bind_changes("old");
+    let generation = v.changes_generation();
+    v.set_changes(&old);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Changes 1 file"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "+8 -2"), "{}", v.test_backend());
+
+    v.bind_changes("new");
+    assert!(v.changes_generation() > generation);
+    v.set_changes(&bound_changes(
+        "new",
+        ChangesAvailability::Ready,
+        true,
+        1,
+        Vec::new(),
+    ));
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "Changes"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "kept.rs"), "{}", v.test_backend());
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"{\"files\":1}");
+
+    v.bind_changes("old");
+    v.set_changes(&old);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Changes 1 file"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "+8 -2"), "{}", v.test_backend());
+    assert_eq!(std::fs::read(&sidecar).unwrap(), b"{\"files\":1}");
+}
+
+#[test]
+fn rail_changes_loading_and_save_failure_are_explicit() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.bind_changes("missing");
+    v.set_changes(&bound_changes(
+        "missing",
+        ChangesAvailability::Unavailable,
+        false,
+        0,
+        Vec::new(),
+    ));
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Changes unavailable"),
+        "{}",
+        v.test_backend()
+    );
+    v.set_changes(&bound_changes(
+        "missing",
+        ChangesAvailability::Ready,
+        false,
+        2,
+        vec![FileChangeSnapshot {
+            path: "dirty.rs".to_string(),
+            status: FileChangeStatus::Added,
+            additions: Some(3),
+            deletions: Some(0),
+        }],
+    ));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Changes not saved"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "dirty.rs"), "{}", v.test_backend());
+    let seen = v.changes.clone();
+    v.dirty = false;
+    v.set_changes(&seen);
+    assert!(!v.dirty, "same revision and status must not mark dirty");
+    v.set_changes(&bound_changes(
+        "other",
+        ChangesAvailability::Ready,
+        true,
+        9,
+        vec![FileChangeSnapshot {
+            path: "other.rs".to_string(),
+            status: FileChangeStatus::Added,
+            additions: Some(1),
+            deletions: Some(0),
+        }],
+    ));
+    assert_eq!(v.changes.parent_session_id, "missing");
+    assert_eq!(v.changes.availability, ChangesAvailability::Ready);
+    assert!(!v.changes.durable);
+}
+
 fn set_todos(v: &mut TuiView, generation: u64, items: Vec<TodoItem>) {
     v.apply_event(&SessionEvent::TodosUpdated {
         items,
