@@ -1,12 +1,19 @@
+use std::collections::HashMap;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use tools::implementations::search_replace::{SearchReplaceArgs, SearchReplaceTool};
 use tools::implementations::write_file::{WriteFileArgs, WriteFileTool};
 use tools::{
-    mutation_intent_for, preview_summary, DiffLineKind, EditKind, MutationIntent, Tool, ToolBridge,
-    ToolContext, ToolDisplayData, ToolRunResult,
+    inject_write_fault, mutation_intent_for, preview_summary, BashEnforcement, DiffLineKind,
+    EditKind, FileChangeObserver, FileChangeToken, MutationIntent, PermissionPolicy,
+    PermissionRule, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, Tool,
+    ToolBridge, ToolContext, ToolDisplayData, ToolRunResult, WritePathGuard,
 };
 
 fn ctx_at(dir: &tempfile::TempDir) -> ToolContext {
@@ -286,6 +293,381 @@ async fn summary_contains_unified_diff() {
     assert!(out.ok, "{}", out.prompt_text);
     assert!(out.summary.contains("---"), "summary={}", out.summary);
     assert!(out.summary.contains("+++"), "summary={}", out.summary);
+}
+
+#[derive(Clone)]
+struct ObservedWrite {
+    path: PathBuf,
+    write_ok: bool,
+    bytes: Vec<u8>,
+}
+
+struct BeforeImage {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+struct RecordingObserver {
+    before: Mutex<HashMap<u64, BeforeImage>>,
+    records: Mutex<Vec<ObservedWrite>>,
+    calls: AtomicUsize,
+}
+
+impl RecordingObserver {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            before: Mutex::new(HashMap::new()),
+            records: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn records(&self) -> Vec<ObservedWrite> {
+        self.records.lock().expect("records").clone()
+    }
+}
+
+#[async_trait]
+impl FileChangeObserver for RecordingObserver {
+    async fn before_write(&self, _ctx: &ToolContext, path: &Path) -> Option<FileChangeToken> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let token = FileChangeToken::fresh();
+        let bytes = fs::read(path).ok();
+        self.before.lock().expect("before").insert(
+            token.raw(),
+            BeforeImage {
+                path: path.to_path_buf(),
+                bytes,
+            },
+        );
+        Some(token)
+    }
+
+    async fn after_write(&self, _ctx: &ToolContext, token: FileChangeToken, write_ok: bool) {
+        let Some(before) = self.before.lock().expect("before").remove(&token.raw()) else {
+            return;
+        };
+        let after = fs::read(&before.path).ok();
+        if before.bytes == after {
+            return;
+        }
+        let Some(bytes) = after else {
+            return;
+        };
+        self.records.lock().expect("records").push(ObservedWrite {
+            path: before.path,
+            write_ok,
+            bytes,
+        });
+    }
+}
+
+struct SilentFailure {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl FileChangeObserver for SilentFailure {
+    async fn before_write(&self, _ctx: &ToolContext, _path: &Path) -> Option<FileChangeToken> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+
+    async fn after_write(&self, _ctx: &ToolContext, _token: FileChangeToken, _write_ok: bool) {}
+}
+
+struct PanicAfter {
+    saw_before: AtomicBool,
+}
+
+#[async_trait]
+impl FileChangeObserver for PanicAfter {
+    async fn before_write(&self, _ctx: &ToolContext, _path: &Path) -> Option<FileChangeToken> {
+        self.saw_before.store(true, Ordering::SeqCst);
+        Some(FileChangeToken::fresh())
+    }
+
+    async fn after_write(&self, _ctx: &ToolContext, _token: FileChangeToken, _write_ok: bool) {
+        panic!("observer failed");
+    }
+}
+
+fn ctx_with(dir: &Path, observer: Arc<dyn FileChangeObserver>) -> ToolContext {
+    ToolContext::new(dir.to_path_buf(), CancellationToken::new()).with_changes(observer)
+}
+
+fn boundary_ctx(dir: &Path, observer: Option<Arc<dyn FileChangeObserver>>) -> ToolContext {
+    let session = SessionPolicy {
+        policy: PermissionPolicy::default(),
+        writable_roots: vec![],
+        enforce_workspace_boundary: true,
+        bash_enforcement: BashEnforcement::Unrestricted,
+        sandbox_available: false,
+    };
+    let mut ctx = ToolContext::new(dir.to_path_buf(), CancellationToken::new()).with_guards(
+        None,
+        Some(WritePathGuard::from_policy(&session, dir.to_path_buf())),
+    );
+    if let Some(observer) = observer {
+        ctx = ctx.with_changes(observer);
+    }
+    ctx
+}
+
+fn read_denied_ctx(dir: &Path) -> ToolContext {
+    let session = SessionPolicy {
+        policy: PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("**/*".into()),
+        }])
+        .unwrap(),
+        writable_roots: vec![],
+        enforce_workspace_boundary: true,
+        bash_enforcement: BashEnforcement::Unrestricted,
+        sandbox_available: false,
+    };
+    ToolContext::new(dir.to_path_buf(), CancellationToken::new())
+        .with_read_phase(ReadGuardPhase::Preview)
+        .with_guards(
+            Some(ReadPathGuard::from_policy(&session, dir.to_path_buf())),
+            Some(WritePathGuard::from_policy(&session, dir.to_path_buf())),
+        )
+}
+
+#[tokio::test]
+async fn changes_observer_records_only_confirmed_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let observer = RecordingObserver::new();
+    let ctx = ctx_with(dir.path(), observer.clone());
+    let created = WriteFileTool
+        .run(
+            &ctx,
+            WriteFileArgs {
+                path: "created.txt".into(),
+                content: "created\n".into(),
+            },
+        )
+        .await;
+    assert!(created.ok, "{}", created.prompt_text);
+    let records = observer.records();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].path.ends_with("created.txt"));
+    assert!(records[0].write_ok);
+    assert_eq!(records[0].bytes, b"created\n");
+
+    fs::write(dir.path().join("note.txt"), "hello world\n").unwrap();
+    let replaced = SearchReplaceTool
+        .run(
+            &ctx,
+            SearchReplaceArgs {
+                file_path: "note.txt".into(),
+                old_string: "hello world".into(),
+                new_string: "hello rust".into(),
+                replace_all: false,
+            },
+        )
+        .await;
+    assert!(replaced.ok, "{}", replaced.prompt_text);
+    assert_eq!(observer.records().len(), 2);
+    assert_eq!(observer.records()[1].bytes, b"hello rust\n");
+
+    let same = WriteFileTool
+        .run(
+            &ctx,
+            WriteFileArgs {
+                path: "created.txt".into(),
+                content: "created\n".into(),
+            },
+        )
+        .await;
+    assert!(same.ok, "{}", same.prompt_text);
+    assert_eq!(
+        observer.records().len(),
+        2,
+        "identical bytes are not a change"
+    );
+    assert!(observer.calls.load(Ordering::SeqCst) >= 3);
+
+    let missing = SearchReplaceTool
+        .run(
+            &ctx,
+            SearchReplaceArgs {
+                file_path: "note.txt".into(),
+                old_string: "absent".into(),
+                new_string: "nope".into(),
+                replace_all: false,
+            },
+        )
+        .await;
+    assert!(!missing.ok);
+    assert_eq!(
+        fs::read(dir.path().join("note.txt")).unwrap(),
+        b"hello rust\n"
+    );
+    assert_eq!(observer.records().len(), 2);
+
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("escape.txt");
+    let guarded = RecordingObserver::new();
+    let denied = WriteFileTool
+        .run(
+            &boundary_ctx(dir.path(), Some(guarded.clone())),
+            WriteFileArgs {
+                path: target.to_string_lossy().into_owned(),
+                content: "nope".into(),
+            },
+        )
+        .await;
+    assert!(!denied.ok);
+    assert!(denied.prompt_text.starts_with("permission denied"));
+    assert!(!target.exists());
+    assert_eq!(guarded.calls.load(Ordering::SeqCst), 0);
+
+    let reverted = dir.path().join("partial-nope.txt");
+    fs::write(&reverted, b"old").unwrap();
+    let fault_path = reverted.clone();
+    inject_write_fault(reverted.clone(), move |result| {
+        fs::write(&fault_path, b"old").expect("restore");
+        let _ = result;
+        Err(std::io::Error::other("write failed before bytes stayed"))
+    });
+    let failed = WriteFileTool
+        .run(
+            &ctx,
+            WriteFileArgs {
+                path: "partial-nope.txt".into(),
+                content: "new".into(),
+            },
+        )
+        .await;
+    assert!(
+        !failed.ok,
+        "a write that keeps the previous bytes is not success"
+    );
+    assert_eq!(fs::read(&reverted).unwrap(), b"old");
+    assert_eq!(observer.records().len(), 2);
+}
+
+#[tokio::test]
+async fn changes_observer_records_verified_partial_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.txt");
+    fs::write(&path, b"old").unwrap();
+    let observer = RecordingObserver::new();
+    inject_write_fault(&path, |result| {
+        result.and_then(|()| Err(std::io::Error::other("bytes landed, later step failed")))
+    });
+    let result = WriteFileTool
+        .run(
+            &ctx_with(dir.path(), observer.clone()),
+            WriteFileArgs {
+                path: "partial.txt".into(),
+                content: "new".into(),
+            },
+        )
+        .await;
+    assert!(!result.ok, "{}", result.prompt_text);
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    let records = observer.records();
+    assert_eq!(
+        records.len(),
+        1,
+        "landed bytes are recorded even when write_ok is false"
+    );
+    assert!(!records[0].write_ok);
+    assert_eq!(records[0].bytes, b"new");
+}
+
+#[tokio::test]
+async fn changes_observer_failure_preserves_tool_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = WriteFileTool
+        .run(
+            &ctx_at(&dir),
+            WriteFileArgs {
+                path: "plain.txt".into(),
+                content: "hello\n".into(),
+            },
+        )
+        .await;
+    assert!(plain.ok, "{}", plain.prompt_text);
+    assert_eq!(plain.prompt_text, "wrote 1 lines to plain.txt");
+    assert_eq!(fs::read(dir.path().join("plain.txt")).unwrap(), b"hello\n");
+
+    let denied_read = WriteFileTool
+        .run(
+            &read_denied_ctx(dir.path()),
+            WriteFileArgs {
+                path: "readable-guard.txt".into(),
+                content: "still written\n".into(),
+            },
+        )
+        .await;
+    assert!(
+        denied_read.ok,
+        "no observer must not add a read that the write guard already allowed: {}",
+        denied_read.prompt_text
+    );
+    assert_eq!(
+        fs::read(dir.path().join("readable-guard.txt")).unwrap(),
+        b"still written\n"
+    );
+
+    let silent = Arc::new(SilentFailure {
+        calls: AtomicUsize::new(0),
+    });
+    let failed_observer = WriteFileTool
+        .run(
+            &ctx_with(dir.path(), silent.clone()),
+            WriteFileArgs {
+                path: "plain.txt".into(),
+                content: "hello again\n".into(),
+            },
+        )
+        .await;
+    assert!(silent.calls.load(Ordering::SeqCst) >= 1);
+    assert!(failed_observer.ok, "{}", failed_observer.prompt_text);
+    assert_eq!(failed_observer.prompt_text, "wrote 1 lines to plain.txt");
+    assert_eq!(
+        fs::read(dir.path().join("plain.txt")).unwrap(),
+        b"hello again\n"
+    );
+
+    let panic_after = Arc::new(PanicAfter {
+        saw_before: AtomicBool::new(false),
+    });
+    let panicked = WriteFileTool
+        .run(
+            &ctx_with(dir.path(), panic_after.clone()),
+            WriteFileArgs {
+                path: "panic.txt".into(),
+                content: "kept\n".into(),
+            },
+        )
+        .await;
+    assert!(panic_after.saw_before.load(Ordering::SeqCst));
+    assert!(panicked.ok, "{}", panicked.prompt_text);
+    assert_eq!(panicked.prompt_text, "wrote 1 lines to panic.txt");
+    assert_eq!(fs::read(dir.path().join("panic.txt")).unwrap(), b"kept\n");
+
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("nope.txt");
+    let guard = RecordingObserver::new();
+    let denied = WriteFileTool
+        .run(
+            &boundary_ctx(dir.path(), Some(guard.clone())),
+            WriteFileArgs {
+                path: target.to_string_lossy().into_owned(),
+                content: "secret".into(),
+            },
+        )
+        .await;
+    assert!(!denied.ok);
+    assert!(denied.prompt_text.starts_with("permission denied"));
+    assert!(!target.exists());
+    assert_eq!(guard.calls.load(Ordering::SeqCst), 0);
+    assert!(guard.records().is_empty());
 }
 
 #[test]

@@ -1,3 +1,11 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+
+use crate::tool::ToolContext;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileChangeStatus {
     Added,
@@ -29,6 +37,93 @@ pub struct SessionChangesSnapshot {
     pub durable: bool,
     pub files: Vec<FileChangeSnapshot>,
 }
+
+/// Identity of one write invocation. Display replay of the same executor,
+/// turn, and call does not register a second change. A reused call id in
+/// another turn or another executing session is a different operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChangeCall {
+    pub executor_session_id: String,
+    pub turn_id: String,
+    pub call_id: String,
+}
+
+/// Opaque operation id created by a [`FileChangeObserver`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FileChangeToken {
+    id: u64,
+}
+
+impl FileChangeToken {
+    pub fn fresh() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    pub fn raw(&self) -> u64 {
+        self.id
+    }
+}
+
+/// Optional hook around a confirmed `write_file` or `search_replace`.
+///
+/// `before_write` and `after_write` run while the caller already holds the
+/// per-path file operation lock. Implementations must not take that lock again.
+/// Failures stay inside the observer: the write tool keeps its own result.
+#[async_trait]
+pub trait FileChangeObserver: Send + Sync {
+    async fn before_write(&self, ctx: &ToolContext, path: &Path) -> Option<FileChangeToken>;
+
+    async fn after_write(&self, ctx: &ToolContext, token: FileChangeToken, write_ok: bool);
+}
+
+/// Logical-line additions and deletions. A trailing newline change is a
+/// one-line replacement, and a final line without a newline still counts.
+pub fn text_line_delta(before: &str, after: &str) -> (usize, usize) {
+    let diff = similar::TextDiff::from_lines(before, after);
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            similar::ChangeTag::Insert => additions += 1,
+            similar::ChangeTag::Delete => deletions += 1,
+            similar::ChangeTag::Equal => {}
+        }
+    }
+    (additions, deletions)
+}
+
+#[doc(hidden)]
+pub fn inject_write_fault(
+    path: impl Into<PathBuf>,
+    fault: impl FnOnce(std::io::Result<()>) -> std::io::Result<()> + Send + 'static,
+) {
+    WRITE_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((path.into(), Box::new(fault)));
+}
+
+pub(crate) fn take_write_fault(
+    path: &Path,
+) -> Option<Box<dyn FnOnce(std::io::Result<()>) -> std::io::Result<()> + Send>> {
+    let mut pending = WRITE_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = pending
+        .iter()
+        .position(|(candidate, _)| candidate == path)?;
+    Some(pending.remove(index).1)
+}
+
+static WRITE_FAULTS: Mutex<
+    Vec<(
+        PathBuf,
+        Box<dyn FnOnce(std::io::Result<()>) -> std::io::Result<()> + Send>,
+    )>,
+> = Mutex::new(Vec::new());
 
 impl SessionChangesSnapshot {
     pub fn totals(&self) -> Option<(usize, usize)> {

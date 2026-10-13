@@ -543,6 +543,8 @@ mod tests {
             write_guard: None,
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         };
         let listed = ListDirTool
             .run(
@@ -590,6 +592,8 @@ mod tests {
             write_guard: None,
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         };
 
         let listed = ListDirTool

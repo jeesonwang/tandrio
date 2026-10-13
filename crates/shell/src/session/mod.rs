@@ -1,4 +1,5 @@
 mod actor;
+mod changes;
 mod commands;
 mod compact;
 mod compact_policy;
@@ -16,6 +17,7 @@ mod steer;
 pub mod tool_calls;
 pub mod turn;
 
+pub use changes::{ChangesError, ChangesLedger};
 pub use commands::{
     merge_pending_transition, ExtensionOperationKind, FollowUpRoute, LiveRouteConfig,
     PendingTurnTransition, RestoredQueueItem, RewindReport, RouteCatalogOrigins,

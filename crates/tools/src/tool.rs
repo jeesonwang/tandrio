@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use protocol::{FittedImage, ImageRef, InvocationOutcome};
 
+use crate::changes::{FileChangeObserver, FileChangeToken};
 use crate::presentation::ToolDisplayData;
 use crate::rules::{ReadGuardPhase, ReadPathGuard, WritePathGuard};
 
@@ -82,6 +83,8 @@ pub struct ToolContext {
     pub write_guard: Option<WritePathGuard>,
     pub snapshot: Option<Arc<dyn SnapshotObserver>>,
     pub image_store: Option<Arc<dyn ImageStore>>,
+    pub changes: Option<Arc<dyn FileChangeObserver>>,
+    pub change_call: Option<crate::changes::FileChangeCall>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -92,6 +95,7 @@ impl std::fmt::Debug for ToolContext {
             .field("has_read_guard", &self.read_guard.is_some())
             .field("has_write_guard", &self.write_guard.is_some())
             .field("has_snapshot", &self.snapshot.is_some())
+            .field("has_changes", &self.changes.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -107,6 +111,8 @@ impl ToolContext {
             write_guard: None,
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         }
     }
 
@@ -141,6 +147,41 @@ impl ToolContext {
     pub fn with_image_store(mut self, image_store: Arc<dyn ImageStore>) -> Self {
         self.image_store = Some(image_store);
         self
+    }
+
+    pub fn with_changes(mut self, changes: Arc<dyn FileChangeObserver>) -> Self {
+        self.changes = Some(changes);
+        self
+    }
+
+    pub fn with_change_call(mut self, call: crate::changes::FileChangeCall) -> Self {
+        self.change_call = Some(call);
+        self
+    }
+
+    pub(crate) async fn observe_change_before(&self, path: &Path) -> Option<FileChangeToken> {
+        let Some(observer) = self.changes.clone() else {
+            return None;
+        };
+        let ctx = self.clone();
+        let path = path.to_path_buf();
+        match tokio::spawn(async move { observer.before_write(&ctx, &path).await }).await {
+            Ok(token) => token,
+            Err(_) => None,
+        }
+    }
+
+    pub(crate) async fn observe_change_after(
+        &self,
+        token: Option<FileChangeToken>,
+        write_ok: bool,
+    ) {
+        let (Some(observer), Some(token)) = (self.changes.clone(), token) else {
+            return;
+        };
+        let ctx = self.clone();
+        let _ =
+            tokio::spawn(async move { observer.after_write(&ctx, token, write_ok).await }).await;
     }
 
     /// Open without following a trailing symlink when a read/write guard is set.

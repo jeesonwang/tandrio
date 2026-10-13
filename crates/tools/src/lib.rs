@@ -28,7 +28,8 @@ pub use anchored::{
 };
 pub use bridge::{BashRegistry, ToolBridge};
 pub use changes::{
-    ChangesAvailability, FileChangeSnapshot, FileChangeStatus, SessionChangesSnapshot,
+    inject_write_fault, text_line_delta, ChangesAvailability, FileChangeCall, FileChangeObserver,
+    FileChangeSnapshot, FileChangeStatus, FileChangeToken, SessionChangesSnapshot,
 };
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{FileOpLock, FileOpLockGuard};
