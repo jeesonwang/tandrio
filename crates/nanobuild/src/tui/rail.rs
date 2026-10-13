@@ -221,7 +221,9 @@ fn subagent_lines(snaps: &[SubagentSnapshot], now: DateTime<Utc>) -> Option<Vec<
         };
         lines.push(clip(&status));
         if let Some(action) = action_line(snap) {
-            lines.push(clip(&action));
+            if !action.is_empty() {
+                lines.push(clip(&action));
+            }
         }
     }
     Some(lines)
@@ -232,11 +234,16 @@ fn action_line(snap: &SubagentSnapshot) -> Option<String> {
         if !name.is_empty() {
             if let Some(summary) = snap.activity_summary.as_deref() {
                 let summary = clean_inline(summary);
-                let label = tool_label(name);
-                if summary.is_empty() {
-                    return Some(label.to_string());
+                let label = clean_inline(tool_label(name));
+                if !label.is_empty() && !summary.is_empty() {
+                    return Some(format!("{label} {summary}"));
                 }
-                return Some(format!("{label} {summary}"));
+                if !label.is_empty() {
+                    return Some(label);
+                }
+                if !summary.is_empty() {
+                    return Some(summary);
+                }
             }
         }
     }
@@ -331,7 +338,7 @@ fn changes_lines_for(
 ) -> Option<Vec<String>> {
     match kind {
         ChangesKind::Absent => None,
-        ChangesKind::Status => Some(vec![changes_status_line(changes).to_string()]),
+        ChangesKind::Status => Some(vec![clip(changes_status_line(changes))]),
         ChangesKind::Summary => Some(vec![clip(&changes_title(changes.files.len()))]),
         ChangesKind::Full if full.is_empty() => None,
         ChangesKind::Full => Some(full.to_vec()),
@@ -423,12 +430,10 @@ fn group_digits(value: usize) -> String {
 }
 
 fn clean_inline(text: &str) -> String {
-    let sanitized = sanitize_display_text(text);
+    let line = text.lines().next().unwrap_or("").trim();
+    let sanitized = sanitize_display_text(line);
     let mut inline = String::with_capacity(sanitized.len());
     for ch in sanitized.chars() {
-        if ch == '\n' || ch == '\r' {
-            break;
-        }
         if ch == '\t' {
             inline.push(' ');
         } else {
@@ -439,7 +444,7 @@ fn clean_inline(text: &str) -> String {
 }
 
 fn clip(text: &str) -> String {
-    truncate_ellipsis(text, RAIL_CONTENT_COLS)
+    truncate_ellipsis(&clean_inline(text), RAIL_CONTENT_COLS)
 }
 
 fn display_cols(text: &str) -> usize {
@@ -1224,5 +1229,39 @@ mod tests {
         assert!(frame.closed);
         assert!(frame.blocks.is_empty());
         assert_eq!(frame.todo, RailTodoMode::Absent);
+    }
+
+    #[test]
+    fn rail_inline_text_keeps_one_cleaned_line() {
+        let changes = empty_changes();
+        let subagents = vec![agent(
+            "agent-1",
+            SubagentStatus::Running,
+            Some("alpha\rbeta\nsecond line"),
+            None,
+            Some(("custom\ttool\u{1b}[31m", "sum\nmary")),
+            None,
+        )];
+        let running = vec![task("b-1", "echo foo\rbar\nsecond", TaskStatus::Running)];
+        let frame = show(20, &subagents, &[], false, &changes, &running);
+        assert_eq!(
+            subagent_lines(&frame),
+            vec![
+                "Subagents 1".to_string(),
+                "alphabeta".to_string(),
+                "running".to_string(),
+                "custom tool sum".to_string(),
+            ]
+        );
+        assert_eq!(
+            running_lines(&frame),
+            vec!["Running 1".to_string(), "Run echo foobar".to_string()]
+        );
+        let flat = texts(&frame).join("\n");
+        assert!(!flat.contains('\t'));
+        assert!(!flat.contains('\u{1b}'));
+        assert!(!flat.contains('\r'));
+        assert!(!flat.contains("second"));
+        assert!(!flat.contains("mary"));
     }
 }
