@@ -856,3 +856,105 @@ async fn rail_resize_drops_a_stale_text_selection_without_copying() {
     assert!(v.subagent_view.is_none());
     assert_eq!(v.subagent_open_request(), None);
 }
+
+/// Lines after `TAILANCHOR` fill the open-rail body: stable rows, one gap,
+/// and a block that drops two wraps when the transcript widens to 73 columns.
+/// That is the gap between `total - old_body` and `total - new_body`.
+fn near_tail_child_body(body_rows: usize, width: usize) -> String {
+    let wrapped_rows = 6;
+    let short_after = body_rows.saturating_sub(wrapped_rows + 1);
+    let mut body = String::new();
+    for i in 0..30 {
+        body.push_str(&format!("p{i:02}\n"));
+    }
+    body.push_str("TAILANCHOR\n");
+    for i in 0..short_after {
+        body.push_str(&format!("z{i:02}\n"));
+    }
+    let cols = width.saturating_mul(wrapped_rows).saturating_sub(1);
+    body.push_str(&"a".repeat(cols));
+    body
+}
+
+#[test]
+fn rail_resize_keeps_a_near_tail_child_anchor() {
+    let mut child = TuiView::headless_for_test(78, 24);
+    set_todos(&mut child, 1, vec![todo("ship the rail")]);
+    spawn_subagent(&mut child, "spawn-a", "agent-a", "alpha task");
+    child.draw().expect("rail draw");
+    assert!(
+        rail_is_open(&child),
+        "78 columns open the rail\n{}",
+        child.test_backend()
+    );
+    assert_eq!(
+        child.geometry.transcript_area.width, 44,
+        "open-rail wrap width"
+    );
+    let tall = child.geometry.transcript_area.height;
+    let body_rows = usize::from(child.page.saturating_sub(1));
+    assert!(
+        body_rows > 8,
+        "need room after the anchor, page {} height {tall}",
+        child.page
+    );
+    let body = near_tail_child_body(body_rows, 44);
+    child.apply_event(&child_text("agent-a", &body));
+    child.subagent_open_request = Some("agent-a".into());
+    child.draw().expect("open child");
+    assert!(child.subagent_view.is_some());
+    assert_eq!(child.geometry.transcript_area.height, tall);
+
+    child.focus = Focus::Scrollback;
+    assert!(child.handle_crossterm(key_code(KeyCode::Home)).is_none());
+    child.draw().expect("child home");
+    for _ in 0..80 {
+        if transcript_row(&child, 1).contains("TAILANCHOR") {
+            break;
+        }
+        assert!(
+            !child.child_is_following(),
+            "reached the tail before TAILANCHOR\n{}",
+            child.test_backend()
+        );
+        assert!(child.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        child.draw().expect("child line");
+    }
+    assert!(
+        transcript_row(&child, 1).contains("TAILANCHOR"),
+        "anchor is not on the first body row\n{}",
+        child.test_backend()
+    );
+    assert!(
+        !child.child_is_following(),
+        "near-tail read must not follow"
+    );
+    let source = child
+        .child_anchor_source_offset()
+        .expect("child reading anchor");
+    assert!(
+        child.child_top_covers(source),
+        "pinned source {source} is not on the top row, row {:?}\n{}",
+        transcript_row(&child, 1),
+        child.test_backend()
+    );
+
+    resize_view(&mut child, 77, 24);
+    assert!(
+        !rail_is_open(&child),
+        "77 columns keep a single column\n{}",
+        child.test_backend()
+    );
+    assert!(
+        child.geometry.transcript_area.height < tall,
+        "the todo card must shorten the transcript, was {tall} now {}",
+        child.geometry.transcript_area.height
+    );
+    assert!(!child.child_is_following(), "resize resumed following");
+    assert!(
+        child.child_top_covers(source),
+        "top row lost source {source} after the rail closed, row {:?}\n{}",
+        transcript_row(&child, 1),
+        child.test_backend()
+    );
+}

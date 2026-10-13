@@ -227,15 +227,19 @@ impl TuiView {
             return;
         };
         let max = view.scrollback.total_lines().saturating_sub(page);
+        // `sync` leaves an unclamped resolve. Clamp before the step so
+        // `anchor_at` is not handed an offset past the cached lines.
         if delta < 0 {
             if view.follow {
                 view.follow = false;
                 view.scroll = max;
             }
+            view.scroll = view.scroll.min(max);
             view.scroll = view.scroll.saturating_sub((-delta) as usize);
         } else if view.follow {
             return;
         } else {
+            view.scroll = view.scroll.min(max);
             view.scroll = view.scroll.saturating_add(delta as usize).min(max);
             if view.scroll >= max {
                 view.follow = true;
@@ -459,7 +463,6 @@ impl TuiView {
 
     fn sync_child_scrollback(&mut self, width: usize) {
         let cwd = self.cwd.clone();
-        let page = self.subagent_body_rows();
         let Some(view) = self.subagent_view.as_mut() else {
             return;
         };
@@ -483,9 +486,10 @@ impl TuiView {
         let Some(anchor) = view.anchor else {
             return;
         };
-        let resolved = view.scrollback.resolve(&view.transcript, &anchor);
-        let max = view.scrollback.total_lines().saturating_sub(page);
-        view.scroll = resolved.min(max);
+        // This frame's body height is not known yet. Clamping with the
+        // previous page pulls an anchor in the closing-rail gap upward
+        // and then saves that earlier text.
+        view.scroll = view.scrollback.resolve(&view.transcript, &anchor);
     }
 
     fn subagent_header_line(&self, width: usize) -> Line<'static> {
@@ -529,6 +533,37 @@ fn apply_child_event(transcript: &mut TranscriptModel, event: &SessionEvent) {
             transcript.echo_user(text, now);
         }
         other => transcript.apply_event(other, now, tick),
+    }
+}
+
+#[cfg(test)]
+impl TuiView {
+    pub(super) fn child_anchor_source_offset(&self) -> Option<u64> {
+        let view = self.subagent_view.as_ref()?;
+        match view.anchor?.point {
+            AnchorPoint::Content { source_offset, .. } => Some(source_offset),
+            _ => None,
+        }
+    }
+
+    pub(super) fn child_top_covers(&self, offset: u64) -> bool {
+        let Some(view) = self.subagent_view.as_ref() else {
+            return false;
+        };
+        view.scrollback
+            .visible_painted(view.scroll, 1)
+            .first()
+            .is_some_and(|line| {
+                line.spans.iter().any(|span| {
+                    span.source_range
+                        .as_ref()
+                        .is_some_and(|range| range.start <= offset && offset < range.end)
+                })
+            })
+    }
+
+    pub(super) fn child_is_following(&self) -> bool {
+        self.subagent_view.as_ref().is_some_and(|view| view.follow)
     }
 }
 
