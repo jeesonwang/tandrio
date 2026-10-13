@@ -241,7 +241,9 @@ impl ChangesLedger {
             if !valid_rel(&pending.path) {
                 return Err(ChangesError::Path);
             }
-            let before = decode_body(pending.before, &mut inner.text_bytes)?;
+            // The token is process-local. Restoring it would collide with fresh().
+            let _token = pending.token;
+            let before = decode_body_limited(pending.before)?;
             let origin = match (
                 pending.executor_session_id,
                 pending.turn_id,
@@ -257,17 +259,18 @@ impl ChangesLedger {
                 _ => return Err(ChangesError::Invalid),
             };
             if inner.files.contains_key(&pending.path) {
-                let path = pending.path.clone();
-                inner.pending.insert(
-                    pending.token,
-                    Pending {
-                        origin,
-                        path: path.clone(),
-                        absolute: cwd_canon.join(&path),
-                        before: body_to_raw(&before),
-                    },
-                );
+                {
+                    let file = inner
+                        .files
+                        .get_mut(&pending.path)
+                        .expect("pending path was present");
+                    mark_unconfirmed(file);
+                }
+                if let Some(origin) = origin {
+                    inner.completed.insert(origin);
+                }
             } else {
+                account_body(&mut inner.text_bytes, &before)?;
                 inner.files.insert(
                     pending.path.clone(),
                     FileRec {
@@ -646,28 +649,28 @@ impl Inner {
     }
 }
 
-fn body_to_raw(body: &Body) -> RawSnap {
-    match body {
-        Body::Absent => RawSnap::Absent,
-        Body::Unreadable => RawSnap::Unreadable,
-        Body::Text(text) => RawSnap::Bytes(text.as_bytes().to_vec()),
-        Body::Digest { len, sha256 } => RawSnap::Digest {
-            len: *len,
-            sha256: parse_sha(sha256).unwrap_or([0; 32]),
-        },
-    }
+fn mark_unconfirmed(file: &mut FileRec) {
+    file.visible = true;
+    file.precise = false;
+    file.diff_ready = false;
+    file.additions = None;
+    file.deletions = None;
 }
 
 fn decode_body(body: EncodedBody, text_bytes: &mut usize) -> Result<Body, ChangesError> {
+    let decoded = decode_body_limited(body)?;
+    account_body(text_bytes, &decoded)?;
+    Ok(decoded)
+}
+
+fn decode_body_limited(body: EncodedBody) -> Result<Body, ChangesError> {
     match body {
         EncodedBody::Absent => Ok(Body::Absent),
         EncodedBody::Unreadable => Ok(Body::Unreadable),
         EncodedBody::Text { text } => {
-            if text.len() > VERSION_BUDGET || text_bytes.saturating_add(text.len()) > LEDGER_BUDGET
-            {
+            if text.len() > VERSION_BUDGET {
                 return Err(ChangesError::Budget);
             }
-            *text_bytes += text.len();
             Ok(Body::Text(text))
         }
         EncodedBody::Digest { sha256, len, .. } => {
@@ -677,6 +680,16 @@ fn decode_body(body: EncodedBody, text_bytes: &mut usize) -> Result<Body, Change
             Ok(Body::Digest { len, sha256 })
         }
     }
+}
+
+fn account_body(text_bytes: &mut usize, body: &Body) -> Result<(), ChangesError> {
+    if let Body::Text(text) = body {
+        if text_bytes.saturating_add(text.len()) > LEDGER_BUDGET {
+            return Err(ChangesError::Budget);
+        }
+        *text_bytes += text.len();
+    }
+    Ok(())
 }
 
 fn encode_body(body: &Body) -> EncodedBody {
@@ -745,6 +758,13 @@ fn is_text(bytes: &[u8]) -> bool {
 }
 
 fn read_snap(ctx: &ToolContext, path: &Path) -> RawSnap {
+    if ctx
+        .read_guard
+        .as_ref()
+        .is_some_and(|guard| guard.blocks_read(path, &ctx.read_phase))
+    {
+        return RawSnap::Unreadable;
+    }
     match std::fs::symlink_metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => RawSnap::Absent,
         Err(_) => RawSnap::Unreadable,
@@ -893,7 +913,12 @@ fn relative_path(cwd_lex: &Path, cwd_canon: &Path, path: &Path) -> Option<String
     if !canon_parent.starts_with(cwd_canon) {
         return None;
     }
-    let mut parts = parts_under(&canon_parent, cwd_canon)?;
+    // The file sits in the workspace root when /var and /private/var differ.
+    let mut parts = if canon_parent == cwd_canon {
+        Vec::new()
+    } else {
+        parts_under(&canon_parent, cwd_canon)?
+    };
     let name = path.file_name()?.to_str()?.to_string();
     if !valid_part(&name) {
         return None;
@@ -1004,7 +1029,9 @@ mod tests {
 
     use tokio_util::sync::CancellationToken;
     use tools::{
-        FileChangeCall, FileChangeObserver, FileChangeStatus, SessionChangesSnapshot, ToolContext,
+        BashEnforcement, FileChangeCall, FileChangeObserver, FileChangeStatus, PermissionPolicy,
+        PermissionRule, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool,
+        SessionChangesSnapshot, SessionPolicy, ToolContext,
     };
 
     use super::ChangesLedger;
@@ -1527,5 +1554,249 @@ mod tests {
         let other_executor = settled(&ledger).await;
         assert_eq!(file(&other_executor, "f.txt").additions, Some(3));
         assert_eq!(file(&other_executor, "f.txt").deletions, Some(1));
+    }
+
+    #[tokio::test]
+    async fn session_changes_restored_second_write_pending_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ChangesLedger::new("parent-p".into(), dir.path().to_path_buf());
+        std::fs::write(dir.path().join("second.txt"), "A\n").unwrap();
+        assert!(
+            commit(
+                &ledger,
+                dir.path(),
+                "second.txt",
+                "A\nB\n",
+                call("parent-p", "t1", "c1")
+            )
+            .await
+        );
+        let confirmed = settled(&ledger).await;
+        assert_eq!(
+            file(&confirmed, "second.txt").status,
+            FileChangeStatus::Modified
+        );
+        assert_eq!(file(&confirmed, "second.txt").additions, Some(1));
+        assert_eq!(file(&confirmed, "second.txt").deletions, Some(0));
+
+        let origin = call("parent-p", "t2", "c2");
+        let ctx = context(dir.path(), &ledger, &origin);
+        let path = dir.path().join("second.txt");
+        assert!(ledger.before_write(&ctx, &path).await.is_some());
+        let bytes = ledger.encode().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["pending"].as_array().unwrap().len(), 1);
+
+        let restored = ChangesLedger::restore("parent-p", dir.path(), &bytes).unwrap();
+        let snap = settled(&restored).await;
+        let row = file(&snap, "second.txt");
+        assert_eq!(row.status, FileChangeStatus::Unknown);
+        assert_eq!(row.additions, None);
+        assert_eq!(row.deletions, None);
+        assert!(restored.before_write(&ctx, &path).await.is_none());
+        let replayed = restored.snapshot();
+        assert_eq!(replayed.revision, snap.revision);
+        assert_eq!(
+            file(&replayed, "second.txt").status,
+            FileChangeStatus::Unknown
+        );
+        assert_eq!(file(&replayed, "second.txt").additions, None);
+        assert_eq!(file(&replayed, "second.txt").deletions, None);
+
+        let mut hostile = value;
+        hostile["pending"][0]["before"] = serde_json::json!({
+            "kind": "Text",
+            "text": "z".repeat(1024 * 1024 + 1)
+        });
+        assert!(matches!(
+            ChangesLedger::restore(
+                "parent-p",
+                dir.path(),
+                &serde_json::to_vec(&hostile).unwrap()
+            ),
+            Err(super::ChangesError::Budget)
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_changes_pending_before_image_does_not_spend_restore_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ChangesLedger::new("parent-budget".into(), dir.path().to_path_buf());
+        let chunk = "q".repeat(1024 * 1024);
+        for index in 0..16 {
+            let name = format!("f{index:02}.txt");
+            assert!(
+                commit(
+                    &ledger,
+                    dir.path(),
+                    &name,
+                    &chunk,
+                    call("parent-budget", "t1", &name)
+                )
+                .await,
+                "{name}"
+            );
+        }
+        let full = settled(&ledger).await;
+        assert_eq!(file(&full, "f00.txt").additions, Some(1));
+        assert_eq!(file(&full, "f01.txt").additions, Some(1));
+        assert!(full.totals().is_some(), "16 MiB stays exact: {full:?}");
+
+        let origin = call("parent-budget", "t2", "pending");
+        let ctx = context(dir.path(), &ledger, &origin);
+        let pending_path = dir.path().join("f00.txt");
+        assert!(ledger.before_write(&ctx, &pending_path).await.is_some());
+        let bytes = ledger.encode().unwrap();
+        {
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let pending_text = value["pending"][0]["before"]["text"]
+                .as_str()
+                .expect("in-flight before-image is encoded as text");
+            assert_eq!(pending_text.len(), 1024 * 1024);
+        }
+        let restored = ChangesLedger::restore("parent-budget", dir.path(), &bytes)
+            .expect("pending before-image must not trip the restore budget");
+        let snap = settled(&restored).await;
+        assert_eq!(file(&snap, "f00.txt").status, FileChangeStatus::Unknown);
+        assert_eq!(file(&snap, "f00.txt").additions, None);
+        assert_eq!(file(&snap, "f00.txt").deletions, None);
+        assert_eq!(file(&snap, "f01.txt").additions, Some(1));
+        assert!(restored.before_write(&ctx, &pending_path).await.is_none());
+        let replayed = restored.snapshot();
+        assert_eq!(replayed.revision, snap.revision);
+        assert_eq!(file(&replayed, "f00.txt").additions, None);
+
+        assert!(
+            commit(
+                &restored,
+                dir.path(),
+                "f01.txt",
+                "short\nextra\n",
+                call("parent-budget", "t3", "later")
+            )
+            .await
+        );
+        let later = settled(&restored).await;
+        assert_eq!(file(&later, "f01.txt").status, FileChangeStatus::Added);
+        assert_eq!(file(&later, "f01.txt").additions, Some(2));
+        assert_eq!(file(&later, "f01.txt").deletions, Some(0));
+        assert_eq!(file(&later, "f00.txt").status, FileChangeStatus::Unknown);
+        assert_eq!(file(&later, "f00.txt").additions, None);
+    }
+
+    #[tokio::test]
+    async fn session_changes_does_not_store_a_read_blocked_before_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = "SECRET_BASELINE_LINE\n";
+        let written = "AFTER_SECRET_BYTES\n";
+        std::fs::write(dir.path().join("secret.txt"), secret).unwrap();
+        std::fs::write(dir.path().join("open.txt"), "visible\n").unwrap();
+        let ledger = ChangesLedger::new("parent-r".into(), dir.path().to_path_buf());
+        let session = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("**/secret.txt".into()),
+            }])
+            .unwrap(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: false,
+            bash_enforcement: BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        let origin = call("parent-r", "t1", "secret");
+        let ctx = context(dir.path(), &ledger, &origin)
+            .with_read_phase(ReadGuardPhase::Preview)
+            .with_guards(
+                Some(ReadPathGuard::from_policy(
+                    &session,
+                    dir.path().to_path_buf(),
+                )),
+                None,
+            );
+        let secret_path = dir.path().join("secret.txt");
+        let token = ledger
+            .before_write(&ctx, &secret_path)
+            .await
+            .expect("a confirmed write is still observed");
+        std::fs::write(&secret_path, written).unwrap();
+        ledger.after_write(&ctx, token, true).await;
+        let snap = settled(&ledger).await;
+        let row = file(&snap, "secret.txt");
+        assert_eq!(row.status, FileChangeStatus::Unknown);
+        assert_eq!(row.additions, None);
+        assert_eq!(row.deletions, None);
+        let encoded = ledger.encode().unwrap();
+        let text = String::from_utf8(encoded.clone()).unwrap();
+        assert!(
+            !text.contains("SECRET_BASELINE_LINE"),
+            "blocked before-image must not enter the ledger"
+        );
+        assert!(
+            !text.contains("AFTER_SECRET_BYTES"),
+            "blocked after-image must not enter the ledger"
+        );
+        let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        let stored = value["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["path"] == "secret.txt")
+            .expect("secret path is recorded");
+        assert_eq!(stored["baseline"]["kind"], "Unreadable");
+        assert_eq!(stored["latest"]["kind"], "Unreadable");
+        assert_eq!(stored["precise"], false);
+        assert!(stored["additions"].is_null());
+
+        assert!(
+            commit(
+                &ledger,
+                dir.path(),
+                "open.txt",
+                "visible\nnext\n",
+                call("parent-r", "t1", "open")
+            )
+            .await
+        );
+        let open = settled(&ledger).await;
+        assert_eq!(file(&open, "open.txt").status, FileChangeStatus::Modified);
+        assert_eq!(file(&open, "open.txt").additions, Some(1));
+        assert_eq!(file(&open, "open.txt").deletions, Some(0));
+        assert_eq!(file(&open, "secret.txt").additions, None);
+    }
+
+    #[tokio::test]
+    async fn session_changes_observes_workspace_root_file_through_var_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let canon = std::fs::canonicalize(dir.path()).unwrap();
+        let canon_text = canon.to_string_lossy().into_owned();
+        let rest = canon_text.strip_prefix("/private").unwrap_or_else(|| {
+            panic!("this host did not canonicalize the workspace to /private/var: {canon_text}")
+        });
+        let alias = std::path::PathBuf::from(rest);
+        assert!(
+            alias.is_dir(),
+            "cwd is canonical {}, but {} is not a directory",
+            canon.display(),
+            alias.display()
+        );
+        std::fs::write(alias.join("root.txt"), "A\n").unwrap();
+        let ledger = ChangesLedger::new("parent-var".into(), canon);
+        assert!(
+            commit(
+                &ledger,
+                &alias,
+                "root.txt",
+                "A\nB\n",
+                call("parent-var", "t1", "c1")
+            )
+            .await,
+            "workspace-root file addressed as /var must be observed when cwd is /private/var"
+        );
+        let snap = settled(&ledger).await;
+        let row = file(&snap, "root.txt");
+        assert_eq!(row.status, FileChangeStatus::Modified);
+        assert_eq!(row.additions, Some(1));
+        assert_eq!(row.deletions, Some(0));
     }
 }
