@@ -269,6 +269,8 @@ pub struct TuiView {
     pub(crate) editing_queue: Option<QueueEditSession>,
     pub(crate) permission: Option<PermissionCardState>,
     subagents: Vec<tools::SubagentSnapshot>,
+    changes: tools::SessionChangesSnapshot,
+    running: Vec<tools::TaskSnapshot>,
     pub(crate) overlays: OverlayHost,
     skill_slash: Vec<SkillSlashEntry>,
     mention_list: Option<Vec<String>>,
@@ -298,6 +300,10 @@ pub struct TuiView {
     todo_scroll_manual: bool,
     todo_generation: u64,
     todo_hidden: bool,
+    /// Rail summary, including a height concession, eats the wheel without scrolling.
+    rail_todo_summary: bool,
+    /// Left-stack columns used to wrap the transcript. `None` before the first frame.
+    frame_stack_cols: Option<usize>,
     scrollback: ScrollbackCache,
     pub(crate) geometry: FrameGeometry,
     pub(crate) last_permission_click: Option<(Instant, usize)>,
@@ -406,6 +412,8 @@ impl TuiView {
             editing_queue: None,
             permission: None,
             subagents: Vec::new(),
+            changes: empty_session_changes(),
+            running: Vec::new(),
             overlays: OverlayHost::default(),
             skill_slash: Vec::new(),
             mention_list: None,
@@ -435,6 +443,8 @@ impl TuiView {
             todo_scroll_manual: false,
             todo_generation: 0,
             todo_hidden: false,
+            rail_todo_summary: false,
+            frame_stack_cols: None,
             scrollback: ScrollbackCache::new(),
             geometry: FrameGeometry::new(width, height),
             last_permission_click: None,
@@ -572,7 +582,7 @@ impl TuiView {
         if self.geometry.todo_list_area.height == 0 || !self.geometry.todo_list_area.contains(pos) {
             return false;
         }
-        if self.todo_hidden {
+        if self.todo_hidden || self.rail_todo_summary {
             return true;
         }
         self.todo_scroll_manual = true;
@@ -639,6 +649,16 @@ impl TuiView {
             TuiTerminal::Test(t) => t.backend_mut(),
             TuiTerminal::Crossterm(_) => panic!("expected TestBackend"),
         }
+    }
+}
+
+fn empty_session_changes() -> tools::SessionChangesSnapshot {
+    tools::SessionChangesSnapshot {
+        parent_session_id: String::new(),
+        revision: 0,
+        availability: tools::ChangesAvailability::Ready,
+        durable: true,
+        files: Vec::new(),
     }
 }
 

@@ -1414,6 +1414,7 @@ mod modals;
 mod navigation;
 mod permission;
 mod queue;
+mod rail;
 mod rendering;
 mod search;
 mod session;

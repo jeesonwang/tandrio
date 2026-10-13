@@ -1,8 +1,12 @@
 use super::*;
 
 impl TuiView {
+    fn painted_column_width(&self) -> usize {
+        self.frame_stack_cols.unwrap_or_else(|| self.content_cols())
+    }
+
     pub(super) fn sync_scrollback(&mut self) {
-        let width = self.content_cols();
+        let width = self.painted_column_width();
         let keep_visible = if self.scrollback.session_epoch() == Some(self.session_epoch) {
             self.scrollback
                 .keep_visible_members(self.selection, self.anchor.as_ref())
@@ -74,7 +78,7 @@ impl TuiView {
         offset: usize,
         height: usize,
     ) -> Vec<Line<'static>> {
-        let width = self.content_cols();
+        let width = self.painted_column_width();
         let mut highlighted = false;
         self.scrollback
             .visible_painted(offset, height)
