@@ -43,6 +43,15 @@ pub struct ChangesLedger {
     work: Arc<Notify>,
     saves: Arc<SaveGate>,
     hold_diffs: AtomicBool,
+    /// Test gate: park after an empty pop while `Notified` is already held.
+    #[cfg(test)]
+    empty_gap_hold: AtomicBool,
+    #[cfg(test)]
+    empty_gap_seen: AtomicBool,
+    #[cfg(test)]
+    empty_gap_entered: Notify,
+    #[cfg(test)]
+    empty_gap_release: Notify,
 }
 
 struct SaveGate {
@@ -72,7 +81,7 @@ struct StoreState {
     unavailable: bool,
     save_failed: bool,
     durable_ok: bool,
-    /// Operations whose memory update never landed. Cleared one id at a time.
+    /// Failed persists. A success clears only the ids that operation covers.
     failed: HashSet<PersistId>,
 }
 
@@ -424,6 +433,47 @@ impl ChangesLedger {
         }
     }
 
+    /// Park the diff worker after it has created `Notified` and observed an
+    /// empty queue, before that future is awaited.
+    #[cfg(test)]
+    fn arm_empty_queue_gap(&self) {
+        self.empty_gap_seen.store(false, Ordering::SeqCst);
+        self.empty_gap_hold.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    async fn wait_empty_queue_gap(&self) {
+        loop {
+            let entered = self.empty_gap_entered.notified();
+            if self.empty_gap_seen.load(Ordering::SeqCst) {
+                return;
+            }
+            entered.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn release_empty_queue_gap(&self) {
+        self.empty_gap_hold.store(false, Ordering::SeqCst);
+        self.empty_gap_release.notify_waiters();
+    }
+
+    #[cfg(test)]
+    async fn pause_after_empty_queue(&self) {
+        if !self.empty_gap_hold.load(Ordering::SeqCst) {
+            return;
+        }
+        self.empty_gap_seen.store(true, Ordering::SeqCst);
+        self.empty_gap_entered.notify_waiters();
+        loop {
+            let release = self.empty_gap_release.notified();
+            if !self.empty_gap_hold.load(Ordering::SeqCst) {
+                return;
+            }
+            release.await;
+        }
+    }
+
     #[cfg(test)]
     fn diff_computing(&self) -> bool {
         self.lock().inflight > 0
@@ -452,6 +502,14 @@ impl ChangesLedger {
                 done: Notify::new(),
             }),
             hold_diffs: AtomicBool::new(false),
+            #[cfg(test)]
+            empty_gap_hold: AtomicBool::new(false),
+            #[cfg(test)]
+            empty_gap_seen: AtomicBool::new(false),
+            #[cfg(test)]
+            empty_gap_entered: Notify::new(),
+            #[cfg(test)]
+            empty_gap_release: Notify::new(),
         });
         spawn_worker(&ledger);
         ledger
@@ -635,18 +693,19 @@ impl ChangesLedger {
     fn finish_save(
         &self,
         id: PersistId,
-        result: Result<std::io::Result<()>, tokio::task::JoinError>,
+        result: Result<std::io::Result<bool>, tokio::task::JoinError>,
     ) {
-        let saved = matches!(result, Ok(Ok(())));
+        let applied = match result {
+            Ok(Ok(applied)) => Some(applied),
+            Ok(Err(_)) | Err(_) => None,
+        };
         {
             let mut inner = self.lock();
             if let Some(store) = inner.store.as_mut() {
                 if !store.unavailable {
-                    if saved {
-                        store.failed.remove(&id);
-                        store.save_failed = !store.failed.is_empty();
-                        if !store.save_failed {
-                            store.durable_ok = true;
+                    if let Some(applied) = applied {
+                        if applied {
+                            clear_saved_failure(store, &id);
                         }
                     } else {
                         store.failed.insert(id);
@@ -657,6 +716,33 @@ impl ChangesLedger {
             publish(&mut inner, &self.parent_session_id);
         }
         self.note_inflight(-1);
+    }
+}
+
+/// A confirm covers that write's pending id too. A diff covers older failed
+/// diffs of the same path. Callers must not use this when `apply_diff` declined.
+fn clear_saved_failure(store: &mut StoreState, id: &PersistId) {
+    match id {
+        PersistId::Confirm(key) => {
+            store.failed.remove(&PersistId::Pending(key.clone()));
+            store.failed.remove(&PersistId::Confirm(key.clone()));
+        }
+        PersistId::Diff { path, version } => {
+            store.failed.retain(|failed| match failed {
+                PersistId::Diff {
+                    path: failed_path,
+                    version: failed_version,
+                } => failed_path != path || *failed_version > *version,
+                _ => true,
+            });
+        }
+        other => {
+            store.failed.remove(other);
+        }
+    }
+    store.save_failed = !store.failed.is_empty();
+    if !store.save_failed {
+        store.durable_ok = true;
     }
 }
 
@@ -767,8 +853,12 @@ async fn diff_worker(weak: Weak<ChangesLedger>) {
         let Some(ledger) = weak.upgrade() else {
             return;
         };
-        let job = ledger.take_diff_job();
-        if let Some(job) = job {
+        let work = Arc::clone(&ledger.work);
+        // `notify_waiters` stores no permit. This future must exist before the
+        // empty check so a job queued in that window still wakes the worker.
+        let notified = work.notified();
+        if let Some(job) = ledger.take_diff_job() {
+            drop(notified);
             let mut ledger = ledger;
             loop {
                 if !ledger.hold_diffs.load(Ordering::SeqCst) || ledger.is_persist_closed() {
@@ -801,9 +891,10 @@ async fn diff_worker(weak: Weak<ChangesLedger>) {
             ledger.schedule_diff_save(save);
             continue;
         }
-        let work = Arc::clone(&ledger.work);
+        #[cfg(test)]
+        ledger.pause_after_empty_queue().await;
         drop(ledger);
-        work.notified().await;
+        notified.await;
     }
 }
 
@@ -900,15 +991,21 @@ fn publish(inner: &mut Inner, parent_session_id: &str) {
     inner.display.retain(|tx| tx.send(snap.clone()).is_ok());
 }
 
-fn commit_op(session_path: &Path, parent_id: &str, cwd: &Path, op: PersistOp) -> std::io::Result<()> {
+fn commit_op(
+    session_path: &Path,
+    parent_id: &str,
+    cwd: &Path,
+    op: PersistOp,
+) -> std::io::Result<bool> {
     chat::with_changes_lock(session_path, || {
         if matches!(op, PersistOp::EnsureEmpty) {
             if chat::read_changes_bytes(session_path)?.is_some() {
-                return Ok(());
+                return Ok(true);
             }
             let encoded = Inner::default().encode(parent_id, cwd);
             let bytes = serde_json::to_vec(&encoded).map_err(|err| std::io::Error::other(err))?;
-            return chat::write_changes_bytes_atomic(session_path, &bytes);
+            chat::write_changes_bytes_atomic(session_path, &bytes)?;
+            return Ok(true);
         }
         let existing = chat::read_changes_bytes(session_path)?;
         let mut inner = match existing {
@@ -917,14 +1014,15 @@ fn commit_op(session_path: &Path, parent_id: &str, cwd: &Path, op: PersistOp) ->
                 std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
             })?,
         };
-        apply_persist(&mut inner, op);
+        let applied = apply_persist(&mut inner, op);
         let encoded = inner.encode(parent_id, cwd);
         let bytes = serde_json::to_vec(&encoded).map_err(|err| std::io::Error::other(err))?;
-        chat::write_changes_bytes_atomic(session_path, &bytes)
+        chat::write_changes_bytes_atomic(session_path, &bytes)?;
+        Ok(applied)
     })
 }
 
-fn apply_persist(inner: &mut Inner, op: PersistOp) {
+fn apply_persist(inner: &mut Inner, op: PersistOp) -> bool {
     match op {
         PersistOp::EnsureEmpty => {}
         PersistOp::Pending {
@@ -984,12 +1082,15 @@ fn apply_persist(inner: &mut Inner, op: PersistOp) {
         } => {
             if apply_diff(inner, &path, version, added, removed) {
                 inner.revision = inner.revision.saturating_add(1);
+                return true;
             }
+            return false;
         }
         PersistOp::Rewind(ops) => {
             let _jobs = apply_rewind_ops(inner, &ops);
         }
     }
+    true
 }
 
 fn apply_rewind_ops(inner: &mut Inner, ops: &[RewindOp]) -> Vec<DiffJob> {
@@ -1805,6 +1906,44 @@ mod tests {
         };
         ledger.after_write(&ctx, token, true).await;
         true
+    }
+
+    async fn until_saved(
+        ledger: &ChangesLedger,
+        path: &str,
+        additions: Option<usize>,
+        durable: bool,
+    ) -> SessionChangesSnapshot {
+        let started = tokio::time::Instant::now();
+        loop {
+            settled(ledger).await;
+            ledger.wait_saves().await;
+            tokio::task::yield_now().await;
+            ledger.wait_saves().await;
+            let snap = ledger.snapshot();
+            let ready = snap
+                .files
+                .iter()
+                .any(|file| file.path == path && file.additions == additions);
+            if ready && snap.durable == durable && !ledger.has_pending_diff() {
+                tokio::task::yield_now().await;
+                ledger.wait_saves().await;
+                let again = ledger.snapshot();
+                let still = again
+                    .files
+                    .iter()
+                    .any(|file| file.path == path && file.additions == additions);
+                if still && again.durable == durable && !ledger.has_pending_diff() {
+                    return again;
+                }
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                panic!(
+                    "changes did not reach {path} additions={additions:?} durable={durable}: {snap:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn settled(ledger: &ChangesLedger) -> SessionChangesSnapshot {
@@ -3336,6 +3475,140 @@ mod tests {
         let stored = disk_paths(&session);
         assert!(stored.iter().any(|path| path == "a.txt"), "{stored:?}");
         assert!(stored.iter().any(|path| path == "b.txt"), "{stored:?}");
+    }
+
+    #[tokio::test]
+    async fn session_changes_diff_enqueued_after_empty_queue_replaces_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ChangesLedger::new("parent-gap".into(), dir.path().to_path_buf());
+        ledger.arm_empty_queue_gap();
+        ledger.work.notify_waiters();
+        timeout(Duration::from_secs(5), ledger.wait_empty_queue_gap())
+            .await
+            .expect("worker did not park with Notified held before the empty check");
+
+        assert!(
+            commit(
+                &ledger,
+                dir.path(),
+                "gap.txt",
+                "A\n",
+                call("parent-gap", "t1", "c1"),
+            )
+            .await
+        );
+        let waiting = ledger.snapshot();
+        assert_eq!(file(&waiting, "gap.txt").status, FileChangeStatus::Unknown);
+        assert_eq!(file(&waiting, "gap.txt").additions, None);
+
+        ledger.release_empty_queue_gap();
+        let snap = settled(&ledger).await;
+        let row = file(&snap, "gap.txt");
+        assert_eq!(row.status, FileChangeStatus::Added);
+        assert_eq!(row.additions, Some(1));
+        assert_eq!(row.deletions, Some(0));
+    }
+
+    #[tokio::test]
+    async fn session_changes_successful_confirm_and_newer_diff_clear_related_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let session = cwd.join("parent.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        let ledger = ChangesLedger::open_new("parent".into(), cwd.clone(), session.clone()).await;
+        ledger.wait_saves().await;
+        assert!(ledger.snapshot().durable, "empty ledger should be durable");
+        let changes = chat::changes_path_for(&session);
+
+        ledger.hold_diffs_for_test(true);
+        chat::persist_fault::fail_atomic_replace_for(changes.clone());
+        let origin = call("parent", "t1", "a");
+        let ctx = context(&cwd, &ledger, &origin);
+        let path = cwd.join("a.txt");
+        let token = ledger.before_write(&ctx, &path).await.expect("token");
+        assert!(
+            !ledger.snapshot().durable,
+            "failed pending must stay not saved"
+        );
+        std::fs::write(&path, "A\n").unwrap();
+        ledger.after_write(&ctx, token, true).await;
+        let started = tokio::time::Instant::now();
+        while !ledger.diff_computing() {
+            if started.elapsed() > Duration::from_secs(5) {
+                panic!("diff did not start computing");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let held = ledger.snapshot();
+        assert!(
+            held.durable,
+            "successful confirm must clear the failed pending of the same write"
+        );
+        assert_eq!(file(&held, "a.txt").additions, None, "{held:?}");
+
+        chat::persist_fault::fail_atomic_replace_for(changes.clone());
+        ledger.hold_diffs_for_test(false);
+        let failed_diff = until_saved(&ledger, "a.txt", Some(1), false).await;
+        assert_eq!(file(&failed_diff, "a.txt").additions, Some(1));
+
+        ledger
+            .save_now(super::PersistOp::Diff {
+                path: "a.txt".into(),
+                version: 2,
+                added: 9,
+                removed: 9,
+            })
+            .await;
+        ledger.wait_saves().await;
+        let stale = ledger.snapshot();
+        assert_eq!(file(&stale, "a.txt").additions, Some(1), "{stale:?}");
+        assert!(
+            !stale.durable,
+            "a diff commit apply_diff rejected must not clear the failure"
+        );
+
+        assert!(commit(&ledger, &cwd, "a.txt", "A\nB\n", call("parent", "t2", "a2"),).await);
+        let newer = until_saved(&ledger, "a.txt", Some(2), true).await;
+        assert_eq!(file(&newer, "a.txt").additions, Some(2));
+
+        let other = call("parent", "t3", "b");
+        let other_ctx = context(&cwd, &ledger, &other);
+        let other_path = cwd.join("b.txt");
+        let other_token = ledger
+            .before_write(&other_ctx, &other_path)
+            .await
+            .expect("token");
+        chat::persist_fault::fail_atomic_replace_for(changes);
+        std::fs::write(&other_path, "B\n").unwrap();
+        ledger.after_write(&other_ctx, other_token, true).await;
+        settled(&ledger).await;
+        ledger.wait_saves().await;
+        assert!(
+            !ledger.snapshot().durable,
+            "failed confirm on b.txt must stay not saved"
+        );
+
+        assert!(
+            commit(
+                &ledger,
+                &cwd,
+                "a.txt",
+                "A\nB\nC\n",
+                call("parent", "t4", "a3"),
+            )
+            .await
+        );
+        let snap = until_saved(&ledger, "a.txt", Some(3), false).await;
+        assert!(
+            !snap.durable,
+            "a later success on another path cleared the failed confirm: {snap:?}"
+        );
+        let stored = disk_paths(&session);
+        assert!(
+            !stored.iter().any(|path| path == "b.txt"),
+            "failed confirm landed on disk: {stored:?}"
+        );
+        assert!(stored.iter().any(|path| path == "a.txt"), "{stored:?}");
     }
 
     #[tokio::test]
