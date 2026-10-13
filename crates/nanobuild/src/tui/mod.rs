@@ -10,6 +10,9 @@ mod markdown;
 mod modal_list;
 mod modal_window;
 mod overlays;
+// The painter is a later task. Until then only tests call this module.
+#[cfg_attr(not(test), expect(dead_code))]
+mod rail;
 mod render;
 mod scrollback;
 mod search_highlight;

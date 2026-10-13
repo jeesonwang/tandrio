@@ -1,6 +1,7 @@
 mod agents_md;
 mod anchored;
 mod bridge;
+mod changes;
 mod dispatch;
 mod file_op_lock;
 pub mod implementations;
@@ -26,6 +27,9 @@ pub use anchored::{
     rename_nofollow, unlink_nofollow, write_nofollow, write_nofollow_with_mode, SnapshotOpen,
 };
 pub use bridge::{BashRegistry, ToolBridge};
+pub use changes::{
+    ChangesAvailability, FileChangeSnapshot, FileChangeStatus, SessionChangesSnapshot,
+};
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{FileOpLock, FileOpLockGuard};
 pub use implementations::bash::truncate_head_tail;
