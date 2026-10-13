@@ -44,12 +44,19 @@ impl TuiView {
                 None
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                let pos = Position::new(mouse.column, mouse.row);
+                if self.ignore_rail_press(pos) {
+                    self.rail_press = true;
+                    self.pointer_dragged = false;
+                    self.header_toggle_arm = None;
+                    return None;
+                }
+                self.rail_press = false;
                 self.pointer_dragged = false;
                 self.header_toggle_arm = None;
                 self.modal_pointer_capture = false;
                 self.text_selection = None;
                 self.permission_text_selection = None;
-                let pos = Position::new(mouse.column, mouse.row);
                 if self.permission.is_some()
                     || self.overlays.delete.is_some()
                     || self.overlays.rewind.is_some()
@@ -99,6 +106,9 @@ impl TuiView {
                 self.handle_click(mouse.column, mouse.row)
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if self.rail_press {
+                    return None;
+                }
                 if self.modal_pointer_capture
                     || (self.modal_is_open()
                         && self.permission.is_none()
@@ -117,6 +127,12 @@ impl TuiView {
                 None
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                if self.rail_press {
+                    self.rail_press = false;
+                    self.pointer_dragged = false;
+                    self.header_toggle_arm = None;
+                    return None;
+                }
                 if self.modal_pointer_capture {
                     self.modal_pointer_capture = false;
                     self.header_toggle_arm = None;
@@ -161,6 +177,27 @@ impl TuiView {
             }
             _ => None,
         }
+    }
+
+    /// A left press on the rail is not a transcript gesture, unless a modal
+    /// or an open card already owns that cell.
+    fn ignore_rail_press(&self, pos: Position) -> bool {
+        let rail = self.geometry.rail_area;
+        if rail.width == 0 || rail.height == 0 || !rail.contains(pos) {
+            return false;
+        }
+        if self.modal_is_open() {
+            return false;
+        }
+        if self
+            .geometry
+            .card_layout
+            .as_ref()
+            .is_some_and(|layout| layout.outer.contains(pos))
+        {
+            return false;
+        }
+        true
     }
 
     pub(super) fn handle_modal_click(&mut self, col: u16, row: u16) -> Option<InputEvent> {

@@ -194,6 +194,8 @@ pub(crate) struct FrameGeometry {
     confirmation_area: Rect,
     cue_area: Rect,
     cue_button: Rect,
+    /// Right rail from the last committed frame. Empty when the rail is closed.
+    rail_area: Rect,
     #[cfg(test)]
     footer_area: Rect,
     pub(crate) card_layout: Option<CardLayout>,
@@ -325,6 +327,9 @@ pub struct TuiView {
     text_selection: Option<TextSelectionState>,
     pub(crate) permission_text_selection: Option<permission_overlay::PermissionTextSelectionState>,
     pointer_dragged: bool,
+    /// Left button went down on the rail. The gesture is ignored until release,
+    /// even if the pointer leaves the rail or the rail closes.
+    rail_press: bool,
     /// Last mouse position, used to restyle interactive controls.
     pointer_position: Option<Position>,
     /// Header already selected in scrollback on mouse-down. Release toggles
@@ -466,6 +471,7 @@ impl TuiView {
             text_selection: None,
             permission_text_selection: None,
             pointer_dragged: false,
+            rail_press: false,
             pointer_position: None,
             header_toggle_arm: None,
             subagent_open_request: None,

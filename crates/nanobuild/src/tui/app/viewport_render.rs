@@ -212,11 +212,13 @@ impl TuiView {
             if !hit.interactive {
                 continue;
             }
-            let rect = Rect {
+            let Some(rect) = self.clip_rail_hit(Rect {
                 x: 0,
                 y: area.y.saturating_add(row as u16),
                 width: self.width.max(1),
                 height: 1,
+            }) else {
+                continue;
             };
             if hit.interactive_header {
                 self.geometry.header_hits.push((hit.target, rect));
@@ -305,15 +307,35 @@ impl TuiView {
         if self.hit_row_blocked(y) {
             return;
         }
-        self.geometry.body_hits.push((
-            target,
-            Rect {
-                x: 0,
-                y,
-                width: self.width.max(1),
-                height: 1,
-            },
-        ));
+        let Some(rect) = self.clip_rail_hit(Rect {
+            x: 0,
+            y,
+            width: self.width.max(1),
+            height: 1,
+        }) else {
+            return;
+        };
+        self.geometry.body_hits.push((target, rect));
+    }
+
+    /// Transcript hits must not extend into the rail. Rows outside the rail
+    /// keep the full terminal width, including the message-box corners.
+    fn clip_rail_hit(&self, rect: Rect) -> Option<Rect> {
+        let rail = self.geometry.rail_area;
+        if rail.width == 0 || rail.height == 0 || rect.y < rail.y || rect.y >= rail.bottom() {
+            return Some(rect);
+        }
+        if rect.x >= rail.x && rect.x < rail.right() {
+            return None;
+        }
+        if rect.right() > rail.x && rect.x < rail.x {
+            let width = rail.x.saturating_sub(rect.x);
+            if width == 0 {
+                return None;
+            }
+            return Some(Rect { width, ..rect });
+        }
+        Some(rect)
     }
 
     pub(super) fn hit_row_blocked(&self, y: u16) -> bool {

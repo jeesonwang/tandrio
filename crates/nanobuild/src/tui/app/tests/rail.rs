@@ -958,3 +958,364 @@ fn rail_resize_keeps_a_near_tail_child_anchor() {
         child.test_backend()
     );
 }
+
+fn rail_column(v: &TuiView, y: u16, needle: &str) -> u16 {
+    let x = column_of(v, y, needle);
+    assert!(
+        x >= v.geometry.transcript_area.right(),
+        "{needle:?} at ({x}, {y}) is not in the rail\n{}",
+        v.test_backend()
+    );
+    x
+}
+
+#[test]
+fn rail_wheel_over_subagents_scrolls_the_transcript() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    show_todos(
+        &mut v,
+        (0..7).map(|idx| todo(&format!("task {idx}"))).collect(),
+    );
+    v.subagents = vec![running_agent("Implement Task 5")];
+    v.draw().expect("rail");
+    assert!(rail_is_open(&v), "{}", v.test_backend());
+    assert!(v.follow);
+    let title_y = find_row(&v, "Subagents").expect("subagent title");
+    let title_x = rail_column(&v, title_y, "Subagents");
+    let todo_scroll = v.todo_scroll;
+    let before = v.scroll;
+    assert!(v
+        .handle_crossterm(mouse_scroll(title_x, title_y, false))
+        .is_none());
+    assert!(
+        !v.follow,
+        "a wheel on Subagents must leave follow, like the transcript"
+    );
+    assert!(
+        v.scroll < before,
+        "a wheel on Subagents must scroll the transcript, before {before} now {}",
+        v.scroll
+    );
+    assert_eq!(v.todo_scroll, todo_scroll);
+    assert!(!v.todo_scroll_manual);
+
+    let separator_x = v.geometry.transcript_area.right();
+    let scrolled = v.scroll;
+    assert!(v
+        .handle_crossterm(mouse_scroll(separator_x, title_y, false))
+        .is_none());
+    assert!(
+        v.scroll < scrolled,
+        "the separator must scroll the transcript too"
+    );
+    assert_eq!(v.todo_scroll, todo_scroll);
+
+    let card_y = find_row(&v, "task 0").expect("todo card");
+    let beside_card = v.scroll;
+    assert!(v
+        .handle_crossterm(mouse_scroll(separator_x, card_y, false))
+        .is_none());
+    assert!(
+        v.scroll < beside_card,
+        "the separator beside the todo card must scroll the transcript"
+    );
+    assert_eq!(
+        v.todo_scroll, todo_scroll,
+        "the separator is not the todo card"
+    );
+
+    let blank_x = separator_x.saturating_add(2);
+    let blank_y = v.geometry.input_area.y;
+    let beside_input = v.scroll;
+    assert!(v
+        .handle_crossterm(mouse_scroll(blank_x, blank_y, false))
+        .is_none());
+    assert!(
+        v.scroll < beside_input,
+        "blank rail space must scroll the transcript"
+    );
+    assert_eq!(v.todo_scroll, todo_scroll);
+    assert!(!v.todo_scroll_manual);
+
+    let parent_scroll = v.scroll;
+    let parent_follow = v.follow;
+    v.apply_event(&child_prompt("agent-1"));
+    v.apply_event(&child_text("agent-1", &"child line\n".repeat(80)));
+    v.subagent_open_request = Some("agent-1".into());
+    v.draw().expect("child");
+    assert!(v.subagent_view.is_some());
+    assert!(v.child_is_following());
+    let title_y = find_row(&v, "Subagents").expect("subagent title beside the child");
+    let title_x = rail_column(&v, title_y, "Subagents");
+    assert!(v
+        .handle_crossterm(mouse_scroll(title_x, title_y, false))
+        .is_none());
+    assert_eq!(
+        v.scroll, parent_scroll,
+        "a rail wheel must not scroll the parent under an open child"
+    );
+    assert_eq!(v.follow, parent_follow);
+    assert!(
+        !v.child_is_following(),
+        "a rail wheel must use the child transcript scroll"
+    );
+    assert_eq!(v.todo_scroll, todo_scroll);
+    assert!(!v.todo_scroll_manual);
+    assert_eq!(v.subagent_open_request(), None);
+}
+
+fn left_of_rail(v: &TuiView, needle: &str) -> (u16, u16) {
+    let rail = v.geometry.transcript_area.right();
+    for y in 0..v.height {
+        let row = buffer_row(v, y);
+        if let Some(offset) = row.find(needle) {
+            let x = offset as u16;
+            if x < rail {
+                return (x, y);
+            }
+        }
+    }
+    panic!("no left-column {needle:?}\n{}", v.test_backend());
+}
+
+#[test]
+fn rail_press_never_selects_even_if_the_rail_closes() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("alpha beta gamma");
+    spawn_subagent(&mut v, "spawn-a", "agent-a", "alpha task");
+    v.draw().expect("rail");
+    assert!(rail_is_open(&v), "{}", v.test_backend());
+    let (left_x, row_y) = left_of_rail(&v, "alpha task");
+    let rail_x = v.geometry.transcript_area.right().saturating_add(2);
+
+    assert!(v.handle_crossterm(mouse_down(rail_x, row_y)).is_none());
+    assert!(v.handle_crossterm(mouse_drag(left_x, row_y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(left_x, row_y)).is_none());
+    assert_eq!(v.focus, Focus::Input);
+    assert!(v.selection.is_none());
+    assert!(v.text_selection.is_none());
+    assert_eq!(v.copy_in_flight, 0);
+    assert_eq!(v.subagent_open_request(), None);
+    assert!(v.subagent_view.is_none());
+
+    assert!(v.handle_crossterm(mouse_down(rail_x, row_y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(rail_x, row_y)).is_none());
+    assert!(v.handle_crossterm(mouse_down(rail_x, row_y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(rail_x, row_y)).is_none());
+    assert_eq!(v.focus, Focus::Input);
+    assert!(
+        v.selection.is_none(),
+        "a second rail press selected {:?}",
+        v.selection
+    );
+    assert_eq!(
+        v.subagent_open_request(),
+        None,
+        "a rail press opened a subagent"
+    );
+    assert!(v.subagent_view.is_none());
+
+    let generation = v.scrollback.generation();
+    v.text_selection = Some(TextSelectionState {
+        selection: TextSelection {
+            anchor: TextPoint { line: 0, column: 0 },
+            head: TextPoint { line: 0, column: 4 },
+        },
+        dragging: true,
+        generation,
+    });
+    assert!(v.handle_crossterm(mouse_down(rail_x, row_y)).is_none());
+    assert!(v.handle_crossterm(mouse_drag(left_x, row_y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(left_x, row_y)).is_none());
+    let kept = v
+        .text_selection
+        .expect("a rail press must not clear or copy an existing selection");
+    assert!(kept.dragging);
+    assert_eq!(kept.selection.anchor.column, 0);
+    assert_eq!(kept.selection.head.column, 4);
+    assert_eq!(v.copy_in_flight, 0);
+    assert_eq!(v.focus, Focus::Input);
+    assert_eq!(v.subagent_open_request(), None);
+
+    v.text_selection = None;
+    v.draw().expect("redraw");
+    let (_, row_y) = left_of_rail(&v, "alpha task");
+    let rail_x = v.geometry.transcript_area.right().saturating_add(2);
+    assert!(v.handle_crossterm(mouse_down(rail_x, row_y)).is_none());
+    v.subagents.clear();
+    v.draw().expect("close the rail under the press");
+    assert!(!rail_is_open(&v), "{}", v.test_backend());
+    let (left_x, row_y) = left_of_rail(&v, "alpha task");
+    assert!(v.handle_crossterm(mouse_drag(left_x, row_y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(left_x, row_y)).is_none());
+    assert_eq!(v.focus, Focus::Input);
+    assert!(
+        v.selection.is_none(),
+        "release after the rail closed selected"
+    );
+    assert!(v.text_selection.is_none());
+    assert_eq!(v.copy_in_flight, 0);
+    assert_eq!(v.subagent_open_request(), None);
+    assert!(v.subagent_view.is_none());
+}
+
+#[tokio::test]
+async fn rail_drag_from_the_transcript_clamps_at_the_rail() {
+    let clipboard = MemoryClipboard::new();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    v.echo_user("alpha beta gamma");
+    spawn_subagent(&mut v, "spawn-a", "agent-a", "alpha task");
+    v.draw().expect("rail");
+    assert!(rail_is_open(&v), "{}", v.test_backend());
+    let row = find_row(&v, "alpha beta gamma").expect("user row");
+    let start = content_x(&v).saturating_add(2);
+    let edge = v.geometry.transcript_area.right().saturating_sub(1);
+    assert!(edge > start);
+
+    assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+    assert!(v.handle_crossterm(mouse_drag(edge, row)).is_none());
+    assert!(v.handle_crossterm(mouse_up(edge, row)).is_none());
+    wait_clipboard(&mut v, &clipboard, 1).await;
+    let clamped = clipboard.texts()[0].clone();
+    assert!(clamped.contains("alpha"), "{clamped}");
+    assert!(!clamped.contains("Subagents"), "{clamped}");
+    assert!(!clamped.contains("Implement"), "{clamped}");
+    assert_eq!(v.subagent_open_request(), None);
+
+    let rail_x = v.geometry.transcript_area.right().saturating_add(8);
+    assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+    assert!(v.handle_crossterm(mouse_drag(rail_x, row)).is_none());
+    assert!(v.handle_crossterm(mouse_up(rail_x, row)).is_none());
+    wait_clipboard(&mut v, &clipboard, 2).await;
+    assert_eq!(
+        clipboard.texts()[1],
+        clamped,
+        "dragging into the rail must copy the clamped left text"
+    );
+    assert!(!clipboard.texts()[1].contains("Subagents"));
+    assert_eq!(v.subagent_open_request(), None);
+    assert!(v.subagent_view.is_none());
+
+    let end = start + "alpha beta gamma".len() as u16 - 1;
+    let copies = clipboard.texts().len();
+    assert!(v.handle_crossterm(mouse_down(end, row)).is_none());
+    assert!(v.handle_crossterm(mouse_drag(rail_x, row)).is_none());
+    assert!(v.handle_crossterm(mouse_up(rail_x, row)).is_none());
+    v.tick(Instant::now());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    v.tick(Instant::now());
+    assert_eq!(
+        clipboard.texts().len(),
+        copies,
+        "an empty clamped selection must not copy {:?}",
+        clipboard.texts()
+    );
+    assert!(v.text_selection.is_none());
+
+    let (_, agent_y) = left_of_rail(&v, "alpha task");
+    assert!(v.handle_crossterm(mouse_down(start, row)).is_none());
+    assert!(v.handle_crossterm(mouse_drag(rail_x, agent_y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(rail_x, agent_y)).is_none());
+    v.tick(Instant::now());
+    assert_eq!(v.subagent_open_request(), None);
+    assert!(v.subagent_view.is_none());
+    if clipboard.texts().len() > copies {
+        assert!(
+            !clipboard.texts().last().unwrap().contains("Subagents"),
+            "release on the rail copied rail text {:?}",
+            clipboard.texts()
+        );
+    }
+}
+
+#[test]
+fn rail_modal_keeps_the_hit_above_the_column() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 20);
+    show_todos(&mut v, vec![todo("ship the rail")]);
+    v.subagents = vec![running_agent("Implement Task 5")];
+    v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+        session_id: "sess-rail".into(),
+    }));
+    v.draw().expect("modal over the rail");
+    assert!(rail_is_open(&v), "{}", v.test_backend());
+    assert!(v.overlays.help.is_some());
+    let rail_x = v.geometry.transcript_area.right();
+    let popup = v.overlays.modal_chrome.popup_area.expect("help popup");
+    assert!(
+        popup.right() > rail_x,
+        "the help popup must be allowed to cover the rail, popup {popup:?} rail {rail_x}"
+    );
+    let selected = v.overlays.modal_list.selected;
+    let hit = v
+        .geometry
+        .modal_row_hits
+        .iter()
+        .find(|(idx, rect, _)| *idx != selected && rect.x <= rail_x && rect.right() > rail_x)
+        .cloned()
+        .expect("a modal row must extend over the rail column");
+    let x = rail_x;
+    let y = hit.1.y;
+    assert!(
+        hit.1.contains(Position::new(x, y)),
+        "hit {:?} does not cover the rail column {x}",
+        hit.1
+    );
+    assert_ne!(
+        v.test_backend().buffer()[(x, y)].symbol(),
+        "│",
+        "the rail must not paint over the modal\n{}",
+        v.test_backend()
+    );
+    let scroll = v.scroll;
+    let follow = v.follow;
+    let todo_scroll = v.todo_scroll;
+    assert!(v.handle_crossterm(mouse_down(x, y)).is_none());
+    assert!(v.handle_crossterm(mouse_up(x, y)).is_none());
+    assert!(v.overlays.help.is_some(), "the modal click fell through");
+    assert_eq!(v.overlays.modal_list.selected, hit.0);
+    assert_eq!(v.focus, Focus::Input);
+    assert!(v.selection.is_none());
+    assert_eq!(v.scroll, scroll);
+    assert_eq!(v.todo_scroll, todo_scroll);
+
+    assert!(v.handle_crossterm(mouse_scroll(x, y, true)).is_none());
+    assert_eq!(v.scroll, scroll, "a modal wheel scrolled the transcript");
+    assert_eq!(v.follow, follow);
+    assert_eq!(v.todo_scroll, todo_scroll);
+    assert!(v.overlays.help.is_some());
+    assert_ne!(
+        v.overlays.modal_list.selected, hit.0,
+        "the wheel did not stay on the modal list"
+    );
+
+    assert!(v.handle_crossterm(mouse_down(x, y)).is_none());
+    assert!(v.modal_pointer_capture);
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(v.overlays.help.is_none());
+    v.draw().expect("modal closed");
+    assert!(rail_is_open(&v));
+    assert!(v.handle_crossterm(mouse_up(x, y)).is_none());
+    assert_eq!(v.focus, Focus::Input);
+    assert!(
+        v.selection.is_none(),
+        "mouse-up replayed onto the column after the modal closed"
+    );
+    assert_eq!(v.scroll, scroll);
+    assert_eq!(v.todo_scroll, todo_scroll);
+
+    let (_, row_y) = left_of_rail(&v, "line 19");
+    let rail_press_x = v.geometry.transcript_area.right().saturating_add(2);
+    assert!(v
+        .handle_crossterm(mouse_down(rail_press_x, row_y))
+        .is_none());
+    assert!(v.handle_crossterm(mouse_up(rail_press_x, row_y)).is_none());
+    assert_eq!(v.focus, Focus::Input);
+    assert!(
+        v.selection.is_none(),
+        "after the modal closed, a rail press used a stale hit"
+    );
+    assert_eq!(v.todo_scroll, todo_scroll);
+}
