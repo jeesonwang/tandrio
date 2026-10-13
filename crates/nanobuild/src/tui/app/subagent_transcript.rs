@@ -218,7 +218,7 @@ impl TuiView {
         {
             return;
         }
-        let width = self.content_cols();
+        let width = self.painted_column_width();
         self.sync_child_scrollback(width);
         let page = self.subagent_body_rows();
         let Some(view) = self.subagent_view.as_mut() else {

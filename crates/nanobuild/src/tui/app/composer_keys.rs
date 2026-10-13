@@ -188,7 +188,7 @@ impl TuiView {
         } else if self.mention_card_open() {
             self.move_mention_selection(delta);
         } else {
-            let width = self.content_cols().saturating_sub(4).max(1);
+            let width = self.painted_column_width().saturating_sub(4).max(1);
             if !self.input.move_visual_vertical(delta, width) && self.input.history(delta) {
                 self.note_composer_replaced();
             }

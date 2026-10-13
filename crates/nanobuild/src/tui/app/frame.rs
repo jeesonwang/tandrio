@@ -114,6 +114,14 @@ impl TuiView {
             modal_toast,
             overlay_height: overlay_area.height,
         });
+        // A discarded candidate must not rebuild the transcript. Sync once,
+        // after the final column width is the one `frame_stack_cols` holds.
+        self.sync_scrollback();
+        if !self.follow {
+            if let Some(anchor) = self.anchor {
+                self.scroll = self.scrollback.resolve(&self.transcript, &anchor);
+            }
+        }
         let stack_width = self.frame_stack_cols.unwrap_or(footer_width);
         let mut card_screen = screen.clone();
         if self.centered_card_open() {
@@ -672,12 +680,6 @@ impl TuiView {
         todo_rows: u16,
     ) -> FramePass {
         self.frame_stack_cols = Some(column_width);
-        self.sync_scrollback();
-        if !self.follow {
-            if let Some(anchor) = self.anchor {
-                self.scroll = self.scrollback.resolve(&self.transcript, &anchor);
-            }
-        }
         let agents_rows = if self.overlays.agents.is_some() {
             subagents_overlay::render_lines(&self.subagents, column_width.saturating_sub(2).max(1))
                 .len()

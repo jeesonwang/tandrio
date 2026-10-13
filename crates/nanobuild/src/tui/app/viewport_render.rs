@@ -1,7 +1,7 @@
 use super::*;
 
 impl TuiView {
-    fn painted_column_width(&self) -> usize {
+    pub(super) fn painted_column_width(&self) -> usize {
         self.frame_stack_cols.unwrap_or_else(|| self.content_cols())
     }
 

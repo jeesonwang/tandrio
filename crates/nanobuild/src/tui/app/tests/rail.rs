@@ -1,4 +1,6 @@
+use super::super::TextSelectionState;
 use super::*;
+use crate::tui::text_selection::{TextPoint, TextSelection};
 use crate::ui::SessionView;
 use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::style::Modifier;
@@ -152,6 +154,41 @@ fn rail_layout_recomputes_after_a_tiny_candidate() {
 }
 
 #[test]
+fn rail_tiny_candidate_keeps_an_in_progress_text_selection() {
+    let mut v = TuiView::headless_for_test(80, 16);
+    v.subagents = vec![running_agent("Implement Task 5")];
+    v.set_permission_ask(Some(("edit", &"p".repeat(217))));
+    v.set_input(&format!("{}TAIL", "w".repeat(210)));
+    v.draw().unwrap();
+    assert_eq!(
+        v.geometry.transcript_area.width,
+        76,
+        "tiny candidate falls back to the full inner width\n{}",
+        v.test_backend()
+    );
+    let generation = v.scrollback.generation();
+    v.text_selection = Some(TextSelectionState {
+        selection: TextSelection {
+            anchor: TextPoint { line: 0, column: 0 },
+            head: TextPoint { line: 0, column: 3 },
+        },
+        dragging: true,
+        generation,
+    });
+
+    v.draw().unwrap();
+
+    assert_eq!(v.geometry.transcript_area.width, 76, "{}", v.test_backend());
+    let kept = v
+        .text_selection
+        .expect("a discarded tiny candidate must not clear the text selection");
+    assert!(kept.dragging);
+    assert_eq!(kept.generation, v.scrollback.generation());
+    assert_eq!(kept.selection.anchor.column, 0);
+    assert_eq!(kept.selection.head.column, 3);
+}
+
+#[test]
 fn rail_layout_uses_the_left_width_for_the_composer() {
     let mut v = TuiView::headless_for_test(80, 24);
     show_todos(&mut v, vec![todo("ship the rail")]);
@@ -175,6 +212,26 @@ fn rail_layout_uses_the_left_width_for_the_composer() {
         .expect("wrapped tail");
     assert_ne!(prompt_y, tail_y, "{}", v.test_backend());
     assert!(!buffer_row(&v, prompt_y).contains("TAIL"));
+}
+
+#[test]
+fn rail_ctrl_p_wraps_at_the_left_stack() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    show_todos(&mut v, vec![todo("ship the rail")]);
+    let text = "a".repeat(50);
+    v.set_input(&text);
+    v.draw().unwrap();
+    assert_eq!(v.geometry.input_area.width, 46, "{}", v.test_backend());
+    assert_eq!(v.input.cursor(), text.len());
+
+    v.handle_crossterm(key_mod(KeyCode::Char('p'), KeyModifiers::CONTROL));
+
+    assert_eq!(v.input.buffer(), text);
+    assert_eq!(
+        v.input.cursor(),
+        8,
+        "Ctrl-P must wrap at the left stack, not the full inner width"
+    );
 }
 
 #[test]
