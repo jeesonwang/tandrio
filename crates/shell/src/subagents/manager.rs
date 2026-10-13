@@ -999,10 +999,18 @@ impl SubagentManager {
             .pause_gate(SpawnPause::BeforeAcceptObserve, cancel)
             .await
         {
-            let observed = note_followup_cancelled(&mut accept_rx, &self.shared).await;
-            if !observed {
-                self.release_followup_pin(kept_id, charged).await;
-            }
+            self.keep_landed_followup(
+                id,
+                &message,
+                delivery,
+                &mut accept_rx,
+                kept_id,
+                charged,
+                captured_submission.as_deref(),
+                captured_live.as_deref(),
+                &view,
+            )
+            .await?;
             drop(done_rx);
             return Err(err);
         }
@@ -1025,10 +1033,18 @@ impl SubagentManager {
                 return Err(SubagentError::Runtime("session actor closed".into()));
             }
             Err(err) => {
-                let observed = note_followup_cancelled(&mut accept_rx, &self.shared).await;
-                if !observed {
-                    self.release_followup_pin(kept_id, charged).await;
-                }
+                self.keep_landed_followup(
+                    id,
+                    &message,
+                    delivery,
+                    &mut accept_rx,
+                    kept_id,
+                    charged,
+                    captured_submission.as_deref(),
+                    captured_live.as_deref(),
+                    &view,
+                )
+                .await?;
                 drop(done_rx);
                 return Err(err);
             }
@@ -1044,6 +1060,36 @@ impl SubagentManager {
             &view,
         )?;
         Ok(submission)
+    }
+
+    /// Cancel can win after the child has already accepted. The child still runs
+    /// that text, so the shown segment has to move with it.
+    async fn keep_landed_followup(
+        &self,
+        id: &str,
+        message: &str,
+        delivery: SubagentDelivery,
+        accept_rx: &mut oneshot::Receiver<Result<String, String>>,
+        kept_id: Option<u64>,
+        charged: bool,
+        captured_submission: Option<&str>,
+        captured_live: Option<&str>,
+        view: &ChildView,
+    ) -> Result<(), SubagentError> {
+        if let Some(submission) = note_followup_cancelled(accept_rx, &self.shared).await {
+            self.record_resident_segment(
+                id,
+                message,
+                delivery,
+                &submission,
+                captured_submission,
+                captured_live,
+                view,
+            )?;
+        } else {
+            self.release_followup_pin(kept_id, charged).await;
+        }
+        Ok(())
     }
 
     fn record_resident_segment(
@@ -2623,7 +2669,7 @@ fn record_child_activity(shared: &Shared, agent_id: &str, name: String, summary:
 async fn note_followup_cancelled(
     accepted: &mut oneshot::Receiver<Result<String, String>>,
     shared: &Shared,
-) -> bool {
+) -> Option<String> {
     let gate = shared
         .gate
         .lock()
@@ -2639,7 +2685,10 @@ async fn note_followup_cancelled(
         }
     }
     accepted.close();
-    matches!(accepted.try_recv(), Ok(Ok(_)))
+    match accepted.try_recv() {
+        Ok(Ok(submission)) => Some(submission),
+        _ => None,
+    }
 }
 
 async fn park_wait_gate(

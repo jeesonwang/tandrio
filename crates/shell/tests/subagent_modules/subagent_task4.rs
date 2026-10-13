@@ -547,6 +547,12 @@ async fn subagent_followup_cancel_after_accept_keeps_running() {
         Err(SubagentError::Cancelled)
     );
     wait_until(|| child_text(&fixture).contains("accepted-text")).await;
+    let snap = manager.lookup(&spawned.agent_id).expect("lookup");
+    assert_eq!(
+        snap.task_line.as_deref(),
+        Some("accepted-text"),
+        "an accepted follow-up must replace the shown task"
+    );
     assert!(has_subagent_taint(
         &fixture.handle.open_checkpoint_taints().unwrap_or_default()
     ));

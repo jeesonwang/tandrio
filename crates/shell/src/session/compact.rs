@@ -868,19 +868,40 @@ fn project_fitted_keepable(
     priced: &[ConversationItem],
     fitted: &[ConversationItem],
 ) -> Vec<ConversationItem> {
-    if fitted.is_empty() || fitted.len() > priced.len() {
+    if fitted.is_empty() || fitted.len() > priced.len() || stored.len() != priced.len() {
         return Vec::new();
     }
-    let mut tail_equal = 0usize;
-    while tail_equal < fitted.len() {
-        let priced_index = priced.len() - 1 - tail_equal;
-        let fitted_index = fitted.len() - 1 - tail_equal;
-        if priced[priced_index] != fitted[fitted_index] {
-            break;
-        }
-        tail_equal += 1;
+    let tail_equal = equal_item_suffix(priced, fitted);
+    let fitted_head = &fitted[..fitted.len() - tail_equal];
+    let priced_head = &priced[..priced.len() - tail_equal];
+    // Orphan tool results are removed from the middle of the priced tail.
+    // A contiguous length match then pairs a kept Reasoning with an older image result.
+    let Some(head_indexes) = align_fitted_head(priced_head, fitted_head) else {
+        return project_contiguous_keepable(stored, priced, fitted, tail_equal);
+    };
+    let mut out = Vec::with_capacity(fitted.len());
+    for (offset, index) in head_indexes.into_iter().enumerate() {
+        out.push(truncate_like_priced(
+            stored[index].clone(),
+            &priced[index],
+            &fitted_head[offset],
+        ));
     }
+    let stored_tail = priced.len() - tail_equal;
+    out.extend(stored[stored_tail..].iter().cloned());
+    out
+}
+
+fn project_contiguous_keepable(
+    stored: &[ConversationItem],
+    priced: &[ConversationItem],
+    fitted: &[ConversationItem],
+    tail_equal: usize,
+) -> Vec<ConversationItem> {
     let head_len = fitted.len() - tail_equal;
+    if priced.len() < tail_equal + head_len {
+        return Vec::new();
+    }
     let priced_start = priced.len() - tail_equal - head_len;
     let mut out = Vec::with_capacity(fitted.len());
     for offset in 0..head_len {
@@ -893,6 +914,131 @@ fn project_fitted_keepable(
     let stored_tail = priced.len() - tail_equal;
     out.extend(stored[stored_tail..].iter().cloned());
     out
+}
+
+fn equal_item_suffix(priced: &[ConversationItem], fitted: &[ConversationItem]) -> usize {
+    let mut tail_equal = 0usize;
+    while tail_equal < fitted.len() {
+        let priced_index = priced.len() - 1 - tail_equal;
+        let fitted_index = fitted.len() - 1 - tail_equal;
+        if priced[priced_index] != fitted[fitted_index] {
+            break;
+        }
+        tail_equal += 1;
+    }
+    tail_equal
+}
+
+fn align_fitted_head(
+    priced_head: &[ConversationItem],
+    fitted_head: &[ConversationItem],
+) -> Option<Vec<usize>> {
+    if fitted_head.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut start = priced_head.len();
+    while start > 0 {
+        start -= 1;
+        if let Some(local) = walk_fitted_head(&priced_head[start..], fitted_head) {
+            let mut indexes = Vec::with_capacity(local.len());
+            for index in local {
+                indexes.push(start + index);
+            }
+            return Some(indexes);
+        }
+    }
+    None
+}
+
+fn walk_fitted_head(
+    priced: &[ConversationItem],
+    fitted: &[ConversationItem],
+) -> Option<Vec<usize>> {
+    let mut indexes = Vec::with_capacity(fitted.len());
+    let mut priced_index = 0usize;
+    for fitted_item in fitted {
+        while priced_index < priced.len()
+            && !item_fits_source(&priced[priced_index], fitted_item)
+        {
+            if !matches!(priced[priced_index], ConversationItem::ToolResult(_)) {
+                return None;
+            }
+            priced_index += 1;
+        }
+        if priced_index >= priced.len() {
+            return None;
+        }
+        indexes.push(priced_index);
+        priced_index += 1;
+    }
+    while priced_index < priced.len() {
+        if !matches!(priced[priced_index], ConversationItem::ToolResult(_)) {
+            return None;
+        }
+        priced_index += 1;
+    }
+    Some(indexes)
+}
+
+fn item_fits_source(priced: &ConversationItem, fitted: &ConversationItem) -> bool {
+    if priced == fitted {
+        return true;
+    }
+    match (priced, fitted) {
+        (ConversationItem::Assistant(before), ConversationItem::Assistant(after)) => {
+            before.tool_calls.len() == after.tool_calls.len()
+                && before
+                    .tool_calls
+                    .iter()
+                    .zip(after.tool_calls.iter())
+                    .all(|(left, right)| left.id == right.id && left.name == right.name)
+                && text_fits(&before.content, &after.content)
+                && before
+                    .tool_calls
+                    .iter()
+                    .zip(after.tool_calls.iter())
+                    .all(|(left, right)| text_fits(&left.arguments, &right.arguments))
+        }
+        (ConversationItem::ToolResult(before), ConversationItem::ToolResult(after)) => {
+            before.tool_call_id == after.tool_call_id && text_fits(&before.content, &after.content)
+        }
+        (ConversationItem::Reasoning(before), ConversationItem::Reasoning(after)) => {
+            before.id == after.id
+                && before.scope == after.scope
+                && text_fits(
+                    before.text.as_deref().unwrap_or(""),
+                    after.text.as_deref().unwrap_or(""),
+                )
+        }
+        (ConversationItem::User(before), ConversationItem::User(after)) => {
+            before.prompt_index == after.prompt_index
+                && before.interjection == after.interjection
+                && text_fits(&before.content, &after.content)
+        }
+        (ConversationItem::SystemReminder(before), ConversationItem::SystemReminder(after)) => {
+            text_fits(&before.content, &after.content)
+        }
+        (ConversationItem::BackendToolCall(before), ConversationItem::BackendToolCall(after)) => {
+            before.id == after.id
+                && before.name == after.name
+                && text_fits(
+                    before.summary.as_deref().unwrap_or(""),
+                    after.summary.as_deref().unwrap_or(""),
+                )
+        }
+        _ => false,
+    }
+}
+
+fn text_fits(before: &str, after: &str) -> bool {
+    if before == after {
+        return true;
+    }
+    let Some(marker) = after.find("\n[... truncated ") else {
+        return false;
+    };
+    let prefix = &after[..marker];
+    before.starts_with(prefix) && before.len() > prefix.len()
 }
 
 fn truncate_like_priced(
@@ -1445,6 +1591,94 @@ mod tests {
             }
             other => panic!("reasoning must stay in the tail, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn text_only_shrink_keeps_reasoning_when_an_image_tool_result_is_orphan() {
+        let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "text-only");
+        let mut user = ConversationItem::user("ask");
+        match &mut user {
+            ConversationItem::User(item) => {
+                item.images.push(protocol::ImageRef::path("/tmp/ask.png"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let assistant = ConversationItem::assistant(
+            "A".repeat(8_000),
+            vec![protocol::ToolCall {
+                id: "img".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        let mut image_result = ConversationItem::tool_result("img", "picture");
+        match &mut image_result {
+            ConversationItem::ToolResult(item) => {
+                for index in 0..20 {
+                    item.images
+                        .push(protocol::ImageRef::path(format!("/tmp/shot-{index}.png")));
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        let reasoning = ConversationItem::Reasoning(protocol::ReasoningItem {
+            scope,
+            text: Some("keep this thought".into()),
+            encrypted: None,
+            id: Some("r-keep".into()),
+            raw: None,
+            duration_ms: None,
+        });
+        let mut orphan = ConversationItem::tool_result("cut", "old image bytes");
+        match &mut orphan {
+            ConversationItem::ToolResult(item) => {
+                for index in 0..20 {
+                    item.images
+                        .push(protocol::ImageRef::path(format!("/tmp/old-{index}.png")));
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        let items = vec![
+            ConversationItem::system("sys"),
+            user,
+            assistant,
+            image_result,
+            reasoning,
+            orphan,
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}sum")),
+        ];
+        let filtered = protocol::filter_images_for_model(&items, false);
+        assert!(filtered.omitted);
+        let assembled = estimate_items_tokens(&filtered.items);
+        let window = assembled.saturating_sub(1).max(1);
+        assert!(assembled > window);
+
+        let shrunk = shrink_assembled_history(items, assembled, window, false);
+        assert!(
+            shrunk.iter().any(|item| matches!(
+                item,
+                ConversationItem::Reasoning(reasoning) if reasoning.text.as_deref() == Some("keep this thought")
+            )),
+            "reasoning was replaced: {shrunk:?}"
+        );
+        assert!(
+            shrunk.iter().all(|item| match item {
+                ConversationItem::ToolResult(result) => result.tool_call_id != "cut",
+                _ => true,
+            }),
+            "orphan image result was written back: {shrunk:?}"
+        );
+        assert!(
+            shrunk.iter().all(|item| match item {
+                ConversationItem::ToolResult(result) => {
+                    !result.content.contains("tool image omitted")
+                }
+                ConversationItem::User(user) => !user.content.contains("image omitted"),
+                _ => true,
+            }),
+            "stored history kept an omission placeholder: {shrunk:?}"
+        );
     }
 
     #[test]

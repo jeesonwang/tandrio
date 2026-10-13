@@ -213,7 +213,11 @@ impl SessionView for TuiView {
         self.overlays.rename = None;
         self.overlays.yield_queue();
         permission_overlay::clear_state(self);
-        self.transcript.set_permission_preview(name, preview);
+        // A child preview shares call ids with the parent transcript. Its tool
+        // row lives on the child mirror; completion never reaches this scrollback.
+        if preview.source_agent_id.is_none() {
+            self.transcript.set_permission_preview(name, preview);
+        }
         let mut state = PermissionCardState::new(name, &preview.summary);
         state.source_agent_id = preview.source_agent_id.clone();
         state.command = match &preview.display {
@@ -242,7 +246,13 @@ impl SessionView for TuiView {
     }
 
     fn permission_resolved(&mut self, allowed: bool) {
-        self.transcript.permission_resolved(allowed);
+        let child = self
+            .permission
+            .as_ref()
+            .is_some_and(|card| card.source_agent_id.is_some());
+        if !child {
+            self.transcript.permission_resolved(allowed);
+        }
         self.note_new_output();
         permission_overlay::clear_state(self);
         self.turn_status

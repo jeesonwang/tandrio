@@ -2134,14 +2134,11 @@ fn apply_snapshot_to_entry(
     };
     let started_changed = segment_started_at.as_deref() != snapshot.segment_started_at.as_deref();
     *status = snapshot.status;
-    if let Some(task) = snapshot
+    *task_line = snapshot
         .task_line
         .as_deref()
         .map(first_task_line)
-        .filter(|line| !line.is_empty())
-    {
-        *task_line = Some(task);
-    }
+        .filter(|line| !line.is_empty());
     *activity_name = snapshot.activity_name.clone();
     *activity_summary = snapshot.activity_summary.clone();
     *follow_up = snapshot.follow_up;

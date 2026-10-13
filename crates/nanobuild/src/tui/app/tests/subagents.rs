@@ -70,6 +70,17 @@ fn child_ask(name: &str, agent_id: &str) -> (PermissionAsk, oneshot::Receiver<Pe
     (ask, rx)
 }
 
+fn tool_summary(v: &TuiView, call_id: &str) -> Option<String> {
+    v.transcript.entries().iter().find_map(|entry| match entry {
+        TranscriptEntry::Tool {
+            call_id: Some(id),
+            summary,
+            ..
+        } if id == call_id => Some(summary.clone()),
+        _ => None,
+    })
+}
+
 fn tool_status(v: &TuiView, call_id: &str) -> Option<ToolStatus> {
     v.transcript.entries().iter().find_map(|entry| match entry {
         TranscriptEntry::Tool {
@@ -554,6 +565,63 @@ fn subagent_view_parent_permission_still_clears_on_turn_end() {
         },
     });
     assert!(v.permission.is_none());
+}
+
+#[test]
+fn child_permission_stays_off_the_parent_transcript() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "call-1".into(),
+        name: "read_file".into(),
+        summary: "src/lib.rs".into(),
+        display: None,
+    });
+    v.set_permission_preview(
+        "bash",
+        &PermissionPreview {
+            call_id: "call-1".into(),
+            summary: "child bash".into(),
+            display: None,
+            source_agent_id: Some("aa11".into()),
+        },
+    );
+    assert_eq!(tool_summary(&v, "call-1").as_deref(), Some("src/lib.rs"));
+    assert_eq!(tool_status(&v, "call-1"), Some(ToolStatus::Running));
+    assert_eq!(
+        v.permission.as_ref().and_then(|card| card.source_agent_id.as_deref()),
+        Some("aa11")
+    );
+    v.permission_resolved(false);
+    assert_eq!(tool_status(&v, "call-1"), Some(ToolStatus::Running));
+    assert_eq!(tool_summary(&v, "call-1").as_deref(), Some("src/lib.rs"));
+    assert!(v.permission.is_none());
+
+    v.set_permission_preview(
+        "bash",
+        &PermissionPreview {
+            call_id: "child-only".into(),
+            summary: "child only".into(),
+            display: None,
+            source_agent_id: Some("aa11".into()),
+        },
+    );
+    v.permission_resolved(true);
+    v.apply_event(&SessionEvent::SubagentTranscript {
+        agent_id: "aa11".into(),
+        event: Box::new(SessionEvent::ToolFinished {
+            call_id: "child-only".into(),
+            name: "bash".into(),
+            ok: true,
+            outcome: protocol::InvocationOutcome::Succeeded,
+            summary: "child only".into(),
+            preview: "ok".into(),
+            preview_truncated: false,
+            display: None,
+        }),
+    });
+    v.draw().expect("draw");
+    assert_eq!(tool_status(&v, "child-only"), None);
+    assert!(!buffer_text(&v).contains("child only"));
 }
 
 #[test]
@@ -1191,6 +1259,43 @@ fn subagent_row_updates_in_place() {
     let row = row_text(&v, "Add the missing tests");
     assert!(row.contains("interrupted"), "{row}");
     assert!(!row.contains(" in "), "{row}");
+}
+
+#[test]
+fn subagent_row_drops_the_quote_when_the_task_line_is_blank() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
+    v.apply_event(&finished(
+        "spawn-1",
+        "spawn_subagent",
+        true,
+        &spawn_preview("aa11", "running", "sub-1"),
+    ));
+    let mut child = snapshot("aa11", SubagentStatus::Running);
+    child.task_line = Some("Inspect auth middleware".into());
+    child.segment_started_at = Some("2026-10-12T00:00:00.000Z".into());
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: child.clone(),
+    });
+    v.draw().expect("draw");
+    assert!(
+        row_text(&v, "Inspect auth middleware").contains("“Inspect auth middleware”"),
+        "{}",
+        buffer_text(&v)
+    );
+
+    child.task_line = None;
+    child.segment_started_at = Some("2026-10-12T00:00:01.000Z".into());
+    child.follow_up = Some(tools::SubagentDelivery::Queue);
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: child });
+    v.draw().expect("draw");
+    let painted = buffer_text(&v);
+    assert!(
+        !painted.contains("Inspect auth middleware"),
+        "blank task line kept the previous quote\n{painted}"
+    );
+    assert!(painted.contains("running"), "{painted}");
+    assert!(painted.contains("queue"), "{painted}");
 }
 
 #[test]
