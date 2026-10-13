@@ -338,6 +338,15 @@ impl SessionHandle {
             .map(|bridge| bridge.file_op_lock().clone())
     }
 
+    /// Lightweight running commands for this handle. No bridge yields an empty list.
+    /// The registry itself is not returned.
+    pub fn running_tasks(&self) -> Vec<tools::RunningTaskSnapshot> {
+        match self.bridge.as_ref() {
+            Some(bridge) => bridge.tasks.running_snapshots(),
+            None => Vec::new(),
+        }
+    }
+
     pub fn submit_prompt(&self, text: String) -> Result<SubmittedPrompt, String> {
         let prompt_id = uuid::Uuid::now_v7().to_string();
         let (accept_tx, accepted) = oneshot::channel();

@@ -625,6 +625,7 @@ impl TuiView {
         );
         if result.is_ok() {
             self.update_toast_visibility(toast_visible, now);
+            self.note_painted_subagent_elapsed();
         }
         result
     }
@@ -644,6 +645,10 @@ impl TuiView {
     }
 
     fn plan_rail_at(&self, height: u16) -> RailFrame {
+        self.plan_rail_with(height, &self.running)
+    }
+
+    fn plan_rail_with(&self, height: u16, running: &[tools::RunningTaskSnapshot]) -> RailFrame {
         plan_rail(&RailInput {
             now: Utc::now(),
             height,
@@ -651,24 +656,59 @@ impl TuiView {
             subagents: &self.subagents,
             todos: &self.todos,
             changes: &self.changes,
-            running: &self.running,
+            running,
         })
+    }
+
+    pub(super) fn replace_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
+        if self.running == tasks {
+            return;
+        }
+        let before = self.running_paint_key(&self.running);
+        let after = self.running_paint_key(tasks);
+        self.running = tasks.to_vec();
+        if before != after {
+            self.dirty = true;
+        }
+    }
+
+    fn width_allows_rail(&self) -> bool {
+        let pad = outer_hpad(self.width);
+        let inner = self.width.saturating_sub(pad.saturating_mul(2));
+        inner.saturating_sub(30) >= 44
+    }
+
+    fn running_paint_key(&self, running: &[tools::RunningTaskSnapshot]) -> RunningPaintKey {
+        if !self.width_allows_rail() || self.rail_layout_suppressed {
+            return RunningPaintKey::Hidden;
+        }
+        let height = if self.rail_budget_height > 0 {
+            self.rail_budget_height
+        } else {
+            self.height.max(1)
+        };
+        RunningPaintKey::from_frame(&self.plan_rail_with(height, running))
     }
 
     fn open_rail_or_full(&mut self, measure: FrameMeasure<'_>) -> FramePass {
         let todo_rows = self.todo_list_row_budget();
         let Some(stack) = self.candidate_stack_width() else {
+            self.rail_budget_height = 0;
+            self.rail_layout_suppressed = false;
             return self.allocate_frame(&measure, measure.footer_width, 0, todo_rows);
         };
         let trial = self.allocate_frame(&measure, stack, 30, 0);
         let planned = self.plan_rail_at(trial.screen.rail.height);
+        self.rail_budget_height = trial.screen.rail.height;
         if trial.screen.mode == LayoutMode::Normal && !planned.closed && trial.screen.rail.width > 0
         {
+            self.rail_layout_suppressed = false;
             return FramePass {
                 rail_frame: Some(planned),
                 ..trial
             };
         }
+        self.rail_layout_suppressed = trial.screen.mode != LayoutMode::Normal;
         self.allocate_frame(&measure, measure.footer_width, 0, todo_rows)
     }
 
@@ -771,6 +811,41 @@ struct FramePass {
     status_line: Option<Line<'static>>,
     cue_active: bool,
     rail_frame: Option<RailFrame>,
+}
+
+#[derive(PartialEq, Eq)]
+enum RunningPaintKey {
+    Hidden,
+    Planned {
+        closed: bool,
+        todo: RailTodoMode,
+        separate: bool,
+        todo_rows: u16,
+        changes: Vec<String>,
+        running: Vec<String>,
+    },
+}
+
+impl RunningPaintKey {
+    fn from_frame(frame: &RailFrame) -> Self {
+        let mut changes = Vec::new();
+        let mut running = Vec::new();
+        for block in &frame.blocks {
+            match block {
+                RailBlock::Subagents(_) => {}
+                RailBlock::Changes(lines) => changes = lines.clone(),
+                RailBlock::Running(lines) => running = lines.clone(),
+            }
+        }
+        Self::Planned {
+            closed: frame.closed,
+            todo: frame.todo,
+            separate: frame.separate_blocks,
+            todo_rows: frame.todo_rows,
+            changes,
+            running,
+        }
+    }
 }
 
 enum RailPiece<'a> {

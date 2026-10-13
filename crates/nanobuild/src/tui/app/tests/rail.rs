@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::super::clipboard::{Clipboard, MemoryClipboard};
@@ -10,8 +10,9 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use protocol::InvocationOutcome;
 use ratatui::style::Modifier;
 use tools::{
-    ChangesAvailability, FileChangeSnapshot, FileChangeStatus, SessionChangesSnapshot,
-    SubagentSnapshot, SubagentStatus, TaskSnapshot, TaskStatus, TodoItem, TodoStatus,
+    BackgroundTask, ChangesAvailability, FileChangeSnapshot, FileChangeStatus,
+    SessionChangesSnapshot, SubagentSnapshot, SubagentStatus, TaskRegistry, TaskStatus, TodoItem,
+    TodoStatus,
 };
 
 fn todo(content: &str) -> TodoItem {
@@ -371,12 +372,10 @@ fn rail_paints_changes_and_running() {
             },
         ],
     );
-    v.running = vec![TaskSnapshot {
+    v.set_running_tasks(&[tools::RunningTaskSnapshot {
         id: "task-1".to_string(),
         command: "cargo test".to_string(),
-        status: TaskStatus::Running,
-        output: String::new(),
-    }];
+    }]);
     v.draw().unwrap();
     assert_eq!(v.geometry.transcript_area.width, 46, "{}", v.test_backend());
     let title_y = find_row(&v, "Changes 2 files").expect("changes title");
@@ -551,6 +550,101 @@ fn assert_following_bottom(v: &TuiView, bottom: &str, hidden: &str) {
         "follow jumped away from the bottom; {hidden:?} is visible\n{}",
         v.test_backend()
     );
+}
+
+fn registry_task(command: &str, output: Arc<Mutex<String>>, status: TaskStatus) -> BackgroundTask {
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+    BackgroundTask {
+        command: command.to_string(),
+        pgid: 1,
+        output,
+        status: Arc::new(Mutex::new(status)),
+        notify: Arc::new(tokio::sync::Notify::new()),
+        waiter: Mutex::new(None),
+        pump: Mutex::new(None),
+        completed_seq: Arc::new(AtomicU64::new(0)),
+        active_waiters: Arc::new(AtomicUsize::new(0)),
+    }
+}
+
+#[test]
+fn rail_running_line_uses_the_registry() {
+    let tasks = TaskRegistry::new();
+    let output = Arc::new(Mutex::new(String::new()));
+    let running_id = tasks.insert(registry_task(
+        "cargo test\n--lib",
+        Arc::clone(&output),
+        TaskStatus::Running,
+    ));
+    let _finished = tasks.insert(registry_task(
+        "echo done",
+        Arc::new(Mutex::new(String::new())),
+        TaskStatus::Exited(0),
+    ));
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_running_tasks(&tasks.running_snapshots());
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "Run cargo test"),
+        "registry command first line\n{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, &running_id), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "--lib"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "echo done"), "{}", v.test_backend());
+    assert!(rail_is_open(&v), "{}", v.test_backend());
+
+    let draws = v.draw_count;
+    *output.lock().expect("output") = "x".repeat(1_000_000);
+    v.set_running_tasks(&tasks.running_snapshots());
+    v.tick(Instant::now());
+    assert_eq!(v.draw_count, draws, "output growth must not redraw");
+    v.set_running_tasks(&tasks.running_snapshots());
+    v.tick(Instant::now());
+    assert_eq!(v.draw_count, draws, "identical list must not redraw");
+}
+
+#[test]
+fn rail_running_task_clears_after_the_parent_turn() {
+    let tasks = TaskRegistry::new();
+    let status = Arc::new(Mutex::new(TaskStatus::Running));
+    let mut task = registry_task(
+        "sleep 5",
+        Arc::new(Mutex::new(String::new())),
+        TaskStatus::Running,
+    );
+    task.status = Arc::clone(&status);
+    tasks.insert(task);
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_running_tasks(&tasks.running_snapshots());
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Run sleep 5"), "{}", v.test_backend());
+    assert!(rail_is_open(&v), "{}", v.test_backend());
+    assert!(!v.needs_frame(), "parent turn is idle");
+    assert!(v.needs_running_task_poll());
+
+    *status.lock().expect("status") = TaskStatus::Exited(0);
+    let draws = v.draw_count;
+    v.set_running_tasks(&tasks.running_snapshots());
+    v.tick(Instant::now());
+    assert!(
+        !buffer_has(&v, "Run sleep 5"),
+        "exited task leaves on the sample frame\n{}",
+        v.test_backend()
+    );
+    assert!(!buffer_has(&v, "Running"), "{}", v.test_backend());
+    assert!(
+        !rail_is_open(&v),
+        "only content closes the rail\n{}",
+        v.test_backend()
+    );
+    assert_eq!(v.draw_count, draws + 1);
+    assert!(!v.needs_running_task_poll());
+
+    let draws = v.draw_count;
+    v.set_running_tasks(&tasks.running_snapshots());
+    v.tick(Instant::now());
+    assert_eq!(v.draw_count, draws, "empty republish must not redraw");
 }
 
 fn rail_is_open(v: &TuiView) -> bool {

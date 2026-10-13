@@ -70,6 +70,13 @@ pub struct TaskSnapshot {
     pub output: String,
 }
 
+/// Live background command, without status or output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningTaskSnapshot {
+    pub id: String,
+    pub command: String,
+}
+
 pub struct BackgroundTask {
     pub command: String,
     pub pgid: i32,
@@ -126,6 +133,24 @@ impl TaskRegistry {
             .into_iter()
             .filter_map(|id| self.snapshot(&id))
             .collect()
+    }
+
+    /// Running tasks only, ordered like `snapshots`. Does not read task output.
+    pub fn running_snapshots(&self) -> Vec<RunningTaskSnapshot> {
+        let inner = self.inner.lock().expect("task registry");
+        let mut rows = Vec::new();
+        for (id, task) in inner.iter() {
+            let status = *task.status.lock().expect("task status");
+            if !status.is_running() {
+                continue;
+            }
+            rows.push(RunningTaskSnapshot {
+                id: id.clone(),
+                command: task.command.clone(),
+            });
+        }
+        rows.sort_by(|left, right| left.id.cmp(&right.id));
+        rows
     }
 
     pub fn not_found_message(&self, id: &str, bash_label: bool) -> String {
@@ -414,5 +439,72 @@ mod tests {
             display_status(TaskStatus::Killed),
             ToolDisplayStatus::Killed
         );
+    }
+
+    fn registered_task(
+        command: &str,
+        output: Arc<Mutex<String>>,
+        status: TaskStatus,
+    ) -> BackgroundTask {
+        BackgroundTask {
+            command: command.to_string(),
+            pgid: 1,
+            output,
+            status: Arc::new(Mutex::new(status)),
+            notify: Arc::new(Notify::new()),
+            waiter: Mutex::new(None),
+            pump: Mutex::new(None),
+            completed_seq: Arc::new(AtomicU64::new(0)),
+            active_waiters: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn snapshot_bytes(snaps: &[RunningTaskSnapshot]) -> usize {
+        snaps
+            .iter()
+            .map(|snap| snap.id.len() + snap.command.len())
+            .sum()
+    }
+
+    #[test]
+    fn running_snapshots_skip_output_and_finished_tasks() {
+        let tasks = TaskRegistry::new();
+        let running_output = Arc::new(Mutex::new(String::from("partial")));
+        let finished_output = Arc::new(Mutex::new("z".repeat(250_000)));
+        let running_id = tasks.insert(registered_task(
+            "echo hello",
+            Arc::clone(&running_output),
+            TaskStatus::Running,
+        ));
+        let finished_id = tasks.insert(registered_task(
+            "echo bye",
+            finished_output,
+            TaskStatus::Exited(0),
+        ));
+
+        let snaps = tasks.running_snapshots();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].id, running_id);
+        assert_eq!(snaps[0].command, "echo hello");
+        let running_ids: Vec<String> = tasks
+            .snapshots()
+            .into_iter()
+            .filter(|snap| snap.status.is_running())
+            .map(|snap| snap.id)
+            .collect();
+        let light_ids: Vec<String> = tasks
+            .running_snapshots()
+            .into_iter()
+            .map(|snap| snap.id)
+            .collect();
+        assert_eq!(light_ids, running_ids);
+        assert!(!light_ids.contains(&finished_id));
+
+        let before = snapshot_bytes(&snaps);
+        *running_output.lock().expect("running output") = "x".repeat(2_000_000);
+        let after = tasks.running_snapshots();
+        assert_eq!(snapshot_bytes(&after), before);
+        assert!(before < 1_000);
+        assert!(!format!("{after:?}").contains("xxxxx"));
     }
 }

@@ -61,6 +61,12 @@ pub trait SessionView: Send {
     fn set_subagents(&mut self, snapshots: &[tools::SubagentSnapshot]) {
         let _ = snapshots;
     }
+    fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
+        let _ = tasks;
+    }
+    fn needs_running_task_poll(&self) -> bool {
+        false
+    }
     fn bind_subagent_reader(&mut self, reader: Option<std::sync::Arc<dyn tools::SubagentControl>>) {
         let _ = reader;
     }

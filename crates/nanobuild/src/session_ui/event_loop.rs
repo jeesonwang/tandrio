@@ -44,6 +44,11 @@ fn refresh_route_chrome(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
     view.set_context_window(rt.status.context_window);
 }
 
+fn publish_running_tasks(view: &mut dyn SessionView, handle: &SessionHandle) {
+    let tasks = handle.running_tasks();
+    view.set_running_tasks(&tasks);
+}
+
 fn clear_unconfirmed_on_ack(queue: &mut PromptQueueView, view: &mut dyn SessionView, clear: bool) {
     if !clear {
         return;
@@ -290,6 +295,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         Err(_) => view.system("subagent list unavailable", SystemKind::Error),
     }
     view.bind_subagent_reader(rt.handle.subagent_control());
+    publish_running_tasks(view, &rt.handle);
 
     if let Some(text) = first_prompt {
         if !text.is_empty() {
@@ -313,6 +319,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             },
             event = events.recv(), if rt.delete_rx.is_none() => match event {
                 Some(event) => {
+                    publish_running_tasks(view, &rt.handle);
                     view.apply_event(&event);
                     if let SessionEvent::SubagentUpdated { snapshot } = &event {
                         let drop_permissions = match rt.handle.subagents().await {
@@ -607,6 +614,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
             }, if rt.rewind_rx.is_some() => {
                 rt.rewind_rx = None;
+                publish_running_tasks(view, &rt.handle);
                 match rewind {
                     Some(Ok(report)) => {
                         if report.message == "rewound" {
@@ -729,6 +737,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
             }, if term_rx.is_some() => match term {
                 Some(ev) => {
+                    publish_running_tasks(view, &rt.handle);
                     if let Some(input) = view.handle_terminal(ev) {
                         if let Some(code) = rt.dispatch_input(input, view).await {
                             return finish_session_loop(view, rt.replace_phase, code);
@@ -745,7 +754,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                 }
             },
-            _ = ticks.tick(), if view.needs_frame() => view.tick(Instant::now()),
+            _ = ticks.tick(), if view.needs_frame() || view.needs_running_task_poll() => {
+                publish_running_tasks(view, &rt.handle);
+                view.tick(Instant::now());
+            },
             _ = branch_polls.tick(), if view.branch_poll_interval().is_some() => {
                 view.tick(Instant::now())
             },

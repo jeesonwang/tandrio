@@ -1,8 +1,8 @@
 use chrono::{DateTime, Utc};
 use tools::{
     sanitize_display_text, ChangesAvailability, FileChangeSnapshot, FileChangeStatus,
-    SessionChangesSnapshot, SubagentDelivery, SubagentSnapshot, SubagentStatus, TaskSnapshot,
-    TaskStatus, TodoItem,
+    RunningTaskSnapshot, SessionChangesSnapshot, SubagentDelivery, SubagentSnapshot,
+    SubagentStatus, TodoItem,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -44,7 +44,7 @@ pub(crate) struct RailInput<'a> {
     pub subagents: &'a [SubagentSnapshot],
     pub todos: &'a [TodoItem],
     pub changes: &'a SessionChangesSnapshot,
-    pub running: &'a [TaskSnapshot],
+    pub running: &'a [RunningTaskSnapshot],
 }
 
 impl RailFrame {
@@ -254,6 +254,33 @@ fn action_line(snap: &SubagentSnapshot) -> Option<String> {
     }
 }
 
+pub(crate) fn subagent_clock_signature(
+    snaps: &[SubagentSnapshot],
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let mut key = String::new();
+    let mut live = false;
+    for snap in snaps {
+        if !matches!(
+            snap.status,
+            SubagentStatus::Pending | SubagentStatus::Running
+        ) {
+            continue;
+        }
+        live = true;
+        key.push('\n');
+        match elapsed_text(snap.segment_started_at.as_deref(), now) {
+            Some(elapsed) => key.push_str(&elapsed),
+            None => key.push('-'),
+        }
+    }
+    if live {
+        Some(key)
+    } else {
+        None
+    }
+}
+
 fn elapsed_text(started: Option<&str>, now: DateTime<Utc>) -> Option<String> {
     let started = started?;
     let parsed = DateTime::parse_from_rfc3339(started).ok()?;
@@ -278,16 +305,12 @@ fn format_elapsed(secs: u64) -> String {
     }
 }
 
-fn running_lines(tasks: &[TaskSnapshot]) -> Option<Vec<String>> {
-    let running: Vec<&TaskSnapshot> = tasks
-        .iter()
-        .filter(|task| task.status == TaskStatus::Running)
-        .collect();
-    if running.is_empty() {
+fn running_lines(tasks: &[RunningTaskSnapshot]) -> Option<Vec<String>> {
+    if tasks.is_empty() {
         return None;
     }
-    let mut lines = vec![clip(&format!("Running {}", running.len()))];
-    for task in running {
+    let mut lines = vec![clip(&format!("Running {}", tasks.len()))];
+    for task in tasks {
         let command = clean_inline(&task.command);
         let line = if command.is_empty() {
             "Run".to_string()
@@ -503,8 +526,8 @@ fn take_suffix_cols(text: &str, cols: usize) -> &str {
 mod tests {
     use chrono::{DateTime, SecondsFormat, Utc};
     use tools::{
-        ChangesAvailability, FileChangeSnapshot, FileChangeStatus, SessionChangesSnapshot,
-        SubagentDelivery, SubagentSnapshot, SubagentStatus, TaskSnapshot, TaskStatus, TodoItem,
+        ChangesAvailability, FileChangeSnapshot, FileChangeStatus, RunningTaskSnapshot,
+        SessionChangesSnapshot, SubagentDelivery, SubagentSnapshot, SubagentStatus, TodoItem,
         TodoStatus,
     };
     use unicode_width::UnicodeWidthStr;
@@ -584,12 +607,10 @@ mod tests {
         }
     }
 
-    fn task(id: &str, command: &str, status: TaskStatus) -> TaskSnapshot {
-        TaskSnapshot {
+    fn task(id: &str, command: &str) -> RunningTaskSnapshot {
+        RunningTaskSnapshot {
             id: id.to_string(),
             command: command.to_string(),
-            status,
-            output: format!("output-{id}"),
         }
     }
 
@@ -603,7 +624,7 @@ mod tests {
         todos: &[TodoItem],
         todo_hidden: bool,
         changes: &SessionChangesSnapshot,
-        running: &[TaskSnapshot],
+        running: &[RunningTaskSnapshot],
     ) -> RailFrame {
         let frame = plan_rail(&RailInput {
             now: now(),
@@ -963,7 +984,7 @@ mod tests {
     #[test]
     fn rail_fit_drops_running_before_the_todo_card() {
         let todos = vec![todo("ship the rail")];
-        let running = vec![task("b-1", "cargo test", TaskStatus::Running)];
+        let running = vec![task("b-1", "cargo test")];
         let changes = changes(
             ChangesAvailability::Ready,
             true,
@@ -1034,10 +1055,9 @@ mod tests {
         let changes = empty_changes();
         let long = "cargo test --lib --offline -- rail_with_extra_padding";
         let running = vec![
-            task("b-9", "", TaskStatus::Running),
-            task("b-3", "cargo fmt\n--check", TaskStatus::Exited(0)),
-            task("b-1", "cargo test", TaskStatus::Running),
-            task("b-2", long, TaskStatus::Running),
+            task("b-9", ""),
+            task("b-1", "cargo test"),
+            task("b-2", long),
         ];
         let open = show(4, &[], &[], false, &changes, &running);
         assert!(!open.closed);
@@ -1242,7 +1262,7 @@ mod tests {
             Some(("custom\ttool\u{1b}[31m", "sum\nmary")),
             None,
         )];
-        let running = vec![task("b-1", "echo foo\rbar\nsecond", TaskStatus::Running)];
+        let running = vec![task("b-1", "echo foo\rbar\nsecond")];
         let frame = show(20, &subagents, &[], false, &changes, &running);
         assert_eq!(
             subagent_lines(&frame),

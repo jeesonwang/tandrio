@@ -74,7 +74,9 @@ pub use subagents::{
     SubagentListRow, SubagentSnapshot, SubagentSpawnResult, SubagentStatus, SubagentUpdate,
     SubagentWaitResult,
 };
-pub use tasks::{BackgroundTask, KillOutcome, TaskRegistry, TaskSnapshot, TaskStatus};
+pub use tasks::{
+    BackgroundTask, KillOutcome, RunningTaskSnapshot, TaskRegistry, TaskSnapshot, TaskStatus,
+};
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ImageStore, MutationIntent,
     SnapshotObserver, Tool, ToolContext, ToolOutputDelta, ToolRunResult,

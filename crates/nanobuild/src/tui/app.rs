@@ -272,7 +272,13 @@ pub struct TuiView {
     pub(crate) permission: Option<PermissionCardState>,
     subagents: Vec<tools::SubagentSnapshot>,
     changes: tools::SessionChangesSnapshot,
-    running: Vec<tools::TaskSnapshot>,
+    running: Vec<tools::RunningTaskSnapshot>,
+    /// Rail body height from the last layout trial. Zero before the rail is measured.
+    rail_budget_height: u16,
+    /// Last layout kept the full width because the mode was not Normal.
+    rail_layout_suppressed: bool,
+    /// Elapsed labels painted for live subagents. Used to redraw only when they change.
+    painted_subagent_elapsed: Option<String>,
     pub(crate) overlays: OverlayHost,
     skill_slash: Vec<SkillSlashEntry>,
     mention_list: Option<Vec<String>>,
@@ -419,6 +425,9 @@ impl TuiView {
             subagents: Vec::new(),
             changes: empty_session_changes(),
             running: Vec::new(),
+            rail_budget_height: 0,
+            rail_layout_suppressed: false,
+            painted_subagent_elapsed: None,
             overlays: OverlayHost::default(),
             skill_slash: Vec::new(),
             mention_list: None,
