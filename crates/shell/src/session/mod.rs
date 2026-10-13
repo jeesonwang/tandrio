@@ -17,17 +17,25 @@ pub mod tool_calls;
 pub mod turn;
 
 pub use commands::{
-    merge_pending_transition, ExtensionOperationKind, FollowUpRoute, PendingTurnTransition,
-    RestoredQueueItem, RewindReport, RouteSnapshot, SessionCommand, SteerLease, SteerPayload,
-    SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
+    merge_pending_transition, ExtensionOperationKind, FollowUpRoute, LiveRouteConfig,
+    PendingTurnTransition, RestoredQueueItem, RewindReport, RouteCatalogOrigins,
+    RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot, SessionCommand, SteerLease,
+    SteerPayload, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
 };
 pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
+
+/// `shutdown_running` emits this as `TurnOutcome::Error`. It is an internal
+/// stop, not a model failure the parent can reload.
+pub(crate) const SHUTDOWN_TURN_ERROR: &str = "session shut down";
 pub use compact_policy::CompactPolicy;
+pub(crate) use events::WeakSessionEventSender;
 pub use events::{
     session_event_channel, QueuedKind, QueuedPromptView, SessionEvent, SessionEventReceiver,
     SessionEventSender, SessionOperation, SubscribeError,
 };
-pub use handle::{SessionHandle, SubmittedOperation, SubmittedSkill};
+pub use handle::{
+    ActorExitProbe, SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill,
+};
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{
     bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
@@ -36,14 +44,15 @@ pub(crate) use route_bind::{
 pub use route_bind::{
     clamp_retained_thinking, route_snapshot_from_sampler, sampler_config_from_route,
 };
-pub(crate) use spawn::spawn;
+pub(crate) use spawn::{prepare_session, spawn, start_prepared, PreparedSession};
 pub use steer::{
-    interjection_reminder, InjectTestPause, INTERJECTION_NOTE, UNFINISHED_TASKS_REMINDER,
+    interjection_reminder, InjectTestPause, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
+    UNFINISHED_TASKS_REMINDER,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use chat::ChatStateHandle;
@@ -66,6 +75,288 @@ pub type SharedSamplerEvents =
 pub struct RewindTestHold {
     pub started: Arc<Notify>,
     pub release: Arc<Notify>,
+}
+
+/// Test gate after rewind closes admission and before the subagent recheck.
+#[derive(Clone)]
+pub struct RewindRecheckHold {
+    pub started: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
+
+pub(crate) type SessionStopHook = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Test gate observed at the start of shutdown, before cleanup replies.
+#[derive(Clone)]
+pub struct ShutdownTestHold {
+    pub started: Arc<Notify>,
+    pub release: Arc<Notify>,
+    pub fail_with: Option<String>,
+}
+
+/// Test gate observed inside `MarkSubagentTaint` before the open checkpoint is marked.
+#[derive(Clone)]
+pub struct SubagentTaintTestHold {
+    pub started: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
+
+/// Blocks the child accept receipt until `release`. `reached` fires while the oneshot is empty.
+#[derive(Clone)]
+pub struct SubagentAcceptSendHold {
+    /// Optional pause after the receipt, before the accepted turn starts.
+    pub after_sent: Option<SubagentTaintTestHold>,
+    pub reached: Arc<Notify>,
+    pub release: Arc<Notify>,
+    pub sent: Arc<Notify>,
+}
+
+/// Fires after a notice is durable and before it is visible to `wait`.
+#[derive(Clone)]
+pub struct NoticePublishHold {
+    pub persisted: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
+
+/// Fires after `announce` and before `AppendSubagentNotice` returns.
+///
+/// `wait` can claim while this is held. Aggregate status must already be stored.
+#[derive(Clone)]
+pub struct NoticeAnnounceHold {
+    pub announced: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
+
+/// Parent prompts that are queued and not yet leased for injection.
+pub struct ParentInputWatch {
+    pending: AtomicBool,
+    notify: Notify,
+}
+
+impl ParentInputWatch {
+    fn new() -> Self {
+        Self {
+            pending: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn set_pending(&self, pending: bool) {
+        let previous = self.pending.swap(pending, Ordering::SeqCst);
+        if pending && !previous {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn notify(&self) -> &Notify {
+        &self.notify
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NoticeWake {
+    #[allow(dead_code)]
+    pub seq: u64,
+    pub agent_id: String,
+}
+
+pub(crate) struct NoticeBoard {
+    /// Held across the status write and the queue push so `lookup` cannot
+    /// observe a terminal status before the notice is claimable.
+    visible: Mutex<()>,
+    queue: Mutex<VecDeque<NoticeWake>>,
+    announced: Mutex<BTreeSet<u64>>,
+    truncated: AtomicBool,
+    notify: Notify,
+}
+
+impl NoticeBoard {
+    const MAX_UNOBSERVED: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            visible: Mutex::new(()),
+            queue: Mutex::new(VecDeque::new()),
+            announced: Mutex::new(BTreeSet::new()),
+            truncated: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    pub(crate) fn lock_visible(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.visible
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `prepare` runs after the notice is accepted and before it is queued.
+    /// Waiters are woken only after both are visible.
+    pub(crate) fn announce_after(&self, seq: u64, agent_id: &str, prepare: impl FnOnce()) {
+        let _visible = self.lock_visible();
+        let mut announced = self
+            .announced
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !announced.insert(seq) {
+            return;
+        }
+        prepare();
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.push_back(NoticeWake {
+            seq,
+            agent_id: agent_id.to_string(),
+        });
+        while queue.len() > Self::MAX_UNOBSERVED {
+            queue.pop_front();
+            self.truncated.store(true, Ordering::SeqCst);
+        }
+        drop(queue);
+        drop(announced);
+        drop(_visible);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn claim(&self) -> (Vec<NoticeWake>, bool) {
+        let _visible = self.lock_visible();
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let items: Vec<_> = queue.drain(..).collect();
+        let truncated = self.truncated.swap(false, Ordering::SeqCst);
+        (items, truncated)
+    }
+
+    pub(crate) fn notify(&self) -> &Notify {
+        &self.notify
+    }
+}
+
+/// Admission the child actor publishes before the turn worker is scheduled.
+pub(crate) struct AdmissionMirror {
+    running_key: Mutex<Option<TurnKey>>,
+    running_prompt_id: Mutex<Option<String>>,
+    queued_pending: AtomicBool,
+    any_queued: AtomicBool,
+}
+
+impl AdmissionMirror {
+    fn new() -> Self {
+        Self {
+            running_key: Mutex::new(None),
+            running_prompt_id: Mutex::new(None),
+            queued_pending: AtomicBool::new(false),
+            any_queued: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn set_queue(
+        &self,
+        running_prompt_id: Option<String>,
+        running_key: Option<TurnKey>,
+        queued_pending: bool,
+        any_queued: bool,
+    ) {
+        *self
+            .running_prompt_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = running_prompt_id;
+        *self
+            .running_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = running_key;
+        self.queued_pending.store(queued_pending, Ordering::SeqCst);
+        self.any_queued.store(any_queued, Ordering::SeqCst);
+    }
+
+    pub(crate) fn running_key(&self) -> Option<TurnKey> {
+        self.running_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn running_prompt_id(&self) -> Option<String> {
+        self.running_prompt_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn queued_pending(&self) -> bool {
+        self.queued_pending.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn any_queued(&self) -> bool {
+        self.any_queued.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn note_prompt_started(&self, prompt_id: &str) {
+        *self
+            .running_prompt_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(prompt_id.to_string());
+    }
+}
+
+type PromptStartedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Shared session objects the manager observes without taking the actor mailbox.
+#[derive(Clone)]
+pub(crate) struct SessionHub {
+    pub parent_input: Arc<ParentInputWatch>,
+    pub notices: Arc<NoticeBoard>,
+    pub notice_hold: Arc<Mutex<Option<NoticePublishHold>>>,
+    pub announce_hold: Arc<Mutex<Option<NoticeAnnounceHold>>>,
+    pub last_accepted: Arc<Mutex<Option<String>>>,
+    pub admission: Arc<AdmissionMirror>,
+    pub prompt_started: Arc<Mutex<Option<PromptStartedHook>>>,
+    pub before_delete: Arc<Mutex<Option<SessionStopHook>>>,
+    /// Test hook. The next N parent notice appends fail before they touch the transcript.
+    pub notice_failures: Arc<AtomicUsize>,
+}
+
+impl SessionHub {
+    pub(crate) fn new() -> Self {
+        Self {
+            parent_input: Arc::new(ParentInputWatch::new()),
+            notices: Arc::new(NoticeBoard::new()),
+            notice_hold: Arc::new(Mutex::new(None)),
+            announce_hold: Arc::new(Mutex::new(None)),
+            last_accepted: Arc::new(Mutex::new(None)),
+            admission: Arc::new(AdmissionMirror::new()),
+            prompt_started: Arc::new(Mutex::new(None)),
+            before_delete: Arc::new(Mutex::new(None)),
+            notice_failures: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn take_injected_notice_failure(&self) -> bool {
+        loop {
+            let current = self.notice_failures.load(Ordering::SeqCst);
+            if current == 0 {
+                return false;
+            }
+            if self
+                .notice_failures
+                .compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -120,6 +411,10 @@ pub struct TurnCtx {
     /// Process-wide slot `/new` reads. Confirmed switches, resume, rewind, and `/effort` update it.
     pub live_route: Option<Arc<Mutex<RouteSnapshot>>>,
     pub rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
+    /// Prefix of a steer injected into the running segment.
+    pub steer_note: &'static str,
+    /// Child sessions start the next queued prompt after a cancel. Parents do not.
+    pub resume_queue_after_cancel: bool,
 }
 
 pub struct RunningTurn {
@@ -131,6 +426,8 @@ pub struct RunningTurn {
     pub worker_abort: tokio::task::AbortHandle,
     pub cancel_acks: Vec<oneshot::Sender<Vec<RestoredQueueItem>>>,
     pub admission_open: bool,
+    /// Set once the worker has taken the last inject. A later steer starts its own segment.
+    pub injection_closed: bool,
     pub pending: Option<PendingTurnTransition>,
     pub finished_outcome: Option<TurnOutcome>,
 }
@@ -420,12 +717,30 @@ impl ExtensionOps {
         self.inner.epoch.store(epoch, Ordering::SeqCst);
     }
 
-    pub(crate) async fn shutdown_runtime(&self) {
+    pub(crate) async fn shutdown_runtime(&self) -> Result<(), String> {
         self.inner.lifetime.cancel();
-        if let Some(runtime) = &self.inner.runtime {
-            let _ = runtime.shutdown().await;
-        }
+        let result = match &self.inner.runtime {
+            Some(runtime) => runtime.shutdown().await.map_err(|err| err.to_string()),
+            None => Ok(()),
+        };
         self.force_clear_in_flight();
+        result
+    }
+
+    pub fn same_runtime(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn skills_config(&self) -> SkillsConfig {
+        self.inner
+            .skills_config
+            .lock()
+            .expect("skills_config")
+            .clone()
+    }
+
+    pub fn discovery_roots(&self) -> DiscoveryRoots {
+        self.inner.skill_roots.lock().expect("skill_roots").clone()
     }
 
     pub(crate) fn force_clear_in_flight(&self) {

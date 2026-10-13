@@ -29,6 +29,7 @@ impl TuiView {
             self.width = size.width;
             self.height = size.height;
         }
+        self.consume_subagent_open_request();
         self.sync_queue_card_slot();
         let width = self.content_cols();
         self.sync_scrollback();
@@ -67,6 +68,11 @@ impl TuiView {
             rewind_rows,
             delete_rows,
         } = self.overlays.layout();
+        let agents_rows = if self.overlays.agents.is_some() {
+            subagents_overlay::render_lines(&self.subagents, inner_w.max(1)).len()
+        } else {
+            0
+        };
         let permission_footer_lines = if self.permission.is_some() {
             PERMISSION_CHOICES.len() as u16
         } else {
@@ -102,7 +108,7 @@ impl TuiView {
         let status_line = self
             .turn_status
             .line_for_theme(now, width, self.used_tokens, self.theme);
-        let cue_active = self.follow_cue_active();
+        let cue_active = self.follow_cue_active() && self.subagent_view.is_none();
         let modal_toast = self.modal_toast_reserved();
         let overlay_area = Rect::new(0, 0, self.width, self.overlay_view_height());
         let mut screen = allocate_screen(LayoutRequest {
@@ -117,6 +123,7 @@ impl TuiView {
                 .max(delete_rows)
                 .max(copy_rows)
                 .max(status_rows)
+                .max(agents_rows)
                 .max(model_rows)
                 .max(effort_rows)
                 .max(rename_rows)
@@ -212,15 +219,24 @@ impl TuiView {
         } else {
             scroll.min(max_off)
         };
-        let mut transcript_lines = if page > 0 {
+        let child_open = self.subagent_view.is_some();
+        let mut transcript_lines = if child_open && page > 0 {
+            self.child_transcript_lines(page as usize, width)
+        } else if page > 0 {
             self.visible_transcript_lines(offset, page as usize)
         } else {
             Vec::new()
         };
-        while transcript_lines.len() < page as usize {
-            transcript_lines.push(pad_line_to_width(Line::default(), width));
+        if !child_open {
+            while transcript_lines.len() < page as usize {
+                transcript_lines.push(pad_line_to_width(Line::default(), width));
+            }
         }
-        let selection_highlights = self.selection_highlights(offset, page as usize);
+        let selection_highlights = if child_open {
+            Vec::new()
+        } else {
+            self.selection_highlights(offset, page as usize)
+        };
         let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
         let CardPresentation {
@@ -280,7 +296,11 @@ impl TuiView {
         } else {
             None
         };
-        let box_cells = self.message_selection_box_cells(offset, page as usize, screen.transcript);
+        let box_cells = if child_open {
+            Vec::new()
+        } else {
+            self.message_selection_box_cells(offset, page as usize, screen.transcript)
+        };
         let mut chrome = std::mem::take(&mut self.overlays.modal_chrome);
         chrome.pointer_position = self.pointer_position;
         chrome.available_area = Some(overlay_area);

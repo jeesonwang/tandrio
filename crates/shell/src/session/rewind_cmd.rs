@@ -9,6 +9,20 @@ use protocol::ConversationItem;
 use super::commands::RewindReport;
 use super::TurnCtx;
 
+const SUBAGENT_REWIND_REFUSAL: &str = "Rewind refused: the range contains a subagent checkpoint. Subagents are still running. File edits already made are kept.";
+
+struct ReopenAdmission {
+    restore: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Drop for ReopenAdmission {
+    fn drop(&mut self) {
+        if let Some(restore) = self.restore.take() {
+            restore();
+        }
+    }
+}
+
 pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindReport {
     let recovered_transaction = match recover_incomplete_rewind(&ctx.chat.path()).await {
         Ok(recovered) => recovered.recovered,
@@ -25,6 +39,34 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
     let Some(target) = target.or_else(|| points.last().map(|point| point.prompt_index)) else {
         return RewindReport::error("no rewind points recorded yet");
     };
+    if ctx.rewind.range_has_subagent(&points, target) {
+        return RewindReport::error(SUBAGENT_REWIND_REFUSAL);
+    }
+    let hooks = ctx.rewind.admission();
+    if let Some(hooks) = &hooks {
+        (hooks.close)();
+    }
+    let mut reopen = ReopenAdmission {
+        restore: hooks
+            .as_ref()
+            .map(|hooks| std::sync::Arc::clone(&hooks.restore)),
+    };
+    ctx.rewind.wait_recheck_hold().await;
+    let points = match load_points(&ctx.rewind.points_path()).await {
+        Ok(points) => points,
+        Err(error) => {
+            return RewindReport::error(format!("rewind history is unavailable: {error}"));
+        }
+    };
+    if ctx.rewind.range_has_subagent(&points, target) {
+        return RewindReport::error(SUBAGENT_REWIND_REFUSAL);
+    }
+    if let Some(hooks) = &hooks {
+        if let Err(error) = (hooks.cancel_uncommitted)().await {
+            reopen.restore.take();
+            return RewindReport::error(error);
+        }
+    }
     let items = match ctx.chat.rewind_history().await {
         Ok(items) => items,
         Err(error) => return RewindReport::error(error.to_string()),

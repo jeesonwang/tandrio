@@ -28,10 +28,11 @@ fn encode_chat_completions_inner(
     max_completion_tokens: Option<u32>,
     include_usage: bool,
 ) -> Result<Value, ProviderStateError> {
+    let normalized = super::normalize_subagent_notices(&req.items)?;
     let mut body = json!({
         "model": req.model,
         "stream": true,
-        "messages": items_to_chat_messages(&req.items, &req.provider_scope)?,
+        "messages": items_to_chat_messages(normalized.as_ref(), &req.provider_scope)?,
     });
     if !req.tools.is_empty() {
         body["tools"] = json!(req
@@ -247,6 +248,12 @@ fn push_non_tool(
                 msg["reasoning_content"] = json!(reasoning);
             }
             messages.push(msg);
+        }
+        ConversationItem::SubagentNotice(notice) => {
+            messages.push(json!({
+                "role": "user",
+                "content": super::notice::subagent_notice_fragment(notice),
+            }));
         }
         ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)

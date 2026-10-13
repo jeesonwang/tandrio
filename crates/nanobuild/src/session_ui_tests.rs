@@ -390,7 +390,7 @@ fn dummy_handle() -> SessionHandle {
     )
 }
 
-fn test_runtime() -> SessionRuntime {
+pub(crate) fn test_runtime() -> SessionRuntime {
     let (permission, _asks) = InteractivePermission::pair();
     SessionRuntime {
         handle: dummy_handle(),
@@ -401,6 +401,7 @@ fn test_runtime() -> SessionRuntime {
         skill_home: None,
         queue: PromptQueueView::default(),
         active_ask: None,
+        queued_asks: std::collections::VecDeque::new(),
         cancel_wait: None,
         compact_rx: None,
         rewind_rx: None,
@@ -542,6 +543,22 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
@@ -592,6 +609,9 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -626,6 +646,22 @@ fn spawn_latched_handle_at(
                         let _ = rx.await;
                     }
                     let _ = respond_to.send(Vec::new());
+                }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Compact {
@@ -703,6 +739,9 @@ fn spawn_latched_handle_at(
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -2047,6 +2086,22 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
                 }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
@@ -2180,6 +2235,22 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
                 }
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
+                }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::GetItems { respond_to } => {
@@ -2341,6 +2412,22 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
                 } => {
                     *late_for_actor.lock().expect("late") = Some((prompt_id, text));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::GetItems { respond_to } => {
@@ -3337,6 +3424,93 @@ async fn clear_creation_failure_keeps_old_session_alive() {
     );
 }
 
+struct DenyChildResolver;
+
+#[async_trait::async_trait]
+impl shell::ChildConfigResolver for DenyChildResolver {
+    async fn resolve(
+        &self,
+        _saved: &shell::PersistedChildConfig,
+    ) -> Result<shell::ChildSessionConfig, shell::ReloadConfigError> {
+        Err(shell::ReloadConfigError::ConfigChanged)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clear_failure_keeps_subagent_spawn_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("parent-ok", Vec::<ToolCall>::new()),
+        }],
+    }]);
+    let plans = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("child-ok", Vec::<ToolCall>::new()),
+        }]),
+    ]])));
+    let wiring = test_wiring()
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(DenyChildResolver))
+        .with_child_sampler_factory(move |_config| {
+            let plan = plans.lock().expect("plans").pop_front().unwrap_or_else(|| {
+                vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("child-ok", Vec::<ToolCall>::new()),
+                }])]
+            });
+            scripted_handle(plan).0
+        })
+        .with_sampler_override(sampler);
+    let handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        None,
+        None,
+        wiring,
+    )
+    .await
+    .expect("session");
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "open-checkpoint".into(),
+        text: "hold the checkpoint".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("checkpoint");
+    let err = handle_clear(&handle, false, || async {
+        Err(HostError::Resume("injected failure".into()))
+    })
+    .await;
+    assert!(err.is_err());
+    let control = handle.subagent_control().expect("manager");
+    let spawned = control
+        .spawn(
+            "still-alive".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        !matches!(spawned, Err(tools::SubagentError::ShuttingDown)),
+        "{spawned:?}"
+    );
+    spawned.expect("old manager still accepts spawn");
+    release.notify_waiters();
+    let _ = timeout(Duration::from_secs(3), rx).await;
+}
+
 #[test]
 fn resume_without_print_still_resolves_resume_path() {
     let latest = Some(PathBuf::from("/tmp/sess.jsonl"));
@@ -4278,6 +4452,22 @@ fn spawn_latched_compact_handle(
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
@@ -4309,6 +4499,9 @@ fn spawn_latched_compact_handle(
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -4578,6 +4771,22 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
@@ -4609,6 +4818,9 @@ fn spawn_latched_rewind_handle_at(
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -5352,6 +5564,22 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
@@ -5399,6 +5627,9 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -5433,6 +5664,22 @@ fn spawn_latched_counted_handle(
                     }
                     let _ = respond_to.send(Vec::new());
                 }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
                 SessionCommand::Shutdown => {
                     shutdown_count.fetch_add(1, Ordering::SeqCst);
                     break;
@@ -5490,6 +5737,9 @@ fn spawn_latched_counted_handle(
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -5517,6 +5767,22 @@ fn spawn_gated_delete_handle(
             match cmd {
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
+                }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
                 }
                 SessionCommand::Shutdown => {
                     shutdown_count.fetch_add(1, Ordering::SeqCst);
@@ -5578,6 +5844,9 @@ fn spawn_gated_delete_handle(
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -5600,6 +5869,22 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
             match cmd {
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
@@ -5654,6 +5939,9 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -5676,6 +5964,22 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
             match cmd {
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
                 }
                 SessionCommand::Shutdown => {
                     shutdown.fetch_add(1, Ordering::SeqCst);
@@ -5734,6 +6038,9 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -6075,6 +6382,22 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
@@ -6122,6 +6445,9 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(event_tx);
@@ -6248,6 +6574,22 @@ fn spawn_hanging_reconnect_handle() -> (
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     cancel_count.fetch_add(1, Ordering::SeqCst);
@@ -6296,6 +6638,9 @@ fn spawn_hanging_reconnect_handle() -> (
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(held);
@@ -6631,6 +6976,22 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
+                SessionCommand::SnapshotForSubagent { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                    let _ = respond_to.send(Err("no open parent checkpoint".into()));
+                }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
@@ -6675,6 +7036,9 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
             }
         }
         drop(held);

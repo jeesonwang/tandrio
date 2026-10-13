@@ -1,6 +1,6 @@
 use chat::{
     assemble_compacted_history, create_session_file, cwd_hash, image_dir_for, last_user_index,
-    remove_session_artifacts, ChatStateHandle,
+    list_session_paths, remove_session_artifacts, ChatStateHandle,
 };
 use protocol::conversation::messages::encode_messages;
 use protocol::{
@@ -696,4 +696,114 @@ async fn remove_session_artifacts_unlinks_image_dir_symlink_without_following() 
 
     assert!(std::fs::symlink_metadata(&images).is_err());
     assert_eq!(std::fs::read(&kept).unwrap(), b"png");
+}
+
+#[tokio::test]
+async fn list_session_paths_excludes_subagents() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::now_v7();
+    let session = dir.path().join(format!("{id}.jsonl"));
+    std::fs::write(&session, b"").unwrap();
+    let child_dir = dir.path().join("subagents").join(id.to_string());
+    std::fs::create_dir_all(&child_dir).unwrap();
+    std::fs::write(
+        child_dir.join(format!("{}.jsonl", uuid::Uuid::now_v7())),
+        b"child",
+    )
+    .unwrap();
+    let nested = dir.path().join("nested.jsonl");
+    std::fs::write(&nested, b"not-a-session-name").unwrap();
+
+    let paths = list_session_paths(dir.path()).unwrap();
+
+    assert_eq!(paths, vec![session]);
+}
+
+#[tokio::test]
+async fn delete_parent_removes_child_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::now_v7();
+    let session = dir.path().join(format!("{id}.jsonl"));
+    std::fs::write(&session, b"parent").unwrap();
+    let child_dir = dir.path().join("subagents").join(id.to_string());
+    std::fs::create_dir_all(&child_dir).unwrap();
+    let child_meta = child_dir.join("child.meta.json");
+    std::fs::write(&child_meta, b"meta").unwrap();
+    std::fs::write(child_dir.join("transcript.jsonl"), b"child").unwrap();
+
+    chat::persist_fault::fail_remove_for(child_dir.clone());
+    let error = remove_session_artifacts(&session)
+        .await
+        .expect_err("partial delete");
+    assert!(!error.to_string().is_empty());
+    assert!(
+        session.exists(),
+        "parent jsonl must remain when child delete fails"
+    );
+    assert!(child_meta.exists());
+
+    remove_session_artifacts(&session).await.expect("retry");
+    assert!(!session.exists());
+    assert!(!child_dir.exists());
+    remove_session_artifacts(&session)
+        .await
+        .expect("idempotent");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delete_child_symlink_does_not_follow_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::now_v7();
+    let session = dir.path().join(format!("{id}.jsonl"));
+    std::fs::write(&session, b"parent").unwrap();
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, b"keep").unwrap();
+    let link = dir.path().join("subagents").join(id.to_string());
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    let nested_root = dir.path().join("real-children");
+    std::fs::create_dir(&nested_root).unwrap();
+    let nested_keep = nested_root.join("keep.txt");
+    std::fs::write(&nested_keep, b"keep").unwrap();
+    let real_id = uuid::Uuid::now_v7();
+    let real_session = dir.path().join(format!("{real_id}.jsonl"));
+    std::fs::write(&real_session, b"parent").unwrap();
+    let real_dir = dir.path().join("subagents").join(real_id.to_string());
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::os::unix::fs::symlink(&nested_keep, real_dir.join("child-link")).unwrap();
+
+    remove_session_artifacts(&session).await.unwrap();
+    remove_session_artifacts(&real_session).await.unwrap();
+
+    assert!(std::fs::symlink_metadata(&link).is_err());
+    assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
+    assert_eq!(std::fs::read(&nested_keep).unwrap(), b"keep");
+    assert!(!real_dir.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn delete_subagents_directory_symlink_does_not_follow_target() {
+    let parent_dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::now_v7();
+    let session = parent_dir.path().join(format!("{id}.jsonl"));
+    std::fs::write(&session, b"parent").unwrap();
+    let outside_child = outside.path().join(id.to_string());
+    std::fs::create_dir(&outside_child).unwrap();
+    let sentinel = outside_child.join("must-stay.txt");
+    std::fs::write(&sentinel, b"outside data").unwrap();
+    let link = parent_dir.path().join("subagents");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+
+    remove_session_artifacts(&session).await.unwrap();
+
+    assert!(!session.exists());
+    assert!(sentinel.exists(), "delete followed the subagents symlink");
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
 }

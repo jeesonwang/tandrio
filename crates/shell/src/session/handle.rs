@@ -1,19 +1,49 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chat::rewind::CheckpointTaint;
 use chat::ChatStateHandle;
 use protocol::{ConversationItem, ImageSpan, ToolSpec};
 use skills::SkillInfo;
-use tokio::sync::{mpsc, oneshot};
-use tools::{PermissionHandle, SessionPolicy, ToolBridge};
+use tokio::sync::{mpsc, oneshot, watch};
+use tools::{
+    FileOpLock, PermissionHandle, SessionPolicy, SubagentControl, SubagentError, SubagentSnapshot,
+    ToolBridge,
+};
 
 use protocol::ThinkingLevel;
 
 use super::{
-    ExtensionOps, ExtensionSnapshot, InjectTestPause, RewindTestHold, RouteSnapshot,
-    SessionCommand, SessionEventReceiver, SubscribeError, TurnOutcome,
+    ExtensionOps, ExtensionSnapshot, FollowUpRoute, InjectTestPause, NoticeBoard,
+    NoticePublishHold, ParentInputWatch, RewindRecheckHold, RewindState, RewindTestHold,
+    RouteCatalogOrigins, RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender,
+    SessionHub, ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, SubscribeError,
+    TurnOutcome,
 };
+use crate::subagents::ChildSessionConfig;
+
+const SHUTDOWN_IDLE: u8 = 0;
+const SHUTDOWN_STOPPING: u8 = 1;
+const SHUTDOWN_STOPPED: u8 = 2;
+
+struct ShutdownGate {
+    phase: Arc<AtomicU8>,
+    result: watch::Sender<Option<Result<(), String>>>,
+    wait: watch::Receiver<Option<Result<(), String>>>,
+}
+
+impl ShutdownGate {
+    fn new() -> Self {
+        let (result, wait) = watch::channel(None);
+        Self {
+            phase: Arc::new(AtomicU8::new(SHUTDOWN_IDLE)),
+            result,
+            wait,
+        }
+    }
+}
 
 pub struct SubmittedOperation {
     pub operation_id: String,
@@ -23,6 +53,32 @@ pub struct SubmittedOperation {
 pub struct SubmittedSkill {
     pub prompt_id: String,
     pub completion: oneshot::Receiver<Result<TurnOutcome, String>>,
+}
+
+/// Sees whether the session actor has dropped its mailbox.
+#[derive(Clone)]
+pub struct ActorExitProbe {
+    cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+}
+
+impl ActorExitProbe {
+    pub fn exited(&self) -> bool {
+        self.cmd_tx.is_closed()
+    }
+}
+
+pub struct SubmittedPrompt {
+    pub prompt_id: String,
+    pub accepted: oneshot::Receiver<Result<String, String>>,
+    pub completion: oneshot::Receiver<TurnOutcome>,
+}
+
+impl fmt::Debug for SubmittedPrompt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubmittedPrompt")
+            .field("prompt_id", &self.prompt_id)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct SessionHandle {
@@ -39,6 +95,15 @@ pub struct SessionHandle {
     chat: Option<ChatStateHandle>,
     inject_pause: Arc<Mutex<Option<InjectTestPause>>>,
     rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
+    live_route: Option<Arc<Mutex<RouteSnapshot>>>,
+    shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    events: Option<super::WeakSessionEventSender>,
+    rewind: Option<Arc<RewindState>>,
+    subagents_enabled: bool,
+    subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
+    accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    hub: SessionHub,
+    shutdown_gate: ShutdownGate,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -73,6 +138,15 @@ impl SessionHandle {
             chat: None,
             inject_pause: Arc::new(Mutex::new(None)),
             rewind_test_hold: Arc::new(Mutex::new(None)),
+            live_route: None,
+            shutdown_test_hold: Arc::new(Mutex::new(None)),
+            events: None,
+            rewind: None,
+            subagents_enabled: true,
+            subagent_taint_hold: Arc::new(Mutex::new(None)),
+            accept_send_hold: Arc::new(Mutex::new(None)),
+            hub: SessionHub::new(),
+            shutdown_gate: ShutdownGate::new(),
         }
     }
 
@@ -98,6 +172,259 @@ impl SessionHandle {
 
     pub fn set_rewind_test_hold(&self, hold: Option<RewindTestHold>) {
         *self.rewind_test_hold.lock().expect("rewind hold") = hold;
+    }
+
+    pub fn set_rewind_recheck_hold(&self, hold: Option<RewindRecheckHold>) {
+        if let Some(rewind) = &self.rewind {
+            rewind.set_recheck_hold(hold);
+        }
+    }
+
+    pub(crate) fn rewind_state(&self) -> Option<Arc<RewindState>> {
+        self.rewind.clone()
+    }
+
+    pub(crate) fn with_live_route(mut self, live_route: Option<Arc<Mutex<RouteSnapshot>>>) -> Self {
+        self.live_route = live_route;
+        self
+    }
+
+    pub(crate) fn with_shutdown_test_hold(
+        mut self,
+        shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    ) -> Self {
+        self.shutdown_test_hold = shutdown_test_hold;
+        self
+    }
+
+    pub fn set_shutdown_test_hold(&self, hold: Option<ShutdownTestHold>) {
+        *self.shutdown_test_hold.lock().expect("shutdown hold") = hold;
+    }
+
+    pub(crate) fn with_event_sender(mut self, events: SessionEventSender) -> Self {
+        self.events = Some(events.downgrade());
+        self
+    }
+
+    pub(crate) fn with_rewind(mut self, rewind: Arc<RewindState>) -> Self {
+        self.rewind = Some(rewind);
+        self
+    }
+
+    pub(crate) fn with_subagents_enabled(mut self, enabled: bool) -> Self {
+        self.subagents_enabled = enabled;
+        self
+    }
+
+    pub(crate) fn with_subagent_taint_hold(
+        mut self,
+        hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
+    ) -> Self {
+        self.subagent_taint_hold = hold;
+        self
+    }
+
+    pub fn set_subagent_taint_test_hold(&self, hold: Option<SubagentTaintTestHold>) {
+        *self
+            .subagent_taint_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
+    }
+
+    pub(crate) fn with_subagent_accept_send_hold(
+        mut self,
+        hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    ) -> Self {
+        self.accept_send_hold = hold;
+        self
+    }
+
+    pub fn set_subagent_accept_send_hold(&self, hold: Option<SubagentAcceptSendHold>) {
+        *self
+            .accept_send_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
+    }
+
+    pub(crate) fn with_hub(mut self, hub: SessionHub) -> Self {
+        self.hub = hub;
+        self
+    }
+
+    pub(crate) fn hub(&self) -> SessionHub {
+        self.hub.clone()
+    }
+
+    pub(crate) fn notice_board(&self) -> Arc<NoticeBoard> {
+        Arc::clone(&self.hub.notices)
+    }
+
+    pub(crate) fn parent_input(&self) -> Arc<ParentInputWatch> {
+        Arc::clone(&self.hub.parent_input)
+    }
+
+    pub fn set_notice_publish_hold(&self, hold: Option<NoticePublishHold>) {
+        *self
+            .hub
+            .notice_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
+    }
+
+    pub(crate) fn command_sender(&self) -> mpsc::UnboundedSender<SessionCommand> {
+        self.cmd_tx.clone()
+    }
+
+    pub(crate) fn event_sender(&self) -> Option<super::WeakSessionEventSender> {
+        self.events.clone()
+    }
+
+    pub fn subagents_enabled(&self) -> bool {
+        self.subagents_enabled
+    }
+
+    pub fn subagent_control(&self) -> Option<Arc<dyn SubagentControl>> {
+        self.bridge
+            .as_ref()
+            .and_then(|bridge| bridge.subagent_control())
+    }
+
+    pub async fn shutdown_subagents(&self) -> Result<(), SubagentError> {
+        match self.subagent_control() {
+            Some(control) => control.shutdown().await,
+            None => Ok(()),
+        }
+    }
+
+    pub async fn subagents(&self) -> Result<Vec<SubagentSnapshot>, SubagentError> {
+        match self.subagent_control() {
+            Some(control) => control.snapshots().await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn tool_names(&self) -> Vec<String> {
+        self.tool_definitions()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect()
+    }
+
+    pub fn actor_exit_probe(&self) -> ActorExitProbe {
+        ActorExitProbe {
+            cmd_tx: self.cmd_tx.clone(),
+        }
+    }
+
+    pub fn open_checkpoint_taints(&self) -> Option<Vec<CheckpointTaint>> {
+        self.rewind.as_ref().and_then(|rewind| rewind.open_taints())
+    }
+
+    pub fn permission(&self) -> Arc<dyn PermissionHandle> {
+        Arc::clone(&self.permission)
+    }
+
+    pub fn extensions(&self) -> ExtensionOps {
+        self.extensions.clone()
+    }
+
+    pub fn live_route_slot(&self) -> Option<Arc<Mutex<RouteSnapshot>>> {
+        self.live_route.clone()
+    }
+
+    pub fn file_op_lock(&self) -> Option<FileOpLock> {
+        self.bridge
+            .as_ref()
+            .map(|bridge| bridge.file_op_lock().clone())
+    }
+
+    pub fn submit_prompt(&self, text: String) -> Result<SubmittedPrompt, String> {
+        let prompt_id = uuid::Uuid::now_v7().to_string();
+        let (accept_tx, accepted) = oneshot::channel();
+        let (done_tx, completion) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::SubmitSubagentPrompt {
+                prompt_id: prompt_id.clone(),
+                text,
+                image_spans: Vec::new(),
+                route: FollowUpRoute::Queue,
+                accept: accept_tx,
+                respond_to: done_tx,
+            })
+            .map_err(|_| "session actor closed".to_string())?;
+        Ok(SubmittedPrompt {
+            prompt_id,
+            accepted,
+            completion,
+        })
+    }
+
+    pub async fn shutdown(&self) -> Result<(), String> {
+        match self.shutdown_gate.phase.compare_exchange(
+            SHUTDOWN_IDLE,
+            SHUTDOWN_STOPPING,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => {
+                let (tx, rx) = oneshot::channel();
+                if self
+                    .cmd_tx
+                    .send(SessionCommand::ConfirmShutdown { respond_to: tx })
+                    .is_err()
+                {
+                    let _ = self.shutdown_gate.result.send(Some(Ok(())));
+                    self.shutdown_gate
+                        .phase
+                        .store(SHUTDOWN_STOPPED, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let result_tx = self.shutdown_gate.result.clone();
+                let phase = Arc::clone(&self.shutdown_gate.phase);
+                tokio::spawn(async move {
+                    let result = rx.await.unwrap_or(Ok(()));
+                    let _ = result_tx.send(Some(result));
+                    phase.store(SHUTDOWN_STOPPED, Ordering::SeqCst);
+                });
+                let mut wait = self.shutdown_gate.wait.clone();
+                let result = loop {
+                    if let Some(result) = wait.borrow().clone() {
+                        break result;
+                    }
+                    if wait.changed().await.is_err() {
+                        break Ok(());
+                    }
+                };
+                self.shutdown_gate
+                    .phase
+                    .store(SHUTDOWN_STOPPED, Ordering::SeqCst);
+                result
+            }
+            Err(_) => self.await_shutdown_receipt().await,
+        }
+    }
+
+    /// Callers that arrive while stopping, or after `STOPPED`, share the
+    /// receipt the collector task stored. An empty watch is waited on; `Ok(())`
+    /// is not invented for a value that is about to be published.
+    async fn await_shutdown_receipt(&self) -> Result<(), String> {
+        let mut wait = self.shutdown_gate.wait.clone();
+        loop {
+            if let Some(result) = wait.borrow().clone() {
+                return result;
+            }
+            if wait.changed().await.is_err() {
+                return wait.borrow().clone().unwrap_or(Ok(()));
+            }
+        }
+    }
+
+    pub async fn snapshot_for_subagent(&self) -> Result<ChildSessionConfig, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::SnapshotForSubagent { respond_to: tx })
+            .map_err(|_| "session actor closed".to_string())?;
+        rx.await.map_err(|_| "session actor closed".to_string())?
     }
 
     pub(crate) fn with_session_policy(mut self, policy: SessionPolicy) -> Self {
@@ -251,6 +578,23 @@ impl SessionHandle {
         self.send(SessionCommand::ReplaceRoutes {
             routes,
             default_thinking_level,
+            origins: None,
+            respond_to: tx,
+        });
+        let _ = rx.await;
+    }
+
+    pub async fn replace_routes_with_provider_origins(
+        &self,
+        routes: Vec<RouteSnapshot>,
+        default_thinking_level: ThinkingLevel,
+        origins: RouteCatalogOrigins,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::ReplaceRoutes {
+            routes,
+            default_thinking_level,
+            origins: Some(origins),
             respond_to: tx,
         });
         let _ = rx.await;

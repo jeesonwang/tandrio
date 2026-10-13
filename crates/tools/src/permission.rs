@@ -17,6 +17,11 @@ pub const AUTO_ALLOW_TOOLS: &[&str] = &[
     "kill_task",
     "load_skill",
     "todo_write",
+    "spawn_subagent",
+    "send_subagent_message",
+    "wait_subagent",
+    "interrupt_subagent",
+    "list_subagents",
 ];
 
 pub fn is_auto_allow(name: &str) -> bool {
@@ -162,6 +167,8 @@ pub struct PermissionPreview {
     pub call_id: String,
     pub summary: String,
     pub display: Option<crate::ToolDisplayData>,
+    /// Child agent that asked, when the request is delegated.
+    pub source_agent_id: Option<String>,
 }
 
 #[async_trait]
@@ -306,6 +313,7 @@ mod preview_compatibility_tests {
             "x".repeat(crate::MAX_DISPLAY_BYTES + 1)
         );
         let preview = PermissionPreview {
+            source_agent_id: None,
             call_id: "bash-1".into(),
             summary: "Run command".into(),
             display: Some(crate::ToolDisplayData::Execute(crate::ExecuteDisplay {
@@ -323,6 +331,7 @@ mod preview_compatibility_tests {
         );
 
         let preview = PermissionPreview {
+            source_agent_id: None,
             call_id: "edit-1".into(),
             summary: "a.txt".into(),
             display: Some(crate::ToolDisplayData::Edit(crate::EditDisplay {

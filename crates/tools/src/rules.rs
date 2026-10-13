@@ -2,13 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use globset::{GlobBuilder, GlobMatcher};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::paths::{
     canonicalize_nearest_existing, normalize_lexically, path_to_unix, resolve_path,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleAction {
     #[default]
@@ -17,7 +17,7 @@ pub enum RuleAction {
     Ask,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleTool {
     Any,
@@ -27,7 +27,7 @@ pub enum RuleTool {
     Mcp,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionRule {
     #[serde(default)]
     pub action: RuleAction,
@@ -270,6 +270,18 @@ impl PermissionPolicy {
         Ok(Self {
             rules: Arc::new(compiled),
         })
+    }
+
+    /// Rules this policy was compiled from, in order. Glob matchers stay private.
+    pub fn source_rules(&self) -> Vec<PermissionRule> {
+        self.rules
+            .iter()
+            .map(|rule| PermissionRule {
+                action: rule.action,
+                tool: rule.tool,
+                pattern: rule.raw_pattern.clone(),
+            })
+            .collect()
     }
 
     pub fn blocked_read_globs(&self, phase: &ReadGuardPhase) -> Vec<String> {

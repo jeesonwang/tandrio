@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use protocol::{ApiBackend, AuthScheme, ConversationRequest};
@@ -81,6 +81,23 @@ pub(crate) enum SamplerCommand {
         update: EndpointUpdate,
         ack: oneshot::Sender<Result<(), String>>,
     },
+    /// Last external handle dropped. Exit even though this actor holds a sender.
+    Stop,
+}
+
+/// Counts `SamplerHandle` clones. The actor also holds a command sender, so the
+/// channel stays open after every external handle is gone unless the last drop
+/// tells the actor to stop.
+pub(crate) struct SamplerExternal {
+    live: AtomicUsize,
+}
+
+impl SamplerExternal {
+    pub(crate) fn one() -> Arc<Self> {
+        Arc::new(Self {
+            live: AtomicUsize::new(1),
+        })
+    }
 }
 
 /// Handle for a background sampler actor.
@@ -88,7 +105,6 @@ pub(crate) enum SamplerCommand {
 /// The handle is the primary entry point for submitting sampling requests,
 /// canceling in-flight work, and subscribing to event notifications emitted by
 /// the sampler.
-#[derive(Clone)]
 pub struct SamplerHandle {
     pub(crate) cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     pub(crate) event_tx: broadcast::Sender<SamplingEvent>,
@@ -98,6 +114,30 @@ pub struct SamplerHandle {
     /// Keeps the watch open for `model_windows` subscribers. The actor publishes
     /// through its own clone of this sender.
     pub(crate) windows_tx: watch::Sender<(u64, u32)>,
+    pub(crate) external: Arc<SamplerExternal>,
+}
+
+impl Clone for SamplerHandle {
+    fn clone(&self) -> Self {
+        self.external.live.fetch_add(1, Ordering::SeqCst);
+        Self {
+            cmd_tx: self.cmd_tx.clone(),
+            event_tx: self.event_tx.clone(),
+            subscriptions: Arc::clone(&self.subscriptions),
+            runtime: Arc::clone(&self.runtime),
+            endpoint: Arc::clone(&self.endpoint),
+            windows_tx: self.windows_tx.clone(),
+            external: Arc::clone(&self.external),
+        }
+    }
+}
+
+impl Drop for SamplerHandle {
+    fn drop(&mut self) {
+        if self.external.live.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _ = self.cmd_tx.send(SamplerCommand::Stop);
+        }
+    }
 }
 
 pub(crate) fn publish_model_windows(
@@ -214,6 +254,7 @@ impl SamplerHandle {
             runtime,
             endpoint,
             windows_tx,
+            external: SamplerExternal::one(),
         }
     }
 
@@ -413,6 +454,7 @@ mod tests {
                 ProviderScope::new(ApiBackend::Responses, "provider", "expected-model"),
             )))),
             windows_tx,
+            external: SamplerExternal::one(),
         };
         let poisoned = std::panic::catch_unwind(move || {
             let _guard = runtime.lock().unwrap();
@@ -442,5 +484,32 @@ mod tests {
         assert_eq!(handle.auto_compact_threshold_percent(), 85);
         handle.set_auto_compact_threshold_percent(90);
         assert_eq!(handle.auto_compact_threshold_percent(), 90);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_last_handle_stops_the_actor() {
+        let config = sampler_config(ProviderScope::new(
+            ApiBackend::Responses,
+            "provider",
+            "expected-model",
+        ));
+        let handle = SamplerHandle::spawn(config);
+        let probe = handle.cmd_tx.clone();
+        drop(handle);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if probe
+                .send(SamplerCommand::Cancel {
+                    request_id: "gone".into(),
+                })
+                .is_err()
+            {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("sampler actor stayed alive after the last handle was dropped");
+            }
+            tokio::task::yield_now().await;
+        }
     }
 }

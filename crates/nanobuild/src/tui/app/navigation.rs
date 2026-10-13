@@ -12,6 +12,17 @@ impl TuiView {
                 view.activity_state.set_expanded(group_id, !expanded);
             }
             InteractionTarget::Member(id) => {
+                let open_agent = match view.transcript.entry(id) {
+                    Some(TranscriptEntry::SubagentRow { agent_id, .. }) => Some(agent_id.clone()),
+                    Some(TranscriptEntry::SubagentWait { .. }) => {
+                        return;
+                    }
+                    _ => None,
+                };
+                if let Some(agent_id) = open_agent {
+                    view.subagent_open_request = Some(agent_id);
+                    return;
+                }
                 view.transcript.toggle_collapsed(id);
             }
         });

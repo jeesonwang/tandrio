@@ -132,6 +132,12 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: " [reload | <name>]",
     },
     SlashEntry {
+        command: "/agents",
+        help: "List subagents",
+        tab: "/agents ",
+        ghost: "",
+    },
+    SlashEntry {
         command: "/copy",
         help: "Copy an assistant reply",
         tab: "/copy ",
@@ -423,7 +429,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 19);
+        assert_eq!(slash_matches("/").len(), 20);
     }
 
     #[test]
@@ -471,7 +477,7 @@ mod tests {
                 && settings < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 20);
     }
 
     #[test]
@@ -489,7 +495,10 @@ mod tests {
     #[test]
     fn slash_fuzzy_matches_command_subsequence_not_help() {
         let names: Vec<_> = slash_matches("/ae").iter().map(|e| e.command).collect();
-        assert_eq!(names, vec!["/always-approve", "/accept-edits", "/rename"]);
+        assert_eq!(
+            names,
+            vec!["/always-approve", "/accept-edits", "/agents", "/rename"]
+        );
         assert!(
             slash_matches("/skip").is_empty(),
             "help text must not rank commands: {:?}",
@@ -644,6 +653,7 @@ mod tests {
                     "/skills ",
                     " [reload | <name>]"
                 ),
+                ("/agents", "List subagents", "/agents ", ""),
                 ("/copy", "Copy an assistant reply", "/copy ", " [last]"),
                 (
                     "/status",

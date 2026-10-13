@@ -1,15 +1,43 @@
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use super::actor::SessionActor;
-use super::{SessionEventReceiver, SessionHandle, TurnCtx};
+use super::turn::TurnFinished;
+use super::{
+    SessionCommand, SessionEventReceiver, SessionHandle, SessionHub, ShutdownTestHold,
+    SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx,
+};
+use crate::subagents::{PersistedChildConfig, SubagentOrigins};
 use agent::Agent;
+use mcp::McpServerConfig;
 use tokio::sync::mpsc;
 
-pub(crate) fn spawn(
+pub(crate) struct PreparedSession {
+    agent: Agent,
+    turn_ctx: TurnCtx,
+    mailbox: mpsc::UnboundedReceiver<SessionCommand>,
+    cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+    finished_tx: mpsc::UnboundedSender<TurnFinished>,
+    finished_rx: mpsc::UnboundedReceiver<TurnFinished>,
+    mcp_servers: BTreeMap<String, McpServerConfig>,
+    reload_seed: Option<PersistedChildConfig>,
+    origins: SubagentOrigins,
+    shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
+    accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    hub: SessionHub,
+    pub(crate) handle: SessionHandle,
+}
+
+pub(crate) fn prepare_session(
     agent: Agent,
     turn_ctx: TurnCtx,
     event_rx: SessionEventReceiver,
-) -> SessionHandle {
+    mcp_servers: BTreeMap<String, McpServerConfig>,
+    reload_seed: Option<PersistedChildConfig>,
+    subagents_enabled: bool,
+    origins: SubagentOrigins,
+) -> PreparedSession {
     debug_assert!(Arc::ptr_eq(&agent.tools, &turn_ctx.bridge));
     let (cmd_tx, mailbox) = mpsc::unbounded_channel();
     let mut turn_ctx = turn_ctx;
@@ -29,22 +57,106 @@ pub(crate) fn spawn(
     let bridge = turn_ctx.bridge.clone();
     let inject_pause = turn_ctx.inject_pause.clone();
     let rewind_test_hold = turn_ctx.rewind_test_hold.clone();
+    let live_route = turn_ctx.live_route.clone();
+    let shutdown_test_hold = Arc::new(Mutex::new(None::<ShutdownTestHold>));
+    let subagent_taint_hold = Arc::new(Mutex::new(None::<SubagentTaintTestHold>));
+    let accept_send_hold = Arc::new(Mutex::new(None::<SubagentAcceptSendHold>));
+    let events = turn_ctx.events.clone();
+    let rewind = Arc::clone(&turn_ctx.rewind);
+    let hub = SessionHub::new();
+    let handle = SessionHandle::from_parts(
+        cmd_tx.clone(),
+        event_rx,
+        session_id,
+        cwd,
+        session_path,
+        permission,
+    )
+    .with_session_policy(policy)
+    .with_extensions(extensions)
+    .with_bridge(bridge)
+    .with_chat(chat)
+    .with_inject_pause(inject_pause)
+    .with_rewind_test_hold(rewind_test_hold)
+    .with_live_route(live_route)
+    .with_shutdown_test_hold(Arc::clone(&shutdown_test_hold))
+    .with_event_sender(events)
+    .with_rewind(rewind)
+    .with_subagents_enabled(subagents_enabled)
+    .with_subagent_taint_hold(Arc::clone(&subagent_taint_hold))
+    .with_subagent_accept_send_hold(Arc::clone(&accept_send_hold))
+    .with_hub(hub.clone());
+    PreparedSession {
+        agent,
+        turn_ctx,
+        mailbox,
+        cmd_tx,
+        finished_tx,
+        finished_rx,
+        mcp_servers,
+        reload_seed,
+        origins,
+        shutdown_test_hold,
+        subagent_taint_hold,
+        accept_send_hold,
+        hub,
+        handle,
+    }
+}
+
+pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
+    let PreparedSession {
+        agent,
+        turn_ctx,
+        mailbox,
+        cmd_tx,
+        finished_tx,
+        finished_rx,
+        mcp_servers,
+        reload_seed,
+        origins,
+        shutdown_test_hold,
+        subagent_taint_hold,
+        accept_send_hold,
+        hub,
+        handle,
+    } = prepared;
     tokio::spawn(
         SessionActor::new(
             agent,
             turn_ctx,
             mailbox,
-            cmd_tx.clone(),
+            cmd_tx,
             finished_tx,
             finished_rx,
+            mcp_servers,
+            reload_seed,
+            origins,
+            shutdown_test_hold,
+            subagent_taint_hold,
+            accept_send_hold,
+            hub,
         )
         .run(),
     );
-    SessionHandle::from_parts(cmd_tx, event_rx, session_id, cwd, session_path, permission)
-        .with_session_policy(policy)
-        .with_extensions(extensions)
-        .with_bridge(bridge)
-        .with_chat(chat)
-        .with_inject_pause(inject_pause)
-        .with_rewind_test_hold(rewind_test_hold)
+    handle
+}
+
+pub(crate) fn spawn(
+    agent: Agent,
+    turn_ctx: TurnCtx,
+    event_rx: SessionEventReceiver,
+    mcp_servers: BTreeMap<String, McpServerConfig>,
+    reload_seed: Option<PersistedChildConfig>,
+    subagents_enabled: bool,
+) -> SessionHandle {
+    start_prepared(prepare_session(
+        agent,
+        turn_ctx,
+        event_rx,
+        mcp_servers,
+        reload_seed,
+        subagents_enabled,
+        SubagentOrigins::default(),
+    ))
 }

@@ -13,7 +13,7 @@ use crate::types::{
 
 const SKILL_FILE: &str = "SKILL.md";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DiscoveryRoots {
     pub cwd: PathBuf,
     pub git_root: Option<PathBuf>,

@@ -12,6 +12,7 @@ pub(crate) mod rewind;
 pub(crate) mod settings;
 pub(crate) mod skills;
 pub(crate) mod status;
+pub(crate) mod subagents;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -41,6 +42,7 @@ pub(crate) use resume::ResumeState;
 pub(crate) use rewind::RewindState;
 pub(crate) use skills::SkillsState;
 pub(crate) use status::StatusState;
+pub(crate) use subagents::AgentsState;
 
 pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Esc clear", "↓ results"];
 
@@ -70,6 +72,7 @@ pub(crate) struct OverlayHost {
     pub skills: Option<SkillsState>,
     pub copy: Option<CopyState>,
     pub status: Option<StatusState>,
+    pub agents: Option<AgentsState>,
     pub model: Option<ModelState>,
     pub effort: Option<EffortState>,
     pub rename: Option<RenameState>,
@@ -95,6 +98,7 @@ impl Default for OverlayHost {
             skills: None,
             copy: None,
             status: None,
+            agents: None,
             model: None,
             effort: None,
             rename: None,
@@ -153,6 +157,13 @@ impl OverlayHost {
             }
             OverlayOpen::Status { lines } => {
                 self.status = Some(StatusState { lines, selected: 0 });
+                OverlayAck::Hosted
+            }
+            OverlayOpen::Agents => {
+                self.agents = Some(AgentsState {
+                    selected: 0,
+                    rows: 0,
+                });
                 OverlayAck::Hosted
             }
             OverlayOpen::Model { current, entries } => {
@@ -272,6 +283,7 @@ impl OverlayHost {
             OverlayKind::Skills => self.skills = None,
             OverlayKind::Copy => self.copy = None,
             OverlayKind::Status => self.status = None,
+            OverlayKind::Agents => self.agents = None,
             OverlayKind::Model => self.model = None,
             OverlayKind::Effort => self.effort = None,
             OverlayKind::Rename => self.rename = None,
@@ -300,6 +312,7 @@ impl OverlayHost {
         self.skills = None;
         self.copy = None;
         self.status = None;
+        self.agents = None;
         self.model = None;
         self.effort = None;
         self.rename = None;
@@ -385,6 +398,7 @@ impl OverlayHost {
             OverlayKind::Skills => self.skills.is_some(),
             OverlayKind::Copy => self.copy.is_some(),
             OverlayKind::Status => self.status.is_some(),
+            OverlayKind::Agents => self.agents.is_some(),
             OverlayKind::Model => self.model.is_some(),
             OverlayKind::Effort => self.effort.is_some(),
             OverlayKind::Rename => self.rename.is_some(),
@@ -515,6 +529,14 @@ impl OverlayHost {
             }
             return event;
         }
+        if self.agents.is_some() {
+            let blocked = overlay_blocks_modified_char(&key);
+            let event = subagents::handle_key(self.agents.as_mut().unwrap(), key, ctx);
+            if !blocked && matches!(key.code, KeyCode::Esc) {
+                self.agents = None;
+            }
+            return event;
+        }
         if self.status.is_some() {
             let blocked = overlay_blocks_modified_char(&key);
             let event = status::handle_key(
@@ -627,6 +649,8 @@ impl OverlayHost {
             copy::move_selection(state, delta);
         } else if let Some(state) = self.status.as_mut() {
             status::move_selection(state, delta);
+        } else if let Some(state) = self.agents.as_mut() {
+            subagents::move_selection(state, delta);
         } else if let Some(state) = self.model.as_mut() {
             model::move_selection(state, delta);
         } else if let Some(state) = self.effort.as_mut() {
@@ -729,6 +753,7 @@ impl OverlayHost {
         }
         self.copy = None;
         self.status = None;
+        self.agents = None;
         self.model = None;
         self.effort = None;
         self.rename = None;

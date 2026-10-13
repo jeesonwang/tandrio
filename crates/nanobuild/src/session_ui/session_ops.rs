@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -9,18 +10,19 @@ use mcp::McpServerInfo;
 use protocol::ConversationItem;
 use shell::{
     sampler_config_from_route, AgentHost, HostError, RestoredQueueItem, RewindReport,
-    SessionCommand, SessionEventReceiver, SessionHandle, SessionWiring,
+    SessionCommand, SessionEventReceiver, SessionHandle, SessionWiring, SubagentError,
+    SubagentStatus,
 };
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
-use tools::PermissionDecision;
+use tools::{PermissionDecision, SubagentSnapshot};
 
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{skill_slash_entries, SystemKind};
 use crate::ui::{OverlayCommand, OverlayKind, PromptQueueView, SessionView};
 
 use super::restore::{apply_planned_restore, plan_restore, RestoreCapture};
-use super::runtime::{AfterCancel, CancelWait, RouteMemory};
+use super::runtime::{AfterCancel, CancelWait, RouteMemory, SessionRuntime};
 use super::UiOperation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,9 +205,11 @@ pub(crate) fn ctrl_c_work_outstanding(
     queue.running_prompt_id.is_some() || compact_rx.is_some() || has_ask || extension_busy
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_ctrl_c(
     handle: &SessionHandle,
     active_ask: &mut Option<PermissionAsk>,
+    queued_asks: &mut VecDeque<PermissionAsk>,
     cancel_wait: &mut Option<CancelWait>,
     work_outstanding: bool,
     drop_queue: bool,
@@ -220,6 +224,9 @@ pub(crate) fn handle_ctrl_c(
         return None;
     }
     if let Some(ask) = active_ask.take() {
+        let _ = ask.reply.send(PermissionDecision::Cancelled);
+    }
+    while let Some(ask) = queued_asks.pop_front() {
         let _ = ask.reply.send(PermissionDecision::Cancelled);
     }
     if work_outstanding || quiet_drop {
@@ -376,7 +383,7 @@ pub(crate) fn request_session_replace(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn install_prepared_session(
+pub(crate) async fn install_prepared_session(
     handle: &mut SessionHandle,
     events: &mut SessionEventReceiver,
     asks_rx: &mut mpsc::UnboundedReceiver<PermissionAsk>,
@@ -422,6 +429,10 @@ pub(crate) fn install_prepared_session(
     *after_cancel = AfterCancel::None;
     while asks_rx.try_recv().is_ok() {}
     apply_replaced_session_to_view(view, queue, &prepared.items);
+    match handle.subagents().await {
+        Ok(rows) => view.set_subagents(&rows),
+        Err(_) => view.system("subagent list unavailable", SystemKind::Error),
+    }
     view.set_header(branch, &handle.cwd());
     view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
     bind_view_session_images(view, handle);
@@ -450,15 +461,16 @@ pub(crate) fn host_session_factory(
         let live = live.clone();
         Box::pin(async move {
             let resume = resume_path.is_some();
-            let chosen = memory.for_call(resume);
+            let config = memory.configuration_for_call(resume);
             let percent = live.load(Ordering::SeqCst);
-            let sampler = sampler_config_from_route(&chosen, percent)?;
+            let sampler = sampler_config_from_route(&config.chosen, percent)?;
             let mut wiring = wiring;
-            wiring.routes = memory.routes();
-            wiring.default_thinking_level = memory.default_thinking_level();
+            wiring.routes = config.routes.clone();
+            wiring.default_thinking_level = config.default_thinking_level;
             wiring.startup_route = Some(memory.startup.clone());
             wiring.live_route = Some(memory.live.clone());
-            wiring.active_route = Some(chosen);
+            wiring.active_route = Some(config.chosen);
+            wiring = wiring.with_subagent_origins(config.origins);
             let handle = AgentHost::new_session_with_max_turns(
                 cwd,
                 definition,
@@ -470,7 +482,34 @@ pub(crate) fn host_session_factory(
             )
             .await
             .map_err(|err| err.to_string())?;
-            PreparedSession::from_handle(handle).await
+            let prepared = PreparedSession::from_handle(handle).await?;
+            let bind_active = resume.then(|| {
+                let recorded = prepared.items.iter().rev().find_map(|item| match item {
+                    ConversationItem::Route(route) => Some(route),
+                    _ => None,
+                });
+                if recorded.is_some_and(|recorded| {
+                    config.routes.iter().any(|route| {
+                        route.route_name == recorded.provider && route.model_id == recorded.model
+                    })
+                }) {
+                    shell::session::RouteOriginBinding::Catalog
+                } else {
+                    shell::session::RouteOriginBinding::Startup
+                }
+            });
+            prepared
+                .guard
+                .handle
+                .as_ref()
+                .ok_or_else(|| "replacement handle missing".to_string())?
+                .replace_routes_with_provider_origins(
+                    config.routes,
+                    config.default_thinking_level,
+                    memory.route_catalog_origins(config.catalog_provider_origins, bind_active),
+                )
+                .await;
+            Ok(prepared)
         })
     })
 }
@@ -513,6 +552,9 @@ where
     }
     let new_handle = create_new().await.map_err(|err| err.to_string())?;
     let mut guard = UninstalledHandleGuard::capture(new_handle);
+    if let Err(err) = handle.shutdown_subagents().await {
+        return Err(err.to_string());
+    }
     let events = guard
         .handle
         .as_ref()
@@ -532,8 +574,11 @@ pub async fn handle_exit(handle: &SessionHandle, turn_running: bool) {
     }
     if session_is_empty(handle).await {
         let _ = handle.delete().await;
+        let _ = handle.shutdown().await;
+        return;
     }
-    handle.send(SessionCommand::Shutdown);
+    let _ = handle.shutdown_subagents().await;
+    let _ = handle.shutdown().await;
 }
 
 pub(crate) async fn session_is_empty(handle: &SessionHandle) -> bool {
@@ -586,6 +631,7 @@ pub(crate) async fn apply_after_cancel(
     after_cancel: &mut AfterCancel,
     handle: &SessionHandle,
     delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    view: &mut dyn SessionView,
 ) -> Option<i32> {
     match std::mem::take(after_cancel) {
         AfterCancel::None => None,
@@ -594,7 +640,7 @@ pub(crate) async fn apply_after_cancel(
             Some(code)
         }
         AfterCancel::Delete => {
-            start_delete(handle, delete_rx);
+            confirm_delete(handle, delete_rx, view).await;
             None
         }
     }
@@ -607,6 +653,7 @@ pub(crate) fn apply_replaced_session_to_view(
 ) {
     view.set_queue(queue);
     view.set_permission_ask(None);
+    view.set_subagents(&[]);
     let _ = view.overlay(OverlayCommand::CloseAll);
     view.clear_todos();
     view.replace_items(items);
@@ -626,6 +673,172 @@ pub(crate) fn start_rewind(
         respond_to: tx,
     });
     *rewind_rx = Some(rx);
+}
+
+pub(crate) async fn confirm_delete(
+    handle: &SessionHandle,
+    delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    view: &mut dyn SessionView,
+) {
+    if let Err(err) = handle.shutdown_subagents().await {
+        view.system(
+            &format!("subagent cleanup failed: {}", subagent_failure_target(&err)),
+            SystemKind::Error,
+        );
+        return;
+    }
+    start_delete(handle, delete_rx);
+}
+
+pub(crate) fn show_queued_permission(view: &mut dyn SessionView, ask: Option<&PermissionAsk>) {
+    match ask {
+        Some(ask) => {
+            let name = ask.display_name();
+            if let Some(preview) = ask.preview.as_ref() {
+                view.set_permission_preview(&name, preview);
+            } else {
+                view.set_permission_ask(Some((&name, &ask.summary)));
+            }
+        }
+        None => view.set_permission_ask(None),
+    }
+}
+
+pub(crate) fn subagent_failure_target(err: &SubagentError) -> String {
+    let detail = match err {
+        SubagentError::Runtime(detail) | SubagentError::Persistence(detail) => detail.as_str(),
+        _ => return "subagent".to_string(),
+    };
+    match detail.split_whitespace().next() {
+        Some(token) if !token.is_empty() => token.to_string(),
+        _ => "subagent".to_string(),
+    }
+}
+
+pub(crate) fn queue_permission_ask(
+    rt: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+    ask: PermissionAsk,
+) {
+    if rt.active_ask.is_some() {
+        rt.queued_asks.push_back(ask);
+        return;
+    }
+    show_queued_permission(view, Some(&ask));
+    rt.active_ask = Some(ask);
+}
+
+pub(crate) fn promote_permission_ask(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
+    drop_closed_queued(rt);
+    while let Some(next) = rt.queued_asks.pop_front() {
+        if next.reply.is_closed() {
+            continue;
+        }
+        show_queued_permission(view, Some(&next));
+        rt.active_ask = Some(next);
+        return;
+    }
+    view.set_permission_ask(None);
+}
+
+pub(crate) fn settle_idle_permissions(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
+    let dropped_active = take_closed_active(rt);
+    drop_closed_queued(rt);
+    if rt.active_ask.is_some() {
+        return;
+    }
+    if !dropped_active && rt.queued_asks.is_empty() {
+        return;
+    }
+    while let Some(next) = rt.queued_asks.pop_front() {
+        if next.reply.is_closed() {
+            continue;
+        }
+        show_queued_permission(view, Some(&next));
+        rt.active_ask = Some(next);
+        return;
+    }
+    if dropped_active {
+        view.set_permission_ask(None);
+    }
+}
+
+pub(crate) fn drop_agent_permission_asks(
+    rt: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+    agent_id: &str,
+) -> bool {
+    let matches_active = match rt.active_ask.as_ref() {
+        Some(ask) => permission_source(ask) == Some(agent_id),
+        None => false,
+    };
+    let mut dropped_active = false;
+    if matches_active {
+        if let Some(ask) = rt.active_ask.take() {
+            let _ = ask.reply.send(PermissionDecision::Cancelled);
+            dropped_active = true;
+        }
+    }
+    let mut kept = VecDeque::new();
+    while let Some(ask) = rt.queued_asks.pop_front() {
+        if permission_source(&ask) == Some(agent_id) {
+            let _ = ask.reply.send(PermissionDecision::Cancelled);
+        } else {
+            kept.push_back(ask);
+        }
+    }
+    rt.queued_asks = kept;
+    if dropped_active {
+        promote_permission_ask(rt, view);
+    }
+    dropped_active
+}
+
+pub(crate) fn permission_should_drop(status: SubagentStatus, resident: bool) -> bool {
+    !resident
+        || matches!(
+            status,
+            SubagentStatus::Cancelled | SubagentStatus::Interrupted
+        )
+}
+
+/// Drop permission asks only when the manager's current row says this agent
+/// is no longer running. A stale terminal event must not cancel a newer segment.
+pub(crate) fn current_agent_should_drop_permissions(
+    rows: &[SubagentSnapshot],
+    agent_id: &str,
+) -> bool {
+    let Some(row) = rows.iter().find(|row| row.agent_id == agent_id) else {
+        return false;
+    };
+    permission_should_drop(row.status, row.resident)
+}
+
+fn take_closed_active(rt: &mut SessionRuntime) -> bool {
+    let closed = match rt.active_ask.as_ref() {
+        Some(ask) => ask.reply.is_closed(),
+        None => false,
+    };
+    if closed {
+        rt.active_ask = None;
+    }
+    closed
+}
+
+fn drop_closed_queued(rt: &mut SessionRuntime) {
+    let mut kept = VecDeque::new();
+    while let Some(ask) = rt.queued_asks.pop_front() {
+        if !ask.reply.is_closed() {
+            kept.push_back(ask);
+        }
+    }
+    rt.queued_asks = kept;
+}
+
+fn permission_source(ask: &PermissionAsk) -> Option<&str> {
+    ask.preview
+        .as_ref()
+        .and_then(|preview| preview.source_agent_id.as_deref())
 }
 
 pub(crate) fn start_delete(

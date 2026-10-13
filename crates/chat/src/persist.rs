@@ -108,6 +108,9 @@ pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 5] {
 /// a symlink (without following it), removed if it is a directory, or ignored
 /// if it is already absent.
 pub async fn remove_session_artifacts(session_path: &Path) -> io::Result<()> {
+    if let Some(child_dir) = subagent_dir_for(session_path) {
+        remove_subagent_tree(&child_dir).await?;
+    }
     for path in session_artifact_paths(session_path) {
         match tokio::fs::remove_file(&path).await {
             Ok(()) => {}
@@ -116,6 +119,62 @@ pub async fn remove_session_artifacts(session_path: &Path) -> io::Result<()> {
         }
     }
     remove_image_dir(&crate::images::image_dir_for(session_path)).await
+}
+
+fn subagent_dir_for(session_path: &Path) -> Option<PathBuf> {
+    let parent = session_path.parent()?;
+    let stem = session_path.file_stem()?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some(parent.join("subagents").join(stem))
+}
+
+async fn remove_subagent_tree(path: &Path) -> io::Result<()> {
+    if fault::take_fail_remove(path) {
+        return Err(io::Error::other("injected remove failure"));
+    }
+    // `symlink_metadata` on the leaf still follows an intermediate `subagents`
+    // link. Do not walk through that link into another directory.
+    if let Some(parent) = path.parent() {
+        match tokio::fs::symlink_metadata(parent).await {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    let meta = match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() {
+        return tokio::fs::remove_file(path).await;
+    }
+    if meta.is_dir() {
+        return remove_dir_nofollow(path).await;
+    }
+    tokio::fs::remove_file(path).await
+}
+
+async fn remove_dir_nofollow(path: &Path) -> io::Result<()> {
+    let mut entries = tokio::fs::read_dir(path).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let child = entry.path();
+        if fault::take_fail_remove(&child) {
+            return Err(io::Error::other("injected remove failure"));
+        }
+        let meta = tokio::fs::symlink_metadata(&child).await?;
+        if meta.file_type().is_symlink() {
+            tokio::fs::remove_file(&child).await?;
+        } else if meta.is_dir() {
+            Box::pin(remove_dir_nofollow(&child)).await?;
+        } else {
+            tokio::fs::remove_file(&child).await?;
+        }
+    }
+    tokio::fs::remove_dir(path).await
 }
 
 async fn remove_image_dir(path: &Path) -> io::Result<()> {
@@ -401,7 +460,8 @@ pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> us
                     ConversationItem::Reasoning(_)
                     | ConversationItem::BackendToolCall(_)
                     | ConversationItem::SessionMeta(_)
-                    | ConversationItem::Route(_),
+                    | ConversationItem::Route(_)
+                    | ConversationItem::SubagentNotice(_),
                 ) => {
                     insert_at += 1;
                 }
@@ -581,8 +641,24 @@ pub mod fault {
     use std::sync::Mutex;
 
     static FAIL_ATOMIC_REPLACE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+    static FAIL_ROUTE_SAVE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
     static FAIL_REOPEN_AFTER_REWRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static SHORT_APPEND: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static FAIL_REMOVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub fn fail_remove_for(path: PathBuf) {
+        FAIL_REMOVE.lock().expect("persist fault").push(path);
+    }
+
+    pub fn take_fail_remove(path: &Path) -> bool {
+        let mut pending = FAIL_REMOVE.lock().expect("persist fault");
+        if let Some(index) = pending.iter().position(|candidate| candidate == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
+        }
+    }
 
     pub fn fail_atomic_replace_for(path: PathBuf) {
         fail_atomic_replace_after(path, 0);
@@ -610,6 +686,29 @@ pub mod fault {
             .lock()
             .expect("persist fault")
             .push((path, skip));
+    }
+
+    /// Fail a route save before any bytes are written, after `skip` successful attempts.
+    pub fn fail_route_save_after(path: PathBuf, skip: usize) {
+        FAIL_ROUTE_SAVE
+            .lock()
+            .expect("persist fault")
+            .push((path, skip));
+    }
+
+    pub fn take_fail_route_save(path: &Path) -> bool {
+        let mut pending = FAIL_ROUTE_SAVE.lock().expect("persist fault");
+        if let Some(index) = pending.iter().position(|(candidate, _)| candidate == path) {
+            if pending[index].1 == 0 {
+                pending.remove(index);
+                true
+            } else {
+                pending[index].1 -= 1;
+                false
+            }
+        } else {
+            false
+        }
     }
 
     pub fn fail_short_append_for(path: PathBuf) {

@@ -31,9 +31,21 @@ pub struct FileSnapshot {
 pub enum CheckpointTaint {
     BashExecuted,
     BackgroundTask,
-    IncompleteCheckpoint { reason: String },
-    UnsupportedFile { path: PathBuf, reason: String },
-    SnapshotIo { path: PathBuf, message: String },
+    IncompleteCheckpoint {
+        reason: String,
+    },
+    UnsupportedFile {
+        path: PathBuf,
+        reason: String,
+    },
+    SnapshotIo {
+        path: PathBuf,
+        message: String,
+    },
+    /// The parent checkpoint cannot cover a child that has its own transcript.
+    Subagent {
+        reason: String,
+    },
 }
 
 #[derive(Debug)]

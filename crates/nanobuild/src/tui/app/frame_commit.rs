@@ -69,7 +69,12 @@ impl TuiView {
             Rect::default()
         };
         self.geometry.card_layout = card_layout;
-        self.rebuild_hits(offset, page as usize);
+        if self.subagent_view.is_some() {
+            self.geometry.header_hits.clear();
+            self.geometry.body_hits.clear();
+        } else {
+            self.rebuild_hits(offset, page as usize);
+        }
         if page > 0 && self.scroll >= follow_off && (self.follow || self.selection.is_none()) {
             self.follow = true;
             self.new_output = false;

@@ -1200,23 +1200,25 @@ async fn get_task_output_wait_all_multiple_task_ids() {
 }
 
 #[test]
-fn background_task_tools_do_not_mention_subagents() {
+fn background_task_tools_distinguish_bash_tasks_from_subagents() {
     let bridge = live_bridge(std::path::Path::new("."));
-    let mut saw_output = false;
-    let mut saw_kill = false;
-    for spec in bridge.tool_definitions() {
-        if spec.name == "get_task_output" || spec.name == "kill_task" {
-            assert!(
-                !spec.description.to_lowercase().contains("subagent"),
-                "{} must not mention subagents: {}",
-                spec.name,
-                spec.description
-            );
-        }
-        saw_output |= spec.name == "get_task_output";
-        saw_kill |= spec.name == "kill_task";
-    }
-    assert!(saw_output && saw_kill);
+    let definitions = bridge.tool_definitions();
+    let output = definitions
+        .iter()
+        .find(|spec| spec.name == "get_task_output")
+        .unwrap();
+    let kill = definitions
+        .iter()
+        .find(|spec| spec.name == "kill_task")
+        .unwrap();
+    assert!(output.description.contains("background bash tasks"));
+    assert!(output
+        .description
+        .contains("all of those bash tasks complete"));
+    assert!(output.description.contains("does not wait on subagents"));
+    assert!(output.description.contains("at most 20 ids"));
+    assert!(output.description.contains("300000"));
+    assert!(!kill.description.to_lowercase().contains("subagent"));
 }
 
 mod task_display {

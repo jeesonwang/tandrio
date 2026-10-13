@@ -18,6 +18,10 @@ use tools::{
 };
 
 use clap::Parser;
+use shell::{
+    definition_fingerprint, ConfigRef, ConfigSourceRef, CredentialRef, ProviderOrigin,
+    SubagentOrigins,
+};
 
 use crate::cli::Cli;
 
@@ -63,6 +67,7 @@ pub struct AppConfig {
     pub thinking_map: BTreeMap<ThinkingLevel, String>,
     /// Set when an endpoint override touched `default` but startup selected another route.
     pub endpoint_override_notice: Option<&'static str>,
+    pub(crate) subagent_origins: SubagentOrigins,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2358,6 +2363,7 @@ pub fn load_config_with_dir(
     let run_edit_cards = parse_run_edit_cards(file.run_edit_cards.as_ref());
     let show_timestamps = parse_show_timestamps(file.show_timestamps.as_ref());
     let (mcp_servers, mcp_diagnostics) = parse_mcp_servers(file.mcp_servers, config_dir);
+    let subagent_origins = ephemeral_origins(&catalog, &mcp_servers);
 
     Ok(AppConfig {
         api,
@@ -2395,7 +2401,41 @@ pub fn load_config_with_dir(
         thinking_level,
         thinking_map,
         endpoint_override_notice: notice,
+        subagent_origins,
     })
+}
+
+fn ephemeral_origins(
+    catalog: &ProviderCatalog,
+    mcp_servers: &BTreeMap<String, McpServerConfig>,
+) -> SubagentOrigins {
+    let revision = definition_fingerprint("");
+    let mut providers = BTreeMap::new();
+    for provider in &catalog.providers {
+        providers.insert(
+            provider.route_name.clone(),
+            ProviderOrigin {
+                config_ref: ConfigRef {
+                    source: ConfigSourceRef::Ephemeral,
+                    selector: format!("provider:{}", provider.route_name),
+                    revision: revision.clone(),
+                },
+                credential_refs: vec![CredentialRef::Unavailable],
+            },
+        );
+    }
+    let mut mcp = BTreeMap::new();
+    for name in mcp_servers.keys() {
+        mcp.insert(
+            name.clone(),
+            ConfigRef {
+                source: ConfigSourceRef::Ephemeral,
+                selector: format!("mcp:{name}"),
+                revision: revision.clone(),
+            },
+        );
+    }
+    SubagentOrigins { providers, mcp }
 }
 
 /// Assemble a session policy from loaded config. Empty config keeps default
@@ -2449,7 +2489,7 @@ fn resolve_headers(file: &FileConfig) -> Result<Vec<(String, String)>, ConfigErr
     resolve_header_maps(&file.extra_headers, &file.env_http_headers)
 }
 
-fn resolve_header_maps(
+pub(crate) fn resolve_header_maps(
     extra_headers: &BTreeMap<String, String>,
     env_http_headers: &BTreeMap<String, String>,
 ) -> Result<Vec<(String, String)>, ConfigError> {
@@ -2605,7 +2645,7 @@ fn parse_mcp_servers(
     (servers, diagnostics)
 }
 
-fn parse_one_mcp_server(
+pub(crate) fn parse_one_mcp_server(
     name: &str,
     value: toml::Value,
     config_dir: Option<&Path>,

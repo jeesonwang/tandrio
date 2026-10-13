@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use protocol::{ConversationItem, RouteItem, TokenUsage};
+use protocol::{
+    ConversationItem, RouteItem, SubagentNoticeDraft, SubagentNoticeItem, SubagentNoticeReceipt,
+    TokenUsage,
+};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
@@ -10,9 +13,10 @@ use crate::compact::merge_rewind_history;
 use crate::persist;
 use crate::usage::{
     attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
-    is_provider_output_item, meta_path_for, read_meta, write_meta_atomic, SessionMeta, TokenLedger,
+    is_provider_output_item, meta_path_for, notice_key, read_meta, write_meta_atomic, NoticeBook,
+    SessionMeta, TokenLedger,
 };
-use crate::{ChatError, ChatResult};
+use crate::{ChatError, ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
 
 pub(crate) enum ChatPersistence {
     File {
@@ -114,12 +118,15 @@ pub(crate) async fn run(
     mut items: Vec<ConversationItem>,
     mut ledger: TokenLedger,
     mut next_prompt_index: u64,
+    mut history_epoch: u64,
+    mut notices: NoticeBook,
     mut cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
 ) {
     let mut failed: Option<String> = None;
     let mut meta_dirty = false;
     let mut rewind_pause: Option<RewindPause> = None;
     let mut extension_context = String::new();
+    let mut compact_revision = 0u64;
     let mut rewind_history = persistence
         .session_path()
         .map(persist::load_rewind_history)
@@ -182,6 +189,8 @@ pub(crate) async fn run(
                         &mut ledger,
                         &mut failed,
                         &rewind_pause,
+                        history_epoch,
+                        notices.high_water,
                         tools,
                         provider_scope,
                         context,
@@ -232,12 +241,54 @@ pub(crate) async fn run(
                     replace(
                         &mut persistence,
                         &mut items,
+                        &ledger,
                         &mut failed,
+                        &mut meta_dirty,
                         &rewind_pause,
+                        &mut history_epoch,
+                        &notices,
+                        next_prompt_index,
                         next,
                     )
                     .await,
                 );
+            }
+            ChatCommand::DiscardUnacceptedPrompt {
+                prompt_index,
+                previous_items,
+                previous_ledger,
+                reply,
+            } => {
+                let mut expected_prefix = previous_items.clone();
+                persist::fill_missing_tool_results(&mut expected_prefix);
+                let is_tail = matches!(items.last(), Some(ConversationItem::User(user))
+                    if user.prompt_index == Some(prompt_index))
+                    && items.len() == expected_prefix.len() + 1
+                    && items[..expected_prefix.len()] == expected_prefix;
+                let result = if is_tail {
+                    let result = replace(
+                        &mut persistence,
+                        &mut items,
+                        &previous_ledger,
+                        &mut failed,
+                        &mut meta_dirty,
+                        &rewind_pause,
+                        &mut history_epoch,
+                        &notices,
+                        next_prompt_index,
+                        previous_items,
+                    )
+                    .await;
+                    if result.is_ok() {
+                        ledger = previous_ledger;
+                    }
+                    result
+                } else {
+                    Err(ChatError::PersistenceFailed(
+                        "unaccepted prompt is no longer at the transcript tail".into(),
+                    ))
+                };
+                let _ = reply.send(result);
             }
             ChatCommand::RecordUsage { usage, reply } => {
                 let _ = reply.send(record_usage(
@@ -248,6 +299,8 @@ pub(crate) async fn run(
                     &mut failed,
                     &mut meta_dirty,
                     &rewind_pause,
+                    history_epoch,
+                    &notices,
                     usage,
                     &extension_context,
                 ));
@@ -264,6 +317,8 @@ pub(crate) async fn run(
                     &mut failed,
                     &mut meta_dirty,
                     &rewind_pause,
+                    history_epoch,
+                    &notices,
                     &extension_context,
                 ));
             }
@@ -276,6 +331,8 @@ pub(crate) async fn run(
                     &mut failed,
                     &mut meta_dirty,
                     &rewind_pause,
+                    history_epoch,
+                    &notices,
                 ));
             }
             ChatCommand::ReservePromptIndex { reply } => {
@@ -287,6 +344,8 @@ pub(crate) async fn run(
                     &mut failed,
                     &mut meta_dirty,
                     &rewind_pause,
+                    history_epoch,
+                    &notices,
                 ));
             }
             ChatCommand::PrepareRewind {
@@ -303,6 +362,8 @@ pub(crate) async fn run(
                         next_prompt_index,
                         &mut failed,
                         &mut rewind_pause,
+                        history_epoch,
+                        &notices,
                         next,
                         next_ledger,
                         txn_id,
@@ -319,6 +380,7 @@ pub(crate) async fn run(
                         &mut rewind_history,
                         &mut failed,
                         &mut rewind_pause,
+                        &mut history_epoch,
                         txn_id,
                     )
                     .await,
@@ -334,8 +396,89 @@ pub(crate) async fn run(
                         &mut items,
                         &mut ledger,
                         &mut next_prompt_index,
+                        &mut history_epoch,
+                        &mut notices,
                         &mut failed,
                         &mut rewind_pause,
+                    )
+                    .await,
+                );
+            }
+            ChatCommand::AppendSubagentNotice { notice, reply } => {
+                let _ = reply.send(
+                    append_subagent_notice(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &mut meta_dirty,
+                        &rewind_pause,
+                        &mut notices,
+                        next_prompt_index,
+                        history_epoch,
+                        notice,
+                    )
+                    .await,
+                );
+            }
+            ChatCommand::SnapshotForCompact { reply } => {
+                let _ = reply.send(snapshot_for_compact(
+                    &items,
+                    &failed,
+                    &rewind_pause,
+                    history_epoch,
+                    notices.high_water,
+                    &mut compact_revision,
+                ));
+            }
+            ChatCommand::CommitCompact {
+                snapshot,
+                candidate,
+                budget,
+                reply,
+            } => {
+                let _ = reply.send(
+                    commit_compact(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &mut meta_dirty,
+                        &rewind_pause,
+                        &mut history_epoch,
+                        &notices,
+                        next_prompt_index,
+                        &extension_context,
+                        snapshot,
+                        candidate,
+                        budget,
+                    )
+                    .await,
+                );
+            }
+            ChatCommand::CommitSample {
+                anchor,
+                response_items,
+                usage,
+                extension_context: context,
+                reply,
+            } => {
+                extension_context = context.clone();
+                let _ = reply.send(
+                    commit_sample(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &mut meta_dirty,
+                        &rewind_pause,
+                        next_prompt_index,
+                        history_epoch,
+                        &notices,
+                        anchor,
+                        response_items,
+                        usage,
+                        &context,
                     )
                     .await,
                 );
@@ -445,11 +588,11 @@ async fn push_batch(
     if let Some(msg) = failed.as_ref() {
         return Err(ChatError::PersistenceFailed(msg.clone()));
     }
-    if matches!(persistence, ChatPersistence::Injected(_)) {
-        return Err(ChatError::AtomicBatchUnsupported);
-    }
     if batch.is_empty() {
         return Ok(());
+    }
+    if matches!(persistence, ChatPersistence::Injected(_)) {
+        return Err(ChatError::AtomicBatchUnsupported);
     }
     for item in &mut batch {
         stamp_created_at(item);
@@ -494,6 +637,14 @@ async fn append_route(
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
+    if persistence
+        .session_path()
+        .is_some_and(persist::fault::take_fail_route_save)
+    {
+        return Err(ChatError::PersistenceFailed(
+            "injected route save failure before write".into(),
+        ));
+    }
     let route = ConversationItem::Route(item);
     if route_file_needs_upgrade(persistence) {
         let mut next = items.clone();
@@ -598,11 +749,17 @@ async fn push(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn replace(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
+    ledger: &TokenLedger,
     failed: &mut Option<String>,
+    meta_dirty: &mut bool,
     rewind_pause: &Option<RewindPause>,
+    history_epoch: &mut u64,
+    notices: &NoticeBook,
+    next_prompt_index: u64,
     next: Vec<ConversationItem>,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
@@ -611,6 +768,16 @@ async fn replace(
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
             *items = next;
+            *history_epoch = history_epoch.saturating_add(1);
+            let _ = persist_meta(
+                persistence,
+                items,
+                ledger,
+                next_prompt_index,
+                meta_dirty,
+                *history_epoch,
+                notices,
+            );
             Ok(())
         }
         Ok(false) => Ok(()),
@@ -636,6 +803,8 @@ async fn repair_and_build(
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
+    history_epoch: u64,
+    notice_seq: u64,
     tools: Vec<protocol::ToolSpec>,
     provider_scope: protocol::ProviderScope,
     extension_context: String,
@@ -666,6 +835,11 @@ async fn repair_and_build(
     Ok(ChatRequest {
         request,
         ledger: ledger.clone(),
+        anchor: RequestAnchor {
+            history_epoch,
+            item_count: items.len() as u64,
+            notice_seq,
+        },
     })
 }
 
@@ -686,6 +860,8 @@ fn record_usage(
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
     rewind_pause: &Option<RewindPause>,
+    history_epoch: u64,
+    notices: &NoticeBook,
     usage: TokenUsage,
     extension_context: &str,
 ) -> ChatResult<()> {
@@ -696,7 +872,15 @@ fn record_usage(
         estimate_items_tokens_with_extension_context(items, extension_context),
         items.len() as u64,
     );
-    let _ = persist_meta(persistence, items, ledger, next_prompt_index, meta_dirty);
+    let _ = persist_meta(
+        persistence,
+        items,
+        ledger,
+        next_prompt_index,
+        meta_dirty,
+        history_epoch,
+        notices,
+    );
     Ok(())
 }
 
@@ -709,6 +893,8 @@ fn reseed_after_compaction(
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
     rewind_pause: &Option<RewindPause>,
+    history_epoch: u64,
+    notices: &NoticeBook,
     extension_context: &str,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
@@ -717,10 +903,20 @@ fn reseed_after_compaction(
         estimate_items_tokens_with_extension_context(items, extension_context),
         items.len() as u64,
     );
-    let _ = persist_meta(persistence, items, ledger, next_prompt_index, meta_dirty);
+    ledger.authoritative_notice_seq = max_notice_seq(items);
+    let _ = persist_meta(
+        persistence,
+        items,
+        ledger,
+        next_prompt_index,
+        meta_dirty,
+        history_epoch,
+        notices,
+    );
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reseed_for_rewind(
     persistence: &ChatPersistence,
     items: &[ConversationItem],
@@ -729,14 +925,25 @@ fn reseed_for_rewind(
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
     rewind_pause: &Option<RewindPause>,
+    history_epoch: u64,
+    notices: &NoticeBook,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     *ledger = TokenLedger::reseeded_for_items(items);
-    let _ = persist_meta(persistence, items, ledger, next_prompt_index, meta_dirty);
+    let _ = persist_meta(
+        persistence,
+        items,
+        ledger,
+        next_prompt_index,
+        meta_dirty,
+        history_epoch,
+        notices,
+    );
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reserve_prompt_index(
     persistence: &ChatPersistence,
     items: &[ConversationItem],
@@ -745,12 +952,22 @@ fn reserve_prompt_index(
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
     rewind_pause: &Option<RewindPause>,
+    history_epoch: u64,
+    notices: &NoticeBook,
 ) -> ChatResult<u64> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     let reserved = *next_prompt_index;
     *next_prompt_index = next_prompt_index.saturating_add(1);
-    match persist_meta(persistence, items, ledger, *next_prompt_index, meta_dirty) {
+    match persist_meta(
+        persistence,
+        items,
+        ledger,
+        *next_prompt_index,
+        meta_dirty,
+        history_epoch,
+        notices,
+    ) {
         Ok(()) => Ok(reserved),
         Err(error) => {
             *next_prompt_index = reserved;
@@ -767,6 +984,8 @@ async fn prepare_rewind(
     next_prompt_index: u64,
     failed: &mut Option<String>,
     rewind_pause: &mut Option<RewindPause>,
+    history_epoch: u64,
+    notices: &NoticeBook,
     new_items: Vec<ConversationItem>,
     new_ledger: TokenLedger,
     txn_id: String,
@@ -789,6 +1008,11 @@ async fn prepare_rewind(
         next_prompt_index,
         new_items.len() as u64,
         new_ledger.clone(),
+    )
+    .with_notice_state(
+        history_epoch.saturating_add(1),
+        notices.high_water,
+        notices.receipts.clone(),
     );
     crate::usage::write_meta_file(&meta_tmp, &meta).map_err(ChatError::from)?;
     let history_tmp = sidecar_suffix(
@@ -813,6 +1037,7 @@ async fn prepare_rewind(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_rewind(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
@@ -820,6 +1045,7 @@ async fn commit_rewind(
     rewind_history: &mut Vec<ConversationItem>,
     failed: &mut Option<String>,
     rewind_pause: &mut Option<RewindPause>,
+    history_epoch: &mut u64,
     txn_id: String,
 ) -> ChatResult<()> {
     snapshot(failed, || ())?;
@@ -918,15 +1144,19 @@ async fn commit_rewind(
     persist::sync_parent_dir(&session_path)?;
     *items = pause.new_items;
     *ledger = pause.new_ledger;
+    *history_epoch = history_epoch.saturating_add(1);
     *rewind_history = items.clone();
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn restore_after_rewind_rollback(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
     ledger: &mut TokenLedger,
     next_prompt_index: &mut u64,
+    history_epoch: &mut u64,
+    notices: &mut NoticeBook,
     failed: &mut Option<String>,
     rewind_pause: &mut Option<RewindPause>,
 ) -> ChatResult<()> {
@@ -966,6 +1196,15 @@ async fn restore_after_rewind_rollback(
     }
     *items = loaded;
     *ledger = ledger_from_disk(&session_path, items);
+    if let Ok(Some(meta)) = read_meta(&meta_path_for(&session_path)) {
+        let (book, invalidate) = crate::usage::reconcile_notice_book(&meta, items);
+        *notices = book;
+        *history_epoch = meta.history_epoch;
+        if invalidate {
+            ledger.authoritative_total = None;
+            ledger.authoritative_notice_seq = 0;
+        }
+    }
     let jsonl_next = crate::rewind::next_index_from_items(items);
     *next_prompt_index = (*next_prompt_index).max(jsonl_next).max(1);
     *failed = None;
@@ -1011,11 +1250,14 @@ fn persist_meta(
     ledger: &TokenLedger,
     next_prompt_index: u64,
     meta_dirty: &mut bool,
+    history_epoch: u64,
+    notices: &NoticeBook,
 ) -> std::io::Result<()> {
     let Some(path) = persistence.session_path() else {
         return Ok(());
     };
-    let meta = SessionMeta::new(next_prompt_index, items.len() as u64, ledger.clone());
+    let meta = SessionMeta::new(next_prompt_index, items.len() as u64, ledger.clone())
+        .with_notice_state(history_epoch, notices.high_water, notices.receipts.clone());
     match write_meta_atomic(&meta_path_for(path), &meta) {
         Ok(()) => {
             *meta_dirty = false;
@@ -1030,6 +1272,355 @@ fn persist_meta(
             *meta_dirty = true;
             Err(error)
         }
+    }
+}
+
+fn max_notice_seq(items: &[ConversationItem]) -> u64 {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn uncovered_notice_tokens(items: &[ConversationItem], covered_seq: u64) -> u64 {
+    let mut total = 0u64;
+    for item in items {
+        let ConversationItem::SubagentNotice(notice) = item else {
+            continue;
+        };
+        if notice.notice_seq > covered_seq {
+            total = total.saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
+        }
+    }
+    total
+}
+
+fn anchor_matches(items: &[ConversationItem], anchor: &RequestAnchor, history_epoch: u64) -> bool {
+    if anchor.history_epoch != history_epoch {
+        return false;
+    }
+    let Ok(count) = usize::try_from(anchor.item_count) else {
+        return false;
+    };
+    if count > items.len() {
+        return false;
+    }
+    items[count..].iter().all(|item| {
+        matches!(
+            item,
+            ConversationItem::SubagentNotice(_)
+                | ConversationItem::Route(_)
+                | ConversationItem::SessionMeta(_)
+        )
+    })
+}
+
+fn live_matches_snapshot(snapshot: &[ConversationItem], live: &[ConversationItem]) -> bool {
+    if live.len() < snapshot.len() {
+        return false;
+    }
+    if live[..snapshot.len()] != snapshot[..] {
+        return false;
+    }
+    live[snapshot.len()..].iter().all(|item| {
+        matches!(
+            item,
+            ConversationItem::SubagentNotice(_)
+                | ConversationItem::Route(_)
+                | ConversationItem::SessionMeta(_)
+        )
+    })
+}
+
+fn merge_compact_candidate(
+    snapshot: &[ConversationItem],
+    mut candidate: Vec<ConversationItem>,
+    live: &[ConversationItem],
+) -> Vec<ConversationItem> {
+    let suffix = &live[snapshot.len()..];
+    let mut metas: Vec<ConversationItem> = snapshot
+        .iter()
+        .filter(|item| matches!(item, ConversationItem::SessionMeta(_)))
+        .cloned()
+        .collect();
+    metas.extend(
+        suffix
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::SessionMeta(_)))
+            .cloned(),
+    );
+    candidate.retain(|item| !matches!(item, ConversationItem::SessionMeta(_)));
+    if !metas.is_empty() {
+        let insert_at = candidate
+            .iter()
+            .position(ConversationItem::is_environment_context)
+            .map(|index| index + 1)
+            .unwrap_or_else(|| match candidate.first() {
+                Some(ConversationItem::System(_)) => 1,
+                _ => 0,
+            });
+        candidate.splice(insert_at..insert_at, metas);
+    }
+    let mut seen_seq = std::collections::BTreeSet::new();
+    for item in &candidate {
+        if let ConversationItem::SubagentNotice(notice) = item {
+            seen_seq.insert(notice.notice_seq);
+        }
+    }
+    for item in suffix {
+        if let ConversationItem::SubagentNotice(notice) = item {
+            if seen_seq.insert(notice.notice_seq) {
+                candidate.push(item.clone());
+            }
+        }
+    }
+    let route = suffix
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            ConversationItem::Route(_) => Some(item.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            snapshot.iter().rev().find_map(|item| match item {
+                ConversationItem::Route(_) => Some(item.clone()),
+                _ => None,
+            })
+        });
+    candidate.retain(|item| !matches!(item, ConversationItem::Route(_)));
+    if let Some(route) = route {
+        candidate.push(route);
+    }
+    candidate
+}
+
+fn snapshot_for_compact(
+    items: &[ConversationItem],
+    failed: &Option<String>,
+    rewind_pause: &Option<RewindPause>,
+    history_epoch: u64,
+    notice_seq: u64,
+    compact_revision: &mut u64,
+) -> ChatResult<CompactSnapshot> {
+    rewind_blocked(rewind_pause)?;
+    snapshot(failed, || ())?;
+    *compact_revision = compact_revision.saturating_add(1);
+    Ok(CompactSnapshot {
+        revision: *compact_revision,
+        history_epoch,
+        items: items.to_vec(),
+        notice_seq,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_subagent_notice(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    meta_dirty: &mut bool,
+    rewind_pause: &Option<RewindPause>,
+    notices: &mut NoticeBook,
+    next_prompt_index: u64,
+    history_epoch: u64,
+    draft: SubagentNoticeDraft,
+) -> ChatResult<SubagentNoticeReceipt> {
+    rewind_blocked(rewind_pause)?;
+    snapshot(failed, || ())?;
+    let key = notice_key(&draft.agent_id, &draft.submission_id);
+    if let Some(notice_seq) = notices.receipts.get(&key).copied() {
+        return Ok(SubagentNoticeReceipt { notice_seq });
+    }
+    let notice_seq = notices.high_water.saturating_add(1);
+    let submission_id = draft.submission_id.clone();
+    let item = ConversationItem::SubagentNotice(SubagentNoticeItem {
+        notice_seq,
+        agent_id: draft.agent_id,
+        status: draft.status,
+        submission_id,
+        message: draft.message,
+        result_truncated: draft.result_truncated,
+    });
+    push(persistence, items, ledger, failed, rewind_pause, item).await?;
+    notices.high_water = notice_seq;
+    notices.receipts.insert(key, notice_seq);
+    persist_meta(
+        persistence,
+        items,
+        ledger,
+        next_prompt_index,
+        meta_dirty,
+        history_epoch,
+        notices,
+    )?;
+    Ok(SubagentNoticeReceipt { notice_seq })
+}
+
+fn commit_persistence_error(error: ChatError) -> ChatError {
+    match error {
+        ChatError::PersistenceFailed(message) => ChatError::PersistenceFailed(message),
+        other => ChatError::PersistenceFailed(other.to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_sample(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    meta_dirty: &mut bool,
+    rewind_pause: &Option<RewindPause>,
+    next_prompt_index: u64,
+    history_epoch: u64,
+    notices: &NoticeBook,
+    anchor: RequestAnchor,
+    response_items: Vec<ConversationItem>,
+    usage: TokenUsage,
+    extension_context: &str,
+) -> ChatResult<()> {
+    rewind_blocked(rewind_pause)?;
+    snapshot(failed, || ())?;
+    if !anchor_matches(items, &anchor, history_epoch) {
+        return Err(ChatError::ConcurrentMutation);
+    }
+    let previous_items = items.clone();
+    let previous_ledger = ledger.clone();
+    if !response_items.is_empty() {
+        let mut batch = response_items;
+        for item in &mut batch {
+            stamp_created_at(item);
+        }
+        if let Err(error) = persist::validate_jsonl_items(&batch) {
+            return Err(commit_persistence_error(error));
+        }
+        let mut next = items.clone();
+        next.extend(batch.iter().cloned());
+        let rewrite = persistence.rewrite(&next).await;
+        match recover_committed_rewrite(persistence, rewrite, failed).await {
+            Ok(true) => {
+                for item in &batch {
+                    if !is_provider_output_item(item) {
+                        ledger.estimated_since_model = ledger
+                            .estimated_since_model
+                            .saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
+                    }
+                }
+                *items = next;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                // The rewrite did not commit. Drop poison from this attempt so a
+                // receipted notice stays readable and the same anchor can retry.
+                *items = previous_items;
+                *ledger = previous_ledger;
+                *failed = None;
+                return Err(commit_persistence_error(error));
+            }
+        }
+    }
+    {
+        let delta = uncovered_notice_tokens(items, anchor.notice_seq);
+        ledger.record_usage(
+            &usage,
+            estimate_items_tokens_with_extension_context(items, extension_context),
+            items.len() as u64,
+        );
+        ledger.authoritative_notice_seq = anchor.notice_seq;
+        ledger.estimated_since_model = delta;
+        if let Err(error) = persist_meta(
+            persistence,
+            items,
+            ledger,
+            next_prompt_index,
+            meta_dirty,
+            history_epoch,
+            notices,
+        ) {
+            if failed.is_none() {
+                let rollback = persistence.rewrite(&previous_items).await;
+                match recover_committed_rewrite(persistence, rollback, failed).await {
+                    Ok(true) => {
+                        *items = previous_items;
+                        *ledger = previous_ledger;
+                        if failed.is_none() {
+                            *failed = None;
+                        }
+                    }
+                    Ok(false) => {
+                        *ledger = previous_ledger;
+                    }
+                    Err(_) => {
+                        *ledger = previous_ledger;
+                        if failed.is_none() {
+                            *failed = Some(error.to_string());
+                        }
+                    }
+                }
+            } else {
+                *ledger = previous_ledger;
+            }
+            return Err(ChatError::PersistenceFailed(error.to_string()));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_compact(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    meta_dirty: &mut bool,
+    rewind_pause: &Option<RewindPause>,
+    history_epoch: &mut u64,
+    notices: &NoticeBook,
+    next_prompt_index: u64,
+    extension_context: &str,
+    snapshot_value: CompactSnapshot,
+    candidate: Vec<ConversationItem>,
+    budget: CompactCommitBudget,
+) -> ChatResult<Vec<ConversationItem>> {
+    rewind_blocked(rewind_pause)?;
+    snapshot(failed, || ())?;
+    if snapshot_value.history_epoch != *history_epoch
+        || !live_matches_snapshot(&snapshot_value.items, items)
+    {
+        return Err(ChatError::ConcurrentMutation);
+    }
+    let merged = merge_compact_candidate(&snapshot_value.items, candidate, items);
+    if (budget.estimate)(&merged) > budget.context_window {
+        return Err(ChatError::SizeExceeded);
+    }
+    let rewrite = persistence.rewrite(&merged).await;
+    match recover_committed_rewrite(persistence, rewrite, failed).await {
+        Ok(true) => {
+            *items = merged.clone();
+            *history_epoch = history_epoch.saturating_add(1);
+            ledger.reseed_after_compaction(
+                estimate_items_tokens_with_extension_context(&merged, extension_context),
+                merged.len() as u64,
+            );
+            ledger.authoritative_notice_seq = max_notice_seq(&merged);
+            let _ = persist_meta(
+                persistence,
+                items,
+                ledger,
+                next_prompt_index,
+                meta_dirty,
+                *history_epoch,
+                notices,
+            );
+            Ok(merged)
+        }
+        Ok(false) => Ok(items.clone()),
+        Err(err) => Err(err),
     }
 }
 

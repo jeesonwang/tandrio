@@ -153,6 +153,13 @@ pub async fn run(
                 );
                 config = Some(discovered);
             }
+            SamplerCommand::Stop => {
+                for token in tokens.values() {
+                    token.cancel();
+                }
+                pending_requests.clear();
+                break;
+            }
         }
     }
 }

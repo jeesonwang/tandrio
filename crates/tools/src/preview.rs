@@ -39,6 +39,7 @@ pub async fn permission_preview(
         call_id: call_id.to_string(),
         summary,
         display,
+        source_agent_id: None,
     }
 }
 
@@ -57,6 +58,7 @@ pub async fn permission_preview_for(
             call_id: call_id.to_string(),
             summary: mcp_header_summary(&server, &tool, MCP_STATUS_RUNNING),
             display: Some(display),
+            source_agent_id: None,
         };
     }
     permission_preview(ctx, call_id, registered.tool.id(), args).await
@@ -173,6 +175,7 @@ async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
         call_id: String::new(),
         summary,
         display,
+        source_agent_id: None,
     })
 }
 

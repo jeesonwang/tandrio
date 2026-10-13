@@ -62,14 +62,19 @@ impl Drop for CurrentRequestGuard {
 
 async fn persist_sample_response(
     ctx: &TurnCtx,
+    anchor: chat::RequestAnchor,
     response: ConversationResponse,
 ) -> Result<(), ChatError> {
     chat::validate_jsonl_items(&response.items)?;
-    for item in response.items {
-        ctx.chat.push_item(item).await?;
-    }
-    ctx.chat.record_usage(response.usage).await?;
-    Ok(())
+    let extension = crate::skill_extension_context(&ctx.extensions.skills());
+    ctx.chat
+        .commit_sample(
+            anchor,
+            response.items,
+            response.usage.unwrap_or_default(),
+            &extension,
+        )
+        .await
 }
 
 enum HardCompactAction {
@@ -428,6 +433,7 @@ async fn load_user_skill(
         None,
     );
     Ok(PreparedTurnInput {
+        persisted_prompt_index: None,
         content: skill_user_content(&loaded, args),
         images: Vec::new(),
         skill_invocation: Some(display),
@@ -529,7 +535,13 @@ pub(crate) struct TurnExecution {
     extension_context: String,
 }
 
+pub(crate) struct TurnStart {
+    pub request: TurnRequest,
+    pub persisted_prompt_index: Option<u64>,
+}
+
 pub(crate) struct PreparedTurnInput {
+    persisted_prompt_index: Option<u64>,
     content: String,
     images: Vec<ImageRef>,
     skill_invocation: Option<SkillInvocationDisplay>,
@@ -540,8 +552,9 @@ async fn inject_at_safe_point(
     target: &TurnKey,
     cancel: &CancellationToken,
     identical_tool_calls: &mut IdenticalToolCallRun,
+    close_if_empty: bool,
 ) -> Result<bool, TurnOutcome> {
-    let injected = super::steer::inject_pending_steers(ctx, target, cancel).await?;
+    let injected = super::steer::inject_pending_steers(ctx, target, cancel, close_if_empty).await?;
     if injected {
         identical_tool_calls.reset();
     }
@@ -555,35 +568,45 @@ pub(crate) async fn process_conversation_turn(
     exec: TurnExecution,
     target: TurnKey,
 ) -> TurnOutcome {
-    let prompt_index = match ctx.chat.reserve_prompt_index().await {
-        Ok(index) => index,
-        Err(error) => return persistence_outcome(&ctx.events, error),
+    let prompt_index = match input.persisted_prompt_index {
+        Some(index) => index,
+        None => match ctx.chat.reserve_prompt_index().await {
+            Ok(index) => index,
+            Err(error) => return persistence_outcome(&ctx.events, error),
+        },
     };
     ctx.rewind.begin_prompt(prompt_index);
+    if ctx.rewind.agents_are_open() {
+        ctx.rewind.mark_taint(CheckpointTaint::Subagent {
+            reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
+        });
+    }
     ctx.compact.begin_prompt();
     let attached = attach_mentions(&ctx.cwd, &ctx.policy, &input.content);
-    if let Err(error) = ctx
-        .chat
-        .push_item(ConversationItem::User(UserItem {
-            content: input.content,
-            images: input.images,
-            prompt_index: Some(prompt_index),
-            skill_invocation: input.skill_invocation,
-            created_at: None,
-            interjection: false,
-        }))
-        .await
-    {
-        ctx.rewind
-            .mark_taint(CheckpointTaint::IncompleteCheckpoint {
-                reason: "indexed user persistence failed".into(),
-            });
-        if let Err(rewind_error) = ctx.rewind.finalize().await {
-            return TurnOutcome::Error {
-                message: rewind_error.to_string(),
-            };
+    if input.persisted_prompt_index.is_none() {
+        if let Err(error) = ctx
+            .chat
+            .push_item(ConversationItem::User(UserItem {
+                content: input.content,
+                images: input.images,
+                prompt_index: Some(prompt_index),
+                skill_invocation: input.skill_invocation,
+                created_at: None,
+                interjection: false,
+            }))
+            .await
+        {
+            ctx.rewind
+                .mark_taint(CheckpointTaint::IncompleteCheckpoint {
+                    reason: "indexed user persistence failed".into(),
+                });
+            if let Err(rewind_error) = ctx.rewind.finalize().await {
+                return TurnOutcome::Error {
+                    message: rewind_error.to_string(),
+                };
+            }
+            return persistence_outcome(&ctx.events, error);
         }
-        return persistence_outcome(&ctx.events, error);
     }
     emit_attach_skip_notices(&ctx.events, &attached.skips);
 
@@ -596,7 +619,7 @@ pub(crate) async fn process_conversation_turn(
     };
     let images_omitted_emitted = AtomicBool::new(false);
     loop {
-        match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
+        match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, false).await {
             Ok(_) => {}
             Err(outcome) => return outcome,
         }
@@ -629,6 +652,7 @@ pub(crate) async fn process_conversation_turn(
             Ok(chat_request) => chat_request,
             Err(error) => return persistence_outcome(&ctx.events, error),
         };
+        let sample_anchor = chat_request.anchor.clone();
         let mut req = chat_request.request;
         apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
         let (token_estimate, images_omitted) =
@@ -777,13 +801,15 @@ pub(crate) async fn process_conversation_turn(
         // while a response containing only Reasoning items is Completed.
         // Do not also check final_text.is_empty(), which would misclassify an empty Assistant.
         if response.items.is_empty() {
-            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
+            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
+                .await
+            {
                 Ok(true) => continue,
                 Ok(false) => return TurnOutcome::Empty,
                 Err(outcome) => return outcome,
             }
         }
-        if let Err(error) = persist_sample_response(&ctx, response).await {
+        if let Err(error) = persist_sample_response(&ctx, sample_anchor, response).await {
             return persistence_outcome(&ctx.events, error);
         }
         if tool_calls.is_empty() {
@@ -834,7 +860,9 @@ pub(crate) async fn process_conversation_turn(
                     HardCompactAction::FallThrough => {}
                 }
             }
-            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls).await {
+            match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
+                .await
+            {
                 Ok(true) => continue,
                 Ok(false) => return TurnOutcome::Completed { final_text },
                 Err(outcome) => return outcome,
@@ -863,6 +891,7 @@ pub(crate) async fn process_conversation_turn(
                             &target,
                             &cancel,
                             &mut identical_tool_calls,
+                            true,
                         )
                         .await
                         {
@@ -1055,12 +1084,16 @@ impl Drop for FinishGuard {
 pub(crate) fn spawn_turn_supervisor(
     prompt_id: String,
     key: TurnKey,
-    request: TurnRequest,
+    start_input: TurnStart,
     cancel: CancellationToken,
     finished_tx: mpsc::UnboundedSender<TurnFinished>,
     ctx: TurnCtx,
     start: oneshot::Receiver<()>,
 ) -> (JoinHandle<()>, AbortHandle) {
+    let TurnStart {
+        request,
+        persisted_prompt_index,
+    } = start_input;
     let rewind = ctx.rewind.clone();
     let worker_prompt_id = prompt_id.clone();
     let worker = tokio::spawn(async move {
@@ -1078,6 +1111,7 @@ pub(crate) fn spawn_turn_supervisor(
         }
         let input = match request {
             TurnRequest::Prompt { text, image_spans } => PreparedTurnInput {
+                persisted_prompt_index,
                 content: text,
                 images: super::commands::image_refs_in_span_order(&image_spans),
                 skill_invocation: None,

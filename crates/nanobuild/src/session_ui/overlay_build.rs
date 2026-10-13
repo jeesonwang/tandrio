@@ -7,7 +7,7 @@ use mcp::McpServerInfo;
 use protocol::{
     clamp_thinking_level, ApiBackend, AuthScheme, ConversationItem, SessionMetaItem, ThinkingLevel,
 };
-use shell::{clamp_retained_thinking, RewindReport, SessionHandle};
+use shell::{clamp_retained_thinking, ProviderOrigin, RewindReport, SessionHandle};
 use skills::{SkillDiagnostic, SkillInfo};
 use tokio::sync::oneshot;
 
@@ -21,6 +21,7 @@ use crate::extensions_ui::{
 };
 use crate::permission_ui::InteractivePermission;
 use crate::route_snapshots_from_catalog;
+use crate::subagent_resolve::provider_origins_from_catalog;
 use crate::tui::{
     fmt_tokens, permission_label, shorten_cwd, skill_slash_entries, slash_commands, SystemKind,
     ToastKind,
@@ -34,6 +35,9 @@ use crate::ui::{
 
 use super::runtime::{publish_model_footer, RouteMemory, StatusSnapshot};
 use super::session_ops::{reject_rewind_message, session_busy};
+
+#[cfg(test)]
+mod subagent_refresh_tests;
 
 pub(crate) fn rename_overlay_from(path: &Path, items: &[ConversationItem]) -> String {
     chat::session_picker_title(path)
@@ -441,6 +445,7 @@ pub(crate) fn ephemeral_info(view: &mut dyn SessionView, text: &str, kind: Toast
     }
 }
 
+#[cfg(test)]
 pub(crate) fn reload_model_catalog(
     path: Option<&Path>,
     current_model: &str,
@@ -448,34 +453,56 @@ pub(crate) fn reload_model_catalog(
     inputs: &ProcessEndpointInputs,
     view: &mut dyn SessionView,
 ) -> bool {
+    reload_model_catalog_with_origins(path, current_model, catalog, inputs, view).is_some()
+}
+
+fn reload_model_catalog_with_origins(
+    path: Option<&Path>,
+    current_model: &str,
+    catalog: &mut ProviderCatalog,
+    inputs: &ProcessEndpointInputs,
+    view: &mut dyn SessionView,
+) -> Option<BTreeMap<String, ProviderOrigin>> {
+    let cli = inputs.cli();
+    let env = inputs.env();
+    let current_only = || {
+        let catalog = current_only_catalog(current_model);
+        let origins = provider_origins_from_catalog(None, None, &catalog, &env, &cli);
+        (catalog, origins)
+    };
     let loaded = match path {
-        None => Ok(current_only_catalog(current_model)),
+        None => Ok(current_only()),
         Some(path) => match std::fs::read_to_string(path) {
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                Ok(current_only_catalog(current_model))
-            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(current_only()),
             Err(err) => Err(err.to_string()),
-            Ok(text) => {
-                let cli = inputs.cli();
-                let env = inputs.env();
-                load_process_catalog(Some(&text), &cli, &env).map_err(|err| err.to_string())
-            }
+            Ok(text) => load_process_catalog(Some(&text), &cli, &env)
+                .map(|catalog| {
+                    let origins = provider_origins_from_catalog(
+                        Some(&text),
+                        Some(path),
+                        &catalog,
+                        &env,
+                        &cli,
+                    );
+                    (catalog, origins)
+                })
+                .map_err(|err| err.to_string()),
         },
     };
     match loaded {
-        Ok(loaded) => {
+        Ok((loaded, origins)) => {
             for warning in &loaded.warnings {
                 model_notice(view, warning);
             }
             *catalog = loaded;
-            true
+            Some(origins)
         }
         Err(err) => {
             model_notice(view, &format!("config.toml: {err}"));
             if catalog.providers.is_empty() {
                 *catalog = current_only_catalog(current_model);
             }
-            false
+            None
         }
     }
 }
@@ -524,14 +551,25 @@ pub(crate) async fn handle_model_command(
     match id {
         None => {
             let inputs = memory.endpoint_inputs.clone();
-            let reloaded =
-                reload_model_catalog(config_path, &status.model_id, catalog, &inputs, view);
-            if reloaded {
+            let origins = reload_model_catalog_with_origins(
+                config_path,
+                &status.model_id,
+                catalog,
+                &inputs,
+                view,
+            );
+            if let Some(origins) = origins {
                 let mut routes = route_snapshots_from_catalog(catalog);
                 preserve_startup_windows(&mut routes, &memory.startup, &inputs);
                 let default_level = catalog.default_thinking_level;
-                handle.replace_routes(routes.clone(), default_level).await;
-                memory.set_routes(routes, default_level);
+                handle
+                    .replace_routes_with_provider_origins(
+                        routes.clone(),
+                        default_level,
+                        memory.route_catalog_origins(origins.clone(), None),
+                    )
+                    .await;
+                memory.set_catalog_with_provider_origins(routes, default_level, origins);
                 if !catalog_has_model(catalog, &status.route_name, &status.model_id) {
                     model_notice(view, "current model missing");
                 }

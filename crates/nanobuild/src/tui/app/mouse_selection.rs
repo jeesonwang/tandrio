@@ -2,6 +2,9 @@ use super::*;
 
 impl TuiView {
     pub(super) fn begin_text_selection(&mut self, column: u16, row: u16) {
+        if self.subagent_view.is_some() && self.permission.is_none() {
+            return;
+        }
         if self.permission.is_some()
             && !(self.permission.as_ref().is_some_and(|s| s.edit_preview)
                 && self
@@ -21,6 +24,7 @@ impl TuiView {
             || self.mcps_or_skills_open()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
+            || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()

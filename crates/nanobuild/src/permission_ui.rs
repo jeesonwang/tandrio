@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -164,6 +164,109 @@ impl InteractivePermission {
         }
         rx.await.unwrap_or(PermissionDecision::Cancelled)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum PermissionSlot {
+    Shown,
+    Queued,
+}
+
+#[derive(Debug, Default)]
+#[allow(dead_code)]
+pub struct PermissionQueue {
+    active: Option<PermissionAsk>,
+    queued: VecDeque<PermissionAsk>,
+}
+
+#[allow(dead_code)]
+impl PermissionQueue {
+    pub fn push(&mut self, ask: PermissionAsk) -> PermissionSlot {
+        if self.active.is_none() {
+            self.active = Some(ask);
+            PermissionSlot::Shown
+        } else {
+            self.queued.push_back(ask);
+            PermissionSlot::Queued
+        }
+    }
+
+    pub fn active(&self) -> Option<&PermissionAsk> {
+        self.active.as_ref()
+    }
+
+    /// Sends `decision` to the active ask and promotes the next one.
+    /// Returns whether a queued ask is now active.
+    pub fn resolve_active(&mut self, decision: PermissionDecision) -> bool {
+        let Some(ask) = self.active.take() else {
+            return false;
+        };
+        let _ = ask.reply.send(decision);
+        self.promote()
+    }
+
+    pub fn drop_agent(&mut self, agent_id: &str) {
+        let active_matches = match self.active.as_ref() {
+            Some(ask) => permission_agent_id(ask) == Some(agent_id),
+            None => false,
+        };
+        if active_matches {
+            if let Some(ask) = self.active.take() {
+                let _ = ask.reply.send(PermissionDecision::Cancelled);
+            }
+        }
+        let mut kept = VecDeque::new();
+        while let Some(ask) = self.queued.pop_front() {
+            if permission_agent_id(&ask) == Some(agent_id) {
+                let _ = ask.reply.send(PermissionDecision::Cancelled);
+            } else {
+                kept.push_back(ask);
+            }
+        }
+        self.queued = kept;
+        if self.active.is_none() {
+            let _ = self.promote();
+        }
+    }
+
+    pub fn drop_closed(&mut self) {
+        let active_closed = match self.active.as_ref() {
+            Some(ask) => ask.reply.is_closed(),
+            None => false,
+        };
+        if active_closed {
+            self.active = None;
+        }
+        let mut kept = VecDeque::new();
+        while let Some(ask) = self.queued.pop_front() {
+            if !ask.reply.is_closed() {
+                kept.push_back(ask);
+            }
+        }
+        self.queued = kept;
+        if self.active.is_none() {
+            let _ = self.promote();
+        }
+    }
+
+    fn promote(&mut self) -> bool {
+        while let Some(next) = self.queued.pop_front() {
+            if next.reply.is_closed() {
+                continue;
+            }
+            self.active = Some(next);
+            return true;
+        }
+        false
+    }
+}
+
+#[allow(dead_code)]
+fn permission_agent_id(ask: &PermissionAsk) -> Option<&str> {
+    ask.preview
+        .as_ref()
+        .and_then(|preview| preview.source_agent_id.as_deref())
 }
 
 #[cfg(test)]

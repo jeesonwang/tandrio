@@ -1,9 +1,10 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use agent::Agent;
-use protocol::{ImageSpan, InvocationOutcome};
+use mcp::McpServerConfig;
+use protocol::{AuthScheme, ImageSpan, InvocationOutcome};
 use skills::SkillCatalog;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -21,10 +22,18 @@ use super::route_bind::{
     thinking_for_snapshot, RouteBind, RouteMemoryState,
 };
 use super::steer::await_inject_pause;
-use super::turn::{spawn_turn_supervisor, TurnFinished};
+use super::turn::{spawn_turn_supervisor, TurnFinished, TurnStart};
 use super::{
-    ExtensionOperationKind, ExtensionServerStatus, QueuedKind, QueuedPromptView, RewindReport,
-    RunningTurn, SessionCommand, SessionEvent, SessionOperation, TurnCtx, TurnOutcome, TurnRequest,
+    ExtensionOperationKind, ExtensionServerStatus, LiveRouteConfig, QueuedKind, QueuedPromptView,
+    RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot,
+    RunningTurn, SessionCommand, SessionEvent, SessionHub, SessionOperation, SessionStopHook,
+    ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx, TurnOutcome,
+    TurnRequest,
+};
+use crate::subagents::{
+    definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef, CredentialRef,
+    PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
+    ProviderOrigin, SubagentOrigins,
 };
 
 const EXTENSION_BUSY: &str = "busy";
@@ -95,9 +104,22 @@ pub(crate) struct SessionActor {
     active_leases: HashMap<u64, TurnKey>,
     delete_reply: Option<oneshot::Sender<Result<(), String>>>,
     exit_after_transition: bool,
+    mcp_servers: BTreeMap<String, McpServerConfig>,
+    reload_seed: Option<PersistedChildConfig>,
+    origins: SubagentOrigins,
+    catalog_provider_origins: BTreeMap<String, ProviderOrigin>,
+    startup_provider_origin: Option<ProviderOrigin>,
+    live_config: Option<LiveRouteConfig>,
+    shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
+    accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    hub: SessionHub,
+    shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
+    shutdown_finished: bool,
 }
 
 impl SessionActor {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         agent: Agent,
         turn_ctx: TurnCtx,
@@ -105,7 +127,19 @@ impl SessionActor {
         cmd_tx: mpsc::UnboundedSender<SessionCommand>,
         finished_tx: mpsc::UnboundedSender<TurnFinished>,
         finished_rx: mpsc::UnboundedReceiver<TurnFinished>,
+        mcp_servers: BTreeMap<String, McpServerConfig>,
+        reload_seed: Option<PersistedChildConfig>,
+        origins: SubagentOrigins,
+        shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+        subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
+        accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+        hub: SessionHub,
     ) -> Self {
+        let catalog_provider_origins = origins.providers.clone();
+        let startup_provider_origin = turn_ctx
+            .startup_route
+            .as_ref()
+            .and_then(|route| origins.providers.get(&route.route_name).cloned());
         let mut actor = Self {
             agent,
             turn_ctx,
@@ -126,6 +160,18 @@ impl SessionActor {
             active_leases: HashMap::new(),
             delete_reply: None,
             exit_after_transition: false,
+            mcp_servers,
+            reload_seed,
+            origins,
+            catalog_provider_origins,
+            startup_provider_origin,
+            live_config: None,
+            shutdown_test_hold,
+            subagent_taint_hold,
+            accept_send_hold,
+            hub,
+            shutdown_replies: Vec::new(),
+            shutdown_finished: false,
         };
         actor.prime_initialize();
         actor
@@ -138,17 +184,35 @@ impl SessionActor {
             .filter(|run| run.admission_open)
             .map(|run| run.key.clone());
         let running_prompt_id = self.running.as_ref().map(|run| run.prompt_id.clone());
+        let queued: Vec<_> = self.queued.iter().map(queued_prompt_view).collect();
+        let parent_input_pending = queued.iter().any(|row| !row.leased);
+        let any_queued = !self.queued.is_empty();
+        self.hub.parent_input.set_pending(parent_input_pending);
+        self.hub.admission.set_queue(
+            running_prompt_id.clone(),
+            running_key.clone(),
+            parent_input_pending,
+            any_queued,
+        );
         let _ = self.turn_ctx.events.send(SessionEvent::PromptQueueState {
             running_prompt_id,
             running_key,
-            queued: self.queued.iter().map(queued_prompt_view).collect(),
+            queued,
         });
     }
 
     fn admit_steer_target(&self, expected: &TurnKey) -> bool {
         self.running
             .as_ref()
-            .is_some_and(|run| run.admission_open && run.key == *expected)
+            .is_some_and(|run| run.admission_open && !run.injection_closed && run.key == *expected)
+    }
+
+    fn close_injection(&mut self, target: &TurnKey) {
+        if let Some(run) = self.running.as_mut() {
+            if run.key == *target {
+                run.injection_closed = true;
+            }
+        }
     }
 
     fn close_admission(&mut self) {
@@ -265,8 +329,12 @@ impl SessionActor {
         target: TurnKey,
         respond_to: oneshot::Sender<Option<SteerLease>>,
         allow: bool,
+        close_if_empty: bool,
     ) {
         if !allow || !self.admit_steer_target(&target) {
+            if close_if_empty {
+                self.close_injection(&target);
+            }
             let _ = respond_to.send(None);
             return;
         }
@@ -287,6 +355,9 @@ impl SessionActor {
             }
         }
         if items.is_empty() {
+            if close_if_empty {
+                self.close_injection(&target);
+            }
             let _ = respond_to.send(Some(SteerLease {
                 lease_id,
                 target,
@@ -531,6 +602,11 @@ impl SessionActor {
                         respond_to,
                     );
                 }
+                SessionCommand::SubmitSubagentPrompt {
+                    accept, respond_to, ..
+                } => {
+                    Self::finish_cancelled_subagent_submit(accept, respond_to);
+                }
                 other => self.deferred.push_back(other),
             }
         }
@@ -574,6 +650,23 @@ impl SessionActor {
         request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) -> bool {
+        self.start_turn_input(
+            prompt_id,
+            TurnStart {
+                request,
+                persisted_prompt_index: None,
+            },
+            respond_to,
+        )
+    }
+
+    fn start_turn_input(
+        &mut self,
+        prompt_id: String,
+        start_input: TurnStart,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    ) -> bool {
+        let request = &start_input.request;
         if self.turn_ctx.sampling_blocked {
             let _ = respond_to.send(TurnOutcome::Error {
                 message: "model switch failed".into(),
@@ -581,13 +674,13 @@ impl SessionActor {
             self.fail_blocked_queue();
             return false;
         }
-        if !turn_request_spans_ok(&request) {
+        if !turn_request_spans_ok(request) {
             let _ = respond_to.send(TurnOutcome::Error {
                 message: "image attachment state invalid".into(),
             });
             return false;
         }
-        let (text, skill_name) = match &request {
+        let (text, skill_name) = match request {
             TurnRequest::Prompt { text, .. } => (text.clone(), None),
             TurnRequest::Skill {
                 name,
@@ -600,6 +693,16 @@ impl SessionActor {
             text,
             skill_name,
         });
+        self.hub.admission.note_prompt_started(&prompt_id);
+        if let Some(hook) = self
+            .hub
+            .prompt_started
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            hook(&prompt_id);
+        }
         let generation = self.next_turn_generation;
         self.next_turn_generation = self.next_turn_generation.saturating_add(1);
         let key = TurnKey {
@@ -611,7 +714,7 @@ impl SessionActor {
         let (supervisor_join, worker_abort) = spawn_turn_supervisor(
             prompt_id.clone(),
             key.clone(),
-            request,
+            start_input,
             cancel.clone(),
             self.finished_tx.clone(),
             self.turn_ctx.clone(),
@@ -626,6 +729,7 @@ impl SessionActor {
             worker_abort,
             cancel_acks: Vec::new(),
             admission_open: true,
+            injection_closed: false,
             pending: None,
             finished_outcome: None,
         });
@@ -673,12 +777,12 @@ impl SessionActor {
         request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
         inject_target: Option<TurnKey>,
-    ) {
+    ) -> bool {
         if !turn_request_spans_ok(&request) {
             let _ = respond_to.send(TurnOutcome::Error {
                 message: "image attachment state invalid".into(),
             });
-            return;
+            return false;
         }
         let preview = match &request {
             TurnRequest::Prompt { text, .. } => first_line_truncated(text, 80),
@@ -702,6 +806,7 @@ impl SessionActor {
             self.queued.push_back(prompt);
         }
         self.publish_queue_state();
+        true
     }
 
     fn take_queued(&mut self, prompt_id: &str) -> Option<QueuedPrompt> {
@@ -1060,30 +1165,22 @@ impl SessionActor {
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete
         ) || self.exit_after_transition
         {
-            self.fail_queue(TurnOutcome::Cancelled);
-            self.publish_queue_state();
-            self.cancel_skills_reload();
-            if let Some(op) = self.skills_reload.take() {
-                let _ = op.respond_to.send(Err("cancelled".into()));
-            }
-            self.shutdown_extension_op().await;
-            self.turn_ctx.bridge.kill_all_background().await;
-            if let Some(reply) = self.delete_reply.take() {
-                let result = self
-                    .turn_ctx
-                    .chat
-                    .delete()
-                    .await
-                    .map_err(|err| err.to_string());
-                let _ = reply.send(result);
-            }
-            self.publish_queue_state();
+            self.shutdown_session().await;
             return true;
         }
         self.flush_pending_skills_reload();
         match pending {
             PendingTurnTransition::QueueSendNow { .. } => self.start_next_queued(),
-            PendingTurnTransition::Cancel { .. } => {}
+            PendingTurnTransition::Cancel {
+                drop_queue: false, ..
+            } => {
+                if self.turn_ctx.resume_queue_after_cancel {
+                    self.maybe_start_next();
+                }
+            }
+            PendingTurnTransition::Cancel {
+                drop_queue: true, ..
+            } => {}
             PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => {
                 self.maybe_start_next();
             }
@@ -1116,15 +1213,6 @@ impl SessionActor {
             self.delete_reply = Some(reply);
         }
         self.shutdown_session().await;
-        if let Some(reply) = self.delete_reply.take() {
-            let result = self
-                .turn_ctx
-                .chat
-                .delete()
-                .await
-                .map_err(|err| err.to_string());
-            let _ = reply.send(result);
-        }
         true
     }
 
@@ -1146,7 +1234,7 @@ impl SessionActor {
         }
         let _ = run.supervisor_join.await;
         let outcome = TurnOutcome::Error {
-            message: "session shut down".into(),
+            message: super::SHUTDOWN_TURN_ERROR.into(),
         };
         self.turn_ctx.emit_usage().await;
         let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
@@ -1159,17 +1247,622 @@ impl SessionActor {
         self.ack_finished_cancel_episode(&mut run.cancel_acks);
     }
 
+    fn note_shutdown_reply(&mut self, respond_to: oneshot::Sender<Result<(), String>>) {
+        if self.shutdown_finished {
+            let _ = respond_to.send(Ok(()));
+            return;
+        }
+        self.shutdown_replies.push(respond_to);
+    }
+
+    fn answer_snapshot(&self, respond_to: oneshot::Sender<Result<ChildSessionConfig, String>>) {
+        let _ = respond_to.send(self.child_snapshot());
+    }
+
+    async fn answer_mark_subagent_taint(
+        &self,
+        reason: String,
+        rollback: bool,
+        preserve: Option<u64>,
+        mut respond_to: oneshot::Sender<Result<u64, String>>,
+    ) {
+        if !rollback {
+            let hold = self
+                .subagent_taint_hold
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(hold) = hold {
+                hold.started.notify_one();
+                tokio::select! {
+                    _ = hold.release.notified() => {}
+                    _ = respond_to.closed() => return,
+                }
+            }
+            // The manager dropped the receiver before this mark. Do not apply it.
+            if respond_to.is_closed() {
+                return;
+            }
+            let result = self.turn_ctx.rewind.mark_open_subagent(&reason);
+            let _ = respond_to.send(result);
+            return;
+        }
+        self.turn_ctx
+            .rewind
+            .clear_open_subagent_taint_unless(preserve);
+        let _ = respond_to.send(Ok(0));
+    }
+
+    fn notify_subagent_accept_for_test(&self) {
+        let hold = self
+            .subagent_taint_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hold) = hold {
+            hold.started.notify_one();
+        }
+    }
+
+    fn finish_cancelled_subagent_submit(
+        accept: oneshot::Sender<Result<String, String>>,
+        respond_to: oneshot::Sender<TurnOutcome>,
+    ) {
+        let _ = accept.send(Err("cancelled".into()));
+        let _ = respond_to.send(TurnOutcome::Cancelled);
+    }
+
+    async fn append_subagent_notice(
+        &self,
+        notice: protocol::SubagentNoticeDraft,
+        before_announce: Option<Box<dyn FnOnce() + Send + Sync>>,
+        respond_to: oneshot::Sender<Result<protocol::SubagentNoticeReceipt, String>>,
+    ) {
+        if self.hub.take_injected_notice_failure() {
+            let _ = respond_to.send(Err("injected notice failure".into()));
+            return;
+        }
+        let agent_id = notice.agent_id.clone();
+        match self.turn_ctx.chat.append_subagent_notice(notice).await {
+            Ok(receipt) => {
+                let hold = self
+                    .hub
+                    .notice_hold
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(hold) = hold {
+                    hold.persisted.notify_waiters();
+                    hold.release.notified().await;
+                }
+                // Persist, then aggregate status, then queue the notice, then wake.
+                // Status and the queue share one lock so a poller cannot see a
+                // terminal status before the notice is claimable.
+                let publish = before_announce;
+                self.hub
+                    .notices
+                    .announce_after(receipt.notice_seq, &agent_id, move || {
+                        if let Some(publish) = publish {
+                            publish();
+                        }
+                    });
+                let announced = self
+                    .hub
+                    .announce_hold
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(announced) = announced {
+                    announced.announced.notify_waiters();
+                    announced.release.notified().await;
+                }
+                let _ = respond_to.send(Ok(receipt));
+            }
+            Err(error) => {
+                let _ = respond_to.send(Err(error.to_string()));
+            }
+        }
+    }
+
+    async fn deliver_subagent_accept(
+        &self,
+        accept: oneshot::Sender<Result<String, String>>,
+        accepted_id: String,
+        hold: Option<SubagentAcceptSendHold>,
+    ) -> bool {
+        let sent = if let Some(hold) = hold {
+            let sent = accept.send(Ok(accepted_id)).is_ok();
+            hold.sent.notify_one();
+            if sent {
+                if let Some(after) = hold.after_sent {
+                    let release = after.release.notified();
+                    tokio::pin!(release);
+                    after.started.notify_one();
+                    release.await;
+                }
+            }
+            sent
+        } else {
+            accept.send(Ok(accepted_id)).is_ok()
+        };
+        if sent {
+            self.notify_subagent_accept_for_test();
+        }
+        sent
+    }
+
+    async fn admit_subagent_prompt(
+        &mut self,
+        prompt_id: String,
+        request: TurnRequest,
+        route: FollowUpRoute,
+        accept: oneshot::Sender<Result<String, String>>,
+        respond_to: oneshot::Sender<TurnOutcome>,
+        start_if_idle: bool,
+    ) {
+        if self.shutdown_finished || self.exit_after_transition {
+            let _ = accept.send(Err("session shut down".into()));
+            let _ = respond_to.send(TurnOutcome::Cancelled);
+            return;
+        }
+        if self.cancel_episode.is_some() {
+            Self::finish_cancelled_subagent_submit(accept, respond_to);
+            return;
+        }
+        if start_if_idle && self.turn_ctx.sampling_blocked && self.running.is_none() {
+            let _ = accept.send(Err("route is not sampleable".into()));
+            let _ = respond_to.send(TurnOutcome::Error {
+                message: "model switch failed".into(),
+            });
+            return;
+        }
+        if !turn_request_spans_ok(&request) {
+            let _ = accept.send(Err("image attachment state invalid".into()));
+            let _ = respond_to.send(TurnOutcome::Error {
+                message: "image attachment state invalid".into(),
+            });
+            return;
+        }
+        let inject_target = match route {
+            FollowUpRoute::Queue => None,
+            FollowUpRoute::SteerCurrent { expected_target } => self
+                .admit_steer_target(&expected_target)
+                .then_some(expected_target),
+        };
+        let accepted_id = if inject_target.is_some() {
+            self.running
+                .as_ref()
+                .map(|run| run.prompt_id.clone())
+                .unwrap_or_else(|| prompt_id.clone())
+        } else {
+            prompt_id.clone()
+        };
+        let hold = self
+            .accept_send_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hold) = &hold {
+            let release = hold.release.notified();
+            tokio::pin!(release);
+            hold.reached.notify_one();
+            release.await;
+        }
+        if accept.is_closed() {
+            if let Some(hold) = &hold {
+                hold.sent.notify_one();
+            }
+            Self::finish_cancelled_subagent_submit(accept, respond_to);
+            return;
+        }
+        // Only idle input can be appended without changing queue/steer ordering.
+        // New and reloaded children enter through this path before MCP preparation.
+        let registered = if self.running.is_none() && start_if_idle {
+            let registration = async {
+                let previous_items = self.turn_ctx.chat.items().await?;
+                let previous_ledger = self.turn_ctx.chat.usage_snapshot().await?;
+                let index = self.turn_ctx.chat.reserve_prompt_index().await?;
+                let TurnRequest::Prompt { text, image_spans } = &request else {
+                    unreachable!()
+                };
+                self.turn_ctx
+                    .chat
+                    .push_item(protocol::ConversationItem::User(protocol::UserItem {
+                        content: text.clone(),
+                        images: super::commands::image_refs_in_span_order(image_spans),
+                        prompt_index: Some(index),
+                        skill_invocation: None,
+                        created_at: None,
+                        interjection: false,
+                    }))
+                    .await?;
+                Ok::<_, chat::ChatError>((index, previous_items, previous_ledger))
+            }
+            .await;
+            match registration {
+                Ok(registered) => Some(registered),
+                Err(error) => {
+                    let message = error.to_string();
+                    let _ = accept.send(Err(message.clone()));
+                    let _ = respond_to.send(TurnOutcome::Error { message });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if !self
+            .deliver_subagent_accept(accept, accepted_id.clone(), hold)
+            .await
+        {
+            let outcome = if let Some((index, items, ledger)) = registered {
+                match self
+                    .turn_ctx
+                    .chat
+                    .discard_unaccepted_prompt(index, items, ledger)
+                    .await
+                {
+                    Ok(()) => TurnOutcome::Cancelled,
+                    Err(error) => TurnOutcome::Error {
+                        message: error.to_string(),
+                    },
+                }
+            } else {
+                TurnOutcome::Cancelled
+            };
+            let _ = respond_to.send(outcome);
+            return;
+        }
+        *self
+            .hub
+            .last_accepted
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(accepted_id);
+        if self.running.is_some() || !start_if_idle {
+            let _ = self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
+            return;
+        }
+        let persisted_prompt_index = registered.map(|(index, _, _)| index);
+        if self.start_turn_input(
+            prompt_id,
+            TurnStart {
+                request,
+                persisted_prompt_index,
+            },
+            respond_to,
+        ) {
+            self.publish_queue_state();
+        }
+    }
+
+    fn child_snapshot(&self) -> Result<ChildSessionConfig, String> {
+        if self.turn_ctx.sampling_blocked {
+            return Err("route is not sampleable".into());
+        }
+        let thinking = self.stored_thinking();
+        let route = self.effective_route();
+        let definition = self.agent.definition.clone();
+        let policy = self.turn_ctx.policy.clone();
+        let skills = self.turn_ctx.extensions.skills_config();
+        let discovery_roots = self.turn_ctx.extensions.discovery_roots();
+        let max_turns = 100;
+        let auto_compact_threshold_percent = self.turn_ctx.sampler.auto_compact_threshold_percent();
+        let mut reload_spec = match &self.reload_seed {
+            Some(seed) => seed.clone(),
+            None => self.ephemeral_reload_spec(&route),
+        };
+        reload_spec.version = 1;
+        reload_spec.cwd = self.turn_ctx.cwd.clone();
+        reload_spec.definition = PersistedAgentDefinition::from_definition(&definition);
+        reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
+        reload_spec.skills = skills.clone();
+        reload_spec.discovery_roots = discovery_roots.clone();
+        reload_spec.auto_compact_threshold_percent = auto_compact_threshold_percent;
+        reload_spec.max_turns = max_turns;
+        reload_spec.route = PersistedRouteSettings::from_route(&route, thinking);
+        Ok(ChildSessionConfig {
+            cwd: self.turn_ctx.cwd.clone(),
+            definition,
+            route,
+            thinking_level: thinking,
+            policy,
+            mcp_servers: self.mcp_servers.clone(),
+            skills,
+            discovery_roots,
+            auto_compact_threshold_percent,
+            max_turns,
+            reload_spec,
+        })
+    }
+
+    fn ephemeral_reload_spec(&self, route: &RouteSnapshot) -> PersistedChildConfig {
+        let revision = definition_fingerprint("");
+        let mut mcp = BTreeMap::new();
+        for name in self.mcp_servers.keys() {
+            mcp.insert(
+                name.clone(),
+                ConfigRef {
+                    source: ConfigSourceRef::Ephemeral,
+                    selector: name.clone(),
+                    revision: revision.clone(),
+                },
+            );
+        }
+        let credential_refs = if route.endpoint.auth_scheme == AuthScheme::None {
+            Vec::new()
+        } else {
+            vec![CredentialRef::Unavailable]
+        };
+        let mut spec = PersistedChildConfig {
+            version: 1,
+            cwd: self.turn_ctx.cwd.clone(),
+            definition: PersistedAgentDefinition::from_definition(&self.agent.definition),
+            policy: PersistedSessionPolicy::from_policy(&self.turn_ctx.policy),
+            skills: self.turn_ctx.extensions.skills_config(),
+            discovery_roots: self.turn_ctx.extensions.discovery_roots(),
+            auto_compact_threshold_percent: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+            max_turns: self.turn_ctx.max_turns.unwrap_or(100),
+            route: PersistedRouteSettings::from_route(route, self.stored_thinking()),
+            provider: ConfigRef {
+                source: ConfigSourceRef::Ephemeral,
+                selector: route.model_id.clone(),
+                revision,
+            },
+            mcp,
+            credential_refs,
+        };
+        self.overlay_origins(&mut spec, route);
+        spec
+    }
+
+    fn overlay_origins(&self, spec: &mut PersistedChildConfig, route: &RouteSnapshot) {
+        if let Some(origin) = self.origins.providers.get(&route.route_name) {
+            spec.provider = origin.config_ref.clone();
+            spec.credential_refs = origin.credential_refs.clone();
+        }
+        for (name, mcp_ref) in &self.origins.mcp {
+            if self.mcp_servers.contains_key(name) {
+                spec.mcp.insert(name.clone(), mcp_ref.clone());
+            }
+        }
+    }
+
+    fn effective_route(&self) -> RouteSnapshot {
+        let endpoint = in_effect_endpoint(&self.turn_ctx.sampler, self.turn_ctx.accepts_images);
+        RouteSnapshot {
+            route_name: self.turn_ctx.route_name.clone(),
+            model_id: endpoint.model.clone(),
+            endpoint,
+            reasoning: self.turn_ctx.reasoning,
+            startup_thinking: self.stored_thinking(),
+            thinking_map: self.turn_ctx.thinking_map.clone(),
+        }
+    }
+
+    fn publish_live_config(&self) {
+        if self.turn_ctx.sampling_blocked {
+            return;
+        }
+        if let Some(slot) = &self.live_config {
+            *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(RouteConfigSnapshot {
+                    route: self.effective_route(),
+                    origins: self.origins.clone(),
+                });
+        }
+    }
+
+    fn bind_provider_origin(&mut self, origin: Option<ProviderOrigin>) {
+        let route_name = self.turn_ctx.route_name.clone();
+        match origin {
+            Some(origin) => {
+                self.origins.providers.insert(route_name, origin);
+            }
+            None => {
+                self.origins.providers.remove(&route_name);
+            }
+        }
+        self.publish_live_config();
+    }
+
+    fn bind_catalog_provider_origin(&mut self) {
+        self.bind_provider_origin(
+            self.catalog_provider_origins
+                .get(&self.turn_ctx.route_name)
+                .cloned(),
+        );
+    }
+
+    fn replace_route_catalog(
+        &mut self,
+        routes: Vec<RouteSnapshot>,
+        default_thinking_level: protocol::ThinkingLevel,
+        origins: Option<RouteCatalogOrigins>,
+    ) {
+        self.turn_ctx.routes = routes;
+        self.turn_ctx.default_thinking_level = default_thinking_level;
+        if let Some(origins) = origins {
+            self.catalog_provider_origins = origins.providers;
+            self.startup_provider_origin = origins.startup;
+            self.live_config = Some(origins.live);
+            match origins.bind_active {
+                Some(RouteOriginBinding::Catalog) => self.bind_catalog_provider_origin(),
+                Some(RouteOriginBinding::Startup) => {
+                    self.bind_provider_origin(self.startup_provider_origin.clone())
+                }
+                None => {}
+            }
+        }
+        // Opening a refreshed picker does not apply its endpoint. Keep the
+        // published active source paired with the sampler until a successful bind.
+        self.publish_live_config();
+    }
+
+    fn discard_unprocessed(&mut self) {
+        while let Ok(cmd) = self.mailbox.try_recv() {
+            self.nack_unprocessed(cmd);
+        }
+        while let Some(cmd) = self.deferred.pop_front() {
+            self.nack_unprocessed(cmd);
+        }
+    }
+
+    fn nack_unprocessed(&mut self, cmd: SessionCommand) {
+        match cmd {
+            SessionCommand::SubmitSubagentPrompt {
+                accept, respond_to, ..
+            } => {
+                let _ = accept.send(Err("session shut down".into()));
+                let _ = respond_to.send(TurnOutcome::Cancelled);
+            }
+            SessionCommand::Prompt { respond_to, .. }
+            | SessionCommand::SkillPrompt { respond_to, .. } => {
+                let _ = respond_to.send(TurnOutcome::Cancelled);
+            }
+            SessionCommand::SnapshotForSubagent { respond_to } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::ConfirmShutdown { respond_to } => {
+                self.shutdown_replies.push(respond_to);
+            }
+            SessionCommand::GetItems { respond_to } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::Delete { respond_to } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::Compact { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::Rewind { respond_to, .. } => {
+                let _ = respond_to.send(RewindReport::error("session shut down"));
+            }
+            SessionCommand::SetRoute { respond_to, .. }
+            | SessionCommand::SetModel { respond_to, .. }
+            | SessionCommand::SetEffort { respond_to, .. }
+            | SessionCommand::SetSkillEnabled { respond_to, .. }
+            | SessionCommand::Reconnect { respond_to, .. }
+            | SessionCommand::Reload { respond_to, .. }
+            | SessionCommand::SkillsReload { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::ReplaceRoutes { respond_to, .. } => {
+                let _ = respond_to.send(());
+            }
+            SessionCommand::ReadAutoCompactThreshold { respond_to } => {
+                let _ = respond_to.send(self.turn_ctx.sampler.auto_compact_threshold_percent());
+            }
+            SessionCommand::QueueTake { respond_to, .. } => {
+                let _ = respond_to.send(None);
+            }
+            SessionCommand::Cancel { respond_to, .. } => {
+                let _ = respond_to.send(Vec::new());
+            }
+            SessionCommand::LeasePendingSteers { respond_to, .. } => {
+                let _ = respond_to.send(None);
+            }
+            SessionCommand::AppendSubagentNotice { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            _ => {}
+        }
+    }
+
     async fn shutdown_session(&mut self) {
+        if self.shutdown_finished {
+            return;
+        }
+        self.shutdown_finished = true;
+        let hold = self
+            .shutdown_test_hold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut failure = None;
+        if let Some(hold) = hold {
+            hold.started.notify_one();
+            hold.release.notified().await;
+            failure = hold.fail_with;
+        }
         self.fail_queue(TurnOutcome::Cancelled);
         self.publish_queue_state();
         self.cancel_skills_reload();
         if let Some(op) = self.skills_reload.take() {
             let _ = op.respond_to.send(Err("cancelled".into()));
         }
-        self.shutdown_extension_op().await;
+        if let Err(error) = self.shutdown_extension_op().await {
+            if failure.is_none() {
+                failure = Some(error);
+            }
+        }
         self.shutdown_running().await;
         self.publish_queue_state();
         self.turn_ctx.bridge.kill_all_background().await;
+        self.discard_unprocessed();
+        if let Some(reply) = self.delete_reply.take() {
+            let hook = self
+                .hub
+                .before_delete
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let result = if let Some(hook) = hook {
+                match self.drive_delete_hook(hook).await {
+                    Ok(()) => self
+                        .turn_ctx
+                        .chat
+                        .delete()
+                        .await
+                        .map_err(|err| err.to_string()),
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.turn_ctx
+                    .chat
+                    .delete()
+                    .await
+                    .map_err(|err| err.to_string())
+            };
+            let _ = reply.send(result);
+        }
+        let result = match failure {
+            Some(message) => Err(message),
+            None => Ok(()),
+        };
+        for reply in self.shutdown_replies.drain(..) {
+            let _ = reply.send(result.clone());
+        }
+    }
+
+    /// Child shutdown publishes its terminal notice back to this actor.
+    /// Waiting for that shutdown without reading the mailbox deadlocks delete.
+    async fn drive_delete_hook(&mut self, hook: SessionStopHook) -> Result<(), String> {
+        let work = hook();
+        tokio::pin!(work);
+        let mut mailbox_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut work => return result,
+                cmd = self.mailbox.recv(), if mailbox_open => {
+                    match cmd {
+                        Some(SessionCommand::AppendSubagentNotice {
+                            notice,
+                            before_announce,
+                            respond_to,
+                        }) => {
+                            self.append_subagent_notice(notice, before_announce, respond_to)
+                                .await;
+                        }
+                        Some(other) => self.nack_unprocessed(other),
+                        None => mailbox_open = false,
+                    }
+                }
+            }
+        }
     }
 
     fn bump_epoch(&mut self) {
@@ -1278,14 +1971,13 @@ impl SessionActor {
         op.cancel.cancel();
     }
 
-    async fn shutdown_extension_op(&mut self) {
+    async fn shutdown_extension_op(&mut self) -> Result<(), String> {
         self.bump_epoch();
         let Some(op) = self.extension_op.take() else {
-            self.turn_ctx.extensions.shutdown_runtime().await;
-            return;
+            return self.turn_ctx.extensions.shutdown_runtime().await;
         };
         op.cancel.cancel();
-        self.turn_ctx.extensions.shutdown_runtime().await;
+        let result = self.turn_ctx.extensions.shutdown_runtime().await;
         op.join.abort();
         let _ = op.join.await;
         if let Some(tx) = op.respond_to {
@@ -1302,6 +1994,7 @@ impl SessionActor {
                 in_flight: false,
                 error: Some("cancelled".into()),
             });
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1411,6 +2104,7 @@ impl SessionActor {
             && self.turn_ctx.provider_scope.model == model_id;
         if same && !self.turn_ctx.sampling_blocked {
             if self.turn_ctx.sampler.current_endpoint() == snapshot.endpoint {
+                self.bind_catalog_provider_origin();
                 let _ = respond_to.send(Ok(()));
                 return;
             }
@@ -1448,6 +2142,7 @@ impl SessionActor {
             self.turn_ctx.reasoning = snapshot.reasoning;
             self.turn_ctx.accepts_images = snapshot.endpoint.accepts_images;
             self.turn_ctx.provider_scope = scope;
+            self.bind_catalog_provider_origin();
             self.turn_ctx.compact.clear_sticky();
             self.note_runtime_windows();
             let _ = respond_to.send(Ok(()));
@@ -1504,6 +2199,7 @@ impl SessionActor {
         self.turn_ctx.route_name = snapshot.route_name;
         self.turn_ctx.provider_scope = scope;
         self.turn_ctx.sampling_blocked = false;
+        self.bind_catalog_provider_origin();
         self.turn_ctx.compact.clear_sticky();
         self.note_runtime_windows();
         let _ = respond_to.send(Ok(()));
@@ -1532,6 +2228,7 @@ impl SessionActor {
             }
         };
         if changed {
+            self.publish_live_config();
             let _ = self.turn_ctx.events.send(SessionEvent::ModelWindows {
                 context_window,
                 max_completion_tokens,
@@ -1725,7 +2422,7 @@ impl SessionActor {
         )
     }
 
-    fn apply_route_bind(&mut self, bind: RouteBind) {
+    fn apply_route_bind(&mut self, bind: RouteBind, origin: Option<ProviderOrigin>) {
         self.turn_ctx.route_name = bind.state.route_name;
         self.turn_ctx.provider_scope = bind.state.provider_scope;
         self.turn_ctx.accepts_images = bind.state.accepts_images;
@@ -1734,6 +2431,7 @@ impl SessionActor {
         self.store_thinking(bind.state.thinking);
         self.turn_ctx.sampling_blocked = bind.sampling_blocked;
         if !bind.sampling_blocked {
+            self.bind_provider_origin(origin);
             self.publish_bound_live();
         }
         for text in bind.notices {
@@ -1762,18 +2460,33 @@ impl SessionActor {
             in_effect_endpoint(&self.turn_ctx.sampler, state.accepts_images),
             &self.turn_ctx.sampler.model(),
         );
+        self.publish_live_config();
     }
 
     async fn poll_rewind(&mut self, target: Option<u64>) -> (bool, RewindReport) {
         let ctx = self.turn_ctx.clone();
         let current = self.current_route_memory();
+        let provider_origins = self.catalog_provider_origins.clone();
+        let startup_origin = self.startup_provider_origin.clone();
         let work = async move {
             await_rewind_test_hold(&ctx).await;
             let report = run_rewind(&ctx, target).await;
+            let mut origin = None;
             let bind = if report.message == "rewound" {
                 let recorded = match ctx.chat.items().await {
                     Ok(items) => last_route(&items),
                     Err(_) => None,
+                };
+                origin = match recorded.as_ref() {
+                    Some(recorded)
+                        if ctx.routes.iter().any(|route| {
+                            route.route_name == recorded.provider
+                                && route.model_id == recorded.model
+                        }) =>
+                    {
+                        provider_origins.get(&recorded.provider).cloned()
+                    }
+                    _ => startup_origin,
                 };
                 Some(bind_recorded_route(
                     &ctx.sampler,
@@ -1786,7 +2499,7 @@ impl SessionActor {
             } else {
                 None
             };
-            (report, bind)
+            (report, bind, origin)
         };
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();
@@ -1794,8 +2507,9 @@ impl SessionActor {
         let mut shutting_down = false;
         let mut delete_reply = None;
         let mut pending_efforts = Vec::new();
+        let mut buffered_notices = Vec::new();
 
-        let (report, bind) = loop {
+        let (report, bind, origin) = loop {
             tokio::select! {
                 finished = &mut work => break finished,
                 cmd = self.mailbox.recv(), if !shutting_down => match cmd {
@@ -1803,6 +2517,49 @@ impl SessionActor {
                         shutting_down = true;
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
+                    }
+                    Some(SessionCommand::ConfirmShutdown { respond_to }) => {
+                        shutting_down = true;
+                        self.note_shutdown_reply(respond_to);
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                    }
+                    Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
+                        self.answer_snapshot(respond_to);
+                    }
+                    Some(SessionCommand::MarkSubagentTaint {
+                        reason,
+                        rollback,
+                        preserve,
+                        respond_to,
+                    }) => {
+                        self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
+                            .await;
+                    }
+                    Some(SessionCommand::AppendSubagentNotice {
+                        notice,
+                        before_announce,
+                        respond_to,
+                    }) => {
+                        buffered_notices.push((notice, before_announce, respond_to));
+                    }
+                    Some(SessionCommand::SubmitSubagentPrompt {
+                        prompt_id,
+                        text,
+                        image_spans,
+                        route,
+                        accept,
+                        respond_to,
+                    }) => {
+                        self.admit_subagent_prompt(
+                            prompt_id,
+                            TurnRequest::Prompt { text, image_spans },
+                            route,
+                            accept,
+                            respond_to,
+                            false,
+                        )
+                        .await;
                     }
                     Some(SessionCommand::Cancel {
                         drop_queue,
@@ -1850,8 +2607,12 @@ impl SessionActor {
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
                     }
-                    Some(SessionCommand::LeasePendingSteers { target, respond_to }) => {
-                        self.lease_pending_steers(target, respond_to, false);
+                    Some(SessionCommand::LeasePendingSteers {
+                        target,
+                        close_if_empty,
+                        respond_to,
+                    }) => {
+                        self.lease_pending_steers(target, respond_to, false, close_if_empty);
                     }
                     Some(SessionCommand::ResolveSteerLease {
                         lease_id,
@@ -1922,10 +2683,10 @@ impl SessionActor {
                     Some(SessionCommand::ReplaceRoutes {
                         routes,
                         default_thinking_level,
+                        origins,
                         respond_to,
                     }) => {
-                        self.turn_ctx.routes = routes;
-                        self.turn_ctx.default_thinking_level = default_thinking_level;
+                        self.replace_route_catalog(routes, default_thinking_level, origins);
                         let _ = respond_to.send(());
                     }
                     Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
@@ -1961,10 +2722,14 @@ impl SessionActor {
             }
         };
         if let Some(bind) = bind {
-            self.apply_route_bind(bind);
+            self.apply_route_bind(bind, origin);
         }
         for (level, respond_to) in pending_efforts {
             self.apply_set_effort(level, respond_to).await;
+        }
+        for (notice, before_announce, respond_to) in buffered_notices {
+            self.append_subagent_notice(notice, before_announce, respond_to)
+                .await;
         }
 
         let batch = quiet_cancel_batch.unwrap_or_default();
@@ -1972,17 +2737,10 @@ impl SessionActor {
             let _ = ack.send(batch.clone());
         }
         if shutting_down {
-            self.shutdown_extension_op().await;
-            self.turn_ctx.bridge.kill_all_background().await;
             if let Some(reply) = delete_reply {
-                let result = self
-                    .turn_ctx
-                    .chat
-                    .delete()
-                    .await
-                    .map_err(|err| err.to_string());
-                let _ = reply.send(result);
+                self.delete_reply = Some(reply);
             }
+            self.shutdown_session().await;
             return (true, report);
         }
         self.maybe_start_next();
@@ -2022,6 +2780,51 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
+                    }
+                    Some(SessionCommand::ConfirmShutdown { respond_to }) => {
+                        shutting_down = true;
+                        self.note_shutdown_reply(respond_to);
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                        cancel.cancel();
+                    }
+                    Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
+                        self.answer_snapshot(respond_to);
+                    }
+                    Some(SessionCommand::MarkSubagentTaint {
+                        reason,
+                        rollback,
+                        preserve,
+                        respond_to,
+                    }) => {
+                        self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
+                            .await;
+                    }
+                    Some(SessionCommand::AppendSubagentNotice {
+                        notice,
+                        before_announce,
+                        respond_to,
+                    }) => {
+                        self.append_subagent_notice(notice, before_announce, respond_to)
+                            .await;
+                    }
+                    Some(SessionCommand::SubmitSubagentPrompt {
+                        prompt_id,
+                        text,
+                        image_spans,
+                        route,
+                        accept,
+                        respond_to,
+                    }) => {
+                        self.admit_subagent_prompt(
+                            prompt_id,
+                            TurnRequest::Prompt { text, image_spans },
+                            route,
+                            accept,
+                            respond_to,
+                            false,
+                        )
+                        .await;
                     }
                     Some(SessionCommand::Cancel {
                         drop_queue,
@@ -2070,8 +2873,12 @@ impl SessionActor {
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
                     }
-                    Some(SessionCommand::LeasePendingSteers { target, respond_to }) => {
-                        self.lease_pending_steers(target, respond_to, false);
+                    Some(SessionCommand::LeasePendingSteers {
+                        target,
+                        close_if_empty,
+                        respond_to,
+                    }) => {
+                        self.lease_pending_steers(target, respond_to, false, close_if_empty);
                     }
                     Some(SessionCommand::ResolveSteerLease {
                         lease_id,
@@ -2143,10 +2950,10 @@ impl SessionActor {
                     Some(SessionCommand::ReplaceRoutes {
                         routes,
                         default_thinking_level,
+                        origins,
                         respond_to,
                     }) => {
-                        self.turn_ctx.routes = routes;
-                        self.turn_ctx.default_thinking_level = default_thinking_level;
+                        self.replace_route_catalog(routes, default_thinking_level, origins);
                         let _ = respond_to.send(());
                     }
                     Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
@@ -2211,17 +3018,10 @@ impl SessionActor {
         }
 
         if shutting_down {
-            self.shutdown_extension_op().await;
-            self.turn_ctx.bridge.kill_all_background().await;
             if let Some(reply) = delete_reply {
-                let result = self
-                    .turn_ctx
-                    .chat
-                    .delete()
-                    .await
-                    .map_err(|err| err.to_string());
-                let _ = reply.send(result);
+                self.delete_reply = Some(reply);
             }
+            self.shutdown_session().await;
             return true;
         }
         self.maybe_start_next();
@@ -2407,8 +3207,12 @@ impl SessionActor {
                 }) => {
                     self.queue_steer(prompt_id, expected_target);
                 }
-                Some(SessionCommand::LeasePendingSteers { target, respond_to }) => {
-                    self.lease_pending_steers(target, respond_to, true);
+                Some(SessionCommand::LeasePendingSteers {
+                    target,
+                    close_if_empty,
+                    respond_to,
+                }) => {
+                    self.lease_pending_steers(target, respond_to, true, close_if_empty);
                 }
                 Some(SessionCommand::ResolveSteerLease {
                     lease_id,
@@ -2484,10 +3288,10 @@ impl SessionActor {
                 Some(SessionCommand::ReplaceRoutes {
                     routes,
                     default_thinking_level,
+                    origins,
                     respond_to,
                 }) => {
-                    self.turn_ctx.routes = routes;
-                    self.turn_ctx.default_thinking_level = default_thinking_level;
+                    self.replace_route_catalog(routes, default_thinking_level, origins);
                     let _ = respond_to.send(());
                 }
                 Some(SessionCommand::SetAutoCompactThreshold { percent }) => {
@@ -2523,6 +3327,50 @@ impl SessionActor {
                         status,
                         next_generation,
                     );
+                }
+                Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
+                    self.answer_snapshot(respond_to);
+                }
+                Some(SessionCommand::MarkSubagentTaint {
+                    reason,
+                    rollback,
+                    preserve,
+                    respond_to,
+                }) => {
+                    self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
+                        .await;
+                }
+                Some(SessionCommand::AppendSubagentNotice {
+                    notice,
+                    before_announce,
+                    respond_to,
+                }) => {
+                    self.append_subagent_notice(notice, before_announce, respond_to)
+                        .await;
+                }
+                Some(SessionCommand::SubmitSubagentPrompt {
+                    prompt_id,
+                    text,
+                    image_spans,
+                    route,
+                    accept,
+                    respond_to,
+                }) => {
+                    self.admit_subagent_prompt(
+                        prompt_id,
+                        TurnRequest::Prompt { text, image_spans },
+                        route,
+                        accept,
+                        respond_to,
+                        true,
+                    )
+                    .await;
+                }
+                Some(SessionCommand::ConfirmShutdown { respond_to }) => {
+                    self.note_shutdown_reply(respond_to);
+                    if self.begin_shutdown_or_delete(None).await {
+                        stop = true;
+                    }
                 }
                 Some(SessionCommand::Shutdown) => {
                     if self.begin_shutdown_or_delete(None).await {

@@ -17,10 +17,10 @@ use super::overlay_build::{
 use super::restore::RestoreCapture;
 use super::runtime::{AfterCancel, SessionRuntime};
 use super::session_ops::{
-    cancellable_busy, ctrl_c_work_outstanding, delete_pending, dismiss_delete_overlay,
-    handle_ctrl_c, handle_exit, reject_rewind_message, remember_exit_after_cancel, request_cancel,
-    request_session_replace, session_busy, session_is_empty, start_delete, start_rewind,
-    SessionReplacePhase, SessionReplaceRequest,
+    cancellable_busy, confirm_delete, ctrl_c_work_outstanding, delete_pending,
+    dismiss_delete_overlay, handle_ctrl_c, handle_exit, reject_rewind_message,
+    remember_exit_after_cancel, request_cancel, request_session_replace, session_busy,
+    session_is_empty, start_rewind, SessionReplacePhase, SessionReplaceRequest,
 };
 use super::UiOperation;
 
@@ -118,7 +118,7 @@ impl SessionRuntime {
                         view.set_cancelling();
                     }
                 } else {
-                    start_delete(&self.handle, &mut self.delete_rx);
+                    confirm_delete(&self.handle, &mut self.delete_rx, view).await;
                 }
                 None
             }
@@ -419,6 +419,7 @@ impl SessionRuntime {
                     if let Some(code) = handle_ctrl_c(
                         &self.handle,
                         &mut self.active_ask,
+                        &mut self.queued_asks,
                         &mut self.cancel_wait,
                         true,
                         true,
@@ -448,6 +449,7 @@ impl SessionRuntime {
                     if let Some(code) = handle_ctrl_c(
                         &self.handle,
                         &mut self.active_ask,
+                        &mut self.queued_asks,
                         &mut self.cancel_wait,
                         outstanding,
                         true,

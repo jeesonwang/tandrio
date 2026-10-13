@@ -100,6 +100,7 @@ pub fn scripted_handle_with_limits(
             accepts_images: true,
         })),
         windows_tx: windows_tx.clone(),
+        external: crate::handle::SamplerExternal::one(),
     };
     tokio::spawn(scripted_actor(
         cmd_rx,
@@ -192,6 +193,12 @@ async fn scripted_actor(
                     update.max_completion_tokens,
                 );
                 let _ = ack.send(Ok(()));
+            }
+            SamplerCommand::Stop => {
+                for token in tokens.values() {
+                    token.cancel();
+                }
+                break;
             }
         }
     }

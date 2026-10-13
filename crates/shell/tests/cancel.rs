@@ -1,13 +1,10 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use tokio::io::AsyncWrite;
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 
@@ -27,37 +24,6 @@ fn test_wiring() -> SessionWiring {
         "test",
         "grok-4",
     ))
-}
-
-/// Each JSONL item does one `write_all` + one `flush`; count both toward `remaining_ok`.
-struct FailAfterNWriter {
-    remaining_ok: usize,
-}
-
-impl AsyncWrite for FailAfterNWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        if self.remaining_ok == 0 {
-            return Poll::Ready(Err(std::io::Error::other("injected write failure")));
-        }
-        self.remaining_ok -= 1;
-        Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        if self.remaining_ok == 0 {
-            return Poll::Ready(Err(std::io::Error::other("injected flush failure")));
-        }
-        self.remaining_ok -= 1;
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
 }
 
 struct ScriptedPermission {
@@ -463,15 +429,11 @@ async fn remaining_calls_get_cancelled_results() {
 
 #[tokio::test]
 async fn cancel_persist_failure_is_error_not_cancelled() {
-    // system + user + assistant = 3 items × (write + flush); next push (cancelled ToolResult) fails
     let dir = tempfile::tempdir().unwrap();
-    let chat = ChatStateHandle::spawn_with_writer(
-        dir.path().join("unused-cancel-persist.jsonl"),
-        FailAfterNWriter { remaining_ok: 6 },
-        "sys".into(),
-    )
-    .await
-    .unwrap();
+    let path = dir.path().join("cancel-persist.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
     let perm = ScriptedPermission::pending();
     let (sampler, _probe) = scripted_handle(vec![completed_with_calls(
         "",
@@ -504,6 +466,8 @@ async fn cancel_persist_failure_is_error_not_cancelled() {
     .await
     .expect("permission request not seen");
 
+    // The assistant call is committed; fail the cancelled tool result append.
+    chat::persist_fault::fail_short_append_for(path);
     let (ctx, crx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Cancel {
         drop_queue: true,

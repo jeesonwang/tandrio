@@ -86,6 +86,8 @@ async fn turn_ctx(cwd: PathBuf, bridge: Arc<ToolBridge>) -> (TurnCtx, ChatStateH
         startup_route: None,
         live_route: None,
         rewind_test_hold: TurnCtx::idle_rewind_hold(),
+        steer_note: shell::INTERJECTION_NOTE,
+        resume_queue_after_cancel: false,
     };
     (ctx, chat)
 }

@@ -58,6 +58,15 @@ pub trait SessionView: Send {
         let _ = percent;
     }
     fn replace_items(&mut self, items: &[ConversationItem]);
+    fn set_subagents(&mut self, snapshots: &[tools::SubagentSnapshot]) {
+        let _ = snapshots;
+    }
+    fn bind_subagent_reader(&mut self, reader: Option<std::sync::Arc<dyn tools::SubagentControl>>) {
+        let _ = reader;
+    }
+    fn sync_subagent_notices(&mut self, items: &[ConversationItem]) {
+        let _ = items;
+    }
     fn clear_todos(&mut self) {}
     fn reset_usage(&mut self);
     fn frame_interval(&self) -> Duration {

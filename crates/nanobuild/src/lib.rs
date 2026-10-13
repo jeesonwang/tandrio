@@ -11,6 +11,7 @@ mod session_ui;
 #[cfg(test)]
 mod session_ui_tests;
 mod settings_menu;
+mod subagent_resolve;
 mod tui;
 mod ui;
 
@@ -50,6 +51,7 @@ pub use session_ui::{
     Submission,
 };
 pub use skills::SkillsConfig;
+pub use subagent_resolve::{load_config_from_path, load_startup_config};
 
 pub fn session_wiring_from_app_config(
     cfg: &AppConfig,
@@ -66,7 +68,9 @@ pub fn session_wiring_from_app_config(
         .with_route_catalog(routes, cfg.catalog.default_thinking_level)
         .with_route_slots(startup.clone(), live)
         .with_active_route(startup)
-        .with_persisted_routes(true))
+        .with_persisted_routes(true)
+        .with_child_config_resolver(cfg.child_config_resolver())
+        .with_subagent_origins(cfg.subagent_origins().clone()))
 }
 
 fn route_snapshots(cfg: &AppConfig) -> (RouteSnapshot, Vec<RouteSnapshot>) {
@@ -264,15 +268,10 @@ fn print_mcp_diagnostics(diagnostics: &[ConfigDiagnostic]) {
 
 /// Load config, resolve resume once, then branch on `-p` vs session UI.
 pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
-    let (file, config_dir) = match home.as_ref() {
-        Some(dir) => {
-            let path = config_path(dir);
-            let parent = path.parent().map(PathBuf::from);
-            (std::fs::read_to_string(&path).ok(), parent)
-        }
-        None => (None, None),
-    };
-    let cfg = match load_config_with_dir(&cli, &env, file.as_deref(), config_dir.as_deref()) {
+    let config_dir = home
+        .as_ref()
+        .and_then(|dir| config_path(dir).parent().map(PathBuf::from));
+    let cfg = match load_startup_config(&cli, &env, home.as_deref()) {
         Ok(cfg) => cfg,
         Err(err) => {
             print_config_error(&err);

@@ -1,6 +1,10 @@
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use super::RewindRecheckHold;
 
 use chat::rewind::{
     append_point, load_points, rewind_points_path, snapshot_file, snapshot_root_for,
@@ -8,11 +12,24 @@ use chat::rewind::{
 };
 use tools::{normalize_path, resolve_path, CaptureStatus, SnapshotObserver};
 
+type CancellationFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+type CancellationHook = Arc<dyn Fn() -> CancellationFuture + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct RewindAdmission {
+    pub close: Arc<dyn Fn() + Send + Sync>,
+    pub restore: Arc<dyn Fn() + Send + Sync>,
+    pub cancel_uncommitted: CancellationHook,
+}
+
 pub struct RewindState {
     session_path: PathBuf,
     extra_roots: Vec<PathBuf>,
     snapshot_cwd: Mutex<Option<PathBuf>>,
     current: Mutex<Option<RewindPoint>>,
+    open_agents: Mutex<Arc<dyn Fn() -> bool + Send + Sync>>,
+    admission: Mutex<Option<RewindAdmission>>,
+    recheck_hold: Mutex<Option<RewindRecheckHold>>,
 }
 
 impl RewindState {
@@ -22,7 +39,50 @@ impl RewindState {
             extra_roots: Vec::new(),
             snapshot_cwd: Mutex::new(None),
             current: Mutex::new(None),
+            open_agents: Mutex::new(Arc::new(|| false)),
+            admission: Mutex::new(None),
+            recheck_hold: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn set_open_agents_probe(&self, probe: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self.open_agents.lock().expect("open agents") = probe;
+    }
+
+    pub(crate) fn agents_are_open(&self) -> bool {
+        let probe = self.open_agents.lock().expect("open agents").clone();
+        probe()
+    }
+
+    pub(crate) fn set_admission(&self, admission: Option<RewindAdmission>) {
+        *self.admission.lock().expect("rewind admission") = admission;
+    }
+
+    pub(crate) fn admission(&self) -> Option<RewindAdmission> {
+        self.admission.lock().expect("rewind admission").clone()
+    }
+
+    pub(crate) fn set_recheck_hold(&self, hold: Option<RewindRecheckHold>) {
+        *self.recheck_hold.lock().expect("recheck hold") = hold;
+    }
+
+    pub(crate) async fn wait_recheck_hold(&self) {
+        let hold = self.recheck_hold.lock().expect("recheck hold").clone();
+        if let Some(hold) = hold {
+            hold.started.notify_one();
+            hold.release.notified().await;
+        }
+    }
+
+    pub(crate) fn range_has_subagent(&self, points: &[RewindPoint], target: u64) -> bool {
+        if points.iter().any(|point| subagent_in_point(point, target)) {
+            return true;
+        }
+        self.current
+            .lock()
+            .expect("rewind point")
+            .as_ref()
+            .is_some_and(|point| subagent_in_point(point, target))
     }
 
     pub fn with_writable_roots(mut self, extra_roots: Vec<PathBuf>) -> Self {
@@ -127,6 +187,46 @@ impl RewindState {
         }
     }
 
+    /// Marks the open parent checkpoint and returns its id. Does not create a checkpoint.
+    pub fn mark_open_subagent(&self, reason: &str) -> Result<u64, String> {
+        let mut current = self.current.lock().expect("rewind point");
+        let Some(point) = current.as_mut() else {
+            return Err("no open parent checkpoint".into());
+        };
+        let checkpoint_id = point.prompt_index;
+        point.mark_taint(CheckpointTaint::Subagent {
+            reason: reason.to_string(),
+        });
+        Ok(checkpoint_id)
+    }
+
+    /// Drops subagent marks from the open checkpoint. A missing checkpoint is success.
+    pub fn clear_open_subagent_taint(&self) {
+        self.clear_open_subagent_taint_unless(None);
+    }
+
+    /// Clears the open subagent mark unless that checkpoint is `preserve`.
+    pub fn clear_open_subagent_taint_unless(&self, preserve: Option<u64>) {
+        let mut current = self.current.lock().expect("rewind point");
+        let Some(point) = current.as_mut() else {
+            return;
+        };
+        if preserve == Some(point.prompt_index) {
+            return;
+        }
+        point
+            .taints
+            .retain(|taint| !matches!(taint, CheckpointTaint::Subagent { .. }));
+    }
+
+    pub fn open_taints(&self) -> Option<Vec<CheckpointTaint>> {
+        self.current
+            .lock()
+            .expect("rewind point")
+            .as_ref()
+            .map(|point| point.taints.clone())
+    }
+
     pub fn points_path(&self) -> PathBuf {
         rewind_points_path(&self.session_path)
     }
@@ -196,6 +296,14 @@ impl RewindState {
         append_point(&self.points_path(), &point).await?;
         Ok(())
     }
+}
+
+fn subagent_in_point(point: &RewindPoint, target: u64) -> bool {
+    point.prompt_index >= target
+        && point
+            .taints
+            .iter()
+            .any(|taint| matches!(taint, CheckpointTaint::Subagent { .. }))
 }
 
 impl SnapshotObserver for RewindState {

@@ -449,6 +449,7 @@ fn select_permission_body(v: &mut TuiView, start: u16, end: u16, row: u16) {
 
 fn edit_permission_preview(path: &str) -> tools::PermissionPreview {
     tools::PermissionPreview {
+        source_agent_id: None,
         call_id: "edit-cancel".into(),
         summary: path.into(),
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
@@ -1416,4 +1417,5 @@ mod queue;
 mod rendering;
 mod search;
 mod session;
+mod subagents;
 mod ux;

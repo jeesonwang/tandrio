@@ -1351,6 +1351,8 @@ mod tests {
             startup_route: None,
             live_route: None,
             rewind_test_hold: TurnCtx::idle_rewind_hold(),
+            steer_note: crate::session::INTERJECTION_NOTE,
+            resume_queue_after_cancel: false,
         };
         (ctx, chat)
     }

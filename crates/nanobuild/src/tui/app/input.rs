@@ -162,12 +162,21 @@ impl TuiView {
             || self.overlays.skills.is_some()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
+            || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()
             || queue_was_focused
         {
             self.cancel_esc_arm();
+            self.sync_agents_row_count();
+            if self.overlays.agents.is_some()
+                && key.code == KeyCode::Enter
+                && key.modifiers.is_empty()
+            {
+                self.record_selected_subagent_open();
+                return None;
+            }
             let replace_pending = self.replace_pending;
             let page_step = if queue_was_focused {
                 self.overlays.queue_page_step()
@@ -268,6 +277,9 @@ impl TuiView {
         if self.mention_card_open() && key.code == KeyCode::Esc && key.modifiers.is_empty() {
             self.input.dismiss_mention();
             self.sync_mention_list();
+            return None;
+        }
+        if self.handle_subagent_view_key(&key) {
             return None;
         }
         match self.try_handle_esc_policy(&key) {
@@ -404,6 +416,7 @@ impl TuiView {
         self.overlays.help = None;
         self.overlays.copy = None;
         self.overlays.status = None;
+        self.overlays.agents = None;
         self.overlays.model = None;
         self.overlays.effort = None;
         self.overlays.rename = None;

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use mcp::McpServerInfo;
 use protocol::ThinkingLevel;
 use sampler::SamplerConfig;
+use shell::session::{LiveRouteConfig, RouteCatalogOrigins, RouteOriginBinding};
 use shell::{
-    route_snapshot_from_sampler, RestoredQueueItem, RewindReport, RouteSnapshot, SessionHandle,
-    SessionWiring, TurnKey,
+    route_snapshot_from_sampler, ProviderOrigin, RestoredQueueItem, RewindReport, RouteSnapshot,
+    SessionHandle, SessionWiring, SubagentOrigins, TurnKey,
 };
 use skills::SkillInfo;
 use tokio::sync::oneshot;
@@ -67,6 +68,15 @@ struct SharedRouteCatalog {
 struct SharedRouteCatalogInner {
     routes: Vec<RouteSnapshot>,
     default_thinking_level: ThinkingLevel,
+    origins: SubagentOrigins,
+}
+
+pub(crate) struct RootSessionConfig {
+    pub chosen: RouteSnapshot,
+    pub routes: Vec<RouteSnapshot>,
+    pub default_thinking_level: ThinkingLevel,
+    pub origins: SubagentOrigins,
+    pub catalog_provider_origins: BTreeMap<String, ProviderOrigin>,
 }
 
 /// Process startup route, plus the live route `/new` and `/clear` read at call time.
@@ -75,16 +85,30 @@ pub(crate) struct RouteMemory {
     pub startup: RouteSnapshot,
     pub live: Arc<Mutex<RouteSnapshot>>,
     catalog: SharedRouteCatalog,
+    pub live_config: LiveRouteConfig,
+    startup_origin: Option<ProviderOrigin>,
     /// Startup `--api` / `--base-url` / env overrides reapplied on `/model` reload.
     pub endpoint_inputs: ProcessEndpointInputs,
 }
 
 impl RouteMemory {
     pub(crate) fn from_wiring(wiring: &SessionWiring, sampler: &SamplerConfig) -> Self {
+        let startup_origin = wiring
+            .startup_route
+            .as_ref()
+            .or(wiring.active_route.as_ref())
+            .and_then(|route| {
+                wiring
+                    .subagent_origins()
+                    .providers
+                    .get(&route.route_name)
+                    .cloned()
+            });
         let catalog = SharedRouteCatalog {
             inner: Arc::new(Mutex::new(SharedRouteCatalogInner {
                 routes: wiring.routes.clone(),
                 default_thinking_level: wiring.default_thinking_level,
+                origins: wiring.subagent_origins().clone(),
             })),
         };
         if let Some(startup) = wiring.startup_route.clone() {
@@ -93,6 +117,8 @@ impl RouteMemory {
                     startup,
                     live,
                     catalog,
+                    live_config: Arc::new(Mutex::new(None)),
+                    startup_origin,
                     endpoint_inputs: ProcessEndpointInputs::default(),
                 };
             }
@@ -109,6 +135,8 @@ impl RouteMemory {
             startup,
             live,
             catalog,
+            live_config: Arc::new(Mutex::new(None)),
+            startup_origin,
             endpoint_inputs: ProcessEndpointInputs::default(),
         }
     }
@@ -142,6 +170,74 @@ impl RouteMemory {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.routes = routes;
         guard.default_thinking_level = default_thinking_level;
+    }
+
+    pub(crate) fn set_catalog_with_provider_origins(
+        &self,
+        routes: Vec<RouteSnapshot>,
+        default_thinking_level: ThinkingLevel,
+        providers: BTreeMap<String, ProviderOrigin>,
+    ) {
+        let mut guard = self
+            .catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.routes = routes;
+        guard.default_thinking_level = default_thinking_level;
+        guard.origins.providers = providers;
+    }
+
+    pub(crate) fn configuration_for_call(&self, resume: bool) -> RootSessionConfig {
+        let guard = self
+            .catalog
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut config = RootSessionConfig {
+            chosen: self.for_call(resume),
+            routes: guard.routes.clone(),
+            default_thinking_level: guard.default_thinking_level,
+            origins: guard.origins.clone(),
+            catalog_provider_origins: guard.origins.providers.clone(),
+        };
+        drop(guard);
+        if !resume {
+            if let Some(active) = self
+                .live_config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+            {
+                let route = active.route;
+                match active.origins.providers.get(&route.route_name) {
+                    Some(origin) => {
+                        config
+                            .origins
+                            .providers
+                            .insert(route.route_name.clone(), origin.clone());
+                    }
+                    None => {
+                        config.origins.providers.remove(&route.route_name);
+                    }
+                }
+                config.chosen = route;
+            }
+        }
+        config
+    }
+
+    pub(crate) fn route_catalog_origins(
+        &self,
+        providers: BTreeMap<String, ProviderOrigin>,
+        bind_active: Option<RouteOriginBinding>,
+    ) -> RouteCatalogOrigins {
+        RouteCatalogOrigins {
+            providers,
+            startup: self.startup_origin.clone(),
+            live: self.live_config.clone(),
+            bind_active,
+        }
     }
 
     /// Fill missing slots on `wiring` from `sampler` without replacing a slot already set.
@@ -179,6 +275,7 @@ pub(crate) struct SessionRuntime {
     pub skill_home: Option<PathBuf>,
     pub queue: PromptQueueView,
     pub active_ask: Option<PermissionAsk>,
+    pub queued_asks: VecDeque<PermissionAsk>,
     pub cancel_wait: Option<CancelWait>,
     pub compact_rx: Option<oneshot::Receiver<Result<bool, String>>>,
     pub rewind_rx: Option<oneshot::Receiver<RewindReport>>,

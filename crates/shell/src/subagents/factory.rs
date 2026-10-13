@@ -1,0 +1,327 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use sampler::SamplerHandle;
+use tokio::sync::Notify;
+use tools::{FileOpLock, PermissionHandle};
+
+use super::permission::ChildPermissionHandle;
+use super::ChildSessionConfig;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnPause {
+    BeforeTaint,
+    BeforeFactoryReturn,
+    AfterActorCreated,
+    BeforeInitialSubmit,
+    AfterAcceptBeforeCommit,
+    /// Mark command is queued and its receipt has not been observed.
+    AfterTaintQueued,
+    /// Initial submit is queued and its accept receipt has not been observed.
+    BeforeAcceptObserve,
+    /// Cancel won and the accept receiver is still open. `try_recv` here is empty.
+    CancelledAcceptBeforeClose,
+    /// Cancel won and the accept receiver has been closed.
+    CancelledAcceptAfterClose,
+    /// Records have been scanned, before assembling a list snapshot.
+    BeforeListMerge,
+}
+
+#[derive(Clone)]
+pub struct SpawnTestGate {
+    pub pause_at: SpawnPause,
+    pub entered: Arc<Notify>,
+    pub release: Arc<Notify>,
+    pub entered_count: Arc<AtomicUsize>,
+}
+
+impl SpawnTestGate {
+    pub fn new(phase: SpawnPause) -> Self {
+        Self {
+            pause_at: phase,
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            entered_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+use crate::host::{finish_child_session, load_child_chat};
+use crate::session::SessionHandle;
+use crate::HostError;
+
+pub(crate) type ChildSamplerFactory =
+    Arc<dyn Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync>;
+pub(crate) type ChildSessionObserver = Arc<dyn Fn(&SessionHandle) + Send + Sync>;
+
+struct FactoryHooks {
+    sampler_factory: Mutex<Option<ChildSamplerFactory>>,
+    on_created: Mutex<Option<ChildSessionObserver>>,
+    create_count: AtomicUsize,
+    fail_remaining: AtomicUsize,
+    shutdown_before_return: AtomicBool,
+    return_gate: Mutex<Option<SpawnTestGate>>,
+}
+
+impl FactoryHooks {
+    fn new() -> Self {
+        Self {
+            sampler_factory: Mutex::new(None),
+            on_created: Mutex::new(None),
+            create_count: AtomicUsize::new(0),
+            fail_remaining: AtomicUsize::new(0),
+            shutdown_before_return: AtomicBool::new(false),
+            return_gate: Mutex::new(None),
+        }
+    }
+}
+
+/// Puts a child handle back into the supervisor slot if this future is dropped mid-await.
+struct ReturnToSlot {
+    slot: Arc<Mutex<Option<SessionHandle>>>,
+    handle: Option<SessionHandle>,
+}
+
+impl Drop for ReturnToSlot {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            *self
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ChildSessionFactory {
+    permission: Arc<dyn PermissionHandle>,
+    file_op_lock: FileOpLock,
+    sessions_dir: PathBuf,
+    hooks: Arc<FactoryHooks>,
+}
+
+impl ChildSessionFactory {
+    pub fn new(
+        permission: Arc<dyn PermissionHandle>,
+        file_op_lock: FileOpLock,
+        sessions_dir: PathBuf,
+    ) -> Self {
+        Self {
+            permission,
+            file_op_lock,
+            sessions_dir,
+            hooks: Arc::new(FactoryHooks::new()),
+        }
+    }
+
+    pub fn with_sampler_factory<F>(self, factory: F) -> Self
+    where
+        F: Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync + 'static,
+    {
+        *self
+            .hooks
+            .sampler_factory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(factory));
+        self
+    }
+
+    pub fn on_created<F>(self, hook: F) -> Self
+    where
+        F: Fn(&SessionHandle) + Send + Sync + 'static,
+    {
+        *self
+            .hooks
+            .on_created
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(hook));
+        self
+    }
+
+    pub fn create_count(&self) -> usize {
+        self.hooks.create_count.load(Ordering::SeqCst)
+    }
+
+    pub fn fail_next_creates(&self, count: usize) {
+        self.hooks.fail_remaining.store(count, Ordering::SeqCst);
+    }
+
+    pub fn shutdown_child_before_return(&self, enabled: bool) {
+        self.hooks
+            .shutdown_before_return
+            .store(enabled, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_return_gate(&self, gate: Option<SpawnTestGate>) {
+        *self
+            .hooks
+            .return_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = gate;
+    }
+
+    pub async fn create(&self, config: ChildSessionConfig) -> Result<SessionHandle, HostError> {
+        let slot = Arc::new(Mutex::new(None));
+        self.create_tracked(config, Arc::clone(&slot)).await?;
+        let handle = slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        handle.ok_or_else(|| HostError::Resume("child session handle missing".into()))
+    }
+
+    /// Leaves the child handle in `slot` until the caller takes it.
+    ///
+    /// The handle is stored before the first await that follows actor startup, so dropping
+    /// this future cannot lose an actor that the supervisor has not yet observed.
+    pub(crate) async fn create_tracked(
+        &self,
+        config: ChildSessionConfig,
+        slot: Arc<Mutex<Option<SessionHandle>>>,
+    ) -> Result<(), HostError> {
+        self.create_tracked_with_id(config, slot, None).await
+    }
+
+    pub(crate) async fn create_tracked_with_id(
+        &self,
+        config: ChildSessionConfig,
+        slot: Arc<Mutex<Option<SessionHandle>>>,
+        agent_id: Option<String>,
+    ) -> Result<(), HostError> {
+        self.hooks.create_count.fetch_add(1, Ordering::SeqCst);
+        if self.take_injected_failure() {
+            return Err(HostError::Resume("injected child create failure".into()));
+        }
+        chat::ensure_private_session_dir(&self.sessions_dir)?;
+        let (_id, path) = chat::create_session_file(&self.sessions_dir)?;
+        let handle = self.start(config, path, false, agent_id).await?;
+        {
+            *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+        }
+        self.pause_before_return().await;
+        if self.hooks.shutdown_before_return.load(Ordering::SeqCst) {
+            let handle = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            let parked = ReturnToSlot {
+                slot: Arc::clone(&slot),
+                handle,
+            };
+            if let Some(handle) = parked.handle.as_ref() {
+                handle.shutdown().await.map_err(HostError::Resume)?;
+            }
+            drop(parked);
+        }
+        Ok(())
+    }
+
+    pub async fn reload(
+        &self,
+        config: ChildSessionConfig,
+        session_path: PathBuf,
+    ) -> Result<SessionHandle, HostError> {
+        self.start(config, session_path, true, None).await
+    }
+
+    pub async fn reload_with_id(
+        &self,
+        config: ChildSessionConfig,
+        session_path: PathBuf,
+        agent_id: Option<String>,
+    ) -> Result<SessionHandle, HostError> {
+        self.start(config, session_path, true, agent_id).await
+    }
+
+    fn take_injected_failure(&self) -> bool {
+        loop {
+            let current = self.hooks.fail_remaining.load(Ordering::SeqCst);
+            if current == 0 {
+                return false;
+            }
+            if self
+                .hooks
+                .fail_remaining
+                .compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    async fn pause_before_return(&self) {
+        let gate = self
+            .hooks
+            .return_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(gate) = gate else {
+            return;
+        };
+        if gate.pause_at != SpawnPause::BeforeFactoryReturn {
+            return;
+        }
+        gate.entered_count.fetch_add(1, Ordering::SeqCst);
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+
+    async fn start(
+        &self,
+        config: ChildSessionConfig,
+        session_path: PathBuf,
+        reload: bool,
+        agent_id: Option<String>,
+    ) -> Result<SessionHandle, HostError> {
+        let endpoint = &config.route.endpoint;
+        let provider_scope = sampler::derive_provider_scope(
+            endpoint.api_backend,
+            None,
+            config.route.model_id.clone(),
+            &endpoint.base_url,
+        )
+        .map_err(|err| HostError::Resume(err.to_string()))?;
+        let permission = match agent_id {
+            Some(agent_id) => Arc::new(ChildPermissionHandle::new(
+                Arc::clone(&self.permission),
+                agent_id,
+            )) as Arc<dyn PermissionHandle>,
+            None => Arc::clone(&self.permission),
+        };
+        // Cancel drops this future at the load await. The sampler is created on the
+        // synchronous path below, so that drop cannot leave its actor running.
+        let loaded =
+            load_child_chat(&config, session_path, self.file_op_lock.clone(), reload).await?;
+        let sampler = match self
+            .hooks
+            .sampler_factory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            Some(factory) => factory(&config),
+            None => {
+                let built = crate::session::sampler_config_from_route(
+                    &config.route,
+                    config.auto_compact_threshold_percent,
+                )
+                .map_err(HostError::Resume)?;
+                SamplerHandle::spawn(built)
+            }
+        };
+        let handle = finish_child_session(config, loaded, sampler, permission, provider_scope);
+        if let Some(hook) = self
+            .hooks
+            .on_created
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            hook(&handle);
+        }
+        Ok(handle)
+    }
+}

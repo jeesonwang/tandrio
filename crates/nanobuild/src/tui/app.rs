@@ -19,6 +19,7 @@ mod queue_edit;
 mod selection;
 mod session_view;
 mod style;
+mod subagent_transcript;
 mod terminal_event;
 mod viewport_render;
 
@@ -30,7 +31,7 @@ use self::selection::*;
 pub(crate) use self::style::compose_style;
 use self::style::*;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
@@ -80,8 +81,8 @@ use super::overlays::{
     mcps as mcps_overlay, model as model_overlay, overlay_blocks_modified_char,
     permission as permission_overlay, queue as queue_overlay, rename as rename_overlay,
     resume as resume_overlay, rewind as rewind_overlay, settings as settings_overlay,
-    skills as skills_overlay, status as status_overlay, OverlayCtx, OverlayHost, OverlayLayout,
-    QueueState, RewindState,
+    skills as skills_overlay, status as status_overlay, subagents as subagents_overlay, OverlayCtx,
+    OverlayHost, OverlayLayout, QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;
 use super::text_selection::{TextPoint, TextSelection};
@@ -267,6 +268,7 @@ pub struct TuiView {
     queued: Vec<QueuedPromptView>,
     pub(crate) editing_queue: Option<QueueEditSession>,
     pub(crate) permission: Option<PermissionCardState>,
+    subagents: Vec<tools::SubagentSnapshot>,
     pub(crate) overlays: OverlayHost,
     skill_slash: Vec<SkillSlashEntry>,
     mention_list: Option<Vec<String>>,
@@ -322,6 +324,14 @@ pub struct TuiView {
     /// Header already selected in scrollback on mouse-down. Release toggles
     /// that header only; a click that merely selects does not.
     header_toggle_arm: Option<InteractionTarget>,
+    /// Parent row or `/agents` asked to open this agent. The next frame consumes it.
+    subagent_open_request: Option<String>,
+    subagent_mirrors: HashMap<String, Vec<SessionEvent>>,
+    /// Agents this view has already observed as resident. A `resident: false`
+    /// snapshot before that is the pre-commit row, not an unload.
+    subagent_seen_resident: HashSet<String>,
+    subagent_view: Option<subagent_transcript::SubagentTranscriptView>,
+    subagent_reader: Option<Arc<dyn tools::SubagentControl>>,
     modal_pointer_capture: bool,
     #[cfg(test)]
     draw_count: usize,
@@ -395,6 +405,7 @@ impl TuiView {
             queued: Vec::new(),
             editing_queue: None,
             permission: None,
+            subagents: Vec::new(),
             overlays: OverlayHost::default(),
             skill_slash: Vec::new(),
             mention_list: None,
@@ -447,6 +458,11 @@ impl TuiView {
             pointer_dragged: false,
             pointer_position: None,
             header_toggle_arm: None,
+            subagent_open_request: None,
+            subagent_mirrors: HashMap::new(),
+            subagent_seen_resident: HashSet::new(),
+            subagent_view: None,
+            subagent_reader: None,
             modal_pointer_capture: false,
             #[cfg(test)]
             draw_count: 0,
@@ -591,6 +607,7 @@ impl TuiView {
             || self.mcps_or_skills_open()
             || self.overlays.copy.is_some()
             || self.overlays.status.is_some()
+            || self.overlays.agents.is_some()
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()

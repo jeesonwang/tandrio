@@ -1,13 +1,14 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use chat::{
     assemble_compacted_history_with, drop_extra_compaction_reminders, estimate_items_tokens,
-    fit_conversation_to_budget, fit_skeleton_working_tail, is_compactable, prepare_compact_history,
-    prepare_lossy_history, ChatError, CompactAssembleError, CompactAssembleOptions,
-    WORKING_TAIL_TOKEN_BUDGET,
+    fit_conversation_to_budget, fit_skeleton_working_tail, is_compactable, last_user_index,
+    prepare_compact_history, prepare_lossy_history, ChatError, CompactAssembleError,
+    CompactAssembleOptions, CompactCommitBudget, CompactSnapshot, WORKING_TAIL_TOKEN_BUDGET,
 };
 use protocol::{ConversationItem, ConversationRequest, ProviderScope, ToolChoice};
 use sampler::estimate_request_token_budget;
@@ -89,7 +90,8 @@ pub async fn compact_chat(
     extension_context: &str,
     images_omitted_emitted: &AtomicBool,
 ) -> Result<CompactOutcome, ChatError> {
-    let items = ctx.chat.items().await?;
+    let snapshot = ctx.chat.snapshot_for_compact().await?;
+    let items = snapshot.items.clone();
     if !is_compactable(&items) {
         return Ok(CompactOutcome::NothingToCompact);
     }
@@ -107,6 +109,7 @@ pub async fn compact_chat(
         cancel,
         focus,
         CompactHistory {
+            snapshot,
             items,
             before_tokens,
         },
@@ -198,30 +201,70 @@ fn with_prompt(
     history
 }
 
+/// Only notices scheduled to survive verbatim belong outside the summary.
+fn summarizer_source(
+    items: &[ConversationItem],
+    retained_notices: &BTreeSet<u64>,
+) -> Vec<ConversationItem> {
+    items
+        .iter()
+        .filter(|item| {
+            !matches!(
+                item,
+                ConversationItem::SubagentNotice(notice)
+                    if retained_notices.contains(&notice.notice_seq)
+            )
+        })
+        .cloned()
+        .collect()
+}
+
 fn compact_stage_items(
     stage: CompactInputStage,
     history: &[ConversationItem],
     prompt: &ConversationItem,
     context_window: u64,
     tool_tokens: u64,
+    required_notices: &[ConversationItem],
 ) -> Vec<ConversationItem> {
-    match stage {
-        CompactInputStage::Verbatim => with_prompt(history.to_vec(), prompt),
-        CompactInputStage::Fitted => with_prompt(
-            fit_conversation_to_budget(
-                history.to_vec(),
-                compact_input_budget(context_window, tool_tokens),
-            ),
-            prompt,
-        ),
-        CompactInputStage::Lossy => with_prompt(
-            fit_conversation_to_budget(
-                prepare_lossy_history(history.to_vec()),
-                lossy_input_budget(context_window, tool_tokens),
-            ),
-            prompt,
-        ),
+    if matches!(stage, CompactInputStage::Verbatim) {
+        return with_prompt(history.to_vec(), prompt);
     }
+    // Notices omitted from the successor tail must reach every successful
+    // summarizer stage, even when the rest of its input needs lossy fitting.
+    let required_sequences: BTreeSet<u64> = required_notices
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+            _ => None,
+        })
+        .collect();
+    let history: Vec<ConversationItem> = history
+        .iter()
+        .filter(|item| {
+            !matches!(
+                item,
+                ConversationItem::SubagentNotice(notice)
+                    if required_sequences.contains(&notice.notice_seq)
+            )
+        })
+        .cloned()
+        .collect();
+    let reserved_tokens = tool_tokens.saturating_add(estimate_items_tokens(required_notices));
+    let (history, budget) = match stage {
+        CompactInputStage::Fitted => (
+            history,
+            compact_input_budget(context_window, reserved_tokens),
+        ),
+        CompactInputStage::Lossy => (
+            prepare_lossy_history(history),
+            lossy_input_budget(context_window, reserved_tokens),
+        ),
+        CompactInputStage::Verbatim => unreachable!("handled above"),
+    };
+    let mut fitted = fit_conversation_to_budget(history, budget);
+    fitted.extend_from_slice(required_notices);
+    with_prompt(fitted, prompt)
 }
 
 fn estimate_compaction_tool_tokens(
@@ -246,6 +289,7 @@ fn compact_summarizer_request(
 }
 
 struct CompactHistory {
+    snapshot: CompactSnapshot,
     items: Vec<ConversationItem>,
     before_tokens: u64,
 }
@@ -260,6 +304,7 @@ async fn compact_full_replace(
     images_omitted_emitted: &AtomicBool,
 ) -> Result<CompactOutcome, ChatError> {
     let CompactHistory {
+        snapshot,
         items,
         before_tokens,
     } = history;
@@ -268,207 +313,281 @@ async fn compact_full_replace(
     }
     let context_window = ctx.sampler.context_window();
     let (quiet_events, _quiet_rx) = session_event_channel();
-    let summary_filter = protocol::filter_images_for_model(
-        &prepare_compact_history(items.clone()),
-        ctx.accepts_images,
-    );
-    let summary_omitted = summary_filter.omitted;
-    let summary_history = summary_filter.items;
     let prompt = ConversationItem::user(build_summarizer_prompt(focus));
     let tool_defs = tools.definitions();
     let tool_tokens = estimate_compaction_tool_tokens(&ctx.provider_scope, &tool_defs);
-    let mut last_error: Option<String> = None;
-    let mut last_failure_was_overflow = false;
-    let mut cleaned = None;
-    let mut stage = Some(CompactInputStage::Verbatim);
-
-    'stages: while let Some(current) = stage {
-        if cancel.is_cancelled() {
-            return Ok(CompactOutcome::Cancelled);
-        }
-        let request_items = compact_stage_items(
-            current,
-            &summary_history,
-            &prompt,
-            context_window,
-            tool_tokens,
+    let mut retained_notices: BTreeSet<u64> = last_user_index(&items)
+        .map(|index| chat::select_working_tail(&items[index + 1..], WORKING_TAIL_TOKEN_BUDGET))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| match item {
+            ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+            _ => None,
+        })
+        .collect();
+    let (fitted, agents_paths) = loop {
+        let required_notices: Vec<ConversationItem> = last_user_index(&items)
+            .map(|index| &items[index + 1..])
+            .unwrap_or_default()
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    ConversationItem::SubagentNotice(notice)
+                        if !retained_notices.contains(&notice.notice_seq)
+                )
+            })
+            .cloned()
+            .collect();
+        let summary_filter = protocol::filter_images_for_model(
+            &prepare_compact_history(summarizer_source(&items, &retained_notices)),
+            ctx.accepts_images,
         );
-        let mut request =
-            compact_summarizer_request(&ctx.provider_scope, request_items, tool_defs.clone());
-        if let Some(path) = ctx.chat.persistent_path() {
-            if let Some(file_name) = path.file_name().and_then(|name| name.to_str()) {
-                request.image_root = Some(path.with_file_name(format!("{file_name}.images")));
-            }
-        }
-        if estimate_request_token_budget(&request).input_tokens() > context_window {
-            last_failure_was_overflow = true;
-            stage = current.next();
-            if stage.is_none() {
-                return Ok(CompactOutcome::Failed {
-                    message: last_error.unwrap_or_else(|| {
-                        "compaction failed: compact input exceeds context window".into()
-                    }),
-                    kind: CompactFailKind::Size,
-                });
-            }
-            continue;
-        }
+        let summary_omitted = summary_filter.omitted;
+        let summary_history = summary_filter.items;
+        let mut last_error: Option<String> = None;
+        let mut last_failure_was_overflow = false;
+        let mut cleaned = None;
+        let mut stage = Some(CompactInputStage::Verbatim);
 
-        let mut attempt = 0;
-        while attempt < MAX_SUMMARY_ATTEMPTS {
-            attempt += 1;
+        'stages: while let Some(current) = stage {
             if cancel.is_cancelled() {
                 return Ok(CompactOutcome::Cancelled);
             }
-            let request_id = uuid::Uuid::now_v7().to_string();
-            let current_guard =
-                CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
-            if summary_omitted {
-                emit_images_omitted_once(&ctx.events, images_omitted_emitted);
+            let request_items = compact_stage_items(
+                current,
+                &summary_history,
+                &prompt,
+                context_window,
+                tool_tokens,
+                &required_notices,
+            );
+            let mut request =
+                compact_summarizer_request(&ctx.provider_scope, request_items, tool_defs.clone());
+            if let Some(path) = ctx.chat.persistent_path() {
+                if let Some(file_name) = path.file_name().and_then(|name| name.to_str()) {
+                    request.image_root = Some(path.with_file_name(format!("{file_name}.images")));
+                }
             }
-            super::turn::stamp_reasoning(&mut request, ctx);
-            ctx.sampler.submit(request_id.clone(), request.clone());
-            let sampled = drain_sample(
-                ctx.sampler.clone(),
-                ctx.sampler_events.clone(),
-                &quiet_events,
-                cancel,
-                &request_id,
-            )
-            .await;
-            drop(current_guard);
-            match sampled {
-                SampleOut::Outcome(TurnOutcome::Cancelled)
-                | SampleOut::Error(sampler::SamplingError::Cancelled) => {
+            if estimate_request_token_budget(&request).input_tokens() > context_window {
+                last_failure_was_overflow = true;
+                stage = current.next();
+                if stage.is_none() {
+                    return Ok(CompactOutcome::Failed {
+                        message: last_error.unwrap_or_else(|| {
+                            "compaction failed: compact input exceeds context window".into()
+                        }),
+                        kind: CompactFailKind::Size,
+                    });
+                }
+                continue;
+            }
+
+            let mut attempt = 0;
+            while attempt < MAX_SUMMARY_ATTEMPTS {
+                attempt += 1;
+                if cancel.is_cancelled() {
                     return Ok(CompactOutcome::Cancelled);
                 }
-                SampleOut::Error(error) if error.is_context_overflow_hint() => {
-                    last_error = Some(error.to_string());
-                    last_failure_was_overflow = true;
-                    break;
+                let request_id = uuid::Uuid::now_v7().to_string();
+                let current_guard =
+                    CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
+                if summary_omitted {
+                    emit_images_omitted_once(&ctx.events, images_omitted_emitted);
                 }
-                SampleOut::Response(response) => {
-                    if !response.tool_calls().is_empty() {
+                super::turn::stamp_reasoning(&mut request, ctx);
+                ctx.sampler.submit(request_id.clone(), request.clone());
+                let sampled = drain_sample(
+                    ctx.sampler.clone(),
+                    ctx.sampler_events.clone(),
+                    &quiet_events,
+                    cancel,
+                    &request_id,
+                )
+                .await;
+                drop(current_guard);
+                match sampled {
+                    SampleOut::Outcome(TurnOutcome::Cancelled)
+                    | SampleOut::Error(sampler::SamplingError::Cancelled) => {
+                        return Ok(CompactOutcome::Cancelled);
+                    }
+                    SampleOut::Error(error) if error.is_context_overflow_hint() => {
+                        last_error = Some(error.to_string());
+                        last_failure_was_overflow = true;
+                        break;
+                    }
+                    SampleOut::Response(response) => {
+                        if !response.tool_calls().is_empty() {
+                            last_error = Some("compaction failed: empty summary".into());
+                            last_failure_was_overflow = false;
+                            tokio::time::sleep(compact_retry_delay()).await;
+                            continue;
+                        }
+                        let text = response.text();
+                        if text.is_empty() || is_degenerate_summary(&text) {
+                            last_error = Some("compaction failed: empty summary".into());
+                            last_failure_was_overflow = false;
+                            tokio::time::sleep(compact_retry_delay()).await;
+                            continue;
+                        }
+                        cleaned = Some(format_compact_summary(&text));
+                        break 'stages;
+                    }
+                    SampleOut::Error(error) => {
+                        last_error = Some(error.to_string());
+                        last_failure_was_overflow = false;
+                        tokio::time::sleep(compact_retry_delay()).await;
+                    }
+                    SampleOut::Outcome(TurnOutcome::Error { message }) => {
+                        last_error = Some(message);
+                        last_failure_was_overflow = false;
+                        tokio::time::sleep(compact_retry_delay()).await;
+                    }
+                    SampleOut::Outcome(_) => {
                         last_error = Some("compaction failed: empty summary".into());
                         last_failure_was_overflow = false;
                         tokio::time::sleep(compact_retry_delay()).await;
-                        continue;
                     }
-                    let text = response.text();
-                    if text.is_empty() || is_degenerate_summary(&text) {
-                        last_error = Some("compaction failed: empty summary".into());
-                        last_failure_was_overflow = false;
-                        tokio::time::sleep(compact_retry_delay()).await;
-                        continue;
-                    }
-                    cleaned = Some(format_compact_summary(&text));
-                    break 'stages;
-                }
-                SampleOut::Error(error) => {
-                    last_error = Some(error.to_string());
-                    last_failure_was_overflow = false;
-                    tokio::time::sleep(compact_retry_delay()).await;
-                }
-                SampleOut::Outcome(TurnOutcome::Error { message }) => {
-                    last_error = Some(message);
-                    last_failure_was_overflow = false;
-                    tokio::time::sleep(compact_retry_delay()).await;
-                }
-                SampleOut::Outcome(_) => {
-                    last_error = Some("compaction failed: empty summary".into());
-                    last_failure_was_overflow = false;
-                    tokio::time::sleep(compact_retry_delay()).await;
                 }
             }
+            stage = current.next();
         }
-        stage = current.next();
-    }
 
-    if cancel.is_cancelled() {
-        return Ok(CompactOutcome::Cancelled);
-    }
-
-    let Some(cleaned) = cleaned else {
-        return Ok(CompactOutcome::Failed {
-            message: last_error.unwrap_or_else(|| "compaction failed: empty summary".into()),
-            kind: if last_failure_was_overflow {
-                CompactFailKind::Size
-            } else {
-                CompactFailKind::Transient
-            },
-        });
-    };
-
-    let live_items = ctx.chat.items().await?;
-    let (extra_reminders, agents_paths) = compact_skeleton_reminders(ctx, &items).await;
-    let new_items = match assemble_compacted_history_with(
-        &items,
-        &cleaned,
-        CompactAssembleOptions {
-            tail_token_budget: WORKING_TAIL_TOKEN_BUDGET,
-            extra_reminders,
-        },
-    ) {
-        Ok(new_items) => {
-            let mut new_items = splice_session_meta(new_items, &live_items);
-            protocol::apply_environment_context(
-                &mut new_items,
-                agent::render_current_environment_context(&ctx.cwd),
-            );
-            new_items
+        if cancel.is_cancelled() {
+            return Ok(CompactOutcome::Cancelled);
         }
-        Err(CompactAssembleError::MissingSystem) => {
+
+        let Some(cleaned) = cleaned else {
             return Ok(CompactOutcome::Failed {
-                message: "compaction failed: no system message in conversation history".into(),
-                kind: CompactFailKind::Transient,
+                message: last_error.unwrap_or_else(|| "compaction failed: empty summary".into()),
+                kind: if last_failure_was_overflow {
+                    CompactFailKind::Size
+                } else {
+                    CompactFailKind::Transient
+                },
             });
-        }
-    };
-    ctx.chat.capture_rewind_history(&items).await?;
-    let mut fitted = new_items;
-    let assembled_request_tokens = estimate_candidate_request_tokens(
-        &fitted,
-        tools,
-        extension_context,
-        &ctx.provider_scope,
-        ctx.accepts_images,
-    );
-    if assembled_request_tokens > context_window {
-        fitted = shrink_assembled_history(
-            fitted,
-            assembled_request_tokens,
-            context_window,
+        };
+
+        let (extra_reminders, agents_paths) = compact_skeleton_reminders(ctx, &items).await;
+        let tail_source: Vec<ConversationItem> = items
+            .iter()
+            .filter(|item| {
+                !matches!(
+                    item,
+                    ConversationItem::SubagentNotice(notice)
+                        if !retained_notices.contains(&notice.notice_seq)
+                )
+            })
+            .cloned()
+            .collect();
+        let new_items = match assemble_compacted_history_with(
+            &tail_source,
+            &cleaned,
+            CompactAssembleOptions {
+                tail_token_budget: WORKING_TAIL_TOKEN_BUDGET,
+                extra_reminders,
+            },
+        ) {
+            Ok(mut new_items) => {
+                new_items = chat::overlay_live_envelope(new_items, &items);
+                protocol::apply_environment_context(
+                    &mut new_items,
+                    agent::render_current_environment_context(&ctx.cwd),
+                );
+                new_items
+            }
+            Err(CompactAssembleError::MissingSystem) => {
+                return Ok(CompactOutcome::Failed {
+                    message: "compaction failed: no system message in conversation history".into(),
+                    kind: CompactFailKind::Transient,
+                });
+            }
+        };
+        let mut fitted = new_items;
+        let assembled_request_tokens = estimate_candidate_request_tokens(
+            &fitted,
+            tools,
+            extension_context,
+            &ctx.provider_scope,
             ctx.accepts_images,
         );
-    }
-    if estimate_candidate_request_tokens(
-        &fitted,
-        tools,
-        extension_context,
-        &ctx.provider_scope,
-        ctx.accepts_images,
-    ) > context_window
-    {
-        fitted = drop_extra_compaction_reminders(
-            fitted,
-            &[AGENTS_MD_COMPACTION_PREFIX, RUNTIME_COMPACTION_PREFIX],
-        );
-    }
-    let request_tokens = estimate_candidate_request_tokens(
+        if assembled_request_tokens > context_window {
+            fitted = shrink_assembled_history(
+                fitted,
+                assembled_request_tokens,
+                context_window,
+                ctx.accepts_images,
+            );
+        }
+        if estimate_candidate_request_tokens(
+            &fitted,
+            tools,
+            extension_context,
+            &ctx.provider_scope,
+            ctx.accepts_images,
+        ) > context_window
+        {
+            fitted = drop_extra_compaction_reminders(
+                fitted,
+                &[AGENTS_MD_COMPACTION_PREFIX, RUNTIME_COMPACTION_PREFIX],
+            );
+        }
+        let lost_notices: BTreeSet<u64> = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::SubagentNotice(notice)
+                    if retained_notices.contains(&notice.notice_seq) && !fitted.contains(item) =>
+                {
+                    Some(notice.notice_seq)
+                }
+                _ => None,
+            })
+            .collect();
+        if !lost_notices.is_empty() {
+            // Each retry moves every lost notice into the summary input. The set
+            // strictly shrinks, bounding retries by the original retained notices.
+            retained_notices.retain(|sequence| !lost_notices.contains(sequence));
+            continue;
+        }
+        break (fitted, agents_paths);
+    };
+    ctx.chat.capture_rewind_history(&items).await?;
+    let tools_for_budget = tools.clone();
+    let extension_for_budget = extension_context.to_string();
+    let scope = ctx.provider_scope.clone();
+    let accepts_images = ctx.accepts_images;
+    // An irreducible skeleton may still exceed the window. Preserve its sticky
+    // overflow handling while refusing concurrent additions beyond that budget.
+    let candidate_tokens = estimate_candidate_request_tokens(
         &fitted,
         tools,
         extension_context,
         &ctx.provider_scope,
         ctx.accepts_images,
     );
-    ctx.chat
-        .replace_items_keeping_last_route(fitted.clone())
-        .await?;
-    let compacted_items = ctx.chat.items().await?;
-    ctx.chat.reseed_after_compaction(&compacted_items).await?;
+    let budget = CompactCommitBudget {
+        context_window: context_window.max(candidate_tokens),
+        estimate: Arc::new(move |merged| {
+            estimate_candidate_request_tokens(
+                merged,
+                &tools_for_budget,
+                &extension_for_budget,
+                &scope,
+                accepts_images,
+            )
+        }),
+    };
+    let committed = ctx.chat.commit_compact(snapshot, fitted, budget).await?;
+    let request_tokens = estimate_candidate_request_tokens(
+        &committed,
+        tools,
+        extension_context,
+        &ctx.provider_scope,
+        ctx.accepts_images,
+    );
     ctx.bridge.on_agents_md_compaction();
     ctx.bridge
-        .restore_agents_md_reminded(agents_paths_to_restore(&fitted, agents_paths));
+        .restore_agents_md_reminded(agents_paths_to_restore(&committed, agents_paths));
     ctx.emit_usage().await;
     let after_tokens = estimated_context_tokens(ctx, tools, extension_context).await?;
     Ok(CompactOutcome::Compacted {
@@ -622,6 +741,7 @@ fn agents_paths_to_restore(
     }
 }
 
+#[cfg(test)]
 fn splice_session_meta(
     compacted: Vec<ConversationItem>,
     original: &[ConversationItem],
@@ -748,19 +868,40 @@ fn project_fitted_keepable(
     priced: &[ConversationItem],
     fitted: &[ConversationItem],
 ) -> Vec<ConversationItem> {
-    if fitted.is_empty() || fitted.len() > priced.len() {
+    if fitted.is_empty() || fitted.len() > priced.len() || stored.len() != priced.len() {
         return Vec::new();
     }
-    let mut tail_equal = 0usize;
-    while tail_equal < fitted.len() {
-        let priced_index = priced.len() - 1 - tail_equal;
-        let fitted_index = fitted.len() - 1 - tail_equal;
-        if priced[priced_index] != fitted[fitted_index] {
-            break;
-        }
-        tail_equal += 1;
+    let tail_equal = equal_item_suffix(priced, fitted);
+    let fitted_head = &fitted[..fitted.len() - tail_equal];
+    let priced_head = &priced[..priced.len() - tail_equal];
+    // Orphan tool results are removed from the middle of the priced tail.
+    // A contiguous length match then pairs a kept Reasoning with an older image result.
+    let Some(head_indexes) = align_fitted_head(priced_head, fitted_head) else {
+        return project_contiguous_keepable(stored, priced, fitted, tail_equal);
+    };
+    let mut out = Vec::with_capacity(fitted.len());
+    for (offset, index) in head_indexes.into_iter().enumerate() {
+        out.push(truncate_like_priced(
+            stored[index].clone(),
+            &priced[index],
+            &fitted_head[offset],
+        ));
     }
+    let stored_tail = priced.len() - tail_equal;
+    out.extend(stored[stored_tail..].iter().cloned());
+    out
+}
+
+fn project_contiguous_keepable(
+    stored: &[ConversationItem],
+    priced: &[ConversationItem],
+    fitted: &[ConversationItem],
+    tail_equal: usize,
+) -> Vec<ConversationItem> {
     let head_len = fitted.len() - tail_equal;
+    if priced.len() < tail_equal + head_len {
+        return Vec::new();
+    }
     let priced_start = priced.len() - tail_equal - head_len;
     let mut out = Vec::with_capacity(fitted.len());
     for offset in 0..head_len {
@@ -773,6 +914,131 @@ fn project_fitted_keepable(
     let stored_tail = priced.len() - tail_equal;
     out.extend(stored[stored_tail..].iter().cloned());
     out
+}
+
+fn equal_item_suffix(priced: &[ConversationItem], fitted: &[ConversationItem]) -> usize {
+    let mut tail_equal = 0usize;
+    while tail_equal < fitted.len() {
+        let priced_index = priced.len() - 1 - tail_equal;
+        let fitted_index = fitted.len() - 1 - tail_equal;
+        if priced[priced_index] != fitted[fitted_index] {
+            break;
+        }
+        tail_equal += 1;
+    }
+    tail_equal
+}
+
+fn align_fitted_head(
+    priced_head: &[ConversationItem],
+    fitted_head: &[ConversationItem],
+) -> Option<Vec<usize>> {
+    if fitted_head.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut start = priced_head.len();
+    while start > 0 {
+        start -= 1;
+        if let Some(local) = walk_fitted_head(&priced_head[start..], fitted_head) {
+            let mut indexes = Vec::with_capacity(local.len());
+            for index in local {
+                indexes.push(start + index);
+            }
+            return Some(indexes);
+        }
+    }
+    None
+}
+
+fn walk_fitted_head(
+    priced: &[ConversationItem],
+    fitted: &[ConversationItem],
+) -> Option<Vec<usize>> {
+    let mut indexes = Vec::with_capacity(fitted.len());
+    let mut priced_index = 0usize;
+    for fitted_item in fitted {
+        while priced_index < priced.len()
+            && !item_fits_source(&priced[priced_index], fitted_item)
+        {
+            if !matches!(priced[priced_index], ConversationItem::ToolResult(_)) {
+                return None;
+            }
+            priced_index += 1;
+        }
+        if priced_index >= priced.len() {
+            return None;
+        }
+        indexes.push(priced_index);
+        priced_index += 1;
+    }
+    while priced_index < priced.len() {
+        if !matches!(priced[priced_index], ConversationItem::ToolResult(_)) {
+            return None;
+        }
+        priced_index += 1;
+    }
+    Some(indexes)
+}
+
+fn item_fits_source(priced: &ConversationItem, fitted: &ConversationItem) -> bool {
+    if priced == fitted {
+        return true;
+    }
+    match (priced, fitted) {
+        (ConversationItem::Assistant(before), ConversationItem::Assistant(after)) => {
+            before.tool_calls.len() == after.tool_calls.len()
+                && before
+                    .tool_calls
+                    .iter()
+                    .zip(after.tool_calls.iter())
+                    .all(|(left, right)| left.id == right.id && left.name == right.name)
+                && text_fits(&before.content, &after.content)
+                && before
+                    .tool_calls
+                    .iter()
+                    .zip(after.tool_calls.iter())
+                    .all(|(left, right)| text_fits(&left.arguments, &right.arguments))
+        }
+        (ConversationItem::ToolResult(before), ConversationItem::ToolResult(after)) => {
+            before.tool_call_id == after.tool_call_id && text_fits(&before.content, &after.content)
+        }
+        (ConversationItem::Reasoning(before), ConversationItem::Reasoning(after)) => {
+            before.id == after.id
+                && before.scope == after.scope
+                && text_fits(
+                    before.text.as_deref().unwrap_or(""),
+                    after.text.as_deref().unwrap_or(""),
+                )
+        }
+        (ConversationItem::User(before), ConversationItem::User(after)) => {
+            before.prompt_index == after.prompt_index
+                && before.interjection == after.interjection
+                && text_fits(&before.content, &after.content)
+        }
+        (ConversationItem::SystemReminder(before), ConversationItem::SystemReminder(after)) => {
+            text_fits(&before.content, &after.content)
+        }
+        (ConversationItem::BackendToolCall(before), ConversationItem::BackendToolCall(after)) => {
+            before.id == after.id
+                && before.name == after.name
+                && text_fits(
+                    before.summary.as_deref().unwrap_or(""),
+                    after.summary.as_deref().unwrap_or(""),
+                )
+        }
+        _ => false,
+    }
+}
+
+fn text_fits(before: &str, after: &str) -> bool {
+    if before == after {
+        return true;
+    }
+    let Some(marker) = after.find("\n[... truncated ") else {
+        return false;
+    };
+    let prefix = &after[..marker];
+    before.starts_with(prefix) && before.len() > prefix.len()
 }
 
 fn truncate_like_priced(
@@ -897,6 +1163,7 @@ fn is_skeleton_keepable(item: &ConversationItem) -> bool {
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
+        ConversationItem::SubagentNotice(_) => true,
         ConversationItem::User(user) if user.interjection && !item.is_environment_context() => true,
         ConversationItem::SystemReminder(reminder)
             if reminder
@@ -1069,9 +1336,16 @@ mod tests {
         ];
         let prompt = ConversationItem::user("summarize");
         let window = 40_000;
-        let fitted = compact_stage_items(CompactInputStage::Fitted, &history, &prompt, window, 0);
-        let fitted_tools =
-            compact_stage_items(CompactInputStage::Fitted, &history, &prompt, window, 20_000);
+        let fitted =
+            compact_stage_items(CompactInputStage::Fitted, &history, &prompt, window, 0, &[]);
+        let fitted_tools = compact_stage_items(
+            CompactInputStage::Fitted,
+            &history,
+            &prompt,
+            window,
+            20_000,
+            &[],
+        );
         let assistant_len = |items: &[ConversationItem]| {
             items.iter().find_map(|item| match item {
                 ConversationItem::Assistant(a) => Some(a.content.len()),
@@ -1317,6 +1591,94 @@ mod tests {
             }
             other => panic!("reasoning must stay in the tail, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn text_only_shrink_keeps_reasoning_when_an_image_tool_result_is_orphan() {
+        let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "text-only");
+        let mut user = ConversationItem::user("ask");
+        match &mut user {
+            ConversationItem::User(item) => {
+                item.images.push(protocol::ImageRef::path("/tmp/ask.png"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let assistant = ConversationItem::assistant(
+            "A".repeat(8_000),
+            vec![protocol::ToolCall {
+                id: "img".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        let mut image_result = ConversationItem::tool_result("img", "picture");
+        match &mut image_result {
+            ConversationItem::ToolResult(item) => {
+                for index in 0..20 {
+                    item.images
+                        .push(protocol::ImageRef::path(format!("/tmp/shot-{index}.png")));
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        let reasoning = ConversationItem::Reasoning(protocol::ReasoningItem {
+            scope,
+            text: Some("keep this thought".into()),
+            encrypted: None,
+            id: Some("r-keep".into()),
+            raw: None,
+            duration_ms: None,
+        });
+        let mut orphan = ConversationItem::tool_result("cut", "old image bytes");
+        match &mut orphan {
+            ConversationItem::ToolResult(item) => {
+                for index in 0..20 {
+                    item.images
+                        .push(protocol::ImageRef::path(format!("/tmp/old-{index}.png")));
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        let items = vec![
+            ConversationItem::system("sys"),
+            user,
+            assistant,
+            image_result,
+            reasoning,
+            orphan,
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}sum")),
+        ];
+        let filtered = protocol::filter_images_for_model(&items, false);
+        assert!(filtered.omitted);
+        let assembled = estimate_items_tokens(&filtered.items);
+        let window = assembled.saturating_sub(1).max(1);
+        assert!(assembled > window);
+
+        let shrunk = shrink_assembled_history(items, assembled, window, false);
+        assert!(
+            shrunk.iter().any(|item| matches!(
+                item,
+                ConversationItem::Reasoning(reasoning) if reasoning.text.as_deref() == Some("keep this thought")
+            )),
+            "reasoning was replaced: {shrunk:?}"
+        );
+        assert!(
+            shrunk.iter().all(|item| match item {
+                ConversationItem::ToolResult(result) => result.tool_call_id != "cut",
+                _ => true,
+            }),
+            "orphan image result was written back: {shrunk:?}"
+        );
+        assert!(
+            shrunk.iter().all(|item| match item {
+                ConversationItem::ToolResult(result) => {
+                    !result.content.contains("tool image omitted")
+                }
+                ConversationItem::User(user) => !user.content.contains("image omitted"),
+                _ => true,
+            }),
+            "stored history kept an omission placeholder: {shrunk:?}"
+        );
     }
 
     #[test]

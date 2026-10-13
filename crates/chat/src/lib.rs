@@ -40,6 +40,33 @@ pub use usage::{
     TokenLedger,
 };
 
+use std::sync::Arc;
+
+use protocol::ConversationItem;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestAnchor {
+    pub history_epoch: u64,
+    pub item_count: u64,
+    pub notice_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompactSnapshot {
+    pub revision: u64,
+    pub history_epoch: u64,
+    pub items: Vec<ConversationItem>,
+    pub notice_seq: u64,
+}
+
+/// Estimates the request tokens of a compaction candidate.
+pub type CompactTokenEstimator = Arc<dyn Fn(&[ConversationItem]) -> u64 + Send + Sync>;
+
+pub struct CompactCommitBudget {
+    pub context_window: u64,
+    pub estimate: CompactTokenEstimator,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {
     #[error(transparent)]
@@ -62,6 +89,13 @@ pub enum ChatError {
     RewindRecovery(String),
     #[error("atomic batch is unsupported for this chat persistence backend")]
     AtomicBatchUnsupported,
+    #[error("concurrent mutation")]
+    ConcurrentMutation,
+    #[error("compact size exceeded")]
+    SizeExceeded,
 }
 
 pub type ChatResult<T> = Result<T, ChatError>;
+
+#[cfg(test)]
+mod subagent_notice_tests;
