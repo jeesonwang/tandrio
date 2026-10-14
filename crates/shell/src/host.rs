@@ -7,8 +7,7 @@ use crate::session::{
     self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
     publish_in_effect, sampler_config_from_route, session_event_channel, thinking_for_snapshot,
     ChangesLedger, CompactPolicy, ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot,
-    SessionEvent,
-    SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
+    SessionEvent, SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
 use agent::{Agent, AgentBuilder, AgentDefinition, DelegationPromptMode, PermissionMode};
 use chat::ChatStateHandle;
@@ -698,11 +697,7 @@ impl AgentHost {
         );
         let boot = session_boot(&sampler, &wiring, max_turns);
         let session_path = chat.path();
-        let changes = Some(open_changes_blocking(
-            false,
-            &cwd,
-            &session_path,
-        ));
+        let changes = Some(open_changes_blocking(false, &cwd, &session_path));
         let prepared = finish_session(
             cwd,
             built,

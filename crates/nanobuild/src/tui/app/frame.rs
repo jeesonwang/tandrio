@@ -315,7 +315,7 @@ impl TuiView {
         if !self.todo_hidden
             && !self.todo_scroll_manual
             && !self.rail_todo_summary
-            && todo_hit.height >= 3
+            && todo_hit.height > 0
         {
             let current = self
                 .todos

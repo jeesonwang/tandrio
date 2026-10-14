@@ -34,7 +34,7 @@ const SCHEMA: u32 = 1;
 const VERSION_BUDGET: usize = 1024 * 1024;
 const LEDGER_BUDGET: usize = 16 * 1024 * 1024;
 
-/// In-memory session change record. Disk load and save are a later task.
+/// In-memory record for one parent session. The sidecar is a separate file so a failed save can leave the previous bytes in place.
 pub struct ChangesLedger {
     parent_session_id: String,
     cwd_lex: PathBuf,
@@ -634,7 +634,9 @@ impl ChangesLedger {
 
     fn note_inflight(&self, delta: isize) {
         if delta > 0 {
-            self.saves.inflight.fetch_add(delta as usize, Ordering::SeqCst);
+            self.saves
+                .inflight
+                .fetch_add(delta as usize, Ordering::SeqCst);
             return;
         }
         let previous = self
@@ -991,11 +993,12 @@ fn record(inner: &mut Inner, pending: Pending, after: RawSnap) -> Option<DiffJob
         let baseline = store_raw(&mut inner.text_bytes, &pending.before);
         let latest = store_raw(&mut inner.text_bytes, &after);
         let zero = raw_matches(&after, &baseline);
+        let broken = matches!(baseline, Body::Unreadable);
         (
             FileRec {
                 baseline,
                 latest,
-                broken: false,
+                broken,
                 additions: None,
                 deletions: None,
                 version: 1,
@@ -1131,19 +1134,27 @@ fn apply_persist(inner: &mut Inner, op: PersistOp) -> bool {
             write_ok,
         } => {
             let origin = op_key(executor, turn, call, &path);
-            inner.pending.retain(|_, pending| {
-                pending.path != path || pending.origin != origin
-            });
+            let interrupted = inner
+                .pending
+                .values()
+                .any(|pending| pending.path == path && pending.origin != origin);
+            // A later confirmed version supersedes older unconfirmed writes,
+            // but cannot prove their continuity or establish a new baseline.
+            inner.pending.retain(|_, pending| pending.path != path);
             if let Some(origin) = origin.clone() {
                 inner.inflight_ops.remove(&origin);
                 inner.completed.insert(origin);
             }
-            if should_record(&before, &after, write_ok) {
+            if should_record(&before, &after, write_ok) || interrupted {
                 let pending = Pending {
                     origin,
                     path,
                     absolute: PathBuf::new(),
-                    before,
+                    before: if interrupted {
+                        RawSnap::Unreadable
+                    } else {
+                        before
+                    },
                 };
                 let _job = record(inner, pending, after);
                 inner.jobs.clear();
@@ -1175,9 +1186,13 @@ fn apply_rewind_ops(inner: &mut Inner, ops: &[RewindOp]) -> Vec<DiffJob> {
     for op in ops {
         match op {
             RewindOp::Confirmed { path, bytes } => {
-                if !inner.files.contains_key(path) {
+                let Some(file) = inner.files.get_mut(path) else {
                     continue;
+                };
+                if inner.pending.values().any(|pending| &pending.path == path) {
+                    file.broken = true;
                 }
+                inner.pending.retain(|_, pending| &pending.path != path);
                 changed = true;
                 if let Some(job) = restore_latest(inner, path, bytes.as_deref()) {
                     jobs.push(job);
@@ -1306,8 +1321,13 @@ fn op_key(
     }
 }
 
-fn decode_bytes(bytes: &[u8], parent_session_id: &str, cwd_canon: &Path) -> Result<Inner, ChangesError> {
-    let encoded: EncodedLedger = serde_json::from_slice(bytes).map_err(|_| ChangesError::Invalid)?;
+fn decode_bytes(
+    bytes: &[u8],
+    parent_session_id: &str,
+    cwd_canon: &Path,
+) -> Result<Inner, ChangesError> {
+    let encoded: EncodedLedger =
+        serde_json::from_slice(bytes).map_err(|_| ChangesError::Invalid)?;
     if encoded.schema != SCHEMA {
         return Err(ChangesError::Schema);
     }
@@ -1556,6 +1576,7 @@ impl Inner {
 }
 
 fn mark_unconfirmed(file: &mut FileRec) {
+    file.broken = true;
     file.visible = true;
     file.precise = false;
     file.diff_ready = false;
@@ -3065,7 +3086,10 @@ mod tests {
         )
         .await;
         let outcome = prompt(&handle, "p1", "write").await;
-        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
         let first = ready_changes(&handle).await;
         assert_eq!(file(&first, "note.txt").status, FileChangeStatus::Added);
         assert_eq!(file(&first, "note.txt").additions, Some(2));
@@ -3076,7 +3100,10 @@ mod tests {
 
         let resumed = open_resume(
             &cwd,
-            vec![write_script("note.txt", "one\n", "c2"), text_script("again")],
+            vec![
+                write_script("note.txt", "one\n", "c2"),
+                text_script("again"),
+            ],
         )
         .await;
         let loaded = ready_changes(&resumed).await;
@@ -3085,7 +3112,10 @@ mod tests {
         assert_eq!(file(&loaded, "note.txt").additions, Some(2));
         assert_eq!(loaded.totals(), Some((2, 0)));
         let outcome = prompt(&resumed, "p2", "edit").await;
-        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
         let next = ready_changes(&resumed).await;
         let note = file(&next, "note.txt");
         assert_eq!(note.status, FileChangeStatus::Added);
@@ -3111,9 +3141,15 @@ mod tests {
         )
         .await;
         let outcome = prompt(&handle, "p1", "edit").await;
-        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
         let snap = handle.changes();
-        assert!(snap.files.iter().all(|item| item.path != "keep.txt"), "{snap:?}");
+        assert!(
+            snap.files.iter().all(|item| item.path != "keep.txt"),
+            "{snap:?}"
+        );
         handle.shutdown().await.unwrap();
         drop(handle);
 
@@ -3138,7 +3174,10 @@ mod tests {
         let loaded = resumed.changes();
         assert!(loaded.files.is_empty(), "{loaded:?}");
         let outcome = prompt(&resumed, "p2", "again").await;
-        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
         let next = ready_changes(&resumed).await;
         let row = file(&next, "keep.txt");
         assert_eq!(row.status, FileChangeStatus::Modified);
@@ -3153,7 +3192,10 @@ mod tests {
         let cwd = std::fs::canonicalize(dir.path()).unwrap();
         let handle = open_new(
             &cwd,
-            vec![write_script("diff.txt", "a\nb\n", "c1"), text_script("wrote")],
+            vec![
+                write_script("diff.txt", "a\nb\n", "c1"),
+                text_script("wrote"),
+            ],
         )
         .await;
         handle
@@ -3161,7 +3203,10 @@ mod tests {
             .expect("ledger")
             .hold_diffs_for_test(true);
         let outcome = prompt(&handle, "p1", "write").await;
-        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
         let bytes = chat::read_changes_bytes(&handle.session_path())
             .unwrap()
             .expect("confirmed version saved before the diff");
@@ -3203,11 +3248,8 @@ mod tests {
         let handle = open_new(&cwd, Vec::new()).await;
         let ledger = handle.changes_ledger().expect("ledger");
         let path = cwd.join("pending.txt");
-        let ctx = ToolContext::new(cwd.clone(), CancellationToken::new()).with_change_call(call(
-            "parent",
-            "t1",
-            "c1",
-        ));
+        let ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
+            .with_change_call(call("parent", "t1", "c1"));
         let token = ledger.before_write(&ctx, &path).await.expect("pending");
         std::fs::write(&path, "disk\ncontents\n").unwrap();
         drop(token);
@@ -3234,15 +3276,24 @@ mod tests {
         let sidecar = chat::changes_path_for(&session);
         std::fs::write(&sidecar, b"not-json").unwrap();
         let before = std::fs::read(&sidecar).unwrap();
-        let resumed = open_resume(&cwd, vec![write_script("x.txt", "nope\n", "c1"), text_script("x")])
-            .await;
+        let resumed = open_resume(
+            &cwd,
+            vec![write_script("x.txt", "nope\n", "c1"), text_script("x")],
+        )
+        .await;
         let snap = resumed.changes();
         assert_eq!(snap.availability, ChangesAvailability::Unavailable);
         assert!(snap.files.is_empty(), "{snap:?}");
         let outcome = prompt(&resumed, "p1", "write").await;
-        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
         assert_eq!(std::fs::read(&sidecar).unwrap(), before);
-        assert_eq!(resumed.changes().availability, ChangesAvailability::Unavailable);
+        assert_eq!(
+            resumed.changes().availability,
+            ChangesAvailability::Unavailable
+        );
         resumed.shutdown().await.unwrap();
 
         let missing = tempfile::tempdir().unwrap();
@@ -3272,7 +3323,10 @@ mod tests {
         )
         .await;
         let outcome = prompt(&parent, "p1", "write").await;
-        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
         let first = ready_changes(&parent).await;
         assert_eq!(file(&first, "shared.txt").additions, Some(1));
         let config = parent.snapshot_for_subagent().await.expect("child config");
@@ -3356,10 +3410,7 @@ mod tests {
         ));
         let saved = ready_changes(&parent).await;
         assert_eq!(file(&saved, "kept.txt").additions, Some(1));
-        let mut old_events = parent
-            .changes_ledger()
-            .expect("ledger")
-            .subscribe_display();
+        let mut old_events = parent.changes_ledger().expect("ledger").subscribe_display();
 
         let newer = tempfile::tempdir().unwrap();
         let newer_cwd = std::fs::canonicalize(newer.path()).unwrap();
@@ -3378,7 +3429,10 @@ mod tests {
         );
         let parent_snap = settled(&parent.changes_ledger().expect("ledger")).await;
         assert_eq!(file(&parent_snap, "kept.txt").additions, Some(2));
-        assert!(switched.changes().files.is_empty(), "old parent updated the new view");
+        assert!(
+            switched.changes().files.is_empty(),
+            "old parent updated the new view"
+        );
         let _ = old_events.try_recv();
         let bytes = chat::read_changes_bytes(&parent.session_path())
             .unwrap()
@@ -3391,7 +3445,9 @@ mod tests {
             .any(|file| file["path"] == "kept.txt"));
         assert!(chat::read_changes_bytes(&switched.session_path())
             .unwrap()
-            .is_some_and(|bytes| !std::str::from_utf8(&bytes).unwrap_or("").contains("kept.txt")));
+            .is_some_and(|bytes| !std::str::from_utf8(&bytes)
+                .unwrap_or("")
+                .contains("kept.txt")));
 
         let broken = tempfile::tempdir().unwrap();
         let broken_cwd = std::fs::canonicalize(broken.path()).unwrap();
@@ -3434,7 +3490,10 @@ mod tests {
             ChangesAvailability::Unavailable
         );
         assert_eq!(parent.changes().files.len(), 1);
-        assert_eq!(std::fs::read(chat::changes_path_for(&broken_session)).unwrap(), b"{");
+        assert_eq!(
+            std::fs::read(chat::changes_path_for(&broken_session)).unwrap(),
+            b"{"
+        );
         failed.shutdown().await.unwrap();
         switched.shutdown().await.unwrap();
         parent.shutdown().await.unwrap();
@@ -3490,9 +3549,15 @@ mod tests {
             ])
             .await;
         let snap = settled(&ledger).await;
-        assert!(snap.files.iter().all(|file| file.path != "a.txt"), "{snap:?}");
+        assert!(
+            snap.files.iter().all(|file| file.path != "a.txt"),
+            "{snap:?}"
+        );
         assert_eq!(file(&snap, "b.txt").status, FileChangeStatus::Unknown);
-        assert!(snap.files.iter().all(|file| file.path != "never.txt"), "{snap:?}");
+        assert!(
+            snap.files.iter().all(|file| file.path != "never.txt"),
+            "{snap:?}"
+        );
         std::fs::write(cwd.join("a.txt"), "base\n").unwrap();
         assert!(
             commit(
@@ -3548,11 +3613,17 @@ mod tests {
         drop(handle);
         let resumed = open_resume(
             &cwd,
-            vec![write_script("note.txt", "one\n", "c2"), text_script("again")],
+            vec![
+                write_script("note.txt", "one\n", "c2"),
+                text_script("again"),
+            ],
         )
         .await;
         let outcome = prompt(&resumed, "p2", "edit").await;
-        assert!(matches!(outcome, TurnOutcome::Completed { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
         let next = ready_changes(&resumed).await;
         assert_eq!(file(&next, "note.txt").status, FileChangeStatus::Added);
         assert_eq!(file(&next, "note.txt").additions, Some(1));
@@ -3578,14 +3649,16 @@ mod tests {
         let handle = open_new(&cwd, Vec::new()).await;
         let ledger = handle.changes_ledger().expect("ledger");
         ledger.hold_diffs_for_test(true);
-        assert!(commit(
-            &ledger,
-            &cwd,
-            "note.txt",
-            "a\nb\n",
-            call("parent", "t1", "c1"),
-        )
-        .await);
+        assert!(
+            commit(
+                &ledger,
+                &cwd,
+                "note.txt",
+                "a\nb\n",
+                call("parent", "t1", "c1"),
+            )
+            .await
+        );
         let started = tokio::time::Instant::now();
         while !ledger.diff_computing() {
             if started.elapsed() > Duration::from_secs(5) {
@@ -3687,6 +3760,229 @@ mod tests {
         let stored = disk_paths(&session);
         assert!(stored.iter().any(|path| path == "a.txt"), "{stored:?}");
         assert!(stored.iter().any(|path| path == "b.txt"), "{stored:?}");
+    }
+
+    #[tokio::test]
+    async fn session_changes_failed_first_confirm_never_rebases_after_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let session = cwd.join("parent.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        std::fs::write(cwd.join("note.txt"), "origin\n").unwrap();
+        let ledger = ChangesLedger::open_new("parent".into(), cwd.clone(), session.clone()).await;
+
+        chat::persist_fault::fail_atomic_replace_after(chat::changes_path_for(&session), 1);
+        assert!(
+            commit(
+                &ledger,
+                &cwd,
+                "note.txt",
+                "origin\nfirst\n",
+                call("parent", "1", "c1")
+            )
+            .await
+        );
+        until_saved(&ledger, "note.txt", Some(1), false).await;
+        assert!(
+            commit(
+                &ledger,
+                &cwd,
+                "note.txt",
+                "origin\nfirst\nsecond\n",
+                call("parent", "2", "c2")
+            )
+            .await
+        );
+        until_saved(&ledger, "note.txt", Some(2), false).await;
+        drop(ledger);
+
+        let resumed =
+            ChangesLedger::open_resume("parent".into(), cwd.clone(), session.clone()).await;
+        assert_eq!(
+            file(&settled(&resumed).await, "note.txt").status,
+            FileChangeStatus::Unknown
+        );
+        assert!(
+            commit(
+                &resumed,
+                &cwd,
+                "note.txt",
+                "origin\nfirst\nsecond\nthird\n",
+                call("parent", "3", "c3")
+            )
+            .await
+        );
+        let continued = settled(&resumed).await;
+        assert_eq!(
+            file(&continued, "note.txt").status,
+            FileChangeStatus::Unknown,
+            "an unconfirmed first write must not rebase onto the next before image: {continued:?}"
+        );
+        assert_eq!(continued.totals(), None);
+
+        // The second write's before image is not a trustworthy zero baseline.
+        assert!(
+            commit(
+                &resumed,
+                &cwd,
+                "note.txt",
+                "origin\nfirst\n",
+                call("parent", "4", "c4")
+            )
+            .await
+        );
+        assert_eq!(
+            file(&settled(&resumed).await, "note.txt").status,
+            FileChangeStatus::Unknown
+        );
+        resumed.wait_saves().await;
+        drop(resumed);
+        let reopened = ChangesLedger::open_resume("parent".into(), cwd, session).await;
+        let again = settled(&reopened).await;
+        assert_eq!(file(&again, "note.txt").status, FileChangeStatus::Unknown);
+        assert_eq!(again.totals(), None);
+    }
+
+    #[tokio::test]
+    async fn session_changes_resume_pending_chain_stays_unknown_until_known_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let session = cwd.join("parent.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        std::fs::write(cwd.join("note.txt"), "original\n").unwrap();
+        let ledger = ChangesLedger::open_new("parent".into(), cwd.clone(), session.clone()).await;
+        assert!(
+            commit(
+                &ledger,
+                &cwd,
+                "note.txt",
+                "original\nfirst\n",
+                call("parent", "1", "c1")
+            )
+            .await
+        );
+        until_saved(&ledger, "note.txt", Some(1), true).await;
+        let ctx = context(&cwd, &ledger, &call("parent", "2", "pending"));
+        assert!(ledger
+            .before_write(&ctx, &cwd.join("note.txt"))
+            .await
+            .is_some());
+        ledger.wait_saves().await;
+        drop(ctx);
+        drop(ledger);
+
+        let resumed =
+            ChangesLedger::open_resume("parent".into(), cwd.clone(), session.clone()).await;
+        assert!(
+            commit(
+                &resumed,
+                &cwd,
+                "note.txt",
+                "original\nfirst\nsecond\n",
+                call("parent", "3", "c3")
+            )
+            .await
+        );
+        assert_eq!(
+            file(&settled(&resumed).await, "note.txt").status,
+            FileChangeStatus::Unknown
+        );
+        resumed.wait_saves().await;
+        drop(resumed);
+
+        let reopened =
+            ChangesLedger::open_resume("parent".into(), cwd.clone(), session.clone()).await;
+        assert_eq!(
+            file(&settled(&reopened).await, "note.txt").status,
+            FileChangeStatus::Unknown
+        );
+        assert!(
+            commit(
+                &reopened,
+                &cwd,
+                "note.txt",
+                "original\n",
+                call("parent", "4", "c4")
+            )
+            .await
+        );
+        assert!(
+            settled(&reopened).await.files.is_empty(),
+            "returning to the confirmed original baseline is still zero"
+        );
+        reopened.wait_saves().await;
+        drop(reopened);
+        let zero = ChangesLedger::open_resume("parent".into(), cwd, session).await;
+        assert!(
+            settled(&zero).await.files.is_empty(),
+            "an older pending operation must not resurrect a confirmed zero"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_changes_pending_rewind_zero_does_not_resurrect_after_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let session = cwd.join("parent.jsonl");
+        let path = cwd.join("note.txt");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        std::fs::write(&path, "original\n").unwrap();
+        let ledger = ChangesLedger::open_new("parent".into(), cwd.clone(), session.clone()).await;
+        assert!(
+            commit(
+                &ledger,
+                &cwd,
+                "note.txt",
+                "original\nfirst\n",
+                call("parent", "1", "c1")
+            )
+            .await
+        );
+        until_saved(&ledger, "note.txt", Some(1), true).await;
+        let ctx = context(&cwd, &ledger, &call("parent", "2", "pending"));
+        assert!(ledger.before_write(&ctx, &path).await.is_some());
+        ledger.wait_saves().await;
+        drop(ctx);
+        drop(ledger);
+
+        let resumed =
+            ChangesLedger::open_resume("parent".into(), cwd.clone(), session.clone()).await;
+        assert_eq!(
+            file(&settled(&resumed).await, "note.txt").status,
+            FileChangeStatus::Unknown
+        );
+        std::fs::write(&path, "original\n").unwrap();
+        resumed
+            .apply_rewind(&[RewindRestore::Confirmed {
+                path,
+                bytes: Some(b"original\n".to_vec()),
+            }])
+            .await;
+        resumed.wait_saves().await;
+        assert!(settled(&resumed).await.files.is_empty());
+        drop(resumed);
+
+        let reopened = ChangesLedger::open_resume("parent".into(), cwd.clone(), session).await;
+        assert!(
+            settled(&reopened).await.files.is_empty(),
+            "a confirmed rewind must supersede the older pending write"
+        );
+        assert!(
+            commit(
+                &reopened,
+                &cwd,
+                "note.txt",
+                "original\nnext\n",
+                call("parent", "3", "c3")
+            )
+            .await
+        );
+        assert_eq!(
+            file(&settled(&reopened).await, "note.txt").status,
+            FileChangeStatus::Unknown,
+            "rewind must not repair an unconfirmed chain into an intact one"
+        );
+        reopened.wait_saves().await;
     }
 
     #[tokio::test]
@@ -4007,17 +4303,13 @@ mod tests {
             .unwrap()
             .expect("sidecar");
         let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let disk_version = stored["files"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find_map(|file| {
-                if file["path"].as_str() == Some("a.txt") {
-                    file["version"].as_u64()
-                } else {
-                    None
-                }
-            });
+        let disk_version = stored["files"].as_array().unwrap().iter().find_map(|file| {
+            if file["path"].as_str() == Some("a.txt") {
+                file["version"].as_u64()
+            } else {
+                None
+            }
+        });
         assert_eq!(
             disk_version,
             Some(2),
@@ -4065,7 +4357,13 @@ mod tests {
         let left = ChangesLedger::open_resume("parent".into(), cwd.clone(), session.clone()).await;
         let right = ChangesLedger::open_resume("parent".into(), cwd.clone(), session.clone()).await;
         let left_write = commit(&left, &cwd, "left.txt", "L\n", call("parent", "1", "left"));
-        let right_write = commit(&right, &cwd, "right.txt", "R\n", call("parent", "1", "right"));
+        let right_write = commit(
+            &right,
+            &cwd,
+            "right.txt",
+            "R\n",
+            call("parent", "1", "right"),
+        );
         let (left_ok, right_ok) = tokio::join!(left_write, right_write);
         assert!(left_ok && right_ok);
         left.wait_saves().await;

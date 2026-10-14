@@ -163,9 +163,10 @@ async fn commit_rewind(
         restored: restores
             .iter()
             .filter_map(|restore| match restore {
-                super::changes::RewindRestore::Confirmed { path, bytes: Some(_) } => {
-                    Some(path.clone())
-                }
+                super::changes::RewindRestore::Confirmed {
+                    path,
+                    bytes: Some(_),
+                } => Some(path.clone()),
                 _ => None,
             })
             .collect(),
@@ -189,7 +190,11 @@ fn rewind_restores(txn: &RewindTransaction) -> Vec<super::changes::RewindRestore
         .filter(|op| op.applied)
         .map(|op| super::changes::RewindRestore::Confirmed {
             path: op.path.clone(),
-            bytes: op.restore_to.content.as_ref().map(|text| text.as_bytes().to_vec()),
+            bytes: op
+                .restore_to
+                .content
+                .as_ref()
+                .map(|text| text.as_bytes().to_vec()),
         })
         .collect()
 }

@@ -7978,3 +7978,27 @@ fn settings_missing_config_path_keeps_persisted_rows() {
         6
     );
 }
+
+#[tokio::test]
+async fn no_ledger_changes_subscription_stays_pending() {
+    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "test".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/test.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let mut changes = handle.subscribe_changes();
+    let mut other = handle.subscribe_changes();
+    let pending = timeout(Duration::from_millis(40), changes.recv()).await;
+    assert!(
+        pending.is_err(),
+        "a session without a ledger must not close the changes subscription"
+    );
+    assert!(timeout(Duration::from_millis(40), other.recv())
+        .await
+        .is_err());
+}

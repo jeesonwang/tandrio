@@ -1895,12 +1895,11 @@ fn todo_list_wheel_scrolls_past_the_fifth_task() {
     v.draw().unwrap();
     assert!(buffer_has(&v, "task 0"));
     assert!(!buffer_has(&v, "task 5"));
-    let y = (0..v.height)
-        .find(|y| buffer_row(&v, *y).contains("task 0"))
-        .unwrap();
+    let area = v.geometry.todo_list_area;
+    let y = find_row_in(&v, area, "task 0").unwrap();
     v.handle_crossterm(Event::Mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
-        column: 4,
+        column: area.x + 2,
         row: y,
         modifiers: KeyModifiers::NONE,
     }));

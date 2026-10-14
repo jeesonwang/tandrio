@@ -10,10 +10,7 @@ const CHANGES_FILE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// `<id>.jsonl` becomes `<id>.jsonl.changes.json`. The extension is not replaced.
 pub fn changes_path_for(session_path: &Path) -> PathBuf {
-    let mut name = session_path
-        .file_name()
-        .unwrap_or_default()
-        .to_os_string();
+    let mut name = session_path.file_name().unwrap_or_default().to_os_string();
     name.push(".changes.json");
     session_path.with_file_name(name)
 }
@@ -109,7 +106,9 @@ pub fn with_changes_lock<T>(
 fn process_mutex(path: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = locks.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut map = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     map.entry(path.to_path_buf())
         .or_insert_with(|| Arc::new(Mutex::new(())))
         .clone()
@@ -128,9 +127,21 @@ fn lock_file(session_path: &Path) -> io::Result<FileLock> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(&path)?;
-    persist::tighten_file_mode(&path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "changes lock must be a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -164,7 +175,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::{
-        changes_lock_path, changes_path_for, read_changes_bytes, write_changes_bytes_atomic,
+        changes_lock_path, changes_path_for, read_changes_bytes, with_changes_lock,
+        write_changes_bytes_atomic,
     };
     use crate::persist::fault;
     use crate::remove_session_artifacts;
@@ -199,7 +211,9 @@ mod tests {
         fault::fail_atomic_replace_for(path.clone());
         let error = write_changes_bytes_atomic(&session, b"next").unwrap_err();
         assert!(
-            error.to_string().contains("injected atomic replace failure"),
+            error
+                .to_string()
+                .contains("injected atomic replace failure"),
             "{error}"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -219,6 +233,31 @@ mod tests {
         let error = write_changes_bytes_atomic(&session, b"overwrite").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(std::fs::read(&target).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn session_changes_store_lock_rejects_symlink_without_changing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("sess.jsonl");
+        let target = dir.path().join("outside.txt");
+        std::fs::write(&target, b"unchanged").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, changes_lock_path(&session)).unwrap();
+        let mut entered = false;
+        let result = with_changes_lock(&session, || {
+            entered = true;
+            Ok(())
+        });
+        assert!(result.is_err(), "a symlink must not become the ledger lock");
+        assert!(
+            !entered,
+            "the transaction must not run with an invalid lock"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"unchanged");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 
     #[tokio::test]

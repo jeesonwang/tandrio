@@ -1,6 +1,12 @@
 use super::*;
 
-fn changes_paint_key(snapshot: &tools::SessionChangesSnapshot) -> (tools::ChangesAvailability, bool, Vec<tools::FileChangeSnapshot>) {
+fn changes_paint_key(
+    snapshot: &tools::SessionChangesSnapshot,
+) -> (
+    tools::ChangesAvailability,
+    bool,
+    Vec<tools::FileChangeSnapshot>,
+) {
     (
         snapshot.availability,
         snapshot.durable,

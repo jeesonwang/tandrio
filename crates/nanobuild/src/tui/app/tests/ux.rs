@@ -65,6 +65,17 @@ fn ux_compact_layout_keeps_context_and_complete_cards() {
 }
 
 #[test]
+fn ux_left_todo_summary_keeps_following_current_item() {
+    let mut v = crowded_view(60, 18);
+    v.draw().unwrap();
+    assert_eq!(v.geometry.rail_area.width, 0);
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    assert!(!v.todo_scroll_manual);
+    assert_eq!(v.todo_scroll, 4);
+    assert!(buffer_has(&v, "current work"), "{}", v.test_backend());
+}
+
+#[test]
 fn ux_queue_summary_can_be_opened_with_mouse_and_keyboard() {
     let mut v = crowded_view(80, 24);
     v.draw().unwrap();

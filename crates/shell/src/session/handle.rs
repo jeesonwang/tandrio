@@ -105,6 +105,9 @@ pub struct SessionHandle {
     hub: SessionHub,
     shutdown_gate: ShutdownGate,
     changes: Option<Arc<super::ChangesLedger>>,
+    /// Keeps a no-ledger subscription pending. A dropped sender would make
+    /// `recv` ready forever and spin the session loop.
+    changes_keepalive: Mutex<Vec<mpsc::UnboundedSender<tools::SessionChangesSnapshot>>>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -149,6 +152,7 @@ impl SessionHandle {
             hub: SessionHub::new(),
             shutdown_gate: ShutdownGate::new(),
             changes: None,
+            changes_keepalive: Mutex::new(Vec::new()),
         }
     }
 
@@ -175,10 +179,18 @@ impl SessionHandle {
     }
 
     pub fn subscribe_changes(&self) -> mpsc::UnboundedReceiver<tools::SessionChangesSnapshot> {
-        match &self.changes {
-            Some(ledger) => ledger.subscribe_display(),
-            None => mpsc::unbounded_channel().1,
+        let mut keepalive = self
+            .changes_keepalive
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(ledger) = &self.changes {
+            keepalive.clear();
+            return ledger.subscribe_display();
         }
+        let (tx, rx) = mpsc::unbounded_channel();
+        keepalive.retain(|tx| !tx.is_closed());
+        keepalive.push(tx);
+        rx
     }
 
     pub(crate) fn with_inject_pause(

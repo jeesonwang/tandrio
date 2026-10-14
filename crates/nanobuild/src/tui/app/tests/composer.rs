@@ -2310,12 +2310,11 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
         generation: 1,
     });
     v.draw().unwrap();
-    let y = (0..v.height)
-        .find(|y| buffer_row(&v, *y).contains("task 0"))
-        .unwrap();
+    let area = v.geometry.todo_list_area;
+    let y = find_row_in(&v, area, "task 0").unwrap();
     v.handle_crossterm(Event::Mouse(MouseEvent {
         kind: MouseEventKind::ScrollDown,
-        column: 4,
+        column: area.x + 2,
         row: y,
         modifiers: KeyModifiers::NONE,
     }));
@@ -2337,12 +2336,11 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
     assert!(buffer_has(&v, "0/7 done"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "task 0"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "task 5"), "{}", v.test_backend());
-    let summary_y = (0..v.height)
-        .find(|y| buffer_row(&v, *y).contains("0/7 done"))
-        .unwrap();
+    let summary_area = v.geometry.todo_list_area;
+    let summary_y = find_row_in(&v, summary_area, "0/7 done").unwrap();
     v.handle_crossterm(Event::Mouse(MouseEvent {
         kind: MouseEventKind::ScrollUp,
-        column: 4,
+        column: summary_area.x + 2,
         row: summary_y,
         modifiers: KeyModifiers::NONE,
     }));
@@ -2350,7 +2348,7 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
     assert!(v.follow, "wheel on the summary must not scroll the list");
     v.handle_crossterm(Event::Mouse(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: 4,
+        column: summary_area.x + 2,
         row: summary_y,
         modifiers: KeyModifiers::NONE,
     }));
@@ -2392,7 +2390,7 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
             },
             tools::TodoItem {
                 id: "n".into(),
-                content: "ship the summary".into(),
+                content: "ship".into(),
                 status: tools::TodoStatus::InProgress,
             },
             tools::TodoItem {
@@ -2408,7 +2406,7 @@ fn todo_list_ctrl_t_hides_and_shows_the_card() {
     assert!(v.todo_hidden);
     assert_eq!(v.geometry.todo_list_area.height, 1);
     assert!(buffer_has(&v, "1/3 done"), "{}", v.test_backend());
-    assert!(buffer_has(&v, "ship the summary"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "▶ ship"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "still waiting"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "already shipped"), "{}", v.test_backend());
 

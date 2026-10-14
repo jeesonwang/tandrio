@@ -61,6 +61,28 @@ fn publish_bound_changes(
     }
 }
 
+/// Apply the ledger's current snapshot before the next frame. A rewind report
+/// can mark the view dirty while the published snapshot is still queued, and
+/// the frame clock would otherwise paint the previous Changes block.
+fn sync_changes_now(
+    view: &mut dyn SessionView,
+    handle: &SessionHandle,
+    changes_rx: &mut mpsc::UnboundedReceiver<tools::SessionChangesSnapshot>,
+) -> bool {
+    loop {
+        match changes_rx.try_recv() {
+            Ok(snapshot) => view.set_changes(&snapshot),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                view.set_changes(&handle.changes());
+                return false;
+            }
+        }
+    }
+    view.set_changes(&handle.changes());
+    true
+}
+
 fn clear_unconfirmed_on_ack(queue: &mut PromptQueueView, view: &mut dyn SessionView, clear: bool) {
     if !clear {
         return;
@@ -309,6 +331,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     view.bind_subagent_reader(rt.handle.subagent_control());
     publish_running_tasks(view, &rt.handle);
     let mut changes_rx = rt.handle.subscribe_changes();
+    let mut changes_open = true;
     publish_bound_changes(view, &rt.handle, &mut changes_rx);
 
     if let Some(text) = first_prompt {
@@ -629,6 +652,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             }, if rt.rewind_rx.is_some() => {
                 rt.rewind_rx = None;
                 publish_running_tasks(view, &rt.handle);
+                changes_open = sync_changes_now(view, &rt.handle, &mut changes_rx);
                 match rewind {
                     Some(Ok(report)) => {
                         if report.message == "rewound" {
@@ -717,6 +741,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         refresh_route_chrome(&mut rt, view);
                         view.bind_subagent_reader(rt.handle.subagent_control());
                         changes_rx = rt.handle.subscribe_changes();
+                        changes_open = true;
                         publish_bound_changes(view, &rt.handle, &mut changes_rx);
                     }
                     Err(err) => {
@@ -770,9 +795,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                 }
             },
-            snapshot = changes_rx.recv() => {
-                if let Some(snapshot) = snapshot {
-                    view.set_changes(&snapshot);
+            snapshot = changes_rx.recv(), if changes_open => {
+                match snapshot {
+                    Some(snapshot) => view.set_changes(&snapshot),
+                    None => changes_open = false,
                 }
             },
             _ = ticks.tick(), if view.needs_frame() || view.needs_running_task_poll() => {

@@ -122,10 +122,7 @@ impl ChildSessionFactory {
         self
     }
 
-    pub(crate) fn with_changes_if_absent(
-        self,
-        ledger: Option<Arc<crate::ChangesLedger>>,
-    ) -> Self {
+    pub(crate) fn with_changes_if_absent(self, ledger: Option<Arc<crate::ChangesLedger>>) -> Self {
         if self.changes.is_some() {
             return self;
         }
