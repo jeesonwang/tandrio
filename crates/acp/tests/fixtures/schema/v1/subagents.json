@@ -1,0 +1,25 @@
+[
+  {
+    "sessionUpdate": "subagent_update",
+    "sessionId": "child_1",
+    "title": "worker"
+  },
+  {
+    "sessionUpdate": "session_message",
+    "messageId": "m_child",
+    "content": [
+      {
+        "type": "text",
+        "text": "hello"
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "session_message_chunk",
+    "messageId": "m_child",
+    "content": {
+      "type": "text",
+      "text": "hello"
+    }
+  }
+]

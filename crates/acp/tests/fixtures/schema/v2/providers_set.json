@@ -1,0 +1,5 @@
+{
+  "providerId": "anthropic",
+  "apiType": "anthropic",
+  "baseUrl": "https://api.anthropic.com"
+}

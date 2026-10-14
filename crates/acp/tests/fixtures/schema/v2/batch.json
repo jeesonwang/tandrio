@@ -1,0 +1,23 @@
+[
+  {
+    "jsonrpc": "2.0",
+    "id": "new-1",
+    "method": "session/new",
+    "params": {
+      "cwd": "/tmp"
+    }
+  },
+  {
+    "jsonrpc": "2.0",
+    "id": "bad-1",
+    "method": "session/nope",
+    "params": {}
+  },
+  {
+    "jsonrpc": "2.0",
+    "method": "session/cancel",
+    "params": {
+      "sessionId": "not-created"
+    }
+  }
+]

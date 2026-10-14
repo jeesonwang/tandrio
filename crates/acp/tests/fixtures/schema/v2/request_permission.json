@@ -1,0 +1,24 @@
+{
+  "sessionId": "sess_789xyz",
+  "title": "Read file",
+  "description": "Read a workspace file",
+  "subject": {
+    "type": "tool_call",
+    "toolCall": {
+      "toolCallId": "call_001",
+      "title": "Read file"
+    }
+  },
+  "options": [
+    {
+      "optionId": "allow",
+      "name": "Allow once",
+      "kind": "allow_once"
+    },
+    {
+      "optionId": "reject",
+      "name": "Reject once",
+      "kind": "reject_once"
+    }
+  ]
+}

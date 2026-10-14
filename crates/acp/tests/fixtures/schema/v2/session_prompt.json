@@ -1,0 +1,14 @@
+{
+  "sessionId": "sess_789xyz",
+  "prompt": [
+    {
+      "type": "text",
+      "text": "hello"
+    },
+    {
+      "type": "resource_link",
+      "name": "notes",
+      "uri": "file:///tmp/notes.txt"
+    }
+  ]
+}

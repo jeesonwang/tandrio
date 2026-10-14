@@ -1,0 +1,141 @@
+[
+  {
+    "sessionUpdate": "user_message_chunk",
+    "messageId": "user_1",
+    "content": {
+      "type": "text",
+      "text": "hello"
+    }
+  },
+  {
+    "sessionUpdate": "user_message",
+    "messageId": "user_1",
+    "content": [
+      {
+        "type": "text",
+        "text": "hello"
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "agent_1",
+    "content": {
+      "type": "text",
+      "text": "Paris"
+    }
+  },
+  {
+    "sessionUpdate": "agent_message",
+    "messageId": "agent_1",
+    "content": [
+      {
+        "type": "text",
+        "text": "Paris"
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "agent_thought_chunk",
+    "messageId": "thought_1",
+    "content": {
+      "type": "text",
+      "text": "thinking"
+    }
+  },
+  {
+    "sessionUpdate": "agent_thought",
+    "messageId": "thought_1",
+    "content": [
+      {
+        "type": "text",
+        "text": "thinking"
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "state_update",
+    "state": "running"
+  },
+  {
+    "sessionUpdate": "tool_call_content_chunk",
+    "toolCallId": "call_001",
+    "content": {
+      "type": "content",
+      "content": {
+        "type": "text",
+        "text": "chunk"
+      }
+    }
+  },
+  {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "call_001",
+    "title": "Read file",
+    "status": "in_progress"
+  },
+  {
+    "sessionUpdate": "terminal_update",
+    "terminalId": "term_1",
+    "command": "ls"
+  },
+  {
+    "sessionUpdate": "terminal_output_chunk",
+    "terminalId": "term_1",
+    "data": "aGk="
+  },
+  {
+    "sessionUpdate": "plan_update",
+    "plan": {
+      "type": "items",
+      "planId": "plan_1",
+      "entries": [
+        {
+          "content": "Inspect the crate",
+          "priority": "high",
+          "status": "pending"
+        }
+      ]
+    }
+  },
+  {
+    "sessionUpdate": "available_commands_update",
+    "availableCommands": [
+      {
+        "name": "compact",
+        "description": "Compact the session"
+      }
+    ]
+  },
+  {
+    "sessionUpdate": "config_option_update",
+    "configOptions": []
+  },
+  {
+    "sessionUpdate": "session_info_update",
+    "title": "ACP fixture"
+  },
+  {
+    "sessionUpdate": "usage_update",
+    "used": 12,
+    "size": 128000
+  },
+  {
+    "sessionUpdate": "notice",
+    "severity": "info",
+    "title": "Retrying"
+  },
+  {
+    "sessionUpdate": "compaction_update",
+    "compactionId": "cmp_1",
+    "status": "in_progress"
+  },
+  {
+    "sessionUpdate": "compaction_summary_chunk",
+    "compactionId": "cmp_1",
+    "content": {
+      "type": "text",
+      "text": "summary"
+    }
+  }
+]
