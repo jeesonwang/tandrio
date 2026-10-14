@@ -155,8 +155,10 @@ fn finished(call_id: &str, name: &str, ok: bool, preview: &str) -> SessionEvent 
 }
 
 fn row_text(v: &TuiView, needle: &str) -> String {
-    let y = find_row(v, needle).unwrap_or_else(|| panic!("missing {needle}\n{}", buffer_text(v)));
-    buffer_row(v, y)
+    let area = v.geometry.transcript_area;
+    let y = find_row_in(v, area, needle)
+        .unwrap_or_else(|| panic!("missing {needle}\n{}", buffer_text(v)));
+    buffer_row_in(v, area, y)
 }
 
 fn spawn_preview(agent_id: &str, status: &str, submission_id: &str) -> String {
@@ -588,7 +590,9 @@ fn child_permission_stays_off_the_parent_transcript() {
     assert_eq!(tool_summary(&v, "call-1").as_deref(), Some("src/lib.rs"));
     assert_eq!(tool_status(&v, "call-1"), Some(ToolStatus::Running));
     assert_eq!(
-        v.permission.as_ref().and_then(|card| card.source_agent_id.as_deref()),
+        v.permission
+            .as_ref()
+            .and_then(|card| card.source_agent_id.as_deref()),
         Some("aa11")
     );
     v.permission_resolved(false);
@@ -837,9 +841,14 @@ fn subagent_view_agents_list_scrolls_to_later_id() {
     v.set_subagents(&rows);
     v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
     v.draw().expect("draw");
-    assert!(buffer_has(&v, "Alpha first"), "{}", buffer_text(&v));
+    let body = v.geometry.card_layout.as_ref().unwrap().body;
     assert!(
-        !buffer_has(&v, "Omega target"),
+        find_row_in(&v, body, "Alpha first").is_some(),
+        "{}",
+        buffer_text(&v)
+    );
+    assert!(
+        find_row_in(&v, body, "Omega target").is_none(),
         "later row was visible before scrolling\n{}",
         buffer_text(&v)
     );
@@ -849,12 +858,12 @@ fn subagent_view_agents_list_scrolls_to_later_id() {
     }
     assert_eq!(v.overlays.agents.as_ref().expect("agents").selected, target);
     v.draw().expect("draw");
-    assert!(buffer_has(&v, "Omega target"), "{}", buffer_text(&v));
-    let y = find_row(&v, "Omega target").expect("later row");
+    let body = v.geometry.card_layout.as_ref().unwrap().body;
+    let y = find_row_in(&v, body, "Omega target").expect("later row in the card");
     let selected_bg = rgb(crate::tui::SLASH_SEL);
     let buf = v.test_backend().buffer();
     assert!(
-        (0..buf.area().width).any(|x| buf[(x, y)].bg == selected_bg),
+        (body.x..body.right()).any(|x| buf[(x, y)].bg == selected_bg),
         "later row is not the selected row\n{}",
         buffer_text(&v)
     );
@@ -1058,15 +1067,25 @@ fn subagent_row_replaces_the_tool_card() {
     assert!(!painted.contains("Send quote line"), "{painted}");
     assert!(!painted.contains("NOTICE-BODY-NOT-QUOTE"), "{painted}");
     assert!(
-        find_row(&with_snap, "Snapshot wins").unwrap()
-            < find_row(&with_snap, "BETWEEN-NOTICE-AND-SEND").unwrap(),
+        find_row_in(
+            &with_snap,
+            with_snap.geometry.transcript_area,
+            "Snapshot wins"
+        )
+        .unwrap()
+            < find_row_in(
+                &with_snap,
+                with_snap.geometry.transcript_area,
+                "BETWEEN-NOTICE-AND-SEND"
+            )
+            .unwrap(),
         "snapshot row left the notice\n{painted}"
     );
 }
 
 #[test]
 fn subagent_row_updates_in_place() {
-    let mut v = TuiView::headless_for_test(90, 24);
+    let mut v = TuiView::headless_for_test(120, 24);
     v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
     v.apply_event(&SessionEvent::TextDelta {
         text: "PARENT-VISIBLE".into(),
@@ -1100,7 +1119,8 @@ fn subagent_row_updates_in_place() {
     assert!(!painted.contains("CHILD-STREAM-BODY"), "{painted}");
     assert!(!painted.contains("CHILD-TRANSCRIPT-BODY"), "{painted}");
     assert!(!assistant_text(&v).contains("CHILD-STREAM-BODY"));
-    let row_y = find_row(&v, "Inspect auth middleware").expect("row");
+    let row_y =
+        find_row_in(&v, v.geometry.transcript_area, "Inspect auth middleware").expect("row");
 
     child.status = SubagentStatus::Completed;
     child.segment_started_at = Some("2020-01-01T00:00:00.000Z".into());
@@ -1124,7 +1144,7 @@ fn subagent_row_updates_in_place() {
     assert!(!row.contains("steer"), "{row}");
     assert!(!row.contains("·"), "{row}");
     assert_eq!(
-        find_row(&v, "Inspect auth middleware"),
+        find_row_in(&v, v.geometry.transcript_area, "Inspect auth middleware"),
         Some(row_y),
         "completed row moved\n{painted}"
     );

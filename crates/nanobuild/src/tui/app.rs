@@ -194,6 +194,8 @@ pub(crate) struct FrameGeometry {
     confirmation_area: Rect,
     cue_area: Rect,
     cue_button: Rect,
+    /// Right rail from the last committed frame. Empty when the rail is closed.
+    rail_area: Rect,
     #[cfg(test)]
     footer_area: Rect,
     pub(crate) card_layout: Option<CardLayout>,
@@ -269,6 +271,16 @@ pub struct TuiView {
     pub(crate) editing_queue: Option<QueueEditSession>,
     pub(crate) permission: Option<PermissionCardState>,
     subagents: Vec<tools::SubagentSnapshot>,
+    changes: tools::SessionChangesSnapshot,
+    bound_changes_session: String,
+    changes_generation: u64,
+    running: Vec<tools::RunningTaskSnapshot>,
+    /// Rail body height from the last layout trial. Zero before the rail is measured.
+    rail_budget_height: u16,
+    /// Last layout kept the full width because the mode was not Normal.
+    rail_layout_suppressed: bool,
+    /// Elapsed labels painted for live subagents. Used to redraw only when they change.
+    painted_subagent_elapsed: Option<String>,
     pub(crate) overlays: OverlayHost,
     skill_slash: Vec<SkillSlashEntry>,
     mention_list: Option<Vec<String>>,
@@ -298,6 +310,10 @@ pub struct TuiView {
     todo_scroll_manual: bool,
     todo_generation: u64,
     todo_hidden: bool,
+    /// Rail summary, including a height concession, eats the wheel without scrolling.
+    rail_todo_summary: bool,
+    /// Left-stack columns used to wrap the transcript. `None` before the first frame.
+    frame_stack_cols: Option<usize>,
     scrollback: ScrollbackCache,
     pub(crate) geometry: FrameGeometry,
     pub(crate) last_permission_click: Option<(Instant, usize)>,
@@ -319,6 +335,9 @@ pub struct TuiView {
     text_selection: Option<TextSelectionState>,
     pub(crate) permission_text_selection: Option<permission_overlay::PermissionTextSelectionState>,
     pointer_dragged: bool,
+    /// Left button went down on the rail. The gesture is ignored until release,
+    /// even if the pointer leaves the rail or the rail closes.
+    rail_press: bool,
     /// Last mouse position, used to restyle interactive controls.
     pointer_position: Option<Position>,
     /// Header already selected in scrollback on mouse-down. Release toggles
@@ -406,6 +425,13 @@ impl TuiView {
             editing_queue: None,
             permission: None,
             subagents: Vec::new(),
+            changes: empty_session_changes(),
+            bound_changes_session: String::new(),
+            changes_generation: 0,
+            running: Vec::new(),
+            rail_budget_height: 0,
+            rail_layout_suppressed: false,
+            painted_subagent_elapsed: None,
             overlays: OverlayHost::default(),
             skill_slash: Vec::new(),
             mention_list: None,
@@ -435,6 +461,8 @@ impl TuiView {
             todo_scroll_manual: false,
             todo_generation: 0,
             todo_hidden: false,
+            rail_todo_summary: false,
+            frame_stack_cols: None,
             scrollback: ScrollbackCache::new(),
             geometry: FrameGeometry::new(width, height),
             last_permission_click: None,
@@ -456,6 +484,7 @@ impl TuiView {
             text_selection: None,
             permission_text_selection: None,
             pointer_dragged: false,
+            rail_press: false,
             pointer_position: None,
             header_toggle_arm: None,
             subagent_open_request: None,
@@ -572,7 +601,7 @@ impl TuiView {
         if self.geometry.todo_list_area.height == 0 || !self.geometry.todo_list_area.contains(pos) {
             return false;
         }
-        if self.todo_hidden {
+        if self.todo_hidden || self.rail_todo_summary {
             return true;
         }
         self.todo_scroll_manual = true;
@@ -639,6 +668,16 @@ impl TuiView {
             TuiTerminal::Test(t) => t.backend_mut(),
             TuiTerminal::Crossterm(_) => panic!("expected TestBackend"),
         }
+    }
+}
+
+fn empty_session_changes() -> tools::SessionChangesSnapshot {
+    tools::SessionChangesSnapshot {
+        parent_session_id: String::new(),
+        revision: 0,
+        availability: tools::ChangesAvailability::Ready,
+        durable: true,
+        files: Vec::new(),
     }
 }
 

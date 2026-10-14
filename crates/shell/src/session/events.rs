@@ -37,6 +37,8 @@ pub enum SessionOperation {
     Rewinding,
 }
 
+// Changes snapshots stay on `ChangesLedger::subscribe_display`. They are not
+// session events, so a diff cannot wake the model or start a turn.
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
     StreamStarted,

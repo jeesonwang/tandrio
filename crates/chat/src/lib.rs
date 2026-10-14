@@ -1,4 +1,5 @@
 mod actor;
+mod changes;
 mod commands;
 mod compact;
 mod handle;
@@ -10,6 +11,10 @@ mod session_id;
 mod session_preview;
 pub mod usage;
 
+pub use changes::{
+    changes_lock_path, changes_path_for, read_changes_bytes, with_changes_lock,
+    write_changes_bytes_atomic,
+};
 pub use compact::{
     assemble_compacted_history, assemble_compacted_history_with, drop_extra_compaction_reminders,
     drop_working_tail, fit_conversation_to_budget, fit_skeleton_working_tail, is_compactable,

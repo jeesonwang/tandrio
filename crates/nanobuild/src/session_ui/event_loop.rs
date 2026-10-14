@@ -44,6 +44,45 @@ fn refresh_route_chrome(rt: &mut SessionRuntime, view: &mut dyn SessionView) {
     view.set_context_window(rt.status.context_window);
 }
 
+fn publish_running_tasks(view: &mut dyn SessionView, handle: &SessionHandle) {
+    let tasks = handle.running_tasks();
+    view.set_running_tasks(&tasks);
+}
+
+fn publish_bound_changes(
+    view: &mut dyn SessionView,
+    handle: &SessionHandle,
+    changes_rx: &mut tokio::sync::mpsc::UnboundedReceiver<tools::SessionChangesSnapshot>,
+) {
+    view.bind_changes(&handle.session_id());
+    view.set_changes(&handle.changes());
+    while let Ok(snapshot) = changes_rx.try_recv() {
+        view.set_changes(&snapshot);
+    }
+}
+
+/// Apply the ledger's current snapshot before the next frame. A rewind report
+/// can mark the view dirty while the published snapshot is still queued, and
+/// the frame clock would otherwise paint the previous Changes block.
+fn sync_changes_now(
+    view: &mut dyn SessionView,
+    handle: &SessionHandle,
+    changes_rx: &mut mpsc::UnboundedReceiver<tools::SessionChangesSnapshot>,
+) -> bool {
+    loop {
+        match changes_rx.try_recv() {
+            Ok(snapshot) => view.set_changes(&snapshot),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                view.set_changes(&handle.changes());
+                return false;
+            }
+        }
+    }
+    view.set_changes(&handle.changes());
+    true
+}
+
 fn clear_unconfirmed_on_ack(queue: &mut PromptQueueView, view: &mut dyn SessionView, clear: bool) {
     if !clear {
         return;
@@ -290,6 +329,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         Err(_) => view.system("subagent list unavailable", SystemKind::Error),
     }
     view.bind_subagent_reader(rt.handle.subagent_control());
+    publish_running_tasks(view, &rt.handle);
+    let mut changes_rx = rt.handle.subscribe_changes();
+    let mut changes_open = true;
+    publish_bound_changes(view, &rt.handle, &mut changes_rx);
 
     if let Some(text) = first_prompt {
         if !text.is_empty() {
@@ -313,6 +356,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
             },
             event = events.recv(), if rt.delete_rx.is_none() => match event {
                 Some(event) => {
+                    publish_running_tasks(view, &rt.handle);
                     view.apply_event(&event);
                     if let SessionEvent::SubagentUpdated { snapshot } = &event {
                         let drop_permissions = match rt.handle.subagents().await {
@@ -607,6 +651,8 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
             }, if rt.rewind_rx.is_some() => {
                 rt.rewind_rx = None;
+                publish_running_tasks(view, &rt.handle);
+                changes_open = sync_changes_now(view, &rt.handle, &mut changes_rx);
                 match rewind {
                     Some(Ok(report)) => {
                         if report.message == "rewound" {
@@ -694,6 +740,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         rt.status.used_tokens = None;
                         refresh_route_chrome(&mut rt, view);
                         view.bind_subagent_reader(rt.handle.subagent_control());
+                        changes_rx = rt.handle.subscribe_changes();
+                        changes_open = true;
+                        publish_bound_changes(view, &rt.handle, &mut changes_rx);
                     }
                     Err(err) => {
                         view.system(&err, SystemKind::Error);
@@ -729,6 +778,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 }
             }, if term_rx.is_some() => match term {
                 Some(ev) => {
+                    publish_running_tasks(view, &rt.handle);
                     if let Some(input) = view.handle_terminal(ev) {
                         if let Some(code) = rt.dispatch_input(input, view).await {
                             return finish_session_loop(view, rt.replace_phase, code);
@@ -745,7 +795,16 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                 }
             },
-            _ = ticks.tick(), if view.needs_frame() => view.tick(Instant::now()),
+            snapshot = changes_rx.recv(), if changes_open => {
+                match snapshot {
+                    Some(snapshot) => view.set_changes(&snapshot),
+                    None => changes_open = false,
+                }
+            },
+            _ = ticks.tick(), if view.needs_frame() || view.needs_running_task_poll() => {
+                publish_running_tasks(view, &rt.handle);
+                view.tick(Instant::now());
+            },
             _ = branch_polls.tick(), if view.branch_poll_interval().is_some() => {
                 view.tick(Instant::now())
             },

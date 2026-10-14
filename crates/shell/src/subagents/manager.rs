@@ -77,6 +77,7 @@ pub struct SubagentParent {
     parent_input: Arc<ParentInputWatch>,
     notice_hold: Arc<Mutex<Option<NoticePublishHold>>>,
     announce_hold: Arc<Mutex<Option<NoticeAnnounceHold>>>,
+    changes: Option<Arc<crate::ChangesLedger>>,
 }
 
 impl SubagentParent {
@@ -105,7 +106,12 @@ impl SubagentParent {
             parent_input: handle.parent_input(),
             notice_hold: Arc::clone(&handle.hub().notice_hold),
             announce_hold: Arc::clone(&handle.hub().announce_hold),
+            changes: handle.changes_ledger(),
         })
+    }
+
+    pub(crate) fn changes(&self) -> Option<Arc<crate::ChangesLedger>> {
+        self.changes.clone()
     }
 
     fn set_notice_publish_hold(&self, hold: Option<NoticePublishHold>) {
@@ -577,6 +583,7 @@ pub struct SubagentManager {
 
 impl SubagentManager {
     pub fn new(parent: SubagentParent, factory: ChildSessionFactory, boot: SubagentBoot) -> Self {
+        let factory = factory.with_changes_if_absent(parent.changes());
         let disk_total = boot.records.len();
         let mut records = BTreeMap::new();
         for record in retain_hot_cache(boot.records) {

@@ -285,6 +285,8 @@ mod permission_preview_tests {
             write_guard: None,
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         }
     }
 

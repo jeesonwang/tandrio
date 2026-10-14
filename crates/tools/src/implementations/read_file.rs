@@ -328,6 +328,8 @@ mod tests {
             )),
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         };
         let read = ReadFileTool
             .run(
@@ -393,6 +395,8 @@ mod tests {
             write_guard: None,
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         };
         let preview_read = ReadFileTool
             .run(
@@ -487,6 +491,8 @@ mod tests {
             write_guard: None,
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         };
         let allowed = ReadFileTool
             .run(
@@ -515,6 +521,8 @@ mod tests {
             write_guard: None,
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         };
         let blocked = ReadFileTool
             .run(
@@ -578,6 +586,8 @@ mod tests {
             write_guard: None,
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         };
         let result = GrepTool
             .run(
@@ -633,6 +643,8 @@ mod tests {
             )),
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         };
         let result = ReadFileTool
             .run(
@@ -675,6 +687,8 @@ mod tests {
             )),
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         };
         let swap_target = target.clone();
         let env_path = cwd.path().join(".env");
@@ -722,6 +736,8 @@ mod tests {
             )),
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         };
         let result = ReadFileTool
             .run(

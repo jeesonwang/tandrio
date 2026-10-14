@@ -436,6 +436,7 @@ pub(crate) async fn install_prepared_session(
     view.set_header(branch, &handle.cwd());
     view.set_skill_slash_entries(&skill_slash_entries(skills_cache));
     bind_view_session_images(view, handle);
+    view.set_running_tasks(&handle.running_tasks());
 }
 
 pub(crate) fn bind_view_session_images(view: &mut dyn SessionView, handle: &SessionHandle) {
@@ -654,6 +655,7 @@ pub(crate) fn apply_replaced_session_to_view(
     view.set_queue(queue);
     view.set_permission_ask(None);
     view.set_subagents(&[]);
+    view.set_running_tasks(&[]);
     let _ = view.overlay(OverlayCommand::CloseAll);
     view.clear_todos();
     view.replace_items(items);

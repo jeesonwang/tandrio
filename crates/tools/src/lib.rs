@@ -1,6 +1,7 @@
 mod agents_md;
 mod anchored;
 mod bridge;
+mod changes;
 mod dispatch;
 mod file_op_lock;
 pub mod implementations;
@@ -26,6 +27,10 @@ pub use anchored::{
     rename_nofollow, unlink_nofollow, write_nofollow, write_nofollow_with_mode, SnapshotOpen,
 };
 pub use bridge::{BashRegistry, ToolBridge};
+pub use changes::{
+    inject_write_fault, text_line_delta, ChangesAvailability, FileChangeCall, FileChangeObserver,
+    FileChangeSnapshot, FileChangeStatus, FileChangeToken, SessionChangesSnapshot,
+};
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{FileOpLock, FileOpLockGuard};
 pub use implementations::bash::truncate_head_tail;
@@ -70,7 +75,9 @@ pub use subagents::{
     SubagentListRow, SubagentSnapshot, SubagentSpawnResult, SubagentStatus, SubagentUpdate,
     SubagentWaitResult,
 };
-pub use tasks::{BackgroundTask, KillOutcome, TaskRegistry, TaskSnapshot, TaskStatus};
+pub use tasks::{
+    BackgroundTask, KillOutcome, RunningTaskSnapshot, TaskRegistry, TaskSnapshot, TaskStatus,
+};
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ImageStore, MutationIntent,
     SnapshotObserver, Tool, ToolContext, ToolOutputDelta, ToolRunResult,

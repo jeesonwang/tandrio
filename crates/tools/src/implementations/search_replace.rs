@@ -104,7 +104,8 @@ impl Tool for SearchReplaceTool {
             src.replacen(&args.old_string, &args.new_string, 1)
         };
 
-        let write_result =
+        let token = ctx.observe_change_before(&path).await;
+        let mut write_result =
             if let Some(root) = ctx.write_guard.as_ref().and_then(|g| g.write_root(&path)) {
                 write_nofollow(&root, &path, new.as_bytes())
             } else if ctx
@@ -116,6 +117,11 @@ impl Tool for SearchReplaceTool {
             } else {
                 write_nofollow(&ctx.cwd, &path, new.as_bytes())
             };
+        if let Some(fault) = crate::changes::take_write_fault(&path) {
+            write_result = fault(write_result);
+        }
+        let write_ok = write_result.is_ok();
+        ctx.observe_change_after(token, write_ok).await;
         if let Err(err) = write_result {
             return ToolRunResult::new(
                 false,
@@ -365,6 +371,8 @@ mod tests {
             )),
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         };
         let result = SearchReplaceTool
             .run(
@@ -421,6 +429,8 @@ mod tests {
             )),
             snapshot: None,
             image_store: None,
+            changes: None,
+            change_call: None,
         };
         let swap_target = target.clone();
         let swap_sentinel = sentinel.clone();

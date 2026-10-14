@@ -119,7 +119,7 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
         }
     };
 
-    let mut report = commit_rewind(&ctx.chat, txn, chat_guard).await;
+    let mut report = commit_rewind(&ctx.chat, txn, chat_guard, ctx.changes.clone()).await;
     report.recovered_transaction |= recovered_transaction;
     if report.message == "rewound" {
         report.prompt_text = Some(prompt_text);
@@ -132,6 +132,7 @@ async fn commit_rewind(
     chat: &ChatStateHandle,
     mut txn: RewindTransaction,
     guard: ChatRewindGuard,
+    changes: Option<std::sync::Arc<super::ChangesLedger>>,
 ) -> RewindReport {
     let target = txn.journal.target;
     if let Err(error) = txn.set_phase(RewindPhase::Applying).await {
@@ -142,6 +143,7 @@ async fn commit_rewind(
     if let Err(error) = txn.apply_files().await {
         return rollback_report(chat, txn, guard, error).await;
     }
+    let restores = rewind_restores(&txn);
     if let Err(error) = txn.apply_points().await {
         return rollback_report(chat, txn, guard, error).await;
     }
@@ -152,11 +154,49 @@ async fn commit_rewind(
     if let Err(error) = txn.finish_committed().await {
         return RewindReport::error(format!("rewind recovery required: {error}"));
     }
+    if let Some(ledger) = changes {
+        ledger.apply_rewind(&restores).await;
+    }
     RewindReport {
         target: Some(target),
         message: "rewound".into(),
+        restored: restores
+            .iter()
+            .filter_map(|restore| match restore {
+                super::changes::RewindRestore::Confirmed {
+                    path,
+                    bytes: Some(_),
+                } => Some(path.clone()),
+                _ => None,
+            })
+            .collect(),
+        deleted: restores
+            .iter()
+            .filter_map(|restore| match restore {
+                super::changes::RewindRestore::Confirmed { path, bytes: None } => {
+                    Some(path.clone())
+                }
+                _ => None,
+            })
+            .collect(),
         ..Default::default()
     }
+}
+
+fn rewind_restores(txn: &RewindTransaction) -> Vec<super::changes::RewindRestore> {
+    txn.journal
+        .file_backups
+        .iter()
+        .filter(|op| op.applied)
+        .map(|op| super::changes::RewindRestore::Confirmed {
+            path: op.path.clone(),
+            bytes: op
+                .restore_to
+                .content
+                .as_ref()
+                .map(|text| text.as_bytes().to_vec()),
+        })
+        .collect()
 }
 
 async fn rollback_report(

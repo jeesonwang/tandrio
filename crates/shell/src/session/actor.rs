@@ -1803,6 +1803,15 @@ impl SessionActor {
         self.turn_ctx.bridge.kill_all_background().await;
         self.discard_unprocessed();
         if let Some(reply) = self.delete_reply.take() {
+            if let Some(ledger) = &self.turn_ctx.changes {
+                let session_path = self.turn_ctx.chat.persistent_path();
+                if session_path
+                    .as_deref()
+                    .is_some_and(|path| ledger.stores_session(path))
+                {
+                    ledger.quiesce_for_delete().await;
+                }
+            }
             let hook = self
                 .hub
                 .before_delete
@@ -1827,6 +1836,9 @@ impl SessionActor {
                     .map_err(|err| err.to_string())
             };
             let _ = reply.send(result);
+        }
+        if let Some(ledger) = &self.turn_ctx.changes {
+            ledger.wait_saves().await;
         }
         let result = match failure {
             Some(message) => Err(message),

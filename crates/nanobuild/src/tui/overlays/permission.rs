@@ -138,6 +138,7 @@ pub(crate) fn context_visible(view: &TuiView) -> bool {
         queue_list_rows: 0,
         queue_focused: false,
         input_content_rows: input.lines.len() as u16,
+        rail_cols: 0,
     });
     let layout = layout_permission_card(
         screen.card,

@@ -1,3 +1,8 @@
+use chrono::Utc;
+
+use super::super::card::ScreenLayout;
+use super::super::rail::{plan_rail, RailBlock, RailFrame, RailInput, RailTodoMode};
+use super::super::TodoPalette;
 use super::cards::CardPresentation;
 use super::frame_commit::FrameCommit;
 use super::queue::QueuePresentation;
@@ -31,13 +36,6 @@ impl TuiView {
         }
         self.consume_subagent_open_request();
         self.sync_queue_card_slot();
-        let width = self.content_cols();
-        self.sync_scrollback();
-        if !self.follow {
-            if let Some(anchor) = self.anchor {
-                self.scroll = self.scrollback.resolve(&self.transcript, &anchor);
-            }
-        }
         self.sync_mention_list();
         let slash_open = self.slash_card_open();
         let mention_open = self.mention_card_open();
@@ -68,24 +66,6 @@ impl TuiView {
             rewind_rows,
             delete_rows,
         } = self.overlays.layout();
-        let inner_w = width.saturating_sub(2);
-        let agents_rows = if self.overlays.agents.is_some() {
-            subagents_overlay::render_lines(&self.subagents, inner_w.max(1)).len()
-        } else {
-            0
-        };
-        let permission_footer_lines = if self.permission.is_some() {
-            PERMISSION_CHOICES.len() as u16
-        } else {
-            1
-        };
-        let permission_body_lines = self
-            .permission
-            .as_ref()
-            .map(|state| {
-                permission_overlay::body_rows(state, permission_content_width(width)).len()
-            })
-            .unwrap_or(0);
         let buffer = self.input.buffer().to_string();
         let cursor = self.input.cursor().min(buffer.len());
         let ghost = if slash_open {
@@ -96,60 +76,53 @@ impl TuiView {
         } else {
             slash_argument_ghost(&buffer, cursor)
         };
-        let estimated = layout_input(
-            &buffer,
-            cursor,
-            width.saturating_sub(2),
-            6,
-            &ghost,
-            &self.input.file_ref_ranges(),
-            self.input.slash_paint_range(),
-            &self.input.image_ranges(),
-        );
-        let status_line = self
-            .turn_status
-            .line_for_theme(now, width, self.used_tokens, self.theme);
-        let cue_active = self.follow_cue_active() && self.subagent_view.is_none();
         let modal_toast = self.modal_toast_reserved();
         let overlay_area = Rect::new(0, 0, self.width, self.overlay_view_height());
-        let mut screen = allocate_screen(LayoutRequest {
-            width: self.width.max(1),
-            height: overlay_area.height,
-            permission: self.permission.is_some(),
-            permission_body_lines,
-            permission_footer_lines,
-            slash_rows: slash_entries
-                .len()
-                .max(rewind_rows)
-                .max(delete_rows)
-                .max(copy_rows)
-                .max(status_rows)
-                .max(agents_rows)
-                .max(model_rows)
-                .max(effort_rows)
-                .max(rename_rows)
-                .max(mention_rows),
-            input_completion: slash_open || mention_open,
-            card_footer_rows: self
-                .overlays
-                .model
-                .as_ref()
-                .filter(|state| !state.entries.is_empty())
-                .map(|_| model_overlay::NAME_FOOTER_ROWS)
-                .unwrap_or(0),
-            confirmation: false,
-            cue: cue_active && !self.card_slot_occupied(),
-            toast: self.toast.is_some() && !modal_toast,
-            toast_urgent: self.toast.as_ref().is_some_and(Toast::urgent),
-            status: status_line.is_some(),
-            todo_list_rows: self.todo_list_row_budget(),
-            queue_list_rows: self.overlays.queue_list_rows(self.queued.len()),
-            queue_focused: self.overlays.queue_focused(),
-            input_content_rows: estimated.lines.len() as u16,
+        let footer_width = self.content_cols();
+        let fixed_slash_rows = slash_entries
+            .len()
+            .max(rewind_rows)
+            .max(delete_rows)
+            .max(copy_rows)
+            .max(status_rows)
+            .max(model_rows)
+            .max(effort_rows)
+            .max(rename_rows)
+            .max(mention_rows);
+        let card_footer_rows = self
+            .overlays
+            .model
+            .as_ref()
+            .filter(|state| !state.entries.is_empty())
+            .map(|_| model_overlay::NAME_FOOTER_ROWS)
+            .unwrap_or(0);
+        let FramePass {
+            mut screen,
+            status_line,
+            cue_active,
+            rail_frame,
+        } = self.open_rail_or_full(FrameMeasure {
+            now,
+            footer_width,
+            fixed_slash_rows,
+            slash_open,
+            mention_open,
+            card_footer_rows,
+            buffer: &buffer,
+            cursor,
+            ghost: &ghost,
+            modal_toast,
+            overlay_height: overlay_area.height,
         });
-        if modal_toast {
-            screen.toast = Rect::new(screen.input.x, overlay_area.bottom(), screen.input.width, 1);
+        // A discarded candidate must not rebuild the transcript. Sync once,
+        // after the final column width is the one `frame_stack_cols` holds.
+        self.sync_scrollback();
+        if !self.follow {
+            if let Some(anchor) = self.anchor {
+                self.scroll = self.scrollback.resolve(&self.transcript, &anchor);
+            }
         }
+        let stack_width = self.frame_stack_cols.unwrap_or(footer_width);
         let mut card_screen = screen.clone();
         if self.centered_card_open() {
             let (card_width, _) = super::super::modal_window::compute_modal_dims(
@@ -178,7 +151,7 @@ impl TuiView {
         self.geometry.todo_list_area = screen.todo_list;
         let cue_visible = screen.cue.height > 0 && cue_active && self.can_show_follow_cue();
         let footer_status_line = if screen.footer.height >= 2 {
-            Some(self.prepare_status_line(width))
+            Some(self.prepare_status_line(footer_width))
         } else {
             None
         };
@@ -187,7 +160,7 @@ impl TuiView {
         let toast_line = self
             .toast
             .as_ref()
-            .map(|toast| paint_toast(&truncate_cols(&toast.text, width), toast.kind));
+            .map(|toast| paint_toast(&truncate_cols(&toast.text, stack_width), toast.kind));
         let (cue_line, cue_button) = if cue_visible {
             self.prepare_follow_cue(screen.cue)
         } else {
@@ -222,7 +195,7 @@ impl TuiView {
         };
         let child_open = self.subagent_view.is_some();
         let mut transcript_lines = if child_open && page > 0 {
-            self.child_transcript_lines(page as usize, width)
+            self.child_transcript_lines(page as usize, stack_width)
         } else if page > 0 {
             self.visible_transcript_lines(offset, page as usize)
         } else {
@@ -230,7 +203,7 @@ impl TuiView {
         };
         if !child_open {
             while transcript_lines.len() < page as usize {
-                transcript_lines.push(pad_line_to_width(Line::default(), width));
+                transcript_lines.push(pad_line_to_width(Line::default(), stack_width));
             }
         }
         let selection_highlights = if child_open {
@@ -265,7 +238,7 @@ impl TuiView {
         } = self.prepare_queue_list(&screen);
         self.geometry.row_hits = queue_row_hits;
         let action_line = if screen.footer.height > 0 {
-            Some(self.prepare_action_line(width, slash_open, mention_open))
+            Some(self.prepare_action_line(footer_width, slash_open, mention_open))
         } else {
             None
         };
@@ -332,7 +305,18 @@ impl TuiView {
         let resume_home = dirs::home_dir();
         let resume_now = SystemTime::now();
         let theme = self.theme;
-        if !self.todo_hidden && !self.todo_scroll_manual && screen.todo_list.height > 0 {
+        let todo_hit = match rail_frame.as_ref() {
+            Some(frame) if frame.todo_rows > 0 => rail_todo_rect(frame, screen.rail),
+            _ => screen.todo_list,
+        };
+        self.rail_todo_summary = rail_frame
+            .as_ref()
+            .is_some_and(|frame| frame.todo == RailTodoMode::Summary);
+        if !self.todo_hidden
+            && !self.todo_scroll_manual
+            && !self.rail_todo_summary
+            && todo_hit.height > 0
+        {
             let current = self
                 .todos
                 .iter()
@@ -340,12 +324,20 @@ impl TuiView {
                 .unwrap_or(0);
             self.todo_scroll = clamp_todo_scroll_in(
                 self.todos.len(),
-                visible_todo_count(screen.todo_list.height),
+                visible_todo_count(todo_hit.height),
                 current,
             );
         }
+        self.geometry.todo_list_area = todo_hit;
         let palette = todo_palette(theme);
-        let todo_lines = if screen.todo_list.height == 0 {
+        let rail_lines = rail_frame.as_ref().map(|frame| {
+            rail_content_lines(frame, screen.rail, &self.todos, palette, self.todo_scroll)
+        });
+        let paint_rail = rail_lines.is_some() && screen.rail.width > 0 && screen.rail.height > 0;
+        let rail_area = screen.rail;
+        let todo_lines = if rail_frame.as_ref().is_some_and(|frame| frame.todo_rows > 0) {
+            Vec::new()
+        } else if screen.todo_list.height == 0 {
             Vec::new()
         } else if self.todo_hidden {
             render_todo_summary(&self.todos, screen.todo_list.width as usize, palette)
@@ -470,6 +462,30 @@ impl TuiView {
                             height: 1,
                         },
                     );
+                }
+                if paint_rail {
+                    let separator =
+                        vec![
+                            Line::from(Span::styled("│", Style::default().fg(rgb(DIM))));
+                            rail_area.height as usize
+                        ];
+                    f.render_widget(
+                        Paragraph::new(separator),
+                        Rect::new(rail_area.x, rail_area.y, 1, rail_area.height),
+                    );
+                    if rail_area.width > 1 {
+                        if let Some(rail_lines) = rail_lines.as_ref() {
+                            f.render_widget(
+                                Paragraph::new(rail_lines.clone()),
+                                Rect::new(
+                                    rail_area.x + 1,
+                                    rail_area.y,
+                                    rail_area.width - 1,
+                                    rail_area.height,
+                                ),
+                            );
+                        }
+                    }
                 }
                 if let Some(action_line) = action_line {
                     let y = if footer_a.height >= 2 {
@@ -609,7 +625,508 @@ impl TuiView {
         );
         if result.is_ok() {
             self.update_toast_visibility(toast_visible, now);
+            self.note_painted_subagent_elapsed();
         }
         result
     }
+
+    fn candidate_stack_width(&self) -> Option<usize> {
+        if self.plan_rail_at(u16::MAX).closed {
+            return None;
+        }
+        let pad = outer_hpad(self.width);
+        let inner = self.width.saturating_sub(pad.saturating_mul(2));
+        let stack = inner.saturating_sub(30);
+        if stack < 44 {
+            None
+        } else {
+            Some(usize::from(stack))
+        }
+    }
+
+    fn plan_rail_at(&self, height: u16) -> RailFrame {
+        self.plan_rail_with(height, &self.running)
+    }
+
+    fn plan_rail_with(&self, height: u16, running: &[tools::RunningTaskSnapshot]) -> RailFrame {
+        plan_rail(&RailInput {
+            now: Utc::now(),
+            height,
+            todo_hidden: self.todo_hidden,
+            subagents: &self.subagents,
+            todos: &self.todos,
+            changes: &self.changes,
+            running,
+        })
+    }
+
+    pub(super) fn replace_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
+        if self.running == tasks {
+            return;
+        }
+        let before = self.running_paint_key(&self.running);
+        let after = self.running_paint_key(tasks);
+        self.running = tasks.to_vec();
+        if before != after {
+            self.dirty = true;
+        }
+    }
+
+    fn width_allows_rail(&self) -> bool {
+        let pad = outer_hpad(self.width);
+        let inner = self.width.saturating_sub(pad.saturating_mul(2));
+        inner.saturating_sub(30) >= 44
+    }
+
+    fn running_paint_key(&self, running: &[tools::RunningTaskSnapshot]) -> RunningPaintKey {
+        if !self.width_allows_rail() || self.rail_layout_suppressed {
+            return RunningPaintKey::Hidden;
+        }
+        let height = if self.rail_budget_height > 0 {
+            self.rail_budget_height
+        } else {
+            self.height.max(1)
+        };
+        RunningPaintKey::from_frame(&self.plan_rail_with(height, running))
+    }
+
+    fn open_rail_or_full(&mut self, measure: FrameMeasure<'_>) -> FramePass {
+        let todo_rows = self.todo_list_row_budget();
+        let Some(stack) = self.candidate_stack_width() else {
+            self.rail_budget_height = 0;
+            self.rail_layout_suppressed = false;
+            return self.allocate_frame(&measure, measure.footer_width, 0, todo_rows);
+        };
+        let trial = self.allocate_frame(&measure, stack, 30, 0);
+        let planned = self.plan_rail_at(trial.screen.rail.height);
+        self.rail_budget_height = trial.screen.rail.height;
+        if trial.screen.mode == LayoutMode::Normal && !planned.closed && trial.screen.rail.width > 0
+        {
+            self.rail_layout_suppressed = false;
+            return FramePass {
+                rail_frame: Some(planned),
+                ..trial
+            };
+        }
+        self.rail_layout_suppressed = trial.screen.mode != LayoutMode::Normal;
+        self.allocate_frame(&measure, measure.footer_width, 0, todo_rows)
+    }
+
+    fn allocate_frame(
+        &mut self,
+        measure: &FrameMeasure<'_>,
+        column_width: usize,
+        rail_cols: u16,
+        todo_rows: u16,
+    ) -> FramePass {
+        self.frame_stack_cols = Some(column_width);
+        let agents_rows = if self.overlays.agents.is_some() {
+            subagents_overlay::render_lines(&self.subagents, column_width.saturating_sub(2).max(1))
+                .len()
+        } else {
+            0
+        };
+        let permission_footer_lines = if self.permission.is_some() {
+            PERMISSION_CHOICES.len() as u16
+        } else {
+            1
+        };
+        let permission_body_lines = self
+            .permission
+            .as_ref()
+            .map(|state| {
+                permission_overlay::body_rows(state, permission_content_width(column_width)).len()
+            })
+            .unwrap_or(0);
+        let estimated = layout_input(
+            measure.buffer,
+            measure.cursor,
+            column_width.saturating_sub(2),
+            6,
+            measure.ghost,
+            &self.input.file_ref_ranges(),
+            self.input.slash_paint_range(),
+            &self.input.image_ranges(),
+        );
+        let status_line = self.turn_status.line_for_theme(
+            measure.now,
+            column_width,
+            self.used_tokens,
+            self.theme,
+        );
+        let cue_active = self.follow_cue_active() && self.subagent_view.is_none();
+        let mut screen = allocate_screen(LayoutRequest {
+            width: self.width.max(1),
+            height: measure.overlay_height,
+            permission: self.permission.is_some(),
+            permission_body_lines,
+            permission_footer_lines,
+            slash_rows: measure.fixed_slash_rows.max(agents_rows),
+            input_completion: measure.slash_open || measure.mention_open,
+            card_footer_rows: measure.card_footer_rows,
+            confirmation: false,
+            cue: cue_active && !self.card_slot_occupied(),
+            toast: self.toast.is_some() && !measure.modal_toast,
+            toast_urgent: self.toast.as_ref().is_some_and(Toast::urgent),
+            status: status_line.is_some(),
+            todo_list_rows: todo_rows,
+            queue_list_rows: self.overlays.queue_list_rows(self.queued.len()),
+            queue_focused: self.overlays.queue_focused(),
+            input_content_rows: estimated.lines.len() as u16,
+            rail_cols,
+        });
+        if measure.modal_toast {
+            screen.toast = Rect::new(
+                screen.input.x,
+                measure.overlay_height,
+                screen.input.width,
+                1,
+            );
+        }
+        FramePass {
+            screen,
+            status_line,
+            cue_active,
+            rail_frame: None,
+        }
+    }
+}
+
+struct FrameMeasure<'a> {
+    now: Instant,
+    footer_width: usize,
+    fixed_slash_rows: usize,
+    slash_open: bool,
+    mention_open: bool,
+    card_footer_rows: u16,
+    buffer: &'a str,
+    cursor: usize,
+    ghost: &'a str,
+    modal_toast: bool,
+    overlay_height: u16,
+}
+
+struct FramePass {
+    screen: ScreenLayout,
+    status_line: Option<Line<'static>>,
+    cue_active: bool,
+    rail_frame: Option<RailFrame>,
+}
+
+#[derive(PartialEq, Eq)]
+enum RunningPaintKey {
+    Hidden,
+    Planned {
+        closed: bool,
+        todo: RailTodoMode,
+        separate: bool,
+        todo_rows: u16,
+        changes: Vec<String>,
+        running: Vec<String>,
+    },
+}
+
+impl RunningPaintKey {
+    fn from_frame(frame: &RailFrame) -> Self {
+        let mut changes = Vec::new();
+        let mut running = Vec::new();
+        for block in &frame.blocks {
+            match block {
+                RailBlock::Subagents(_) => {}
+                RailBlock::Changes(lines) => changes = lines.clone(),
+                RailBlock::Running(lines) => running = lines.clone(),
+            }
+        }
+        Self::Planned {
+            closed: frame.closed,
+            todo: frame.todo,
+            separate: frame.separate_blocks,
+            todo_rows: frame.todo_rows,
+            changes,
+            running,
+        }
+    }
+}
+
+enum RailPiece<'a> {
+    Subagents(&'a [String]),
+    Changes(&'a [String]),
+    Running(&'a [String]),
+    Todo,
+}
+
+fn rail_pieces(frame: &RailFrame) -> Vec<RailPiece<'_>> {
+    let mut pieces = Vec::new();
+    let mut changes = None;
+    let mut running = None;
+    for block in &frame.blocks {
+        match block {
+            RailBlock::Subagents(lines) => pieces.push(RailPiece::Subagents(lines)),
+            RailBlock::Changes(lines) => changes = Some(lines.as_slice()),
+            RailBlock::Running(lines) => running = Some(lines.as_slice()),
+        }
+    }
+    if frame.todo_rows > 0 {
+        pieces.push(RailPiece::Todo);
+    }
+    if let Some(lines) = changes {
+        pieces.push(RailPiece::Changes(lines));
+    }
+    if let Some(lines) = running {
+        pieces.push(RailPiece::Running(lines));
+    }
+    pieces
+}
+
+fn piece_height(piece: &RailPiece<'_>, todo_rows: u16) -> usize {
+    match piece {
+        RailPiece::Subagents(lines) | RailPiece::Changes(lines) | RailPiece::Running(lines) => {
+            lines.len()
+        }
+        RailPiece::Todo => usize::from(todo_rows),
+    }
+}
+
+fn rail_todo_rect(frame: &RailFrame, rail: Rect) -> Rect {
+    if frame.todo_rows == 0 || rail.width < 2 || rail.height == 0 {
+        return Rect::default();
+    }
+    let pieces = rail_pieces(frame);
+    let mut y = 0usize;
+    for (index, piece) in pieces.iter().enumerate() {
+        if index > 0 && frame.separate_blocks {
+            y = y.saturating_add(1);
+        }
+        if matches!(piece, RailPiece::Todo) {
+            return Rect::new(
+                rail.x.saturating_add(1),
+                rail.y.saturating_add(y as u16),
+                rail.width.saturating_sub(1),
+                frame.todo_rows,
+            );
+        }
+        y = y.saturating_add(piece_height(piece, frame.todo_rows));
+    }
+    Rect::default()
+}
+
+fn rail_content_lines(
+    frame: &RailFrame,
+    rail: Rect,
+    todos: &[tools::TodoItem],
+    palette: TodoPalette,
+    scroll: usize,
+) -> Vec<Line<'static>> {
+    let width = usize::from(rail.width.saturating_sub(1));
+    if width == 0 || rail.height == 0 || frame.closed {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    for (index, piece) in rail_pieces(frame).iter().enumerate() {
+        if index > 0 && frame.separate_blocks {
+            rows.push(Line::default());
+        }
+        match piece {
+            RailPiece::Subagents(lines) => {
+                for (line_index, line) in lines.iter().enumerate() {
+                    rows.push(style_subagent_line(line, line_index));
+                }
+            }
+            RailPiece::Changes(lines) => {
+                for line in *lines {
+                    rows.push(style_changes_line(line));
+                }
+            }
+            RailPiece::Running(lines) => {
+                for line in *lines {
+                    rows.push(plain_line(line, FG));
+                }
+            }
+            RailPiece::Todo => {
+                let lines = match frame.todo {
+                    RailTodoMode::Summary => render_todo_summary(todos, width, palette),
+                    RailTodoMode::Card => render_todo_list_in(
+                        todos,
+                        Rect::new(0, 0, width as u16, frame.todo_rows),
+                        palette,
+                        scroll,
+                    ),
+                    RailTodoMode::Absent | RailTodoMode::LeftStack => Vec::new(),
+                };
+                rows.extend(lines);
+            }
+        }
+    }
+    let height = usize::from(rail.height);
+    if rows.len() > height {
+        rows.truncate(height);
+    }
+    while rows.len() < height {
+        rows.push(Line::default());
+    }
+    rows
+}
+
+fn style_subagent_line(text: &str, index: usize) -> Line<'static> {
+    if index == 0 {
+        return plain_line(text, FG);
+    }
+    if text == "steer" || text == "queue" {
+        return plain_line(text, MUTED);
+    }
+    if text == "running" {
+        return plain_line(text, RUNNING);
+    }
+    const ELAPSED_PREFIX: &str = "running \u{00b7} ";
+    if let Some(elapsed) = text.strip_prefix(ELAPSED_PREFIX) {
+        return Line::from(vec![
+            Span::styled("running".to_string(), Style::default().fg(rgb(RUNNING))),
+            Span::styled(" \u{00b7} ".to_string(), Style::default().fg(rgb(DIM))),
+            Span::styled(elapsed.to_string(), Style::default().fg(rgb(MUTED))),
+        ]);
+    }
+    plain_line(text, FG)
+}
+
+fn style_changes_line(text: &str) -> Line<'static> {
+    if text.starts_with("Changes") {
+        return plain_line(text, FG);
+    }
+    if text == "+? -?" || is_more_line(text) {
+        return plain_line(text, MUTED);
+    }
+    if let Some(line) = style_totals_line(text) {
+        return line;
+    }
+    style_file_row(text)
+}
+
+fn is_more_line(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('+') else {
+        return false;
+    };
+    let Some((count, label)) = rest.split_once(' ') else {
+        return false;
+    };
+    label == "more" && !count.is_empty() && count.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn style_totals_line(text: &str) -> Option<Line<'static>> {
+    let rest = text.strip_prefix('+')?;
+    let (added, removed) = rest.split_once(" -")?;
+    if !is_grouped_number(added) || !is_grouped_number(removed) {
+        return None;
+    }
+    Some(Line::from(vec![
+        Span::styled(format!("+{added}"), Style::default().fg(rgb(DIFF_INSERT))),
+        Span::styled(" ".to_string(), Style::default().fg(rgb(FG))),
+        Span::styled(format!("-{removed}"), Style::default().fg(rgb(DIFF_DELETE))),
+    ]))
+}
+
+fn style_file_row(text: &str) -> Line<'static> {
+    let Some(status) = text.chars().next() else {
+        return plain_line(text, FG);
+    };
+    let rest = &text[status.len_utf8()..];
+    let status_color = if status == '?' { MUTED } else { FG };
+    let mut spans = vec![Span::styled(
+        status.to_string(),
+        Style::default().fg(rgb(status_color)),
+    )];
+    if let Some((path, added, removed)) = split_trailing_counts(rest) {
+        if !path.is_empty() {
+            spans.push(Span::styled(path.to_string(), Style::default().fg(rgb(FG))));
+        }
+        spans.push(Span::styled(" ".to_string(), Style::default().fg(rgb(FG))));
+        spans.push(Span::styled(
+            format!("+{added}"),
+            Style::default().fg(rgb(DIFF_INSERT)),
+        ));
+        spans.push(Span::styled(" ".to_string(), Style::default().fg(rgb(FG))));
+        spans.push(Span::styled(
+            format!("-{removed}"),
+            Style::default().fg(rgb(DIFF_DELETE)),
+        ));
+        return Line::from(spans);
+    }
+    if !rest.is_empty() {
+        spans.push(Span::styled(rest.to_string(), Style::default().fg(rgb(FG))));
+    }
+    Line::from(spans)
+}
+
+/// File-row counts are only the trailing ` +N -M`. Digits inside the path stay put.
+fn split_trailing_counts(text: &str) -> Option<(&str, &str, &str)> {
+    let removed_at = trailing_grouped(text)?;
+    let bytes = text.as_bytes();
+    let minus_at = removed_at.checked_sub(1)?;
+    if bytes.get(minus_at) != Some(&b'-') {
+        return None;
+    }
+    let gap_at = minus_at.checked_sub(1)?;
+    if bytes.get(gap_at) != Some(&b' ') {
+        return None;
+    }
+    let added_at = trailing_grouped(&text[..gap_at])?;
+    let plus_at = added_at.checked_sub(1)?;
+    if bytes.get(plus_at) != Some(&b'+') {
+        return None;
+    }
+    let space_at = plus_at.checked_sub(1)?;
+    if bytes.get(space_at) != Some(&b' ') {
+        return None;
+    }
+    Some((
+        &text[..space_at],
+        &text[added_at..gap_at],
+        &text[removed_at..],
+    ))
+}
+
+fn trailing_grouped(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = bytes.len();
+    let mut seen = 0usize;
+    while index > 0 {
+        let ch = bytes[index - 1];
+        if seen % 4 == 3 {
+            if ch != b',' {
+                break;
+            }
+        } else if !ch.is_ascii_digit() {
+            break;
+        }
+        index -= 1;
+        seen += 1;
+    }
+    if seen == 0 || !is_grouped_number(&text[index..]) {
+        return None;
+    }
+    Some(index)
+}
+
+fn is_grouped_number(text: &str) -> bool {
+    if text.is_empty() || text.starts_with(',') || text.ends_with(',') {
+        return false;
+    }
+    let mut index = 0usize;
+    for ch in text.chars().rev() {
+        if index % 4 == 3 {
+            if ch != ',' {
+                return false;
+            }
+        } else if !ch.is_ascii_digit() {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn plain_line(text: &str, color: (u8, u8, u8)) -> Line<'static> {
+    Line::from(Span::styled(
+        text.to_string(),
+        Style::default().fg(rgb(color)),
+    ))
 }

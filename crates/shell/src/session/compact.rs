@@ -957,9 +957,7 @@ fn walk_fitted_head(
     let mut indexes = Vec::with_capacity(fitted.len());
     let mut priced_index = 0usize;
     for fitted_item in fitted {
-        while priced_index < priced.len()
-            && !item_fits_source(&priced[priced_index], fitted_item)
-        {
+        while priced_index < priced.len() && !item_fits_source(&priced[priced_index], fitted_item) {
             if !matches!(priced[priced_index], ConversationItem::ToolResult(_)) {
                 return None;
             }

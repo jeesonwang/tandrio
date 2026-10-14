@@ -99,6 +99,7 @@ pub struct ChildSessionFactory {
     file_op_lock: FileOpLock,
     sessions_dir: PathBuf,
     hooks: Arc<FactoryHooks>,
+    changes: Option<Arc<crate::ChangesLedger>>,
 }
 
 impl ChildSessionFactory {
@@ -112,6 +113,22 @@ impl ChildSessionFactory {
             file_op_lock,
             sessions_dir,
             hooks: Arc::new(FactoryHooks::new()),
+            changes: None,
+        }
+    }
+
+    pub fn with_changes(mut self, ledger: Arc<crate::ChangesLedger>) -> Self {
+        self.changes = Some(ledger);
+        self
+    }
+
+    pub(crate) fn with_changes_if_absent(self, ledger: Option<Arc<crate::ChangesLedger>>) -> Self {
+        if self.changes.is_some() {
+            return self;
+        }
+        match ledger {
+            Some(ledger) => self.with_changes(ledger),
+            None => self,
         }
     }
 
@@ -312,7 +329,14 @@ impl ChildSessionFactory {
                 SamplerHandle::spawn(built)
             }
         };
-        let handle = finish_child_session(config, loaded, sampler, permission, provider_scope);
+        let handle = finish_child_session(
+            config,
+            loaded,
+            sampler,
+            permission,
+            provider_scope,
+            self.changes.clone(),
+        );
         if let Some(hook) = self
             .hooks
             .on_created

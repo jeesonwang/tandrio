@@ -1,4 +1,5 @@
 mod actor;
+mod changes;
 mod commands;
 mod compact;
 mod compact_policy;
@@ -16,6 +17,7 @@ mod steer;
 pub mod tool_calls;
 pub mod turn;
 
+pub use changes::{ChangesError, ChangesLedger};
 pub use commands::{
     merge_pending_transition, ExtensionOperationKind, FollowUpRoute, LiveRouteConfig,
     PendingTurnTransition, RestoredQueueItem, RewindReport, RouteCatalogOrigins,
@@ -415,6 +417,12 @@ pub struct TurnCtx {
     pub steer_note: &'static str,
     /// Child sessions start the next queued prompt after a cancel. Parents do not.
     pub resume_queue_after_cancel: bool,
+    /// Parent ledger. Children share the parent's `Arc`. `None` in bare test contexts.
+    pub changes: Option<Arc<ChangesLedger>>,
+    /// Session that is actually executing the write. Distinct from the ledger's parent id.
+    pub executor_session_id: String,
+    /// Prompt index for the active turn. Tool dedup pairs it with the call id.
+    pub change_turn: Arc<Mutex<String>>,
 }
 
 pub struct RunningTurn {
@@ -443,6 +451,10 @@ impl TurnCtx {
 
     pub fn idle_rewind_hold() -> Arc<Mutex<Option<RewindTestHold>>> {
         Arc::new(Mutex::new(None))
+    }
+
+    pub fn idle_change_turn() -> Arc<Mutex<String>> {
+        Arc::new(Mutex::new(String::new()))
     }
 
     pub(crate) async fn emit_usage(&self) {

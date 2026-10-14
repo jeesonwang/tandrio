@@ -330,4 +330,404 @@ mod tests {
         assert!(text.contains("- [pending] b: new\n"));
         assert!(!text.contains("old"));
     }
+
+    fn assert_no_rail(label: &str, text: &str) {
+        assert!(
+            !text.contains("Changes "),
+            "{label} must not print rail text: {text}"
+        );
+        assert!(
+            !text.contains("Subagents"),
+            "{label} must not print rail text: {text}"
+        );
+        for line in text.lines() {
+            assert_ne!(line, "Running", "{label} must not print rail text: {text}");
+            assert!(
+                !line.starts_with("Run "),
+                "{label} must not print rail text: {text}"
+            );
+        }
+    }
+
+    fn scripted_call(id: &str, name: &str, arguments: &str) -> sampler::ScriptedResponse {
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: arguments.into(),
+                }],
+            ),
+        }])
+    }
+
+    fn scripted_text(text: &str) -> sampler::ScriptedResponse {
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(
+                text,
+                Vec::<protocol::ToolCall>::new(),
+            ),
+        }])
+    }
+
+    fn test_wiring() -> shell::SessionWiring {
+        shell::SessionWiring::new(protocol::ProviderScope::new(
+            protocol::ApiBackend::ChatCompletions,
+            "test",
+            "test",
+        ))
+    }
+
+    fn test_sampler_config() -> sampler::SamplerConfig {
+        sampler::SamplerConfig {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: None,
+            model: "test".into(),
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            context_window: 8_192,
+            context_window_overridden: true,
+            max_completion_tokens: 128,
+            max_completion_tokens_overridden: true,
+            auto_compact_threshold_percent: 85,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: false,
+            generation: 0,
+            provider_scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "test",
+                "test",
+            ),
+        }
+    }
+
+    fn write_and_background_scripts() -> Vec<sampler::ScriptedResponse> {
+        let write = serde_json::json!({
+            "path": "note.txt",
+            "content": "one\ntwo\n",
+        })
+        .to_string();
+        let bash = serde_json::json!({
+            "command": "sleep 30",
+            "background": true,
+        })
+        .to_string();
+        vec![
+            scripted_call("c1", "write_file", &write),
+            scripted_call("c2", "bash", &bash),
+            scripted_text("wrote"),
+        ]
+    }
+
+    async fn ready_confirmed_write(handle: &shell::SessionHandle) {
+        let start = tokio::time::Instant::now();
+        loop {
+            let snap = handle.changes();
+            let confirmed = snap.availability == tools::ChangesAvailability::Ready
+                && snap.durable
+                && snap.files.len() == 1
+                && snap.files.iter().any(|file| {
+                    file.path == "note.txt"
+                        && file.status == tools::FileChangeStatus::Added
+                        && file.additions == Some(2)
+                });
+            if confirmed {
+                assert_eq!(snap.parent_session_id, "parent");
+                return;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(5) {
+                panic!("resumed parent ledger is missing the confirmed write: {snap:?}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_write_and_background_omits_rail_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let session_path = cwd.join("parent.jsonl");
+        let chat = chat::ChatStateHandle::spawn(session_path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = sampler::scripted_handle(write_and_background_scripts());
+        let handle = shell::AgentHost::new_session_with_handles(
+            cwd.clone(),
+            agent::AgentDefinition::builtin(),
+            sampler,
+            chat,
+            std::sync::Arc::new(crate::HeadlessPermission::new(true)),
+            test_wiring(),
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let started = tokio::time::Instant::now();
+        let code = run_headless(
+            handle,
+            "go".into(),
+            &mut stdout,
+            &mut stderr,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "headless waited on the background command"
+        );
+        assert_eq!(code, 0);
+        let out = String::from_utf8(stdout).unwrap();
+        let err = String::from_utf8(stderr).unwrap();
+        assert_eq!(out, "wrote\n");
+        assert_no_rail("stdout", &out);
+        assert_no_rail("stderr", &err);
+        assert!(cwd.join("note.txt").is_file());
+
+        let resumed = shell::AgentHost::new_session_with_max_turns(
+            cwd,
+            agent::AgentDefinition::builtin(),
+            test_sampler_config(),
+            std::sync::Arc::new(crate::HeadlessPermission::new(true)),
+            Some(session_path),
+            None,
+            test_wiring(),
+        )
+        .await
+        .expect("resume same parent");
+        ready_confirmed_write(&resumed).await;
+        resumed.shutdown().await.unwrap();
+    }
+
+    struct IdlePollView {
+        inner: crate::tui::NullView,
+        ticks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        poll_checks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        poll_requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        saw_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::session_ui::TerminalEvents for IdlePollView {}
+
+    impl crate::tui::SessionView for IdlePollView {
+        fn echo_user(&mut self, text: &str) {
+            self.inner.echo_user(text);
+        }
+
+        fn begin_turn(&mut self) {
+            self.inner.begin_turn();
+        }
+
+        fn apply_event(&mut self, event: &SessionEvent) {
+            let rendered = format!("{event:?}");
+            assert!(
+                !rendered.contains("Changes "),
+                "headless view must not carry rail text: {rendered}"
+            );
+            self.inner.apply_event(event);
+        }
+
+        fn system(&mut self, text: &str, kind: crate::tui::SystemKind) {
+            self.inner.system(text, kind);
+        }
+
+        fn set_permission_ask(&mut self, ask: Option<(&str, &str)>) {
+            self.inner.set_permission_ask(ask);
+        }
+
+        fn permission_resolved(&mut self, allowed: bool) {
+            self.inner.permission_resolved(allowed);
+        }
+
+        fn set_permission_mode(&mut self, bypass: bool, accept_edits: bool) {
+            self.inner.set_permission_mode(bypass, accept_edits);
+        }
+
+        fn set_cancelling(&mut self) {
+            self.inner.set_cancelling();
+        }
+
+        fn set_queue(&mut self, queue: &crate::ui::PromptQueueView) {
+            self.inner.set_queue(queue);
+        }
+
+        fn set_model(&mut self, model: &str) {
+            self.inner.set_model(model);
+        }
+
+        fn set_header(&mut self, branch: Option<&str>, cwd: &std::path::Path) {
+            self.inner.set_header(branch, cwd);
+        }
+
+        fn set_context_window(&mut self, window: u64) {
+            self.inner.set_context_window(window);
+        }
+
+        fn replace_items(&mut self, items: &[protocol::ConversationItem]) {
+            self.inner.replace_items(items);
+        }
+
+        fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
+            if !tasks.is_empty() {
+                self.saw_running
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.set_running_tasks(tasks);
+        }
+
+        fn needs_running_task_poll(&self) -> bool {
+            let needed = self.inner.needs_running_task_poll();
+            if self.saw_running.load(std::sync::atomic::Ordering::SeqCst) {
+                self.poll_checks
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if needed {
+                    self.poll_requests
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            needed
+        }
+
+        fn needs_frame(&self) -> bool {
+            self.inner.needs_frame()
+        }
+
+        fn frame_interval(&self) -> std::time::Duration {
+            std::time::Duration::from_millis(20)
+        }
+
+        fn reset_usage(&mut self) {
+            self.inner.reset_usage();
+        }
+
+        fn tick(&mut self, now: std::time::Instant) {
+            self.ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.tick(now);
+        }
+
+        fn input_is_empty(&self) -> bool {
+            self.inner.input_is_empty()
+        }
+
+        fn clear_input(&mut self) {
+            self.inner.clear_input();
+        }
+
+        fn set_input(&mut self, text: &str) {
+            self.inner.set_input(text);
+        }
+
+        fn set_ui_operation(&mut self, operation: Option<crate::ui::UiOperation>) {
+            self.inner.set_ui_operation(operation);
+        }
+
+        fn set_session_replace_pending(&mut self, pending: bool) {
+            self.inner.set_session_replace_pending(pending);
+        }
+
+        fn toast(
+            &mut self,
+            text: &str,
+            duration: std::time::Duration,
+            kind: crate::tui::ToastKind,
+        ) {
+            self.inner.toast(text, duration, kind);
+        }
+    }
+
+    fn hanging_factory() -> crate::session_ui::SessionFactory {
+        std::sync::Arc::new(|_| Box::pin(async { std::future::pending().await }))
+    }
+
+    #[tokio::test]
+    async fn headless_background_does_not_start_running_task_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let chat = chat::ChatStateHandle::spawn(cwd.join("parent.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = sampler::scripted_handle(write_and_background_scripts());
+        let handle = shell::AgentHost::new_session_with_handles(
+            cwd.clone(),
+            agent::AgentDefinition::builtin(),
+            sampler,
+            chat,
+            std::sync::Arc::new(crate::HeadlessPermission::new(true)),
+            test_wiring(),
+        );
+        let events = handle.subscribe().unwrap();
+        let (permission, asks_rx) = crate::permission_ui::InteractivePermission::pair();
+        permission.set_bypass(true);
+        let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let poll_checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let poll_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut view = IdlePollView {
+            inner: crate::tui::NullView::default(),
+            ticks: ticks.clone(),
+            poll_checks: poll_checks.clone(),
+            poll_requests: poll_requests.clone(),
+            saw_running: saw_running.clone(),
+        };
+        let factory = hanging_factory();
+        let ui = tokio::spawn(async move {
+            crate::session_ui::run_session_loop_with_factory(
+                handle,
+                events,
+                permission,
+                asks_rx,
+                input_rx,
+                None,
+                Some("go".into()),
+                agent::AgentDefinition::builtin(),
+                test_sampler_config(),
+                test_wiring(),
+                factory,
+                &mut view,
+            )
+            .await
+        });
+
+        let started = tokio::time::Instant::now();
+        while !saw_running.load(std::sync::atomic::Ordering::SeqCst) {
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                panic!("background command was not published to the headless view");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(
+            poll_checks.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the session loop never asked whether to poll running tasks"
+        );
+        assert_eq!(
+            poll_requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "headless needs_running_task_poll became true"
+        );
+        assert_eq!(
+            ticks.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "headless started a running-task poll"
+        );
+        assert!(cwd.join("note.txt").is_file());
+
+        input_tx
+            .send(crate::ui::InputEvent::Line("/exit".into()))
+            .unwrap();
+        let code = tokio::time::timeout(std::time::Duration::from_secs(5), ui)
+            .await
+            .expect("headless loop should exit")
+            .expect("headless loop task");
+        assert_eq!(code, 0);
+        assert_eq!(poll_requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(ticks.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 }

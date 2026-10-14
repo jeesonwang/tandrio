@@ -704,6 +704,17 @@ fn buffer_row(v: &TuiView, y: u16) -> String {
     s
 }
 
+fn buffer_row_in(v: &TuiView, area: Rect, y: u16) -> String {
+    let buf = v.test_backend().buffer();
+    (area.x..area.right())
+        .map(|x| buf[(x, y)].symbol())
+        .collect()
+}
+
+fn find_row_in(v: &TuiView, area: Rect, needle: &str) -> Option<u16> {
+    (area.y..area.bottom()).find(|&y| buffer_row_in(v, area, y).contains(needle))
+}
+
 fn content_x(v: &TuiView) -> u16 {
     if v.geometry.transcript_area.width > 0 {
         v.geometry.transcript_area.x
@@ -1414,6 +1425,7 @@ mod modals;
 mod navigation;
 mod permission;
 mod queue;
+mod rail;
 mod rendering;
 mod search;
 mod session;

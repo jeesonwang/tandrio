@@ -104,6 +104,10 @@ pub struct SessionHandle {
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
     shutdown_gate: ShutdownGate,
+    changes: Option<Arc<super::ChangesLedger>>,
+    /// Keeps a no-ledger subscription pending. A dropped sender would make
+    /// `recv` ready forever and spin the session loop.
+    changes_keepalive: Mutex<Vec<mpsc::UnboundedSender<tools::SessionChangesSnapshot>>>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -147,7 +151,46 @@ impl SessionHandle {
             accept_send_hold: Arc::new(Mutex::new(None)),
             hub: SessionHub::new(),
             shutdown_gate: ShutdownGate::new(),
+            changes: None,
+            changes_keepalive: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn with_changes(mut self, changes: Option<Arc<super::ChangesLedger>>) -> Self {
+        self.changes = changes;
+        self
+    }
+
+    pub fn changes(&self) -> tools::SessionChangesSnapshot {
+        match &self.changes {
+            Some(ledger) => ledger.snapshot(),
+            None => tools::SessionChangesSnapshot {
+                parent_session_id: self.session_id.clone(),
+                revision: 0,
+                availability: tools::ChangesAvailability::Unavailable,
+                durable: false,
+                files: Vec::new(),
+            },
+        }
+    }
+
+    pub(crate) fn changes_ledger(&self) -> Option<Arc<super::ChangesLedger>> {
+        self.changes.clone()
+    }
+
+    pub fn subscribe_changes(&self) -> mpsc::UnboundedReceiver<tools::SessionChangesSnapshot> {
+        let mut keepalive = self
+            .changes_keepalive
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(ledger) = &self.changes {
+            keepalive.clear();
+            return ledger.subscribe_display();
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        keepalive.retain(|tx| !tx.is_closed());
+        keepalive.push(tx);
+        rx
     }
 
     pub(crate) fn with_inject_pause(
@@ -336,6 +379,15 @@ impl SessionHandle {
         self.bridge
             .as_ref()
             .map(|bridge| bridge.file_op_lock().clone())
+    }
+
+    /// Lightweight running commands for this handle. No bridge yields an empty list.
+    /// The registry itself is not returned.
+    pub fn running_tasks(&self) -> Vec<tools::RunningTaskSnapshot> {
+        match self.bridge.as_ref() {
+            Some(bridge) => bridge.tasks.running_snapshots(),
+            None => Vec::new(),
+        }
     }
 
     pub fn submit_prompt(&self, text: String) -> Result<SubmittedPrompt, String> {

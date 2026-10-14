@@ -113,7 +113,7 @@ fn operation_cards_are_centered_and_keep_mouse_targets_aligned() {
 
 #[test]
 fn centered_card_wheel_does_not_scroll_covered_todos() {
-    let mut v = TuiView::headless_for_test(80, 24);
+    let mut v = TuiView::headless_for_test(60, 24);
     v.apply_event(&SessionEvent::TodosUpdated {
         items: (0..10)
             .map(|i| tools::TodoItem {

@@ -1,6 +1,60 @@
 use super::*;
 
+fn changes_paint_key(
+    snapshot: &tools::SessionChangesSnapshot,
+) -> (
+    tools::ChangesAvailability,
+    bool,
+    Vec<tools::FileChangeSnapshot>,
+) {
+    (
+        snapshot.availability,
+        snapshot.durable,
+        snapshot.files.clone(),
+    )
+}
+
 impl TuiView {
+    pub(crate) fn bind_changes(&mut self, session_id: &str) {
+        self.changes_generation = self.changes_generation.saturating_add(1);
+        self.bound_changes_session = session_id.to_string();
+        self.changes = tools::SessionChangesSnapshot {
+            parent_session_id: session_id.to_string(),
+            revision: 0,
+            availability: tools::ChangesAvailability::Loading,
+            durable: false,
+            files: Vec::new(),
+        };
+        self.dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn changes_generation(&self) -> u64 {
+        self.changes_generation
+    }
+
+    pub(crate) fn set_changes(&mut self, snapshot: &tools::SessionChangesSnapshot) {
+        if !crate::tui::changes_snapshot_applies(
+            &self.bound_changes_session,
+            self.changes_generation,
+            self.changes_generation,
+            snapshot,
+        ) {
+            return;
+        }
+        if snapshot.revision < self.changes.revision {
+            return;
+        }
+        if snapshot == &self.changes {
+            return;
+        }
+        let paint_changed = changes_paint_key(&self.changes) != changes_paint_key(snapshot);
+        self.changes = snapshot.clone();
+        if paint_changed {
+            self.dirty = true;
+        }
+    }
+
     pub(crate) fn set_branch_segment(&mut self, segment: Option<BranchSegment>) {
         self.branch_segment = segment;
         self.dirty = true;
@@ -76,6 +130,35 @@ impl TuiView {
             .sync_subagent_notices(items, &self.subagents);
         self.note_new_output();
         self.dirty = true;
+    }
+
+    fn live_subagent_rail_clock(&self) -> bool {
+        self.geometry.rail_area.width > 0
+            && self.geometry.rail_area.height > 0
+            && self.subagents.iter().any(|snap| {
+                matches!(
+                    snap.status,
+                    tools::SubagentStatus::Pending | tools::SubagentStatus::Running
+                )
+            })
+    }
+
+    fn subagent_elapsed_signature(&self) -> Option<String> {
+        if !self.live_subagent_rail_clock() {
+            return None;
+        }
+        super::super::rail::subagent_clock_signature(&self.subagents, chrono::Utc::now())
+    }
+
+    fn subagent_elapsed_due(&self) -> bool {
+        match self.subagent_elapsed_signature() {
+            Some(next) => self.painted_subagent_elapsed.as_deref() != Some(next.as_str()),
+            None => false,
+        }
+    }
+
+    pub(super) fn note_painted_subagent_elapsed(&mut self) {
+        self.painted_subagent_elapsed = self.subagent_elapsed_signature();
     }
 }
 
@@ -405,6 +488,22 @@ impl SessionView for TuiView {
         TuiView::set_subagents(self, snapshots);
     }
 
+    fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
+        self.replace_running_tasks(tasks);
+    }
+
+    fn bind_changes(&mut self, session_id: &str) {
+        TuiView::bind_changes(self, session_id);
+    }
+
+    fn set_changes(&mut self, snapshot: &tools::SessionChangesSnapshot) {
+        TuiView::set_changes(self, snapshot);
+    }
+
+    fn needs_running_task_poll(&self) -> bool {
+        !self.running.is_empty()
+    }
+
     fn bind_subagent_reader(&mut self, reader: Option<Arc<dyn tools::SubagentControl>>) {
         self.subagent_reader = reader;
     }
@@ -450,6 +549,7 @@ impl SessionView for TuiView {
             || self.paste_in_flight > 0
             || self.branch_cache.refresh_requested()
             || self.branch_cache.probe_in_flight()
+            || self.live_subagent_rail_clock()
     }
 
     fn tick(&mut self, now: Instant) {
@@ -471,7 +571,8 @@ impl SessionView for TuiView {
             self.last_animation_frame = now;
         }
         let status_animate = self.turn_status.advance(now);
-        if self.dirty || tool_animate || status_animate {
+        let elapsed_due = self.subagent_elapsed_due();
+        if self.dirty || tool_animate || status_animate || elapsed_due {
             let _ = self.draw_frame(now);
         }
     }

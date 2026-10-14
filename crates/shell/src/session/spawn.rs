@@ -85,7 +85,8 @@ pub(crate) fn prepare_session(
     .with_subagents_enabled(subagents_enabled)
     .with_subagent_taint_hold(Arc::clone(&subagent_taint_hold))
     .with_subagent_accept_send_hold(Arc::clone(&accept_send_hold))
-    .with_hub(hub.clone());
+    .with_hub(hub.clone())
+    .with_changes(turn_ctx.changes.clone());
     PreparedSession {
         agent,
         turn_ctx,

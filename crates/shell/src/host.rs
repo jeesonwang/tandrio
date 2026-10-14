@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::extensions::ExtensionRuntime;
 use crate::session::{
     self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
     publish_in_effect, sampler_config_from_route, session_event_channel, thinking_for_snapshot,
-    CompactPolicy, ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot, SessionEvent,
-    SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
+    ChangesLedger, CompactPolicy, ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot,
+    SessionEvent, SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
 use agent::{Agent, AgentBuilder, AgentDefinition, DelegationPromptMode, PermissionMode};
 use chat::ChatStateHandle;
@@ -266,6 +266,22 @@ struct SessionBoot {
     max_turns: Option<u32>,
 }
 
+fn session_stem(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn open_changes_blocking(resume: bool, cwd: &Path, session_path: &Path) -> Arc<ChangesLedger> {
+    ChangesLedger::open_stored(
+        resume,
+        session_stem(session_path),
+        cwd.to_path_buf(),
+        session_path.to_path_buf(),
+    )
+}
+
 fn finish_session(
     cwd: PathBuf,
     built: BuiltTools,
@@ -274,6 +290,7 @@ fn finish_session(
     permission: Arc<dyn PermissionHandle>,
     wiring: SessionWiring,
     boot: SessionBoot,
+    changes: Option<Arc<crate::ChangesLedger>>,
 ) -> crate::session::PreparedSession {
     match built.agent.definition.permission_mode {
         PermissionMode::BypassPermissions => permission.set_bypass(true),
@@ -311,6 +328,7 @@ fn finish_session(
         ops.publish_skills(&built.bridge);
         ops
     };
+    let executor_session_id = session_stem(&chat.path());
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -341,6 +359,9 @@ fn finish_session(
         rewind_test_hold: TurnCtx::idle_rewind_hold(),
         steer_note: INTERJECTION_NOTE,
         resume_queue_after_cancel: false,
+        changes,
+        executor_session_id,
+        change_turn: TurnCtx::idle_change_turn(),
     };
     let origins = wiring.subagent_origins.clone();
     session::prepare_session(
@@ -399,6 +420,7 @@ pub(crate) fn finish_child_session(
     sampler: SamplerHandle,
     permission: Arc<dyn PermissionHandle>,
     provider_scope: ProviderScope,
+    changes: Option<Arc<crate::ChangesLedger>>,
 ) -> SessionHandle {
     let LoadedChildChat {
         agent,
@@ -431,6 +453,7 @@ pub(crate) fn finish_child_session(
     );
     extensions.publish_skills(&bridge);
     let live_route = Arc::new(Mutex::new(config.route.clone()));
+    let executor_session_id = session_stem(&chat.path());
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -461,6 +484,9 @@ pub(crate) fn finish_child_session(
         rewind_test_hold: TurnCtx::idle_rewind_hold(),
         steer_note: SUBAGENT_FOLLOWUP_NOTE,
         resume_queue_after_cancel: true,
+        changes,
+        executor_session_id,
+        change_turn: TurnCtx::idle_change_turn(),
     };
     session::spawn(
         agent,
@@ -605,7 +631,23 @@ impl AgentHost {
         } else {
             None
         };
-        let prepared = finish_session(cwd, built, sampler, chat, permission, wiring.clone(), boot);
+        let session_path = chat.path();
+        let parent_id = session_stem(&session_path);
+        let changes = Some(if resuming {
+            ChangesLedger::open_resume(parent_id, cwd.clone(), session_path).await
+        } else {
+            ChangesLedger::open_new(parent_id, cwd.clone(), session_path).await
+        });
+        let prepared = finish_session(
+            cwd,
+            built,
+            sampler,
+            chat,
+            permission,
+            wiring.clone(),
+            boot,
+            changes,
+        );
         if let Some((resolver, subagent_boot)) = loaded {
             let slot =
                 slot.ok_or_else(|| HostError::Resume("subagent control slot missing".into()))?;
@@ -654,7 +696,18 @@ impl AgentHost {
             slot.clone(),
         );
         let boot = session_boot(&sampler, &wiring, max_turns);
-        let prepared = finish_session(cwd, built, sampler, chat, permission, wiring.clone(), boot);
+        let session_path = chat.path();
+        let changes = Some(open_changes_blocking(false, &cwd, &session_path));
+        let prepared = finish_session(
+            cwd,
+            built,
+            sampler,
+            chat,
+            permission,
+            wiring.clone(),
+            boot,
+            changes,
+        );
         if assemble {
             if let (Some(subagent_boot), Some(resolver), Some(slot)) =
                 (prepared_boot, wiring.child_config_resolver.clone(), slot)
@@ -702,7 +755,8 @@ fn bind_subagent_manager(
         .map_err(|err| HostError::Resume(err.to_string()))?;
     let sessions_dir = boot.sessions_dir();
     let lock = handle.file_op_lock().unwrap_or_default();
-    let mut factory = ChildSessionFactory::new(handle.permission(), lock, sessions_dir);
+    let mut factory = ChildSessionFactory::new(handle.permission(), lock, sessions_dir)
+        .with_changes_if_absent(handle.changes_ledger());
     if let Some(make) = wiring.child_sampler_factory.clone() {
         factory = factory.with_sampler_factory(move |config| make(config));
     }

@@ -53,6 +53,7 @@ impl TuiView {
         self.page = page;
         self.last_total = total;
         self.geometry.transcript_area = screen.transcript;
+        self.geometry.rail_area = screen.rail;
         #[cfg(test)]
         {
             self.geometry.footer_area = screen.footer;

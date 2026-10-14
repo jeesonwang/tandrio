@@ -246,6 +246,9 @@ async fn turn_ctx(
         rewind_test_hold: TurnCtx::idle_rewind_hold(),
         steer_note: shell::INTERJECTION_NOTE,
         resume_queue_after_cancel: false,
+        changes: None,
+        executor_session_id: String::new(),
+        change_turn: shell::TurnCtx::idle_change_turn(),
     };
     (ctx, chat, rx)
 }
