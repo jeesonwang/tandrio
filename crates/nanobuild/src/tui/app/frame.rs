@@ -43,6 +43,7 @@ impl TuiView {
         } else {
             self.first_content_line(self.scroll, self.page as usize)
                 .and_then(|line| self.scrollback.anchor_at(line))
+                .or(self.anchor)
         };
         let slash_open = self.slash_card_open();
         let mention_open = self.mention_card_open();
@@ -113,11 +114,15 @@ impl TuiView {
             overlay_height: self.overlay_view_height(),
         };
         let mut pass = self.open_rail_or_full(measure);
+        self.frame_stack_cols = Some(pass.column_width);
+        self.rail_budget_height = pass.rail_budget_height;
+        self.rail_layout_suppressed = pass.rail_layout_suppressed;
         // A discarded candidate must not rebuild the transcript. Sync once,
         // after the final column width is the one `frame_stack_cols` holds.
         self.sync_scrollback();
+        let width_changed = old_column_width != self.transcript_column_width();
         let reflow_anchor =
-            visible_anchor.filter(|_| old_column_width != self.transcript_column_width());
+            visible_anchor.filter(|_| width_changed || self.page != pass.screen.transcript.height);
         if let Some(anchor) = reflow_anchor {
             self.restore_visible_anchor(anchor, pass.screen.transcript.height as usize);
         }
@@ -140,7 +145,9 @@ impl TuiView {
             rail_frame,
             ..
         } = pass;
-        if let Some(anchor) = reflow_anchor {
+        if let Some(anchor) = visible_anchor.filter(|_| {
+            width_changed || self.page != screen.transcript.height || reflow_anchor.is_some()
+        }) {
             self.restore_visible_anchor(anchor, screen.transcript.height as usize);
         }
         // The rail has its own separator. Keep one left-column cell for the
@@ -736,36 +743,62 @@ impl TuiView {
         RunningPaintKey::from_frame(&self.plan_rail_with(height, running))
     }
 
-    fn open_rail_or_full(&mut self, measure: FrameMeasure<'_>) -> FramePass {
+    /// Use the same final frame allocation for permission input and painting,
+    /// including a resize received before the next frame is drawn.
+    pub(crate) fn permission_layout(&self) -> Option<CardLayout> {
+        let state = self.permission.as_ref()?;
+        let buffer = self.input.buffer();
+        let cursor = self.input.cursor().min(buffer.len());
+        let ghost = slash_argument_ghost(buffer, cursor);
+        let pass = self.open_rail_or_full(FrameMeasure {
+            now: Instant::now(),
+            footer_width: self.content_cols(),
+            fixed_slash_rows: 0,
+            card_footer_rows: 0,
+            buffer,
+            cursor,
+            ghost: &ghost,
+            overlay_height: self.overlay_view_height(),
+        });
+        Some(layout_permission_card(
+            pass.screen.card,
+            2,
+            pass.request.permission_body_lines,
+            PERMISSION_CHOICES.len() as u16,
+            state.body_scroll,
+            state.selected,
+        ))
+    }
+
+    fn open_rail_or_full(&self, measure: FrameMeasure<'_>) -> FramePass {
         let todo_rows = self.todo_list_row_budget();
         let Some(stack) = self.candidate_stack_width() else {
-            self.rail_budget_height = 0;
-            self.rail_layout_suppressed = false;
             return self.allocate_frame(&measure, measure.footer_width, 0, todo_rows);
         };
-        let trial = self.allocate_frame(&measure, stack, 30, 0);
+        let mut trial = self.allocate_frame(&measure, stack, 30, 0);
         let planned = self.plan_rail_at(trial.screen.rail.height);
-        self.rail_budget_height = trial.screen.rail.height;
+        trial.rail_budget_height = trial.screen.rail.height;
         if trial.screen.mode == LayoutMode::Normal && !planned.closed && trial.screen.rail.width > 0
         {
-            self.rail_layout_suppressed = false;
             return FramePass {
                 rail_frame: Some(planned),
                 ..trial
             };
         }
-        self.rail_layout_suppressed = trial.screen.mode != LayoutMode::Normal;
-        self.allocate_frame(&measure, measure.footer_width, 0, todo_rows)
+        FramePass {
+            rail_budget_height: trial.rail_budget_height,
+            rail_layout_suppressed: trial.screen.mode != LayoutMode::Normal,
+            ..self.allocate_frame(&measure, measure.footer_width, 0, todo_rows)
+        }
     }
 
     fn allocate_frame(
-        &mut self,
+        &self,
         measure: &FrameMeasure<'_>,
         column_width: usize,
         rail_cols: u16,
         todo_rows: u16,
     ) -> FramePass {
-        self.frame_stack_cols = Some(column_width);
         let agents_rows = if self.overlays.agents.is_some() {
             subagents_overlay::render_lines(&self.subagents, column_width.saturating_sub(2).max(1))
                 .len()
@@ -840,6 +873,9 @@ impl TuiView {
             request,
             status_line,
             rail_frame: None,
+            column_width,
+            rail_budget_height: 0,
+            rail_layout_suppressed: false,
         }
     }
 }
@@ -861,6 +897,9 @@ struct FramePass {
     request: LayoutRequest,
     status_line: Option<Line<'static>>,
     rail_frame: Option<RailFrame>,
+    column_width: usize,
+    rail_budget_height: u16,
+    rail_layout_suppressed: bool,
 }
 
 #[derive(PartialEq, Eq)]

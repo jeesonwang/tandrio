@@ -1,6 +1,6 @@
 # TUI 右栏实施计划
 
-> **供后续实施者阅读：**用户确认本计划后，使用 `superpowers:subagent-driven-development` 或 `superpowers:executing-plans` 按任务执行。用 `- [ ]` 跟踪进度。第 1–9 节保留原实施方案；2026-10-14 用户已授权执行第 10 节的修复、测试、文档同步及本地提交，不推送。
+> **供后续实施者阅读：**用户确认本计划后，使用 `superpowers:subagent-driven-development` 或 `superpowers:executing-plans` 按任务执行。用 `- [ ]` 跟踪进度。第 1–9 节保留原实施方案；2026-10-14 用户已授权执行第 10、11 节的修复、测试、文档同步及本地提交，不推送。
 
 **Goal（目标）：**宽窗口在有内容时，于页脚上方分出 30 列右栏。栏内从上到下是活着的 subagent、Todo、整个聊天会话累计的文件改动、还在跑的后台命令。Changes 显示总文件数、总增删行数和逐文件明细，关闭后恢复继续累计。页脚仍占完整内宽。窄窗口和空内容时栏消失，Todo 回到输入框上方。
 
@@ -21,7 +21,7 @@
 - rustc 1.98。不写 let-chain，不用 `is_multiple_of`。
 - 验证每次只运行一个包和一条测试过滤，带 `--offline` 与 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`。不使用 `cargo test --workspace`、`cargo test --bin nanobuild` 或 `cargo clippy --workspace`。告警检查使用 `cargo rustc -p <crate> --lib --offline -- -D warnings`。
 - 本文中的测试命令是后续验证要求，不能据此宣称已经测试通过。
-- 保留现有工作区修改。本次整合已有弹层背景布局、补全和权限卡修补，只暂存与本次十项修复相关且已验证的代码、测试、spec 和 plan。
+- 保留现有工作区修改。本次整合已有弹层背景布局、补全和权限卡修补，只暂存与当前修复阶段相关且已验证的代码、测试、spec 和 plan。
 - Changes 统计身份是父会话 id，不是一次 TUI 绑定。新会话开始新账本，同 id 的恢复加载原账本；头两行显示文件总数和全体文件增删，不只统计可见三行。最多保留单文件每版 1 MiB、整个会话基线及最新版本共 16 MiB。
 
 ## 审核重点
@@ -279,3 +279,25 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 | `git diff --check` | 通过 |
 
 首次完整 nanobuild 验证有 5 项测试因沙箱禁止写入 `~/.nanobuild/sessions` 而失败；允许测试所需目录访问后完整重跑通过。没有跳过或禁用这些测试；未运行 workspace 全量测试、bin 测试或 clippy。
+
+## 11. 尺寸边界复核修复（2026-10-14，基线 de94ed2）
+
+用户已授权本节四项修复、spec/plan 同步、回归验证及本地提交；在当前 main 执行，不推送。按 `superpowers:executing-plans` 和 TDD 执行，保留前十节历史记录。
+
+- [x] 权限确认与绘制复用最终分栏/回退布局，包含 Todo、队列、多行输入和通知预算。正文不可见时阻止键盘和鼠标确认，保留取消与放大后的恢复。
+- [x] Model 三行卡片优先保留可选项；选中行可见并具有鼠标命中区。
+- [x] Rename 的文字窗口和光标共用实际 body 宽度，覆盖无边框短卡片及中文/emoji。
+- [x] 仅改变高度、置顶问题显示/隐藏时保留实际可见正文；短到零行后放大恢复阅读位置，首帧与重绘稳定。
+- [x] 正式回归先失败后通过；nanobuild 库完整测试、单包告警检查、格式与 diff 检查均通过，核对本次九个文件的提交范围。
+
+测试集中在 `app/tests/size_regressions.rs`，补齐原尺寸用例未覆盖的组合；本节记录随本次代码一起本地提交。
+
+### 本轮验证记录
+
+新增 6 项正式回归，首次运行均在预期缺陷处失败（权限键盘、权限鼠标、尺寸矩阵、Model、Rename、阅读锚点），修复后 6 项全部通过。测试不跳过取消/恢复流程，也覆盖 Resize 后尚未绘制时的确认事件。原有测试无需删除或放宽断言。
+
+- `cargo test -p nanobuild --lib --offline -- --quiet`：1,633 项通过，0 失败。
+- `cargo rustc -p nanobuild --lib --offline -- -D warnings`：通过。首次检查暴露只剩测试调用的 `TurnStatus::line` 包装方法 dead_code，将该默认主题包装方法限定为测试使用后复验通过；生产代码继续使用 `line_for_theme`。
+- `cargo fmt --all -- --check` 与 `git diff --check`：通过。
+
+Cargo 命令串行执行，使用本计划约定的共享 target。完整库测试使用获准的沙箱外文件权限，以运行会在 `~/.nanobuild/sessions` 创建临时文件的既有会话测试。未修改其他 crate，未运行 workspace 测试或推送。独立收尾复核未发现新的 P1/P2/P3 问题；已核查权限布局、紧凑弹层、阅读锚点及普通重绘的交互路径。

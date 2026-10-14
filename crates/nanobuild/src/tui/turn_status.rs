@@ -294,6 +294,7 @@ impl TurnStatus {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn line(
         &self,
         now: Instant,

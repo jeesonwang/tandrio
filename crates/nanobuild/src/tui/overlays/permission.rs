@@ -6,11 +6,10 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use super::overlay_blocks_modified_char;
-use crate::tui::app::{compose_style, layout_input, truncate_cols, TuiView};
+use crate::tui::app::{compose_style, truncate_cols, TuiView};
 use crate::tui::card::{
-    allocate_screen, layout_permission_card, permission_content_width, permission_digit_index,
-    permission_option_line, permission_title, wrap_card_lines, LayoutRequest, PermissionCardState,
-    PERMISSION_CHOICES, PERMISSION_DOUBLE_CLICK_MS,
+    permission_digit_index, permission_option_line, permission_title, wrap_card_lines,
+    PermissionCardState, PERMISSION_CHOICES, PERMISSION_DOUBLE_CLICK_MS,
 };
 use crate::tui::clipboard::CopyKind;
 use crate::tui::text_selection::{
@@ -100,56 +99,11 @@ pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent
 }
 
 pub(crate) fn context_visible(view: &TuiView) -> bool {
-    let Some(state) = view.permission.as_ref() else {
-        return false;
-    };
-    if view.width < 20 || view.height < 7 {
-        return false;
-    }
-    let width = view.content_cols();
-    let input = layout_input(
-        view.input.buffer(),
-        view.input.cursor(),
-        width.saturating_sub(2),
-        6,
-        "",
-        &view.input.file_ref_ranges(),
-        view.input.slash_paint_range(),
-        &view.input.image_ranges(),
-    );
-    let body = body_rows(state, permission_content_width(width));
-    let screen = allocate_screen(LayoutRequest {
-        width: view.width,
-        height: view.height,
-        permission: true,
-        permission_body_lines: body.len(),
-        permission_footer_lines: PERMISSION_CHOICES.len() as u16,
-        slash_rows: 0,
-        card_footer_rows: 0,
-        confirmation: false,
-        cue: !view.follow
-            && (view.last_total.saturating_sub(view.page.max(1) as usize) > 0 || view.new_output),
-        toast: view.toast.is_some(),
-        toast_urgent: view.toast.as_ref().is_some_and(|toast| toast.urgent()),
-        status: view
-            .turn_status
-            .line(Instant::now(), width, view.used_tokens)
-            .is_some(),
-        todo_list_rows: 0,
-        queue_list_rows: 0,
-        queue_focused: false,
-        input_content_rows: input.lines.len() as u16,
-        rail_cols: 0,
-    });
-    let layout = layout_permission_card(
-        screen.card,
-        2,
-        body.len(),
-        PERMISSION_CHOICES.len() as u16,
-        state.body_scroll,
-        state.selected,
-    );
-    layout.body.height > 0
+    view.width >= 20
+        && view.height >= 7
+        && view
+            .permission_layout()
+            .is_some_and(|layout| layout.body.height > 0)
 }
 
 pub(crate) fn begin_text_selection(view: &mut TuiView, column: u16, row: u16) {

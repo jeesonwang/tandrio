@@ -266,12 +266,10 @@ impl TuiView {
             .as_ref()
             .filter(|_| screen.card.height > 0)
         {
-            let n = 1;
-            let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
-            let content_w = inner_w.saturating_sub(usize::from(n > vis));
+            let layout = layout_card(screen.card, 0, 1, 0, 0);
             card_title = "Rename".to_string();
-            card_body_lines = rename_overlay::render(overlay, content_w);
-            card_layout = Some(layout_card(screen.card, 0, card_body_lines.len(), 0, 0));
+            card_body_lines = rename_overlay::render(overlay, layout.body.width as usize);
+            card_layout = Some(layout);
             card_selected = Some(0);
         } else if slash_open && screen.card.height > 0 {
             let n = slash_entries.len();

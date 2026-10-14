@@ -1,0 +1,201 @@
+use super::*;
+
+fn panels(v: &mut TuiView, multiline: bool) {
+    fill_users(v, 12);
+    seed_two_queued(v);
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items: (0..10)
+            .map(|i| tools::TodoItem {
+                id: i.to_string(),
+                content: format!("todo-{i}"),
+                status: tools::TodoStatus::Pending,
+            })
+            .collect(),
+        prompt_text: String::new(),
+        generation: 1,
+    });
+    if multiline {
+        v.set_input("a\nb\nc\nd\ne\nf");
+    }
+    v.draw().unwrap();
+}
+
+fn resize(v: &mut TuiView, width: u16, height: u16) {
+    v.test_backend_mut().resize(width, height);
+    v.handle_crossterm(Event::Resize(width, height));
+}
+
+#[test]
+fn size_permission_blocks_approval_when_rail_collapse_hides_command() {
+    for event in [
+        key('1'),
+        key('2'),
+        key('3'),
+        key('y'),
+        key('a'),
+        key('w'),
+        key_enter(),
+    ] {
+        for paint in [false, true] {
+            let mut v = TuiView::headless_for_test(80, 24);
+            panels(&mut v, true);
+            v.set_permission_ask(Some(("bash", "touch visible-command")));
+            v.draw().unwrap();
+            assert!(buffer_has(&v, "touch visible-command"));
+            resize(&mut v, 77, 24);
+            if paint {
+                v.draw().unwrap();
+                assert!(!buffer_has(&v, "touch visible-command"));
+            }
+            assert!(
+                v.handle_crossterm(event.clone()).is_none(),
+                "approval escaped at 77x24, paint={paint}, event={event:?}"
+            );
+            v.draw().unwrap();
+            assert!(buffer_has(&v, "Resize"));
+            assert!(
+                matches!(v.handle_crossterm(key_code(KeyCode::Esc)),Some(InputEvent::Line(s)) if s=="n")
+            );
+        }
+    }
+}
+
+#[test]
+fn size_permission_layout_matches_visible_context_with_panels() {
+    for width in [20, 40, 77, 78, 80, 120] {
+        for height in 7..27 {
+            for multiline in [false, true] {
+                let mut v = TuiView::headless_for_test(width, height);
+                panels(&mut v, multiline);
+                v.set_permission_ask(Some(("bash", &"command-part ".repeat(40))));
+                v.draw().unwrap();
+                assert_eq!(
+                    permission_overlay::context_visible(&v),
+                    v.geometry.card_layout.as_ref().unwrap().body.height > 0,
+                    "{width}x{height}, multiline={multiline}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn size_permission_mouse_approval_recovers_after_growing() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    panels(&mut v, true);
+    v.set_permission_ask(Some(("bash", "touch visible-command")));
+    resize(&mut v, 77, 24);
+    v.draw().unwrap();
+    let hit = v.geometry.card_layout.as_ref().unwrap().row_hits[0].1;
+    for _ in 0..2 {
+        assert!(v.handle_crossterm(mouse_down(hit.x, hit.y)).is_none());
+        assert!(v.handle_crossterm(mouse_up(hit.x, hit.y)).is_none());
+    }
+    resize(&mut v, 100, 30);
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "touch visible-command"));
+    assert!(matches!(v.handle_crossterm(key_enter()),Some(InputEvent::Line(s)) if s=="y"));
+}
+
+#[test]
+fn size_model_keeps_an_option_when_card_has_three_rows() {
+    for (width, height) in [(60, 10), (60, 12), (60, 15), (80, 12), (100, 12), (120, 12)] {
+        let mut v = TuiView::headless_for_test(width, height);
+        panels(&mut v, false);
+        let model = sample_model_overlay();
+        v.overlay(OverlayCommand::Open(OverlayOpen::Model {
+            current: model.current,
+            entries: model.entries,
+        }));
+        v.draw().unwrap();
+        let layout = v.geometry.card_layout.as_ref().unwrap();
+        assert!(
+            layout.body.height > 0,
+            "missing model list at {width}x{height}\n{}",
+            v.test_backend()
+        );
+        let (idx, hit) = layout.row_hits[0];
+        let expected = v.overlays.model.as_ref().unwrap().entries[idx]
+            .model_id
+            .clone();
+        assert!(buffer_row_in(&v, layout.body, hit.y).contains(&expected));
+        v.handle_crossterm(mouse_down(hit.x, hit.y));
+        v.handle_crossterm(mouse_up(hit.x, hit.y));
+        assert_eq!(v.overlays.model.as_ref().unwrap().selected, idx);
+        v.handle_crossterm(key_code(KeyCode::Down));
+        v.draw().unwrap();
+        let selected = v.overlays.model.as_ref().unwrap().selected;
+        assert!(v
+            .geometry
+            .card_layout
+            .as_ref()
+            .unwrap()
+            .visible_body
+            .contains(&selected));
+    }
+}
+
+#[test]
+fn size_rename_cursor_matches_text_in_borderless_cards() {
+    for (width, height) in [(20, 6), (60, 6), (80, 6), (80, 7), (80, 12), (80, 24)] {
+        for initial in ["0123456789".repeat(10), format!("{}Z", "中👩‍💻".repeat(40))] {
+            let mut v = TuiView::headless_for_test(width, height);
+            panels(&mut v, false);
+            v.overlay(OverlayCommand::Open(OverlayOpen::Rename { initial }));
+            v.draw().unwrap();
+            let body = v.geometry.card_layout.as_ref().unwrap().body;
+            let end = (body.x..body.right())
+                .filter(|&x| {
+                    !v.test_backend().buffer()[(x, body.y)]
+                        .symbol()
+                        .trim()
+                        .is_empty()
+                })
+                .last()
+                .unwrap();
+            v.test_backend_mut()
+                .assert_cursor_position(Position::new(end + 1, body.y));
+            v.handle_crossterm(key_code(KeyCode::Home));
+            v.draw().unwrap();
+            let body = v.geometry.card_layout.as_ref().unwrap().body;
+            v.test_backend_mut()
+                .assert_cursor_position(Position::new(body.x, body.y));
+        }
+    }
+}
+
+fn first_content(v: &TuiView) -> Option<String> {
+    let line = v.first_content_line(v.scroll, v.page as usize)?;
+    Some(v.scrollback.painted_line(line)?.visual_text())
+}
+
+#[test]
+fn size_height_resize_preserves_reading_position_when_pin_disappears() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    panels(&mut v, false);
+    v.echo_user("Pinned question");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: (0..300).map(|i| format!("line-{i:04}\n")).collect(),
+    });
+    v.draw().unwrap();
+    v.follow = false;
+    v.scroll = 80;
+    v.anchor = v.scrollback.anchor_at(v.scroll);
+    v.draw().unwrap();
+    let before = first_content(&v).unwrap();
+    for height in [12, 10, 8, 7, 6, 2, 8, 12, 24, 40] {
+        resize(&mut v, 80, height);
+        v.draw().unwrap();
+        if v.page > 0 {
+            assert_eq!(first_content(&v), Some(before.clone()), "height={height}");
+        }
+        let first = v.test_backend().buffer().clone();
+        v.draw().unwrap();
+        assert_eq!(
+            *v.test_backend().buffer(),
+            first,
+            "unstable frame at height={height}"
+        );
+        assert!(!v.follow);
+    }
+}

@@ -731,12 +731,11 @@ pub(crate) fn layout_card(
             <= area.height
     };
 
-    // Keep one list row until extra footer lines are gone. The model card's
-    // second footer row is only the gap above `Model Name`.
+    // Keep a selectable row before the footer, including `Model Name`.
     while !fits(top, bottom, header_h, body_h, footer_h) && body_h > 1 {
         body_h -= 1;
     }
-    while !fits(top, bottom, header_h, body_h, footer_h) && footer_h > 1 {
+    while !fits(top, bottom, header_h, body_h, footer_h) && footer_h > 0 {
         footer_h -= 1;
     }
     while !fits(top, bottom, header_h, body_h, footer_h) && body_h > 0 {
