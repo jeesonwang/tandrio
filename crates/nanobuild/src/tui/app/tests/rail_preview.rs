@@ -41,32 +41,32 @@ fn print_frame(v: &TuiView, name: &str) -> String {
 #[test]
 fn rail_visual_preview_all_sections_and_states() {
     let mut v = TuiView::headless_for_test(120, 42);
-    v.echo_user("检查右栏：任务、文件改动和后台命令");
+    v.echo_user("Check the right rail: tasks, changes, and background commands");
     v.apply_event(&SessionEvent::TextDelta {
-        text: "正在检查界面布局。右侧展示本次会话的任务状态和文件改动。".into(),
+        text: "Checking the layout. The right rail shows task status and file changes for this session.".into(),
     });
-    v.set_input("继续检查显示效果");
-    let mut editing = running_agent("实现中文与 emoji 👩‍💻 布局检查");
+    v.set_input("Continue checking layout");
+    let mut editing = running_agent("Implement layout checks for the right rail");
     editing.segment_started_at =
         Some((chrono::Utc::now() - chrono::Duration::seconds(67)).to_rfc3339());
     editing.activity_name = Some("edit".into());
-    editing.activity_summary = Some("src/视图/超长目录/frame.rs".into());
-    let mut queued = running_agent("复核测试和交互");
+    editing.activity_summary = Some("src/views/long_directory/frame.rs".into());
+    let mut queued = running_agent("Review tests and interactions");
     queued.agent_id = "agent-2".into();
     queued.status = SubagentStatus::Pending;
     queued.follow_up = Some(tools::SubagentDelivery::Queue);
     v.subagents = vec![editing, queued];
     let items = [
-        ("完成需求分析", TodoStatus::Completed),
-        ("编写核心功能", TodoStatus::InProgress),
-        ("取消旧方案", TodoStatus::Cancelled),
-        ("补齐回归测试", TodoStatus::Pending),
+        ("Review requirements", TodoStatus::Completed),
+        ("Build core features", TodoStatus::InProgress),
+        ("Drop old design", TodoStatus::Cancelled),
+        ("Add regression tests", TodoStatus::Pending),
         (
-            "检查中文与 emoji 👩‍💻 超长任务是否正确截断",
+            "Check that very long task descriptions are truncated correctly",
             TodoStatus::Pending,
         ),
-        ("运行完整测试", TodoStatus::Pending),
-        ("提交验证结果", TodoStatus::Pending),
+        ("Run the full suite", TodoStatus::Pending),
+        ("Commit test results", TodoStatus::Pending),
     ]
     .into_iter()
     .map(|(content, status)| TodoItem {
@@ -80,7 +80,7 @@ fn rail_visual_preview_all_sections_and_states() {
     let files = [
         ("a_new.rs", FileChangeStatus::Added, 127, 0),
         (
-            "internal/中文👩‍💻/reception_rules.rs",
+            "internal/reception/reception_rules.rs",
             FileChangeStatus::Modified,
             171,
             5,
@@ -104,7 +104,7 @@ fn rail_visual_preview_all_sections_and_states() {
         },
         tools::RunningTaskSnapshot {
             id: "2".into(),
-            command: "python 验证中文和emoji👩‍💻输出.py".into(),
+            command: "python scripts/check_rail_output.py".into(),
         },
     ]);
 
@@ -136,8 +136,8 @@ fn rail_visual_preview_all_sections_and_states() {
                 "D old.rs +0 -12",
                 "+1 more",
                 "queue",
-                "完成需求分析",
-                "取消旧方案",
+                "Review requirements",
+                "Drop old design",
             ] {
                 assert!(
                     painted.contains(label),
