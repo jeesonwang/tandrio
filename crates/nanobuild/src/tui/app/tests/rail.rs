@@ -15,6 +15,9 @@ use tools::{
     TodoStatus,
 };
 
+#[path = "rail_preview.rs"]
+mod preview;
+
 fn todo(content: &str) -> TodoItem {
     TodoItem {
         id: content.to_string(),
