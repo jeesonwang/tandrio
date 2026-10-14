@@ -88,7 +88,7 @@ impl TuiView {
         if self.permission.is_none() && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
             let page = self
                 .overlays
-                .details_view_rows(self.width, self.overlay_view_height())
+                .details_view_rows(self.overlay_view_width(), self.overlay_view_height())
                 .max(1) as i32;
             if self.scroll_modal_details(if key.code == KeyCode::PageUp {
                 -page
@@ -107,7 +107,7 @@ impl TuiView {
             self.cancel_esc_arm();
             let page_step = self.overlay_page_step();
             let ctx = OverlayCtx {
-                width: self.width,
+                width: self.overlay_view_width(),
                 height: self.overlay_view_height(),
                 page_step,
                 queued: &self.queued,
@@ -115,7 +115,9 @@ impl TuiView {
             };
             return self.overlays.handle_key(key, ctx);
         }
-        if self.modal_is_open() && (self.width < 20 || self.overlay_view_height() < 6) {
+        if self.modal_is_open()
+            && (self.overlay_view_width() < 20 || self.overlay_view_height() < 6)
+        {
             if key.code == KeyCode::Esc {
                 self.close_modal();
             }
@@ -126,7 +128,7 @@ impl TuiView {
                 KeyCode::Char(ch) if !ch.is_control() && !overlay_blocks_modified_char(&key) => {
                     let page_step = self.overlay_page_step();
                     let ctx = OverlayCtx {
-                        width: self.width,
+                        width: self.overlay_view_width(),
                         height: self.overlay_view_height(),
                         page_step,
                         queued: &self.queued,
@@ -184,7 +186,7 @@ impl TuiView {
                 self.overlay_page_step()
             };
             let ctx = OverlayCtx {
-                width: self.width,
+                width: self.overlay_view_width(),
                 height: self.overlay_view_height(),
                 page_step,
                 queued: &self.queued,
@@ -421,7 +423,7 @@ impl TuiView {
         self.overlays.effort = None;
         self.overlays.rename = None;
         self.overlays.settings = None;
-        self.overlays.yield_queue();
+        self.overlays.suspend_queue();
     }
 
     pub(super) fn apply_local_queue_reorder(&mut self, prompt_id: &str, delta: i32) {

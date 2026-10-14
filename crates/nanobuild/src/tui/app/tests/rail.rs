@@ -75,14 +75,14 @@ fn rail_layout_puts_the_todo_card_in_the_column() {
     show_todos(&mut v, vec![todo("ship the rail")]);
     v.draw().unwrap();
 
-    assert_eq!(v.geometry.transcript_area.width, 46, "{}", v.test_backend());
+    assert_eq!(v.geometry.transcript_area.width, 45, "{}", v.test_backend());
     assert_eq!(v.geometry.input_area.width, 46, "{}", v.test_backend());
     assert_eq!(v.geometry.footer_area.width, 76, "{}", v.test_backend());
     assert_eq!(
-        v.geometry.transcript_area.width + 30,
+        v.geometry.transcript_area.width + 31,
         v.geometry.footer_area.width
     );
-    let rail_x = v.geometry.transcript_area.right();
+    let rail_x = v.geometry.rail_area.x;
     assert!(
         v.geometry.todo_list_area.height >= 3,
         "card hit rect {:?}",
@@ -121,7 +121,7 @@ fn rail_layout_recomputes_after_a_tiny_candidate() {
     open.draw().unwrap();
     assert_eq!(
         open.geometry.transcript_area.width,
-        46,
+        45,
         "subagent content opens the rail before the squeeze\n{}",
         open.test_backend()
     );
@@ -249,7 +249,7 @@ fn rail_ctrl_t_collapses_inside_the_column() {
         (0..7).map(|idx| todo(&format!("task {idx}"))).collect(),
     );
     v.draw().unwrap();
-    let rail_x = v.geometry.transcript_area.right();
+    let rail_x = v.geometry.rail_area.x;
     assert_eq!(v.geometry.todo_list_area.x, rail_x + 1);
     assert!(v.geometry.todo_list_area.height >= 3);
     let y = find_row(&v, "task 0").expect("card row");
@@ -266,10 +266,7 @@ fn rail_ctrl_t_collapses_inside_the_column() {
     assert_eq!(v.todo_scroll, scrolled);
     assert!(v.todo_scroll_manual);
     assert_eq!(v.geometry.todo_list_area.height, 1);
-    assert_eq!(
-        v.geometry.todo_list_area.x,
-        v.geometry.transcript_area.right() + 1
-    );
+    assert_eq!(v.geometry.todo_list_area.x, v.geometry.rail_area.x + 1);
     assert!(buffer_has(&v, "0/7 done"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "task 0"), "{}", v.test_backend());
     let summary_y = find_row(&v, "0/7 done").expect("summary");
@@ -288,10 +285,7 @@ fn rail_ctrl_t_collapses_inside_the_column() {
         "{}",
         v.test_backend()
     );
-    assert_eq!(
-        v.geometry.todo_list_area.x,
-        v.geometry.transcript_area.right() + 1
-    );
+    assert_eq!(v.geometry.todo_list_area.x, v.geometry.rail_area.x + 1);
 
     let mut short = TuiView::headless_for_test(80, 6);
     show_todos(
@@ -377,7 +371,7 @@ fn rail_paints_changes_and_running() {
         command: "cargo test".to_string(),
     }]);
     v.draw().unwrap();
-    assert_eq!(v.geometry.transcript_area.width, 46, "{}", v.test_backend());
+    assert_eq!(v.geometry.transcript_area.width, 45, "{}", v.test_backend());
     let title_y = find_row(&v, "Changes 2 files").expect("changes title");
     assert_eq!(fg_of_text(&v, title_y, "Changes"), rgb(FG));
     assert!(
@@ -404,7 +398,7 @@ fn rail_paints_changes_and_running() {
     let mut loading = TuiView::headless_for_test(80, 24);
     loading.changes = changes_snapshot(ChangesAvailability::Loading, true, Vec::new());
     loading.draw().unwrap();
-    assert_eq!(loading.geometry.transcript_area.width, 46);
+    assert_eq!(loading.geometry.transcript_area.width, 45);
     assert!(
         buffer_has(&loading, "Changes loading"),
         "{}",
@@ -764,17 +758,17 @@ fn pin_reading(v: &mut TuiView, needle: &str) -> (ScrollAnchor, usize) {
     let line = painted_line_index(v, needle);
     v.follow = false;
     v.seen_revision = v.transcript.content_revision();
-    v.scroll = line;
-    v.anchor = v.scrollback.anchor_at(line);
+    v.scroll = crate::tui::sticky::scroll_to_uncover(line, v.page as usize, &v.sticky_prompts());
+    v.anchor = v.scrollback.anchor_at(v.scroll);
     v.draw().expect("pin draw");
-    let anchor = v.anchor.expect("reading anchor");
+    let anchor = visible_reading_anchor(v);
     let (_, source_offset) = content_anchor(anchor);
     assert!(
         top_line_covers(v, source_offset),
         "pinned line does not cover source {source_offset}"
     );
     assert!(
-        transcript_row(v, 0).contains(needle),
+        transcript_row(v, first_content_row(v)).contains(needle),
         "pinned row should show {needle}, scroll {} row {:?}\n{}",
         v.scroll,
         transcript_row(v, 0),
@@ -794,9 +788,21 @@ fn content_anchor(anchor: ScrollAnchor) -> (crate::tui::ContentRegion, u64) {
     }
 }
 
+fn first_content_row(v: &TuiView) -> u16 {
+    (v.first_content_line(v.scroll, v.page as usize)
+        .expect("visible content")
+        - v.scroll) as u16
+}
+
+fn visible_reading_anchor(v: &TuiView) -> ScrollAnchor {
+    v.scrollback
+        .anchor_at(v.scroll + usize::from(first_content_row(v)))
+        .expect("reading anchor")
+}
+
 fn top_line_covers(v: &TuiView, offset: u64) -> bool {
     v.scrollback
-        .visible_painted(v.scroll, 1)
+        .visible_painted(v.scroll + usize::from(first_content_row(v)), 1)
         .first()
         .is_some_and(|line| {
             line.spans.iter().any(|span| {
@@ -809,7 +815,7 @@ fn top_line_covers(v: &TuiView, offset: u64) -> bool {
 
 fn assert_anchor_held(v: &TuiView, pinned: ScrollAnchor) {
     assert!(!v.follow, "resize must not resume following");
-    let anchor = v.anchor.expect("anchor after resize");
+    let anchor = visible_reading_anchor(v);
     assert_eq!(
         anchor.target, pinned.target,
         "resize must keep the same message"
@@ -944,7 +950,7 @@ fn rail_running_task_clears_after_the_parent_turn() {
 }
 
 fn rail_is_open(v: &TuiView) -> bool {
-    v.geometry.transcript_area.width + 30 == v.geometry.footer_area.width
+    v.geometry.transcript_area.width + 31 == v.geometry.footer_area.width
         && v.geometry.transcript_area.width < v.geometry.footer_area.width
 }
 
@@ -1037,7 +1043,10 @@ fn rail_resize_keeps_the_reading_anchor() {
     let mut reading = TuiView::headless_for_test(80, 24);
     let head = "headword ".repeat(80);
     let tail = " tailword".repeat(80);
-    reading.echo_user(&format!("{head}ANCHORTOKEN{tail}"));
+    reading.echo_user("Pinned question");
+    reading.apply_event(&SessionEvent::TextDelta {
+        text: format!("{head}ANCHORTOKEN{tail}"),
+    });
     fill_users(&mut reading, 30);
     reading.draw().expect("history draw");
     let (pinned, scroll) = pin_reading(&mut reading, "ANCHORTOKEN");
@@ -1045,19 +1054,19 @@ fn rail_resize_keeps_the_reading_anchor() {
     reading.draw().expect("narrow draw");
     assert!(rail_is_open(&reading));
     assert_same_reading(&reading, pinned, scroll);
-    let narrowed = reading.anchor.expect("narrow anchor");
+    let narrowed = visible_reading_anchor(&reading);
     let narrow_scroll = reading.scroll;
     set_todos(&mut reading, 2, Vec::new());
     reading.draw().expect("wide draw");
     assert!(!rail_is_open(&reading));
     assert_same_reading(&reading, narrowed, narrow_scroll);
 
-    let widened = reading.anchor.expect("wide anchor");
+    let widened = visible_reading_anchor(&reading);
     set_todos(&mut reading, 3, vec![todo("ship the rail")]);
     resize_view(&mut reading, 78, 24);
     assert!(rail_is_open(&reading));
     assert_anchor_held(&reading, widened);
-    let at_78 = reading.anchor.expect("78 anchor");
+    let at_78 = visible_reading_anchor(&reading);
     let at_78_scroll = reading.scroll;
     resize_view(&mut reading, 77, 24);
     assert!(!rail_is_open(&reading));
@@ -1278,7 +1287,7 @@ fn rail_resize_keeps_a_near_tail_child_anchor() {
         child.test_backend()
     );
     assert_eq!(
-        child.geometry.transcript_area.width, 44,
+        child.geometry.transcript_area.width, 43,
         "open-rail wrap width"
     );
     let tall = child.geometry.transcript_area.height;
@@ -1288,7 +1297,7 @@ fn rail_resize_keeps_a_near_tail_child_anchor() {
         "need room after the anchor, page {} height {tall}",
         child.page
     );
-    let body = near_tail_child_body(body_rows, 44);
+    let body = near_tail_child_body(body_rows, 43);
     child.apply_event(&child_text("agent-a", &body));
     child.subagent_open_request = Some("agent-a".into());
     child.draw().expect("open child");
@@ -1621,7 +1630,7 @@ async fn rail_drag_from_the_transcript_clamps_at_the_rail() {
 }
 
 #[test]
-fn rail_modal_keeps_the_hit_above_the_column() {
+fn rail_modal_keeps_hits_in_the_left_column() {
     let mut v = TuiView::headless_for_test(80, 24);
     fill_users(&mut v, 20);
     show_todos(&mut v, vec![todo("ship the rail")]);
@@ -1632,25 +1641,25 @@ fn rail_modal_keeps_the_hit_above_the_column() {
     v.draw().expect("modal over the rail");
     assert!(rail_is_open(&v), "{}", v.test_backend());
     assert!(v.overlays.help.is_some());
-    let rail_x = v.geometry.transcript_area.right();
+    let rail_x = v.geometry.rail_area.x;
     let popup = v.overlays.modal_chrome.popup_area.expect("help popup");
     assert!(
-        popup.right() > rail_x,
-        "the help popup must be allowed to cover the rail, popup {popup:?} rail {rail_x}"
+        popup.right() <= rail_x,
+        "the help popup must stay left of the rail, popup {popup:?} rail {rail_x}"
     );
     let selected = v.overlays.modal_list.selected;
     let hit = v
         .geometry
         .modal_row_hits
         .iter()
-        .find(|(idx, rect, _)| *idx != selected && rect.x <= rail_x && rect.right() > rail_x)
+        .find(|(idx, rect, _)| *idx != selected && rect.right() <= rail_x)
         .cloned()
-        .expect("a modal row must extend over the rail column");
-    let x = rail_x;
+        .expect("a modal row in the left column");
+    let x = hit.1.x;
     let y = hit.1.y;
     assert!(
         hit.1.contains(Position::new(x, y)),
-        "hit {:?} does not cover the rail column {x}",
+        "hit {:?} does not contain column {x}",
         hit.1
     );
     assert_ne!(
@@ -1816,7 +1825,7 @@ fn rail_closes_when_nothing_is_live() {
         );
         assert_eq!(
             view.geometry.transcript_area.width,
-            46,
+            45,
             "{}",
             view.test_backend()
         );

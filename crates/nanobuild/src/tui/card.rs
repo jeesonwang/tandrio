@@ -197,8 +197,6 @@ pub(crate) struct LayoutRequest {
     pub permission_body_lines: usize,
     pub permission_footer_lines: u16,
     pub slash_rows: usize,
-    /// Reserve input completions directly above the input.
-    pub input_completion: bool,
     /// Rows drawn under the capped list, such as the model name. They do not
     /// consume `MAX_BODY_ROWS`.
     pub card_footer_rows: u16,
@@ -248,7 +246,7 @@ impl ScreenLayout {
             .saturating_add(self.queue_list.height)
             .saturating_add(self.input.height)
             .saturating_add(self.footer.height);
-        if self.mode == LayoutMode::Normal && self.card.bottom() <= self.transcript.bottom() {
+        if self.mode == LayoutMode::Normal {
             stacked
         } else {
             stacked.saturating_add(self.card.height)
@@ -692,6 +690,30 @@ pub(crate) fn layout_card(
             footer: empty,
             visible_body: 0..0,
             row_hits: Vec::new(),
+        };
+    }
+
+    // A popup may have only one or two rows without resizing its backdrop.
+    // Spend those rows on selectable items, not borders or a name footer.
+    if area.height < 3 && body_lines > 0 {
+        let visible = body_lines.min(area.height as usize);
+        let scroll = body_scroll.min(body_lines.saturating_sub(visible));
+        let body = Rect::new(area.x, area.y, area.width, visible as u16);
+        let empty = Rect::new(area.x, body.bottom(), area.width, 0);
+        return CardLayout {
+            outer: area,
+            header: Rect::new(area.x, area.y, area.width, 0),
+            body,
+            footer: empty,
+            visible_body: scroll..scroll + visible,
+            row_hits: (0..visible)
+                .map(|row| {
+                    (
+                        scroll + row,
+                        Rect::new(body.x, body.y + row as u16, body.width, 1),
+                    )
+                })
+                .collect(),
         };
     }
 
@@ -1364,23 +1386,27 @@ pub(crate) fn allocate_screen(req: LayoutRequest) -> ScreenLayout {
         return allocate_stacked_screen(req);
     }
 
-    if req.input_completion && !req.permission {
-        let mut screen = allocate_stacked_screen(req);
-        let height = screen.card.height;
-        // The allocator reserves the card before the persistent panels. Move
-        // those panels above the suggestions while keeping input/footer fixed.
-        for band in [
-            &mut screen.confirmation,
-            &mut screen.cue,
-            &mut screen.toast,
-            &mut screen.status,
-            &mut screen.todo_list,
-            &mut screen.queue_list,
-        ] {
-            band.y = band.y.saturating_sub(height);
-        }
-        screen.card.y = screen.input.y.saturating_sub(height);
-        return screen;
+    if !req.permission {
+        // Measure the backdrop exactly as if the popup were closed. In
+        // particular, retain compacted panels and the scrollback cue row.
+        let mut base_req = req.clone();
+        base_req.slash_rows = 0;
+        let mut base = allocate_stacked_screen(base_req);
+        let available = if base.transcript.height > 0 {
+            base.transcript
+        } else {
+            // At extreme sizes even a single selectable row overlays the
+            // backdrop rather than resizing the input or transcript.
+            Rect::new(base.input.x, 0, base.input.width, req.height.min(1))
+        };
+        let height = preferred_card_height(&req).min(available.height);
+        base.card = Rect::new(
+            available.x,
+            available.bottom().saturating_sub(height),
+            available.width,
+            height,
+        );
+        return base;
     }
 
     let mut fallback = allocate_stacked_screen(req.clone());
@@ -1671,7 +1697,6 @@ mod tests {
             permission_body_lines: 0,
             permission_footer_lines: 1,
             slash_rows: 0,
-            input_completion: false,
             card_footer_rows: 0,
             confirmation: false,
             cue: false,
@@ -1765,7 +1790,7 @@ mod tests {
     }
 
     #[test]
-    fn tiny_permission_and_slash_still_have_no_footer() {
+    fn tiny_permission_hides_footer_while_completions_preserve_it() {
         let mut perm = req(20, 6);
         perm.permission = true;
         perm.permission_body_lines = 8;
@@ -1778,9 +1803,9 @@ mod tests {
         let mut slash = req(20, 6);
         slash.slash_rows = 8;
         let screen = allocate_screen(slash);
-        assert_eq!(screen.mode, LayoutMode::SlashTiny);
-        assert_eq!(screen.header.height, 0);
-        assert_eq!(screen.footer.height, 0);
+        assert_eq!(screen.mode, LayoutMode::Normal);
+        assert_eq!(screen.transcript, allocate_screen(req(20, 6)).transcript);
+        assert_eq!(screen.footer, allocate_screen(req(20, 6)).footer);
     }
 
     #[test]
@@ -2023,7 +2048,7 @@ mod tests {
     }
 
     #[test]
-    fn allocate_screen_hides_the_rail_for_tiny_modes() {
+    fn tiny_permission_hides_rail_while_completions_preserve_it() {
         let mut perm = req(80, 16);
         perm.rail_cols = 30;
         perm.permission = true;
@@ -2047,10 +2072,9 @@ mod tests {
         slash.status = true;
         slash.input_content_rows = 6;
         let screen = allocate_screen(slash);
-        assert_eq!(screen.mode, LayoutMode::SlashTiny);
-        assert_eq!(screen.rail.width, 0);
-        assert_eq!(screen.rail.height, 0);
-        assert_eq!(screen.input.width, 76);
+        assert_eq!(screen.mode, LayoutMode::Normal);
+        assert_eq!(screen.rail.width, 30);
+        assert_eq!(screen.input.width, 46);
 
         let mut normal = req(80, 24);
         normal.rail_cols = 30;
@@ -2300,7 +2324,7 @@ mod tests {
         ];
         for (w, h) in sizes {
             for permission in [false, true] {
-                for (slash, input_completion) in [(0usize, false), (8, false), (8, true)] {
+                for (slash, panels) in [(0usize, false), (8, false), (8, true)] {
                     for confirmation in [false, true] {
                         for cue in [false, true] {
                             for toast in [false, true] {
@@ -2314,9 +2338,7 @@ mod tests {
                                         1
                                     };
                                     r.slash_rows = if permission { 0 } else { slash };
-                                    r.input_completion = input_completion;
-                                    let inline = input_completion && !permission && slash > 0;
-                                    if inline {
+                                    if panels {
                                         r.todo_list_rows = 3;
                                         r.queue_list_rows = 4;
                                     }
@@ -2332,15 +2354,9 @@ mod tests {
                                         screen.heights_sum(),
                                         screen.mode
                                     );
-                                    if inline {
-                                        assert_eq!(screen.card.bottom(), screen.input.y);
-                                        assert!(screen.todo_list.bottom() <= screen.card.y);
-                                        assert!(screen.queue_list.bottom() <= screen.card.y);
-                                        if h >= 6 {
-                                            assert!(screen.input.height >= 3);
-                                        }
-                                    } else if screen.mode == LayoutMode::Normal
+                                    if screen.mode == LayoutMode::Normal
                                         && screen.card.height > 0
+                                        && screen.transcript.height > 0
                                     {
                                         assert!(
                                             screen.card.y >= screen.transcript.y
@@ -2350,7 +2366,7 @@ mod tests {
                                         );
                                     }
                                     let mut parts = vec![screen.header, screen.transcript];
-                                    if !inline && screen.mode != LayoutMode::Normal {
+                                    if screen.mode != LayoutMode::Normal {
                                         parts.push(screen.card);
                                     }
                                     parts.extend([
@@ -2361,9 +2377,6 @@ mod tests {
                                         screen.todo_list,
                                         screen.queue_list,
                                     ]);
-                                    if inline {
-                                        parts.push(screen.card);
-                                    }
                                     parts.extend([screen.input, screen.footer]);
                                     let vpad = if screen.mode == LayoutMode::Normal {
                                         outer_vpad(h)
@@ -2403,7 +2416,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_fallback_tiny_drops_vertical_pad_and_keeps_composer() {
+    fn permission_fallback_is_tiny_while_completions_preserve_compact_layout() {
         let mut perm = req(80, 16);
         perm.permission = true;
         perm.permission_body_lines = 8;
@@ -2454,33 +2467,13 @@ mod tests {
         slash.toast = true;
         slash.status = true;
         slash.input_content_rows = 6;
-        let screen = allocate_screen(slash);
-        assert_eq!(screen.mode, LayoutMode::SlashTiny);
-        assert!(
-            screen.input.height >= 3,
-            "overlay fallback keeps the composer; it is not full-screen SlashTiny"
-        );
-        let first = [screen.header, screen.transcript, screen.card]
-            .into_iter()
-            .find(|part| part.height > 0)
-            .expect("slash tiny overlay has a first band");
-        assert_eq!(first.y, 0, "SlashTiny must not keep Normal outer_vpad");
-        let last = [
-            screen.header,
-            screen.transcript,
-            screen.card,
-            screen.confirmation,
-            screen.cue,
-            screen.toast,
-            screen.status,
-            screen.input,
-            screen.footer,
-        ]
-        .into_iter()
-        .rev()
-        .find(|part| part.height > 0)
-        .expect("slash tiny overlay has a last band");
-        assert_eq!(last.bottom(), 16);
+        let mut closed = slash.clone();
+        closed.slash_rows = 0;
+        let before = allocate_screen(closed);
+        let mut screen = allocate_screen(slash);
+        assert!(screen.card.height > 0);
+        screen.card = before.card;
+        assert_eq!(screen, before, "popup must preserve the compact backdrop");
     }
 
     #[test]
@@ -2510,15 +2503,14 @@ mod tests {
         let mut slash = req(20, 6);
         slash.slash_rows = 8;
         slash.status = true;
-        let screen = allocate_screen(slash);
-        assert_eq!(screen.mode, LayoutMode::SlashTiny);
-        assert_eq!(screen.input.height, 3);
-        assert_eq!(screen.card.height, 3);
-        assert_eq!(screen.transcript.height, 0);
-        assert_eq!(screen.header.height, 0);
-        assert_eq!(screen.footer.height, 0);
+        let mut closed = slash.clone();
+        closed.slash_rows = 0;
+        let before = allocate_screen(closed);
+        let mut screen = allocate_screen(slash);
         let card = layout_card(screen.card, 0, 8, 0, 0);
-        assert_eq!(card.body.height, 1);
+        assert!(card.body.height > 0);
+        screen.card = before.card;
+        assert_eq!(screen, before);
 
         let none = allocate_screen(req(20, 6));
         assert_eq!(none.mode, LayoutMode::Normal);

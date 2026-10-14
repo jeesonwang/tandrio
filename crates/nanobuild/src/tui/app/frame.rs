@@ -37,6 +37,13 @@ impl TuiView {
         self.consume_subagent_open_request();
         self.sync_queue_card_slot();
         self.sync_mention_list();
+        let old_column_width = self.geometry.transcript_area.width as usize;
+        let visible_anchor = if self.follow {
+            None
+        } else {
+            self.first_content_line(self.scroll, self.page as usize)
+                .and_then(|line| self.scrollback.anchor_at(line))
+        };
         let slash_open = self.slash_card_open();
         let mention_open = self.mention_card_open();
         let slash_entries = if slash_open {
@@ -77,7 +84,6 @@ impl TuiView {
             slash_argument_ghost(&buffer, cursor)
         };
         let modal_toast = self.modal_toast_reserved();
-        let overlay_area = Rect::new(0, 0, self.width, self.overlay_view_height());
         let footer_width = self.content_cols();
         let fixed_slash_rows = slash_entries
             .len()
@@ -96,32 +102,65 @@ impl TuiView {
             .filter(|state| !state.entries.is_empty())
             .map(|_| model_overlay::NAME_FOOTER_ROWS)
             .unwrap_or(0);
-        let FramePass {
-            mut screen,
-            status_line,
-            cue_active,
-            rail_frame,
-        } = self.open_rail_or_full(FrameMeasure {
+        let measure = FrameMeasure {
             now,
             footer_width,
             fixed_slash_rows,
-            slash_open,
-            mention_open,
             card_footer_rows,
             buffer: &buffer,
             cursor,
             ghost: &ghost,
-            modal_toast,
-            overlay_height: overlay_area.height,
-        });
+            overlay_height: self.overlay_view_height(),
+        };
+        let mut pass = self.open_rail_or_full(measure);
         // A discarded candidate must not rebuild the transcript. Sync once,
         // after the final column width is the one `frame_stack_cols` holds.
         self.sync_scrollback();
-        if !self.follow {
-            if let Some(anchor) = self.anchor {
-                self.scroll = self.scrollback.resolve(&self.transcript, &anchor);
-            }
+        let reflow_anchor =
+            visible_anchor.filter(|_| old_column_width != self.transcript_column_width());
+        if let Some(anchor) = reflow_anchor {
+            self.restore_visible_anchor(anchor, pass.screen.transcript.height as usize);
         }
+        // Only the accepted width may decide the cue. A candidate uses neither
+        // the old wrapped line count nor the previous frame's cue allocation.
+        let cue_active = self.subagent_view.is_none()
+            && !self.follow
+            && (self.new_output
+                || self.scrollback.last_content_end()
+                    > self
+                        .scroll
+                        .saturating_add(pass.screen.transcript.height as usize));
+        pass.request.cue = cue_active && self.permission.is_none();
+        if pass.request.cue {
+            pass.screen = allocate_screen(pass.request);
+        }
+        let FramePass {
+            mut screen,
+            status_line,
+            rail_frame,
+            ..
+        } = pass;
+        if let Some(anchor) = reflow_anchor {
+            self.restore_visible_anchor(anchor, screen.transcript.height as usize);
+        }
+        // The rail has its own separator. Keep one left-column cell for the
+        // message outline so selection cannot overwrite text or that separator.
+        if screen.rail.width > 0 {
+            screen.transcript.width = screen.transcript.width.saturating_sub(1);
+        }
+        // The modal reserves its toast independently of the background stack.
+        // A compact background may have dropped that row from its own budget.
+        let toast_area = if modal_toast {
+            Rect::new(
+                screen.input.x,
+                measure.overlay_height,
+                screen.input.width,
+                1,
+            )
+        } else {
+            screen.toast
+        };
+        let overlay_area = self.overlay_area_for(screen.rail);
         let stack_width = self.frame_stack_cols.unwrap_or(footer_width);
         let mut card_screen = screen.clone();
         if self.centered_card_open() {
@@ -200,7 +239,7 @@ impl TuiView {
             self.transcript_slots(offset, page as usize)
         };
         let mut transcript_lines = if child_open && page > 0 {
-            self.child_transcript_lines(page as usize, stack_width)
+            self.child_transcript_lines(page as usize, screen.transcript.width as usize)
         } else if page > 0 {
             self.visible_transcript_lines(&slots)
         } else {
@@ -208,7 +247,10 @@ impl TuiView {
         };
         if !child_open {
             while transcript_lines.len() < page as usize {
-                transcript_lines.push(pad_line_to_width(Line::default(), stack_width));
+                transcript_lines.push(pad_line_to_width(
+                    Line::default(),
+                    screen.transcript.width as usize,
+                ));
             }
         }
         let selection_highlights = if child_open {
@@ -270,7 +312,7 @@ impl TuiView {
         } else {
             None
         };
-        let draw_toast = if screen.toast.height > 0 {
+        let draw_toast = if toast_area.height > 0 {
             toast_line
         } else {
             None
@@ -317,16 +359,15 @@ impl TuiView {
         self.rail_todo_summary = rail_frame
             .as_ref()
             .is_some_and(|frame| frame.todo == RailTodoMode::Summary);
-        if !self.todo_hidden
-            && !self.todo_scroll_manual
-            && !self.rail_todo_summary
-            && todo_hit.height > 0
-        {
-            let current = self
-                .todos
-                .iter()
-                .position(|item| item.status == tools::TodoStatus::InProgress)
-                .unwrap_or(0);
+        if !self.todo_hidden && !self.rail_todo_summary && todo_hit.height > 0 {
+            let current = if self.todo_scroll_manual {
+                self.todo_scroll
+            } else {
+                self.todos
+                    .iter()
+                    .position(|item| item.status == tools::TodoStatus::InProgress)
+                    .unwrap_or(0)
+            };
             self.todo_scroll = clamp_todo_scroll_in(
                 self.todos.len(),
                 visible_todo_count(todo_hit.height),
@@ -370,7 +411,7 @@ impl TuiView {
                 let trans_a = screen.transcript;
                 let overlay_a = screen.confirmation;
                 let cue_a = screen.cue;
-                let toast_a = screen.toast;
+                let toast_a = toast_area;
                 let status_a = screen.status;
                 let input_a = screen.input;
                 let footer_a = screen.footer;
@@ -611,7 +652,7 @@ impl TuiView {
                 }
             }
         });
-        let toast_visible = screen.toast.height > 0;
+        let toast_visible = toast_area.height > 0;
         let result = self.commit_frame(
             draw_result,
             FrameCommit {
@@ -759,62 +800,66 @@ impl TuiView {
             self.used_tokens,
             self.theme,
         );
-        let cue_active = self.follow_cue_active() && self.subagent_view.is_none();
-        let mut screen = allocate_screen(LayoutRequest {
+        let request = LayoutRequest {
             width: self.width.max(1),
-            height: measure.overlay_height,
+            height: self.height,
             permission: self.permission.is_some(),
             permission_body_lines,
             permission_footer_lines,
             slash_rows: measure.fixed_slash_rows.max(agents_rows),
-            input_completion: measure.slash_open || measure.mention_open,
             card_footer_rows: measure.card_footer_rows,
             confirmation: false,
-            cue: cue_active && !self.card_slot_occupied(),
-            toast: self.toast.is_some() && !measure.modal_toast,
+            cue: false,
+            toast: self.toast.is_some(),
             toast_urgent: self.toast.as_ref().is_some_and(Toast::urgent),
             status: status_line.is_some(),
             todo_list_rows: todo_rows,
-            queue_list_rows: self.overlays.queue_list_rows(self.queued.len()),
-            queue_focused: self.overlays.queue_focused(),
+            queue_list_rows: if self.permission.is_some() {
+                self.overlays.queue_list_rows(self.queued.len())
+            } else {
+                self.overlays
+                    .queue
+                    .as_ref()
+                    .map(|pane| queue_overlay::list_height(self.queued.len(), pane.focused))
+                    .unwrap_or(0)
+            },
+            queue_focused: if self.permission.is_some() {
+                self.overlays.queue_focused()
+            } else {
+                self.overlays
+                    .queue
+                    .as_ref()
+                    .is_some_and(|pane| pane.focused)
+            },
             input_content_rows: estimated.lines.len() as u16,
             rail_cols,
-        });
-        if measure.modal_toast {
-            screen.toast = Rect::new(
-                screen.input.x,
-                measure.overlay_height,
-                screen.input.width,
-                1,
-            );
-        }
+        };
+        let screen = allocate_screen(request.clone());
         FramePass {
             screen,
+            request,
             status_line,
-            cue_active,
             rail_frame: None,
         }
     }
 }
 
+#[derive(Clone, Copy)]
 struct FrameMeasure<'a> {
     now: Instant,
     footer_width: usize,
     fixed_slash_rows: usize,
-    slash_open: bool,
-    mention_open: bool,
     card_footer_rows: u16,
     buffer: &'a str,
     cursor: usize,
     ghost: &'a str,
-    modal_toast: bool,
     overlay_height: u16,
 }
 
 struct FramePass {
     screen: ScreenLayout,
+    request: LayoutRequest,
     status_line: Option<Line<'static>>,
-    cue_active: bool,
     rail_frame: Option<RailFrame>,
 }
 
@@ -1039,6 +1084,12 @@ fn style_file_row(text: &str) -> Line<'static> {
         status.to_string(),
         Style::default().fg(rgb(status_color)),
     )];
+    // Unknown rows contain only a status and path. A filename can itself end
+    // in count-like text, but that text has no diff meaning.
+    if status == '?' {
+        spans.push(Span::styled(rest.to_string(), Style::default().fg(rgb(FG))));
+        return Line::from(spans);
+    }
     if let Some((path, added, removed)) = split_trailing_counts(rest) {
         if !path.is_empty() {
             spans.push(Span::styled(path.to_string(), Style::default().fg(rgb(FG))));

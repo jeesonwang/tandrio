@@ -86,7 +86,11 @@ fn operation_cards_are_centered_and_keep_mouse_targets_aligned() {
         v.draw().unwrap();
         let layout = v.geometry.card_layout.as_ref().expect("operation window");
         assert_eq!(layout.outer.y, (v.height - layout.outer.height) / 2);
-        assert_eq!(layout.outer.x, (v.width - layout.outer.width) / 2);
+        assert_eq!(
+            layout.outer.x,
+            (v.geometry.rail_area.x - layout.outer.width) / 2
+        );
+        assert!(layout.outer.right() <= v.geometry.rail_area.x);
         assert!(layout.outer.width < v.width - 4);
         assert!(layout
             .row_hits

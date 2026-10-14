@@ -227,7 +227,7 @@ pub(crate) fn viewport_slots(
     if rows.len() != header || rows.len() >= page {
         return contiguous(scroll);
     }
-    let content_scroll = scroll + rows.len();
+    let content_scroll = layout.scroll_for_content(scroll);
     for row in 0..(page - rows.len()) {
         rows.push(ViewportSlot::Content(content_scroll + row));
     }

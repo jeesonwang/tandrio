@@ -1,16 +1,16 @@
 # TUI 右栏实施计划
 
-> **供后续实施者阅读：**用户确认本计划后，使用 `superpowers:subagent-driven-development` 或 `superpowers:executing-plans` 按任务执行。用 `- [ ]` 跟踪进度。本文件的生成只代表交付计划，不代表授权实施、提交或推送。
+> **供后续实施者阅读：**用户确认本计划后，使用 `superpowers:subagent-driven-development` 或 `superpowers:executing-plans` 按任务执行。用 `- [ ]` 跟踪进度。第 1–9 节保留原实施方案；2026-10-14 用户已授权执行第 10 节的修复、测试、文档同步及本地提交，不推送。
 
 **Goal（目标）：**宽窗口在有内容时，于页脚上方分出 30 列右栏。栏内从上到下是活着的 subagent、Todo、整个聊天会话累计的文件改动、还在跑的后台命令。Changes 显示总文件数、总增删行数和逐文件明细，关闭后恢复继续累计。页脚仍占完整内宽。窄窗口和空内容时栏消失，Todo 回到输入框上方。
 
-**Architecture（架构）：**`allocate_screen` 只负责矩形。是否开栏由绘制前的两趟分配决定：先按左栈宽度估算高度，再用纯函数做高度让步，放不下就整栏取消并按全内宽重算。右栏文字在新的 `rail.rs`。后台命令来自任务登记的轻量快照。Changes 以稳定的 `parent_session_id` 管理运行时记录及私有附属账本，观察 `write_file` 和 `search_replace` 的确认写入，并把同一修订的文件统计交给视图。恢复加载原基线，切换只清展示；它不进入 rewind checkpoint、会话正文或模型上下文。
+**Architecture（架构）：**`allocate_screen` 只负责矩形。是否开栏由候选分配与最终排版决定：先按左栈宽度估算高度，再用纯函数做高度让步，放不下就整栏取消并按全内宽重算。右栏文字在新的 `rail.rs`。后台命令来自任务登记的轻量快照。Changes 以稳定的 `parent_session_id` 管理运行时记录及私有附属账本，观察 `write_file` 和 `search_replace` 的确认写入，并把同一修订的文件统计交给视图。恢复加载原基线，切换只清展示；它不进入 rewind checkpoint、会话正文或模型上下文。
 
 **Tech Stack（技术栈）：**Rust、Tokio、ratatui、现有 `similar` 文本 diff。不新增依赖。
 
-**Spec（设计依据）：**工作区里的 `docs/superpowers/specs/2026-10-13-tui-right-rail-design.md`。这份 spec 在 `a5e8a48` 之后还有未提交的增补，以工作区文本为准。
+**Spec（设计依据）：**工作区里的 `docs/superpowers/specs/2026-10-13-tui-right-rail-design.md`。以包含 2026-10-14 显示与交互修订的工作区文本为准。
 
-**日期：**2026-10-13。**实现位置：**`/Users/wjs/work/ossp/nanobuild` 的单独 worktree，从当前 `main` 拉出。不推送，不合并。
+**初始日期：**2026-10-13。**修复日期：**2026-10-14。原右栏实现已合并；本次在 `/Users/wjs/work/ossp/nanobuild` 当前 main 工作区修复并本地提交，不推送。
 
 ## 全局约束
 
@@ -21,7 +21,7 @@
 - rustc 1.98。不写 let-chain，不用 `is_multiple_of`。
 - 验证每次只运行一个包和一条测试过滤，带 `--offline` 与 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`。不使用 `cargo test --workspace`、`cargo test --bin nanobuild` 或 `cargo clippy --workspace`。告警检查使用 `cargo rustc -p <crate> --lib --offline -- -D warnings`。
 - 本文中的测试命令是后续验证要求，不能据此宣称已经测试通过。
-- 当前 `main` 工作区里与右栏无关的未提交改动不要带进本计划。包括 `crates/nanobuild/src/tui/sticky.rs`，以及 `composer_keys.rs`、`frame.rs`、`mouse_selection.rs`、`navigation.rs`、`viewport_render.rs`、`scrollback.rs`、`overlays/permission.rs` 和对应测试上已有的本地修改。worktree 从已提交的 `main` 开始，只另放本计划和当前这份 spec。
+- 保留现有工作区修改。本次整合已有弹层背景布局、补全和权限卡修补，只暂存与本次十项修复相关且已验证的代码、测试、spec 和 plan。
 - Changes 统计身份是父会话 id，不是一次 TUI 绑定。新会话开始新账本，同 id 的恢复加载原账本；头两行显示文件总数和全体文件增删，不只统计可见三行。最多保留单文件每版 1 MiB、整个会话基线及最新版本共 16 MiB。
 
 ## 审核重点
@@ -42,7 +42,7 @@
 
 - 左右空隙仍只按整个终端宽度调用一次 `outer_hpad`。不要对变窄后的左栈再算一遍空隙。
 - 内宽是 `width - 2 * pad`。左栈宽是 `内宽 - 30`。左栈宽小于 44 时，这次分配退回 `rail_cols = 0`，避免调用方画出被挤坏的左栈。
-- 对话、卡片、确认、提示、toast、状态、Todo、队列、输入框使用左栈宽。页脚使用完整内宽，x 仍是左空隙。
+- 卡片、确认、提示、toast、状态、Todo、队列、输入框使用左栈宽。对话正文预留左栈最右一列供选框绘制，按左栈宽减一换行；子记录和其滚动操作使用同一正文宽度。页脚使用完整内宽，x 仍是左空隙。
 - `rail` 的 x 紧挨左栈右缘，宽 30。它的顶是 header 折叠之后的对话顶，底是输入框底。页脚存在时，栏在页脚之上。
 - `fold_header_into_status_row` 移动右栏，和移动对话、输入框的方式相同。
 - `heights_sum` 不加右栏高度。现有高度断言保持有效。
@@ -80,17 +80,17 @@ Running 按 spec 3.4：`Run ` 加命令第一行。命令空则只有 `Run`。�
 - [ ] 实现纯函数。
 - [ ] 再运行同一条命令。
 
-## 3. 两趟分配，并把 Todo 和 Subagents 画出来
+## 3. 候选分配与最终排版，并绘制 Todo 和 Subagents
 
 **文件：**`crates/nanobuild/src/tui/app/frame.rs`，`frame_commit.rs`，`crates/nanobuild/src/tui/app.rs` 里 Todo 滚动所用的矩形，`crates/nanobuild/src/tui/mod.rs`。测试放在 `crates/nanobuild/src/tui/app/tests/` 里新的 `rail.rs`，避免加进已经有本地修改的 `rendering.rs`。
 
 **产出：**一帧里的分配顺序按 spec 2.1。
 
 1. 用第 2 节的内容判断有没有候选。没有内容，或分出 30 列后左栈会小于 44，直接按今天的全内宽分配，`rail_cols = 0`。
-2. 有候选时，输入框行数、权限正文行数和斜杠卡行数都按左栈宽度估算。今天 `frame.rs` 里输入估算用的是终端宽度减 2，候选帧不能沿用那个数。左右空隙不对左栈再算。
+2. 有候选时，输入框行数和权限正文行数按左栈宽度估算，不能沿用全内宽的行数。补全也按左栈宽度绘制，但高度只占用既有背景区域；非权限弹层不触发 `SlashTiny`，一至两行的卡片优先保留可选条目。左右空隙不对左栈再算。
 3. 候选请求里左栈的 `todo_list_rows` 为 0，`rail_cols` 为 30。
 4. 候选结果若是 `PermissionTiny` 或 `SlashTiny`，或者第 2 节对候选栏高返回关闭，就丢掉这组矩形，恢复 Todo 的左栈预算，按全内宽重新分配。本帧不再试第二次开栏。
-5. 最终布局提交后再排对话和输入框。左栈用左栈宽，页脚用全内宽。两者不能共用一个会随右栏变小的宽度。
+5. 最终列宽确定后同步对话缓存，按可见源码锚点恢复阅读位置，再决定 Jump to bottom 并完成高度分配。正文预留一列选框位置，其他左栈区域用左栈宽，页脚用全内宽。输入、正文与页脚不能共用一个宽度。
 
 Changes 的 loading、unavailable、not saved 状态都按一行内容参与候选及高度分配；仅 Ready 且可靠空列表才没有 Changes。错误或加载状态不能用零文件隐藏过去。not saved 本帧不列明细，摘要的单文件文案仍用 `Changes 1 file`。
 
@@ -102,12 +102,12 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 
 - [ ] 增加 `rail_layout_puts_the_todo_card_in_the_column`、`rail_layout_recomputes_after_a_tiny_candidate`、`rail_layout_uses_the_left_width_for_the_composer` 和 `rail_ctrl_t_collapses_inside_the_column`。80×24 有一条 Todo 时，栏宽 30，左栈宽 46，页脚宽 76，左栈 Todo 高度为 0，卡片文字出现在栏内。77 列时卡片回到左栈。候选分栏变成 Tiny 时，最终矩形是全内宽，不留下候选栏。
 - [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_layout_`，确认失败。
-- [ ] 实现两趟分配和绘制。
+- [ ] 实现候选分配、最终提示行分配和绘制。
 - [ ] 再运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_`。
 
 ## 4. 宽度变化、阅读位置和选区
 
-**文件：**`crates/nanobuild/src/tui/scrollback.rs`，`crates/nanobuild/src/tui/app/frame_commit.rs`，`navigation.rs`，`viewport_render.rs`，`text_selection.rs`。测试仍放在 `app/tests/rail.rs`。`navigation.rs` 和 `scrollback.rs` 若在实施时仍有与本计划无关的本地修改，在 worktree 里改干净副本，不要把那些修改带进来。
+**文件：**`crates/nanobuild/src/tui/scrollback.rs`，`crates/nanobuild/src/tui/app/frame_commit.rs`，`navigation.rs`，`viewport_render.rs`，`text_selection.rs`。测试仍放在 `app/tests/rail.rs`。当前修复保留既有置顶问题行为和工作区修改，按第 10 节在当前工作区验证。
 
 **产出：**右栏出现、消失和 77/78 列之间的缩放都走现有的宽度变化路径。`follow` 开着时仍贴在末尾。正在阅读历史时，用现有 `ScrollAnchor` 恢复消息和文本位置，不保留旧宽度下的视觉行偏移。选中的工具行或 subagent 行仍指向同一个目标。重新换行不能因此打开另一条子记录。
 
@@ -115,7 +115,7 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 
 - [ ] 增加 `rail_resize_keeps_the_reading_anchor` 和 `rail_resize_drops_a_stale_text_selection_without_copying`。跟随开启时，栏开关后仍在底部。跟随关闭时，缩放前后锚住的是同一条消息，而不是同一个视觉行号。拖动中的选区在宽度变化后的抬起不产生复制，也不打开 subagent。
 - [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_resize_`，确认失败。
-- [ ] 接上现有锚点和选区世代。不另做一套滚动偏移。
+- [ ] 接上现有源码锚点和选区世代。宽度变化前保存置顶区下第一条可见正文的锚点，用最终页高恢复；提示行只在最终宽度缓存同步后分配，不依赖下一帧修正。
 - [ ] 再运行同一条命令。
 
 ## 5. 鼠标手势和弹层
@@ -127,9 +127,9 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 - 滚轮先看现有弹层捕获。没有捕获时，完整 Todo 卡片的实际矩形才滚动 Todo。摘要矩形只有一行，消费滚轮，不改 `todo_scroll`、`todo_scroll_manual` 和对话跟随。分隔线、Subagents、Changes、Running 和栏内其他空白滚动当前对话区。子记录开着时走现有的子记录滚动。
 - 从右栏按下的左键一直忽略到抬起。拖回左侧，或拖动期间右栏关闭，这次手势仍不建立选区、不复制、不移动焦点、不打开 subagent。
 - 从左侧对话区开始的拖动可以进入右栏坐标，但命中夹在左侧对话矩形的右边界和上下边界。松开时复制的是夹取后的左侧文本，不含右栏文字，并释放拖动状态。没有非空选区时不复制，也不打开子记录。
-- 权限卡和斜杠补全仍在左栈。居中卡片和全屏弹层仍用现有屏幕坐标，可以盖住右栏。右栏不能后画到弹层上面。弹层上的选项、按钮和滚动列表继续命中。模态捕获时，事件不穿透到底下的 Todo、右栏或对话。弹层关闭后用当前布局的新矩形，不重放旧鼠标事件。
+- 权限卡、斜杠和文件补全留在左栈。所有模态弹层以 `[0, rail.x)` 为可用宽度，居中卡片在其中居中；右栏关闭时恢复全屏宽度。尺寸、详情分页、输入与鼠标上下文共用该范围，右栏不被覆盖。模态捕获阻止滚轮穿透到 Todo、队列与对话，整个按下到抬起手势由弹层拥有，关闭后不重放。
 
-- [ ] 增加 `rail_wheel_over_subagents_scrolls_the_transcript`、`rail_press_never_selects_even_if_the_rail_closes`、`rail_drag_from_the_transcript_clamps_at_the_rail` 和 `rail_modal_keeps_the_hit_above_the_column`。
+- [ ] 增加 `rail_wheel_over_subagents_scrolls_the_transcript`、`rail_press_never_selects_even_if_the_rail_closes`、`rail_drag_from_the_transcript_clamps_at_the_rail` 和 `rail_modal_keeps_hits_in_the_left_column`。
 - [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_wheel_`，确认失败。
 - [ ] 实现手势状态和绘制顺序。
 - [ ] 再运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_`。
@@ -240,4 +240,42 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 - [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p tools --lib --offline -- running_snapshots_skip_output`。
 - [ ] 运行四个包的 `cargo rustc -p <crate> --lib --offline -- -D warnings`，包是 `nanobuild`、`shell`、`tools` 和 `chat`。四次分开运行。
 
-做完后停住，把结果交回来。不要提交，不要合并，不要推送。
+原实施阶段已经合并；本次按第 10 节完成修复并验证后，本地提交，不推送。
+
+## 10. 2026-10-14 显示与交互回归修复
+
+**范围与位置：**在当前 main（ef8d713）工作区完成用户授权的十项修复，保留并整合已有弹层布局修补。第 1–9 节是历史实施方案，不重新执行；本节覆盖其过时的隔离与不提交约束。依次使用正式回归测试确认失败、修复、验证通过。
+
+- [x] 1. 消息选择框的绘制边界与左栏命中范围一致，不跨过右栏。
+- [x] 2. 问题置顶时，右栏开关和终端缩放恢复实际可见正文的源码锚点；更新失效的阅读锚点测试。
+- [x] 3. 最终正文列宽的换行与阅读位置确定后再计算 Jump to bottom，同一状态的首帧和后续帧一致。
+- [x] 4. 所有模态弹层统一捕获滚轮，不能滚动底层 Todo 或队列。
+- [x] 5. 居中卡片和浮动补全卡片捕获整个鼠标手势，即使弹层在抬起前关闭也不能重放到底层。
+- [x] 6. 完整 Todo 卡片按实际可见容量回写手动滚动位置，扩容后首次向上滚轮立即生效；摘要不改偏好。
+- [x] 7. Todo 完整卡片和摘要都清理 CR、ESC 等控制字符，保留正常 Unicode 文本与列宽约束。
+- [x] 8. 初始空账本保存失败可在后续成功保存后恢复 durable，同时保留未被覆盖的其他写入失败。
+- [x] 9. Unknown 文件名中类似 +12 -34 的后缀保持路径样式，不误画为统计。
+- [x] 10. Help、Settings、Resume、Skills、MCP、Agents、Status、Model、Effort、Copy、Rename、Delete、Rewind 等弹层均以左侧主区域布局；关闭右栏后恢复全屏可用宽度。绘制、最小尺寸、分页和鼠标命中统一使用同一矩形。打开、过滤和关闭弹层不得改变背景阅读位置与布局；极矮窗口也保留弹层预留的通知行，其绘制与背景计高分离。
+
+**验证：**使用共享 target，串行运行 nanobuild 的 display_、rail_、overlay_layout 回归及 tui:: 全量测试；shell 的 session_changes_ 测试；按失败影响扩展包级验证。逐包执行 cargo rustc --lib --offline -- -D warnings，最后 cargo fmt --all -- --check 和 git diff --check。提交前记录实际结果，不以预期替代运行。
+
+**交付：**同步 spec 的左栏弹层、首帧一致性、可见锚点、手势捕获、Todo 清理/滚动及 Changes 保存恢复规则；审核最终 diff，暂存本次相关文件并本地提交，报告提交号与验证结果。
+
+### 实际验证（2026-10-14）
+
+新增 `app/tests/display_regressions.rs`、`app/tests/overlay_layout.rs` 和 Changes 保存恢复用例。正式定向测试先复现 9 项 TUI 失败及 1 项保存恢复失败，再修复到通过；更新原先要求弹层盖住右栏、挤压背景以及旧正文宽度的失效断言。独立复核补出的「左栈同宽但正文宽度变化」「补全关闭后的鼠标抬起穿透」「极矮模态通知丢失」均另行验证先失败后通过，复核已无未解决问题。
+
+以下 Cargo 命令均串行执行，使用 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`：
+
+| 验证 | 实际结果 |
+| --- | --- |
+| `cargo test -p nanobuild --lib --offline -- --quiet` | 1,627 通过，包含全部 TUI 和新增回归 |
+| `cargo test -p shell --lib --offline -- --quiet` | 157 通过，包含全部 32 项 session_changes 测试 |
+| `cargo rustc -p nanobuild --lib --offline -- -D warnings` | 通过 |
+| `cargo rustc -p shell --lib --offline -- -D warnings` | 通过 |
+| `cargo rustc -p tools --lib --offline -- -D warnings` | 通过 |
+| `cargo rustc -p chat --lib --offline -- -D warnings` | 通过 |
+| `cargo fmt --all -- --check` | 通过 |
+| `git diff --check` | 通过 |
+
+首次完整 nanobuild 验证有 5 项测试因沙箱禁止写入 `~/.nanobuild/sessions` 而失败；允许测试所需目录访问后完整重跑通过。没有跳过或禁用这些测试；未运行 workspace 全量测试、bin 测试或 clippy。

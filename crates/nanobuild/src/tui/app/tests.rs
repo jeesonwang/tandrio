@@ -1,3 +1,5 @@
+#[path = "tests/display_regressions.rs"]
+mod display_regressions;
 use super::super::clipboard::{
     Clipboard, FakeImageClipboard, GatedImageClipboard, MemoryClipboard, SlowClipboard,
 };
@@ -1423,6 +1425,7 @@ mod composer;
 mod hints;
 mod modals;
 mod navigation;
+mod overlay_layout;
 mod permission;
 mod queue;
 mod rail;

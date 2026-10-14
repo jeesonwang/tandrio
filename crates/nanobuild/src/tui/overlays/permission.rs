@@ -125,7 +125,6 @@ pub(crate) fn context_visible(view: &TuiView) -> bool {
         permission_body_lines: body.len(),
         permission_footer_lines: PERMISSION_CHOICES.len() as u16,
         slash_rows: 0,
-        input_completion: false,
         card_footer_rows: 0,
         confirmation: false,
         cue: !view.follow

@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn files_completion_stays_next_to_input_with_todos_and_queue() {
+fn files_completion_overlays_history_with_todos_and_queue() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.apply_event(&SessionEvent::TodosUpdated {
         items: (0..3)
@@ -31,9 +31,8 @@ fn files_completion_stays_next_to_input_with_todos_and_queue() {
     type_chars(&mut v, "@src");
     v.draw().unwrap();
     let card = v.geometry.card_layout.as_ref().expect("Files completion");
-    assert_eq!(card.outer.bottom(), v.geometry.input_area.y);
-    assert!(v.geometry.todo_list_area.bottom() <= v.geometry.queue_list_area.y);
-    assert!(v.geometry.queue_list_area.bottom() <= card.outer.y);
+    assert_eq!(card.outer.bottom(), v.geometry.transcript_area.bottom());
+    assert!(card.outer.y >= v.geometry.transcript_area.y);
     assert!(buffer_has(&v, "queued-follow-up"), "{}", v.test_backend());
     assert!(buffer_has(&v, "src/layout.rs"));
     v.handle_crossterm(key_enter());
@@ -1352,9 +1351,10 @@ fn expanded_edit_header_stays_bright_until_collapsed() {
 }
 
 #[test]
-fn slash_commands_follow_todo_and_queue_above_the_composer() {
+fn slash_commands_overlay_history_and_keep_todo_and_queue_in_place() {
     for width in [80, 40] {
         let mut v = TuiView::headless_for_test(width, 24);
+        fill_users(&mut v, 40);
         seed_two_queued(&mut v);
         v.apply_event(&SessionEvent::TodosUpdated {
             items: vec![tools::TodoItem {
@@ -1368,6 +1368,9 @@ fn slash_commands_follow_todo_and_queue_above_the_composer() {
         v.draw().unwrap();
         let input_area = v.geometry.input_area;
         let footer_area = v.geometry.footer_area;
+        let transcript_area = v.geometry.transcript_area;
+        let todo_area = v.geometry.todo_list_area;
+        let queue_area = v.geometry.queue_list_area;
 
         v.handle_crossterm(key('/'));
         v.draw().unwrap();
@@ -1376,13 +1379,14 @@ fn slash_commands_follow_todo_and_queue_above_the_composer() {
             .card_layout
             .as_ref()
             .expect("command suggestions");
-        assert!(v.geometry.todo_list_area.bottom() <= v.geometry.queue_list_area.y);
         assert!(
-            v.geometry.queue_list_area.bottom() <= card.outer.y,
-            "queued messages must remain above the command suggestions\n{}",
+            card.outer.y >= transcript_area.y && card.outer.bottom() == transcript_area.bottom(),
+            "command suggestions must overlay history\n{}",
             v.test_backend()
         );
-        assert_eq!(card.outer.bottom(), input_area.y);
+        assert_eq!(v.geometry.transcript_area, transcript_area);
+        assert_eq!(v.geometry.todo_list_area, todo_area);
+        assert_eq!(v.geometry.queue_list_area, queue_area);
         assert_eq!(v.geometry.input_area, input_area);
         assert_eq!(v.geometry.footer_area, footer_area);
         assert!(buffer_has(&v, "inspect layout"), "{}", v.test_backend());
@@ -1399,6 +1403,10 @@ fn slash_commands_follow_todo_and_queue_above_the_composer() {
             Some("/delete")
         );
         assert_eq!(v.input.buffer(), "/");
+        assert!(
+            v.selection.is_none(),
+            "command clicks must not select history"
+        );
         assert_eq!(
             v.queued.len(),
             2,
@@ -1436,12 +1444,10 @@ fn slash_commands_keep_the_input_usable_on_short_screens() {
             .card_layout
             .as_ref()
             .expect("command suggestions");
-        assert_eq!(card.outer.bottom(), v.geometry.input_area.y);
+        assert!(card.outer.bottom() <= v.geometry.input_area.y);
         assert!(card.body.height > 0, "a command must remain selectable");
         assert!(v.geometry.input_area.height >= 3, "{}", v.test_backend());
         assert!(v.geometry.input_area.bottom() <= height);
-        assert!(v.geometry.todo_list_area.bottom() <= card.outer.y);
-        assert!(v.geometry.queue_list_area.bottom() <= card.outer.y);
         assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
         v.draw().unwrap();
         assert!(matches!(

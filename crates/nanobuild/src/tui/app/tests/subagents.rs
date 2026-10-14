@@ -895,7 +895,7 @@ fn subagent_view_agents_command_is_read_only() {
 
 #[test]
 fn subagent_row_replaces_the_tool_card() {
-    let mut v = TuiView::headless_for_test(80, 24);
+    let mut v = TuiView::headless_for_test(100, 24);
     v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
     v.apply_event(&SessionEvent::TextDelta {
         text: "PARENT-AFTER-SLOT".into(),
@@ -1397,7 +1397,7 @@ fn subagent_row_wait_does_not_open() {
     assert_eq!(v.subagent_open_request(), None);
 
     v.draw().expect("draw");
-    let quote_y = find_row(&v, "Inspect auth middleware").expect("row");
+    let quote_y = find_row_in(&v, v.geometry.transcript_area, "Inspect auth").expect("row");
     assert!(v.handle_crossterm(mouse_down(2, quote_y)).is_none());
     assert!(v.handle_crossterm(mouse_up(2, quote_y)).is_none());
     assert_eq!(v.focus, Focus::Scrollback);
@@ -1429,7 +1429,7 @@ fn subagent_row_wait_does_not_open() {
 
     v.subagent_open_request = None;
     v.draw().expect("draw");
-    let quote_y = find_row(&v, "Inspect auth middleware").expect("row");
+    let quote_y = find_row_in(&v, v.geometry.transcript_area, "Inspect auth").expect("row");
     assert!(v.handle_crossterm(mouse_down(2, quote_y)).is_none());
     assert!(v.handle_crossterm(mouse_up(2, quote_y)).is_none());
     assert_eq!(v.subagent_open_request(), Some("aa11"));
@@ -1630,7 +1630,7 @@ fn open_selected_row(v: &mut TuiView, agent_id: &str) {
 
 #[test]
 fn subagent_transcript_opens_and_returns() {
-    let mut v = TuiView::headless_for_test(80, 24);
+    let mut v = TuiView::headless_for_test(100, 24);
     push_parent_row(&mut v);
     v.apply_event(&SessionEvent::SubagentUpdated {
         snapshot: running_snapshot(SubagentStatus::Pending),
@@ -1832,6 +1832,8 @@ fn subagent_transcript_keeps_parent_composer_keys() {
     v.draw().expect("draw");
     assert!(buffer_has(&v, "SCROLL-TAIL"), "{}", buffer_text(&v));
 
+    let before_slash_area = v.geometry.transcript_area;
+    let before_slash_top = buffer_row(&v, before_slash_area.y + 1);
     v.input.clear();
     assert!(v.handle_crossterm(key_code(KeyCode::Char('/'))).is_none());
     assert!(v.slash_card_open());
@@ -1855,15 +1857,17 @@ fn subagent_transcript_keeps_parent_composer_keys() {
         first.as_str()
     );
     v.draw().expect("draw");
-    assert!(
-        buffer_has(&v, "SCROLL-TAIL"),
-        "slash Up/Down scrolled the child\n{}",
-        buffer_text(&v)
+    assert_eq!(v.geometry.transcript_area, before_slash_area);
+    assert_eq!(
+        buffer_row(&v, before_slash_area.y + 1),
+        before_slash_top,
+        "slash Up/Down scrolled the child"
     );
 
     assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
     assert!(!v.slash_card_open());
     v.draw().expect("draw");
+    assert!(buffer_has(&v, "SCROLL-TAIL"), "{}", buffer_text(&v));
     assert!(
         buffer_has(&v, "Inspect auth middleware"),
         "slash Esc closed the child view\n{}",

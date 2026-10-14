@@ -1429,7 +1429,7 @@ fn rewind_status_omits_stop() {
 }
 
 #[test]
-fn slash_commands_reserve_space_above_input_and_restore_history_on_close() {
+fn slash_commands_overlay_history_without_moving_it() {
     let mut v = TuiView::headless_for_test(80, 24);
     fill_users(&mut v, 40);
     let _ = v.draw();
@@ -1442,21 +1442,25 @@ fn slash_commands_reserve_space_above_input_and_restore_history_on_close() {
     v.handle_crossterm(key('/'));
     let _ = v.draw();
 
-    assert!(v.geometry.transcript_area.height < before_area.height);
-    assert!(v.page < before_page);
+    assert_eq!(v.geometry.transcript_area, before_area);
+    assert_eq!(v.page, before_page);
+    assert_eq!(v.scroll, before_scroll);
+    assert_eq!(buffer_row(&v, before_area.y), before_top);
     assert!(v.follow);
-    assert!(
-        buffer_has(&v, "line 39"),
-        "the latest message must remain visible"
-    );
     assert_eq!(v.geometry.input_area, before_input);
     let card = v.geometry.card_layout.as_ref().expect("slash card");
     assert!(
-        card.outer.y >= v.geometry.transcript_area.bottom()
-            && card.outer.bottom() == before_input.y,
-        "command suggestions must reserve space immediately above the input\n{}",
+        card.outer.y >= before_area.y && card.outer.bottom() == before_area.bottom(),
+        "command suggestions must overlay the bottom of the transcript\n{}",
         v.test_backend()
     );
+
+    v.handle_crossterm(key('h'));
+    v.draw().unwrap();
+    assert_eq!(v.geometry.transcript_area, before_area);
+    assert_eq!(v.page, before_page);
+    assert_eq!(v.scroll, before_scroll);
+    assert_eq!(buffer_row(&v, before_area.y), before_top);
 
     v.handle_crossterm(key_code(KeyCode::Esc));
     v.draw().unwrap();
@@ -1465,6 +1469,27 @@ fn slash_commands_reserve_space_above_input_and_restore_history_on_close() {
     assert_eq!(v.page, before_page);
     assert_eq!(v.scroll, before_scroll);
     assert_eq!(buffer_row(&v, before_area.y), before_top);
+}
+
+#[test]
+fn slash_commands_keep_scrolled_history_anchored() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    v.draw().unwrap();
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    v.draw().unwrap();
+    let before_scroll = v.scroll;
+    let before_anchor = v.anchor;
+    let before_top = buffer_row(&v, v.geometry.transcript_area.y);
+
+    for event in [key('/'), key('h'), key_code(KeyCode::Esc)] {
+        v.handle_crossterm(event);
+        v.draw().unwrap();
+        assert!(!v.follow);
+        assert_eq!(v.scroll, before_scroll);
+        assert_eq!(v.anchor, before_anchor);
+        assert_eq!(buffer_row(&v, v.geometry.transcript_area.y), before_top);
+    }
 }
 
 #[test]
@@ -4413,52 +4438,34 @@ fn settings_terminal_theme_resets_bg_and_body_fg() {
 }
 
 #[test]
-fn help_modal_click_over_the_todo_band_reaches_the_modal() {
+fn help_modal_closes_on_rail_click_without_selecting_the_background() {
     let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 20);
     v.apply_event(&SessionEvent::TodosUpdated {
         items: vec![tools::TodoItem {
             id: "a".into(),
             content: "read registry".into(),
             status: tools::TodoStatus::Pending,
         }],
-        prompt_text: "- [pending] a: read registry\n".into(),
+        prompt_text: String::new(),
         generation: 1,
     });
-    assert_eq!(
-        v.overlay(OverlayCommand::Open(OverlayOpen::Help {
-            session_id: "sess-1".into(),
-        })),
-        OverlayAck::Hosted
-    );
+    v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+        session_id: "sess-1".into(),
+    }));
     v.draw().unwrap();
-    assert!(
-        v.geometry.todo_list_area.height > 0,
-        "todo band must be painted\n{}",
-        v.test_backend()
-    );
-    let popup = v.overlays.modal_chrome.popup_area.expect("help chrome");
-    assert!(buffer_has(&v, "Help"), "{}", v.test_backend());
     let band = v.geometry.todo_list_area;
-    let mut hit = None;
-    for row in band.y..band.bottom() {
-        for col in band.x..band.right() {
-            let pos = Position::new(col, row);
-            if band.contains(pos) && popup.contains(pos) {
-                hit = Some((col, row));
-                break;
-            }
-        }
-        if hit.is_some() {
-            break;
-        }
-    }
-    let (col, row) = hit.expect("help popup must cover the todo band");
-    assert!(!v.modal_pointer_capture);
-    assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
-    assert!(
-        v.modal_pointer_capture,
-        "a click inside both the todo band and the help popup must reach handle_modal_click"
-    );
+    let popup = v.overlays.modal_chrome.popup_area.expect("help chrome");
+    assert!(band.height > 0);
+    assert!(popup.right() <= v.geometry.rail_area.x);
+    let before = (v.focus, v.scroll, v.todo_scroll);
+    assert!(v.handle_crossterm(mouse_down(band.x, band.y)).is_none());
+    assert!(v.modal_pointer_capture);
+    assert!(v.overlays.help.is_none(), "outside click must dismiss Help");
+    v.draw().unwrap();
+    assert!(v.handle_crossterm(mouse_up(band.x, band.y)).is_none());
+    assert_eq!((v.focus, v.scroll, v.todo_scroll), before);
+    assert!(v.text_selection.is_none());
 }
 
 #[tokio::test]

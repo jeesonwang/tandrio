@@ -753,6 +753,9 @@ fn diff_failure_already_superseded(id: &PersistId, files: &BTreeMap<String, File
 /// the outstanding stats save: the new diff may not be scheduled yet.
 /// Callers must not use this when `apply_diff` declined.
 fn clear_saved_failure(store: &mut StoreState, id: &PersistId, versions: &[(String, u64)]) {
+    // Every successful store transaction has established a valid sidecar.
+    // It supersedes empty-store initialization, but not unrelated failed writes.
+    store.failed.remove(&PersistId::EnsureEmpty);
     match id {
         PersistId::Confirm(key) => {
             store.failed.remove(&PersistId::Pending(key.clone()));
@@ -4343,6 +4346,37 @@ mod tests {
             "older superseded diff was recorded after its version moved on: {saved:?}"
         );
         assert_eq!(file(&saved, "b.txt").additions, Some(1));
+    }
+
+    #[tokio::test]
+    async fn session_changes_empty_store_failure_recovers_after_successful_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let session = cwd.join("parent.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        chat::persist_fault::fail_atomic_replace_for(chat::changes_path_for(&session));
+
+        let ledger = ChangesLedger::open_new("parent".into(), cwd.clone(), session.clone()).await;
+        ledger.wait_saves().await;
+        assert!(!ledger.snapshot().durable, "initial empty save must fail");
+        assert!(chat::read_changes_bytes(&session).unwrap().is_none());
+
+        assert!(commit(&ledger, &cwd, "a.txt", "A\n", call("parent", "t1", "a")).await);
+        settled(&ledger).await;
+        ledger.wait_saves().await;
+        let current = ledger.snapshot();
+        assert_eq!(file(&current, "a.txt").additions, Some(1));
+
+        let resumed = ChangesLedger::open_resume("parent".into(), cwd, session).await;
+        settled(&resumed).await;
+        resumed.wait_saves().await;
+        let recovered = resumed.snapshot();
+        assert!(recovered.durable, "subsequent write must be recoverable");
+        assert_eq!(current.files, recovered.files);
+        assert!(
+            current.durable,
+            "successful sidecar creation must clear the initial EnsureEmpty failure: {current:?}"
+        );
     }
 
     #[tokio::test]

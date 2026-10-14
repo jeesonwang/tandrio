@@ -31,6 +31,12 @@ impl TuiView {
             || self.overlays.rename.is_some()
             || self.overlays.queue_focused()
             || self.slash_card_open()
+            || (self.mention_card_open()
+                && self
+                    .geometry
+                    .card_layout
+                    .as_ref()
+                    .is_some_and(|layout| layout.outer.contains(Position::new(column, row))))
         {
             return;
         }

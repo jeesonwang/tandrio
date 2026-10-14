@@ -571,7 +571,7 @@ impl TuiView {
     }
 
     fn scroll_queue_at(&mut self, column: u16, row: u16, dir: i32) -> bool {
-        if self.modal_is_open() || self.centered_card_open() || self.permission.is_some() {
+        if self.modal_card_open() {
             return false;
         }
         let pos = Position::new(column, row);
@@ -594,7 +594,7 @@ impl TuiView {
     }
 
     fn scroll_todos_at(&mut self, column: u16, row: u16, dir: i32) -> bool {
-        if self.modal_is_open() || self.centered_card_open() || self.permission.is_some() {
+        if self.modal_card_open() {
             return false;
         }
         let pos = Position::new(column, row);

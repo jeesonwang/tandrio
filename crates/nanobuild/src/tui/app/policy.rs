@@ -1,7 +1,7 @@
 use super::*;
 
 impl TuiView {
-    fn modal_card_open(&self) -> bool {
+    pub(super) fn modal_card_open(&self) -> bool {
         self.permission.is_some()
             || self.overlays.delete.is_some()
             || self.overlays.rewind.is_some()
@@ -48,6 +48,15 @@ impl TuiView {
     pub(super) fn overlay_view_height(&self) -> u16 {
         self.height
             .saturating_sub(u16::from(self.modal_toast_reserved()))
+    }
+
+    pub(super) fn overlay_area_for(&self, rail: Rect) -> Rect {
+        let width = if rail.width > 0 { rail.x } else { self.width };
+        Rect::new(0, 0, width.min(self.width), self.overlay_view_height())
+    }
+
+    pub(super) fn overlay_view_width(&self) -> u16 {
+        self.overlay_area_for(self.geometry.rail_area).width
     }
 
     pub(super) fn queue_actions_visible(&self) -> bool {

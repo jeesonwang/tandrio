@@ -57,17 +57,29 @@ impl TuiView {
                 self.modal_pointer_capture = false;
                 self.text_selection = None;
                 self.permission_text_selection = None;
-                if self.permission.is_some()
-                    || self.overlays.delete.is_some()
-                    || self.overlays.rewind.is_some()
-                {
+                if self.permission.is_some() {
                     self.begin_text_selection(mouse.column, mouse.row);
                     return self.handle_click(mouse.column, mouse.row);
                 }
                 if self.modal_is_open() {
                     return self.handle_modal_click(mouse.column, mouse.row);
                 }
-                if self.centered_card_open() {
+                if self.modal_card_open() {
+                    // Keep ownership until release, even if the click or Esc
+                    // closes the popup before the terminal sends mouse-up.
+                    self.modal_pointer_capture = true;
+                    return self.handle_click(mouse.column, mouse.row);
+                }
+                if (self.slash_card_open() || self.mention_card_open())
+                    && self
+                        .geometry
+                        .card_layout
+                        .as_ref()
+                        .is_some_and(|layout| layout.outer.contains(pos))
+                {
+                    // File completion can close on mouse-down. Its release
+                    // still belongs to the popup, not the covered tool row.
+                    self.modal_pointer_capture = true;
                     return self.handle_click(mouse.column, mouse.row);
                 }
                 if self.geometry.queue_list_area.height < 3
@@ -257,7 +269,7 @@ impl TuiView {
     pub(super) fn scroll_modal_details(&mut self, delta: i32) -> bool {
         let page_step = self.overlay_page_step();
         let ctx = OverlayCtx {
-            width: self.width,
+            width: self.overlay_view_width(),
             height: self.overlay_view_height(),
             page_step,
             queued: &self.queued,
@@ -267,7 +279,9 @@ impl TuiView {
     }
 
     pub(super) fn handle_wheel(&mut self, dir: i32) {
-        if self.modal_is_open() && (self.width < 20 || self.overlay_view_height() < 6) {
+        if self.modal_is_open()
+            && (self.overlay_view_width() < 20 || self.overlay_view_height() < 6)
+        {
             return;
         }
         if self.permission.as_ref().is_some_and(|s| s.edit_preview) {
@@ -318,7 +332,7 @@ impl TuiView {
                 self.overlay_page_step()
             };
             let ctx = OverlayCtx {
-                width: self.width,
+                width: self.overlay_view_width(),
                 height: self.overlay_view_height(),
                 page_step,
                 queued: &self.queued,

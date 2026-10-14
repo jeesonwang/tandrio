@@ -4,6 +4,29 @@ use super::super::sticky::{
 use super::*;
 
 impl TuiView {
+    pub(super) fn transcript_column_width(&self) -> usize {
+        let stack = self.painted_column_width();
+        stack
+            .saturating_sub(usize::from(stack < self.content_cols()))
+            .max(1)
+    }
+
+    pub(super) fn first_content_line(&self, scroll: usize, page: usize) -> Option<usize> {
+        self.transcript_slots(scroll, page)
+            .into_iter()
+            .find_map(|slot| match slot {
+                ViewportSlot::Content(line) => Some(line),
+                _ => None,
+            })
+    }
+
+    pub(super) fn restore_visible_anchor(&mut self, anchor: ScrollAnchor, page: usize) {
+        let line = self.scrollback.resolve(&self.transcript, &anchor);
+        self.scroll = super::super::sticky::scroll_to_uncover(line, page, &self.sticky_prompts())
+            .min(self.scrollback.total_lines().saturating_sub(page));
+        self.anchor = self.scrollback.anchor_at(self.scroll);
+    }
+
     pub(super) fn painted_column_width(&self) -> usize {
         self.frame_stack_cols.unwrap_or_else(|| self.content_cols())
     }
@@ -21,7 +44,7 @@ impl TuiView {
     }
 
     pub(super) fn sync_scrollback(&mut self) {
-        let width = self.painted_column_width();
+        let width = self.transcript_column_width();
         let keep_visible = if self.scrollback.session_epoch() == Some(self.session_epoch) {
             self.scrollback
                 .keep_visible_members(self.selection, self.anchor.as_ref())
@@ -89,7 +112,7 @@ impl TuiView {
     }
 
     pub(super) fn visible_transcript_lines(&self, slots: &[ViewportSlot]) -> Vec<Line<'static>> {
-        let width = self.painted_column_width();
+        let width = self.transcript_column_width();
         let mut highlighted = false;
         slots
             .iter()
@@ -179,7 +202,11 @@ impl TuiView {
                 .is_some_and(|index| same(index + 1));
 
         let left_x = 0u16;
-        let right_x = self.width.saturating_sub(1);
+        let right_x = if self.painted_column_width() < self.content_cols() {
+            transcript.right()
+        } else {
+            self.width.saturating_sub(1)
+        };
         let mut cells = Vec::new();
         for row in first..=last {
             let y = transcript.y.saturating_add(row as u16);

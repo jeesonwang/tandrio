@@ -340,10 +340,7 @@ fn row_style(status: TodoStatus, palette: TodoPalette) -> (&'static str, Style) 
 fn flatten_content(content: &str) -> String {
     content
         .chars()
-        .map(|ch| match ch {
-            '\n' | '\t' => ' ',
-            other => other,
-        })
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect()
 }
 

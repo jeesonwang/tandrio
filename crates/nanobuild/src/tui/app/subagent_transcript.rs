@@ -220,7 +220,7 @@ impl TuiView {
         {
             return;
         }
-        let width = self.painted_column_width();
+        let width = self.transcript_column_width();
         self.sync_child_scrollback(width);
         let page = self.subagent_body_rows();
         let Some(view) = self.subagent_view.as_mut() else {
@@ -443,7 +443,7 @@ impl TuiView {
         if self.subagent_view.as_ref().is_some_and(|view| view.missing) {
             return;
         }
-        let width = self.painted_column_width();
+        let width = self.transcript_column_width();
         self.sync_child_scrollback(width);
         if let Some(view) = self.subagent_view.as_mut() {
             view.follow = false;

@@ -373,10 +373,12 @@ impl OverlayHost {
     }
 
     pub fn yield_queue(&mut self) {
+        self.unfocus_queue();
+        self.suspend_queue();
+    }
+
+    pub(crate) fn suspend_queue(&mut self) {
         if self.queue.is_some() {
-            if let Some(pane) = self.queue.as_mut() {
-                pane.focused = false;
-            }
             self.queue_yielded = true;
         }
     }
@@ -384,9 +386,6 @@ impl OverlayHost {
     pub fn restore_yielded_queue(&mut self) {
         if self.queue_yielded && self.queue.is_some() {
             self.queue_yielded = false;
-            if let Some(pane) = self.queue.as_mut() {
-                pane.focused = false;
-            }
         }
     }
 
@@ -760,7 +759,7 @@ impl OverlayHost {
         if keep == OverlayKind::Queue {
             self.queue_yielded = false;
         } else if self.queue.is_some() {
-            self.yield_queue();
+            self.suspend_queue();
         }
         self.modal_list = ModalListState::new();
         self.modal_chrome = ModalWindowState::new();

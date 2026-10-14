@@ -164,7 +164,7 @@ impl TuiView {
                 self.cancel_esc_arm();
                 let page_step = self.overlay_page_step();
                 let ctx = OverlayCtx {
-                    width: self.width,
+                    width: self.overlay_view_width(),
                     height: self.overlay_view_height(),
                     page_step,
                     queued: &self.queued,
