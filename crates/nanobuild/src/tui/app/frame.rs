@@ -194,10 +194,15 @@ impl TuiView {
             scroll.min(max_off)
         };
         let child_open = self.subagent_view.is_some();
+        let slots = if child_open {
+            Vec::new()
+        } else {
+            self.transcript_slots(offset, page as usize)
+        };
         let mut transcript_lines = if child_open && page > 0 {
             self.child_transcript_lines(page as usize, stack_width)
         } else if page > 0 {
-            self.visible_transcript_lines(offset, page as usize)
+            self.visible_transcript_lines(&slots)
         } else {
             Vec::new()
         };
@@ -209,7 +214,7 @@ impl TuiView {
         let selection_highlights = if child_open {
             Vec::new()
         } else {
-            self.selection_highlights(offset, page as usize)
+            self.selection_highlights(&slots)
         };
         let permission_selection_highlights = permission_overlay::selection_highlights(self);
 
@@ -273,7 +278,7 @@ impl TuiView {
         let box_cells = if child_open {
             Vec::new()
         } else {
-            self.message_selection_box_cells(offset, page as usize, screen.transcript)
+            self.message_selection_box_cells(&slots, screen.transcript)
         };
         let mut chrome = std::mem::take(&mut self.overlays.modal_chrome);
         chrome.pointer_position = self.pointer_position;

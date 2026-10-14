@@ -4,11 +4,13 @@ impl TuiView {
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         match key.code {
             KeyCode::PageUp => {
-                self.scroll_by(-(self.page.max(1) as i32));
+                let step = self.transcript_page_step();
+                self.scroll_by(-step);
                 None
             }
             KeyCode::PageDown => {
-                self.scroll_by(self.page.max(1) as i32);
+                let step = self.transcript_page_step();
+                self.scroll_by(step);
                 None
             }
             _ => match self.focus {

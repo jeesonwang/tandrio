@@ -49,11 +49,13 @@ pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent
     match key.code {
         KeyCode::PageUp | KeyCode::PageDown if view.overlays.rewind.is_some() => None,
         KeyCode::PageUp if view.permission.as_ref().is_some_and(|s| s.edit_preview) => {
-            view.scroll_by(-(view.page.max(1) as i32));
+            let step = view.transcript_page_step();
+            view.scroll_by(-step);
             None
         }
         KeyCode::PageDown if view.permission.as_ref().is_some_and(|s| s.edit_preview) => {
-            view.scroll_by(view.page.max(1) as i32);
+            let step = view.transcript_page_step();
+            view.scroll_by(step);
             None
         }
         KeyCode::Up | KeyCode::Char('k' | 'K')

@@ -1,3 +1,4 @@
+use super::super::sticky::ViewportSlot;
 use super::*;
 
 impl TuiView {
@@ -112,19 +113,35 @@ impl TuiView {
         }
         let row = row.clamp(area.y, area.bottom().saturating_sub(1));
         let column = column.clamp(area.x, area.right().saturating_sub(1));
-        let offset = self
-            .scroll
-            .saturating_add(row.saturating_sub(area.y) as usize);
         let column = column.saturating_sub(area.x) as usize;
-        if exact {
-            self.scrollback.text_point(offset, column, true)
-        } else {
-            self.scrollback.nearest_text_point(
-                offset,
-                column,
-                anchor?,
-                self.scroll..self.scroll.saturating_add(area.height as usize),
-            )
+        let page = area.height as usize;
+        let slots = self.transcript_slots(self.scroll, page);
+        let row_index = usize::from(row.saturating_sub(area.y)).min(slots.len().saturating_sub(1));
+        let content = content_span(&slots);
+        let Some(content) = content else {
+            return None;
+        };
+        match slots.get(row_index) {
+            Some(ViewportSlot::Content(index)) if exact => {
+                self.scrollback.text_point(*index, column, true)
+            }
+            Some(ViewportSlot::Content(index)) => self
+                .scrollback
+                .nearest_text_point(*index, column, anchor?, content),
+            Some(ViewportSlot::Header(_) | ViewportSlot::Gap) | None if exact => None,
+            _ => self
+                .scrollback
+                .nearest_text_point(content.start, column, anchor?, content),
         }
     }
+}
+
+fn content_span(slots: &[ViewportSlot]) -> Option<std::ops::Range<usize>> {
+    let mut lines = slots.iter().filter_map(|slot| match slot {
+        ViewportSlot::Content(index) => Some(*index),
+        ViewportSlot::Header(_) | ViewportSlot::Gap => None,
+    });
+    let start = lines.next()?;
+    let last = lines.last().unwrap_or(start);
+    Some(start..last.saturating_add(1))
 }

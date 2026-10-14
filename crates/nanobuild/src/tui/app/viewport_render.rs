@@ -1,8 +1,23 @@
+use super::super::sticky::{
+    header_rows, prompts_from_user_spans, viewport_slots, PromptDescriptor, ViewportSlot,
+};
 use super::*;
 
 impl TuiView {
     pub(super) fn painted_column_width(&self) -> usize {
         self.frame_stack_cols.unwrap_or_else(|| self.content_cols())
+    }
+
+    pub(super) fn sticky_prompts(&self) -> Vec<PromptDescriptor> {
+        prompts_from_user_spans(&self.scrollback.user_prompt_spans())
+    }
+
+    pub(super) fn transcript_slots(&self, scroll: usize, page: usize) -> Vec<ViewportSlot> {
+        viewport_slots(scroll, page, &self.sticky_prompts())
+    }
+
+    pub(super) fn sticky_header_rows_at(&self, scroll: usize, page: usize) -> usize {
+        header_rows(scroll, page, &self.sticky_prompts())
     }
 
     pub(super) fn sync_scrollback(&mut self) {
@@ -73,22 +88,22 @@ impl TuiView {
         self.last_total = self.scrollback.total_lines();
     }
 
-    pub(super) fn visible_transcript_lines(
-        &self,
-        offset: usize,
-        height: usize,
-    ) -> Vec<Line<'static>> {
+    pub(super) fn visible_transcript_lines(&self, slots: &[ViewportSlot]) -> Vec<Line<'static>> {
         let width = self.painted_column_width();
         let mut highlighted = false;
-        self.scrollback
-            .visible_painted(offset, height)
-            .into_iter()
-            .enumerate()
-            .map(|(row, line)| {
+        slots
+            .iter()
+            .map(|slot| {
+                let Some(index) = slot.line() else {
+                    return pad_line_to_width(Line::default(), width);
+                };
+                let Some(line) = self.scrollback.painted_line(index) else {
+                    return pad_line_to_width(Line::default(), width);
+                };
                 let selected = self.focus == Focus::Scrollback
                     && self.selection.is_some_and(|selected| {
                         self.scrollback
-                            .line_hit(offset.saturating_add(row))
+                            .line_hit(index)
                             .is_some_and(|hit| hit.target == selected && hit.interactive_header)
                     });
                 let rendered = paint_entry_line(
@@ -112,8 +127,7 @@ impl TuiView {
 
     pub(super) fn message_selection_box_cells(
         &self,
-        offset: usize,
-        height: usize,
+        slots: &[ViewportSlot],
         transcript: Rect,
     ) -> Vec<(u16, u16, &'static str)> {
         const V: &str = "│";
@@ -138,28 +152,31 @@ impl TuiView {
             return Vec::new();
         }
         let selection = InteractionTarget::Member(id);
-        let rows: Vec<usize> = (0..height)
-            .filter(|&row| {
-                self.scrollback
-                    .line_hit(offset.saturating_add(row))
-                    .is_some_and(|hit| hit.target == selection)
-            })
+        let same = |index: usize| {
+            self.scrollback
+                .line_hit(index)
+                .is_some_and(|hit| hit.target == selection)
+        };
+        let rows: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter(|&(_, slot)| slot.line().is_some_and(&same))
+            .map(|(row, _)| row)
             .collect();
         let Some((first, last)) = rows.first().copied().zip(rows.last().copied()) else {
             return Vec::new();
         };
 
         let continues_above = first == 0
-            && offset > 0
-            && self
-                .scrollback
-                .line_hit(offset - 1)
-                .is_some_and(|hit| hit.target == selection);
-        let continues_below = last + 1 == height
-            && self
-                .scrollback
-                .line_hit(offset.saturating_add(height))
-                .is_some_and(|hit| hit.target == selection);
+            && slots
+                .first()
+                .and_then(|slot| slot.line())
+                .is_some_and(|index| index > 0 && same(index - 1));
+        let continues_below = last + 1 == slots.len()
+            && slots
+                .get(last)
+                .and_then(|slot| slot.line())
+                .is_some_and(|index| same(index + 1));
 
         let left_x = 0u16;
         let right_x = self.width.saturating_sub(1);
@@ -186,16 +203,18 @@ impl TuiView {
 
     pub(super) fn selection_highlights(
         &self,
-        offset: usize,
-        height: usize,
+        slots: &[ViewportSlot],
     ) -> Vec<(usize, std::ops::Range<usize>)> {
         let Some(state) = self.text_selection.filter(|state| state.dragging) else {
             return Vec::new();
         };
-        (0..height)
-            .filter_map(|row| {
+        slots
+            .iter()
+            .enumerate()
+            .filter_map(|(row, slot)| {
+                let index = slot.line()?;
                 self.scrollback
-                    .selected_cells(state.selection, offset.saturating_add(row))
+                    .selected_cells(state.selection, index)
                     .map(|cells| (row, cells))
             })
             .collect()
@@ -204,9 +223,13 @@ impl TuiView {
     pub(super) fn rebuild_hits(&mut self, offset: usize, height: usize) {
         self.geometry.header_hits.clear();
         self.geometry.body_hits.clear();
+        let slots = self.transcript_slots(offset, height);
         let area = self.geometry.transcript_area;
-        for row in 0..height {
-            let Some(hit) = self.scrollback.line_hit(offset.saturating_add(row)) else {
+        for (row, slot) in slots.iter().copied().enumerate() {
+            let Some(index) = slot.line() else {
+                continue;
+            };
+            let Some(hit) = self.scrollback.line_hit(index) else {
                 continue;
             };
             if !hit.interactive {
@@ -226,18 +249,21 @@ impl TuiView {
                 self.geometry.body_hits.push((hit.target, rect));
             }
         }
-        self.push_message_box_corner_hits(offset, height);
+        self.push_message_box_corner_hits(&slots);
     }
 
-    pub(super) fn push_message_box_corner_hits(&mut self, offset: usize, height: usize) {
+    pub(super) fn push_message_box_corner_hits(&mut self, slots: &[ViewportSlot]) {
         let mut ordered = Vec::new();
         if let Some(target) = self.selection {
             if self.is_boxed_message(target) {
                 ordered.push(target);
             }
         }
-        for row in 0..height {
-            let Some(hit) = self.scrollback.line_hit(offset.saturating_add(row)) else {
+        for slot in slots {
+            let Some(index) = slot.line() else {
+                continue;
+            };
+            let Some(hit) = self.scrollback.line_hit(index) else {
                 continue;
             };
             if !hit.interactive || !self.is_boxed_message(hit.target) {
@@ -248,7 +274,7 @@ impl TuiView {
             }
         }
         for target in ordered {
-            self.push_corners_for_target(target, offset, height);
+            self.push_corners_for_target(target, slots);
         }
     }
 
@@ -265,41 +291,38 @@ impl TuiView {
     pub(super) fn push_corners_for_target(
         &mut self,
         target: InteractionTarget,
-        offset: usize,
-        height: usize,
+        slots: &[ViewportSlot],
     ) {
-        let rows: Vec<usize> = (0..height)
-            .filter(|&row| {
+        let rows: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(row, slot)| {
+                let index = slot.line()?;
                 self.scrollback
-                    .line_hit(offset.saturating_add(row))
-                    .is_some_and(|hit| hit.target == target)
+                    .line_hit(index)
+                    .filter(|hit| hit.target == target)
+                    .map(|_| row)
             })
             .collect();
         let Some((first, last)) = rows.first().copied().zip(rows.last().copied()) else {
             return;
         };
         let area = self.geometry.transcript_area;
-        if first > 0 {
-            let above = first - 1;
-            if self
-                .scrollback
-                .line_hit(offset.saturating_add(above))
-                .is_none()
-            {
-                self.push_body_hit_row(area.y.saturating_add(above as u16), target);
-            }
-        } else if area.y > 0 {
+        let same = |index: usize| {
+            self.scrollback
+                .line_hit(index)
+                .is_some_and(|hit| hit.target == target)
+        };
+        let above_clear = first > 0 && !slots[first - 1].line().is_some_and(&same);
+        let below_clear = last + 1 < slots.len() && !slots[last + 1].line().is_some_and(&same);
+        let cap_above = first == 0 && area.y > 0;
+        if above_clear {
+            self.push_body_hit_row(area.y.saturating_add((first - 1) as u16), target);
+        } else if cap_above {
             self.push_body_hit_row(area.y - 1, target);
         }
-        if last + 1 < height {
-            let below = last + 1;
-            if self
-                .scrollback
-                .line_hit(offset.saturating_add(below))
-                .is_none()
-            {
-                self.push_body_hit_row(area.y.saturating_add(below as u16), target);
-            }
+        if below_clear {
+            self.push_body_hit_row(area.y.saturating_add((last + 1) as u16), target);
         }
     }
 

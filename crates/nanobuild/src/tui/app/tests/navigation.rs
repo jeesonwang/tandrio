@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::sticky::{scroll_to_uncover, ViewportSlot};
 
 #[test]
 fn scrollback_navigation_skips_members_hidden_inside_read_group() {
@@ -1261,6 +1262,56 @@ fn selecting_next_message_scrolls_until_the_block_is_fully_visible() {
 }
 
 #[test]
+fn selecting_a_full_page_reply_from_the_top_keeps_its_start_visible() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("pinned-question");
+    v.draw().expect("page");
+    let page = v.page.max(1) as usize;
+    let reply = (0..page)
+        .map(|i| format!("reply-line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    v.apply_event(&SessionEvent::TextDelta { text: reply });
+    v.follow = false;
+    v.scroll = 0;
+    v.draw().expect("top");
+    let asst = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Assistant { .. }));
+    let (start, len) = v
+        .scrollback
+        .target_span(InteractionTarget::Member(asst))
+        .expect("assistant span");
+    let end = start.saturating_add(len);
+    let aligned = end.saturating_sub(page);
+    assert!(
+        len <= page && end > page,
+        "reply must extend past the first page and still fit in one page, len={len} page={page}"
+    );
+    assert!(
+        aligned.saturating_add(v.sticky_header_rows_at(aligned, page)) > start,
+        "bottom-align must be the case that hides the reply start"
+    );
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().expect("selected");
+
+    assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
+    let header = v.sticky_header_rows_at(v.scroll, page);
+    assert!(
+        v.scroll.saturating_add(header) <= start,
+        "reply start stays in the content window, scroll={} header={} start={start}",
+        v.scroll,
+        header
+    );
+    let row = find_row(&v, "reply-line-00").expect("first reply line");
+    let top = v.geometry.transcript_area.y;
+    assert!(
+        row >= top.saturating_add(header as u16),
+        "first reply line sits under the pin, row={row} top={top} header={header}\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
 fn mouse_header_toggles_and_body_selects() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.apply_event(&SessionEvent::ToolStarted {
@@ -1515,12 +1566,21 @@ fn mouse_drag_on_top_gap_stays_inside_transcript_viewport() {
     let gap = (header..v.scrollback.total_lines().saturating_sub(1))
         .find(|line| v.scrollback.text_point(*line, 0, false).is_none())
         .expect("separator before the assistant");
-    v.scroll = gap;
+    let page = v.page.max(1) as usize;
+    v.scroll = scroll_to_uncover(gap, page, &v.sticky_prompts());
     v.anchor = v.scrollback.anchor_at(v.scroll);
     v.draw().expect("separator at top draw");
     let area = v.geometry.transcript_area;
-    assert_eq!(v.scroll, gap);
-    assert!(v.scrollback.text_point(v.scroll, 0, false).is_none());
+    let content_start = v
+        .transcript_slots(v.scroll, area.height as usize)
+        .into_iter()
+        .find_map(|slot| match slot {
+            ViewportSlot::Content(index) => Some(index),
+            ViewportSlot::Header(_) | ViewportSlot::Gap => None,
+        })
+        .expect("content row");
+    assert_eq!(content_start, gap, "the separator is the first content row");
+    assert!(v.scrollback.text_point(content_start, 0, false).is_none());
     let anchor = (v.scroll..v.scroll + area.height as usize)
         .rev()
         .find_map(|line| v.scrollback.text_point(line, usize::MAX, false))

@@ -616,6 +616,23 @@ impl ScrollbackCache {
             .collect()
     }
 
+    /// `(first virtual line, wrapped line count)` for each user message.
+    pub(crate) fn user_prompt_spans(&self) -> Vec<(usize, usize)> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry.snapshot {
+                TranscriptEntry::User { .. } if !entry.lines.is_empty() => {
+                    Some((entry.start_line, entry.lines.len()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn painted_line(&self, offset: usize) -> Option<&PaintedLine> {
+        self.line_at(offset).map(|(_, line)| &line.painted)
+    }
+
     pub(crate) fn interactive_in_view(
         &self,
         offset: usize,

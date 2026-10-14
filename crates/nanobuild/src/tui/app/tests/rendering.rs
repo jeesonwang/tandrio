@@ -1322,3 +1322,61 @@ fn toast_paints_kind_colors() {
         rgb(ACCENT_PRIMARY)
     );
 }
+
+#[test]
+fn sticky_question_stays_pinned_over_a_long_reply() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("why-is-the-sky-blue");
+    let reply = (0..60)
+        .map(|i| format!("reply-line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    v.apply_event(&SessionEvent::TextDelta { text: reply });
+    v.draw().expect("draw");
+    assert!(v.follow);
+
+    let top = v.geometry.transcript_area.y;
+    let pinned = buffer_row(&v, top);
+    assert!(
+        pinned.contains("why-is-the-sky-blue"),
+        "the question stays on the top transcript row\n{}",
+        v.test_backend()
+    );
+    assert_eq!(v.test_backend().buffer()[(2, top)].bg, rgb(USER_BG));
+    assert!(
+        buffer_has(&v, "reply-line-59"),
+        "the tail of the reply stays on screen\n{}",
+        v.test_backend()
+    );
+    assert!(
+        !buffer_row(&v, top.saturating_add(2)).contains("reply-line-00"),
+        "the pin replaces the start of the reply\n{}",
+        v.test_backend()
+    );
+
+    let user = v.transcript.entries()[0].id();
+    assert!(v
+        .handle_crossterm(mouse_down(content_x(&v).saturating_add(2), top))
+        .is_none());
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+    v.draw().expect("redraw after click");
+    assert!(
+        buffer_row(&v, v.geometry.transcript_area.y).contains("why-is-the-sky-blue"),
+        "leaving follow keeps the question pinned\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn sticky_header_skips_a_short_turn() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("only-once-question");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "tiny-reply".into(),
+    });
+    v.draw().expect("draw");
+    let copies = (0..v.test_backend().buffer().area().height)
+        .filter(|y| buffer_row(&v, *y).contains("only-once-question"))
+        .count();
+    assert_eq!(copies, 1, "a reply that fits must not repeat the question");
+}

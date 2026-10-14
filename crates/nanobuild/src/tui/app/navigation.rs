@@ -1,3 +1,4 @@
+use super::super::sticky::{header_rows, scroll_to_uncover, viewport_slots, ViewportSlot};
 use super::*;
 
 impl TuiView {
@@ -183,6 +184,18 @@ impl TuiView {
         self.anchor = self.scrollback.anchor_at(self.scroll);
     }
 
+    pub(crate) fn transcript_page_step(&mut self) -> i32 {
+        self.sync_scrollback();
+        let page = self.page.max(1) as usize;
+        let scroll = if self.follow {
+            self.scrollback.follow_offset(page)
+        } else {
+            self.scroll
+        };
+        let header = self.sticky_header_rows_at(scroll, page);
+        i32::try_from(page.saturating_sub(header).max(1)).unwrap_or(i32::MAX)
+    }
+
     pub(super) fn reveal(&mut self, target: InteractionTarget) {
         self.sync_scrollback();
         let Some((start, len)) = self.scrollback.target_span(target) else {
@@ -194,22 +207,33 @@ impl TuiView {
         } else {
             self.scroll
         };
-        let end = start.saturating_add(len);
+        let prompts = self.sticky_prompts();
+        let slots = viewport_slots(visible, page, &prompts);
+        let header = slots
+            .iter()
+            .position(|slot| matches!(slot, ViewportSlot::Content(_)))
+            .unwrap_or(0);
+        let origin = visible.saturating_add(header);
         let visible_end = visible.saturating_add(page);
-        let next = if start < visible {
-            start
+        let end = start.saturating_add(len);
+        let max = self.scrollback.total_lines().saturating_sub(page);
+        let next = if start >= origin && end <= visible_end {
+            return;
+        } else if start < origin {
+            scroll_to_uncover(start, page, &prompts)
         } else if end > visible_end {
-            if len <= page {
-                end.saturating_sub(page)
+            let aligned = end.saturating_sub(page).min(max);
+            let covered = aligned.saturating_add(header_rows(aligned, page, &prompts)) > start;
+            if covered {
+                scroll_to_uncover(start, page, &prompts)
             } else {
-                start
+                aligned
             }
         } else {
             return;
         };
         // Selecting a block owns the viewport even when it sits at max scroll.
         self.follow = false;
-        let max = self.scrollback.total_lines().saturating_sub(page);
         self.scroll = next.min(max);
         self.anchor = self.scrollback.anchor_at(self.scroll);
     }
