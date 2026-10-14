@@ -1,6 +1,6 @@
 # TUI 右栏实施计划
 
-> **供后续实施者阅读：**用户确认本计划后，使用 `superpowers:subagent-driven-development` 或 `superpowers:executing-plans` 按任务执行。用 `- [ ]` 跟踪进度。第 1–9 节保留原实施方案；2026-10-14 用户已授权执行第 10、11 节的修复、测试、文档同步及本地提交，不推送。
+> **供后续实施者阅读：**用户确认本计划后，使用 `superpowers:subagent-driven-development` 或 `superpowers:executing-plans` 按任务执行。用 `- [ ]` 跟踪进度。第 1–9 节保留原实施方案；2026-10-14 用户已授权执行第 10、11、12 节的修复、测试、文档同步及本地提交，不推送。
 
 **Goal（目标）：**宽窗口在有内容时，于页脚上方分出 30 列右栏。栏内从上到下是活着的 subagent、Todo、整个聊天会话累计的文件改动、还在跑的后台命令。Changes 显示总文件数、总增删行数和逐文件明细，关闭后恢复继续累计。页脚仍占完整内宽。窄窗口和空内容时栏消失，Todo 回到输入框上方。
 
@@ -60,7 +60,7 @@
 
 **产出：**不接触终端的纯函数。输入是四份已经准备好的快照、Todo 的用户偏好、一个固定的「现在」，以及候选栏高。输出是本帧要画的行，以及「整栏关闭」。
 
-行宽按 29 列内容预算。第 1 列分隔线不在这些字符串里。截断使用现有的按显示列截断和 `…`。中文、emoji、制表符和控制字符不能超出 29 列。
+行宽按 27 列内容预算。第 1 列分隔线及左右各一列留白不在这些字符串里；绘制从右栏第 3 列开始，Todo 命中使用同一内容矩形。截断使用现有的按显示列截断和 `…`。中文、emoji、制表符和控制字符不能超出 27 列。
 
 Subagents 按 spec 3.1：只留 `Pending` 和 `Running`，保留传入顺序，不另排序。`Pending` 画 `running`。用时格式是 `0s`、`59s`、`1m00s`、`6m47s`、`59m59s`、`1h00m`、`1h02m`。开始时间缺失、不是 RFC3339，或晚于现在时，按 spec 处理。任务空行不画。动作和 `steer` / `queue` 的取舍按 spec。
 
@@ -72,9 +72,9 @@ Changes 按 spec 3.3 的显示规则：`Changes {n} files` 标题、全体文件
 
 Running 按 spec 3.4：`Run ` 加命令第一行。命令空则只有 `Run`。不写 task id。
 
-让步顺序严格按 spec 第 4 节：先去空行，再去 Running，再把 Changes 收成摘要，再整块去掉 Changes，然后才把 Todo 收成摘要，最后仍放不下就关闭。Changes 不能把本来放得下的 Todo 卡片挤成摘要。每一步能放下就停。没有可见块时关闭，不留空标题。
+让步顺序严格按 spec 第 4 节：先去空行，再去无记录 Unavailable 附属提示，再去 Running，再把 Changes 收成摘要，再整块去掉 Changes，然后才把 Todo 收成摘要，最后仍放不下就关闭。Changes 不能把本来放得下的 Todo 卡片挤成摘要。每一步能放下就停。没有可见块时关闭，不留空标题。
 
-- [ ] 在 `rail.rs` 的单元测试里增加 `rail_subagent_paints_task_status_and_activity`、`rail_elapsed_formats_whole_seconds`、`rail_changes_keeps_three_files_and_the_rest_as_more`、`rail_changes_shortens_a_long_path_from_the_middle`、`rail_fit_drops_running_before_the_todo_card` 和 `rail_fit_closes_when_only_running_does_not_fit`。用时测试传入固定的现在，覆盖 spec 第 7 节列出的 `0s`、`59s`、`1m00s`、`59m59s`、`1h00m` 和未来开始时间。长路径测试要留住状态和精确数字，同名文件留住相对目录，中文和 emoji 不越出 29 列。
+- [ ] 在 `rail.rs` 的单元测试里增加 `rail_subagent_paints_task_status_and_activity`、`rail_elapsed_formats_whole_seconds`、`rail_changes_keeps_three_files_and_the_rest_as_more`、`rail_changes_shortens_a_long_path_from_the_middle`、`rail_fit_drops_running_before_the_todo_card` 和 `rail_fit_closes_when_only_running_does_not_fit`。用时测试传入固定的现在，覆盖 spec 第 7 节列出的 `0s`、`59s`、`1m00s`、`59m59s`、`1h00m` 和未来开始时间。长路径测试要留住状态和精确数字，同名文件留住相对目录，中文和 emoji 不越出 27 列。
 - [ ] 增加 `rail_changes_totals_include_hidden_files`、`rail_changes_unknown_totals_are_not_zero` 和 `rail_changes_loading_is_not_an_empty_list`。14 文件 fixture 的前三条分别是 `+127 -0`、`+171 -0`、`+95 -0`，后面包含 `+1,404 -5` 和十个已知空文件新增；断言标题 `Changes 14 files`、总量 `+1,797 -5`、`+11 more`，完整块高六行。把一个条目的行数改为 None 后总量必须是 `+? -?`。单文件标题不用复数，loading/unavailable 不宣称零文件。
 - [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_`，确认失败。
 - [ ] 实现纯函数。
@@ -92,7 +92,7 @@ Running 按 spec 3.4：`Run ` 加命令第一行。命令空则只有 `Run`。�
 4. 候选结果若是 `PermissionTiny` 或 `SlashTiny`，或者第 2 节对候选栏高返回关闭，就丢掉这组矩形，恢复 Todo 的左栈预算，按全内宽重新分配。本帧不再试第二次开栏。
 5. 最终列宽确定后同步对话缓存，按可见源码锚点恢复阅读位置，再决定 Jump to bottom 并完成高度分配。正文预留一列选框位置，其他左栈区域用左栈宽，页脚用全内宽。输入、正文与页脚不能共用一个宽度。
 
-Changes 的 loading、unavailable、not saved 状态都按一行内容参与候选及高度分配；仅 Ready 且可靠空列表才没有 Changes。错误或加载状态不能用零文件隐藏过去。not saved 本帧不列明细，摘要的单文件文案仍用 `Changes 1 file`。
+Changes 的 loading、not saved 和带文件记录的 unavailable 按一行内容参与候选及高度分配；无记录 unavailable 只能依附其他可见内容，不能独立开栏，去掉块间空行后先让位给实际内容。Ready 且可靠空列表没有 Changes。隐藏无记录 unavailable 不改变其内部状态，错误或加载状态不能伪造零文件。not saved 本帧不列明细，摘要的单文件文案仍用 `Changes 1 file`。
 
 绘制顺序是左栈和右栏在下，弹层在上。分隔线 `│` 用 DIM `#6A6A6A`，画在右栏第 1 列。`running` 用 RUNNING `#79C0FF`。Changes 的增删数字用 `theme.rs` 里现有的 diff 插入色和删除色，`?` 用 MUTED。标题用 FG，不加粗。
 
@@ -208,7 +208,7 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 - 切换成功加载另一个父 id 的账本；恢复原 id 读回原统计。旧会话的事件不更新当前视图，仍有效的统计只保存到原账本。切换失败继续原记录。回合结束和压缩不清账本。
 - 未完成但版本完整的 diff 在恢复后重新算；pending 操作没有确认后版本时是 `?`。旧历史没有账本、损坏、未来 schema、错误 id/工作目录、非法路径或预算超限都返回 Unavailable，不覆盖成新空记录，不重放工具或改磁盘。
 - `run_rewind` 只依据已确认的实际恢复版本更新已登记路径，保存结果。只回退对话不清文件记录；原基线仍是整会话首次版本。无法确认时为 `?`，未登记文件不从历史 diff 补入。
-- UI 第一份可靠快照就有恢复后的文件数、总增删和明细；不能先闪一个零统计。完整块用第 2 节的六行预算，可靠空列表才能关闭块；不在帧里读附属文件。
+- UI 第一份可靠快照就有恢复后的文件数、总增删和明细；不能先闪一个零统计。完整块用第 2 节的六行预算，可靠空列表关闭块；无记录 unavailable 不独立开栏，内部状态仍为未知。不在帧里读附属文件。
 
 - [ ] 在 chat 模块增加 `session_changes_store_roundtrips_private_bytes`、`session_changes_store_atomic_failure_preserves_previous_file`、`session_changes_store_rejects_symlink` 和 `session_changes_store_delete_cleans_sidecar`。断言 `<id>.jsonl.changes.json` 路径、原文件在替换失败后不变、Unix 权限为 0600、删除清理附属文件且幂等。
 - [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p chat --lib --offline -- session_changes_store_`，确认失败，实现存取及删除接入后再运行。
@@ -216,7 +216,7 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 - [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --lib --offline -- session_changes_resume_`，确认失败，接上初始化、恢复、保存和 writer 排他后再运行。
 - [ ] 增加 `session_changes_parent_and_children_share_durable_ledger`、`session_changes_old_parent_cannot_overwrite_current_view`、`session_changes_rewind_follows_restored_bytes`、`session_changes_headless_continues_same_ledger` 和 `session_changes_concurrent_writers_do_not_lose_revision`。覆盖父子同路径去重、跨进程写锁、切换失败保留记录、恢复跳过、原会话有效结果只写原账本。
 - [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --lib --offline -- session_changes_`，确认新增测试失败，完成父子/事件/rewind 接入后再运行。
-- [ ] 在 nanobuild 增加 `rail_changes_resume_first_snapshot_has_saved_totals`、`rail_changes_switch_and_return_keeps_the_session`、`rail_changes_loading_and_save_failure_are_explicit`。恢复第一份 Ready 快照包含总数及总量，切换到新会话为空，返回旧会话读回原值；缺失历史账本显示 unavailable，保存失败显示 not saved。只清视图的世代，不清持久统计。
+- [ ] 在 nanobuild 增加 `rail_changes_resume_first_snapshot_has_saved_totals`、`rail_changes_switch_and_return_keeps_the_session`、`rail_changes_loading_and_save_failure_are_explicit`。恢复第一份 Ready 快照包含总数及总量，切换到新会话为空，返回旧会话读回原值；缺失历史账本保留 unavailable，无记录时不独立开栏；保存失败显示 not saved。只清视图的世代，不清持久统计。
 - [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_changes_`，确认失败，接入视图方法和纯函数后再运行。
 - [ ] 分别运行 chat、shell、tools 和 nanobuild 的 `cargo rustc -p <crate> --lib --offline -- -D warnings`。
 
@@ -226,7 +226,7 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 
 **产出：**把 spec 第 7 节里还没有落到前面命令里的组合检查补上。
 
-- 没有 Todo、活着的 subagent、Running，且 Changes 为 Ready 的可靠空列表时，宽终端右栏为 0；loading/unavailable/not saved 仍参与一行内容分配。
+- 没有 Todo、活着的 subagent、Running，且 Changes 为 Ready 的可靠空列表时，宽终端右栏为 0；loading、not saved 和带文件记录的 unavailable 仍可独立显示；无记录 unavailable 只能依附其他可见内容。
 - 四块都偏高时，让步停在第一个放得下的形态。高度恢复后，被省掉的 Running、Changes 完整块和空行回来，Todo 偏好不被改写。
 - 打开子记录时，右栏仍是父会话的四份数据。子记录滚动不滚动父对话。
 - 父代理和两个子代理写同一规范路径只计一个文件。等价的相对路径和绝对路径不重复。
@@ -301,3 +301,28 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 - `cargo fmt --all -- --check` 与 `git diff --check`：通过。
 
 Cargo 命令串行执行，使用本计划约定的共享 target。完整库测试使用获准的沙箱外文件权限，以运行会在 `~/.nanobuild/sessions` 创建临时文件的既有会话测试。未修改其他 crate，未运行 workspace 测试或推送。独立收尾复核未发现新的 P1/P2/P3 问题；已核查权限布局、紧凑弹层、阅读锚点及普通重绘的交互路径。
+
+## 12. Changes 空状态与右栏留白修复（2026-10-14，基线 b16f6ed）
+
+用户已授权两项修复、文档同步、回归验证及本地提交。在当前 main 执行，不推送。前 1–11 节的验证记录保留，通用宽度和状态规则同步到当前 spec。
+
+**文件与接口：**`crates/nanobuild/src/tui/rail.rs` 调整 `plan_rail` 的无记录 Unavailable 候选及高度让步规则，`RAIL_CONTENT_COLS` 改为 27；`app/frame.rs` 增加统一内容矩形 `rail_content_rect(rail: Rect) -> Rect`，用于绘制、Todo 命中及内容宽度。`app/tests/rail.rs` 与 `rail.rs` 的测试覆盖显示及交互；同步既有依赖旧边距的断言。
+
+- [x] 新增 `rail_presentation_` 回归：无记录 Unavailable 不开栏，有 Todo/Running 时显示提示，清空内容后关闭且不伪造零统计；高度不足时提示先让位，不能留下提示独占。
+- [x] 新增同前缀回归：78/80/120 列、多种高度、完整/折叠 Todo 及 Changes 各状态，两侧空白、长中文/emoji/路径、数字保留、缩放恢复。滚轮在留白无效、在 Todo 内正常生效。
+- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline rail_presentation_`，确认预期失败后实现修复，再运行到通过。
+- [x] 串行运行 nanobuild 库完整测试和 `cargo rustc -p nanobuild --lib --offline -- -D warnings`，完成格式/diff 检查及独立复核，记录实际结果。
+- [x] 核对本轮五个文件的提交范围；代码、测试、spec 和 plan 随本轮修复一起本地提交。
+
+不改变账本内容、不新建详情功能，不修改右栏总宽、左栏开栏阈值或持久化语义。无记录 Unavailable 仅依附其他内容，空间不足时在删减实际内容前让位；已有记录的不可用状态、加载和保存失败提示保持原有语义。
+
+
+### 本轮验证记录
+
+- 新增 5 项 `rail_presentation_` 回归首次均失败，修复后全部通过；同时更新 27 列宽度、Todo 坐标及无记录 Unavailable 的旧断言。测试坐标辅助函数改用 Unicode 显示列，清空 Todo 的事件使用递增 generation，以真实输入约定验证交互。
+- `cargo test -p nanobuild --lib --offline rail_`：51 项通过。
+- `cargo test -p nanobuild --lib --offline -- --quiet`：1,638 项通过，0 失败。
+- `cargo rustc -p nanobuild --lib --offline -- -D warnings`：通过。
+- `cargo fmt --all -- --check`、`git diff --check`：通过。
+
+Cargo 使用共享 target 串行执行；完整库测试获准访问既有测试使用的会话目录。独立只读复核未发现新的 P1/P2/P3 问题。仅修改 nanobuild 的显示代码、相关测试及本 spec/plan。

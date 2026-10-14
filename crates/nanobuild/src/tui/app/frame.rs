@@ -526,17 +526,10 @@ impl TuiView {
                         Paragraph::new(separator),
                         Rect::new(rail_area.x, rail_area.y, 1, rail_area.height),
                     );
-                    if rail_area.width > 1 {
+                    let content = rail_content_rect(rail_area);
+                    if content.width > 0 {
                         if let Some(rail_lines) = rail_lines.as_ref() {
-                            f.render_widget(
-                                Paragraph::new(rail_lines.clone()),
-                                Rect::new(
-                                    rail_area.x + 1,
-                                    rail_area.y,
-                                    rail_area.width - 1,
-                                    rail_area.height,
-                                ),
-                            );
+                            f.render_widget(Paragraph::new(rail_lines.clone()), content);
                         }
                     }
                 }
@@ -976,8 +969,22 @@ fn piece_height(piece: &RailPiece<'_>, todo_rows: u16) -> usize {
     }
 }
 
+fn rail_content_rect(rail: Rect) -> Rect {
+    // One separator cell, then one gutter on each side of the content.
+    if rail.width <= 3 || rail.height == 0 {
+        return Rect::default();
+    }
+    Rect::new(
+        rail.x.saturating_add(2),
+        rail.y,
+        rail.width - 3,
+        rail.height,
+    )
+}
+
 fn rail_todo_rect(frame: &RailFrame, rail: Rect) -> Rect {
-    if frame.todo_rows == 0 || rail.width < 2 || rail.height == 0 {
+    let content = rail_content_rect(rail);
+    if frame.todo_rows == 0 || content.width == 0 || content.height == 0 {
         return Rect::default();
     }
     let pieces = rail_pieces(frame);
@@ -988,9 +995,9 @@ fn rail_todo_rect(frame: &RailFrame, rail: Rect) -> Rect {
         }
         if matches!(piece, RailPiece::Todo) {
             return Rect::new(
-                rail.x.saturating_add(1),
-                rail.y.saturating_add(y as u16),
-                rail.width.saturating_sub(1),
+                content.x,
+                content.y.saturating_add(y as u16),
+                content.width,
                 frame.todo_rows,
             );
         }
@@ -1006,7 +1013,7 @@ fn rail_content_lines(
     palette: TodoPalette,
     scroll: usize,
 ) -> Vec<Line<'static>> {
-    let width = usize::from(rail.width.saturating_sub(1));
+    let width = usize::from(rail_content_rect(rail).width);
     if width == 0 || rail.height == 0 || frame.closed {
         return Vec::new();
     }

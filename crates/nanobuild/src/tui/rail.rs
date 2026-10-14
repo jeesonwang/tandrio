@@ -11,7 +11,7 @@ use crate::extensions_ui::truncate_ellipsis;
 use crate::tui::render::tool_label;
 use crate::tui::todo_list::todo_list_rows;
 
-pub(crate) const RAIL_CONTENT_COLS: usize = 29;
+pub(crate) const RAIL_CONTENT_COLS: usize = 27;
 
 /// A display event applies only to the bound parent session and generation.
 /// The generation is not part of the durable ledger identity.
@@ -102,6 +102,8 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
     let running = running_lines(input.running);
     let changes_body = changes_body(input.changes);
     let mut changes_kind = initial_changes_kind(input.changes);
+    let changes_status_only = input.changes.availability == ChangesAvailability::Unavailable
+        && input.changes.files.is_empty();
     let card_rows = todo_list_rows(input.todos);
     let wants_todo = card_rows > 0;
     let mut todo_card = wants_todo && !input.todo_hidden;
@@ -110,6 +112,14 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
     let budget = usize::from(input.height);
 
     loop {
+        // Missing history may annotate a live rail, but must not open one.
+        if changes_status_only
+            && !wants_todo
+            && subagents.is_none()
+            && (drop_running || running.is_none())
+        {
+            return closed_frame(false);
+        }
         let frame = assemble(
             &subagents,
             &running,
@@ -130,6 +140,10 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
         }
         if blanks {
             blanks = false;
+            continue;
+        }
+        if changes_status_only && changes_kind != ChangesKind::Absent {
+            changes_kind = ChangesKind::Absent;
             continue;
         }
         if running.is_some() && !drop_running {
@@ -926,7 +940,7 @@ mod tests {
             vec![
                 "Changes 3 files".to_string(),
                 "+33 -6".to_string(),
-                "M alpha/bet…/zeta/a.rs +12 -3".to_string(),
+                "M alpha/be…zeta/a.rs +12 -3".to_string(),
                 "A src/session.rs +10 -1".to_string(),
                 "A tests/session.rs +11 -2".to_string(),
             ]

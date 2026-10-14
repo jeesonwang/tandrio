@@ -33,8 +33,10 @@ fn show_todos(v: &mut TuiView, items: Vec<TodoItem>) {
 
 fn column_of(v: &TuiView, y: u16, needle: &str) -> u16 {
     let row = buffer_row(v, y);
-    row.find(needle)
-        .unwrap_or_else(|| panic!("missing {needle:?} in {row:?}")) as u16
+    let byte = row
+        .find(needle)
+        .unwrap_or_else(|| panic!("missing {needle:?} in {row:?}"));
+    unicode_width::UnicodeWidthStr::width(&row[..byte]) as u16
 }
 
 fn mouse_scroll(column: u16, row: u16, down: bool) -> Event {
@@ -88,7 +90,7 @@ fn rail_layout_puts_the_todo_card_in_the_column() {
         "card hit rect {:?}",
         v.geometry.todo_list_area
     );
-    assert_eq!(v.geometry.todo_list_area.x, rail_x + 1);
+    assert_eq!(v.geometry.todo_list_area.x, rail_x + 2);
     assert!(v.geometry.todo_list_area.right() <= v.geometry.footer_area.right());
     let y = find_row(&v, "ship the rail").expect("card text");
     assert!(column_of(&v, y, "ship the rail") > rail_x);
@@ -250,7 +252,7 @@ fn rail_ctrl_t_collapses_inside_the_column() {
     );
     v.draw().unwrap();
     let rail_x = v.geometry.rail_area.x;
-    assert_eq!(v.geometry.todo_list_area.x, rail_x + 1);
+    assert_eq!(v.geometry.todo_list_area.x, rail_x + 2);
     assert!(v.geometry.todo_list_area.height >= 3);
     let y = find_row(&v, "task 0").expect("card row");
     let x = column_of(&v, y, "task 0");
@@ -266,7 +268,7 @@ fn rail_ctrl_t_collapses_inside_the_column() {
     assert_eq!(v.todo_scroll, scrolled);
     assert!(v.todo_scroll_manual);
     assert_eq!(v.geometry.todo_list_area.height, 1);
-    assert_eq!(v.geometry.todo_list_area.x, v.geometry.rail_area.x + 1);
+    assert_eq!(v.geometry.todo_list_area.x, v.geometry.rail_area.x + 2);
     assert!(buffer_has(&v, "0/7 done"), "{}", v.test_backend());
     assert!(!buffer_has(&v, "task 0"), "{}", v.test_backend());
     let summary_y = find_row(&v, "0/7 done").expect("summary");
@@ -285,7 +287,7 @@ fn rail_ctrl_t_collapses_inside_the_column() {
         "{}",
         v.test_backend()
     );
-    assert_eq!(v.geometry.todo_list_area.x, v.geometry.rail_area.x + 1);
+    assert_eq!(v.geometry.todo_list_area.x, v.geometry.rail_area.x + 2);
 
     let mut short = TuiView::headless_for_test(80, 6);
     show_todos(
@@ -680,11 +682,10 @@ fn rail_changes_loading_and_save_failure_are_explicit() {
         Vec::new(),
     ));
     v.draw().unwrap();
-    assert!(
-        buffer_has(&v, "Changes unavailable"),
-        "{}",
-        v.test_backend()
-    );
+    assert!(!buffer_has(&v, "Changes unavailable"));
+    assert_eq!(v.geometry.rail_area.width, 0);
+    assert_eq!(v.changes.availability, ChangesAvailability::Unavailable);
+    assert_eq!(v.changes.totals(), None);
     v.set_changes(&bound_changes(
         "missing",
         ChangesAvailability::Ready,
@@ -1724,7 +1725,7 @@ fn painted_rail_rows(v: &TuiView) -> Vec<String> {
     if rail.width < 2 || rail.height == 0 {
         return Vec::new();
     }
-    let start = usize::from(rail.x.saturating_add(1));
+    let start = usize::from(rail.x.saturating_add(2));
     let mut rows = Vec::new();
     for y in rail.y..rail.bottom() {
         let row = buffer_row(v, y);
@@ -2090,4 +2091,191 @@ fn rail_child_view_keeps_the_parent_column() {
     assert_eq!(view.changes, parent_changes);
     assert_eq!(view.running, parent_running);
     assert_eq!(view.changes.parent_session_id, "parent-session");
+}
+
+#[test]
+fn rail_presentation_empty_unavailable_does_not_hold_the_column_open() {
+    for width in [78, 80, 120] {
+        let mut v = TuiView::headless_for_test(width, 24);
+        v.bind_changes("missing");
+        v.set_changes(&bound_changes(
+            "missing",
+            ChangesAvailability::Unavailable,
+            false,
+            0,
+            Vec::new(),
+        ));
+        v.draw().unwrap();
+        assert_eq!(v.geometry.rail_area.width, 0, "{}", v.test_backend());
+        assert_eq!(v.geometry.input_area.width, v.geometry.footer_area.width);
+        assert_eq!(
+            v.geometry.transcript_area.width,
+            v.geometry.footer_area.width
+        );
+        assert!(!buffer_has(&v, "Changes"));
+        assert_eq!(v.changes.availability, ChangesAvailability::Unavailable);
+        assert_eq!(v.changes.totals(), None);
+
+        show_todos(&mut v, vec![todo("work")]);
+        v.draw().unwrap();
+        assert_eq!(v.geometry.rail_area.width, 30);
+        assert!(buffer_has(&v, "Changes unavailable"));
+        set_todos(&mut v, 2, Vec::new());
+        v.draw().unwrap();
+        assert_eq!(v.geometry.rail_area.width, 0);
+        assert!(!buffer_has(&v, "Changes"));
+        assert_eq!(v.changes.availability, ChangesAvailability::Unavailable);
+
+        v.set_running_tasks(&[tools::RunningTaskSnapshot {
+            id: "bg".into(),
+            command: "sleep 9".into(),
+        }]);
+        v.draw().unwrap();
+        assert!(buffer_has(&v, "Run sleep 9"));
+        assert!(buffer_has(&v, "Changes unavailable"));
+        v.set_running_tasks(&[]);
+        v.draw().unwrap();
+        assert_eq!(v.geometry.rail_area.width, 0);
+        assert!(!buffer_has(&v, "Changes"));
+    }
+}
+
+#[test]
+fn rail_presentation_empty_unavailable_yields_before_live_content() {
+    let changes = changes_snapshot(ChangesAvailability::Unavailable, false, Vec::new());
+    let running = [tools::RunningTaskSnapshot {
+        id: "bg".into(),
+        command: "sleep 9".into(),
+    }];
+    let roomy = rail_plan(4, false, &[], &[], &changes, &running);
+    assert_eq!(rail_plan_changes(&roomy), vec!["Changes unavailable"]);
+    let tight = rail_plan(2, false, &[], &[], &changes, &running);
+    assert!(rail_plan_changes(&tight).is_empty(), "{tight:?}");
+    assert_eq!(
+        tight.blocks,
+        vec![crate::tui::rail::RailBlock::Running(vec![
+            "Running 1".into(),
+            "Run sleep 9".into()
+        ])]
+    );
+    assert!(!tight.closed);
+    assert!(rail_plan(1, false, &[], &[], &changes, &running).closed);
+}
+
+fn assert_rail_presentation_gutters(v: &TuiView) {
+    let rail = v.geometry.rail_area;
+    assert_eq!(rail.width, 30, "{}", v.test_backend());
+    for y in rail.y..rail.bottom() {
+        assert_eq!(v.test_backend().buffer()[(rail.x, y)].symbol(), "│");
+        for x in [rail.x + 1, rail.right() - 1] {
+            assert_eq!(
+                v.test_backend().buffer()[(x, y)].symbol(),
+                " ",
+                "gutter {x},{y}\n{}",
+                v.test_backend()
+            );
+        }
+    }
+}
+
+#[test]
+fn rail_presentation_all_blocks_keep_gutters_after_resize() {
+    for width in [78, 80, 120] {
+        for hidden in [false, true] {
+            let mut v = TuiView::headless_for_test(width, 40);
+            show_todos(&mut v, vec![todo(&"中文👩‍💻very-long-task-".repeat(8))]);
+            v.todo_hidden = hidden;
+            v.subagents = vec![running_agent(&"中文👩‍💻very-long-agent-".repeat(8))];
+            v.changes = changes_snapshot(
+                ChangesAvailability::Ready,
+                true,
+                vec![FileChangeSnapshot {
+                    path: "src/中文👩‍💻/very-long-directory/file.rs".into(),
+                    status: FileChangeStatus::Modified,
+                    additions: Some(1234),
+                    deletions: Some(56),
+                }],
+            );
+            v.set_running_tasks(&[tools::RunningTaskSnapshot {
+                id: "bg".into(),
+                command: "中文👩‍💻long-command-".repeat(8),
+            }]);
+            for height in [40, 24, 16, 40] {
+                v.test_backend_mut().resize(width, height);
+                v.handle_crossterm(Event::Resize(width, height));
+                v.draw().unwrap();
+                assert_rail_presentation_gutters(&v);
+                assert_eq!(v.geometry.todo_list_area.x, v.geometry.rail_area.x + 2);
+                assert_eq!(v.geometry.todo_list_area.width, 27);
+                if height == 40 {
+                    for text in ["Subagents 1", "Changes 1 file", "Running 1"] {
+                        let y = find_row(&v, text).unwrap();
+                        assert_eq!(column_of(&v, y, text), v.geometry.rail_area.x + 2);
+                    }
+                    let rail = v.geometry.rail_area;
+                    let file_row = (rail.y..rail.bottom())
+                        .find(|&y| v.test_backend().buffer()[(rail.x + 2, y)].symbol() == "M")
+                        .unwrap();
+                    let text = buffer_row_in(&v, Rect::new(rail.x + 2, file_row, 27, 1), file_row);
+                    assert!(text.contains('…'), "{text}");
+                    assert!(text.trim_end().ends_with("+1,234 -56"), "{text}");
+                }
+            }
+            v.test_backend_mut().resize(77, 24);
+            v.handle_crossterm(Event::Resize(77, 24));
+            v.draw().unwrap();
+            assert_eq!(v.geometry.rail_area.width, 0);
+            v.test_backend_mut().resize(width, 40);
+            v.handle_crossterm(Event::Resize(width, 40));
+            v.draw().unwrap();
+            assert_rail_presentation_gutters(&v);
+        }
+    }
+}
+
+#[test]
+fn rail_presentation_status_lines_share_the_content_inset() {
+    for (availability, durable, text) in [
+        (ChangesAvailability::Loading, false, "Changes loading"),
+        (
+            ChangesAvailability::Unavailable,
+            false,
+            "Changes unavailable",
+        ),
+        (ChangesAvailability::Ready, false, "Changes not saved"),
+    ] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        show_todos(&mut v, vec![todo("work")]);
+        v.changes = changes_snapshot(availability, durable, Vec::new());
+        v.draw().unwrap();
+        let y = find_row(&v, text).unwrap();
+        assert_eq!(column_of(&v, y, text), v.geometry.rail_area.x + 2);
+        assert_rail_presentation_gutters(&v);
+    }
+}
+
+#[test]
+fn rail_presentation_gutters_do_not_scroll_todos_or_transcript() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 30);
+    show_todos(
+        &mut v,
+        (0..10).map(|i| todo(&format!("item {i}"))).collect(),
+    );
+    v.draw().unwrap();
+    let rail = v.geometry.rail_area;
+    let y = v.geometry.todo_list_area.y + 1;
+    let old = (v.todo_scroll, v.scroll, v.follow);
+    for x in [rail.x + 1, rail.right() - 1] {
+        v.handle_crossterm(mouse_scroll(x, y, true));
+        assert_eq!((v.todo_scroll, v.scroll, v.follow), old, "gutter at x={x}");
+        v.handle_crossterm(mouse_down(x, y));
+        v.handle_crossterm(mouse_up(x, y));
+        assert!(v.text_selection.is_none());
+    }
+    v.handle_crossterm(mouse_scroll(rail.x + 2, y, true));
+    assert!(v.todo_scroll > old.0);
+    assert_eq!((v.scroll, v.follow), (old.1, old.2));
+    v.draw().unwrap();
+    assert_rail_presentation_gutters(&v);
 }
