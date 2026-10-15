@@ -3040,6 +3040,25 @@ mod tests {
         )
     }
 
+    /// Shutdown replies before the actor drops its history-writer clone.
+    async fn wait_history_writer_released(path: &Path) {
+        let started = std::time::Instant::now();
+        loop {
+            match chat::SessionWriteLease::acquire(path) {
+                Ok(lease) => {
+                    drop(lease);
+                    return;
+                }
+                Err(chat::ChatError::WriterActive)
+                    if started.elapsed() < Duration::from_secs(5) =>
+                {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("history writer did not release {path:?}: {error}"),
+            }
+        }
+    }
+
     async fn open_resume(cwd: &Path, scripts: Vec<ScriptedResponse>) -> SessionHandle {
         let (sampler, _) = scripted_handle(scripts);
         let scope = ProviderScope::new(ApiBackend::ChatCompletions, "test", "test");
@@ -3428,6 +3447,16 @@ mod tests {
         child_b.shutdown().await.unwrap();
         child.shutdown().await.unwrap();
         parent.shutdown().await.unwrap();
+        let parent_path = parent.session_path();
+        let child_path = child.session_path();
+        let child_b_path = child_b.session_path();
+        drop(ledger);
+        drop(child_b);
+        drop(child);
+        drop(parent);
+        wait_history_writer_released(&child_b_path).await;
+        wait_history_writer_released(&child_path).await;
+        wait_history_writer_released(&parent_path).await;
         let resumed = open_resume(&cwd, Vec::new()).await;
         let loaded = ready_changes(&resumed).await;
         assert_eq!(loaded.files.len(), 1, "{loaded:?}");

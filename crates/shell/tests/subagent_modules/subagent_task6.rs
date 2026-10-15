@@ -596,7 +596,21 @@ async fn subagent_resume_loads_records() {
         .expect("live prompt")
         .expect("live actor");
     live.shutdown_subagents().await.expect("unload child");
+    let unloaded_child = live
+        .subagent_control()
+        .expect("live control")
+        .snapshots()
+        .await
+        .expect("unloaded snaps")
+        .into_iter()
+        .find(|snap| snap.agent_id == created.agent_id)
+        .and_then(|snap| snap.session_path);
     live.shutdown().await.expect("close live");
+    drop(live);
+    if let Some(path) = unloaded_child.as_deref() {
+        super::wait_history_writer_released(Path::new(path)).await;
+    }
+    super::wait_history_writer_released(&live_parent).await;
 
     let resumed_configs = Arc::new(Mutex::new(Vec::<ChildSessionConfig>::new()));
     let resumed_started = Arc::new(Notify::new());
@@ -990,7 +1004,20 @@ async fn subagent_prompt_matches_runtime_tools() {
         .expect("parent actor");
     let resumed_path = parent.session_path();
     parent.shutdown_subagents().await.expect("children");
+    let child_path = parent
+        .subagent_control()
+        .expect("control")
+        .snapshots()
+        .await
+        .expect("child path")
+        .into_iter()
+        .find_map(|snap| snap.session_path);
     parent.shutdown().await.expect("parent");
+    drop(parent);
+    if let Some(path) = child_path.as_deref() {
+        super::wait_history_writer_released(Path::new(path)).await;
+    }
+    super::wait_history_writer_released(&resumed_path).await;
     let resumed = capture_existing_prompt(&cwd, &resumed_path, &origin, &revision).await;
     let resumed_system = system_text(&resumed);
     assert!(

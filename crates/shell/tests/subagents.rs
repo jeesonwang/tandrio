@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -67,6 +67,24 @@ async fn subagent_session_boundaries() {
     child_boot_preserves_parent_permission().await;
     child_slots_and_extensions_are_isolated().await;
     child_reload_config_preserves_source().await;
+}
+
+/// Shutdown replies before the actor drops its history-writer clone.
+/// The probe lock is released before the caller opens that file again.
+async fn wait_history_writer_released(path: &Path) {
+    let started = std::time::Instant::now();
+    loop {
+        match chat::SessionWriteLease::acquire(path) {
+            Ok(lease) => {
+                drop(lease);
+                return;
+            }
+            Err(chat::ChatError::WriterActive) if started.elapsed() < Duration::from_secs(5) => {
+                tokio::task::yield_now().await;
+            }
+            Err(error) => panic!("history writer did not release {path:?}: {error}"),
+        }
+    }
 }
 
 fn assert_session_flags() {
@@ -1192,6 +1210,8 @@ async fn child_slots_and_extensions_are_isolated() {
     let before = std::fs::read_to_string(&path).unwrap();
     assert!(before.contains("keep-this-transcript"));
     created.shutdown().await.unwrap();
+    drop(created);
+    wait_history_writer_released(&path).await;
     let reloaded = factory.reload(saved.clone(), path.clone()).await.unwrap();
     assert_eq!(reloaded.session_id(), id);
     assert_eq!(reloaded.session_path(), path);
