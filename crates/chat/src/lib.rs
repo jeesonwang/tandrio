@@ -1,9 +1,11 @@
 mod actor;
+mod catalog;
 mod changes;
 mod commands;
 mod compact;
 mod handle;
 mod images;
+mod lease;
 mod persist;
 pub mod rewind;
 mod rewind_txn;
@@ -11,6 +13,10 @@ mod session_id;
 mod session_preview;
 pub mod usage;
 
+pub use catalog::{
+    session_manifest_path, write_session_manifest, CatalogPage, CatalogSnapshot, SessionCatalog,
+    SessionDescriptor, CATALOG_PAGE_SIZE,
+};
 pub use changes::{
     changes_lock_path, changes_path_for, read_changes_bytes, with_changes_lock,
     write_changes_bytes_atomic,
@@ -24,6 +30,10 @@ pub use compact::{
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
 pub use images::{image_dir_for, SessionImageStore};
+pub use lease::{
+    arm_writer_pause_for_test, session_write_lock_path, SessionWriteLease, WriterPause,
+    WriterPauseGate,
+};
 pub use persist::fault as persist_fault;
 pub use persist::{
     append_route_item, ensure_private_session_dir, remove_session_artifacts, rewind_history_path,
@@ -31,8 +41,8 @@ pub use persist::{
 };
 pub use protocol::UsageCompleteness;
 pub use session_id::{
-    create_session_file, cwd_hash, format_time_ago, latest_session_path, list_session_paths,
-    sessions_dir,
+    create_session, create_session_file, cwd_hash, format_time_ago, latest_session_path,
+    list_session_paths, sessions_dir, SessionStorageLayout,
 };
 pub use session_preview::{
     conversation_has_user_turn, conversation_is_unused, first_user_preview, session_file_id,
@@ -96,6 +106,8 @@ pub enum ChatError {
     AtomicBatchUnsupported,
     #[error("concurrent mutation")]
     ConcurrentMutation,
+    #[error("session history writer is already active")]
+    WriterActive,
     #[error("compact size exceeded")]
     SizeExceeded,
 }

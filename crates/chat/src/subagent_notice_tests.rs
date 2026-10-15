@@ -117,9 +117,9 @@ async fn subagent_notice_preserves_tool_pairing() {
         "{:?}",
         built.request.items
     );
-    let reloaded = ChatStateHandle::load(chat.path(), "sys".into())
-        .await
-        .unwrap();
+    let path = chat.path();
+    drop(chat);
+    let reloaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let reloaded_items = reloaded.items().await.unwrap();
     assert!(
         !format!("{reloaded_items:?}").contains("interrupted"),
@@ -144,9 +144,9 @@ async fn subagent_notice_preserves_tool_pairing() {
         .await
         .unwrap();
     broken.push_user_message("real-user".into()).await.unwrap();
-    let repaired = ChatStateHandle::load(broken.path(), "sys".into())
-        .await
-        .unwrap();
+    let path = broken.path();
+    drop(broken);
+    let repaired = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let items = repaired.items().await.unwrap();
     assert!(items.iter().any(|item| matches!(item, ConversationItem::ToolResult(r) if r.content == "interrupted" && r.tool_call_id == "only")));
     let user_at = items
@@ -190,9 +190,9 @@ async fn subagent_notice_preserves_inflight_usage() {
         ledger.usage_anchor_item_count,
         chat.items().await.unwrap().len() as u64
     );
-    let reloaded = ChatStateHandle::load(chat.path(), "sys".into())
-        .await
-        .unwrap();
+    let path = chat.path();
+    drop(chat);
+    let reloaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let restored = reloaded.usage_snapshot().await.unwrap();
     assert_eq!(restored.authoritative_total, Some(1000));
     assert_eq!(restored.authoritative_notice_seq, anchor.notice_seq);
@@ -305,9 +305,9 @@ async fn incomplete_usage_drops_stale_authoritative_total() {
     let full = crate::estimate_items_tokens(&chat.items().await.unwrap());
     assert_ne!(full, 1000);
     assert_eq!(ledger.effective_input_tokens(full), full);
-    let reloaded = ChatStateHandle::load(chat.path(), "sys".into())
-        .await
-        .unwrap();
+    let path = chat.path();
+    drop(chat);
+    let reloaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let restored = reloaded.usage_snapshot().await.unwrap();
     assert_eq!(restored.authoritative_total, None);
     let restored_full = crate::estimate_items_tokens(&reloaded.items().await.unwrap());
@@ -451,9 +451,9 @@ async fn subagent_notice_commit_sample_is_atomic() {
         chat.usage_snapshot().await.unwrap().authoritative_total,
         Some(90)
     );
-    let reloaded = ChatStateHandle::load(chat.path(), "sys".into())
-        .await
-        .unwrap();
+    let path = chat.path();
+    drop(chat);
+    let reloaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     assert_eq!(reloaded.items().await.unwrap().len(), stored.len());
     assert_eq!(
         reloaded.usage_snapshot().await.unwrap().authoritative_total,

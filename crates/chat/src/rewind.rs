@@ -1175,6 +1175,7 @@ mod tests {
         assert_eq!(std::fs::read(&b).unwrap(), b_before);
         assert_eq!(std::fs::read(&session).unwrap(), jsonl_before);
         assert_eq!(std::fs::read(&meta_path).ok(), meta_before);
+        drop(chat);
 
         crate::rewind_txn::txn_fault::fail_conversation_rename();
         let chat = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
@@ -1439,7 +1440,7 @@ mod tests {
             "a retryable rollback must retain the points backup"
         );
 
-        std::mem::forget(guard);
+        guard.release_without_abort();
         drop(chat);
         drop(txn);
         let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
@@ -1883,7 +1884,7 @@ mod tests {
         .await
         .unwrap();
         txn.set_phase(RewindPhase::Applying).await.unwrap();
-        std::mem::forget(guard);
+        guard.release_without_abort();
         txn.journal.file_backups[0].phase = FileOpPhase::Applying;
         txn.persist_journal().unwrap();
         apply_one_file_for_test(&txn.journal.write_root, &mut txn.journal.file_backups[0]).await;
@@ -1927,7 +1928,7 @@ mod tests {
         let op = &txn.journal.file_backups[index];
         let root = &op.write_root;
         tools::rename_nofollow(root, op.backup_path.as_ref().unwrap(), &op.path).unwrap();
-        std::mem::forget(guard);
+        guard.release_without_abort();
         drop(chat);
         drop(txn);
 

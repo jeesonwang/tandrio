@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use protocol::{
     ConversationItem, RouteItem, SubagentNoticeDraft, SubagentNoticeItem, SubagentNoticeReceipt,
@@ -10,6 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::commands::{ChatCommand, ChatRequest, RewindPrepareInfo};
 use crate::compact::merge_rewind_history;
+use crate::lease::SessionWriteLease;
 use crate::persist;
 use crate::usage::{
     attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
@@ -17,6 +19,121 @@ use crate::usage::{
     SessionMeta, TokenLedger,
 };
 use crate::{ChatError, ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
+
+/// Joins the history writer, then drops the last lease clone.
+///
+/// The writer thread drops the transcript file before its lease clone. This
+/// guard drops the remaining clone only after `join`, so the advisory lock
+/// outlives the writer.
+pub(crate) struct WriterSupervisor {
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    lease: Mutex<Option<Arc<SessionWriteLease>>>,
+}
+
+impl Drop for WriterSupervisor {
+    fn drop(&mut self) {
+        if let Some(handle) = self
+            .join
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+        self.lease
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
+}
+
+/// Move a file-backed writer onto its own thread. The lease is acquired by the
+/// caller and is not acquired again here.
+pub(crate) async fn spawn_supervised(
+    lease: SessionWriteLease,
+    persistence: ChatPersistence,
+    items: Vec<ConversationItem>,
+    ledger: TokenLedger,
+    next_prompt_index: u64,
+    history_epoch: u64,
+    notices: NoticeBook,
+    cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
+) -> ChatResult<Arc<WriterSupervisor>> {
+    let ChatPersistence::File {
+        path,
+        mut writer,
+        format,
+    } = persistence
+    else {
+        return Err(ChatError::PersistenceFailed(
+            "supervised history writer requires a file".into(),
+        ));
+    };
+    {
+        use tokio::io::AsyncWriteExt;
+        writer.flush().await?;
+        writer.sync_data().await?;
+    }
+    drop(writer);
+    let lease = Arc::new(lease);
+    let thread_lease = Arc::clone(&lease);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let join = std::thread::Builder::new()
+        .name("chat-history-writer".into())
+        .spawn(move || {
+            runtime.block_on(async move {
+                let opened = persist::open_private_append(&path).await;
+                let persistence = match opened {
+                    Ok(writer) => ChatPersistence::File {
+                        path,
+                        writer,
+                        format,
+                    },
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(ChatError::from(error)));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
+                drop(ready_tx);
+                run(
+                    Some(thread_lease),
+                    persistence,
+                    items,
+                    ledger,
+                    next_prompt_index,
+                    history_epoch,
+                    notices,
+                    cmd_rx,
+                )
+                .await;
+            });
+        })
+        .map_err(ChatError::from)?;
+    let ready = tokio::task::spawn_blocking(move || ready_rx.recv())
+        .await
+        .map_err(|error| ChatError::PersistenceFailed(error.to_string()))?;
+    match ready {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            let _ = join.join();
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = join.join();
+            return Err(ChatError::PersistenceFailed(
+                "history writer stopped before it was ready".into(),
+            ));
+        }
+    }
+    Ok(Arc::new(WriterSupervisor {
+        join: Mutex::new(Some(join)),
+        lease: Mutex::new(Some(lease)),
+    }))
+}
 
 pub(crate) enum ChatPersistence {
     File {
@@ -114,6 +231,8 @@ impl ChatPersistence {
 }
 
 pub(crate) async fn run(
+    // Dropped after `persistence`, so the transcript fd closes before this lease clone.
+    _writer_lease: Option<Arc<SessionWriteLease>>,
     mut persistence: ChatPersistence,
     mut items: Vec<ConversationItem>,
     mut ledger: TokenLedger,
@@ -997,6 +1116,7 @@ async fn prepare_rewind(
             "cannot rewind an injected append-only writer".into(),
         ));
     };
+    crate::lease::pause_if_armed(&path, crate::lease::WriterPause::Rewind).await;
     persistence.flush_sync().await?;
     let conversation_tmp = sidecar_suffix(&path, &format!(".rewind-{txn_id}.tmp"));
     persist::write_jsonl_file(&conversation_tmp, &new_items).await?;

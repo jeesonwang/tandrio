@@ -864,6 +864,8 @@ pub async fn recover_incomplete_rewind(
     let mut txn = RewindTransaction { journal };
     match txn.journal.phase {
         RewindPhase::Prepared => {
+            crate::lease::pause_if_armed(session_path, crate::lease::WriterPause::RecoveryRepair)
+                .await;
             txn.abort_prepared()
                 .await
                 .map_err(|error| crate::ChatError::RewindRecovery(error.to_string()))?;

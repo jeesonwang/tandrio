@@ -2,10 +2,42 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use protocol::WorkspaceIdentity;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::persist;
+use crate::{ChatError, ChatResult};
+
+/// Trusted storage root. Native callers pass the home directory; an assembler
+/// may pass another root without changing process `HOME`.
+#[derive(Clone, Debug)]
+pub struct SessionStorageLayout {
+    pub root: PathBuf,
+}
+
+impl SessionStorageLayout {
+    /// Same directory `sessions_dir` would use when `self.root` is the home.
+    pub fn session_dir(&self, workspace: &WorkspaceIdentity) -> ChatResult<PathBuf> {
+        let cwd = workspace
+            .roots()
+            .first()
+            .ok_or_else(|| ChatError::PersistenceFailed("workspace has no directory".into()))?;
+        let hash = cwd_hash(cwd)?;
+        Ok(self.root.join(".nanobuild").join("sessions").join(hash))
+    }
+}
+
+pub fn create_session(
+    layout: &SessionStorageLayout,
+    workspace: &WorkspaceIdentity,
+) -> ChatResult<(String, PathBuf)> {
+    let dir = layout.session_dir(workspace)?;
+    persist::ensure_private_session_dir(&dir)?;
+    let (id, path) = create_session_file(&dir)?;
+    crate::catalog::write_session_manifest(&path, workspace, false)?;
+    Ok((id, path))
+}
 
 pub fn cwd_hash(cwd: &Path) -> io::Result<String> {
     let canonical = cwd.canonicalize()?;

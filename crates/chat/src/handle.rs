@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::commands::ChatCommand;
 use crate::images::SessionImageStore;
+use crate::lease::SessionWriteLease;
 use crate::persist;
 use crate::usage::{self, NoticeBook, TokenLedger};
 use crate::{actor, ChatError, ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
@@ -18,6 +19,9 @@ pub use crate::commands::ChatRequest;
 
 pub struct ChatRewindGuard {
     cmd_tx: mpsc::UnboundedSender<ChatCommand>,
+    /// Keeps the history lease until rewind abort/commit finishes.
+    #[allow(dead_code)]
+    supervisor: Option<Arc<actor::WriterSupervisor>>,
     txn_id: String,
     conversation_tmp: PathBuf,
     meta_tmp: PathBuf,
@@ -62,6 +66,12 @@ impl ChatRewindGuard {
         self.send_abort().await
     }
 
+    /// Drop the guard without aborting the journal. The chat handle still owns the writer.
+    #[cfg(test)]
+    pub(crate) fn release_without_abort(mut self) {
+        self.finished = true;
+    }
+
     async fn send_abort(&self) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -92,6 +102,8 @@ pub struct ChatStateHandle {
     path: PathBuf,
     persistent_path: Option<PathBuf>,
     image_slot: Arc<Mutex<Option<Arc<SessionImageStore>>>>,
+    /// Last drop joins the writer thread, then releases the history lease.
+    supervisor: Option<Arc<actor::WriterSupervisor>>,
 }
 
 impl ChatStateHandle {
@@ -104,14 +116,16 @@ impl ChatStateHandle {
         initial_system: String,
         environment: Option<String>,
     ) -> ChatResult<Self> {
+        let lease = SessionWriteLease::acquire(&path)?;
         let mut file = persist::open_private_create(&path).await?;
         persist::write_header(&mut file, persist::ROUTE_FREE_SCHEMA_VERSION).await?;
         let system = ConversationItem::system(initial_system);
         persist::write_item(&mut file, &system).await?;
         let mut items = vec![system];
         if let Some(environment) = environment {
-            protocol::apply_environment_context(&mut items, environment);
+            protocol::apply_environment_context(&mut items, environment.clone());
             persist::write_item(&mut file, &items[1]).await?;
+            crate::catalog::backfill_manifest_on_open(&path, Some(&environment), &items)?;
         }
         let persistence = actor::ChatPersistence::File {
             path: path.clone(),
@@ -120,7 +134,7 @@ impl ChatStateHandle {
                 persist::ROUTE_FREE_SCHEMA_VERSION,
             ),
         };
-        Ok(Self::start(
+        Self::start(
             path.clone(),
             Some(path),
             persistence,
@@ -129,7 +143,9 @@ impl ChatStateHandle {
             1,
             0,
             NoticeBook::default(),
-        ))
+            Some(lease),
+        )
+        .await
     }
 
     pub async fn load(path: PathBuf, current_system: String) -> ChatResult<Self> {
@@ -141,6 +157,7 @@ impl ChatStateHandle {
         current_system: String,
         environment: Option<String>,
     ) -> ChatResult<Self> {
+        let lease = SessionWriteLease::acquire(&path)?;
         crate::rewind::recover_incomplete_rewind(&path).await?;
         let (version, mut items) = persist::read_jsonl(&path)?;
         let system_changed = persist::apply_current_system(&mut items, current_system);
@@ -166,12 +183,13 @@ impl ChatStateHandle {
         let next_prompt_index =
             reconcile_prompt_index(&path, &items, &ledger, meta_next, history_epoch, &notices)
                 .await?;
+        crate::catalog::backfill_manifest_on_open(&path, None, &items)?;
         let persistence = actor::ChatPersistence::File {
             path: path.clone(),
             writer: file,
             format,
         };
-        Ok(Self::start(
+        Self::start(
             path.clone(),
             Some(path),
             persistence,
@@ -180,7 +198,9 @@ impl ChatStateHandle {
             next_prompt_index,
             history_epoch,
             notices,
-        ))
+            Some(lease),
+        )
+        .await
     }
 
     /// Inject a custom writer (tests: fail-after-N / in-memory). Production uses [`Self::spawn`].
@@ -194,7 +214,7 @@ impl ChatStateHandle {
     {
         let system = ConversationItem::system(initial_system);
         persist::write_item(&mut writer, &system).await?;
-        Ok(Self::start(
+        Self::start(
             path,
             None,
             actor::ChatPersistence::Injected(Box::new(writer)),
@@ -203,11 +223,13 @@ impl ChatStateHandle {
             1,
             0,
             NoticeBook::default(),
-        ))
+            None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start(
+    async fn start(
         path: PathBuf,
         persistent_path: Option<PathBuf>,
         persistence: actor::ChatPersistence,
@@ -216,23 +238,44 @@ impl ChatStateHandle {
         next_prompt_index: u64,
         history_epoch: u64,
         notices: NoticeBook,
-    ) -> Self {
+        lease: Option<SessionWriteLease>,
+    ) -> ChatResult<Self> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        tokio::spawn(actor::run(
-            persistence,
-            items,
-            ledger,
-            next_prompt_index,
-            history_epoch,
-            notices,
-            cmd_rx,
-        ));
-        Self {
+        let supervisor = match lease {
+            Some(lease) => Some(
+                actor::spawn_supervised(
+                    lease,
+                    persistence,
+                    items,
+                    ledger,
+                    next_prompt_index,
+                    history_epoch,
+                    notices,
+                    cmd_rx,
+                )
+                .await?,
+            ),
+            None => {
+                tokio::spawn(actor::run(
+                    None,
+                    persistence,
+                    items,
+                    ledger,
+                    next_prompt_index,
+                    history_epoch,
+                    notices,
+                    cmd_rx,
+                ));
+                None
+            }
+        };
+        Ok(Self {
             cmd_tx,
             path,
             persistent_path,
             image_slot: Arc::new(Mutex::new(None)),
-        }
+            supervisor,
+        })
     }
 
     pub async fn push_user_message(&self, text: String) -> ChatResult<()> {
@@ -512,6 +555,7 @@ impl ChatStateHandle {
         let info = rx.await.map_err(|_| ChatError::ActorClosed)??;
         Ok(ChatRewindGuard {
             cmd_tx: self.cmd_tx.clone(),
+            supervisor: self.supervisor.clone(),
             txn_id,
             conversation_tmp: info.conversation_tmp,
             meta_tmp: info.meta_tmp,
@@ -1163,6 +1207,7 @@ mod tests {
         let mut future = SessionMeta::new(0, 1, usage);
         future.schema_version = persist::META_SCHEMA_VERSION + 1;
         usage::write_meta_atomic(&meta_path, &future).unwrap();
+        drop(loaded);
         let loaded = ChatStateHandle::load(path.clone(), "sys".into())
             .await
             .unwrap();
@@ -1172,6 +1217,7 @@ mod tests {
         );
 
         std::fs::remove_file(&meta_path).unwrap();
+        drop(loaded);
         let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
         let ledger = loaded.usage_snapshot().await.unwrap();
         assert_eq!(ledger.authoritative_total, None);

@@ -1,0 +1,143 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use crate::ChatError;
+use crate::ChatResult;
+
+/// Advisory lock for one history file.
+///
+/// The anchor is a sibling of the JSONL, not the JSONL inode. Rewrites rename
+/// the transcript; they must not replace this file, or a second open could lock
+/// a new inode while the writer still holds the old one.
+pub struct SessionWriteLease {
+    file: std::fs::File,
+}
+
+impl SessionWriteLease {
+    /// Lock `path`'s stable anchor. An existing lock file is not contention;
+    /// only a live `flock` is. Same-process re-entry on a new descriptor fails.
+    pub fn acquire(path: &Path) -> ChatResult<Self> {
+        let lock_path = session_write_lock_path(path);
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = opts.open(&lock_path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(ChatError::PersistenceFailed(
+                "session writer lock must be a regular file".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::io::AsRawFd;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || matches!(err.raw_os_error(), Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK)
+                {
+                    return Err(ChatError::WriterActive);
+                }
+                return Err(err.into());
+            }
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for SessionWriteLease {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+/// `<id>.jsonl` -> `<id>.jsonl.writer.lock`. Never unlinked while a writer lives.
+pub fn session_write_lock_path(session: &Path) -> PathBuf {
+    let mut name = session.file_name().unwrap_or_default().to_os_string();
+    name.push(".writer.lock");
+    session.with_file_name(name)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WriterPause {
+    RecoveryRepair,
+    Rewind,
+    Rewrite,
+}
+
+#[derive(Clone)]
+struct PauseShared {
+    entered: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+}
+
+pub struct WriterPauseGate {
+    shared: PauseShared,
+}
+
+impl WriterPauseGate {
+    pub async fn wait_entered(&self) {
+        while !self.shared.entered.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub fn release(&self) {
+        self.shared.release.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Test seam. Production writers call [`pause_if_armed`] and continue when no
+/// gate is armed for that exact session path.
+pub fn arm_writer_pause_for_test(session: &Path, point: WriterPause) -> WriterPauseGate {
+    let shared = PauseShared {
+        entered: Arc::new(AtomicBool::new(false)),
+        release: Arc::new(AtomicBool::new(false)),
+    };
+    gates()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert((session.to_path_buf(), point), shared.clone());
+    WriterPauseGate { shared }
+}
+
+pub(crate) async fn pause_if_armed(session: &Path, point: WriterPause) {
+    let shared = gates()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&(session.to_path_buf(), point));
+    let Some(shared) = shared else {
+        return;
+    };
+    shared.entered.store(true, Ordering::SeqCst);
+    while !shared.release.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn gates() -> &'static Mutex<HashMap<(PathBuf, WriterPause), PauseShared>> {
+    static GATES: OnceLock<Mutex<HashMap<(PathBuf, WriterPause), PauseShared>>> = OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(HashMap::new()))
+}

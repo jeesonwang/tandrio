@@ -92,7 +92,10 @@ pub(crate) fn load_rewind_history(session: &Path) -> Vec<ConversationItem> {
 }
 
 /// JSONL plus usage / rewind / changes sidecars that belong to one session file.
-pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 7] {
+///
+/// The history writer anchor (`*.writer.lock`) is not included. Deleting a live
+/// anchor and creating another file would let a second process lock a new inode.
+pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 8] {
     [
         crate::usage::meta_path_for(session_path),
         crate::rewind::rewind_points_path(session_path),
@@ -100,6 +103,7 @@ pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 7] {
         rewind_history_path(session_path),
         crate::changes::changes_path_for(session_path),
         crate::changes::changes_lock_path(session_path),
+        crate::catalog::session_manifest_path(session_path),
         session_path.to_path_buf(),
     ]
 }
@@ -591,6 +595,7 @@ pub(crate) async fn write_jsonl_file_atomic(
                 "injected atomic replace failure".into(),
             ));
         }
+        crate::lease::pause_if_armed(path, crate::lease::WriterPause::Rewrite).await;
         tokio::fs::rename(&tmp, path).await?;
         // Rename is the commit point. Mode/dir-sync failures must not look
         // like an uncommitted write: the destination already has the new bytes.
