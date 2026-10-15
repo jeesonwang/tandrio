@@ -1,5 +1,7 @@
 //! Raw JSON-RPC peer. The agent side is the real SDK; this side only writes frames.
 
+#![allow(dead_code)]
+
 use std::collections::VecDeque;
 use std::time::Duration;
 

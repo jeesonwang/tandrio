@@ -33,6 +33,37 @@ impl Trace {
                 .contains(needle)
         })
     }
+
+    pub fn last_update_position(&self) -> usize {
+        self.frames
+            .iter()
+            .rposition(|frame| frame["method"] == "session/update")
+            .unwrap_or(usize::MAX)
+    }
+
+    pub fn prompt_response_position(&self) -> usize {
+        self.frames
+            .iter()
+            .position(|frame| frame["result"]["stopReason"].is_string())
+            .unwrap_or(0)
+    }
+
+    pub fn agent_text(&self) -> String {
+        let mut text = String::new();
+        for frame in &self.frames {
+            if frame["method"] != "session/update" {
+                continue;
+            }
+            let update = &frame["params"]["update"];
+            if update["sessionUpdate"] != "agent_message_chunk" {
+                continue;
+            }
+            if let Some(chunk) = update["content"]["text"].as_str() {
+                text.push_str(chunk);
+            }
+        }
+        text
+    }
 }
 
 #[allow(dead_code)]

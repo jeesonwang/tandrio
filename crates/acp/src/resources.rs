@@ -206,3 +206,39 @@ fn merge(into: &mut CleanupReport, extra: CleanupReport) {
     into.unconfirmed.extend(extra.unconfirmed);
     into.failed.extend(extra.failed);
 }
+
+/// One foreground turn. Drop sends `ReleaseTurn` unless [`TurnLease::disarm`] ran.
+///
+/// The prompt task holds this until the turn's notifications are flushed, the
+/// final response is written, and only then drops it.
+pub struct TurnLease {
+    pub owner: ResourceOwner,
+    pub prompt_id: String,
+    pub generation: u64,
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl TurnLease {
+    pub(crate) fn hold(
+        owner: ResourceOwner,
+        prompt_id: impl Into<String>,
+        generation: u64,
+        release: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            owner,
+            prompt_id: prompt_id.into(),
+            generation,
+            release: Some(Box::new(release)),
+        }
+    }
+}
+
+impl Drop for TurnLease {
+    fn drop(&mut self) {
+        let _ = (&self.owner, &self.prompt_id, self.generation);
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}

@@ -38,7 +38,9 @@ tokio-util = { workspace = true }
 tools = { path = "../tools" }
 
 [dev-dependencies]
+chat = { path = "../chat" }
 futures = { workspace = true }
+protocol = { path = "../protocol" }
 sampler = { path = "../sampler", features = ["test-util"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

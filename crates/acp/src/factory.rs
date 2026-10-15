@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use tools::PermissionHandle;
 
 use crate::error::{AcpResult, ProtocolError};
-use crate::session::RuntimeSession;
+use crate::session::{RuntimeSession, SessionPermit};
 use crate::transport::ConnectionId;
 use mcp::McpServerConfig;
 
@@ -90,6 +90,7 @@ pub struct SessionBindings {
     pub workspace: WorkspaceIdentity,
     pub backends: ToolBackends,
     pub permission: Arc<dyn PermissionHandle>,
+    pub(crate) permission_slot: Option<Arc<SessionPermit>>,
     pub mcp_interaction: Arc<dyn mcp::McpInteractionHandler>,
     pub mcp_bindings: Vec<mcp::McpRuntimeBinding>,
     pub delivery: EventDeliveryPolicy,
@@ -116,6 +117,7 @@ pub trait SessionFactory: Send + Sync {
 pub struct ShellSessionFactory {
     storage: SessionStorageLayout,
     sampler_factory: Option<Arc<dyn Fn() -> SamplerHandle + Send + Sync>>,
+    max_turns: Option<u32>,
 }
 
 impl ShellSessionFactory {
@@ -123,7 +125,13 @@ impl ShellSessionFactory {
         Self {
             storage,
             sampler_factory: None,
+            max_turns: None,
         }
+    }
+
+    pub fn with_max_turns(mut self, max_turns: u32) -> Self {
+        self.max_turns = Some(max_turns);
+        self
     }
 
     pub fn with_sampler_factory<F>(mut self, factory: F) -> Self
@@ -143,6 +151,10 @@ impl SessionFactory for ShellSessionFactory {
         bindings: SessionBindings,
     ) -> AcpResult<RuntimeSession> {
         // ChatStateHandle acquires the history lease. This factory must not.
+        let mut start = start;
+        if let Some(max_turns) = self.max_turns {
+            start.max_turns = Some(max_turns);
+        }
         let scope = sampler_scope(&start);
         let mut wiring = SessionWiring::new(scope.provider_scope.clone())
             .with_subagents(false)

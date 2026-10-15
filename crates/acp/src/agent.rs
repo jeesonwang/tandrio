@@ -87,25 +87,40 @@ fn v1_agent(
                         return responder
                             .respond_with_error(Error::invalid_params().data("unknown session"));
                     }
-                    let text = prompt_text(&request.prompt);
-                    let peer = inner.peer.clone();
-                    let owner = inner.owner(&session_id);
-                    let cancel = inner.shutdown.child_token();
-                    connection.spawn(async move {
-                        if text == "permission" {
-                            let _ = peer
-                                .request(
-                                    ClientMethod::RequestPermission,
-                                    json!({"sessionId": session_id}),
-                                    owner,
-                                    cancel,
-                                )
-                                .await;
-                        }
-                        responder.respond(v1::PromptResponse::new(v1::StopReason::EndTurn))?;
-                        drop(guard);
-                        Ok(())
-                    })?;
+                    let Some(cell) = inner.lifecycle.session(&session_id) else {
+                        return responder
+                            .respond_with_error(Error::invalid_params().data("unknown session"));
+                    };
+                    let guard_turn = match cell.try_begin() {
+                        Ok(guard_turn) => guard_turn,
+                        Err(error) => return responder.respond_with_error(to_sdk(error)),
+                    };
+                    let rpc = crate::transport::RpcToken::fresh();
+                    let task_cell = cell.clone();
+                    cell.arm_reply(
+                        rpc,
+                        Box::new(move |result| match result {
+                            Ok(response) => responder.respond(response),
+                            Err(error) => responder.respond_with_error(to_sdk(error)),
+                        }),
+                    );
+                    if connection
+                        .spawn(async move {
+                            let _turn = guard_turn;
+                            if let Err(error) = task_cell.prompt_v1(request, rpc).await {
+                                task_cell.fail_reply(rpc, error);
+                            }
+                            drop(guard);
+                            Ok(())
+                        })
+                        .is_err()
+                    {
+                        cell.fail_reply(
+                            rpc,
+                            crate::ProtocolError::internal("prompt task did not start"),
+                        );
+                        return Err(Error::internal_error().data("prompt task did not start"));
+                    }
                     Ok(())
                 }
             },
@@ -149,9 +164,12 @@ fn v1_agent(
                 let inner = Arc::clone(&inner);
                 async move |notification: v1::CancelNotification, _connection| {
                     inner.note_cancel();
-                    let _ = inner
+                    if let Some(cell) = inner
                         .lifecycle
-                        .contains(&notification.session_id.to_string());
+                        .session(&notification.session_id.to_string())
+                    {
+                        let _ = cell.cancel_current().await;
+                    }
                     Ok(())
                 }
             },
@@ -417,19 +435,27 @@ async fn drive_peer<C, T, F, N>(
     notify: N,
     outbox: &OrderedOutbox,
 ) where
-    T: Serialize,
-    F: FnOnce(&C, &str) -> agent_client_protocol::SentRequest<T>,
+    T: Serialize + Send + 'static,
+    F: FnOnce(&C, &str, &Value) -> agent_client_protocol::SentRequest<T>,
     N: FnOnce(&C, &str, &Value) -> Result<(), Error>,
 {
     match cmd {
         PeerCmd::Request(request) => {
-            let result = if request.method == ClientMethod::RequestPermission {
-                let session_id = request.params["sessionId"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
-                let sent = permission(connection, &session_id);
-                tokio::select! {
+            if request.method != ClientMethod::RequestPermission {
+                let _ = request.reply.send(Err(crate::ProtocolError::invalid_params(
+                    "client method is not available on this connection",
+                )));
+                return;
+            }
+            // Don't hold the peer loop inside the permission response. Tool
+            // updates have to flush while the client is still deciding.
+            let session_id = request.params["sessionId"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let sent = permission(connection, &session_id, &request.params);
+            tokio::spawn(async move {
+                let result = tokio::select! {
                     _ = request.cancel.cancelled() => Err(crate::ProtocolError::new(
                         crate::ProtocolError::REQUEST_CANCELLED,
                         "client request cancelled",
@@ -437,13 +463,9 @@ async fn drive_peer<C, T, F, N>(
                     result = sent.block_task() => result
                         .map(|response| serde_json::to_value(&response).unwrap_or(Value::Null))
                         .map_err(from_sdk),
-                }
-            } else {
-                Err(crate::ProtocolError::invalid_params(
-                    "client method is not available on this connection",
-                ))
-            };
-            let _ = request.reply.send(result);
+                };
+                let _ = request.reply.send(result);
+            });
         }
         PeerCmd::Notify {
             method,
@@ -460,7 +482,17 @@ async fn drive_peer<C, T, F, N>(
 fn v1_permission(
     connection: &agent_client_protocol::ConnectionTo<agent_client_protocol::Client>,
     session_id: &str,
+    params: &Value,
 ) -> agent_client_protocol::SentRequest<v1::RequestPermissionResponse> {
+    if let Ok(request) = serde_json::from_value::<v1::RequestPermissionRequest>(params.clone()) {
+        if request
+            .options
+            .iter()
+            .any(|option| option.option_id.0.as_ref() == "allow-once")
+        {
+            return connection.send_request(request);
+        }
+    }
     let mut fields = v1::ToolCallUpdateFields::default();
     fields.title = Some("Read file".to_string());
     let request = v1::RequestPermissionRequest::new(
@@ -496,6 +528,7 @@ fn v2_notify(
 fn v2_permission(
     connection: &agent_client_protocol::V2ConnectionTo<agent_client_protocol::Client>,
     session_id: &str,
+    _params: &Value,
 ) -> agent_client_protocol::SentRequest<v2::RequestPermissionResponse> {
     let request = v2::RequestPermissionRequest::new(
         session_id.to_string(),

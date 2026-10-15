@@ -2,6 +2,7 @@
 
 mod agent;
 mod error;
+mod events;
 mod factory;
 mod gateway;
 mod limits;

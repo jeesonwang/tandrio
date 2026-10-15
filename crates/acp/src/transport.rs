@@ -37,6 +37,10 @@ impl RpcToken {
     pub fn fresh() -> Self {
         Self(NEXT_TOKEN.fetch_add(1, Ordering::Relaxed))
     }
+
+    pub(crate) fn raw(self) -> u64 {
+        self.0
+    }
 }
 
 /// Who owns a registered resource. The execution id is the session, not a wire id.

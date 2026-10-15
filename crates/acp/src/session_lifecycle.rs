@@ -12,12 +12,13 @@ use crate::factory::{
 use crate::limits::ServerLimits;
 use crate::mcp::CancelResource;
 use crate::resources::{CleanupReport, ResourceLease, ResourceRegistry};
-use crate::session::SessionCell;
+use crate::session::{SessionCell, SessionLinks};
 use crate::transport::ResourceOwner;
 
 struct LiveSession {
     owner: ResourceOwner,
     leases: Vec<ResourceLease>,
+    cell: SessionCell,
 }
 
 struct Sessions {
@@ -29,6 +30,7 @@ struct LifecycleInner {
     factory: Arc<dyn SessionFactory>,
     resources: Arc<ResourceRegistry>,
     limits: ServerLimits,
+    links: SessionLinks,
     sessions: Mutex<Sessions>,
 }
 
@@ -65,16 +67,18 @@ pub struct SessionLifecycleService {
 }
 
 impl SessionLifecycleService {
-    pub fn from_factory(
+    pub(crate) fn from_factory(
         factory: Arc<dyn SessionFactory>,
         resources: Arc<ResourceRegistry>,
         limits: ServerLimits,
+        links: SessionLinks,
     ) -> Self {
         Self {
             inner: Arc::new(LifecycleInner {
                 factory,
                 resources,
                 limits,
+                links,
                 sessions: Mutex::new(Sessions {
                     live: HashMap::new(),
                     inflight: 0,
@@ -123,6 +127,7 @@ impl SessionLifecycleService {
             },
             Box::new(resource),
         )?;
+        let permission_slot = bindings.permission_slot.clone();
         let created = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ProtocolError::new(
@@ -154,18 +159,24 @@ impl SessionLifecycleService {
         // Success must not cancel the session token when this lease drops.
         drop(pending);
         let id = runtime.handle.session_id();
+        if let Some(permit) = permission_slot {
+            permit.bind(id.clone());
+        }
         let owner = ResourceOwner {
             connection,
             execution: execution_owner(id.clone()),
         };
+        let cell = SessionCell::new(
+            Arc::clone(&runtime.handle),
+            cancel.child_token(),
+            self.inner.links.clone(),
+        );
         let mut leases = Vec::with_capacity(1 + attachments);
-        leases.push(self.inner.resources.register(
-            owner.clone(),
-            Box::new(SessionCell::new(
-                Arc::clone(&runtime.handle),
-                cancel.child_token(),
-            )),
-        )?);
+        leases.push(
+            self.inner
+                .resources
+                .register(owner.clone(), Box::new(cell.clone()))?,
+        );
         for _ in 0..attachments {
             leases.push(self.inner.resources.register(
                 owner.clone(),
@@ -175,7 +186,11 @@ impl SessionLifecycleService {
         let new_response = session_new_body(&id);
         Ok((
             id,
-            LiveSession { owner, leases },
+            LiveSession {
+                owner,
+                leases,
+                cell,
+            },
             SessionSetup {
                 session: Arc::new(runtime),
                 new_response,
@@ -218,6 +233,16 @@ impl SessionLifecycleService {
             .expect("sessions")
             .live
             .contains_key(id)
+    }
+
+    pub fn session(&self, id: &str) -> Option<SessionCell> {
+        self.inner
+            .sessions
+            .lock()
+            .expect("sessions")
+            .live
+            .get(id)
+            .map(|live| live.cell.clone())
     }
 }
 
