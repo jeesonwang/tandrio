@@ -43,6 +43,23 @@ impl ProjectionJournal {
         })
     }
 
+    pub fn reserve_exact(
+        &self,
+        id: impl Into<String>,
+        kind: DisplayKind,
+        source: DisplaySource,
+    ) -> ChatResult<()> {
+        let id = id.into();
+        let mut lines = read_lines(&self.path)?;
+        if lines.iter().any(
+            |line| matches!(line, JournalLine::Reserve { id: existing, .. } if existing == &id),
+        ) {
+            return Ok(());
+        }
+        lines.push(JournalLine::Reserve { id, kind, source });
+        write_lines(&self.path, &lines)
+    }
+
     pub async fn reserve(&self, kind: DisplayKind, source: DisplaySource) -> ChatResult<DisplayId> {
         let mut lines = read_lines(&self.path)?;
         let next = lines

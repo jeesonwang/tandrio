@@ -1,5 +1,6 @@
 pub mod client_content;
 pub mod conversation;
+pub mod delivery;
 pub mod display;
 pub mod error;
 pub mod image;
@@ -9,6 +10,10 @@ pub mod workspace;
 
 pub use client_content::*;
 pub use conversation::*;
+pub use delivery::{
+    charge_copy, enter_encode_budget, take_encode_charges, BudgetExceeded, BudgetSnapshot,
+    ContentBudget, ContentReservation, CONNECTION_CONTENT_BYTES,
+};
 pub use display::*;
 pub use error::*;
 pub use image::*;

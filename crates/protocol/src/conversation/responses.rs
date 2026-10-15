@@ -60,6 +60,7 @@ pub fn encode_responses_with_options(
                     let ids = unpack_responses_tool_id(&tc.id);
                     let mut call = json!({
                         "type": "function_call",
+                        // Provider call id, not a display id.
                         "call_id": ids.call_id,
                         "name": tc.name,
                         "arguments": sanitize_tool_arguments(ids.call_id, &tc.name, &tc.arguments),
@@ -170,6 +171,7 @@ pub fn encode_responses_with_options(
     if let ReasoningRequest::Effort(effort) = &req.reasoning {
         body["reasoning"]["effort"] = json!(effort);
     }
+    super::charge_encoded_value(&body)?;
     Ok(body)
 }
 

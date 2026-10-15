@@ -112,6 +112,14 @@ impl TokenLedger {
         self.estimated_since_model = extra;
     }
 
+    /// Drop the provider baseline after a turn leaves the model context.
+    pub fn reset_after_exclusion(&mut self, estimate: u64, item_count: u64) {
+        self.clear_authoritative();
+        self.estimate_at_last_response = estimate;
+        self.estimated_since_model = 0;
+        self.usage_anchor_item_count = item_count;
+    }
+
     fn clear_authoritative(&mut self) {
         self.authoritative_total = None;
         self.estimated_since_model = 0;
@@ -146,6 +154,16 @@ pub fn attach_extension_context(items: &mut Vec<ConversationItem>, extension_con
         }
         _ => items.insert(0, ConversationItem::system(extension_context.to_string())),
     }
+}
+
+pub fn estimate_items_tokens_excluding(
+    items: &[ConversationItem],
+    excluded_indexes: &std::collections::BTreeSet<u64>,
+) -> u64 {
+    estimate_items_tokens(&crate::model_context::omit_excluded_turns(
+        items,
+        excluded_indexes,
+    ))
 }
 
 pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {

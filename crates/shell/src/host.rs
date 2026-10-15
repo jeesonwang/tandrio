@@ -6,8 +6,8 @@ use crate::extensions::ExtensionRuntime;
 use crate::session::{
     self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
     publish_in_effect, sampler_config_from_route, session_event_channel, thinking_for_snapshot,
-    ChangesLedger, CompactPolicy, ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot,
-    SessionEvent, SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
+    ChangesLedger, CompactPolicy, EventDeliveryPolicy, ExtensionOps, RewindState, RouteMemoryState,
+    RouteSnapshot, SessionEvent, SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
 use agent::{Agent, AgentBuilder, AgentDefinition, DelegationPromptMode, PermissionMode};
 use chat::ChatStateHandle;
@@ -66,6 +66,7 @@ pub struct SessionWiring {
     prepared_subagent_boot: Arc<Mutex<Option<SubagentBoot>>>,
     /// Test seam. Production startup leaves this false.
     fail_subagent_bind: bool,
+    delivery_policy: EventDeliveryPolicy,
 }
 
 impl SessionWiring {
@@ -94,7 +95,13 @@ impl SessionWiring {
             sampler_override: Arc::new(Mutex::new(None)),
             prepared_subagent_boot: Arc::new(Mutex::new(None)),
             fail_subagent_bind: false,
+            delivery_policy: EventDeliveryPolicy::Native,
         }
+    }
+
+    pub fn with_delivery_policy(mut self, policy: EventDeliveryPolicy) -> Self {
+        self.delivery_policy = policy;
+        self
     }
 
     pub fn with_child_config_resolver(mut self, resolver: Arc<dyn ChildConfigResolver>) -> Self {
@@ -298,7 +305,13 @@ fn finish_session(
         PermissionMode::Default => {}
     }
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
+    let executor_session_id = session_stem(&chat.path());
     let (event_tx, event_rx) = session_event_channel();
+    if let EventDeliveryPolicy::Reliable(budget) = &wiring.delivery_policy {
+        sampler.set_content_budget(Some(Arc::clone(budget)));
+        event_tx.bind_identity(&executor_session_id, &executor_session_id, &chat.path(), 0);
+    }
+    let event_tx = event_tx.with_policy(wiring.delivery_policy.clone());
     for text in boot.notices {
         let _ = event_tx.send(SessionEvent::Notice { text });
     }
@@ -328,7 +341,6 @@ fn finish_session(
         ops.publish_skills(&built.bridge);
         ops
     };
-    let executor_session_id = session_stem(&chat.path());
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,

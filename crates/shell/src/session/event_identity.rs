@@ -1,0 +1,237 @@
+//! Persistent display and tool ids. The internal key is session, executor, turn,
+//! and invocation ordinal. A provider call id is only a correlation value.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use chat::ProjectionJournal;
+use protocol::{DisplayKind, DisplaySource, ExecutionOwner};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ToolKey {
+    turn_id: String,
+    ordinal: u64,
+}
+
+#[derive(Clone, Debug)]
+struct StoredTool {
+    display_id: String,
+    #[allow(dead_code)]
+    provider_call_id: String,
+}
+
+#[derive(Debug)]
+pub struct EventIdentity {
+    session_id: String,
+    executor_id: String,
+    path: Option<PathBuf>,
+    history_epoch: u64,
+    tools: BTreeMap<ToolKey, StoredTool>,
+    displays: BTreeMap<(String, String), String>,
+    next_ordinal: BTreeMap<String, u64>,
+    active_turn: String,
+}
+
+impl EventIdentity {
+    pub fn new(session_id: impl Into<String>, executor_id: impl Into<String>) -> Self {
+        let session_id = session_id.into();
+        let executor_id = executor_id.into();
+        Self {
+            session_id,
+            executor_id,
+            path: None,
+            history_epoch: 0,
+            tools: BTreeMap::new(),
+            displays: BTreeMap::new(),
+            next_ordinal: BTreeMap::new(),
+            active_turn: String::new(),
+        }
+    }
+
+    pub fn bind_session(&mut self, session_path: &Path, history_epoch: u64) {
+        self.history_epoch = history_epoch;
+        let path = identity_path(session_path);
+        if let Ok(text) = fs::read_to_string(&path) {
+            for line in text.lines() {
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                let Some(kind) = value.get("kind").and_then(|kind| kind.as_str()) else {
+                    continue;
+                };
+                let Some(turn_id) = value.get("turn_id").and_then(|turn| turn.as_str()) else {
+                    continue;
+                };
+                let Some(display_id) = value.get("display_id").and_then(|id| id.as_str()) else {
+                    continue;
+                };
+                if kind == "tool" {
+                    let ordinal = value
+                        .get("ordinal")
+                        .and_then(|ordinal| ordinal.as_u64())
+                        .unwrap_or(0);
+                    let provider_call_id = value
+                        .get("provider_call_id")
+                        .and_then(|id| id.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    self.tools.insert(
+                        ToolKey {
+                            turn_id: turn_id.to_string(),
+                            ordinal,
+                        },
+                        StoredTool {
+                            display_id: display_id.to_string(),
+                            provider_call_id,
+                        },
+                    );
+                    let next = self.next_ordinal.entry(turn_id.to_string()).or_insert(0);
+                    *next = (*next).max(ordinal.saturating_add(1));
+                } else {
+                    self.displays.insert(
+                        (turn_id.to_string(), kind.to_string()),
+                        display_id.to_string(),
+                    );
+                }
+            }
+        }
+        self.path = Some(path);
+    }
+
+    pub fn set_turn(&mut self, turn_id: &str) {
+        self.active_turn = turn_id.to_string();
+    }
+
+    pub fn source(&self) -> DisplaySource {
+        DisplaySource {
+            owner: ExecutionOwner {
+                session_id: self.session_id.clone(),
+                executor_id: Some(self.executor_id.clone()),
+                turn_id: Some(self.active_turn.clone()),
+            },
+            history_epoch: self.history_epoch,
+        }
+    }
+
+    pub fn alloc_tool_display_id(&mut self, provider_call_id: &str) -> Result<String, String> {
+        let ordinal = self
+            .next_ordinal
+            .entry(self.active_turn.clone())
+            .or_insert(0);
+        let occurrence = *ordinal;
+        *ordinal = occurrence.saturating_add(1);
+        self.tool_display_id(occurrence, provider_call_id)
+    }
+
+    /// Assign a tool display id before the first visible event for this occurrence.
+    fn tool_display_id(
+        &mut self,
+        occurrence: u64,
+        provider_call_id: &str,
+    ) -> Result<String, String> {
+        let key = ToolKey {
+            turn_id: self.active_turn.clone(),
+            ordinal: occurrence,
+        };
+        if let Some(stored) = self.tools.get(&key) {
+            return Ok(stored.display_id.clone());
+        }
+        let display_id = format!(
+            "tool:{}:{}:{}:{occurrence}",
+            self.session_id, self.executor_id, self.active_turn
+        );
+        self.persist_line(&serde_json::json!({
+            "kind": "tool",
+            "turn_id": self.active_turn,
+            "ordinal": occurrence,
+            "provider_call_id": provider_call_id,
+            "display_id": display_id,
+        }))?;
+        self.reserve_projection(&display_id, DisplayKind::Tool)?;
+        self.tools.insert(
+            key,
+            StoredTool {
+                display_id: display_id.clone(),
+                provider_call_id: provider_call_id.to_string(),
+            },
+        );
+        Ok(display_id)
+    }
+
+    pub fn display_id(&mut self, kind: DisplayKind) -> Result<String, String> {
+        let kind_name = kind_name(kind);
+        let key = (self.active_turn.clone(), kind_name.to_string());
+        if let Some(id) = self.displays.get(&key) {
+            return Ok(id.clone());
+        }
+        let display_id = format!(
+            "{kind_name}:{}:{}:{}",
+            self.session_id, self.executor_id, self.active_turn
+        );
+        self.persist_line(&serde_json::json!({
+            "kind": kind_name,
+            "turn_id": self.active_turn,
+            "display_id": display_id,
+        }))?;
+        self.reserve_projection(&display_id, kind)?;
+        self.displays.insert(key, display_id.clone());
+        Ok(display_id)
+    }
+
+    fn persist_line(&self, value: &serde_json::Value) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|error| error.to_string())?;
+        let mut line = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+        line.push(b'\n');
+        file.write_all(&line).map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn reserve_projection(&self, id: &str, kind: DisplayKind) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let session = session_path_from_identity(path);
+        let journal = ProjectionJournal::open(&session).map_err(|error| error.to_string())?;
+        journal
+            .reserve_exact(id.to_string(), kind, self.source())
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn kind_name(kind: DisplayKind) -> &'static str {
+    match kind {
+        DisplayKind::User => "user",
+        DisplayKind::Assistant => "assistant",
+        DisplayKind::Thought => "thought",
+        DisplayKind::Tool => "tool",
+        DisplayKind::Plan => "plan",
+        DisplayKind::Compaction => "compaction",
+        DisplayKind::ChildSession => "child",
+        DisplayKind::Terminal => "terminal",
+    }
+}
+
+pub fn identity_path(session: &Path) -> PathBuf {
+    let mut name = session.file_name().unwrap_or_default().to_os_string();
+    name.push(".identity");
+    session.with_file_name(name)
+}
+
+fn session_path_from_identity(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let session_name = name.trim_end_matches(".identity");
+    path.with_file_name(session_name)
+}

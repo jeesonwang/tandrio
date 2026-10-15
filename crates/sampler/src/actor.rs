@@ -7,7 +7,7 @@ use protocol::conversation::chat_completions::encode_chat_completions_with_optio
 use protocol::conversation::messages::encode_messages_with_options;
 use protocol::conversation::responses::encode_responses_with_options;
 use protocol::{ApiBackend, ConversationRequest, ConversationResponse, ProviderScope, StopReason};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::budget::{minimum_output_tokens, resolve_output_budget, RequestTokenEstimate};
@@ -31,7 +31,7 @@ use crate::stream::{Delta, ParsedSseEvent, SseParseError, SseParser, StreamFault
 pub async fn run(
     mut cmd_rx: mpsc::UnboundedReceiver<SamplerCommand>,
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
-    event_tx: broadcast::Sender<SamplingEvent>,
+    event_tx: crate::delivery::SamplingSink,
     runtime: Arc<Mutex<SamplerRuntimeConfig>>,
     windows_tx: tokio::sync::watch::Sender<(u64, u32)>,
     client: reqwest::Client,
@@ -260,7 +260,7 @@ fn flush_pending(
     tokens: &mut HashMap<String, CancellationToken>,
     pending_cancels: &mut HashSet<String>,
     cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
-    event_tx: &broadcast::Sender<SamplingEvent>,
+    event_tx: &crate::delivery::SamplingSink,
 ) {
     while let Some((request_id, request, token_estimate)) = pending_requests.pop_front() {
         spawn_request(
@@ -277,7 +277,7 @@ fn flush_pending(
     }
 }
 
-fn emit_cancelled(event_tx: &broadcast::Sender<SamplingEvent>, request_id: String) {
+fn emit_cancelled(event_tx: &crate::delivery::SamplingSink, request_id: String) {
     let _ = event_tx.send(SamplingEvent::Error {
         request_id,
         error: SamplingError::Cancelled,
@@ -294,7 +294,7 @@ fn spawn_request(
     tokens: &mut HashMap<String, CancellationToken>,
     pending_cancels: &mut HashSet<String>,
     cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
-    event_tx: &broadcast::Sender<SamplingEvent>,
+    event_tx: &crate::delivery::SamplingSink,
 ) {
     let cancel = CancellationToken::new();
     if pending_cancels.remove(&request_id) {
@@ -337,7 +337,7 @@ fn spawn_request(
 
 struct Terminal {
     request_id: String,
-    event_tx: broadcast::Sender<SamplingEvent>,
+    event_tx: crate::delivery::SamplingSink,
     sent: bool,
 }
 
@@ -440,7 +440,9 @@ impl StreamSession {
         if !response.tool_calls().is_empty()
             && !matches!(
                 response.stop_reason,
-                Some(StopReason::MaxTokens) | Some(StopReason::ModelContextWindowExceeded)
+                Some(StopReason::MaxTokens)
+                    | Some(StopReason::ModelContextWindowExceeded)
+                    | Some(StopReason::ProviderRefusal)
             )
         {
             response.stop_reason = Some(StopReason::ToolCalls);
@@ -471,15 +473,32 @@ fn encode_body(
     request: &ConversationRequest,
     max_completion_tokens: u32,
     include_stream_options: bool,
-) -> Result<serde_json::Value, SamplingError> {
-    let prepared = crate::image_prepare::prepare_images(request)
-        .map_err(|message| SamplingError::Image { message })?;
-    encode_prepared_body(
-        backend,
-        &prepared,
-        max_completion_tokens,
-        include_stream_options,
-    )
+    budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+) -> Result<(serde_json::Value, Vec<protocol::ContentReservation>), SamplingError> {
+    protocol::enter_encode_budget(budget);
+    let encoded = (|| {
+        let prepared = crate::image_prepare::prepare_images(request).map_err(|message| {
+            if message == "content budget exceeded" {
+                SamplingError::BudgetExceeded { bytes: 0 }
+            } else {
+                SamplingError::Image { message }
+            }
+        })?;
+        encode_prepared_body(
+            backend,
+            &prepared,
+            max_completion_tokens,
+            include_stream_options,
+        )
+    })();
+    let charges = protocol::take_encode_charges().unwrap_or_default();
+    match encoded {
+        Ok(body) => Ok((body, charges)),
+        Err(error) => {
+            drop(charges);
+            Err(error)
+        }
+    }
 }
 
 /// `fit_image` can take seconds for a screenshot. Run it on the blocking pool
@@ -490,13 +509,15 @@ async fn encode_body_off_runtime(
     request: ConversationRequest,
     max_completion_tokens: u32,
     include_stream_options: bool,
-) -> Result<serde_json::Value, AttemptOutcome> {
+    budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+) -> Result<(serde_json::Value, Vec<protocol::ContentReservation>), AttemptOutcome> {
     select_blocking(cancel, move || {
         encode_body(
             backend,
             &request,
             max_completion_tokens,
             include_stream_options,
+            budget,
         )
     })
     .await
@@ -586,7 +607,7 @@ async fn run_request(
     request_id: String,
     mut request: ConversationRequest,
     cancel: CancellationToken,
-    event_tx: broadcast::Sender<SamplingEvent>,
+    event_tx: crate::delivery::SamplingSink,
 ) {
     if request.provider_scope.provider_id.trim().is_empty() {
         request.provider_scope = config.provider_scope.clone();
@@ -659,7 +680,7 @@ async fn do_attempt(
     request_id: &str,
     request: &ConversationRequest,
     cancel: &CancellationToken,
-    event_tx: &broadcast::Sender<SamplingEvent>,
+    event_tx: &crate::delivery::SamplingSink,
 ) -> AttemptOutcome {
     let url = match endpoint_url(
         &config.base_url,
@@ -669,13 +690,15 @@ async fn do_attempt(
         Ok(url) => url,
         Err(message) => return AttemptOutcome::Fatal(SamplingError::Config { message }),
     };
-    let body = if crate::image_prepare::request_has_images(request) {
+    let budget = event_tx.budget();
+    let (body, _encode_charges) = if crate::image_prepare::request_has_images(request) {
         match encode_body_off_runtime(
             cancel,
             config.api_backend,
             request.clone(),
             config.max_completion_tokens,
             config.include_stream_options,
+            budget,
         )
         .await
         {
@@ -688,6 +711,7 @@ async fn do_attempt(
             request,
             config.max_completion_tokens,
             config.include_stream_options,
+            budget,
         ) {
             Ok(body) => body,
             Err(error) => return AttemptOutcome::Fatal(error),
@@ -862,8 +886,30 @@ fn finish_session(session: StreamSession) -> AttemptOutcome {
     AttemptOutcome::Success(response)
 }
 
+fn is_provider_refusal(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("content_filter")
+        || lower.contains("stop_reason: refusal")
+        || lower.contains("finish_reason: refusal")
+        || lower.contains("stop_reason: sensitive")
+        || lower.contains("incomplete: refusal")
+        || lower.contains("incomplete: content_filter")
+}
+
 fn outcome_for_stream_fault(fault: &StreamFault, saw_output: bool) -> AttemptOutcome {
     let normalized = normalize_provider_error(&fault.body);
+    if is_provider_refusal(&fault.body)
+        || normalized
+            .code
+            .as_deref()
+            .is_some_and(|code| code.eq_ignore_ascii_case("content_filter"))
+    {
+        let message = match normalized.message.as_deref() {
+            Some(message) if !message.is_empty() => format!("{message}\n{}", fault.body),
+            _ => fault.body.clone(),
+        };
+        return AttemptOutcome::Fatal(SamplingError::ProviderRefusal { message });
+    }
     let hint = match normalized.message.as_deref() {
         Some(message) if !message.is_empty() => format!("{message}\n{}", fault.body),
         _ => fault.body.clone(),
@@ -926,7 +972,7 @@ fn drain_sse(
     session: &mut StreamSession,
     bytes: &[u8],
     request_id: &str,
-    event_tx: &broadcast::Sender<SamplingEvent>,
+    event_tx: &crate::delivery::SamplingSink,
 ) -> Result<(), SamplingError> {
     for ev in parser.push(bytes).map_err(map_sse_error)? {
         apply_sse(session, &ev, request_id, event_tx)?;
@@ -941,8 +987,12 @@ fn apply_sse(
     session: &mut StreamSession,
     ev: &ParsedSseEvent,
     request_id: &str,
-    event_tx: &broadcast::Sender<SamplingEvent>,
+    event_tx: &crate::delivery::SamplingSink,
 ) -> Result<(), SamplingError> {
+    let _parsed = match event_tx.reserve_copy(ev.raw_data.len()) {
+        Ok(held) => held,
+        Err(bytes) => return Err(SamplingError::BudgetExceeded { bytes }),
+    };
     let deltas = session.apply(ev)?;
     for delta in deltas {
         match delta {

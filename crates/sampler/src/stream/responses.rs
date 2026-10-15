@@ -531,6 +531,13 @@ impl ResponsesAccumulator {
                     self.stop_reason = Some(StopReason::MaxTokens);
                     self.completed = true;
                     self.ingest_terminal_output(raw_data)?;
+                } else if matches!(reason, Some("content_filter" | "refusal")) {
+                    self.stop_reason = Some(StopReason::ProviderRefusal);
+                    let body = match reason {
+                        Some(reason) => format!("Response incomplete: {reason}"),
+                        None => "Response incomplete without a provider reason".to_string(),
+                    };
+                    self.note_fault(body, true);
                 } else {
                     let body = match reason {
                         Some(reason) => format!("Response incomplete: {reason}"),

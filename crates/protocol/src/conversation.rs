@@ -437,6 +437,8 @@ pub enum StopReason {
     ToolCalls,
     MaxTokens,
     ModelContextWindowExceeded,
+    /// The provider refused this turn. Not a client cancel and not stationarity.
+    ProviderRefusal,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -503,6 +505,10 @@ pub enum ProviderStateError {
         bytes: usize,
         limit: usize,
     },
+    BudgetExceeded {
+        bytes: usize,
+        limit: usize,
+    },
     UnsupportedImageUrl,
     UnfinishedToolGroup {
         missing_call_ids: Vec<String>,
@@ -537,6 +543,9 @@ impl fmt::Display for ProviderStateError {
                     "provider state in response too large: {bytes} bytes exceeds {limit}"
                 )
             }
+            Self::BudgetExceeded { bytes, limit } => {
+                write!(f, "content budget exceeded: {bytes} bytes exceeds {limit}")
+            }
             Self::UnsupportedImageUrl => write!(f, "unsupported image URL"),
             Self::UnfinishedToolGroup { missing_call_ids } => {
                 write!(
@@ -552,6 +561,16 @@ impl fmt::Display for ProviderStateError {
 pub mod notice;
 
 pub use notice::normalize_subagent_notices;
+
+pub(crate) fn charge_encoded_value(body: &serde_json::Value) -> Result<(), ProviderStateError> {
+    let bytes = serde_json::to_vec(body)
+        .map(|encoded| encoded.len())
+        .unwrap_or(0);
+    crate::charge_copy(bytes).map_err(|error| ProviderStateError::BudgetExceeded {
+        bytes: error.requested_bytes,
+        limit: error.max_bytes,
+    })
+}
 
 pub(crate) fn prepared_image(
     image: &ImageRef,

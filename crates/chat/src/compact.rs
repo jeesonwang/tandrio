@@ -279,6 +279,14 @@ fn truncate_text_to_bytes(s: &str, max_bytes: usize) -> Option<String> {
 /// Assistant whose `tool_calls` have no following ToolResult.
 /// Mid-conversation unpaired calls stay; a turn-starting User push repairs live.
 pub fn prepare_compact_history(items: Vec<ConversationItem>) -> Vec<ConversationItem> {
+    prepare_compact_history_excluding(items, &std::collections::BTreeSet::new())
+}
+
+pub fn prepare_compact_history_excluding(
+    items: Vec<ConversationItem>,
+    excluded_indexes: &std::collections::BTreeSet<u64>,
+) -> Vec<ConversationItem> {
+    let items = crate::model_context::omit_excluded_turns(&items, excluded_indexes);
     let items: Vec<ConversationItem> = items
         .into_iter()
         .filter(|item| {

@@ -102,6 +102,15 @@ pub async fn compact_chat(
         });
     }
     let started_at = Instant::now();
+    let compaction_id = ctx
+        .events
+        .display_id(protocol::DisplayKind::Compaction)
+        .ok();
+    if let Some((id, source)) = compaction_id.clone() {
+        let _ = ctx
+            .events
+            .send(SessionEvent::CompactionStarted { id, source });
+    }
     let guard = SessionOperationGuard::start(ctx.events.clone(), SessionOperation::Compacting);
     let before_tokens = estimated_context_tokens(ctx, tools, extension_context).await?;
     let result = compact_full_replace(
@@ -130,6 +139,13 @@ pub async fn compact_chat(
             before_tokens: *before_tokens,
             after_tokens: *after_tokens,
         });
+        if let Some((id, _)) = compaction_id {
+            let _ = ctx.events.send(SessionEvent::CompactionSummary {
+                id: id.clone(),
+                text: format!("{before_tokens} -> {after_tokens}"),
+            });
+            let _ = ctx.events.send(SessionEvent::CompactionFinished { id });
+        }
     }
     result
 }

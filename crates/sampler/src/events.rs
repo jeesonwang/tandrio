@@ -92,6 +92,12 @@ pub enum SamplingError {
     Cancelled,
     #[error("lagged")]
     Lagged,
+    /// Shared content budget rejected a body. Not a client cancel.
+    #[error("content budget exceeded: {bytes} bytes")]
+    BudgetExceeded { bytes: usize },
+    /// Provider refused the turn. Display text stays; model context must drop it.
+    #[error("{message}")]
+    ProviderRefusal { message: String },
 }
 
 impl SamplingError {
@@ -105,6 +111,7 @@ impl SamplingError {
                 bytes,
                 limit,
             },
+            ProviderStateError::BudgetExceeded { bytes, .. } => Self::BudgetExceeded { bytes },
             other => Self::ProviderState(other),
         }
     }

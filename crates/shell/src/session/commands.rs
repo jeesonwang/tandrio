@@ -336,6 +336,10 @@ pub enum SessionCommand {
         respond_to: oneshot::Sender<Result<(), String>>,
     },
     Shutdown,
+    /// Reliable sessions hold the next queued turn until the adapter finishes its barrier.
+    ReleaseTurn {
+        prompt_id: String,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -53,6 +53,7 @@ enum MutationLockKey {
 }
 
 struct PreparedCall {
+    display_id: String,
     call: ToolCall,
     args: serde_json::Value,
     accesses: Vec<ToolAccess>,
@@ -170,6 +171,7 @@ enum Preflight {
 
 struct Slot {
     id: String,
+    display_id: String,
     name: String,
     origin: Option<ToolOrigin>,
     args: serde_json::Value,
@@ -180,9 +182,10 @@ struct Slot {
 }
 
 impl Slot {
-    fn pending(call: &ToolCall, tools: &tools::ToolSnapshot) -> Self {
+    fn pending(call: &ToolCall, tools: &tools::ToolSnapshot, display_id: String) -> Self {
         Self {
             id: call.id.clone(),
+            display_id,
             name: call.name.clone(),
             origin: tools
                 .get(&call.name)
@@ -296,14 +299,18 @@ pub async fn fail_truncated_tool_calls(
     tools: &tools::ToolSnapshot,
 ) -> ToolBatch {
     for call in &calls {
-        emit_prepared(ctx, call, tools);
+        let display_id = ctx
+            .events
+            .alloc_tool_display_id(&call.id)
+            .unwrap_or_else(|_| call.id.clone());
+        emit_prepared(ctx, call, tools, &display_id);
         let content = format!(
             "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
             call.name
         );
         let executed = ExecutedCall::terminal(&call.name, InvocationOutcome::Failed, content);
         let _ = ctx.events.send(SessionEvent::tool_finished(
-            call.id.clone(),
+            display_id,
             call.name.clone(),
             executed.outcome,
             executed.summary.clone(),
@@ -339,13 +346,19 @@ pub async fn execute_tool_calls(
     let mut coord = Coordinator {
         slots: calls
             .iter()
-            .map(|call| Slot::pending(call, tools))
+            .map(|call| {
+                let display_id = ctx
+                    .events
+                    .alloc_tool_display_id(&call.id)
+                    .unwrap_or_else(|_| call.id.clone());
+                Slot::pending(call, tools, display_id)
+            })
             .collect(),
         ctx,
         done_rx,
     };
-    for call in &calls {
-        emit_prepared(ctx, call, tools);
+    for (index, call) in calls.iter().enumerate() {
+        emit_prepared(ctx, call, tools, &coord.slots[index].display_id);
     }
 
     let mut force_cancel = false;
@@ -357,7 +370,8 @@ pub async fn execute_tool_calls(
             break;
         }
 
-        let preflight = preflight_one(call, ctx, cancel, tools);
+        let display_id = coord.slots[index].display_id.clone();
+        let preflight = preflight_one(call, &display_id, ctx, cancel, tools);
         tokio::pin!(preflight);
         let outcome = loop {
             tokio::select! {
@@ -442,7 +456,7 @@ pub async fn execute_tool_calls(
     .await
 }
 
-fn emit_prepared(ctx: &TurnCtx, call: &ToolCall, tools: &tools::ToolSnapshot) {
+fn emit_prepared(ctx: &TurnCtx, call: &ToolCall, tools: &tools::ToolSnapshot, display_id: &str) {
     let parsed = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
     let registered = tools.get(&call.name);
     let display = match (registered.as_ref(), parsed.as_ref()) {
@@ -463,7 +477,7 @@ fn emit_prepared(ctx: &TurnCtx, call: &ToolCall, tools: &tools::ToolSnapshot) {
         }
     };
     let _ = ctx.events.send(SessionEvent::ToolCallPrepared {
-        call_id: call.id.clone(),
+        call_id: display_id.to_string(),
         name: call.name.clone(),
         summary,
         display,
@@ -522,7 +536,7 @@ impl Coordinator<'_> {
             }
         }
         let _ = self.ctx.events.send(SessionEvent::tool_finished(
-            slot.id.clone(),
+            slot.display_id.clone(),
             slot.name.clone(),
             executed.outcome,
             executed.summary.clone(),
@@ -674,6 +688,7 @@ fn parse_tool_arguments(arguments: &str) -> Result<serde_json::Value, String> {
 
 async fn preflight_one(
     call: &ToolCall,
+    display_id: &str,
     ctx: &TurnCtx,
     cancel: &CancellationToken,
     tools: &tools::ToolSnapshot,
@@ -743,7 +758,7 @@ async fn preflight_one(
     }
 
     let tool_ctx = guarded_context(ctx, cancel, None, ReadGuardPhase::Preview);
-    let preview = permission_preview_for(&tool_ctx, &call.id, &registered, &args).await;
+    let preview = permission_preview_for(&tool_ctx, display_id, &registered, &args).await;
     let summary = preview.summary.clone();
     let grant = grant_for_registered(&ctx.cwd, &registered, &args);
 
@@ -760,7 +775,7 @@ async fn preflight_one(
                 PermissionDecision::Allow
             } else {
                 let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
-                    call_id: call.id.clone(),
+                    call_id: display_id.to_string(),
                     phase: InvocationPhase::AwaitingPermission,
                 });
                 tokio::select! {
@@ -773,6 +788,7 @@ async fn preflight_one(
 
     match decision {
         PermissionDecision::Allow => Preflight::Run(Box::new(PreparedCall {
+            display_id: display_id.to_string(),
             lock_key: mutation_lock_key(&registered, &ctx.cwd, &args),
             call: call.clone(),
             args,
@@ -801,7 +817,7 @@ async fn execute_prepared(
     tools: tools::ToolSnapshot,
 ) -> ExecutedCall {
     let name = prepared.call.name.clone();
-    let call_id = prepared.call.id.clone();
+    let call_id = prepared.display_id.clone();
     let _ = ctx.events.send(SessionEvent::ToolPhaseChanged {
         call_id: call_id.clone(),
         phase: InvocationPhase::WaitingForExecution,

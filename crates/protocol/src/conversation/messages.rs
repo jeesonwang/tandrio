@@ -152,6 +152,7 @@ pub fn encode_messages_with_options(
         ReasoningRequest::Omit | ReasoningRequest::Effort(_) => {}
     }
     apply_cache_control(&mut body);
+    super::charge_encoded_value(&body)?;
     Ok(body)
 }
 
@@ -298,6 +299,7 @@ impl MessagesToolIdMap {
     }
 
     fn wire_id(&self, stored: &str) -> String {
+        // Stored provider id, sanitized for this API. Not a display id.
         let call_id = unpack_responses_tool_id(stored).call_id;
         if let Some(wire) = self.assigned.get(call_id) {
             return wire.clone();

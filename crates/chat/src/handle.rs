@@ -379,6 +379,47 @@ impl ChatStateHandle {
         self.push(ConversationItem::ToolResult(item)).await
     }
 
+    pub async fn associate_prompt_id(&self, prompt_id: &str, prompt_index: u64) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::AssociatePrompt {
+                prompt_id: prompt_id.to_string(),
+                prompt_index,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Keep the turn on screen and in replay, but drop it from the next model
+    /// context and from estimates.
+    pub async fn exclude_turn_from_model_context(&self, prompt_id: &str) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ExcludeTurn {
+                prompt_id: prompt_id.to_string(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn history_epoch(&self) -> ChatResult<u64> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::HistoryEpoch { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn model_context_items(&self) -> ChatResult<Vec<ConversationItem>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ModelContextItems { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn build_request(
         &self,
         tools: Vec<ToolSpec>,

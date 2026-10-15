@@ -184,7 +184,13 @@ impl TurnStatus {
             | SessionEvent::Notice { .. }
             | SessionEvent::TodosUpdated { .. }
             | SessionEvent::ImagesOmitted
-            | SessionEvent::ModelWindows { .. } => {}
+            | SessionEvent::ModelWindows { .. }
+            | SessionEvent::DisplayStarted { .. }
+            | SessionEvent::CompactionStarted { .. }
+            | SessionEvent::CompactionSummary { .. }
+            | SessionEvent::CompactionFinished { .. }
+            | SessionEvent::CommandTerminal { .. }
+            | SessionEvent::Stopped { .. } => {}
         }
     }
 

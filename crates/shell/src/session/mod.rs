@@ -4,6 +4,7 @@ mod client_prompt;
 mod commands;
 mod compact;
 mod compact_policy;
+mod event_identity;
 mod events;
 mod handle;
 mod mentions;
@@ -34,8 +35,8 @@ pub(crate) const SHUTDOWN_TURN_ERROR: &str = "session shut down";
 pub use compact_policy::CompactPolicy;
 pub(crate) use events::WeakSessionEventSender;
 pub use events::{
-    session_event_channel, QueuedKind, QueuedPromptView, SessionEvent, SessionEventReceiver,
-    SessionEventSender, SessionOperation, SubscribeError,
+    session_event_channel, EventDeliveryPolicy, QueuedKind, QueuedPromptView, SessionEvent,
+    SessionEventReceiver, SessionEventSender, SessionOperation, StopCause, SubscribeError,
 };
 pub use handle::{
     ActorExitProbe, SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill,

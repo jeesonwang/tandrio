@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +16,7 @@ use super::commands::{
     SteerPayload, SteerResolveReason, TurnKey,
 };
 use super::compact::{compact_chat, CompactFailKind, CompactOutcome, SessionOperationGuard};
+use super::events::StopCause;
 use super::rewind_cmd::run_rewind;
 use super::route_bind::{
     bind_recorded_route, clamp_retained_thinking, in_effect_endpoint, last_route,
@@ -23,7 +24,7 @@ use super::route_bind::{
     thinking_for_snapshot, RouteBind, RouteMemoryState,
 };
 use super::steer::await_inject_pause;
-use super::turn::{spawn_turn_supervisor, TurnFinished, TurnStart};
+use super::turn::{spawn_turn_supervisor, CoreTurnPhase, TurnFinished, TurnStart};
 use super::{
     ExtensionOperationKind, ExtensionServerStatus, LiveRouteConfig, QueuedKind, QueuedPromptView,
     RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot,
@@ -121,6 +122,9 @@ pub(crate) struct SessionActor {
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
     shutdown_finished: bool,
     client_insert_pending: bool,
+    phase: CoreTurnPhase,
+    holding_release: Option<String>,
+    released_turns: HashSet<String>,
 }
 
 impl SessionActor {
@@ -178,6 +182,9 @@ impl SessionActor {
             shutdown_replies: Vec::new(),
             shutdown_finished: false,
             client_insert_pending: false,
+            phase: CoreTurnPhase::Idle,
+            holding_release: None,
+            released_turns: HashSet::new(),
         };
         actor.prime_initialize();
         actor
@@ -925,7 +932,43 @@ impl SessionActor {
             finished_outcome: None,
         });
         let _ = start_tx.send(());
+        self.phase = CoreTurnPhase::Executing;
         true
+    }
+
+    fn after_worker(&mut self, prompt_id: String) {
+        self.phase = CoreTurnPhase::CommittingConfig;
+        // Task 17 owns the commit queue. With none, this phase advances.
+        self.phase = CoreTurnPhase::Draining;
+        if self.turn_ctx.events.is_reliable() && !self.released_turns.remove(&prompt_id) {
+            self.holding_release = Some(prompt_id);
+            return;
+        }
+        self.phase = CoreTurnPhase::Idle;
+        self.maybe_start_next();
+    }
+
+    fn release_turn(&mut self, prompt_id: String) {
+        if self.holding_release.as_deref() == Some(prompt_id.as_str()) {
+            self.holding_release = None;
+            self.phase = CoreTurnPhase::Idle;
+            self.maybe_start_next();
+            self.publish_queue_state();
+            return;
+        }
+        self.released_turns.insert(prompt_id);
+    }
+
+    fn emit_stopped(&self, prompt_id: &str, outcome: &TurnOutcome) {
+        let cause = self
+            .turn_ctx
+            .events
+            .take_stop_cause()
+            .unwrap_or_else(|| stop_cause_from_outcome(outcome));
+        let _ = self.turn_ctx.events.send(SessionEvent::Stopped {
+            prompt_id: prompt_id.to_string(),
+            cause,
+        });
     }
 
     fn start_next_queued(&mut self) {
@@ -1384,8 +1427,9 @@ impl SessionActor {
         );
         self.turn_ctx.emit_usage().await;
         await_inject_pause(&self.turn_ctx, |pause| pause.after_usage.clone()).await;
+        self.emit_stopped(&run.prompt_id, &outcome);
         let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
-            prompt_id: run.prompt_id,
+            prompt_id: run.prompt_id.clone(),
             outcome: outcome.clone(),
         });
         if let Some(reply) = run.prompt_reply.take() {
@@ -1402,7 +1446,17 @@ impl SessionActor {
         }
         self.flush_pending_skills_reload();
         match pending {
-            PendingTurnTransition::QueueSendNow { .. } => self.start_next_queued(),
+            PendingTurnTransition::QueueSendNow { .. } => {
+                if self.turn_ctx.events.is_reliable() {
+                    self.after_worker(run.prompt_id.clone());
+                } else {
+                    self.phase = CoreTurnPhase::Idle;
+                    self.start_next_queued();
+                }
+            }
+            PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => {
+                self.after_worker(run.prompt_id.clone());
+            }
             PendingTurnTransition::Cancel {
                 drop_queue: false, ..
             } => {
@@ -1413,9 +1467,6 @@ impl SessionActor {
             PendingTurnTransition::Cancel {
                 drop_queue: true, ..
             } => {}
-            PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => {
-                self.maybe_start_next();
-            }
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete => {}
         }
         self.publish_queue_state();
@@ -1469,6 +1520,7 @@ impl SessionActor {
             message: super::SHUTDOWN_TURN_ERROR.into(),
         };
         self.turn_ctx.emit_usage().await;
+        self.emit_stopped(&run.prompt_id, &outcome);
         let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
             prompt_id: run.prompt_id,
             outcome: outcome.clone(),
@@ -2988,6 +3040,9 @@ impl SessionActor {
                             next_generation,
                         );
                     }
+                    Some(SessionCommand::ReleaseTurn { prompt_id }) => {
+                        self.release_turn(prompt_id);
+                    }
                 },
             }
         };
@@ -3266,6 +3321,9 @@ impl SessionActor {
                             status,
                             next_generation,
                         );
+                    }
+                    Some(SessionCommand::ReleaseTurn { prompt_id }) => {
+                        self.release_turn(prompt_id);
                     }
                 },
             }
@@ -3675,8 +3733,23 @@ impl SessionActor {
                         stop = true;
                     }
                 }
+                Some(SessionCommand::ReleaseTurn { prompt_id }) => {
+                    self.release_turn(prompt_id);
+                }
             }
         }
+    }
+}
+
+fn stop_cause_from_outcome(outcome: &TurnOutcome) -> StopCause {
+    match outcome {
+        TurnOutcome::Completed { .. } | TurnOutcome::Empty | TurnOutcome::Steered { .. } => {
+            StopCause::Normal
+        }
+        TurnOutcome::Cancelled => StopCause::Cancel,
+        TurnOutcome::Error { .. } => StopCause::Error,
+        TurnOutcome::StationarityEnded => StopCause::Stationarity,
+        TurnOutcome::MaxTurnsReached { .. } => StopCause::RequestLimit,
     }
 }
 

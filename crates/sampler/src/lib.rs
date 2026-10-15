@@ -2,6 +2,7 @@ mod actor;
 mod budget;
 mod client;
 mod config;
+mod delivery;
 mod events;
 mod handle;
 mod image_prepare;

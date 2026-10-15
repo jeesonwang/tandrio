@@ -17,9 +17,9 @@ use crate::compact::merge_rewind_history;
 use crate::lease::SessionWriteLease;
 use crate::persist;
 use crate::usage::{
-    attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
-    is_provider_output_item, meta_path_for, notice_key, read_meta, write_meta_atomic, NoticeBook,
-    SessionMeta, TokenLedger,
+    attach_extension_context, estimate_items_tokens, estimate_items_tokens_excluding,
+    estimate_items_tokens_with_extension_context, is_provider_output_item, meta_path_for,
+    notice_key, read_meta, write_meta_atomic, NoticeBook, SessionMeta, TokenLedger,
 };
 use crate::{ChatError, ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
 
@@ -271,6 +271,10 @@ pub(crate) async fn run(
     let mut rewind_pause: Option<RewindPause> = None;
     let mut extension_context = String::new();
     let mut compact_revision = 0u64;
+    let mut boundary = persistence
+        .session_path()
+        .map(crate::model_context::ModelContextBoundary::load)
+        .unwrap_or_default();
     let mut rewind_history = persistence
         .session_path()
         .map(persist::load_rewind_history)
@@ -368,9 +372,45 @@ pub(crate) async fn run(
                         tools,
                         provider_scope,
                         context,
+                        &boundary,
                     )
                     .await,
                 );
+            }
+            ChatCommand::AssociatePrompt {
+                prompt_id,
+                prompt_index,
+                reply,
+            } => {
+                boundary.associate(&prompt_id, prompt_index);
+                let result = match persistence.session_path() {
+                    Some(path) => boundary.store(path),
+                    None => Ok(()),
+                };
+                let _ = reply.send(result);
+            }
+            ChatCommand::ExcludeTurn { prompt_id, reply } => {
+                boundary.exclude(&prompt_id);
+                let filtered =
+                    crate::model_context::omit_excluded_turns(&items, &boundary.excluded_indexes());
+                ledger.reset_after_exclusion(
+                    estimate_items_tokens_excluding(&filtered, &boundary.excluded_indexes()),
+                    filtered.len() as u64,
+                );
+                let result = match persistence.session_path() {
+                    Some(path) => boundary.store(path),
+                    None => Ok(()),
+                };
+                let _ = reply.send(result);
+            }
+            ChatCommand::HistoryEpoch { reply } => {
+                let _ = reply.send(snapshot(&failed, || history_epoch));
+            }
+            ChatCommand::ModelContextItems { reply } => {
+                let indexes = boundary.excluded_indexes();
+                let _ = reply.send(snapshot(&failed, || {
+                    crate::model_context::omit_excluded_turns(&items, &indexes)
+                }));
             }
             ChatCommand::Items { reply } => {
                 let _ = reply.send(snapshot(&failed, || items.clone()));
@@ -1103,6 +1143,7 @@ async fn repair_and_build(
     tools: Vec<protocol::ToolSpec>,
     provider_scope: protocol::ProviderScope,
     extension_context: String,
+    boundary: &crate::model_context::ModelContextBoundary,
 ) -> ChatResult<ChatRequest> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
@@ -1111,7 +1152,8 @@ async fn repair_and_build(
         let rewrite = persistence.rewrite(items).await;
         recover_committed_rewrite(persistence, rewrite, failed).await?;
     }
-    let mut request_items = items.clone();
+    let mut request_items =
+        crate::model_context::omit_excluded_turns(items, &boundary.excluded_indexes());
     attach_extension_context(&mut request_items, &extension_context);
     ledger.invalidate_if_generation_changed(extension_generation(&extension_context));
     let mut request = protocol::ConversationRequest::new(provider_scope, request_items, tools);

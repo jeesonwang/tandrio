@@ -32,6 +32,14 @@ use super::{
     TurnPreparation, TurnRequest,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreTurnPhase {
+    Executing,
+    CommittingConfig,
+    Draining,
+    Idle,
+}
+
 pub(crate) struct TurnFinished {
     pub prompt_id: String,
     pub outcome: TurnOutcome,
@@ -578,6 +586,14 @@ pub(crate) async fn process_conversation_turn(
     if let Ok(mut turn) = ctx.change_turn.lock() {
         *turn = prompt_index.to_string();
     }
+    ctx.events.set_turn(&target.prompt_id);
+    if let Err(error) = ctx
+        .chat
+        .associate_prompt_id(&target.prompt_id, prompt_index)
+        .await
+    {
+        return persistence_outcome(&ctx.events, error);
+    }
     ctx.rewind.begin_prompt(prompt_index);
     if ctx.rewind.agents_are_open() {
         ctx.rewind.mark_taint(CheckpointTaint::Subagent {
@@ -737,6 +753,26 @@ pub(crate) async fn process_conversation_turn(
             SampleOut::Response(response) => response,
             SampleOut::Outcome(outcome) => return outcome,
             SampleOut::Error(error) => {
+                if matches!(error, SamplingError::ProviderRefusal { .. }) {
+                    ctx.events
+                        .set_stop_cause(super::events::StopCause::ProviderRefusal);
+                    if let Err(exclude_error) = ctx
+                        .chat
+                        .exclude_turn_from_model_context(&target.prompt_id)
+                        .await
+                    {
+                        return persistence_outcome(&ctx.events, exclude_error);
+                    }
+                    return TurnOutcome::Error {
+                        message: error.to_string(),
+                    };
+                }
+                if matches!(error, SamplingError::BudgetExceeded { .. }) {
+                    ctx.events.set_stop_cause(super::events::StopCause::Error);
+                    return TurnOutcome::Error {
+                        message: error.to_string(),
+                    };
+                }
                 if error.is_context_overflow_hint()
                     && turn.allow(
                         CompactTrigger::Hard,
@@ -771,6 +807,20 @@ pub(crate) async fn process_conversation_turn(
         repair_assistant_tool_arguments(&mut response.items);
         let tool_calls = response.tool_calls();
         let stop_reason = response.stop_reason;
+        if stop_reason == Some(StopReason::ProviderRefusal) {
+            ctx.events
+                .set_stop_cause(super::events::StopCause::ProviderRefusal);
+            if let Err(error) = ctx
+                .chat
+                .exclude_turn_from_model_context(&target.prompt_id)
+                .await
+            {
+                return persistence_outcome(&ctx.events, error);
+            }
+        } else if stop_reason == Some(StopReason::MaxTokens) && tool_calls.is_empty() {
+            ctx.events
+                .set_stop_cause(super::events::StopCause::TokenLimit);
+        }
         if let Err(error) = validate_provider_state_limits(&response.items) {
             let message = error.to_string();
             let _ = ctx.events.send(SessionEvent::Error {
@@ -922,17 +972,33 @@ pub(crate) async fn drain_sample(
     // Drain events for this request until it completes, fails, is cancelled, or
     // the shared sampler event channel becomes unusable.
     let mut rx = sampler_events.lock().await;
+    let mut pending_text: Option<String> = None;
+    let mut opened_text = false;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
                 // submit and this cancel are sent sequentially by the same worker;
                 // even if the actor's best-effort cancel ran before registration,
                 // this cancellation happens after submit.
+                let _ = flush_text(events, &mut pending_text, &mut opened_text);
                 sampler.cancel(request_id);
                 return SampleOut::Outcome(TurnOutcome::Cancelled);
             }
             event = rx.recv() => match event {
                 Ok(event) => {
+                    sampler.release_delivered();
+                    if sampling_request_id(&event) != request_id {
+                        continue;
+                    }
+                    if events.is_reliable() {
+                        if let SamplingEvent::TextDelta { text, .. } = &event {
+                            pending_text.get_or_insert_with(String::new).push_str(text);
+                            continue;
+                        }
+                        if let Some(out) = flush_text(events, &mut pending_text, &mut opened_text) {
+                            return out;
+                        }
+                    }
                     if let Some(out) = handle_sample_event(event, request_id, events) {
                         return out;
                     }
@@ -952,6 +1018,47 @@ pub(crate) async fn drain_sample(
     }
 }
 
+fn flush_text(
+    events: &SessionEventSender,
+    pending_text: &mut Option<String>,
+    opened_text: &mut bool,
+) -> Option<SampleOut> {
+    let text = pending_text.take()?;
+    if !*opened_text && events.is_reliable() {
+        if let Ok((id, source)) = events.display_id(protocol::DisplayKind::Assistant) {
+            if let Some(out) = deliver_session(
+                events,
+                SessionEvent::DisplayStarted {
+                    id,
+                    kind: protocol::DisplayKind::Assistant,
+                    source,
+                },
+            ) {
+                return Some(out);
+            }
+        }
+        *opened_text = true;
+    }
+    deliver_session(events, SessionEvent::TextDelta { text })
+}
+
+fn deliver_session(events: &SessionEventSender, event: SessionEvent) -> Option<SampleOut> {
+    match events.send(event) {
+        Ok(()) => None,
+        Err(super::events::SessionSendError::Budget(_)) => {
+            events.set_stop_cause(super::events::StopCause::Error);
+            Some(SampleOut::Outcome(TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            }))
+        }
+        Err(super::events::SessionSendError::Closed(_)) => {
+            Some(SampleOut::Outcome(TurnOutcome::Error {
+                message: "session event channel closed".into(),
+            }))
+        }
+    }
+}
+
 fn handle_sample_event(
     event: SamplingEvent,
     request_id: &str,
@@ -962,28 +1069,19 @@ fn handle_sample_event(
     }
     match event {
         SamplingEvent::TextDelta { text, .. } => {
-            let _ = events.send(SessionEvent::TextDelta { text });
-            None
+            deliver_session(events, SessionEvent::TextDelta { text })
         }
         SamplingEvent::ReasoningDelta { text, .. } => {
-            let _ = events.send(SessionEvent::ReasoningDelta { text });
-            None
+            deliver_session(events, SessionEvent::ReasoningDelta { text })
         }
         SamplingEvent::Completed { response, .. } => Some(SampleOut::Response(response)),
         SamplingEvent::Error { error, .. } => Some(SampleOut::Error(error)),
-        SamplingEvent::StreamStarted { .. } => {
-            let _ = events.send(SessionEvent::StreamStarted);
-            None
-        }
+        SamplingEvent::StreamStarted { .. } => deliver_session(events, SessionEvent::StreamStarted),
         SamplingEvent::ToolCallDelta {
             tool_index, name, ..
-        } => {
-            let _ = events.send(SessionEvent::ToolCallWriting { tool_index, name });
-            None
-        }
+        } => deliver_session(events, SessionEvent::ToolCallWriting { tool_index, name }),
         SamplingEvent::Retrying { attempt, .. } => {
-            let _ = events.send(SessionEvent::Retrying { attempt });
-            None
+            deliver_session(events, SessionEvent::Retrying { attempt })
         }
     }
 }

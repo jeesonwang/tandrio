@@ -145,7 +145,12 @@ impl ChatCompletionsAccumulator {
                     }
                     "stop" | "end" => self.stop_reason = Some(StopReason::Stop),
                     "content_filter" => {
+                        self.stop_reason = Some(StopReason::ProviderRefusal);
                         self.note_fault("Provider finish_reason: content_filter".into(), true)
+                    }
+                    "refusal" => {
+                        self.stop_reason = Some(StopReason::ProviderRefusal);
+                        self.note_fault("Provider finish_reason: refusal".into(), true)
                     }
                     "network_error" => {
                         self.note_fault("Provider finish_reason: network_error".into(), false)

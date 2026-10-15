@@ -1,10 +1,16 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use protocol::{ImageSpan, InvocationOutcome, InvocationPhase, SkillInvocationDisplay};
+use protocol::{
+    ContentBudget, ContentReservation, DisplayKind, DisplaySource, ImageSpan, InvocationOutcome,
+    InvocationPhase, SkillInvocationDisplay,
+};
 use tokio::sync::mpsc;
 use tools::{SubagentSnapshot, ToolDisplayData};
+
+use super::event_identity::EventIdentity;
 
 use super::commands::{ExtensionOperationKind, TurnKey, TurnPreparation};
 use super::TurnOutcome;
@@ -30,6 +36,36 @@ pub struct QueuedPromptView {
 // backpressure cannot starve critical lifecycle and error notifications.
 const MAX_PENDING_TOOL_OUTPUT_COST: usize = 256 * 1024;
 const TOOL_OUTPUT_EVENT_OVERHEAD: usize = 64;
+const OUTBOX_MAX_ITEMS: usize = 1024;
+const OUTBOX_MAX_BYTES: usize = 128 * 1024 * 1024;
+const OUTBOX_RESERVED_ITEMS: usize = 32;
+const OUTBOX_RESERVED_BYTES: usize = 256 * 1024;
+
+pub type EventBudget = Arc<ContentBudget>;
+
+#[derive(Clone, Debug)]
+pub enum EventDeliveryPolicy {
+    Native,
+    Reliable(EventBudget),
+}
+
+/// Why a turn stopped. A resource failure is [`StopCause::Error`], not [`StopCause::Cancel`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopCause {
+    Normal,
+    TokenLimit,
+    RequestLimit,
+    ProviderRefusal,
+    Stationarity,
+    Cancel,
+    Error,
+}
+
+#[derive(Debug)]
+pub enum SessionSendError {
+    Closed(SessionEvent),
+    Budget(SessionEvent),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionOperation {
@@ -173,6 +209,32 @@ pub enum SessionEvent {
         agent_id: String,
         event: Box<SessionEvent>,
     },
+    /// Identity was persisted before this id became visible.
+    DisplayStarted {
+        id: String,
+        kind: DisplayKind,
+        source: DisplaySource,
+    },
+    CompactionStarted {
+        id: String,
+        source: DisplaySource,
+    },
+    CompactionSummary {
+        id: String,
+        text: String,
+    },
+    CompactionFinished {
+        id: String,
+    },
+    CommandTerminal {
+        id: String,
+        name: String,
+        ok: bool,
+    },
+    Stopped {
+        prompt_id: String,
+        cause: StopCause,
+    },
 }
 
 impl SessionEvent {
@@ -199,11 +261,31 @@ impl SessionEvent {
     }
 }
 
+struct Outbox {
+    items: usize,
+    bytes: usize,
+}
+
+struct Inflight {
+    reservation: Option<ContentReservation>,
+    outbox_items: usize,
+    outbox_bytes: usize,
+}
+
+struct DeliveryShared {
+    policy: Mutex<EventDeliveryPolicy>,
+    inflight: Mutex<VecDeque<Inflight>>,
+    outbox: Mutex<Outbox>,
+    stop_cause: Mutex<Option<StopCause>>,
+    identity: Mutex<EventIdentity>,
+}
+
 #[derive(Clone)]
 pub struct SessionEventSender {
     tx: mpsc::UnboundedSender<SessionEvent>,
     pending_tool_output_cost: Arc<AtomicUsize>,
     max_pending_tool_output_cost: usize,
+    shared: Arc<DeliveryShared>,
 }
 
 /// Observers can publish while the actor is alive without keeping its stream open.
@@ -212,11 +294,13 @@ pub(crate) struct WeakSessionEventSender {
     tx: mpsc::WeakUnboundedSender<SessionEvent>,
     pending_tool_output_cost: Arc<AtomicUsize>,
     max_pending_tool_output_cost: usize,
+    shared: Arc<DeliveryShared>,
 }
 
 pub struct SessionEventReceiver {
     rx: mpsc::UnboundedReceiver<SessionEvent>,
     pending_tool_output_cost: Arc<AtomicUsize>,
+    shared: Arc<DeliveryShared>,
 }
 
 pub fn session_event_channel() -> (SessionEventSender, SessionEventReceiver) {
@@ -228,30 +312,125 @@ fn session_event_channel_with_limit(
 ) -> (SessionEventSender, SessionEventReceiver) {
     let (tx, rx) = mpsc::unbounded_channel();
     let pending_tool_output_cost = Arc::new(AtomicUsize::new(0));
+    let shared = Arc::new(DeliveryShared {
+        policy: Mutex::new(EventDeliveryPolicy::Native),
+        inflight: Mutex::new(VecDeque::new()),
+        outbox: Mutex::new(Outbox { items: 0, bytes: 0 }),
+        stop_cause: Mutex::new(None),
+        identity: Mutex::new(EventIdentity::new(String::new(), String::new())),
+    });
     (
         SessionEventSender {
             tx,
             pending_tool_output_cost: pending_tool_output_cost.clone(),
             max_pending_tool_output_cost,
+            shared: Arc::clone(&shared),
         },
         SessionEventReceiver {
             rx,
             pending_tool_output_cost,
+            shared,
         },
     )
 }
 
 impl SessionEventSender {
+    pub fn with_policy(self, policy: EventDeliveryPolicy) -> Self {
+        *self
+            .shared
+            .policy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+        self
+    }
+
+    pub fn is_reliable(&self) -> bool {
+        matches!(
+            *self
+                .shared
+                .policy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            EventDeliveryPolicy::Reliable(_)
+        )
+    }
+
+    pub fn bind_identity(
+        &self,
+        session_id: &str,
+        executor_id: &str,
+        session_path: &std::path::Path,
+        history_epoch: u64,
+    ) {
+        let mut identity = self
+            .shared
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *identity = EventIdentity::new(session_id, executor_id);
+        identity.bind_session(session_path, history_epoch);
+    }
+
+    pub fn set_turn(&self, turn_id: &str) {
+        self.shared
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_turn(turn_id);
+    }
+
+    pub fn alloc_tool_display_id(&self, provider_call_id: &str) -> Result<String, String> {
+        if !self.is_reliable() {
+            return Ok(provider_call_id.to_string());
+        }
+        self.shared
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .alloc_tool_display_id(provider_call_id)
+    }
+
+    pub fn display_id(&self, kind: DisplayKind) -> Result<(String, DisplaySource), String> {
+        let mut identity = self
+            .shared
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = identity.display_id(kind)?;
+        let source = identity.source();
+        Ok((id, source))
+    }
+
+    pub fn set_stop_cause(&self, cause: StopCause) {
+        *self
+            .shared
+            .stop_cause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cause);
+    }
+
+    pub fn take_stop_cause(&self) -> Option<StopCause> {
+        self.shared
+            .stop_cause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
     pub(crate) fn downgrade(&self) -> WeakSessionEventSender {
         WeakSessionEventSender {
             tx: self.tx.downgrade(),
             pending_tool_output_cost: self.pending_tool_output_cost.clone(),
             max_pending_tool_output_cost: self.max_pending_tool_output_cost,
+            shared: Arc::clone(&self.shared),
         }
     }
 
     #[allow(clippy::result_large_err)]
-    pub fn send(&self, event: SessionEvent) -> Result<(), mpsc::error::SendError<SessionEvent>> {
+    pub fn send(&self, event: SessionEvent) -> Result<(), SessionSendError> {
+        if self.is_reliable() {
+            return self.send_reliable(event);
+        }
         let cost = tool_output_cost(&event);
         if cost > 0 && !self.reserve_tool_output(cost) {
             return Ok(());
@@ -263,9 +442,96 @@ impl SessionEventSender {
                     self.pending_tool_output_cost
                         .fetch_sub(cost, Ordering::AcqRel);
                 }
-                Err(error)
+                Err(SessionSendError::Closed(error.0))
             }
         }
+    }
+
+    fn send_reliable(&self, event: SessionEvent) -> Result<(), SessionSendError> {
+        let control = event_is_control(&event);
+        let bytes = event_payload_bytes(&event);
+        let budget = self.budget();
+        let reservation = if control {
+            None
+        } else if let Some(budget) = budget.as_ref() {
+            match budget.try_reserve(1, bytes) {
+                Ok(reservation) => Some(reservation),
+                Err(_) => return Err(SessionSendError::Budget(event)),
+            }
+        } else {
+            None
+        };
+        if !self.acquire_outbox(control, 1, bytes) {
+            return Err(SessionSendError::Budget(event));
+        }
+        match self.tx.send(event) {
+            Ok(()) => {
+                self.shared
+                    .inflight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push_back(Inflight {
+                        reservation,
+                        outbox_items: 1,
+                        outbox_bytes: bytes,
+                    });
+                Ok(())
+            }
+            Err(error) => {
+                self.release_outbox(1, bytes);
+                Err(SessionSendError::Closed(error.0))
+            }
+        }
+    }
+
+    fn budget(&self) -> Option<EventBudget> {
+        match &*self
+            .shared
+            .policy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            EventDeliveryPolicy::Reliable(budget) => Some(Arc::clone(budget)),
+            EventDeliveryPolicy::Native => None,
+        }
+    }
+
+    fn acquire_outbox(&self, control: bool, items: usize, bytes: usize) -> bool {
+        let mut outbox = self
+            .shared
+            .outbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (item_limit, byte_limit) = if control {
+            (OUTBOX_MAX_ITEMS, OUTBOX_MAX_BYTES)
+        } else {
+            (
+                OUTBOX_MAX_ITEMS.saturating_sub(OUTBOX_RESERVED_ITEMS),
+                OUTBOX_MAX_BYTES.saturating_sub(OUTBOX_RESERVED_BYTES),
+            )
+        };
+        let next_items = outbox.items.saturating_add(items);
+        let next_bytes = outbox.bytes.saturating_add(bytes);
+        if next_items > item_limit
+            || next_bytes > byte_limit
+            || next_items > OUTBOX_MAX_ITEMS
+            || next_bytes > OUTBOX_MAX_BYTES
+        {
+            return false;
+        }
+        outbox.items = next_items;
+        outbox.bytes = next_bytes;
+        true
+    }
+
+    fn release_outbox(&self, items: usize, bytes: usize) {
+        let mut outbox = self
+            .shared
+            .outbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        outbox.items = outbox.items.saturating_sub(items);
+        outbox.bytes = outbox.bytes.saturating_sub(bytes);
     }
 
     fn reserve_tool_output(&self, cost: usize) -> bool {
@@ -281,17 +547,15 @@ impl SessionEventSender {
 
 impl WeakSessionEventSender {
     #[allow(clippy::result_large_err)]
-    pub(crate) fn send(
-        &self,
-        event: SessionEvent,
-    ) -> Result<(), mpsc::error::SendError<SessionEvent>> {
+    pub(crate) fn send(&self, event: SessionEvent) -> Result<(), SessionSendError> {
         let Some(tx) = self.tx.upgrade() else {
-            return Err(mpsc::error::SendError(event));
+            return Err(SessionSendError::Closed(event));
         };
         SessionEventSender {
             tx,
             pending_tool_output_cost: self.pending_tool_output_cost.clone(),
             max_pending_tool_output_cost: self.max_pending_tool_output_cost,
+            shared: Arc::clone(&self.shared),
         }
         .send(event)
     }
@@ -300,14 +564,35 @@ impl WeakSessionEventSender {
 impl SessionEventReceiver {
     pub async fn recv(&mut self) -> Option<SessionEvent> {
         let event = self.rx.recv().await?;
-        self.release_tool_output(&event);
+        self.release_held(&event);
         Some(event)
     }
 
     pub fn try_recv(&mut self) -> Result<SessionEvent, mpsc::error::TryRecvError> {
         let event = self.rx.try_recv()?;
-        self.release_tool_output(&event);
+        self.release_held(&event);
         Ok(event)
+    }
+
+    fn release_held(&self, event: &SessionEvent) {
+        self.release_tool_output(event);
+        let Some(inflight) = self
+            .shared
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop_front()
+        else {
+            return;
+        };
+        let mut outbox = self
+            .shared
+            .outbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        outbox.items = outbox.items.saturating_sub(inflight.outbox_items);
+        outbox.bytes = outbox.bytes.saturating_sub(inflight.outbox_bytes);
+        drop(inflight.reservation);
     }
 
     fn release_tool_output(&self, event: &SessionEvent) {
@@ -316,6 +601,54 @@ impl SessionEventReceiver {
             self.pending_tool_output_cost
                 .fetch_sub(cost, Ordering::AcqRel);
         }
+    }
+}
+
+fn event_is_control(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::Stopped { .. }
+            | SessionEvent::TurnEnded { .. }
+            | SessionEvent::Error { .. }
+            | SessionEvent::StreamStarted
+            | SessionEvent::Retrying { .. }
+            | SessionEvent::OperationStarted { .. }
+            | SessionEvent::OperationFinished { .. }
+            | SessionEvent::PromptQueued { .. }
+            | SessionEvent::PromptQueueState { .. }
+            | SessionEvent::PromptStarted { .. }
+            | SessionEvent::PromptSteered { .. }
+            | SessionEvent::Usage { .. }
+            | SessionEvent::ModelWindows { .. }
+            | SessionEvent::DisplayStarted { .. }
+            | SessionEvent::CompactionStarted { .. }
+            | SessionEvent::CompactionFinished { .. }
+            | SessionEvent::CommandTerminal { .. }
+            | SessionEvent::Notice { .. }
+            | SessionEvent::ImagesOmitted
+            | SessionEvent::SkillInvocationUpdated { .. }
+            | SessionEvent::ExtensionOperationUpdated { .. }
+            | SessionEvent::McpServersUpdated { .. }
+            | SessionEvent::TurnPreparing { .. }
+            | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::ToolPhaseChanged { .. }
+    )
+}
+
+fn event_payload_bytes(event: &SessionEvent) -> usize {
+    match event {
+        SessionEvent::TextDelta { text }
+        | SessionEvent::ReasoningDelta { text }
+        | SessionEvent::Notice { text }
+        | SessionEvent::Error { message: text } => text.len(),
+        SessionEvent::ToolOutputDelta { text, .. } => text.len(),
+        SessionEvent::CompactionSummary { text, .. } => text.len(),
+        SessionEvent::ToolCallPrepared { summary, .. }
+        | SessionEvent::ToolStarted { summary, .. } => summary.len(),
+        SessionEvent::ToolFinished {
+            summary, preview, ..
+        } => summary.len() + preview.len(),
+        _ => 32,
     }
 }
 

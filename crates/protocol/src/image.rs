@@ -402,7 +402,12 @@ fn decode_within_limits(
         .with_guessed_format()
         .map_err(|_| INVALID_IMAGE_DATA)?;
     reader.limits(limits);
-    reader.decode().map_err(image_failure)
+    let image = reader.decode().map_err(image_failure)?;
+    let pixels = image.as_bytes().len();
+    if crate::charge_copy(pixels).is_err() {
+        return Err("content budget exceeded");
+    }
+    Ok(image)
 }
 
 fn image_failure(error: ImageError) -> &'static str {

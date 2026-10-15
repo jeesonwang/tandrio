@@ -58,6 +58,7 @@ pub fn scripted_handle_with_limits(
 ) -> (SamplerHandle, ScriptedProbe) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, _) = broadcast::channel(1024);
+    let sink = crate::delivery::SamplingSink::new(event_tx.clone());
     let submits = Arc::new(AtomicU32::new(0));
     let subscriptions = Arc::new(AtomicU32::new(0));
     let active_requests = Arc::new(AtomicU32::new(0));
@@ -79,6 +80,7 @@ pub fn scripted_handle_with_limits(
     let handle = SamplerHandle {
         cmd_tx: cmd_tx.clone(),
         event_tx: event_tx.clone(),
+        sink: sink.clone(),
         subscriptions,
         runtime: runtime.clone(),
         endpoint: Arc::new(Mutex::new(EndpointUpdate {
@@ -105,7 +107,7 @@ pub fn scripted_handle_with_limits(
     tokio::spawn(scripted_actor(
         cmd_rx,
         cmd_tx,
-        event_tx,
+        sink,
         runtime,
         windows_tx,
         scripts,
@@ -117,7 +119,7 @@ pub fn scripted_handle_with_limits(
 async fn scripted_actor(
     mut cmd_rx: mpsc::UnboundedReceiver<SamplerCommand>,
     cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
-    event_tx: broadcast::Sender<SamplingEvent>,
+    event_tx: crate::delivery::SamplingSink,
     runtime: Arc<Mutex<SamplerRuntimeConfig>>,
     windows_tx: tokio::sync::watch::Sender<(u64, u32)>,
     scripts: Vec<ScriptedResponse>,
@@ -209,7 +211,7 @@ async fn run_script(
     request_id: String,
     _request: ConversationRequest,
     cancel: CancellationToken,
-    event_tx: broadcast::Sender<SamplingEvent>,
+    event_tx: crate::delivery::SamplingSink,
 ) {
     if cancel.is_cancelled() {
         let _ = event_tx.send(SamplingEvent::Error {
@@ -276,7 +278,7 @@ async fn run_script(
 async fn hang_until_cancel(
     request_id: String,
     cancel: CancellationToken,
-    event_tx: broadcast::Sender<SamplingEvent>,
+    event_tx: crate::delivery::SamplingSink,
 ) {
     cancel.cancelled().await;
     let _ = event_tx.send(SamplingEvent::Error {

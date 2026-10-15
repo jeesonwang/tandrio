@@ -7,6 +7,7 @@ mod compact;
 mod handle;
 mod images;
 mod lease;
+mod model_context;
 mod persist;
 mod projection;
 pub mod rewind;
@@ -58,8 +59,8 @@ pub use session_preview::{
     TRANSCRIPT_PREVIEW_MAX_LINES, TRANSCRIPT_PREVIEW_SCAN_BYTES,
 };
 pub use usage::{
-    attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
-    TokenLedger,
+    attach_extension_context, estimate_items_tokens, estimate_items_tokens_excluding,
+    estimate_items_tokens_with_extension_context, TokenLedger,
 };
 
 use std::sync::Arc;

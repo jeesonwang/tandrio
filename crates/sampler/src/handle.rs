@@ -11,6 +11,7 @@ use crate::config::{
     SamplerConfig, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW,
     DEFAULT_MAX_COMPLETION_TOKENS,
 };
+use crate::delivery::SamplingSink;
 use crate::events::SamplingEvent;
 
 /// Absolute endpoint replacement. Omitted model windows are already resolved to
@@ -108,6 +109,7 @@ impl SamplerExternal {
 pub struct SamplerHandle {
     pub(crate) cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     pub(crate) event_tx: broadcast::Sender<SamplingEvent>,
+    pub(crate) sink: SamplingSink,
     pub(crate) subscriptions: Arc<AtomicU32>,
     pub(crate) runtime: Arc<Mutex<SamplerRuntimeConfig>>,
     pub(crate) endpoint: Arc<Mutex<EndpointUpdate>>,
@@ -123,6 +125,7 @@ impl Clone for SamplerHandle {
         Self {
             cmd_tx: self.cmd_tx.clone(),
             event_tx: self.event_tx.clone(),
+            sink: self.sink.clone(),
             subscriptions: Arc::clone(&self.subscriptions),
             runtime: Arc::clone(&self.runtime),
             endpoint: Arc::clone(&self.endpoint),
@@ -229,6 +232,7 @@ impl SamplerHandle {
         );
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, _) = broadcast::channel(1024);
+        let sink = SamplingSink::new(event_tx.clone());
         let subscriptions = Arc::new(AtomicU32::new(0));
         let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig {
             context_window: config.context_window,
@@ -241,7 +245,7 @@ impl SamplerHandle {
         tokio::spawn(actor::run(
             cmd_rx,
             cmd_tx.clone(),
-            event_tx.clone(),
+            sink.clone(),
             runtime.clone(),
             windows_tx.clone(),
             client.clone(),
@@ -250,6 +254,7 @@ impl SamplerHandle {
         Self {
             cmd_tx,
             event_tx,
+            sink,
             subscriptions,
             runtime,
             endpoint,
@@ -347,6 +352,16 @@ impl SamplerHandle {
         self.event_tx.subscribe()
     }
 
+    /// Shared connection content budget. `None` keeps the native sink.
+    pub fn set_content_budget(&self, budget: Option<Arc<protocol::ContentBudget>>) {
+        self.sink.set_budget(budget);
+    }
+
+    /// The shell consumed one sampling event from this sink.
+    pub fn release_delivered(&self) {
+        self.sink.release_one();
+    }
+
     pub fn context_window(&self) -> u64 {
         self.runtime_config().context_window
     }
@@ -442,12 +457,14 @@ mod tests {
     fn runtime_config_recovers_after_mutex_poisoning() {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, _) = broadcast::channel(1);
+        let sink = SamplingSink::new(event_tx.clone());
         let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig::default()));
         let (windows_tx, _) =
             watch::channel((DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS));
         let handle = SamplerHandle {
             cmd_tx,
             event_tx,
+            sink,
             subscriptions: Arc::new(AtomicU32::new(0)),
             runtime: runtime.clone(),
             endpoint: Arc::new(Mutex::new(EndpointUpdate::from_config(&sampler_config(

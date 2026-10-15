@@ -60,6 +60,7 @@ fn encode_chat_completions_inner(
     if let ReasoningRequest::Effort(effort) = &req.reasoning {
         body["reasoning_effort"] = json!(effort);
     }
+    super::charge_encoded_value(&body)?;
     Ok(body)
 }
 
@@ -109,6 +110,7 @@ fn pending_tool(tool: &ToolResultItem) -> Result<PendingTool<'_>, ProviderStateE
         urls.push(require_image_url(image)?);
     }
     Ok(PendingTool {
+        // Provider call id. A display id must not be written into this payload.
         call_id: unpack_responses_tool_id(&tool.tool_call_id).call_id,
         content: &tool.content,
         urls,

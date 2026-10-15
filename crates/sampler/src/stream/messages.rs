@@ -322,6 +322,7 @@ impl MessagesAccumulator {
                             self.stop_reason = Some(StopReason::Stop)
                         }
                         "refusal" => {
+                            self.stop_reason = Some(StopReason::ProviderRefusal);
                             let explanation = data
                                 .pointer("/delta/stop_details/explanation")
                                 .and_then(|value| value.as_str())
@@ -334,6 +335,7 @@ impl MessagesAccumulator {
                             self.note_fault(body, true);
                         }
                         "sensitive" => {
+                            self.stop_reason = Some(StopReason::ProviderRefusal);
                             self.note_fault("Provider stop_reason: sensitive".into(), true)
                         }
                         other => {

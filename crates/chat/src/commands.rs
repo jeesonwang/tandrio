@@ -133,4 +133,19 @@ pub(crate) enum ChatCommand {
     SealUncertainReceipt {
         reply: oneshot::Sender<Result<(), PromptInsertError>>,
     },
+    AssociatePrompt {
+        prompt_id: String,
+        prompt_index: u64,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
+    ExcludeTurn {
+        prompt_id: String,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
+    HistoryEpoch {
+        reply: oneshot::Sender<ChatResult<u64>>,
+    },
+    ModelContextItems {
+        reply: oneshot::Sender<ChatResult<Vec<ConversationItem>>>,
+    },
 }
