@@ -942,7 +942,7 @@ fn apply_session_catalog_limits(
         let Some(slot) = state.servers.get(name) else {
             continue;
         };
-        if slot.status != McpServerStatus::Ready {
+        if slot.status != McpServerStatus::Ready || slot.role != McpServerRole::ModelTools {
             continue;
         }
         total_tools = total_tools.saturating_add(slot.registrations.len());
@@ -955,7 +955,10 @@ fn apply_session_catalog_limits(
     }
     let mut rejected = Vec::new();
     for (name, slot) in state.servers.iter() {
-        if slot.status != McpServerStatus::Ready || protected.contains(name) {
+        if slot.status != McpServerStatus::Ready
+            || slot.role != McpServerRole::ModelTools
+            || protected.contains(name)
+        {
             continue;
         }
         let server_bytes = slot

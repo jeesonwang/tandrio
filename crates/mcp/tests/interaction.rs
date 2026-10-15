@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use tools::{
     BackendErrorKind, BackendOperationContext, ExecutionOwner, FileBackend, FileIntent,
-    ReadGuardPhase, TextSnapshot, WriteGuarantee, WritePrecondition,
+    PathIdentity, ReadGuardPhase, TextSnapshot, WriteGuarantee, WritePrecondition,
 };
 
 fn source() -> McpSource {
@@ -356,6 +356,379 @@ async fn helper_tools_stay_out_of_the_model_catalog() {
     injected.shutdown().await.expect("shutdown");
 }
 
+#[tokio::test]
+async fn review_fix_incomplete_snapshot_is_not_missing() {
+    let transport = Arc::new(ResultTransport::new(|method, params| {
+        let path = params
+            .pointer("/path")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let body = match (method, path) {
+            ("workspace/read", "empty") => json!({}),
+            ("workspace/read", "text-only") => json!({"text": "hello"}),
+            ("workspace/read", "revision-only") => json!({"revision": "r1"}),
+            ("workspace/read", "missing") => json!({"missing": true}),
+            ("workspace/read", "present") => json!({"text": "hello", "revision": "r1"}),
+            ("workspace/write", "bare") => json!({"operationId": "op-bare"}),
+            ("workspace/write", "partial") => json!({"operationId": "op-partial", "text": "next"}),
+            ("workspace/write", "full") => {
+                json!({"operationId": "op-full", "text": "next", "revision": "r2"})
+            }
+            _ => json!({"unexpected": method}),
+        };
+        Ok(body)
+    }));
+    let backend = workspace_backend(transport);
+    let op = operation(CancellationToken::new());
+    let mut problems = Vec::new();
+
+    match backend.read_text(&workspace_identity("empty"), &op).await {
+        Err(err) if err.kind() == BackendErrorKind::Io => {}
+        other => problems.push(format!(
+            "success body without text or revision must be an error, not Missing: {other:?}"
+        )),
+    }
+    match backend
+        .read_text(&workspace_identity("text-only"), &op)
+        .await
+    {
+        Err(err) if err.kind() == BackendErrorKind::Io => {}
+        other => problems.push(format!("text without revision must be an error: {other:?}")),
+    }
+    match backend
+        .read_text(&workspace_identity("revision-only"), &op)
+        .await
+    {
+        Err(err) if err.kind() == BackendErrorKind::Io => {}
+        other => problems.push(format!("revision without text must be an error: {other:?}")),
+    }
+    match backend.read_text(&workspace_identity("missing"), &op).await {
+        Ok(TextSnapshot::Missing) => {}
+        other => problems.push(format!("missing: true must be Missing: {other:?}")),
+    }
+    match backend.read_text(&workspace_identity("present"), &op).await {
+        Ok(TextSnapshot::Present { text, revision }) => {
+            if text != "hello" || revision.token != "r1" {
+                problems.push(format!(
+                    "present snapshot changed: {text} {}",
+                    revision.token
+                ));
+            }
+        }
+        other => problems.push(format!("complete read must stay Present: {other:?}")),
+    }
+
+    match backend
+        .write_text(
+            &workspace_identity("bare"),
+            "next",
+            WritePrecondition::None,
+            &op,
+        )
+        .await
+    {
+        Ok(receipt) if receipt.after.is_none() && receipt.operation_id == "op-bare" => {}
+        other => problems.push(format!(
+            "write receipt without text or revision must keep after: None, not Missing: {other:?}"
+        )),
+    }
+    match backend
+        .write_text(
+            &workspace_identity("partial"),
+            "next",
+            WritePrecondition::None,
+            &op,
+        )
+        .await
+    {
+        Ok(receipt) if receipt.after.is_none() => {}
+        other => problems.push(format!(
+            "write receipt missing revision must keep after: None: {other:?}"
+        )),
+    }
+    match backend
+        .write_text(
+            &workspace_identity("full"),
+            "next",
+            WritePrecondition::None,
+            &op,
+        )
+        .await
+    {
+        Ok(receipt) => match receipt.after {
+            Some(TextSnapshot::Present { text, revision })
+                if text == "next"
+                    && revision.token == "r2"
+                    && receipt.operation_id == "op-full" => {}
+            other => problems.push(format!("complete write after-read changed: {other:?}")),
+        },
+        Err(err) => problems.push(format!("complete write failed: {err}")),
+    }
+
+    assert!(
+        problems.is_empty(),
+        "incomplete workspace snapshots must not look absent:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn review_fix_foreign_identity_is_rejected_before_rpc() {
+    let transport = Arc::new(ResultTransport::new(|_method, _params| {
+        Ok(json!({"text": "nope", "revision": "r", "bytes": "aGVsbG8=", "entries": []}))
+    }));
+    let backend = workspace_backend(Arc::clone(&transport) as Arc<dyn McpMessageTransport>);
+    let op = operation(CancellationToken::new());
+    let foreign = [
+        PathIdentity {
+            authority: "native".into(),
+            namespace: "ns-1".into(),
+            logical_path: PathBuf::from("note.txt"),
+            verified: "other".into(),
+        },
+        PathIdentity {
+            authority: backend.authority(),
+            namespace: "other-ns".into(),
+            logical_path: PathBuf::from("note.txt"),
+            verified: "other".into(),
+        },
+        PathIdentity {
+            authority: "mcp:other-ns".into(),
+            namespace: "other-ns".into(),
+            logical_path: PathBuf::from("secret.txt"),
+            verified: "other".into(),
+        },
+    ];
+    let mut problems = Vec::new();
+    for path in &foreign {
+        transport.clear();
+        let label = format!("{} / {}", path.authority, path.namespace);
+        match backend.read_text(path, &op).await {
+            Err(err)
+                if err.kind() == BackendErrorKind::Denied && transport.methods().is_empty() => {}
+            other => problems.push(format!(
+                "read_text {label}: {other:?} rpc={:?}",
+                transport.methods()
+            )),
+        }
+        transport.clear();
+        match backend.read_binary(path, &op).await {
+            Err(err)
+                if err.kind() == BackendErrorKind::Denied && transport.methods().is_empty() => {}
+            other => problems.push(format!(
+                "read_binary {label}: {other:?} rpc={:?}",
+                transport.methods()
+            )),
+        }
+        transport.clear();
+        match backend.list_dir(path, &op).await {
+            Err(err)
+                if err.kind() == BackendErrorKind::Denied && transport.methods().is_empty() => {}
+            other => problems.push(format!(
+                "list_dir {label}: {other:?} rpc={:?}",
+                transport.methods()
+            )),
+        }
+        transport.clear();
+        match backend
+            .write_text(
+                path,
+                "overwrite",
+                WritePrecondition::CheckRevision(tools::TextRevision { token: "r1".into() }),
+                &op,
+            )
+            .await
+        {
+            Err(err)
+                if err.kind() == BackendErrorKind::Denied && transport.methods().is_empty() => {}
+            other => problems.push(format!(
+                "write_text {label}: {other:?} rpc={:?}",
+                transport.methods()
+            )),
+        }
+    }
+    transport.clear();
+    match backend
+        .read_text(&workspace_identity("note.txt"), &op)
+        .await
+    {
+        Ok(TextSnapshot::Present { .. }) if transport.methods() == ["workspace/read"] => {}
+        other => problems.push(format!(
+            "this backend's identity must still read: {other:?} rpc={:?}",
+            transport.methods()
+        )),
+    }
+    assert!(
+        problems.is_empty(),
+        "foreign workspace identity must be rejected before RPC:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[tokio::test]
+async fn review_fix_sent_write_is_commit_unknown_unless_server_rejects() {
+    let op = operation(CancellationToken::new());
+    let cases = [
+        (
+            McpRpcError::new(-32603, "request timeout after 30s", None),
+            BackendErrorKind::CommitUnknown,
+        ),
+        (
+            McpRpcError::new(-32603, "Transport closed", None),
+            BackendErrorKind::CommitUnknown,
+        ),
+        (
+            McpRpcError::new(-32603, "Transport send error: broken pipe", None),
+            BackendErrorKind::CommitUnknown,
+        ),
+        (McpRpcError::cancelled(), BackendErrorKind::CommitUnknown),
+        (
+            McpRpcError::new(-32602, "invalid params", None),
+            BackendErrorKind::Io,
+        ),
+        (
+            McpRpcError::new(-32603, "Internal error", Some(json!({"server": true}))),
+            BackendErrorKind::Io,
+        ),
+    ];
+    let mut problems = Vec::new();
+    for (fail, expected) in cases {
+        let fail_for_handler = fail.clone();
+        let transport = Arc::new(ResultTransport::new(move |method, _params| {
+            if method == "workspace/write" {
+                Err(fail_for_handler.clone())
+            } else {
+                Ok(json!({"revision": "r1", "text": "old"}))
+            }
+        }));
+        let backend = workspace_backend(transport.clone());
+        let err = match backend
+            .write_text(
+                &workspace_identity("note.txt"),
+                "next",
+                WritePrecondition::None,
+                &op,
+            )
+            .await
+        {
+            Err(err) => err,
+            Ok(receipt) => {
+                problems.push(format!("{} became a receipt: {receipt:?}", fail.message));
+                continue;
+            }
+        };
+        if transport.methods() != ["workspace/write"] {
+            problems.push(format!(
+                "{} did not send exactly the write RPC: {:?}",
+                fail.message,
+                transport.methods()
+            ));
+        }
+        if err.kind() != expected {
+            problems.push(format!(
+                "{} after the write was sent: got {:?} ({}) want {expected:?}",
+                fail.message,
+                err.kind(),
+                err
+            ));
+        }
+        if expected == BackendErrorKind::CommitUnknown {
+            if err.operation_id.as_deref().unwrap_or("").is_empty()
+                || err.owner.as_ref().map(|owner| owner.session_id.as_str()) != Some("sess-9")
+                || err.proved_unstarted()
+            {
+                problems.push(format!(
+                    "{} commit_unknown lost id/owner or looked unstarted: {err:?}",
+                    fail.message
+                ));
+            }
+        }
+    }
+
+    let revision_timeout = McpRpcError::new(-32603, "request timeout after 30s", None);
+    let transport = Arc::new(ResultTransport::new(move |method, _params| {
+        if method == "workspace/revision" {
+            Err(revision_timeout.clone())
+        } else {
+            Ok(json!({"operationId": "op-should-not", "text": "x", "revision": "r2"}))
+        }
+    }));
+    let backend = workspace_backend(transport.clone());
+    match backend
+        .write_text(
+            &workspace_identity("note.txt"),
+            "next",
+            WritePrecondition::CheckRevision(tools::TextRevision { token: "r1".into() }),
+            &op,
+        )
+        .await
+    {
+        Err(err)
+            if err.kind() == BackendErrorKind::Io
+                && transport.methods() == ["workspace/revision"] => {}
+        other => problems.push(format!(
+            "timeout before the write RPC must stay a normal failure: {other:?} rpc={:?}",
+            transport.methods()
+        )),
+    }
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let transport = Arc::new(ResultTransport::new(|_method, _params| {
+        Ok(json!({"operationId": "op-should-not", "text": "x", "revision": "r2"}))
+    }));
+    let backend = workspace_backend(transport.clone());
+    match backend
+        .write_text(
+            &workspace_identity("note.txt"),
+            "next",
+            WritePrecondition::None,
+            &operation(cancel),
+        )
+        .await
+    {
+        Err(err)
+            if err.kind() == BackendErrorKind::Cancelled
+                && err.proved_unstarted()
+                && transport.methods().is_empty() => {}
+        other => problems.push(format!(
+            "cancel before the write RPC must stay proved unstarted: {other:?} rpc={:?}",
+            transport.methods()
+        )),
+    }
+
+    assert!(
+        problems.is_empty(),
+        "a sent write is commit_unknown unless the server rejected it:\n{}",
+        problems.join("\n")
+    );
+}
+
+fn workspace_binding() -> McpWorkspaceBinding {
+    McpWorkspaceBinding {
+        namespace: "ns-1".into(),
+        read_method: "workspace/read".into(),
+        write_method: "workspace/write".into(),
+        directory_method: "workspace/list".into(),
+        binary_method: "workspace/binary".into(),
+        metadata_method: "workspace/metadata".into(),
+        revision_method: "workspace/revision".into(),
+    }
+}
+
+fn workspace_backend(transport: Arc<dyn McpMessageTransport>) -> McpWorkspaceBackend {
+    McpWorkspaceBackend::new(workspace_binding(), transport, source())
+}
+
+fn workspace_identity(path: &str) -> PathIdentity {
+    PathIdentity {
+        authority: "mcp:ns-1".into(),
+        namespace: "ns-1".into(),
+        logical_path: PathBuf::from(path),
+        verified: "from-server".into(),
+    }
+}
+
 fn operation(cancel: CancellationToken) -> BackendOperationContext {
     BackendOperationContext {
         owner: ExecutionOwner {
@@ -403,6 +776,52 @@ impl McpMessageTransport for ScriptedTransport {
         }
         self.calls.lock().expect("calls").push(method.to_string());
         Ok((self.handler)(method, &params.unwrap_or(Value::Null)))
+    }
+
+    async fn notify(&self, method: &str, _params: Option<Value>) -> Result<(), McpRpcError> {
+        self.calls.lock().expect("calls").push(method.to_string());
+        Ok(())
+    }
+
+    fn notification_stream(&self) -> McpNotificationStream {
+        Box::pin(futures::stream::pending())
+    }
+}
+
+struct ResultTransport {
+    handler: Box<dyn Fn(&str, &Value) -> Result<Value, McpRpcError> + Send + Sync>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl ResultTransport {
+    fn new(
+        handler: impl Fn(&str, &Value) -> Result<Value, McpRpcError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            handler: Box::new(handler),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.calls.lock().expect("calls").clone()
+    }
+
+    fn clear(&self) {
+        self.calls.lock().expect("calls").clear();
+    }
+}
+
+#[async_trait]
+impl McpMessageTransport for ResultTransport {
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        _cancel: CancellationToken,
+    ) -> Result<Value, McpRpcError> {
+        self.calls.lock().expect("calls").push(method.to_string());
+        (self.handler)(method, params.as_ref().unwrap_or(&Value::Null))
     }
 
     async fn notify(&self, method: &str, _params: Option<Value>) -> Result<(), McpRpcError> {

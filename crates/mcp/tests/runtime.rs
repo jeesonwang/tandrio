@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mcp::{fixture_fault_bin, fixture_server_bin, McpRuntime, McpServerConfig, McpServerStatus};
+use mcp::{
+    fixture_fault_bin, fixture_server_bin, McpRuntime, McpServerConfig, McpServerRole,
+    McpServerStatus,
+};
 use tokio_util::sync::CancellationToken;
 use tools::{ToolBridge, ToolContext};
 
@@ -546,6 +549,49 @@ async fn session_catalog_limit_fails_overflowing_server() {
     assert!(names.iter().any(|name| name == "alpha__t000"));
     assert!(names.iter().any(|name| name == "beta__t000"));
     assert!(!names.iter().any(|name| name.starts_with("omega__")));
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn review_fix_helper_tools_do_not_spend_session_tool_budget() {
+    let mut helper_a = bulk("a-helper", 256);
+    helper_a.role = McpServerRole::WorkspaceHelper;
+    let mut helper_b = bulk("b-helper", 256);
+    helper_b.role = McpServerRole::WorkspaceHelper;
+    let docs = bulk("z-docs", 1);
+    let runtime = McpRuntime::new(map([helper_a, helper_b, docs]), std::env::temp_dir());
+    runtime
+        .initialize(CancellationToken::new())
+        .await
+        .expect("initialize");
+    let snap = runtime.snapshot();
+    assert_eq!(
+        snap.statuses.get("a-helper"),
+        Some(&McpServerStatus::Ready),
+        "helper must stay ready: {:?}",
+        snap.statuses
+    );
+    assert_eq!(
+        snap.statuses.get("b-helper"),
+        Some(&McpServerStatus::Ready),
+        "helper must stay ready: {:?}",
+        snap.statuses
+    );
+    assert_eq!(
+        snap.statuses.get("z-docs"),
+        Some(&McpServerStatus::Ready),
+        "helper registrations crowded out the later model server: statuses={:?} errors={:?}",
+        snap.statuses,
+        snap.last_errors
+    );
+    let names = tool_names(&runtime);
+    assert!(
+        names
+            .iter()
+            .all(|name| !name.starts_with("a-helper__") && !name.starts_with("b-helper__")),
+        "helper tools entered the model catalog: {names:?}"
+    );
+    assert_eq!(names, vec!["z-docs__t000".to_string()], "{names:?}");
     runtime.shutdown().await.expect("shutdown");
 }
 

@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -50,6 +51,25 @@ impl McpWorkspaceBackend {
         }
     }
 
+    fn ensure_identity(&self, path: &PathIdentity) -> BackendResult<()> {
+        if path.authority != self.authority() || path.namespace != self.binding.namespace {
+            return Err(BackendError::denied(
+                "path identity is not from this backend",
+            ));
+        }
+        Ok(())
+    }
+
+    fn request_params(&self, params: Value) -> Value {
+        let mut body = match params {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        body.insert("namespace".into(), json!(self.binding.namespace));
+        body.insert("sessionId".into(), json!(self.source.session_id));
+        Value::Object(body)
+    }
+
     async fn call(
         &self,
         method: &str,
@@ -59,14 +79,8 @@ impl McpWorkspaceBackend {
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled_before_start());
         }
-        let mut body = match params {
-            Value::Object(map) => map,
-            _ => serde_json::Map::new(),
-        };
-        body.insert("namespace".into(), json!(self.binding.namespace));
-        body.insert("sessionId".into(), json!(self.source.session_id));
         self.transport
-            .request(method, Some(Value::Object(body)), op.cancel.clone())
+            .request(method, Some(self.request_params(params)), op.cancel.clone())
             .await
             .map_err(backend_rpc)
     }
@@ -122,6 +136,7 @@ impl FileBackend for McpWorkspaceBackend {
         path: &PathIdentity,
         op: &BackendOperationContext,
     ) -> BackendResult<TextSnapshot> {
+        self.ensure_identity(path)?;
         let value = self
             .call(
                 &self.binding.read_method,
@@ -129,7 +144,7 @@ impl FileBackend for McpWorkspaceBackend {
                 op,
             )
             .await?;
-        Ok(snapshot_from_value(&value))
+        snapshot_from_value(&value)
     }
 
     async fn write_text(
@@ -142,6 +157,7 @@ impl FileBackend for McpWorkspaceBackend {
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled_before_start());
         }
+        self.ensure_identity(path)?;
         match &precondition {
             WritePrecondition::AtomicRevision(_) => {
                 return Err(BackendError::unsupported(
@@ -168,22 +184,31 @@ impl FileBackend for McpWorkspaceBackend {
             }
             WritePrecondition::None => {}
         }
+        if op.cancel.is_cancelled() {
+            return Err(BackendError::cancelled_before_start());
+        }
+        let local_id = next_write_operation_id();
         let written = self
-            .call(
+            .transport
+            .request(
                 &self.binding.write_method,
-                json!({"path": path_string(&path.logical_path), "text": text}),
-                op,
+                Some(self.request_params(
+                    json!({"path": path_string(&path.logical_path), "text": text}),
+                )),
+                op.cancel.clone(),
             )
-            .await?;
+            .await
+            .map_err(|err| write_sent_error(err, op, &local_id))?;
         let operation_id = written
             .get("operationId")
             .or_else(|| written.get("operation_id"))
             .and_then(Value::as_str)
-            .unwrap_or("mcp-write")
+            .filter(|id| !id.is_empty())
+            .unwrap_or(local_id.as_str())
             .to_string();
         Ok(WriteReceipt {
             operation_id,
-            after: Some(snapshot_from_value(&written)),
+            after: snapshot_from_value(&written).ok(),
             guarantee: WriteGuarantee::BestEffort,
         })
     }
@@ -193,6 +218,7 @@ impl FileBackend for McpWorkspaceBackend {
         path: &PathIdentity,
         op: &BackendOperationContext,
     ) -> BackendResult<Vec<u8>> {
+        self.ensure_identity(path)?;
         let value = self
             .call(
                 &self.binding.binary_method,
@@ -217,6 +243,7 @@ impl FileBackend for McpWorkspaceBackend {
         path: &PathIdentity,
         op: &BackendOperationContext,
     ) -> BackendResult<Vec<DirectoryEntry>> {
+        self.ensure_identity(path)?;
         let value = self
             .call(
                 &self.binding.directory_method,
@@ -247,26 +274,55 @@ impl FileBackend for McpWorkspaceBackend {
     }
 }
 
-fn snapshot_from_value(value: &Value) -> TextSnapshot {
+fn snapshot_from_value(value: &Value) -> BackendResult<TextSnapshot> {
     if value.get("missing").and_then(Value::as_bool) == Some(true) {
-        return TextSnapshot::Missing;
+        return Ok(TextSnapshot::Missing);
     }
-    if value.get("text").is_none() && value.get("revision").is_none() {
-        return TextSnapshot::Missing;
-    }
-    TextSnapshot::Present {
-        text: value
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+    let Some(text) = value.get("text").and_then(Value::as_str) else {
+        return Err(BackendError::io("workspace snapshot is missing text"));
+    };
+    let Some(revision) = value.get("revision").and_then(Value::as_str) else {
+        return Err(BackendError::io("workspace snapshot is missing revision"));
+    };
+    Ok(TextSnapshot::Present {
+        text: text.to_string(),
         revision: TextRevision {
-            token: value
-                .get("revision")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+            token: revision.to_string(),
         },
+    })
+}
+
+fn next_write_operation_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("mcp-write-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Local timeout, transport loss, and cancel after `request` returns do not
+/// prove the server rejected the write. rmcp stringifies those as `-32603`
+/// Display text or the local cancel code; a JSON-RPC error keeps its own
+/// code and message.
+fn rpc_outcome_unknown(err: &McpRpcError) -> bool {
+    if err.code == -32800 {
+        return true;
+    }
+    if err.code != -32603 {
+        return false;
+    }
+    let message = err.message.as_str();
+    message.starts_with("request timeout after ")
+        || message.starts_with("Transport send error")
+        || message == "Transport closed"
+}
+
+fn write_sent_error(
+    err: McpRpcError,
+    op: &BackendOperationContext,
+    operation_id: &str,
+) -> BackendError {
+    if rpc_outcome_unknown(&err) {
+        BackendError::commit_unknown(operation_id, op.owner.clone(), err.to_string())
+    } else {
+        backend_rpc(err)
     }
 }
 
