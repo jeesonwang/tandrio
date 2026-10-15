@@ -216,6 +216,11 @@ impl ChatPersistence {
     async fn reopen_file_writer(&mut self) -> ChatResult<()> {
         match self {
             Self::File { path, writer, .. } => {
+                if persist::fault::take_fail_reopen_after_rewrite(path) {
+                    return Err(ChatError::PersistenceFailed(
+                        "injected reopen after rewrite".into(),
+                    ));
+                }
                 *writer = persist::open_private_append(path).await?;
                 Ok(())
             }
@@ -935,8 +940,9 @@ async fn append_client_user(
             return Err(client_content::reject_uncommitted(prepared));
         }
         if failed.is_some() {
-            let _ = prepared.disarm();
-            return Err(PromptInsertError::CommitUnknown);
+            // The repair replace committed, but the writer did not reopen.
+            // The client user was never appended.
+            return Err(client_content::reject_uncommitted(prepared));
         }
     }
     if let Err(error) = persistence.append(&stored).await {

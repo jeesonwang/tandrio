@@ -170,9 +170,20 @@ impl ChatStateHandle {
             None => false,
         };
         let repaired = persist::fill_missing_tool_results(&mut items);
-        let (file, format) = if system_changed || env_changed || repaired > 0 {
+        // A skipped terminated line may be the only copy of a content reference.
+        // Keep those raw bytes across a repair rewrite; without them, do not rewrite.
+        let keep_skipped = transcript.skipped_terminated_line;
+        let rewrite_items = (system_changed || env_changed || repaired > 0)
+            && (!keep_skipped || !transcript.skipped_raw_lines.is_empty());
+        let (file, format) = if rewrite_items {
+            let rewritten = if keep_skipped {
+                persist::rewrite_jsonl_keeping_raw(&path, &items, &transcript.skipped_raw_lines)
+                    .await?
+            } else {
+                persist::rewrite_jsonl(&path, &items).await?
+            };
             (
-                persist::rewrite_jsonl(&path, &items).await?,
+                rewritten,
                 persist::PersistenceFormat::from_schema_version(persist::jsonl_header_for_items(
                     &items,
                 )),

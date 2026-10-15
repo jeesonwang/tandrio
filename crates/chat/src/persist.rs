@@ -397,6 +397,8 @@ pub(crate) struct JsonlTranscript {
     pub version: u32,
     pub items: Vec<ConversationItem>,
     pub skipped_terminated_line: bool,
+    /// Newline-terminated lines that failed to parse, including their delimiter.
+    pub skipped_raw_lines: Vec<Vec<u8>>,
 }
 
 pub(crate) fn read_jsonl(path: &Path) -> ChatResult<(u32, Vec<ConversationItem>)> {
@@ -413,6 +415,7 @@ pub(crate) fn read_jsonl_transcript(path: &Path) -> ChatResult<JsonlTranscript> 
     let mut version = 1u32;
     let mut seen_nonempty = false;
     let mut skipped_terminated_line = false;
+    let mut skipped_raw_lines = Vec::new();
     loop {
         buf.clear();
         // Bound the allocation before looking for a delimiter. The extra two
@@ -443,6 +446,7 @@ pub(crate) fn read_jsonl_transcript(path: &Path) -> ChatResult<JsonlTranscript> 
             Err(_) => {
                 if has_newline {
                     skipped_terminated_line = true;
+                    skipped_raw_lines.push(buf.clone());
                     MalformedJsonlSkip::new(line, n, JsonlErrorKind::Utf8).warn();
                 }
                 continue;
@@ -465,6 +469,7 @@ pub(crate) fn read_jsonl_transcript(path: &Path) -> ChatResult<JsonlTranscript> 
             Err(_) => {
                 if has_newline {
                     skipped_terminated_line = true;
+                    skipped_raw_lines.push(buf.clone());
                     MalformedJsonlSkip::new(line, n, JsonlErrorKind::Json).warn();
                 }
             }
@@ -474,6 +479,7 @@ pub(crate) fn read_jsonl_transcript(path: &Path) -> ChatResult<JsonlTranscript> 
         version,
         items,
         skipped_terminated_line,
+        skipped_raw_lines,
     })
 }
 
@@ -591,7 +597,16 @@ pub(crate) async fn rewrite_jsonl(
     path: &Path,
     items: &[ConversationItem],
 ) -> ChatResult<tokio::fs::File> {
-    write_jsonl_file_atomic(path, items).await?;
+    rewrite_jsonl_keeping_raw(path, items, &[]).await
+}
+
+/// Atomic rewrite that appends unparsed newline-terminated lines after the items.
+pub(crate) async fn rewrite_jsonl_keeping_raw(
+    path: &Path,
+    items: &[ConversationItem],
+    raw_lines: &[Vec<u8>],
+) -> ChatResult<tokio::fs::File> {
+    write_jsonl_file_atomic_keeping_raw(path, items, raw_lines).await?;
     Ok(open_private_append(path).await?)
 }
 
@@ -617,13 +632,21 @@ pub(crate) async fn write_jsonl_file_atomic(
     path: &Path,
     items: &[ConversationItem],
 ) -> ChatResult<()> {
+    write_jsonl_file_atomic_keeping_raw(path, items, &[]).await
+}
+
+pub(crate) async fn write_jsonl_file_atomic_keeping_raw(
+    path: &Path,
+    items: &[ConversationItem],
+    raw_lines: &[Vec<u8>],
+) -> ChatResult<()> {
     let tmp = {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".tmp");
         path.with_file_name(name)
     };
     let result = async {
-        write_jsonl_file(&tmp, items).await?;
+        write_jsonl_file_keeping_raw(&tmp, items, raw_lines).await?;
         if fault::take_fail_atomic_replace(path) {
             return Err(ChatError::PersistenceFailed(
                 "injected atomic replace failure".into(),
@@ -645,10 +668,24 @@ pub(crate) async fn write_jsonl_file_atomic(
 }
 
 pub(crate) async fn write_jsonl_file(path: &Path, items: &[ConversationItem]) -> ChatResult<()> {
+    write_jsonl_file_keeping_raw(path, items, &[]).await
+}
+
+async fn write_jsonl_file_keeping_raw(
+    path: &Path,
+    items: &[ConversationItem],
+    raw_lines: &[Vec<u8>],
+) -> ChatResult<()> {
     let mut file = open_private_create(path).await?;
     write_header(&mut file, jsonl_header_for_items(items)).await?;
     for item in items {
         write_item(&mut file, item).await?;
+    }
+    for line in raw_lines {
+        file.write_all(line).await?;
+        if !line.ends_with(b"\n") {
+            file.write_all(b"\n").await?;
+        }
     }
     file.flush().await?;
     file.sync_data().await?;

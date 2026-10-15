@@ -537,6 +537,101 @@ async fn uncommitted_tool_repair_does_not_append_client_user() {
     assert!(!raw.contains("msg-repair-uncommitted"));
 }
 
+#[tokio::test]
+async fn reopen_after_rewrite_failure_reports_unwritten_client_user() {
+    let (_dir, path, chat) = spawn().await;
+    chat.push_item(ConversationItem::assistant(
+        "calling",
+        vec![protocol::ToolCall {
+            id: "call-3".into(),
+            name: "demo".into(),
+            arguments: "{}".into(),
+        }],
+    ))
+    .await
+    .unwrap();
+    let store = ClientContentStore::open(&path).unwrap();
+    let staged = store.stage(blocks("reopen-unwritten")).await.unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let content_path = store.resolve(prepared.content_ref()).unwrap();
+    let meta = protocol::ClientMessageMeta {
+        message_id: "msg-reopen-unwritten".into(),
+        content_ref: prepared.content_ref().clone(),
+        history_epoch: 0,
+    };
+    // rewrite() consumes the first fault after the replace commits.
+    // The second makes recover's reopen_file_writer fail before the user append.
+    chat::persist_fault::fail_reopen_after_rewrite_for(path.clone());
+    chat::persist_fault::fail_reopen_after_rewrite_for(path.clone());
+    let rejected = chat
+        .append_client_user(user_item("reopen-unwritten"), prepared, meta)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rejected,
+        chat::PromptInsertError::NotInserted,
+        "CommitUnknown after a proved-unwritten user when reopen fails, got {rejected:?}"
+    );
+    assert!(
+        !content_path.exists(),
+        "unreferenced sidecar must be reclaimed when reopen fails after a committed repair"
+    );
+    assert!(chat.items().await.is_err(), "session stays failed");
+    drop(chat);
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("reopen-unwritten"), "{raw}");
+    assert!(!raw.contains("msg-reopen-unwritten"), "{raw}");
+    assert!(
+        raw.contains("interrupted"),
+        "committed tool repair must remain after reopen fails, got {raw}"
+    );
+}
+
+#[tokio::test]
+async fn load_rewrite_keeps_unparsed_terminated_line() {
+    let (dir, path, chat) = spawn().await;
+    let store = ClientContentStore::open(&path).unwrap();
+    let staged = store.stage(blocks("only-on-bad-line")).await.unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let content_path = store.resolve(prepared.content_ref()).unwrap();
+    let name = prepared.content_ref().relative_path.clone();
+    drop(prepared);
+    drop(chat);
+
+    let mut raw = std::fs::read(&path).unwrap();
+    assert!(
+        raw.ends_with(b"\n"),
+        "fixture must be a newline-terminated transcript"
+    );
+    let marker = format!("{{not-json {name}");
+    raw.extend_from_slice(format!("{marker}\n").as_bytes());
+    std::fs::write(&path, &raw).unwrap();
+
+    let first = ChatStateHandle::load(path.clone(), "sys-rewritten".into())
+        .await
+        .unwrap();
+    assert!(
+        content_path.exists(),
+        "first load swept a sidecar that only a skipped line references"
+    );
+    drop(first);
+
+    let load_error = ChatStateHandle::load(path.clone(), "sys-rewritten".into())
+        .await
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        content_path.exists(),
+        "next load sweeps a sidecar after a rewrite dropped the bad line: {load_error:?}"
+    );
+    let kept = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        kept.contains(&marker),
+        "next load no longer sees the skipped line: {kept}"
+    );
+    drop(dir);
+}
+
 fn open_tool_call_followed_by_user(items: &[ConversationItem]) -> bool {
     items.windows(2).any(|pair| {
         matches!(pair[0], ConversationItem::Assistant(ref assistant) if !assistant.tool_calls.is_empty())
