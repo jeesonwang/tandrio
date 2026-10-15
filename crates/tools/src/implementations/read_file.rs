@@ -330,6 +330,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let read = ReadFileTool
             .run(
@@ -397,6 +404,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let preview_read = ReadFileTool
             .run(
@@ -493,6 +507,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let allowed = ReadFileTool
             .run(
@@ -523,6 +544,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let blocked = ReadFileTool
             .run(
@@ -588,6 +616,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let result = GrepTool
             .run(
@@ -645,6 +680,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let result = ReadFileTool
             .run(
@@ -689,6 +731,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let swap_target = target.clone();
         let env_path = cwd.path().join(".env");
@@ -738,6 +787,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let result = ReadFileTool
             .run(

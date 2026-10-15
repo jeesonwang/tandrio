@@ -1,28 +1,23 @@
-use std::path::Path;
-use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::mpsc::Sender;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
+use crate::backends::{
+    combine_model_text, command_model_text, CommandBackend, CommandExit, CommandHandle,
+    CommandOutput, CommandSpec,
+};
 use crate::bridge::BashRegistry;
 use crate::presentation::{clamp_display_text, ExecuteDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
-use crate::shell_state::{private_state_file, ShellState};
-use crate::tasks::{kill_pgid, BackgroundTask, TaskRegistry, TaskStatus};
+use crate::shell_state::ShellState;
+use crate::tasks::{BackgroundTask, TaskRegistry, TaskStatus};
 use crate::tool::{Tool, ToolContext, ToolOutputDelta, ToolRunResult};
-
-const OUTPUT_BUDGET: usize = 32 * 1024;
-const STREAM_FLUSH: usize = 512;
-const SIGTERM_GRACE: Duration = Duration::from_millis(200);
-const REAP_TIMEOUT: Duration = Duration::from_millis(500);
 
 fn schema_default_timeout_ms() -> Option<u64> {
     Some(120_000)
@@ -66,6 +61,7 @@ pub struct BashTool {
     pub registry: Arc<BashRegistry>,
     pub state: Arc<Mutex<ShellState>>,
     pub tasks: Arc<TaskRegistry>,
+    pub backend: Arc<dyn CommandBackend>,
 }
 
 pub fn clamp_timeout(ms: Option<u64>) -> u64 {
@@ -90,100 +86,6 @@ pub fn truncate_head_tail(s: &str, max: usize) -> String {
     )
 }
 
-enum Termination {
-    Exited(ExitStatus),
-    Timeout,
-    Cancelled,
-}
-
-struct Capped {
-    text: String,
-}
-
-struct CappedAcc {
-    head: Vec<u8>,
-    tail: Vec<u8>,
-    total: usize,
-    budget: usize,
-}
-
-impl CappedAcc {
-    fn new(budget: usize) -> Self {
-        Self {
-            head: Vec::new(),
-            tail: Vec::new(),
-            total: 0,
-            budget,
-        }
-    }
-
-    fn push(&mut self, chunk: &[u8]) {
-        let keep = self.budget / 2;
-        self.total += chunk.len();
-        if self.head.len() < keep {
-            let take = (keep - self.head.len()).min(chunk.len());
-            self.head.extend_from_slice(&chunk[..take]);
-            if take < chunk.len() {
-                push_tail(&mut self.tail, keep, &chunk[take..]);
-            }
-        } else {
-            push_tail(&mut self.tail, keep, chunk);
-        }
-    }
-
-    fn text(&self) -> String {
-        if self.total <= self.budget {
-            let mut all = self.head.clone();
-            all.extend_from_slice(&self.tail);
-            String::from_utf8_lossy(&all).into_owned()
-        } else {
-            let head_s = String::from_utf8_lossy(&self.head);
-            let tail_s = String::from_utf8_lossy(&self.tail);
-            format!(
-                "{head_s}\n\n[truncated {} bytes]\n\n{tail_s}",
-                self.total.saturating_sub(self.budget)
-            )
-        }
-    }
-}
-
-struct LiveParts {
-    stdout: String,
-    stderr: String,
-}
-
-struct LivePublish {
-    combined: Arc<Mutex<String>>,
-    parts: Arc<Mutex<LiveParts>>,
-    is_stderr: bool,
-}
-
-impl LivePublish {
-    fn set(&self, text: String) {
-        let formatted = {
-            let mut parts = self.parts.lock().expect("live parts");
-            if self.is_stderr {
-                parts.stderr = text;
-            } else {
-                parts.stdout = text;
-            }
-            combined_output(&parts.stdout, &parts.stderr)
-        };
-        *self.combined.lock().expect("task output") = formatted;
-    }
-}
-
-struct RegisteredPgid<'a> {
-    registry: &'a BashRegistry,
-    pgid: i32,
-}
-
-impl Drop for RegisteredPgid<'_> {
-    fn drop(&mut self) {
-        self.registry.clear(self.pgid);
-    }
-}
-
 fn summary(args: &BashArgs) -> String {
     match args.description.as_deref() {
         Some(desc) if !desc.is_empty() => format!("{desc}\n$ {}", args.command),
@@ -191,133 +93,8 @@ fn summary(args: &BashArgs) -> String {
     }
 }
 
-fn push_tail(tail: &mut Vec<u8>, keep: usize, data: &[u8]) {
-    tail.extend_from_slice(data);
-    if tail.len() > keep {
-        let excess = tail.len() - keep;
-        tail.drain(..excess);
-    }
-}
-
-fn complete_utf8_prefix(bytes: &[u8]) -> usize {
-    let mut offset = 0;
-    while offset < bytes.len() {
-        match std::str::from_utf8(&bytes[offset..]) {
-            Ok(_) => return bytes.len(),
-            Err(error) => match error.error_len() {
-                Some(invalid) => offset += error.valid_up_to() + invalid,
-                None => return offset + error.valid_up_to(),
-            },
-        }
-    }
-    bytes.len()
-}
-
-fn flush_stream(pending: &mut Vec<u8>, emit_len: usize, output: Option<&Sender<ToolOutputDelta>>) {
-    if emit_len == 0 {
-        return;
-    }
-    if let Some(tx) = output {
-        let text = String::from_utf8_lossy(&pending[..emit_len]).into_owned();
-        let _ = tx.try_send(ToolOutputDelta { text });
-    }
-    pending.drain(..emit_len);
-}
-
-fn push_stream(pending: &mut Vec<u8>, chunk: &[u8], output: Option<&Sender<ToolOutputDelta>>) {
-    if output.is_none() {
-        return;
-    }
-    let mut start = 0;
-    for (i, byte) in chunk.iter().copied().enumerate() {
-        if byte == b'\n' {
-            pending.extend_from_slice(&chunk[start..=i]);
-            let emit_len = pending.len();
-            flush_stream(pending, emit_len, output);
-            start = i + 1;
-        }
-    }
-    if start < chunk.len() {
-        pending.extend_from_slice(&chunk[start..]);
-    }
-    while pending.len() >= STREAM_FLUSH {
-        let emit_len = complete_utf8_prefix(&pending[..STREAM_FLUSH]);
-        if emit_len == 0 {
-            break;
-        }
-        flush_stream(pending, emit_len, output);
-    }
-}
-
-async fn read_capped<R: AsyncRead + Unpin>(
-    mut reader: R,
-    budget: usize,
-    live: Option<LivePublish>,
-    output: Option<&Sender<ToolOutputDelta>>,
-) -> Capped {
-    let mut acc = CappedAcc::new(budget);
-    let mut buf = vec![0u8; 8192];
-    let mut pending = Vec::new();
-
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                acc.push(&buf[..n]);
-                if let Some(ref live) = live {
-                    live.set(acc.text());
-                }
-                push_stream(&mut pending, &buf[..n], output);
-            }
-            Err(_) => break,
-        }
-    }
-
-    let emit_len = pending.len();
-    flush_stream(&mut pending, emit_len, output);
-
-    let text = acc.text();
-    if let Some(ref live) = live {
-        live.set(text.clone());
-    }
-    Capped { text }
-}
-
-async fn reap_after_signal(child: &mut tokio::process::Child, pgid: i32) -> Option<ExitStatus> {
-    tokio::select! {
-        status = child.wait() => status.ok(),
-        _ = tokio::time::sleep(SIGTERM_GRACE) => {
-            kill_pgid(pgid, libc::SIGKILL);
-            match tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
-                Ok(Ok(status)) => Some(status),
-                _ => None,
-            }
-        }
-    }
-}
-
-fn combined_output(stdout: &str, stderr: &str) -> String {
-    let mut body = String::new();
-    if !stdout.is_empty() {
-        body.push_str(stdout);
-        if !stdout.ends_with('\n') {
-            body.push('\n');
-        }
-    }
-    if !stderr.is_empty() {
-        if !body.is_empty() {
-            body.push('\n');
-        }
-        body.push_str(stderr);
-        if !stderr.ends_with('\n') {
-            body.push('\n');
-        }
-    }
-    body
-}
-
 fn prompt_text(stdout: String, stderr: String, outcome: String) -> String {
-    let mut body = combined_output(&stdout, &stderr);
+    let mut body = combine_model_text(&stdout, &stderr);
     if !body.is_empty() {
         body.push('\n');
     }
@@ -334,75 +111,6 @@ fn background_prompt(output: &str, id: &str) -> String {
     body.push_str(id);
     body.push('\n');
     body
-}
-
-fn spawn_bash(wrapped: &str, cwd: &Path) -> std::io::Result<tokio::process::Child> {
-    tokio::process::Command::new("/bin/sh")
-        .arg("-lc")
-        .arg(wrapped)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-}
-
-fn split_live(live: Option<Arc<Mutex<String>>>) -> (Option<LivePublish>, Option<LivePublish>) {
-    let combined = match live {
-        Some(combined) => combined,
-        None => return (None, None),
-    };
-    let parts = Arc::new(Mutex::new(LiveParts {
-        stdout: String::new(),
-        stderr: String::new(),
-    }));
-    (
-        Some(LivePublish {
-            combined: combined.clone(),
-            parts: parts.clone(),
-            is_stderr: false,
-        }),
-        Some(LivePublish {
-            combined,
-            parts,
-            is_stderr: true,
-        }),
-    )
-}
-
-fn take_readers(
-    child: &mut tokio::process::Child,
-    live: Option<Arc<Mutex<String>>>,
-    output: Option<Sender<ToolOutputDelta>>,
-) -> (JoinHandle<Capped>, JoinHandle<Capped>) {
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let (stdout_live, stderr_live) = split_live(live);
-    let stdout_output = output.clone();
-    let stderr_output = output;
-    let stdout_task = tokio::spawn(async move {
-        match stdout {
-            Some(pipe) => {
-                read_capped(pipe, OUTPUT_BUDGET / 2, stdout_live, stdout_output.as_ref()).await
-            }
-            None => Capped {
-                text: String::new(),
-            },
-        }
-    });
-    let stderr_task = tokio::spawn(async move {
-        match stderr {
-            Some(pipe) => {
-                read_capped(pipe, OUTPUT_BUDGET / 2, stderr_live, stderr_output.as_ref()).await
-            }
-            None => Capped {
-                text: String::new(),
-            },
-        }
-    });
-    (stdout_task, stderr_task)
 }
 
 fn spawn_failed(summary: String, err: impl std::fmt::Display) -> ToolRunResult {
@@ -430,86 +138,6 @@ fn foreground_result(
     }
 }
 
-fn exit_status_to_task(status: ExitStatus) -> TaskStatus {
-    if let Some(code) = status.code() {
-        return TaskStatus::Exited(code);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(sig) = status.signal() {
-            return TaskStatus::Signaled(sig);
-        }
-    }
-    TaskStatus::Signaled(0)
-}
-
-struct BackgroundRun {
-    child: tokio::process::Child,
-    stdout_task: JoinHandle<Capped>,
-    stderr_task: JoinHandle<Capped>,
-    output: Arc<Mutex<String>>,
-    pgid: i32,
-    deadline_at: Option<tokio::time::Instant>,
-    state_file: Option<tempfile::NamedTempFile>,
-}
-
-fn spawn_waiter(
-    run: BackgroundRun,
-    status: Arc<Mutex<TaskStatus>>,
-    notify: Arc<Notify>,
-    completed_seq: Arc<AtomicU64>,
-    tasks: Arc<TaskRegistry>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let BackgroundRun {
-            mut child,
-            stdout_task,
-            stderr_task,
-            output,
-            pgid,
-            deadline_at,
-            state_file,
-        } = run;
-        let termination = tokio::select! {
-            waited = child.wait() => match waited {
-                Ok(status) => exit_status_to_task(status),
-                Err(_) => TaskStatus::Signaled(0),
-            },
-            _ = async {
-                if let Some(at) = deadline_at {
-                    tokio::time::sleep_until(at).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                kill_pgid(pgid, libc::SIGTERM);
-                let _ = reap_after_signal(&mut child, pgid).await;
-                TaskStatus::Killed
-            }
-        };
-
-        let stdout = stdout_task
-            .await
-            .map(|capped| capped.text)
-            .unwrap_or_default();
-        let stderr = stderr_task
-            .await
-            .map(|capped| capped.text)
-            .unwrap_or_default();
-        *output.lock().expect("task output") = combined_output(&stdout, &stderr);
-        {
-            let mut slot = status.lock().expect("task status");
-            if slot.is_running() {
-                *slot = termination;
-            }
-        }
-        notify.notify_waiters();
-        tasks.mark_completed(&completed_seq);
-        drop(state_file);
-    })
-}
-
 fn snapshot_state(state: &Mutex<ShellState>, ctx: &ToolContext) -> ShellState {
     let mut guard = state.lock().expect("shell state");
     if guard.cwd.as_os_str().is_empty() {
@@ -521,42 +149,117 @@ fn snapshot_state(state: &Mutex<ShellState>, ctx: &ToolContext) -> ShellState {
     }
 }
 
-fn apply_state_dump(state: &Mutex<ShellState>, state_path: &Path) {
-    if let Ok(dump) = std::fs::read(state_path) {
-        let _ = state.lock().expect("shell state").apply_dump(&dump);
-    }
+fn apply_snapshot(state: &Mutex<ShellState>, snapshot: &crate::ShellStateSnapshot) {
+    let mut guard = state.lock().expect("shell state");
+    guard.cwd = snapshot.cwd.clone();
+    guard.exports = snapshot.exports.clone();
 }
 
-fn fg_result(status: ExitStatus) -> (bool, String) {
-    match status.code() {
+fn fg_result(exit: &CommandExit) -> (bool, String) {
+    if exit.timed_out {
+        return (false, String::new());
+    }
+    if exit.cancelled {
+        return (false, "cancelled".into());
+    }
+    match exit.code {
         Some(0) => (true, "exit: 0".into()),
         Some(code) => (false, format!("exit: {code}")),
         None => (false, "exit: signal".into()),
     }
 }
 
+fn status_from_exit(exit: &CommandExit) -> TaskStatus {
+    if exit.timed_out {
+        return TaskStatus::Killed;
+    }
+    if let Some(signal) = exit.signal {
+        return TaskStatus::Signaled(signal);
+    }
+    if let Some(code) = exit.code {
+        return TaskStatus::Exited(code);
+    }
+    if exit.cancelled {
+        return TaskStatus::Killed;
+    }
+    TaskStatus::Signaled(0)
+}
+
+fn stream_sink(ctx: &ToolContext) -> Option<Arc<dyn Fn(String) + Send + Sync>> {
+    let tx = ctx.output.clone()?;
+    Some(Arc::new(move |text: String| {
+        let _ = tx.try_send(ToolOutputDelta { text });
+    }))
+}
+
+struct ForegroundGuard {
+    registry: Arc<BashRegistry>,
+    generation: u64,
+    link: JoinHandle<()>,
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        self.link.abort();
+        self.registry.disarm(self.generation);
+    }
+}
+
+fn spawn_waiter(
+    handle: Arc<dyn CommandHandle>,
+    output: Arc<Mutex<String>>,
+    status: Arc<Mutex<TaskStatus>>,
+    notify: Arc<Notify>,
+    completed_seq: Arc<AtomicU64>,
+    tasks: Arc<TaskRegistry>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let exit = handle.wait().await.unwrap_or(CommandExit {
+            code: None,
+            signal: Some(0),
+            timed_out: false,
+            cancelled: false,
+            shell: None,
+        });
+        let text = match handle.output(None).await {
+            Ok(output) => command_model_text(&output),
+            Err(_) => String::new(),
+        };
+        *output.lock().expect("task output") = text;
+        {
+            let mut slot = status.lock().expect("task status");
+            if slot.is_running() {
+                *slot = status_from_exit(&exit);
+            }
+        }
+        notify.notify_waiters();
+        tasks.mark_completed(&completed_seq);
+        let _ = handle.release().await;
+    })
+}
+
 impl BashTool {
     fn register_background(
         &self,
-        args: &BashArgs,
+        command: &str,
         summary: String,
-        run: BackgroundRun,
+        handle: Arc<dyn CommandHandle>,
+        output: Arc<Mutex<String>>,
     ) -> ToolRunResult {
         let status = Arc::new(Mutex::new(TaskStatus::Running));
         let notify = Arc::new(Notify::new());
         let completed_seq = Arc::new(AtomicU64::new(0));
-        let output = run.output.clone();
-        let pgid = run.pgid;
         let waiter = spawn_waiter(
-            run,
+            Arc::clone(&handle),
+            output.clone(),
             status.clone(),
             notify.clone(),
             completed_seq.clone(),
             self.tasks.clone(),
         );
         let id = self.tasks.insert(BackgroundTask {
-            command: args.command.clone(),
-            pgid,
+            command: command.to_string(),
+            handle,
             output: output.clone(),
             status,
             notify,
@@ -567,42 +270,38 @@ impl BashTool {
         });
         let existing = output.lock().expect("task output").clone();
         ToolRunResult::new(true, background_prompt(&existing, &id), summary)
-            .with_display(execute_display(&args.command, Some(id)))
+            .with_display(execute_display(command, Some(id)))
     }
 
-    fn run_immediate_background(
+    async fn finish_foreground(
         &self,
-        ctx: &ToolContext,
-        args: &BashArgs,
+        handle: Arc<dyn CommandHandle>,
+        exit: CommandExit,
         summary: String,
-        snapshot: &ShellState,
+        command: &str,
         timeout_ms: Option<u64>,
     ) -> ToolRunResult {
-        let wrapped = snapshot.wrap_restore_only(&args.command);
-        let mut child = match spawn_bash(&wrapped, &ctx.cwd) {
-            Ok(child) => child,
-            Err(err) => return spawn_failed(summary, err),
+        if let Some(shell) = &exit.shell {
+            apply_snapshot(&self.state, shell);
+        }
+        let output = handle
+            .output(None)
+            .await
+            .unwrap_or_else(|_| CommandOutput::empty(crate::OutputView::Snapshot));
+        let _ = handle.release().await;
+        let (ok, outcome) = if exit.timed_out {
+            (
+                false,
+                format!("timeout after {}ms", timeout_ms.unwrap_or(0)),
+            )
+        } else {
+            fg_result(&exit)
         };
-        let Some(pid) = child.id() else {
-            return spawn_failed(summary, "no pid");
-        };
-        let spawned_at = tokio::time::Instant::now();
-        let deadline_at = timeout_ms.map(|ms| spawned_at + Duration::from_millis(ms));
-        let output = Arc::new(Mutex::new(String::new()));
-        let (stdout_task, stderr_task) =
-            take_readers(&mut child, Some(output.clone()), ctx.output.clone());
-        self.register_background(
-            args,
+        foreground_result(
+            ok,
+            prompt_text(output.stdout_text(), output.stderr_text(), outcome),
             summary,
-            BackgroundRun {
-                child,
-                stdout_task,
-                stderr_task,
-                output,
-                pgid: pid as i32,
-                deadline_at,
-                state_file: None,
-            },
+            command,
         )
     }
 }
@@ -636,215 +335,98 @@ impl Tool for BashTool {
             (_, n) => Some(n.min(300_000)),
         };
         let snapshot = snapshot_state(&self.state, ctx);
-
-        if immediate_bg {
-            return self.run_immediate_background(ctx, &args, summary, &snapshot, timeout_ms);
-        }
-
-        let state_file = match private_state_file() {
-            Ok(file) => file,
-            Err(err) => {
-                return ToolRunResult::new(
-                    false,
-                    format!("failed to create shell state file: {err}"),
-                    summary,
-                );
-            }
-        };
-        let state_path = state_file.path().to_path_buf();
-        let wrapped = snapshot.wrap_command(&args.command, &state_path);
-
-        let mut child = match spawn_bash(&wrapped, &ctx.cwd) {
-            Ok(child) => child,
-            Err(err) => return spawn_failed(summary, err),
-        };
-
-        let Some(pid) = child.id() else {
-            return spawn_failed(summary, "no pid");
-        };
-        let pgid = pid as i32;
-        self.registry.register(pgid);
-        let _guard = RegisteredPgid {
-            registry: &self.registry,
-            pgid,
-        };
-        let spawned_at = tokio::time::Instant::now();
-        let deadline_at = timeout_ms.map(|ms| spawned_at + Duration::from_millis(ms));
-        let output = Arc::new(Mutex::new(String::new()));
-        let live = if block_ms.is_some() {
-            Some(output.clone())
+        let live = if immediate_bg || block_ms.is_some() {
+            Some(Arc::new(Mutex::new(String::new())))
         } else {
             None
         };
-        let (stdout_task, stderr_task) = take_readers(&mut child, live, ctx.output.clone());
+        let mut spec = CommandSpec::new(
+            snapshot.wrap_restore_only(&args.command),
+            ctx.cwd.clone(),
+            Default::default(),
+            timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(Duration::MAX),
+            ctx.execution_owner.clone(),
+            ctx.sandbox,
+        );
+        // ACP confirmation must not downgrade RequireSandbox.
+        spec.acp_confirmed = ctx.acp_confirmed;
+        spec.capture_shell_state = !immediate_bg;
+        spec.stream = stream_sink(ctx);
+        spec.live_output = live.clone();
 
-        let deadline_sleep = async {
-            if let Some(at) = deadline_at {
-                tokio::time::sleep_until(at).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-        tokio::pin!(deadline_sleep);
-
-        if let Some(block_ms) = block_ms {
-            enum BlockWait {
-                Exited(Result<ExitStatus, std::io::Error>),
-                Deadline,
-                Cancelled,
-                Block,
-            }
-            let wait = tokio::select! {
-                biased;
-                status = child.wait() => BlockWait::Exited(status),
-                _ = &mut deadline_sleep => BlockWait::Deadline,
-                _ = ctx.cancel.cancelled() => BlockWait::Cancelled,
-                _ = tokio::time::sleep(Duration::from_millis(block_ms)) => BlockWait::Block,
+        let cancel = if immediate_bg {
+            CancellationToken::new()
+        } else {
+            let (generation, bash_cancel) = self.registry.arm();
+            let parent = ctx.cancel.clone();
+            let linked = bash_cancel.clone();
+            let link = tokio::spawn(async move {
+                parent.cancelled().await;
+                linked.cancel();
+            });
+            let _guard = ForegroundGuard {
+                registry: Arc::clone(&self.registry),
+                generation,
+                link,
             };
-            match wait {
-                BlockWait::Exited(Ok(status)) => {
-                    let stdout = stdout_task
-                        .await
-                        .map(|capped| capped.text)
-                        .unwrap_or_default();
-                    let stderr = stderr_task
-                        .await
-                        .map(|capped| capped.text)
-                        .unwrap_or_default();
-                    apply_state_dump(&self.state, &state_path);
-                    drop(state_file);
-                    let (ok, outcome) = fg_result(status);
-                    return foreground_result(
-                        ok,
-                        prompt_text(stdout, stderr, outcome),
-                        summary,
-                        &args.command,
-                    );
-                }
-                BlockWait::Exited(Err(err)) => {
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
-                    apply_state_dump(&self.state, &state_path);
-                    drop(state_file);
-                    return ToolRunResult::new(
-                        false,
-                        format!("failed to wait for command: {err}"),
-                        summary,
-                    );
-                }
-                BlockWait::Deadline => {
-                    kill_pgid(pgid, libc::SIGTERM);
-                    let _status = reap_after_signal(&mut child, pgid).await;
-                    let stdout = stdout_task
-                        .await
-                        .map(|capped| capped.text)
-                        .unwrap_or_default();
-                    let stderr = stderr_task
-                        .await
-                        .map(|capped| capped.text)
-                        .unwrap_or_default();
-                    apply_state_dump(&self.state, &state_path);
-                    drop(state_file);
-                    return ToolRunResult::new(
-                        false,
-                        prompt_text(
-                            stdout,
-                            stderr,
-                            format!("timeout after {}ms", timeout_ms.unwrap_or(0)),
-                        ),
-                        summary,
-                    );
-                }
-                BlockWait::Cancelled => {
-                    kill_pgid(pgid, libc::SIGTERM);
-                    let _status = reap_after_signal(&mut child, pgid).await;
-                    let stdout = stdout_task
-                        .await
-                        .map(|capped| capped.text)
-                        .unwrap_or_default();
-                    let stderr = stderr_task
-                        .await
-                        .map(|capped| capped.text)
-                        .unwrap_or_default();
-                    apply_state_dump(&self.state, &state_path);
-                    drop(state_file);
-                    return ToolRunResult::new(
-                        false,
-                        prompt_text(stdout, stderr, "cancelled".into()),
-                        summary,
-                    );
-                }
-                BlockWait::Block => {
-                    self.registry.clear(pgid);
-                    return self.register_background(
-                        &args,
-                        summary,
-                        BackgroundRun {
-                            child,
-                            stdout_task,
-                            stderr_task,
-                            output,
-                            pgid,
-                            deadline_at,
-                            state_file: Some(state_file),
-                        },
-                    );
-                }
-            }
-        }
-
-        let termination = tokio::select! {
-            status = child.wait() => match status {
-                Ok(status) => Termination::Exited(status),
-                Err(err) => {
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
-                    apply_state_dump(&self.state, &state_path);
-                    drop(state_file);
-                    return ToolRunResult::new(
-                        false,
-                        format!("failed to wait for command: {err}"),
-                        summary,
-                    );
-                }
-            },
-            _ = deadline_sleep => Termination::Timeout,
-            _ = ctx.cancel.cancelled() => Termination::Cancelled,
-        };
-
-        let (ok, outcome) = match termination {
-            Termination::Exited(status) => fg_result(status),
-            term @ (Termination::Timeout | Termination::Cancelled) => {
-                kill_pgid(pgid, libc::SIGTERM);
-                let _status = reap_after_signal(&mut child, pgid).await;
-                let outcome = match term {
-                    Termination::Timeout => {
-                        format!("timeout after {}ms", timeout_ms.unwrap_or(0))
-                    }
-                    Termination::Cancelled => "cancelled".into(),
-                    Termination::Exited(_) => unreachable!(),
+            let spawned = match self.backend.spawn(spec, bash_cancel).await {
+                Ok(handle) => handle,
+                Err(err) => return spawn_failed(summary, err),
+            };
+            if let Some(block_ms) = block_ms {
+                let step = tokio::select! {
+                    biased;
+                    exit = spawned.wait() => BlockStep::Exited(exit),
+                    _ = tokio::time::sleep(Duration::from_millis(block_ms)) => BlockStep::Background,
                 };
-                (false, outcome)
+                match step {
+                    BlockStep::Exited(Ok(exit)) => {
+                        return self
+                            .finish_foreground(spawned, exit, summary, &args.command, timeout_ms)
+                            .await;
+                    }
+                    BlockStep::Exited(Err(err)) => {
+                        let _ = spawned.release().await;
+                        return ToolRunResult::new(
+                            false,
+                            format!("failed to wait for command: {err}"),
+                            summary,
+                        );
+                    }
+                    BlockStep::Background => {
+                        let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
+                        return self.register_background(&args.command, summary, spawned, output);
+                    }
+                }
             }
+            let exit = match spawned.wait().await {
+                Ok(exit) => exit,
+                Err(err) => {
+                    let _ = spawned.release().await;
+                    return ToolRunResult::new(
+                        false,
+                        format!("failed to wait for command: {err}"),
+                        summary,
+                    );
+                }
+            };
+            return self
+                .finish_foreground(spawned, exit, summary, &args.command, timeout_ms)
+                .await;
         };
 
-        let stdout = stdout_task
-            .await
-            .map(|capped| capped.text)
-            .unwrap_or_default();
-        let stderr = stderr_task
-            .await
-            .map(|capped| capped.text)
-            .unwrap_or_default();
-
-        apply_state_dump(&self.state, &state_path);
-        drop(state_file);
-
-        foreground_result(
-            ok,
-            prompt_text(stdout, stderr, outcome),
-            summary,
-            &args.command,
-        )
+        let handle = match self.backend.spawn(spec, cancel).await {
+            Ok(handle) => handle,
+            Err(err) => return spawn_failed(summary, err),
+        };
+        let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
+        self.register_background(&args.command, summary, handle, output)
     }
+}
+
+enum BlockStep {
+    Exited(crate::BackendResult<CommandExit>),
+    Background,
 }

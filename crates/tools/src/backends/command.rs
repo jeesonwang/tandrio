@@ -1,0 +1,349 @@
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
+
+use protocol::ExecutionOwner;
+
+use crate::rules::BashEnforcement;
+use crate::shell_state::ShellStateSnapshot;
+
+use super::{BackendError, BackendResult};
+
+/// Produced from the tool policy. Backends decide whether they can satisfy it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxRequirement {
+    NotRequired,
+    Required,
+}
+
+impl SandboxRequirement {
+    pub fn from_enforcement(enforcement: BashEnforcement) -> Self {
+        match enforcement {
+            BashEnforcement::Unrestricted => Self::NotRequired,
+            BashEnforcement::RequireSandbox => Self::Required,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputView {
+    Snapshot,
+    Chunk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputCursor {
+    pub stdout: u64,
+    pub stderr: u64,
+}
+
+#[derive(Clone)]
+pub struct CommandSpec {
+    pub command: String,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<OsString, OsString>,
+    pub deadline: Duration,
+    pub owner: ExecutionOwner,
+    pub sandbox: SandboxRequirement,
+    /// Ignored by every backend. An ACP allow must not satisfy [`SandboxRequirement::Required`].
+    pub acp_confirmed: bool,
+    /// Ignored by every backend. A client terminal does not prove an OS sandbox.
+    pub client_terminal: bool,
+    pub capture_shell_state: bool,
+    pub stream: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub live_output: Option<Arc<std::sync::Mutex<String>>>,
+}
+
+impl CommandSpec {
+    pub fn new(
+        command: String,
+        cwd: PathBuf,
+        env: BTreeMap<OsString, OsString>,
+        deadline: Duration,
+        owner: ExecutionOwner,
+        sandbox: SandboxRequirement,
+    ) -> Self {
+        Self {
+            command,
+            cwd,
+            env,
+            deadline,
+            owner,
+            sandbox,
+            acp_confirmed: false,
+            client_terminal: false,
+            capture_shell_state: false,
+            stream: None,
+            live_output: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_tail: Vec<u8>,
+    pub stderr_tail: Vec<u8>,
+    pub stdout_total: usize,
+    pub stderr_total: usize,
+    pub budget: usize,
+    pub truncated: bool,
+    pub view: OutputView,
+    pub cursor: OutputCursor,
+}
+
+impl CommandOutput {
+    pub fn empty(view: OutputView) -> Self {
+        Self {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_tail: Vec::new(),
+            stderr_tail: Vec::new(),
+            stdout_total: 0,
+            stderr_total: 0,
+            budget: 0,
+            truncated: false,
+            view,
+            cursor: OutputCursor {
+                stdout: 0,
+                stderr: 0,
+            },
+        }
+    }
+
+    pub fn stdout_text(&self) -> String {
+        stream_text(
+            &self.stdout,
+            &self.stdout_tail,
+            self.stdout_total,
+            self.budget,
+        )
+    }
+
+    pub fn stderr_text(&self) -> String {
+        stream_text(
+            &self.stderr,
+            &self.stderr_tail,
+            self.stderr_total,
+            self.budget,
+        )
+    }
+}
+
+pub fn command_model_text(output: &CommandOutput) -> String {
+    combine_model_text(&output.stdout_text(), &output.stderr_text())
+}
+
+pub fn combine_model_text(stdout: &str, stderr: &str) -> String {
+    let mut body = String::new();
+    if !stdout.is_empty() {
+        body.push_str(stdout);
+        if !stdout.ends_with('\n') {
+            body.push('\n');
+        }
+    }
+    if !stderr.is_empty() {
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(stderr);
+        if !stderr.ends_with('\n') {
+            body.push('\n');
+        }
+    }
+    body
+}
+
+fn stream_text(head: &[u8], tail: &[u8], total: usize, budget: usize) -> String {
+    if budget == 0 || total <= budget {
+        let mut all = head.to_vec();
+        all.extend_from_slice(tail);
+        return String::from_utf8_lossy(&all).into_owned();
+    }
+    let head_s = String::from_utf8_lossy(head);
+    let tail_s = String::from_utf8_lossy(tail);
+    format!(
+        "{head_s}\n\n[truncated {} bytes]\n\n{tail_s}",
+        total.saturating_sub(budget)
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandExit {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub shell: Option<ShellStateSnapshot>,
+}
+
+#[async_trait]
+pub trait CommandHandle: Send + Sync {
+    async fn output(&self, cursor: Option<OutputCursor>) -> BackendResult<CommandOutput>;
+    async fn wait(&self) -> BackendResult<CommandExit>;
+    async fn kill(&self) -> BackendResult<()>;
+    async fn release(&self) -> BackendResult<()>;
+}
+
+#[async_trait]
+pub trait CommandBackend: Send + Sync {
+    async fn spawn(
+        &self,
+        spec: CommandSpec,
+        cancel: CancellationToken,
+    ) -> BackendResult<Arc<dyn CommandHandle>>;
+}
+
+/// Client terminal capability and ACP confirmation are not an OS sandbox.
+pub(crate) fn ensure_command_sandbox(spec: &CommandSpec, os_sandbox: bool) -> BackendResult<()> {
+    let _ignored = (spec.acp_confirmed, spec.client_terminal);
+    if spec.sandbox == SandboxRequirement::Required && !os_sandbox {
+        Err(BackendError::denied(
+            "sandbox required but no OS sandbox is available",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+pub struct IdleCommandHandle;
+
+#[async_trait]
+impl CommandHandle for IdleCommandHandle {
+    async fn output(&self, cursor: Option<OutputCursor>) -> BackendResult<CommandOutput> {
+        let view = if cursor.is_some() {
+            OutputView::Chunk
+        } else {
+            OutputView::Snapshot
+        };
+        Ok(CommandOutput::empty(view))
+    }
+
+    async fn wait(&self) -> BackendResult<CommandExit> {
+        Ok(CommandExit {
+            code: Some(0),
+            signal: None,
+            timed_out: false,
+            cancelled: false,
+            shell: None,
+        })
+    }
+
+    async fn kill(&self) -> BackendResult<()> {
+        Ok(())
+    }
+
+    async fn release(&self) -> BackendResult<()> {
+        Ok(())
+    }
+}
+
+struct GateCounts {
+    creates: AtomicUsize,
+    spawns: AtomicUsize,
+    client_terminal: bool,
+    acp_confirmed: bool,
+    supported: AtomicBool,
+}
+
+impl GateCounts {
+    fn new(client_terminal: bool, acp_confirmed: bool) -> Self {
+        Self {
+            creates: AtomicUsize::new(0),
+            spawns: AtomicUsize::new(0),
+            client_terminal,
+            acp_confirmed,
+            supported: AtomicBool::new(false),
+        }
+    }
+
+    fn os_sandbox(&self) -> bool {
+        let _ = (self.client_terminal, self.acp_confirmed);
+        self.supported.load(Ordering::SeqCst)
+    }
+}
+
+pub struct HelperCommandBackend {
+    counts: GateCounts,
+}
+
+pub struct ClientCommandBackend {
+    counts: GateCounts,
+}
+
+impl HelperCommandBackend {
+    pub fn new() -> Self {
+        Self::with_client_claims(false, false)
+    }
+
+    pub fn with_client_claims(client_terminal: bool, acp_confirmed: bool) -> Self {
+        Self {
+            counts: GateCounts::new(client_terminal, acp_confirmed),
+        }
+    }
+
+    pub fn creates(&self) -> usize {
+        self.counts.creates.load(Ordering::SeqCst)
+    }
+
+    pub fn spawns(&self) -> usize {
+        self.counts.spawns.load(Ordering::SeqCst)
+    }
+}
+
+impl ClientCommandBackend {
+    pub fn new() -> Self {
+        Self::with_client_claims(false, false)
+    }
+
+    pub fn with_client_claims(client_terminal: bool, acp_confirmed: bool) -> Self {
+        Self {
+            counts: GateCounts::new(client_terminal, acp_confirmed),
+        }
+    }
+
+    pub fn creates(&self) -> usize {
+        self.counts.creates.load(Ordering::SeqCst)
+    }
+
+    pub fn spawns(&self) -> usize {
+        self.counts.spawns.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl CommandBackend for HelperCommandBackend {
+    async fn spawn(
+        &self,
+        spec: CommandSpec,
+        _cancel: CancellationToken,
+    ) -> BackendResult<Arc<dyn CommandHandle>> {
+        ensure_command_sandbox(&spec, self.counts.os_sandbox())?;
+        self.counts.creates.fetch_add(1, Ordering::SeqCst);
+        Err(BackendError::unsupported(
+            "helper command backend has no process supervisor",
+        ))
+    }
+}
+
+#[async_trait]
+impl CommandBackend for ClientCommandBackend {
+    async fn spawn(
+        &self,
+        spec: CommandSpec,
+        _cancel: CancellationToken,
+    ) -> BackendResult<Arc<dyn CommandHandle>> {
+        ensure_command_sandbox(&spec, self.counts.os_sandbox())?;
+        self.counts.creates.fetch_add(1, Ordering::SeqCst);
+        Err(BackendError::unsupported(
+            "client terminal capability is not an OS sandbox and does not spawn",
+        ))
+    }
+}

@@ -12,10 +12,11 @@ use tools::{
     is_edit_tool, mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
     parse_agents_md_discovery_reminder, permission_preview_for, resolve_path, skill_header_summary,
     skill_status_label, started_display, started_display_for, truncate_head_tail,
-    within_write_boundary, ApprovedAccessSet, LoadSkillTool, McpResultPreview, PermissionDecision,
-    PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase, ReadPathGuard,
-    RegisteredTool, TaskRegistry, ToolAccess, ToolContext, ToolDisplayData, ToolOrigin,
-    ToolOutputDelta, ToolRunResult, WritePathGuard, MAX_DISPLAY_BYTES, MCP_STATUS_RUNNING,
+    within_write_boundary, ApprovedAccessSet, ExecutionOwner, LoadSkillTool, McpResultPreview,
+    PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase,
+    ReadPathGuard, RegisteredTool, SandboxRequirement, TaskRegistry, ToolAccess, ToolContext,
+    ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard, MAX_DISPLAY_BYTES,
+    MCP_STATUS_RUNNING,
 };
 
 use super::turn::persistence_outcome;
@@ -965,9 +966,18 @@ fn guarded_context(
     output: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
     phase: ReadGuardPhase,
 ) -> ToolContext {
+    let turn_id = ctx.change_turn.lock().expect("change turn").clone();
     let mut context = ToolContext::new(ctx.cwd.clone(), cancel.clone())
         .with_output(output)
         .with_read_phase(phase)
+        .with_execution(ExecutionOwner {
+            session_id: ctx.executor_session_id.clone(),
+            executor_id: Some(ctx.executor_session_id.clone()),
+            turn_id: Some(turn_id),
+        })
+        .with_sandbox(SandboxRequirement::from_enforcement(
+            ctx.policy.bash_enforcement,
+        ))
         .with_guards(
             Some(ReadPathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
             Some(WritePathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),

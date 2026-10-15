@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use protocol::InvocationOutcome;
 use ratatui::style::Modifier;
 use tools::{
-    BackgroundTask, ChangesAvailability, FileChangeSnapshot, FileChangeStatus,
+    BackgroundTask, ChangesAvailability, FileChangeSnapshot, FileChangeStatus, IdleCommandHandle,
     SessionChangesSnapshot, SubagentSnapshot, SubagentStatus, TaskRegistry, TaskStatus, TodoItem,
     TodoStatus,
 };
@@ -862,7 +862,7 @@ fn registry_task(command: &str, output: Arc<Mutex<String>>, status: TaskStatus) 
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     BackgroundTask {
         command: command.to_string(),
-        pgid: 1,
+        handle: Arc::new(IdleCommandHandle),
         output,
         status: Arc::new(Mutex::new(status)),
         notify: Arc::new(tokio::sync::Notify::new()),

@@ -800,6 +800,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let result = grep
             .run(
@@ -849,6 +856,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let result = GrepTool
             .run(
@@ -933,6 +947,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let swap_target = target.clone();
         crate::anchored::fault::set_before_open_for(target.clone(), move || {
@@ -977,6 +998,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let result = GrepTool
             .run(
@@ -1021,6 +1049,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
 
         let result = GrepTool
@@ -1067,6 +1102,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
 
         let result = GrepTool
@@ -1131,6 +1173,13 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         };
         let walked = GrepTool
             .run(

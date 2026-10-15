@@ -1,7 +1,9 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use protocol::ToolSpec;
+use tokio_util::sync::CancellationToken;
 
 use ignore::gitignore::Gitignore;
 
@@ -23,37 +25,52 @@ use crate::subagents::{
 use crate::tasks::TaskRegistry;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
 
+struct ForegroundSlot {
+    generation: u64,
+    cancel: CancellationToken,
+}
+
 #[derive(Clone, Default)]
 pub struct BashRegistry {
-    pgid: Arc<Mutex<Option<i32>>>,
+    slot: Arc<Mutex<Option<ForegroundSlot>>>,
+    next: Arc<AtomicU64>,
 }
 
 impl BashRegistry {
     pub fn new() -> Self {
-        Self {
-            pgid: Arc::new(Mutex::new(None)),
-        }
+        Self::default()
     }
 
-    pub fn register(&self, pgid: i32) {
-        *self.pgid.lock().expect("bash registry") = Some(pgid);
+    pub fn arm(&self) -> (u64, CancellationToken) {
+        let generation = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancel = CancellationToken::new();
+        *self.slot.lock().expect("bash registry") = Some(ForegroundSlot {
+            generation,
+            cancel: cancel.clone(),
+        });
+        (generation, cancel)
     }
 
-    pub fn clear(&self, pgid: i32) {
-        let mut slot = self.pgid.lock().expect("bash registry");
-        if *slot == Some(pgid) {
+    pub fn disarm(&self, generation: u64) {
+        let mut slot = self.slot.lock().expect("bash registry");
+        if slot
+            .as_ref()
+            .is_some_and(|item| item.generation == generation)
+        {
             *slot = None;
         }
     }
 
     pub fn kill(&self) {
-        let pgid = self.pgid.lock().expect("bash registry").as_ref().copied();
-        let Some(pgid) = pgid else {
-            return;
-        };
-        // Safety: `pgid` is a process group this registry created. `kill(-pgid, …)`
-        // signals that group only; it does not wait and does not take call() locks.
-        let _ = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+        let cancel = self
+            .slot
+            .lock()
+            .expect("bash registry")
+            .as_ref()
+            .map(|item| item.cancel.clone());
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
     }
 }
 
@@ -176,6 +193,7 @@ impl ToolBridge {
             registry: bash,
             state,
             tasks: tasks.clone(),
+            backend: Arc::new(crate::NativeCommandBackend::new()),
         });
         b.register(crate::implementations::task_output::TaskOutputTool {
             tasks: tasks.clone(),

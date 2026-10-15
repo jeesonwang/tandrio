@@ -287,6 +287,13 @@ mod permission_preview_tests {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: crate::ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: crate::SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         }
     }
 

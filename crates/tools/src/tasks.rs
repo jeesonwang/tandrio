@@ -6,9 +6,9 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
+use crate::backends::CommandHandle;
 use crate::presentation::ToolDisplayStatus;
 
-const SIGTERM_GRACE: Duration = Duration::from_millis(200);
 const REAP_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_COMPLETED_TASKS: usize = 64;
 
@@ -29,7 +29,7 @@ pub enum KillOutcome {
 
 struct KillTargets {
     running: bool,
-    pgids: Vec<i32>,
+    handles: Vec<Arc<dyn CommandHandle>>,
     waiters: Vec<JoinHandle<()>>,
     pumps: Vec<JoinHandle<()>>,
     notifies: Vec<Arc<Notify>>,
@@ -79,7 +79,7 @@ pub struct RunningTaskSnapshot {
 
 pub struct BackgroundTask {
     pub command: String,
-    pub pgid: i32,
+    pub handle: Arc<dyn CommandHandle>,
     pub output: Arc<Mutex<String>>,
     pub status: Arc<Mutex<TaskStatus>>,
     pub notify: Arc<Notify>,
@@ -98,6 +98,10 @@ pub struct TaskRegistry {
 impl TaskRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn completed_limit(&self) -> usize {
+        MAX_COMPLETED_TASKS
     }
 
     pub fn insert(&self, task: BackgroundTask) -> String {
@@ -269,7 +273,7 @@ impl TaskRegistry {
                 return None;
             }
         }
-        let mut pgids = Vec::new();
+        let mut command_handles = Vec::new();
         let mut handles = Vec::new();
         let mut pumps = Vec::new();
         let mut notifies = Vec::new();
@@ -283,7 +287,7 @@ impl TaskRegistry {
                 let mut status = task.status.lock().expect("task status");
                 if status.is_running() {
                     *status = TaskStatus::Killed;
-                    pgids.push(task.pgid);
+                    command_handles.push(Arc::clone(&task.handle));
                     running = true;
                 }
             }
@@ -297,7 +301,7 @@ impl TaskRegistry {
         }
         Some(KillTargets {
             running,
-            pgids,
+            handles: command_handles,
             waiters: handles,
             pumps,
             notifies,
@@ -307,20 +311,15 @@ impl TaskRegistry {
 
 async fn terminate_groups(targets: KillTargets) {
     let KillTargets {
-        pgids,
+        handles,
         waiters,
         pumps,
         notifies,
         ..
     } = targets;
-    for pgid in &pgids {
-        kill_pgid(*pgid, libc::SIGTERM);
-    }
-    if !pgids.is_empty() {
-        tokio::time::sleep(SIGTERM_GRACE).await;
-    }
-    for pgid in &pgids {
-        kill_pgid(*pgid, libc::SIGKILL);
+    // Handle RPC stays outside the registry lock. The handle owns the grace period.
+    for handle in handles {
+        let _ = handle.kill().await;
     }
     if !waiters.is_empty() || !pumps.is_empty() {
         let _ = tokio::time::timeout(REAP_TIMEOUT, async {
@@ -369,20 +368,19 @@ fn prune_completed(tasks: &mut HashMap<String, BackgroundTask>) {
     }
 }
 
-pub(crate) fn kill_pgid(pgid: i32, sig: i32) {
-    // Safety: `pgid` is the process group created for a bash child via
-    // `process_group(0)`. Negating it addresses the group, not a single PID.
-    let _ = unsafe { libc::kill(-pgid, sig) };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::IdleCommandHandle;
+
+    fn idle_handle() -> Arc<dyn CommandHandle> {
+        Arc::new(IdleCommandHandle)
+    }
 
     fn completed_task(seq: u64) -> BackgroundTask {
         BackgroundTask {
             command: format!("command-{seq}"),
-            pgid: 1,
+            handle: idle_handle(),
             output: Arc::new(Mutex::new(String::new())),
             status: Arc::new(Mutex::new(TaskStatus::Exited(0))),
             notify: Arc::new(Notify::new()),
@@ -448,7 +446,7 @@ mod tests {
     ) -> BackgroundTask {
         BackgroundTask {
             command: command.to_string(),
-            pgid: 1,
+            handle: idle_handle(),
             output,
             status: Arc::new(Mutex::new(status)),
             notify: Arc::new(Notify::new()),

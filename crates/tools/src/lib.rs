@@ -28,9 +28,12 @@ pub use anchored::{
     rename_nofollow, unlink_nofollow, write_nofollow, write_nofollow_with_mode, SnapshotOpen,
 };
 pub use backends::{
-    BackendAuthorityId, BackendError, BackendErrorKind, BackendOperationContext, BackendResult,
-    DirectoryEntry, DirectoryEntryKind, FileBackend, FileIntent, NativeFileBackend, PathIdentity,
-    TextRevision, TextSnapshot, WriteGuarantee, WritePrecondition, WriteReceipt,
+    command_model_text, BackendAuthorityId, BackendError, BackendErrorKind,
+    BackendOperationContext, BackendResult, ClientCommandBackend, CommandBackend, CommandExit,
+    CommandHandle, CommandOutput, CommandSpec, DirectoryEntry, DirectoryEntryKind, FileBackend,
+    FileIntent, HelperCommandBackend, IdleCommandHandle, NativeCommandBackend, NativeFileBackend,
+    OutputCursor, OutputView, PathIdentity, SandboxRequirement, TextRevision, TextSnapshot,
+    WriteGuarantee, WritePrecondition, WriteReceipt,
 };
 pub use bridge::{BashRegistry, ToolBridge};
 pub use changes::{
@@ -77,7 +80,7 @@ pub use rules::{
     WritePathGuard,
 };
 pub use schema::{generate_schema, IntegerSchema};
-pub use shell_state::{private_state_file, ShellState};
+pub use shell_state::{private_state_file, OwnedStateDump, ShellState, ShellStateSnapshot};
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
 pub use subagents::{
     SubagentControl, SubagentDelivery, SubagentError, SubagentInterruptResult, SubagentListResult,

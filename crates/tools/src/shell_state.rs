@@ -1,11 +1,37 @@
 use std::path::{Path, PathBuf};
 
+use protocol::ExecutionOwner;
+
 const DROP_PREFIX: &str = "NANOBUILD_";
 const DROP_EXACT: &[&str] = &["_", "SHLVL", "PPID", "PWD", "OLDPWD", "PS1", "PS2"];
 
 pub struct ShellState {
     pub cwd: PathBuf,
     pub exports: String,
+}
+
+/// cwd and exports are readable fields. Debug redacts exports so secrets in the
+/// environment do not land in logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShellStateSnapshot {
+    pub cwd: PathBuf,
+    pub exports: String,
+}
+
+impl std::fmt::Debug for ShellStateSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShellStateSnapshot")
+            .field("cwd", &self.cwd)
+            .field("exports_len", &self.exports.len())
+            .finish()
+    }
+}
+
+/// Private shell-state dump. Only `owner` may delete it.
+pub struct OwnedStateDump {
+    file: Option<tempfile::NamedTempFile>,
+    path: PathBuf,
+    owner: ExecutionOwner,
 }
 
 impl ShellState {
@@ -47,6 +73,13 @@ impl ShellState {
         script
     }
 
+    pub fn snapshot(&self) -> ShellStateSnapshot {
+        ShellStateSnapshot {
+            cwd: self.cwd.clone(),
+            exports: self.exports.clone(),
+        }
+    }
+
     pub fn apply_dump(&mut self, dump: &[u8]) -> bool {
         let mut fields = dump.split(|byte| *byte == 0);
         let Some(cwd) = fields.next() else {
@@ -76,6 +109,61 @@ impl ShellState {
         self.cwd = cwd;
         self.exports = kept;
         true
+    }
+}
+
+pub fn append_shell_state_capture(command: &str, state_path: &Path) -> String {
+    let state = shell_single_quote(&state_path.to_string_lossy());
+    format!(
+        "{command}\nstatus=$?\n{{ printf '%s\\0' \"$PWD\"; /usr/bin/env -0; }} > {state}\nexit \"$status\"\n"
+    )
+}
+
+impl OwnedStateDump {
+    pub fn create(owner: ExecutionOwner) -> std::io::Result<Self> {
+        let file = private_state_file()?;
+        let path = file.path().to_path_buf();
+        Ok(Self {
+            file: Some(file),
+            path,
+            owner,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn owner(&self) -> &ExecutionOwner {
+        &self.owner
+    }
+
+    pub fn read_snapshot(&self) -> Option<ShellStateSnapshot> {
+        let file = self.file.as_ref()?;
+        let bytes = std::fs::read(file.path()).ok()?;
+        let mut state = ShellState::new(PathBuf::new());
+        state.apply_dump(&bytes).then(|| state.snapshot())
+    }
+
+    pub fn cleanup(&mut self, owner: &ExecutionOwner) -> std::io::Result<()> {
+        if &self.owner != owner {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "shell state file owner mismatch",
+            ));
+        }
+        if let Some(file) = self.file.take() {
+            file.close()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OwnedStateDump {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = file.close();
+        }
     }
 }
 

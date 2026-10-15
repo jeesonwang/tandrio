@@ -6,8 +6,9 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
-use protocol::{FittedImage, ImageRef, InvocationOutcome};
+use protocol::{ExecutionOwner, FittedImage, ImageRef, InvocationOutcome};
 
+use crate::backends::SandboxRequirement;
 use crate::changes::{FileChangeObserver, FileChangeToken};
 use crate::presentation::ToolDisplayData;
 use crate::rules::{ReadGuardPhase, ReadPathGuard, WritePathGuard};
@@ -85,6 +86,10 @@ pub struct ToolContext {
     pub image_store: Option<Arc<dyn ImageStore>>,
     pub changes: Option<Arc<dyn FileChangeObserver>>,
     pub change_call: Option<crate::changes::FileChangeCall>,
+    pub execution_owner: ExecutionOwner,
+    pub sandbox: SandboxRequirement,
+    /// Set when an ACP client confirmed the call. Backends must not treat this as a sandbox.
+    pub acp_confirmed: bool,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -96,6 +101,8 @@ impl std::fmt::Debug for ToolContext {
             .field("has_write_guard", &self.write_guard.is_some())
             .field("has_snapshot", &self.snapshot.is_some())
             .field("has_changes", &self.changes.is_some())
+            .field("sandbox", &format_args!("{:?}", self.sandbox))
+            .field("acp_confirmed", &self.acp_confirmed)
             .finish_non_exhaustive()
     }
 }
@@ -113,7 +120,24 @@ impl ToolContext {
             image_store: None,
             changes: None,
             change_call: None,
+            execution_owner: ExecutionOwner {
+                session_id: String::new(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: SandboxRequirement::NotRequired,
+            acp_confirmed: false,
         }
+    }
+
+    pub fn with_execution(mut self, owner: ExecutionOwner) -> Self {
+        self.execution_owner = owner;
+        self
+    }
+
+    pub fn with_sandbox(mut self, sandbox: SandboxRequirement) -> Self {
+        self.sandbox = sandbox;
+        self
     }
 
     pub fn with_output(

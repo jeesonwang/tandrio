@@ -6,8 +6,8 @@ use tokio_util::sync::CancellationToken;
 
 use tools::implementations::bash::{clamp_timeout, BashArgs, BashTool};
 use tools::{
-    BashRegistry, TaskRegistry, Tool, ToolBridge, ToolContext, ToolDisplayData, ToolDisplayStatus,
-    ToolRunResult,
+    BashRegistry, NativeCommandBackend, TaskRegistry, Tool, ToolBridge, ToolContext,
+    ToolDisplayData, ToolDisplayStatus, ToolRunResult,
 };
 
 fn ctx(cwd: &Path) -> ToolContext {
@@ -20,6 +20,7 @@ fn fg_tool() -> BashTool {
         registry: Arc::new(BashRegistry::new()),
         state: Arc::new(std::sync::Mutex::new(tools::ShellState::new(cwd))),
         tasks: Arc::new(TaskRegistry::new()),
+        backend: Arc::new(NativeCommandBackend::new()),
     }
 }
 
@@ -53,6 +54,7 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
         registry: Arc::new(BashRegistry::new()),
         state: Arc::new(std::sync::Mutex::new(tools::ShellState::new(cwd.clone()))),
         tasks: Arc::new(TaskRegistry::new()),
+        backend: Arc::new(NativeCommandBackend::new()),
     };
     tool.run(
         &ctx(&cwd),
@@ -94,6 +96,7 @@ async fn cancel_kills_process_group() {
         registry,
         state,
         tasks,
+        backend: Arc::new(NativeCommandBackend::new()),
     });
     let bridge = Arc::new(bridge);
 
@@ -209,6 +212,7 @@ async fn second_call_sees_cd_and_exported_var() {
         registry,
         state: state.clone(),
         tasks: Arc::new(TaskRegistry::new()),
+        backend: Arc::new(NativeCommandBackend::new()),
     };
     let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
     let first = tool

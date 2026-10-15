@@ -1797,7 +1797,7 @@ mod tests {
         let bridge = handle.test_bridge().expect("session bridge");
         let id = bridge.tasks.insert(tools::BackgroundTask {
             command: "cargo test".into(),
-            pgid: 1,
+            handle: Arc::new(tools::IdleCommandHandle),
             output: Arc::new(std::sync::Mutex::new(String::new())),
             status: Arc::new(std::sync::Mutex::new(tools::TaskStatus::Running)),
             notify: Arc::new(Notify::new()),
