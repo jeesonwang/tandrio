@@ -50,3 +50,6 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["v7", "std"] }
 vte = "0.15.0"
 wiremock = "0.6"
+
+[patch.crates-io]
+agent-client-protocol = { path = "vendor/acp-sdk/agent-client-protocol" }

@@ -1,10 +1,11 @@
 //! In-memory ACP v1/v2 rig. Frames become visible only when the SDK flushes.
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::task::{Context, Poll};
 
+use acp::{GatedWrite, SdkTransportControl, TransportBudgetSnapshot, WriteTicket};
 use agent_client_protocol::schema::{v1, v2, ProtocolVersion};
 use agent_client_protocol::{Agent, ByteStreams, Client, ConnectTo, Error, Responder};
 use futures::io::AsyncWrite;
@@ -32,6 +33,25 @@ pub struct BatchExchange {
     pub empty_batch: Value,
 }
 
+pub struct AdmissionBarrier {
+    pub control: SdkTransportControl,
+    pub snapshot: TransportBudgetSnapshot,
+    pub paused_ticket: WriteTicket,
+    pub overflow_rejected: bool,
+    pub prompt_cancel_roundtrip: bool,
+}
+
+pub struct PromptCloseBatch {
+    pub prompt_message_id: String,
+    pub close_ok: bool,
+    pub config_ok: bool,
+    pub replaced_message_id: bool,
+    pub prompt_flush: u64,
+    pub close_flush: u64,
+    pub config_flush: u64,
+    pub auto_cancel_sent: bool,
+}
+
 pub struct SdkWireRig;
 
 impl SdkWireRig {
@@ -41,6 +61,120 @@ impl SdkWireRig {
             2 => handshake_v2().await,
             other => panic!("unsupported ACP protocol version {other}"),
         }
+    }
+
+    pub async fn admission_barrier() -> AdmissionBarrier {
+        let control = SdkTransportControl::new(128 * 1024 * 1024);
+        let overflow_rejected = Arc::new(AtomicBool::new(false));
+        let prompt_cancel_done = Arc::new(AtomicBool::new(false));
+        let (client_io, agent_io) = gated_pipe(control.clone());
+        let shared = Shared::new();
+        let mut agent_task = tokio::spawn({
+            let router =
+                admission_router(shared.clone(), control.clone(), overflow_rejected.clone());
+            async move { router.connect_to(agent_io).await }
+        });
+        let client_task = tokio::spawn({
+            let control = control.clone();
+            let shared = shared.clone();
+            let prompt_cancel_done = prompt_cancel_done.clone();
+            async move { run_admission_client(shared, control, prompt_cancel_done, client_io).await }
+        });
+        tokio::select! {
+            result = timeout(Duration::from_secs(10), control.wait_ready()) => {
+                result.expect("admission handler did not reach the write barrier");
+            }
+            result = &mut agent_task => {
+                panic!("admission agent ended before the barrier: {result:?}");
+            }
+        }
+        let snapshot = control.snapshot();
+        let paused_ticket = control
+            .notification_ticket()
+            .expect("paused notification was not admitted");
+        let prompt_cancel_roundtrip = shared.saw_permission.load(Ordering::SeqCst)
+            && prompt_cancel_done.load(Ordering::SeqCst);
+        // The handler stays inside dispatch until the test resumes the writer.
+        std::mem::forget(agent_task);
+        std::mem::forget(client_task);
+        AdmissionBarrier {
+            control,
+            snapshot,
+            paused_ticket,
+            overflow_rejected: overflow_rejected.load(Ordering::SeqCst),
+            prompt_cancel_roundtrip,
+        }
+    }
+
+    pub async fn prompt_close_batch() -> PromptCloseBatch {
+        let control = SdkTransportControl::new(128 * 1024 * 1024);
+        let (client_io, agent_io) = gated_pipe(control.clone());
+        let agent_task = tokio::spawn({
+            let router = batch_router(control.clone());
+            async move { router.connect_to(agent_io).await }
+        });
+        let exchange = timeout(Duration::from_secs(10), run_batch_client(client_io))
+            .await
+            .expect("prompt+close/config batch timed out");
+        finish_agent(agent_task).await;
+        let prompt_key = response_key("prompt-1");
+        let close_key = response_key("close-1");
+        let config_key = response_key("config-1");
+        PromptCloseBatch {
+            prompt_message_id: exchange.prompt_message_id,
+            close_ok: exchange.close_ok,
+            config_ok: exchange.config_ok,
+            replaced_message_id: exchange.replaced_message_id,
+            prompt_flush: control.response_flush(&prompt_key).unwrap_or(0),
+            close_flush: control.response_flush(&close_key).unwrap_or(0),
+            config_flush: control.response_flush(&config_key).unwrap_or(0),
+            auto_cancel_sent: exchange.auto_cancel_sent,
+        }
+    }
+
+    pub async fn malformed_secret(canary: &str) -> String {
+        install_canary_subscriber(canary);
+        CANARY_HIT.store(false, Ordering::SeqCst);
+        let pipe = raw_pipe();
+        let agent_task = tokio::spawn({
+            let agent = router(Shared::new());
+            async move { agent.connect_to(pipe.agent).await }
+        });
+        let wire = timeout(Duration::from_secs(10), async move {
+            let mut reader = tokio::io::BufReader::new(pipe.client.0);
+            let mut writer = pipe.client.1;
+            write_json(
+                &mut writer,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": 2,
+                        "info": {"name": "nanobuild-client", "version": "0.1.0"},
+                        "capabilities": {}
+                    }
+                }),
+            )
+            .await;
+            let _init = read_json(&mut reader).await;
+            let malformed = format!("{{{canary}");
+            writer
+                .write_all(format!("{malformed}\n").as_bytes())
+                .await
+                .expect("write malformed frame");
+            writer.flush().await.expect("flush malformed frame");
+            let error = read_json(&mut reader).await;
+            serde_json::to_string(&error).expect("serialize parse error")
+        })
+        .await
+        .unwrap_or_else(|_| panic!("malformed secret exchange timed out"));
+        finish_agent(agent_task).await;
+        let mut diagnostics_or_parse_error = wire;
+        if CANARY_HIT.load(Ordering::SeqCst) {
+            diagnostics_or_parse_error.push_str(canary);
+        }
+        diagnostics_or_parse_error
     }
 
     pub async fn v2_batch(batch: Value) -> BatchExchange {
@@ -232,16 +366,63 @@ fn split_duplex() -> (
 fn router(shared: Shared) -> impl ConnectTo<Client> {
     Agent
         .protocol_router()
-        .with_v1(v1_agent(shared.clone()))
-        .with_v2(v2_agent(shared))
+        .with_v1(v1_agent(shared.clone(), None))
+        .with_v2(v2_agent(shared, None))
 }
 
-fn v1_agent(shared: Shared) -> impl ConnectTo<Client> {
+fn gated_pipe(
+    control: SdkTransportControl,
+) -> (
+    (
+        tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    ),
+    ByteStreams<GatedWrite<TokioWrite>, TokioRead>,
+) {
+    let (client_io, agent_io) = tokio::io::duplex(DUPLEX_BYTES);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (agent_read, agent_write) = tokio::io::split(agent_io);
+    let agent = ByteStreams::new(
+        GatedWrite::new(agent_write.compat_write(), control.clone()),
+        agent_read.compat(),
+    )
+    .with_budget_hook(control.hook());
+    ((client_read, client_write), agent)
+}
+
+fn admission_router(
+    shared: Shared,
+    control: SdkTransportControl,
+    overflow_rejected: Arc<AtomicBool>,
+) -> impl ConnectTo<Client> {
+    let hook = control.hook();
+    Agent
+        .protocol_router()
+        .with_v1(v1_agent(shared.clone(), Some(hook.clone())))
+        .with_v2(admission_v2(shared, control, overflow_rejected, hook))
+}
+
+fn batch_router(control: SdkTransportControl) -> impl ConnectTo<Client> {
+    let hook = control.hook();
+    Agent
+        .protocol_router()
+        .with_v1(v1_agent(Shared::new(), Some(hook.clone())))
+        .with_v2(batch_v2(hook))
+}
+
+fn v1_agent(
+    shared: Shared,
+    hook: Option<agent_client_protocol::SharedBudgetHook>,
+) -> impl ConnectTo<Client> {
     let prompt_state = shared.clone();
     let cancel_state = shared;
-    Agent
-        .builder()
-        .name("nanobuild-v1")
+    let agent = Agent.builder().name("nanobuild-v1");
+    let agent = if let Some(hook) = hook {
+        agent.with_budget_hook(hook)
+    } else {
+        agent
+    };
+    agent
         .on_receive_request(
             async move |request: v1::InitializeRequest,
                         responder: Responder<v1::InitializeResponse>,
@@ -326,12 +507,19 @@ fn v1_agent(shared: Shared) -> impl ConnectTo<Client> {
         )
 }
 
-fn v2_agent(shared: Shared) -> impl ConnectTo<Client> {
+fn v2_agent(
+    shared: Shared,
+    hook: Option<agent_client_protocol::SharedBudgetHook>,
+) -> impl ConnectTo<Client> {
     let prompt_state = shared.clone();
     let cancel_state = shared;
-    Agent
-        .v2()
-        .name("nanobuild-v2")
+    let agent = Agent.v2().name("nanobuild-v2");
+    let agent = if let Some(hook) = hook {
+        agent.with_budget_hook(hook)
+    } else {
+        agent
+    };
+    agent
         .on_receive_request(
             async move |request: v2::InitializeRequest,
                         responder: Responder<v2::InitializeResponse>,
@@ -431,6 +619,423 @@ fn v2_agent(shared: Shared) -> impl ConnectTo<Client> {
             },
             agent_client_protocol::on_receive_notification!(),
         )
+}
+
+fn admission_v2(
+    shared: Shared,
+    control: SdkTransportControl,
+    overflow_rejected: Arc<AtomicBool>,
+    hook: agent_client_protocol::SharedBudgetHook,
+) -> impl ConnectTo<Client> {
+    let prompt_state = shared.clone();
+    let cancel_state = shared;
+    let barrier = control.clone();
+    let overflow = overflow_rejected;
+    Agent
+        .v2()
+        .with_budget_hook(hook)
+        .name("nanobuild-v2")
+        .on_receive_request(
+            async move |request: v2::InitializeRequest,
+                        responder: Responder<v2::InitializeResponse>,
+                        _connection| {
+                responder.respond(
+                    v2::InitializeResponse::new(
+                        request.protocol_version,
+                        v2::Implementation::new("nanobuild", "0.1.0"),
+                    )
+                    .capabilities(
+                        v2::AgentCapabilities::new().session(v2::SessionCapabilities::new()),
+                    ),
+                )
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_request: v2::NewSessionRequest,
+                        responder: Responder<v2::NewSessionResponse>,
+                        _connection| {
+                responder.respond(v2::NewSessionResponse::new(SESSION))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let shared = prompt_state;
+                async move |request: v2::PromptRequest,
+                            responder: Responder<v2::PromptResponse>,
+                            connection| {
+                    responder.respond(v2::PromptResponse::new("user-1"))?;
+                    let shared = shared.clone();
+                    let task_connection = connection.clone();
+                    let session_id = request.session_id.clone();
+                    connection.spawn(async move {
+                        let permission = task_connection
+                            .send_request(v2_permission(&session_id))
+                            .block_task()
+                            .await?;
+                        if matches!(
+                            permission.outcome,
+                            v2::RequestPermissionOutcome::Selected(selected)
+                                if selected.option_id.0.as_ref() == "allow-once"
+                        ) {
+                            shared.saw_permission.store(true, Ordering::SeqCst);
+                        }
+                        task_connection.send_notification(v2::UpdateSessionNotification::new(
+                            session_id,
+                            v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
+                                v2::IdleStateUpdate::new().stop_reason(v2::StopReason::EndTurn),
+                            )),
+                        ))?;
+                        Ok(())
+                    })?;
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let control = barrier;
+                let overflow_rejected = overflow;
+                async move |request: v2::SetSessionConfigOptionRequest,
+                            responder: Responder<v2::SetSessionConfigOptionResponse>,
+                            connection| {
+                    let session_id = request.session_id.clone();
+                    connection.send_notification(v2::UpdateSessionNotification::new(
+                        session_id.clone(),
+                        v2::SessionUpdate::AgentMessageChunk(v2::ContentChunk::new(
+                            "paused".into(),
+                            "note-1",
+                        )),
+                    ))?;
+                    let huge = "x".repeat(128 * 1024 * 1024);
+                    let overflow =
+                        connection.send_notification(v2::UpdateSessionNotification::new(
+                            session_id,
+                            v2::SessionUpdate::AgentMessageChunk(v2::ContentChunk::new(
+                                huge.into(),
+                                "note-huge",
+                            )),
+                        ));
+                    overflow_rejected.store(overflow.is_err(), Ordering::SeqCst);
+                    control.mark_ready();
+                    control.wait_resumed().await;
+                    responder.respond(v2::SetSessionConfigOptionResponse::new(Vec::new()))
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            {
+                let shared = cancel_state;
+                async move |notification: v2::CancelSessionNotification, _connection| {
+                    if notification.session_id.to_string() == SESSION {
+                        shared.cancelled.notify_one();
+                    }
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+}
+
+fn batch_v2(hook: agent_client_protocol::SharedBudgetHook) -> impl ConnectTo<Client> {
+    Agent
+        .v2()
+        .with_budget_hook(hook)
+        .name("nanobuild-v2-batch")
+        .on_receive_request(
+            async move |request: v2::InitializeRequest,
+                        responder: Responder<v2::InitializeResponse>,
+                        _connection| {
+                responder.respond(
+                    v2::InitializeResponse::new(
+                        request.protocol_version,
+                        v2::Implementation::new("nanobuild", "0.1.0"),
+                    )
+                    .capabilities(
+                        v2::AgentCapabilities::new().session(v2::SessionCapabilities::new()),
+                    ),
+                )
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_request: v2::NewSessionRequest,
+                        responder: Responder<v2::NewSessionResponse>,
+                        _connection| {
+                responder.respond(v2::NewSessionResponse::new(SESSION))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: v2::PromptRequest,
+                        responder: Responder<v2::PromptResponse>,
+                        connection| {
+                // Insert first. A later SDK auto-cancel must not replace this receipt.
+                responder.respond(v2::PromptResponse::new("user-1"))?;
+                let sent = connection.send_request(v2_permission(&request.session_id));
+                drop(sent);
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_request: v2::CloseSessionRequest,
+                        responder: Responder<v2::CloseSessionResponse>,
+                        _connection| {
+                responder.respond(v2::CloseSessionResponse::new())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_request: v2::SetSessionConfigOptionRequest,
+                        responder: Responder<v2::SetSessionConfigOptionResponse>,
+                        _connection| {
+                responder.respond(v2::SetSessionConfigOptionResponse::new(Vec::new()))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+}
+
+struct BatchRead {
+    prompt_message_id: String,
+    close_ok: bool,
+    config_ok: bool,
+    replaced_message_id: bool,
+    auto_cancel_sent: bool,
+}
+
+async fn run_admission_client(
+    shared: Shared,
+    control: SdkTransportControl,
+    prompt_cancel_done: Arc<AtomicBool>,
+    streams: (
+        tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    ),
+) {
+    let (read, mut write) = streams;
+    let mut reader = tokio::io::BufReader::new(read);
+    write_json(&mut write, &initialize_request()).await;
+    let init = read_json(&mut reader).await;
+    assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
+    write_json(&mut write, &session_new_request("new-1")).await;
+    let opened = read_json(&mut reader).await;
+    assert_eq!(opened["result"]["sessionId"], SESSION, "{opened}");
+    write_json(&mut write, &session_prompt_request("prompt-1")).await;
+    let mut saw_prompt = false;
+    for _ in 0..8 {
+        let frame = read_json(&mut reader).await;
+        if frame["id"] == "prompt-1" {
+            assert_eq!(frame["result"]["messageId"], "user-1", "{frame}");
+            saw_prompt = true;
+        }
+        if frame["method"] == "session/request_permission" {
+            write_json(&mut write, &allow_permission(&frame["id"])).await;
+        }
+        if saw_prompt && shared.saw_permission.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+    assert!(saw_prompt, "prompt messageId was not flushed");
+    assert!(
+        shared.saw_permission.load(Ordering::SeqCst),
+        "permission roundtrip did not finish"
+    );
+    write_json(&mut write, &session_cancel_notification()).await;
+    timeout(Duration::from_secs(2), shared.cancelled.notified())
+        .await
+        .expect("session/cancel was not delivered");
+    prompt_cancel_done.store(true, Ordering::SeqCst);
+    control.pause_writer();
+    write_json(&mut write, &session_config_request("config-1", "paused")).await;
+    let _config = read_json(&mut reader).await;
+}
+
+async fn run_batch_client(
+    streams: (
+        tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    ),
+) -> BatchRead {
+    let (read, mut write) = streams;
+    let mut reader = tokio::io::BufReader::new(read);
+    write_json(&mut write, &initialize_request()).await;
+    let init = read_json(&mut reader).await;
+    assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
+    write_json(&mut write, &session_new_request("new-1")).await;
+    let opened = read_json(&mut reader).await;
+    assert_eq!(opened["result"]["sessionId"], SESSION, "{opened}");
+    write_json(
+        &mut write,
+        &serde_json::json!([
+            {
+                "jsonrpc": "2.0",
+                "id": "prompt-1",
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": SESSION,
+                    "prompt": [{"type": "text", "text": "hello"}]
+                }
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": "close-1",
+                "method": "session/close",
+                "params": {"sessionId": SESSION}
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": "config-1",
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": SESSION,
+                    "configId": "model",
+                    "type": "id",
+                    "value": "model-1"
+                }
+            }
+        ]),
+    )
+    .await;
+
+    let mut prompt_message_id = String::new();
+    let mut close_ok = false;
+    let mut config_ok = false;
+    let mut auto_cancel_sent = false;
+    let mut batch_seen = false;
+    for _ in 0..12 {
+        let frame = read_json(&mut reader).await;
+        if frame["method"] == "$/cancel_request" {
+            auto_cancel_sent = true;
+        }
+        if let Some(entries) = frame.as_array() {
+            batch_seen = true;
+            for entry in entries {
+                if entry["id"] == "prompt-1" {
+                    if let Some(message_id) = entry["result"]["messageId"].as_str() {
+                        prompt_message_id = message_id.to_string();
+                    }
+                }
+                if entry["id"] == "close-1" {
+                    close_ok = entry.get("result").is_some() && entry.get("error").is_none();
+                }
+                if entry["id"] == "config-1" {
+                    config_ok = entry.get("result").is_some() && entry.get("error").is_none();
+                }
+            }
+        }
+        if batch_seen && auto_cancel_sent && !prompt_message_id.is_empty() && close_ok && config_ok
+        {
+            break;
+        }
+    }
+
+    write_json(
+        &mut write,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancel_request",
+            "params": {"requestId": "prompt-1"}
+        }),
+    )
+    .await;
+    let replaced_message_id =
+        match timeout(Duration::from_millis(300), read_json(&mut reader)).await {
+            Ok(frame) => frame_replaces_prompt(&frame),
+            Err(_) => false,
+        };
+    BatchRead {
+        prompt_message_id,
+        close_ok,
+        config_ok,
+        replaced_message_id,
+        auto_cancel_sent,
+    }
+}
+
+fn frame_replaces_prompt(frame: &Value) -> bool {
+    let replaces = |entry: &Value| entry["id"] == "prompt-1" && entry.get("error").is_some();
+    if let Some(entries) = frame.as_array() {
+        entries.iter().any(replaces)
+    } else {
+        replaces(frame)
+    }
+}
+
+fn initialize_request() -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 2,
+            "info": {"name": "nanobuild-client", "version": "0.1.0"},
+            "capabilities": {}
+        }
+    })
+}
+
+fn session_new_request(id: &str) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/new",
+        "params": {"cwd": "/tmp"}
+    })
+}
+
+fn session_prompt_request(id: &str) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": SESSION,
+            "prompt": [{"type": "text", "text": "hello"}]
+        }
+    })
+}
+
+fn session_cancel_notification() -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {"sessionId": SESSION}
+    })
+}
+
+fn session_config_request(id: &str, value: &str) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/set_config_option",
+        "params": {
+            "sessionId": SESSION,
+            "configId": "model",
+            "type": "id",
+            "value": value
+        }
+    })
+}
+
+fn allow_permission(id: &Value) -> Value {
+    let response = v2::RequestPermissionResponse::new(v2::RequestPermissionOutcome::Selected(
+        v2::SelectedPermissionOutcome::new("allow-once"),
+    ));
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": response,
+    })
+}
+
+fn response_key(id: &str) -> String {
+    agent_client_protocol::response_admit_key(&agent_client_protocol::schema::v1::RequestId::from(
+        id.to_string(),
+    ))
 }
 
 fn v1_permission(session_id: &v1::SessionId) -> v1::RequestPermissionRequest {
@@ -800,6 +1405,68 @@ async fn write_json(writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>, 
     bytes.push(b'\n');
     writer.write_all(&bytes).await.expect("write frame");
     writer.flush().await.expect("flush frame");
+}
+
+static CANARY_HIT: AtomicBool = AtomicBool::new(false);
+static CANARY_TEXT: Mutex<String> = Mutex::new(String::new());
+
+fn install_canary_subscriber(canary: &str) {
+    static INSTALL: Once = Once::new();
+    *CANARY_TEXT.lock().expect("canary") = canary.to_string();
+    INSTALL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(CanarySubscriber);
+    });
+}
+
+struct CanarySubscriber;
+
+struct CanaryVisit;
+
+impl tracing::field::Visit for CanaryVisit {
+    fn record_debug(&mut self, _field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        note_canary(&format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, _field: &tracing::field::Field, value: &str) {
+        note_canary(value);
+    }
+}
+
+fn note_canary(text: &str) {
+    let canary = CANARY_TEXT.lock().expect("canary");
+    if !canary.is_empty() && text.contains(canary.as_str()) {
+        CANARY_HIT.store(true, Ordering::SeqCst);
+    }
+}
+
+impl tracing::Subscriber for CanarySubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        span.record(&mut CanaryVisit);
+        next_span_id()
+    }
+
+    fn record(&self, _span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        values.record(&mut CanaryVisit);
+    }
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut CanaryVisit);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+fn next_span_id() -> tracing::span::Id {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    tracing::span::Id::from_u64(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 async fn read_json(

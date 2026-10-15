@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use acp::{AcpResult, ProtocolError, ProtocolFlavor, ServerLimits};
+use acp::{AcpResult, ProtocolError, ProtocolFlavor, ServerLimits, WriteTicket};
 use agent_client_protocol::schema::{v1, v2, ProtocolVersion};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -80,6 +80,7 @@ async fn sdk_versions_and_shapes() {
     assert_v1_shapes();
     assert_v2_shapes();
     experimental_surface_is_enabled();
+    assert_method_manifest();
 
     let batch = fixture("schema/v2/batch.json");
     assert!(
@@ -255,6 +256,112 @@ fn fixture(rel: &str) -> Value {
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|err| panic!("parse {}: {err}", path.display()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sdk_admission_and_write_barrier() {
+    let limits = ServerLimits::default();
+    let barrier = SdkWireRig::admission_barrier().await;
+    let paused_ticket_is_written = barrier
+        .snapshot
+        .written_tickets
+        .iter()
+        .any(|ticket| *ticket == barrier.paused_ticket);
+    assert!(!paused_ticket_is_written);
+    assert!(barrier.snapshot.internal_queued_bytes > 0);
+    assert!(barrier.snapshot.internal_queued_items >= 1);
+    assert!(barrier.snapshot.internal_queued_bytes <= limits.frame_bytes);
+    assert!(barrier.snapshot.internal_queued_bytes <= 128 * 1024 * 1024);
+    assert_eq!(
+        barrier.snapshot.wrapper_accepted_bytes, 0,
+        "paused bytes must sit in the SDK queues, not the outer writer"
+    );
+    assert!(barrier.snapshot.active_dispatches >= 1);
+    assert!(barrier.overflow_rejected);
+    barrier.control.resume_writer();
+    barrier
+        .control
+        .written(barrier.paused_ticket)
+        .await
+        .unwrap();
+    assert!(barrier.prompt_cancel_roundtrip);
+    let _: WriteTicket = barrier.paused_ticket;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sdk_batch_does_not_deadlock() {
+    let batch = SdkWireRig::prompt_close_batch().await;
+    let batch_prompt_and_close_finishes = batch.prompt_message_id == "user-1"
+        && batch.close_ok
+        && batch.config_ok
+        && !batch.replaced_message_id;
+    assert!(batch_prompt_and_close_finishes);
+    assert_eq!(batch.prompt_flush, batch.close_flush);
+    assert_eq!(batch.prompt_flush, batch.config_flush);
+    assert!(batch.auto_cancel_sent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sdk_payload_is_not_logged_or_echoed() {
+    let secret_canary = "nb-secret-canary-9f3c1a7e";
+    let diagnostics_or_parse_error = SdkWireRig::malformed_secret(secret_canary).await;
+    assert!(
+        !diagnostics_or_parse_error.contains(secret_canary),
+        "parse error or trace leaked the canary: {diagnostics_or_parse_error}"
+    );
+}
+
+fn assert_method_manifest() {
+    let manifest = fixture("method_manifest.json");
+    let methods = manifest["methods"]
+        .as_array()
+        .expect("method manifest lists methods");
+    assert!(
+        methods.len() > 20,
+        "manifest is missing the locked method set"
+    );
+    for entry in methods {
+        assert!(entry["version"].is_number(), "{entry}");
+        assert!(entry["side"].is_string(), "{entry}");
+        assert!(entry["method"].is_string(), "{entry}");
+        assert!(
+            matches!(entry["message"].as_str(), Some("request" | "notification")),
+            "{entry}"
+        );
+        assert!(entry.get("capability_gate").is_some(), "{entry}");
+        assert!(
+            matches!(entry["stability"].as_str(), Some("stable" | "extension")),
+            "{entry}"
+        );
+        let method = entry["method"].as_str().unwrap();
+        assert!(
+            !method.starts_with("nes/") && !method.starts_with("document/"),
+            "unselected experimental method declared: {method}"
+        );
+    }
+    let has = |version: u64, side: &str, method: &str, message: &str| {
+        methods.iter().any(|entry| {
+            entry["version"] == version
+                && entry["side"] == side
+                && entry["method"] == method
+                && entry["message"] == message
+        })
+    };
+    assert!(has(1, "agent", "session/prompt", "request"));
+    assert!(has(1, "agent", "session/cancel", "notification"));
+    assert!(has(1, "agent", "session/fork", "request"));
+    assert!(has(2, "agent", "session/prompt", "request"));
+    assert!(has(2, "agent", "session/close", "request"));
+    assert!(has(2, "agent", "session/set_config_option", "request"));
+    assert!(has(2, "client", "session/request_permission", "request"));
+    assert!(has(1, "both", "$/cancel_request", "notification"));
+    assert!(has(2, "both", "$/cancel_request", "notification"));
+    assert!(
+        methods.iter().any(|entry| {
+            entry["method"] == "session/fork" && entry["stability"] == "extension"
+        }),
+        "selected extension must stay marked as an extension"
+    );
 }
 
 fn update_kinds(updates: &[Value]) -> Vec<&str> {

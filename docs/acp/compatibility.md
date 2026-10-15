@@ -87,4 +87,4 @@ v2 稳定 19 种：`user_message_chunk`、`user_message`、`agent_message_chunk`
 
 ## 收发验证
 
-`SdkWireRig` 使用 `Agent.protocol_router().with_v1(...).with_v2(...)`、typed responder 和内存 `ByteStreams`。Agent 写出的字节只在 `poll_flush` 后才对客户端可见。v1 prompt 先刷出 `user_message_chunk`、权限请求、`agent_message_chunk`，再刷出带 `stopReason` 的响应。v2 先返回 `messageId`，再按 `user_message`、`running`、权限请求、`agent_message_chunk`、`idle`+`end_turn` 刷出。v2 batch 一次刷出一个 JSON 数组：`session/new` 成功、未知方法 `-32601`、`session/cancel` 通知没有响应。空数组 `[]` 是无效请求 `-32600`。
+`SdkWireRig` 使用 `Agent.protocol_router().with_v1(...).with_v2(...)`、typed responder 和内存 `ByteStreams`。Agent 写出的字节只在 `poll_flush` 后才对客户端可见。公共 `ConnectTo` / `Channel` 看不到应用队列、raw transport 队列和 batch 聚合，也不能去掉 payload trace 或 parse-error 里的原始输入。锁定 SDK 因此放在 `vendor/acp-sdk/`，只加中立的 admit / rollback / dispatch / flush 钩子（配额不在 SDK 内）并去掉这些泄露。补丁清单见 `vendor/acp-sdk/PATCHES.md`。v1 prompt 先刷出 `user_message_chunk`、权限请求、`agent_message_chunk`，再刷出带 `stopReason` 的响应。v2 先返回 `messageId`，再按 `user_message`、`running`、权限请求、`agent_message_chunk`、`idle`+`end_turn` 刷出。v2 batch 一次刷出一个 JSON 数组：`session/new` 成功、未知方法 `-32601`、`session/cancel` 通知没有响应。空数组 `[]` 是无效请求 `-32600`。
