@@ -393,7 +393,18 @@ fn parse_schema_header(trimmed: &str) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
+pub(crate) struct JsonlTranscript {
+    pub version: u32,
+    pub items: Vec<ConversationItem>,
+    pub skipped_terminated_line: bool,
+}
+
 pub(crate) fn read_jsonl(path: &Path) -> ChatResult<(u32, Vec<ConversationItem>)> {
+    let transcript = read_jsonl_transcript(path)?;
+    Ok((transcript.version, transcript.items))
+}
+
+pub(crate) fn read_jsonl_transcript(path: &Path) -> ChatResult<JsonlTranscript> {
     let file = std::fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(file);
     let mut items = Vec::new();
@@ -401,6 +412,7 @@ pub(crate) fn read_jsonl(path: &Path) -> ChatResult<(u32, Vec<ConversationItem>)
     let mut line = 0u64;
     let mut version = 1u32;
     let mut seen_nonempty = false;
+    let mut skipped_terminated_line = false;
     loop {
         buf.clear();
         // Bound the allocation before looking for a delimiter. The extra two
@@ -430,6 +442,7 @@ pub(crate) fn read_jsonl(path: &Path) -> ChatResult<(u32, Vec<ConversationItem>)
             Ok(text) => text,
             Err(_) => {
                 if has_newline {
+                    skipped_terminated_line = true;
                     MalformedJsonlSkip::new(line, n, JsonlErrorKind::Utf8).warn();
                 }
                 continue;
@@ -451,12 +464,17 @@ pub(crate) fn read_jsonl(path: &Path) -> ChatResult<(u32, Vec<ConversationItem>)
             Ok(item) => items.push(item),
             Err(_) => {
                 if has_newline {
+                    skipped_terminated_line = true;
                     MalformedJsonlSkip::new(line, n, JsonlErrorKind::Json).warn();
                 }
             }
         }
     }
-    Ok((version, items))
+    Ok(JsonlTranscript {
+        version,
+        items,
+        skipped_terminated_line,
+    })
 }
 
 pub(crate) fn apply_current_system(

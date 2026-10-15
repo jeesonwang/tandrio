@@ -876,8 +876,8 @@ async fn append_client_user(
         return Err(client_content::reject_uncommitted(prepared));
     }
     if failed.is_some() {
-        let _ = prepared.reclaim();
-        return Err(PromptInsertError::CommitUnknown);
+        // This attempt has not written a user item. Reclaim only when the unlink works.
+        return Err(client_content::reject_uncommitted(prepared));
     }
     let Some(session_path) = persistence.session_path().map(std::path::PathBuf::from) else {
         return Err(client_content::reject_uncommitted(prepared));
@@ -926,6 +926,19 @@ async fn append_client_user(
     item.client_message = Some(meta);
     let mut stored = ConversationItem::User(item);
     stamp_created_at(&mut stored);
+    // Same interrupted-tool repair as `push`, before the client user is written.
+    let repaired = persist::fill_missing_tool_results(items);
+    if repaired > 0 {
+        let rewrite = persistence.rewrite(items).await;
+        if let Err(err) = recover_committed_rewrite(persistence, rewrite, failed).await {
+            *failed = Some(err.to_string());
+            return Err(client_content::reject_uncommitted(prepared));
+        }
+        if failed.is_some() {
+            let _ = prepared.disarm();
+            return Err(PromptInsertError::CommitUnknown);
+        }
+    }
     if let Err(error) = persistence.append(&stored).await {
         if matches!(error, ChatError::OversizedJsonlItem { .. }) {
             return Err(client_content::reject_uncommitted(prepared));

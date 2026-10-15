@@ -181,6 +181,18 @@ impl ClientContentStore {
     }
 
     fn sweep_orphans(&self, referenced: &[String]) -> ChatResult<()> {
+        // Match remove_client_dir: never walk a symlinked `<session>.client`.
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(()),
+            Ok(meta) if !meta.is_dir() => {
+                return Err(ChatError::PersistenceFailed(
+                    "client content directory is not a directory".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -211,7 +223,11 @@ pub(crate) fn client_dir_for(session: &Path) -> PathBuf {
     session.with_file_name(format!("{name}.client"))
 }
 
-pub(crate) fn verify_and_sweep(session: &Path, items: &[ConversationItem]) -> ChatResult<()> {
+pub(crate) fn verify_and_sweep(
+    session: &Path,
+    items: &[ConversationItem],
+    skipped_terminated_line: bool,
+) -> ChatResult<()> {
     let store = ClientContentStore::open(session)?;
     let mut referenced = Vec::new();
     for item in items {
@@ -224,7 +240,8 @@ pub(crate) fn verify_and_sweep(session: &Path, items: &[ConversationItem]) -> Ch
         store.load_sync(&meta.content_ref)?;
         referenced.push(meta.content_ref.relative_path.clone());
     }
-    if transcript_tail_is_torn(session)? {
+    // A skipped terminated line may be the only copy of a content reference.
+    if skipped_terminated_line || transcript_tail_is_torn(session)? {
         return Ok(());
     }
     store.sweep_orphans(&referenced)

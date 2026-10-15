@@ -327,3 +327,219 @@ async fn provider_encodings_omit_client_message_meta() {
     }
     assert_eq!(request.tool_choice, ToolChoice::Auto);
 }
+
+#[tokio::test]
+async fn failed_session_reclaims_unwritten_client_user() {
+    let (_dir, path, chat) = spawn().await;
+    let store = ClientContentStore::open(&path).unwrap();
+    let staged = store.stage(blocks("committed")).await.unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let meta = protocol::ClientMessageMeta {
+        message_id: "msg-committed".into(),
+        content_ref: prepared.content_ref().clone(),
+        history_epoch: 0,
+    };
+    chat::client_insert_fault::arm(&path, InsertPoint::Flush);
+    let uncertain = chat
+        .append_client_user(user_item("committed"), prepared, meta)
+        .await
+        .unwrap_err();
+    assert_eq!(uncertain, chat::PromptInsertError::CommitUnknown);
+
+    let staged = store.stage(blocks("not-written")).await.unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let content_path = store.resolve(prepared.content_ref()).unwrap();
+    let meta = protocol::ClientMessageMeta {
+        message_id: "msg-not-written".into(),
+        content_ref: prepared.content_ref().clone(),
+        history_epoch: 0,
+    };
+    let rejected = chat
+        .append_client_user(user_item("not-written"), prepared, meta)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        rejected,
+        chat::PromptInsertError::NotInserted,
+        "CommitUnknown after a proved-unwritten user, got {rejected:?}"
+    );
+    assert!(
+        !content_path.exists(),
+        "unwritten sidecar must be reclaimed"
+    );
+    assert!(chat.items().await.is_err(), "session stays failed");
+    drop(chat);
+    let reloaded = reload(&path).await;
+    let items = reloaded.items().await.unwrap();
+    assert_eq!(user_message_id(&items).as_deref(), Some("msg-committed"));
+    assert!(!items.iter().any(|item| matches!(
+        item,
+        ConversationItem::User(user) if user.content == "not-written"
+    )));
+}
+
+#[tokio::test]
+async fn malformed_terminated_line_does_not_sweep_sidecar() {
+    let (dir, path, chat) = spawn().await;
+    let store = ClientContentStore::open(&path).unwrap();
+    let staged = store.stage(blocks("only-copy")).await.unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let content_path = store.resolve(prepared.content_ref()).unwrap();
+    let name = prepared.content_ref().relative_path.clone();
+    drop(prepared);
+    drop(chat);
+
+    let mut raw = std::fs::read(&path).unwrap();
+    assert!(
+        raw.ends_with(b"\n"),
+        "fixture must be a newline-terminated transcript"
+    );
+    raw.extend_from_slice(format!("{{not-json {name}\n").as_bytes());
+    std::fs::write(&path, &raw).unwrap();
+
+    let load_error = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        content_path.exists(),
+        "swept sidecar after read_jsonl skipped a newline-terminated line: {load_error:?}"
+    );
+    drop(dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sweep_does_not_follow_symlinked_client_dir() {
+    let (dir, path, chat) = spawn().await;
+    let store = ClientContentStore::open(&path).unwrap();
+    let staged = store.stage(blocks("outside")).await.unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let content_path = store.resolve(prepared.content_ref()).unwrap();
+    let client_dir = content_path.parent().unwrap().to_path_buf();
+    let file_name = content_path.file_name().unwrap().to_os_string();
+    drop(prepared);
+    drop(chat);
+
+    let outside = dir.path().join("outside-client");
+    std::fs::create_dir(&outside).unwrap();
+    let secret = outside.join(file_name);
+    std::fs::rename(&content_path, &secret).unwrap();
+    std::fs::remove_dir(&client_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, &client_dir).unwrap();
+
+    let load_error = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        secret.exists(),
+        "swept sidecar by following a symlinked client directory: {load_error:?}"
+    );
+    assert!(std::fs::symlink_metadata(&client_dir)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+#[tokio::test]
+async fn client_user_repairs_open_tool_call_before_append() {
+    let (_dir, path, chat) = spawn().await;
+    chat.push_item(ConversationItem::assistant(
+        "calling",
+        vec![protocol::ToolCall {
+            id: "call-1".into(),
+            name: "demo".into(),
+            arguments: "{}".into(),
+        }],
+    ))
+    .await
+    .unwrap();
+    let store = ClientContentStore::open(&path).unwrap();
+    let staged = store.stage(blocks("after-tool")).await.unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let meta = protocol::ClientMessageMeta {
+        message_id: "msg-after-tool".into(),
+        content_ref: prepared.content_ref().clone(),
+        history_epoch: 0,
+    };
+    chat.append_client_user(user_item("after-tool"), prepared, meta)
+        .await
+        .unwrap();
+    let items = chat.items().await.unwrap();
+    assert!(
+        !open_tool_call_followed_by_user(&items),
+        "client user appended onto an open tool call: {items:?}"
+    );
+    let repaired = items.iter().position(|item| {
+        matches!(
+            item,
+            ConversationItem::ToolResult(result)
+                if result.tool_call_id == "call-1" && result.content == "interrupted"
+        )
+    });
+    let user_at = items.iter().position(|item| {
+        matches!(
+            item,
+            ConversationItem::User(user)
+                if user.content == "after-tool"
+                    && user
+                        .client_message
+                        .as_ref()
+                        .is_some_and(|meta| meta.message_id == "msg-after-tool")
+        )
+    });
+    let (Some(repaired), Some(user_at)) = (repaired, user_at) else {
+        panic!("missing repair or client user: {items:?}");
+    };
+    assert!(repaired < user_at, "repair must precede the client user");
+}
+
+#[tokio::test]
+async fn uncommitted_tool_repair_does_not_append_client_user() {
+    let (_dir, path, chat) = spawn().await;
+    chat.push_item(ConversationItem::assistant(
+        "calling",
+        vec![protocol::ToolCall {
+            id: "call-2".into(),
+            name: "demo".into(),
+            arguments: "{}".into(),
+        }],
+    ))
+    .await
+    .unwrap();
+    let store = ClientContentStore::open(&path).unwrap();
+    let staged = store.stage(blocks("should-not-land")).await.unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let content_path = store.resolve(prepared.content_ref()).unwrap();
+    let meta = protocol::ClientMessageMeta {
+        message_id: "msg-repair-uncommitted".into(),
+        content_ref: prepared.content_ref().clone(),
+        history_epoch: 0,
+    };
+    chat::persist_fault::fail_atomic_replace_for(path.clone());
+    let rejected = chat
+        .append_client_user(user_item("should-not-land"), prepared, meta)
+        .await
+        .unwrap_err();
+    assert_eq!(rejected, chat::PromptInsertError::NotInserted);
+    assert!(
+        !content_path.exists(),
+        "proved-uncommitted repair must reclaim the unreferenced sidecar"
+    );
+    assert!(chat.items().await.is_err(), "session stays failed");
+    drop(chat);
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !raw.contains("should-not-land"),
+        "client user appended onto an open tool call: {raw}"
+    );
+    assert!(!raw.contains("msg-repair-uncommitted"));
+}
+
+fn open_tool_call_followed_by_user(items: &[ConversationItem]) -> bool {
+    items.windows(2).any(|pair| {
+        matches!(pair[0], ConversationItem::Assistant(ref assistant) if !assistant.tool_calls.is_empty())
+            && matches!(pair[1], ConversationItem::User(_))
+    })
+}

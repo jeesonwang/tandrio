@@ -160,8 +160,10 @@ impl ChatStateHandle {
     ) -> ChatResult<Self> {
         let lease = SessionWriteLease::acquire(&path)?;
         crate::rewind::recover_incomplete_rewind(&path).await?;
-        let (version, mut items) = persist::read_jsonl(&path)?;
-        crate::client_content::verify_and_sweep(&path, &items)?;
+        let transcript = persist::read_jsonl_transcript(&path)?;
+        let mut items = transcript.items;
+        let version = transcript.version;
+        crate::client_content::verify_and_sweep(&path, &items, transcript.skipped_terminated_line)?;
         let system_changed = persist::apply_current_system(&mut items, current_system);
         let env_changed = match environment {
             Some(environment) => protocol::apply_environment_context(&mut items, environment),

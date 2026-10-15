@@ -504,6 +504,11 @@ impl SessionActor {
         self.next_lease_id = self.next_lease_id.saturating_add(1);
         let mut items = Vec::new();
         for row in &mut self.queued {
+            // Still holding a client submission: no receipt yet, and dropping the
+            // row would release the sidecar guard. Leave it queued.
+            if row.client_submission.is_some() {
+                continue;
+            }
             if row.inject_target.as_ref() == Some(&target)
                 && row.lease_id.is_none()
                 && self.queue_edit_hold.as_deref() != Some(row.prompt_id.as_str())

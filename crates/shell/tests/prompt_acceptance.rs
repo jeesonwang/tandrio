@@ -10,9 +10,10 @@ use chat::{ChatStateHandle, ClientContentStore};
 use protocol::{ApiBackend, ConversationItem, ConversationResponse, ProviderScope};
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
-    AgentHost, ClientSubmission, FollowUpRoute, SessionCommand, SessionWiring, TurnOutcome,
+    AgentHost, ClientSubmission, FollowUpRoute, InjectTestPause, SessionCommand, SessionEvent,
+    SessionWiring, TurnKey, TurnOutcome,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 use tools::AtomicPermission;
 
@@ -252,5 +253,171 @@ async fn uncertain_commit_never_reports_not_inserted() {
             user_message_id(&reloaded.items().await.unwrap()).as_deref(),
             Some(message_id)
         );
+    }
+}
+
+#[tokio::test]
+async fn queued_client_steer_is_not_sampled_before_receipt() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let after_persist = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let (_dir, handle, probe, path) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("draft", vec![]),
+            }],
+        },
+        completed("after-steer"),
+    ])
+    .await;
+    handle.set_inject_test_pause(Some(InjectTestPause {
+        after_lease: None,
+        after_persist: Some(after_persist.clone()),
+        after_empty_lease: None,
+        after_usage: None,
+        resume: resume.clone(),
+    }));
+    let mut events = handle.subscribe().unwrap();
+    let (running_tx, running_rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "A".into(),
+        text: "first".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: running_tx,
+        accepted_to: None,
+        client_submission: None,
+    });
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("running sample should start");
+    let running_key = wait_running_key(&mut events, "A").await;
+    let (submission, content_path) = prepare_submission(&path, "msg-steer", "STEER_SECRET").await;
+    let (accept_tx, mut accept_rx) = oneshot::channel();
+    let (steer_tx, steer_rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "S".into(),
+        text: "STEER_SECRET".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::SteerCurrent {
+            expected_target: running_key,
+        },
+        respond_to: steer_tx,
+        accepted_to: Some(accept_tx),
+        client_submission: Some(submission),
+    });
+    wait_queued_steer(&mut events, "S").await;
+    release.notify_one();
+
+    let receipt = timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            _ = after_persist.notified() => {
+                let receipt_now = accept_rx.try_recv();
+                resume.notify_one();
+                Err(format!(
+                    "steer sampled before receipt: inject persisted while receipt was {receipt_now:?}"
+                ))
+            }
+            receipt = &mut accept_rx => Ok(receipt),
+        }
+    })
+    .await
+    .expect("steer receipt timed out")
+    .expect("steer was persisted before its receipt");
+    let accepted = receipt.expect("receipt channel closed").unwrap();
+    assert_eq!(accepted.prompt_id, "S");
+    assert_eq!(accepted.message_id, "msg-steer");
+
+    let running_outcome = timeout(Duration::from_secs(5), running_rx)
+        .await
+        .expect("running turn")
+        .unwrap();
+    assert!(matches!(
+        running_outcome,
+        TurnOutcome::Completed { .. } | TurnOutcome::Empty
+    ));
+    let steer_outcome = timeout(Duration::from_secs(5), steer_rx)
+        .await
+        .expect("client steer outcome")
+        .unwrap();
+    assert!(matches!(
+        steer_outcome,
+        TurnOutcome::Completed { .. } | TurnOutcome::Empty
+    ));
+    let requests = probe.captured_requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request_has_text(request, "STEER_SECRET")),
+        "client text must be sampled only after the receipt"
+    );
+    assert!(content_path.exists(), "sidecar dropped before reload");
+    let reloaded = reload_after(handle, path).await;
+    let items = reloaded.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(
+        item,
+        ConversationItem::User(user)
+            if user.content == "STEER_SECRET"
+                && !user.interjection
+                && user
+                    .client_message
+                    .as_ref()
+                    .is_some_and(|meta| meta.message_id == "msg-steer")
+    )));
+    assert!(!items.iter().any(|item| matches!(
+        item,
+        ConversationItem::User(user) if user.content == "STEER_SECRET" && user.client_message.is_none()
+    )));
+    assert!(
+        content_path.exists(),
+        "unreferenced sidecar was swept on the next load"
+    );
+}
+
+fn request_has_text(request: &protocol::ConversationRequest, needle: &str) -> bool {
+    request.items.iter().any(|item| match item {
+        ConversationItem::User(user) => user.content.contains(needle),
+        ConversationItem::SystemReminder(reminder) => reminder.content.contains(needle),
+        _ => false,
+    })
+}
+
+async fn wait_running_key(events: &mut shell::SessionEventReceiver, prompt_id: &str) -> TurnKey {
+    loop {
+        let event = timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("running key timed out")
+            .expect("event channel closed");
+        if let SessionEvent::PromptQueueState {
+            running_key: Some(key),
+            ..
+        } = event
+        {
+            if key.prompt_id == prompt_id {
+                return key;
+            }
+        }
+    }
+}
+
+async fn wait_queued_steer(events: &mut shell::SessionEventReceiver, prompt_id: &str) {
+    loop {
+        let event = timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("queued steer timed out")
+            .expect("event channel closed");
+        if let SessionEvent::PromptQueueState { queued, .. } = event {
+            if queued
+                .iter()
+                .any(|row| row.prompt_id == prompt_id && row.inject)
+            {
+                return;
+            }
+        }
     }
 }
