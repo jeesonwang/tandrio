@@ -776,7 +776,9 @@ fn load_validated_ledger(
                 ledger.usage_anchor_item_count = 0;
                 ledger.authoritative_notice_seq = 0;
             }
-            ledger.restore_against_items(items);
+            let boundary = crate::model_context::ModelContextBoundary::load(path);
+            let indexes = boundary.applicable_indexes(items, meta.history_epoch);
+            ledger.restore_against_items_excluding(items, &indexes);
             (
                 ledger,
                 meta.next_prompt_index.max(1),

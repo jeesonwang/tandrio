@@ -23,7 +23,7 @@ use crate::session::rewind_state::RewindAdmission;
 use crate::session::{
     AdmissionMirror, FollowUpRoute, NoticeAnnounceHold, NoticeBoard, NoticePublishHold,
     ParentInputWatch, RewindState, SessionCommand, SessionEvent, SessionEventReceiver,
-    SessionHandle, SessionStopHook, TurnOutcome, WeakSessionEventSender,
+    SessionHandle, SessionSendError, SessionStopHook, TurnOutcome, WeakSessionEventSender,
 };
 use crate::HostError;
 
@@ -3155,9 +3155,37 @@ fn mirror_child_display(shared: &Shared, agent_id: &str, event: &SessionEvent) {
     if !mirrored_child_event(event) {
         return;
     }
-    let _ = shared.parent.events.send(SessionEvent::SubagentTranscript {
-        agent_id: agent_id.to_string(),
-        event: Box::new(event.clone()),
+    if let Err(SessionSendError::Budget(_)) =
+        shared.parent.events.send(SessionEvent::SubagentTranscript {
+            agent_id: agent_id.to_string(),
+            event: Box::new(event.clone()),
+        })
+    {
+        fail_child_content_budget(shared, agent_id);
+    }
+}
+
+fn fail_child_content_budget(shared: &Shared, agent_id: &str) {
+    let cmd = {
+        let state = shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(resident) = state.runtimes.get(agent_id) else {
+            return;
+        };
+        if let Some(handle) = resident.handle.as_ref() {
+            if let Some(events) = handle.event_sender() {
+                events.note_budget_failure();
+            }
+        }
+        resident.cmd.clone()
+    };
+    let (tx, _rx) = oneshot::channel();
+    let _ = cmd.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: true,
+        respond_to: tx,
     });
 }
 

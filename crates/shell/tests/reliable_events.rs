@@ -6,6 +6,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use agent::AgentDefinition;
+use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{
     ApiBackend, ContentBudget, ConversationItem, ConversationRequest, ConversationResponse,
@@ -16,10 +17,13 @@ use sampler::{
     SamplingEvent, ScriptedProbe, ScriptedResponse,
 };
 use shell::{
-    AgentHost, EventDeliveryPolicy, FollowUpRoute, SessionCommand, SessionEvent, SessionHandle,
-    SessionWiring, StopCause, TurnOutcome,
+    session_event_channel, AgentHost, ChildConfigResolver, ChildSessionConfig, ChildSessionFactory,
+    EventDeliveryPolicy, FollowUpRoute, PersistedChildConfig, QueuedKind, QueuedPromptView,
+    ReloadConfigError, SessionCommand, SessionEvent, SessionHandle, SessionWiring, StopCause,
+    SubagentBoot, SubagentManager, SubagentParent, SubagentStore, TurnOutcome,
 };
-use tools::AtomicPermission;
+use tokio_util::sync::CancellationToken;
+use tools::{AtomicPermission, FileOpLock};
 
 const REFUSED_PROMPT: &str = "refused-prompt-drop";
 const STATIONARITY_PROMPT: &str = "stationarity-prompt-keep";
@@ -557,8 +561,8 @@ async fn lagged_sampler_events_release_skipped_reservations() {
     assert_ne!(outcome, TurnOutcome::Cancelled);
     assert_eq!(
         budget.snapshot().bytes,
-        4,
-        "Lagged(n) must release n inflight reservations and keep only the unread tail"
+        4 + "lag".len(),
+        "Lagged(n) must release skipped reservations and keep the unread tail; the prompt body stays reserved until it is read"
     );
     release_turn(&handle, "p-lag");
     handle.send(SessionCommand::Shutdown);
@@ -869,4 +873,270 @@ async fn rewind_restamps_exclusion_boundary_for_the_new_epoch() {
     );
     handle.send(SessionCommand::Shutdown);
     drain.abort();
+}
+
+struct UnusedResolver;
+
+#[async_trait]
+impl ChildConfigResolver for UnusedResolver {
+    async fn resolve(
+        &self,
+        _saved: &PersistedChildConfig,
+    ) -> Result<ChildSessionConfig, ReloadConfigError> {
+        Err(ReloadConfigError::EphemeralConfig)
+    }
+}
+
+#[tokio::test]
+async fn prompt_and_transcript_bodies_use_real_content_bytes() {
+    let budget = ContentBudget::new(8, 100);
+    let (tx, _rx) = session_event_channel();
+    let tx = tx.with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
+    let text = "p".repeat(500);
+    assert!(
+        tx.send(SessionEvent::PromptStarted {
+            prompt_id: "p".into(),
+            text: text.clone(),
+            skill_name: None,
+        })
+        .is_err(),
+        "PromptStarted text must enter ContentBudget instead of a flat 32-byte control exemption"
+    );
+    assert!(
+        tx.send(SessionEvent::PromptSteered {
+            prompt_id: "s".into(),
+            text: text.clone(),
+        })
+        .is_err(),
+        "PromptSteered text must enter ContentBudget"
+    );
+    assert!(
+        tx.send(SessionEvent::PromptQueueState {
+            running_prompt_id: None,
+            running_key: None,
+            queued: vec![QueuedPromptView {
+                prompt_id: "q".into(),
+                preview: "short".into(),
+                text: text.clone(),
+                image_spans: Vec::new(),
+                kind: QueuedKind::Prompt,
+                inject: false,
+                leased: false,
+            }],
+        })
+        .is_err(),
+        "queued prompt text must enter ContentBudget"
+    );
+    assert!(
+        tx.send(SessionEvent::SubagentTranscript {
+            agent_id: "aa".into(),
+            event: Box::new(SessionEvent::TextDelta { text }),
+        })
+        .is_err(),
+        "a transcript that wraps body text must enter ContentBudget at the nested size"
+    );
+    assert_eq!(budget.snapshot().bytes, 0);
+    assert_eq!(budget.snapshot().items, 0);
+
+    let budget = ContentBudget::new(4, 8_000);
+    let (tx, _rx) = session_event_channel();
+    let tx = tx.with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
+    let body = "y".repeat(400);
+    tx.send(SessionEvent::PromptStarted {
+        prompt_id: "fit".into(),
+        text: body.clone(),
+        skill_name: None,
+    })
+    .unwrap();
+    assert_eq!(
+        budget.snapshot().bytes,
+        body.len(),
+        "prompt text must be charged at its real length, not 32"
+    );
+    assert_eq!(budget.snapshot().items, 1);
+    tx.send(SessionEvent::SubagentTranscript {
+        agent_id: "aa".into(),
+        event: Box::new(SessionEvent::TextDelta {
+            text: "nested".into(),
+        }),
+    })
+    .unwrap();
+    assert_eq!(
+        budget.snapshot().bytes,
+        body.len() + "nested".len(),
+        "nested transcript bytes must be added to the content budget"
+    );
+
+    let budget = ContentBudget::new(1, 8_000);
+    let (tx, _rx) = session_event_channel();
+    let tx = tx.with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
+    tx.send(SessionEvent::TextDelta { text: "hi".into() })
+        .unwrap();
+    assert!(
+        tx.send(SessionEvent::Stopped {
+            prompt_id: "p".into(),
+            cause: StopCause::Error,
+        })
+        .is_ok(),
+        "terminal events keep the reserved outbox quota"
+    );
+    assert_eq!(
+        budget.snapshot().items,
+        1,
+        "a terminal event must not take a content-budget item"
+    );
+}
+
+#[tokio::test]
+async fn reliable_tool_lifecycle_budget_is_resource_error_not_cancel() {
+    let budget = ContentBudget::new(32, 200);
+    let todo = "t".repeat(800);
+    let arguments = serde_json::json!({
+        "todos": [{"id": "a", "content": todo, "status": "pending"}]
+    })
+    .to_string();
+    let scripts = vec![
+        completed_with_calls(vec![tool_call("todo-1", "todo_write", &arguments)]),
+        completed_text("after-tool"),
+    ];
+    let (handle, probe, _) = spawn_reliable(budget, scripts).await;
+    let mut events = handle.subscribe().unwrap();
+    let outcome_rx = send_prompt(&handle, "p-todo", "write todos");
+    let outcome = timeout(Duration::from_secs(5), outcome_rx)
+        .await
+        .expect("todo budget turn")
+        .unwrap();
+    assert!(
+        matches!(outcome, TurnOutcome::Error { .. }),
+        "tool lifecycle budget failure must be a resource error, got {outcome:?}"
+    );
+    assert_ne!(outcome, TurnOutcome::Cancelled);
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        1,
+        "budget failure must stop the turn before the next sample"
+    );
+    let mut cause = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Some(SessionEvent::Stopped {
+                prompt_id,
+                cause: stop,
+            })) if prompt_id == "p-todo" => {
+                cause = Some(stop);
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert_eq!(cause, Some(StopCause::Error));
+    release_turn(&handle, "p-todo");
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn subagent_transcript_body_budget_ends_turn_with_error() {
+    let budget = ContentBudget::new(16, 200);
+    let parent_started = Arc::new(tokio::sync::Notify::new());
+    let parent_release = Arc::new(tokio::sync::Notify::new());
+    let (parent_sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+        started: parent_started.clone(),
+        release: parent_release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("parent-done", vec![]),
+        }],
+    }]);
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        parent_sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(budget).with_file_op_lock(FileOpLock::new()),
+    );
+    let parent = SubagentParent::from_session(&handle, Arc::new(UnusedResolver)).unwrap();
+    let store = SubagentStore::open(handle.session_path()).unwrap();
+    let body = "t".repeat(2_000);
+    let child_release = Arc::new(tokio::sync::Notify::new());
+    let child_release_for_factory = child_release.clone();
+    let factory = ChildSessionFactory::new(
+        handle.permission(),
+        handle.file_op_lock().unwrap(),
+        store.directory().to_path_buf(),
+    )
+    .with_sampler_factory(move |_| {
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::PreludeGate(PreludeGate {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: child_release_for_factory.clone(),
+            prelude: vec![SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: body.clone(),
+            }],
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("child-done", vec![]),
+            }],
+        })]);
+        sampler
+    });
+    let manager = SubagentManager::new(parent, factory, SubagentBoot::empty(store));
+    let mut events = handle.subscribe().unwrap();
+    let parent_turn = send_prompt(&handle, "p-parent", "hold");
+    timeout(Duration::from_secs(5), parent_started.notified())
+        .await
+        .expect("parent sample started");
+    timeout(
+        Duration::from_secs(5),
+        manager.spawn("child-task".into(), &CancellationToken::new()),
+    )
+    .await
+    .expect("spawn")
+    .expect("child");
+
+    let mut saw_body = false;
+    let mut saw_error = false;
+    let mut saw_cancel = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(200), events.recv()).await {
+            Ok(Some(SessionEvent::SubagentTranscript { event, .. })) => match event.as_ref() {
+                SessionEvent::TextDelta { text } if text.len() > 200 => saw_body = true,
+                SessionEvent::TurnEnded { outcome, .. } => {
+                    saw_error = matches!(outcome, TurnOutcome::Error { .. });
+                    saw_cancel = matches!(outcome, TurnOutcome::Cancelled);
+                    break;
+                }
+                _ => {}
+            },
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    let _ = timeout(Duration::from_secs(3), manager.shutdown()).await;
+    parent_release.notify_one();
+    child_release.notify_one();
+    let _ = timeout(Duration::from_secs(2), parent_turn).await;
+    release_turn(&handle, "p-parent");
+    handle.send(SessionCommand::Shutdown);
+    std::mem::forget(dir);
+    assert!(
+        !saw_body,
+        "SubagentTranscript text larger than the content budget was delivered"
+    );
+    assert!(
+        saw_error,
+        "transcript budget failure must end the child turn with TurnOutcome::Error"
+    );
+    assert!(
+        !saw_cancel,
+        "transcript budget failure must not be StopCause::Cancel / TurnOutcome::Cancelled"
+    );
 }

@@ -81,21 +81,42 @@ impl TokenLedger {
     }
 
     pub fn restore_against_items(&mut self, items: &[ConversationItem]) {
+        self.restore_against_items_excluding(items, &std::collections::BTreeSet::new());
+    }
+
+    /// Rebuild the delta from the tail after `usage_anchor_item_count`.
+    /// `excluded_indexes` is the same prompt-index set omitted from model context.
+    /// A persisted exclusion has no authoritative total; keep that anchor instead
+    /// of treating the missing baseline as damage.
+    pub fn restore_against_items_excluding(
+        &mut self,
+        items: &[ConversationItem],
+        excluded_indexes: &std::collections::BTreeSet<u64>,
+    ) {
         let Ok(anchor) = usize::try_from(self.usage_anchor_item_count) else {
             self.clear_authoritative();
             return;
         };
-        if self.authoritative_total.is_none() || anchor > items.len() {
+        if self.authoritative_total.is_none() {
+            return;
+        }
+        if anchor > items.len() {
             self.clear_authoritative();
             return;
         }
-        let tail = &items[anchor..];
-        if tail.iter().any(is_provider_output_item) {
+        let omitted = omitted_turn_positions(items, excluded_indexes);
+        let tail_has_provider = items[anchor..].iter().enumerate().any(|(offset, item)| {
+            !omitted.contains(&(anchor + offset)) && is_provider_output_item(item)
+        });
+        if tail_has_provider {
             self.clear_authoritative();
             return;
         }
         let mut extra = 0u64;
-        for item in items {
+        for (index, item) in items.iter().enumerate() {
+            if omitted.contains(&index) {
+                continue;
+            }
             let ConversationItem::SubagentNotice(notice) = item else {
                 continue;
             };
@@ -103,7 +124,10 @@ impl TokenLedger {
                 extra = extra.saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
             }
         }
-        for item in tail {
+        for (offset, item) in items[anchor..].iter().enumerate() {
+            if omitted.contains(&(anchor + offset)) {
+                continue;
+            }
             if matches!(item, ConversationItem::SubagentNotice(_)) {
                 continue;
             }
@@ -164,6 +188,40 @@ pub fn estimate_items_tokens_excluding(
         items,
         excluded_indexes,
     ))
+}
+
+fn omitted_turn_positions(
+    items: &[ConversationItem],
+    excluded_indexes: &std::collections::BTreeSet<u64>,
+) -> std::collections::BTreeSet<usize> {
+    let mut omitted = std::collections::BTreeSet::new();
+    if excluded_indexes.is_empty() {
+        return omitted;
+    }
+    let mut skipping = false;
+    for (index, item) in items.iter().enumerate() {
+        if let ConversationItem::User(user) = item {
+            skipping = user
+                .prompt_index
+                .is_some_and(|prompt_index| excluded_indexes.contains(&prompt_index));
+            if skipping {
+                omitted.insert(index);
+            }
+            continue;
+        }
+        if matches!(
+            item,
+            ConversationItem::System(_)
+                | ConversationItem::SessionMeta(_)
+                | ConversationItem::Route(_)
+        ) {
+            continue;
+        }
+        if skipping {
+            omitted.insert(index);
+        }
+    }
+    omitted
 }
 
 pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {

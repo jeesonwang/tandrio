@@ -298,27 +298,41 @@ pub async fn fail_truncated_tool_calls(
     calls: Vec<ToolCall>,
     ctx: &TurnCtx,
     tools: &tools::ToolSnapshot,
+    cancel: &CancellationToken,
 ) -> ToolBatch {
     for call in &calls {
         let display_id = ctx
             .events
             .alloc_tool_display_id(&call.id)
             .unwrap_or_else(|_| call.id.clone());
-        emit_prepared(ctx, call, tools, &display_id);
+        if !emit_prepared(ctx, call, tools, &display_id) {
+            fail_content_budget(ctx, cancel);
+            return ToolBatch::Stop(TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            });
+        }
         let content = format!(
             "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
             call.name
         );
         let executed = ExecutedCall::terminal(&call.name, InvocationOutcome::Failed, content);
-        let _ = ctx.events.send(SessionEvent::tool_finished(
-            display_id,
-            call.name.clone(),
-            executed.outcome,
-            executed.summary.clone(),
-            executed.preview.clone(),
-            executed.preview_truncated,
-            executed.display.clone(),
-        ));
+        if matches!(
+            ctx.events.send(SessionEvent::tool_finished(
+                display_id,
+                call.name.clone(),
+                executed.outcome,
+                executed.summary.clone(),
+                executed.preview.clone(),
+                executed.preview_truncated,
+                executed.display.clone(),
+            )),
+            Err(SessionSendError::Budget(_))
+        ) {
+            fail_content_budget(ctx, cancel);
+            return ToolBatch::Stop(TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            });
+        }
         if let Err(error) = push_tool_result(
             ctx,
             &call.id,
@@ -356,10 +370,16 @@ pub async fn execute_tool_calls(
             })
             .collect(),
         ctx,
+        cancel,
         done_rx,
     };
     for (index, call) in calls.iter().enumerate() {
-        emit_prepared(ctx, call, tools, &coord.slots[index].display_id);
+        if !emit_prepared(ctx, call, tools, &coord.slots[index].display_id) {
+            fail_content_budget(ctx, cancel);
+            return ToolBatch::Stop(TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            });
+        }
     }
 
     let mut force_cancel = false;
@@ -457,7 +477,12 @@ pub async fn execute_tool_calls(
     .await
 }
 
-fn emit_prepared(ctx: &TurnCtx, call: &ToolCall, tools: &tools::ToolSnapshot, display_id: &str) {
+fn emit_prepared(
+    ctx: &TurnCtx,
+    call: &ToolCall,
+    tools: &tools::ToolSnapshot,
+    display_id: &str,
+) -> bool {
     let parsed = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
     let registered = tools.get(&call.name);
     let display = match (registered.as_ref(), parsed.as_ref()) {
@@ -477,12 +502,15 @@ fn emit_prepared(ctx: &TurnCtx, call: &ToolCall, tools: &tools::ToolSnapshot, di
             None => call.name.clone(),
         }
     };
-    let _ = ctx.events.send(SessionEvent::ToolCallPrepared {
-        call_id: display_id.to_string(),
-        name: call.name.clone(),
-        summary,
-        display,
-    });
+    !matches!(
+        ctx.events.send(SessionEvent::ToolCallPrepared {
+            call_id: display_id.to_string(),
+            name: call.name.clone(),
+            summary,
+            display,
+        }),
+        Err(SessionSendError::Budget(_))
+    )
 }
 
 fn finish_unstarted(
@@ -502,6 +530,7 @@ fn finish_unstarted(
 struct Coordinator<'a> {
     slots: Vec<Slot>,
     ctx: &'a TurnCtx,
+    cancel: &'a CancellationToken,
     done_rx: mpsc::UnboundedReceiver<Completion>,
 }
 
@@ -529,22 +558,32 @@ impl Coordinator<'_> {
         );
         if slot.name == "todo_write" && executed.ok {
             if let Some(snapshot) = &executed.todo_list {
-                let _ = self.ctx.events.send(SessionEvent::TodosUpdated {
-                    items: snapshot.items.clone(),
-                    prompt_text: executed.content.clone(),
-                    generation: snapshot.generation,
-                });
+                if matches!(
+                    self.ctx.events.send(SessionEvent::TodosUpdated {
+                        items: snapshot.items.clone(),
+                        prompt_text: executed.content.clone(),
+                        generation: snapshot.generation,
+                    }),
+                    Err(SessionSendError::Budget(_))
+                ) {
+                    fail_content_budget(self.ctx, self.cancel);
+                }
             }
         }
-        let _ = self.ctx.events.send(SessionEvent::tool_finished(
-            slot.display_id.clone(),
-            slot.name.clone(),
-            executed.outcome,
-            executed.summary.clone(),
-            executed.preview.clone(),
-            executed.preview_truncated,
-            executed.display.clone(),
-        ));
+        if matches!(
+            self.ctx.events.send(SessionEvent::tool_finished(
+                slot.display_id.clone(),
+                slot.name.clone(),
+                executed.outcome,
+                executed.summary.clone(),
+                executed.preview.clone(),
+                executed.preview_truncated,
+                executed.display.clone(),
+            )),
+            Err(SessionSendError::Budget(_))
+        ) {
+            fail_content_budget(self.ctx, self.cancel);
+        }
         slot.outcome = Some(executed);
     }
 

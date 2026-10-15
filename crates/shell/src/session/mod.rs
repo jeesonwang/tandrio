@@ -33,11 +33,11 @@ pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
 /// stop, not a model failure the parent can reload.
 pub(crate) const SHUTDOWN_TURN_ERROR: &str = "session shut down";
 pub use compact_policy::CompactPolicy;
-pub(crate) use events::WeakSessionEventSender;
 pub use events::{
     session_event_channel, EventDeliveryPolicy, QueuedKind, QueuedPromptView, SessionEvent,
     SessionEventReceiver, SessionEventSender, SessionOperation, StopCause, SubscribeError,
 };
+pub(crate) use events::{SessionSendError, WeakSessionEventSender};
 pub use handle::{
     ActorExitProbe, SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill,
 };

@@ -17,9 +17,9 @@ use crate::compact::merge_rewind_history;
 use crate::lease::SessionWriteLease;
 use crate::persist;
 use crate::usage::{
-    attach_extension_context, estimate_items_tokens, estimate_items_tokens_excluding,
-    estimate_items_tokens_with_extension_context, is_provider_output_item, meta_path_for,
-    notice_key, read_meta, write_meta_atomic, NoticeBook, SessionMeta, TokenLedger,
+    attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
+    is_provider_output_item, meta_path_for, notice_key, read_meta, write_meta_atomic, NoticeBook,
+    SessionMeta, TokenLedger,
 };
 use crate::{ChatError, ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
 
@@ -393,14 +393,24 @@ pub(crate) async fn run(
                 boundary.exclude(&prompt_id, &items, history_epoch);
                 let indexes = boundary.applicable_indexes(&items, history_epoch);
                 let filtered = crate::model_context::omit_excluded_turns(&items, &indexes);
-                ledger.reset_after_exclusion(
-                    estimate_items_tokens_excluding(&filtered, &indexes),
-                    filtered.len() as u64,
-                );
-                let result = match persistence.session_path() {
-                    Some(path) => boundary.store(path),
-                    None => Ok(()),
-                };
+                // Anchor is the full on-disk history. The estimate is the filtered
+                // context, so a reload does not put the refused user text back.
+                ledger.reset_after_exclusion(estimate_items_tokens(&filtered), items.len() as u64);
+                let result = (|| -> ChatResult<()> {
+                    if let Some(path) = persistence.session_path() {
+                        boundary.store(path)?;
+                    }
+                    persist_meta(
+                        &persistence,
+                        &items,
+                        &ledger,
+                        next_prompt_index,
+                        &mut meta_dirty,
+                        history_epoch,
+                        &notices,
+                    )?;
+                    Ok(())
+                })();
                 let _ = reply.send(result);
             }
             ChatCommand::HistoryEpoch { reply } => {
@@ -525,6 +535,7 @@ pub(crate) async fn run(
                     &notices,
                     usage,
                     &extension_context,
+                    &boundary,
                 ));
             }
             ChatCommand::UsageSnapshot { reply } => {
@@ -1227,12 +1238,15 @@ fn record_usage(
     notices: &NoticeBook,
     usage: TokenUsage,
     extension_context: &str,
+    boundary: &crate::model_context::ModelContextBoundary,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
+    let indexes = boundary.applicable_indexes(items, history_epoch);
+    let filtered = crate::model_context::omit_excluded_turns(items, &indexes);
     ledger.record_usage(
         &usage,
-        estimate_items_tokens_with_extension_context(items, extension_context),
+        estimate_items_tokens_with_extension_context(&filtered, extension_context),
         items.len() as u64,
     );
     let _ = persist_meta(
@@ -1582,7 +1596,9 @@ fn ledger_from_disk(path: &std::path::Path, items: &[ConversationItem]) -> Token
     match read_meta(&meta_path_for(path)) {
         Ok(Some(meta)) if meta.schema_version == persist::META_SCHEMA_VERSION => {
             let mut restored = meta.usage;
-            restored.restore_against_items(items);
+            let boundary = crate::model_context::ModelContextBoundary::load(path);
+            let indexes = boundary.applicable_indexes(items, meta.history_epoch);
+            restored.restore_against_items_excluding(items, &indexes);
             restored
         }
         _ => TokenLedger::reseeded_for_items(items),

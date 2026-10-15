@@ -601,6 +601,15 @@ impl SessionEventSender {
 }
 
 impl WeakSessionEventSender {
+    pub(crate) fn note_budget_failure(&self) {
+        self.shared.budget_failed.store(true, Ordering::Release);
+        *self
+            .shared
+            .stop_cause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(StopCause::Error);
+    }
+
     #[allow(clippy::result_large_err)]
     pub(crate) fn send(&self, event: SessionEvent) -> Result<(), SessionSendError> {
         let Some(tx) = self.tx.upgrade() else {
@@ -665,34 +674,48 @@ impl SessionEventReceiver {
 }
 
 fn event_is_control(event: &SessionEvent) -> bool {
-    matches!(
-        event,
+    match event {
+        // A transcript is content when the inner event is content. Terminal
+        // wrappers keep the reserved quota.
+        SessionEvent::SubagentTranscript { event, .. } => event_is_control(event),
         SessionEvent::Stopped { .. }
-            | SessionEvent::TurnEnded { .. }
-            | SessionEvent::Error { .. }
-            | SessionEvent::StreamStarted
-            | SessionEvent::Retrying { .. }
-            | SessionEvent::OperationStarted { .. }
-            | SessionEvent::OperationFinished { .. }
-            | SessionEvent::PromptQueued { .. }
-            | SessionEvent::PromptQueueState { .. }
-            | SessionEvent::PromptStarted { .. }
-            | SessionEvent::PromptSteered { .. }
-            | SessionEvent::Usage { .. }
-            | SessionEvent::ModelWindows { .. }
-            | SessionEvent::DisplayStarted { .. }
-            | SessionEvent::CompactionStarted { .. }
-            | SessionEvent::CompactionFinished { .. }
-            | SessionEvent::CommandTerminal { .. }
-            | SessionEvent::Notice { .. }
-            | SessionEvent::ImagesOmitted
-            | SessionEvent::SkillInvocationUpdated { .. }
-            | SessionEvent::ExtensionOperationUpdated { .. }
-            | SessionEvent::McpServersUpdated { .. }
-            | SessionEvent::TurnPreparing { .. }
-            | SessionEvent::SubagentUpdated { .. }
-            | SessionEvent::ToolPhaseChanged { .. }
-    )
+        | SessionEvent::TurnEnded { .. }
+        | SessionEvent::Error { .. }
+        | SessionEvent::StreamStarted
+        | SessionEvent::Retrying { .. }
+        | SessionEvent::OperationStarted { .. }
+        | SessionEvent::OperationFinished { .. }
+        | SessionEvent::PromptQueued { .. }
+        | SessionEvent::Usage { .. }
+        | SessionEvent::ModelWindows { .. }
+        | SessionEvent::DisplayStarted { .. }
+        | SessionEvent::CompactionStarted { .. }
+        | SessionEvent::CompactionFinished { .. }
+        | SessionEvent::CommandTerminal { .. }
+        | SessionEvent::Notice { .. }
+        | SessionEvent::ImagesOmitted
+        | SessionEvent::SkillInvocationUpdated { .. }
+        | SessionEvent::ExtensionOperationUpdated { .. }
+        | SessionEvent::McpServersUpdated { .. }
+        | SessionEvent::TurnPreparing { .. }
+        | SessionEvent::ToolPhaseChanged { .. } => true,
+        // Prompt text, queue bodies, and subagent status carry payload. They
+        // are not exempted by labeling them control events.
+        SessionEvent::TextDelta { .. }
+        | SessionEvent::ReasoningDelta { .. }
+        | SessionEvent::ToolCallWriting { .. }
+        | SessionEvent::ToolCallPrepared { .. }
+        | SessionEvent::ToolStarted { .. }
+        | SessionEvent::ToolFinished { .. }
+        | SessionEvent::TodosUpdated { .. }
+        | SessionEvent::ToolOutputDelta { .. }
+        | SessionEvent::PromptQueueState { .. }
+        | SessionEvent::PromptStarted { .. }
+        | SessionEvent::PromptSteered { .. }
+        | SessionEvent::CompactionCompleted { .. }
+        | SessionEvent::CompactionSummary { .. }
+        | SessionEvent::SubagentUpdated { .. } => false,
+    }
 }
 
 fn event_payload_bytes(event: &SessionEvent) -> usize {
@@ -700,16 +723,92 @@ fn event_payload_bytes(event: &SessionEvent) -> usize {
         SessionEvent::TextDelta { text }
         | SessionEvent::ReasoningDelta { text }
         | SessionEvent::Notice { text }
-        | SessionEvent::Error { message: text } => text.len(),
+        | SessionEvent::Error { message: text }
+        | SessionEvent::PromptSteered { text, .. }
+        | SessionEvent::CompactionSummary { text, .. } => text.len(),
+        SessionEvent::PromptStarted {
+            text, skill_name, ..
+        } => text.len() + skill_name.as_ref().map(String::len).unwrap_or(0),
         SessionEvent::ToolOutputDelta { text, .. } => text.len(),
-        SessionEvent::CompactionSummary { text, .. } => text.len(),
         SessionEvent::ToolCallPrepared { summary, .. }
         | SessionEvent::ToolStarted { summary, .. } => summary.len(),
         SessionEvent::ToolFinished {
             summary, preview, ..
         } => summary.len() + preview.len(),
-        _ => 32,
+        SessionEvent::ToolCallWriting { name, .. } => name.as_ref().map(String::len).unwrap_or(0),
+        SessionEvent::PromptQueued { preview, .. } => preview.len(),
+        SessionEvent::PromptQueueState { queued, .. } => queued
+            .iter()
+            .map(|row| row.text.len().saturating_add(row.preview.len()))
+            .sum(),
+        SessionEvent::TodosUpdated {
+            items, prompt_text, ..
+        } => {
+            prompt_text.len()
+                + items
+                    .iter()
+                    .map(|item| item.id.len().saturating_add(item.content.len()))
+                    .sum::<usize>()
+        }
+        SessionEvent::SkillInvocationUpdated { error, display, .. } => {
+            error.as_ref().map(String::len).unwrap_or(0)
+                + display.as_ref().map(skill_display_bytes).unwrap_or(0)
+        }
+        SessionEvent::ExtensionOperationUpdated { error, .. } => {
+            error.as_ref().map(String::len).unwrap_or(0)
+        }
+        SessionEvent::McpServersUpdated { servers, .. } => servers
+            .iter()
+            .map(|server| {
+                server.name.len() + server.last_error.as_ref().map(String::len).unwrap_or(0)
+            })
+            .sum(),
+        SessionEvent::CommandTerminal { name, .. } => name.len(),
+        SessionEvent::DisplayStarted { id, .. }
+        | SessionEvent::CompactionStarted { id, .. }
+        | SessionEvent::CompactionFinished { id } => id.len(),
+        SessionEvent::SubagentUpdated { snapshot } => subagent_snapshot_bytes(snapshot),
+        SessionEvent::SubagentTranscript { event, .. } => event_payload_bytes(event),
+        SessionEvent::StreamStarted
+        | SessionEvent::Retrying { .. }
+        | SessionEvent::ToolPhaseChanged { .. }
+        | SessionEvent::TurnEnded { .. }
+        | SessionEvent::Usage { .. }
+        | SessionEvent::ModelWindows { .. }
+        | SessionEvent::OperationStarted { .. }
+        | SessionEvent::OperationFinished { .. }
+        | SessionEvent::CompactionCompleted { .. }
+        | SessionEvent::ImagesOmitted
+        | SessionEvent::TurnPreparing { .. }
+        | SessionEvent::Stopped { .. } => 0,
     }
+}
+
+fn skill_display_bytes(display: &SkillInvocationDisplay) -> usize {
+    display.name.len()
+        + display.original_input.len()
+        + display.args_preview.len()
+        + display.body_preview.len()
+}
+
+fn subagent_snapshot_bytes(snapshot: &SubagentSnapshot) -> usize {
+    snapshot.message.as_ref().map(String::len).unwrap_or(0)
+        + snapshot.task_line.as_ref().map(String::len).unwrap_or(0)
+        + snapshot
+            .activity_name
+            .as_ref()
+            .map(String::len)
+            .unwrap_or(0)
+        + snapshot
+            .activity_summary
+            .as_ref()
+            .map(String::len)
+            .unwrap_or(0)
+        + snapshot
+            .reload_failure
+            .as_ref()
+            .map(String::len)
+            .unwrap_or(0)
 }
 
 fn tool_output_cost(event: &SessionEvent) -> usize {

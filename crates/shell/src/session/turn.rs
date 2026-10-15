@@ -953,7 +953,7 @@ pub(crate) async fn process_conversation_turn(
         identical_tool_calls.observe(&step_signature(&tool_calls), step_tool_name, is_true_noop);
 
         let batch = if stop_reason == Some(StopReason::MaxTokens) {
-            fail_truncated_tool_calls(tool_calls, &ctx, &exec.tools).await
+            fail_truncated_tool_calls(tool_calls, &ctx, &exec.tools, &cancel).await
         } else {
             execute_tool_calls(tool_calls, &ctx, &cancel, &exec.tools).await
         };
@@ -1294,6 +1294,9 @@ fn reported_overflow_input(response: &ConversationResponse, window: u64) -> Opti
 
 fn sample_error(events: &SessionEventSender, error: SamplingError) -> SampleOut {
     if matches!(error, SamplingError::Cancelled) {
+        if let Some(outcome) = budget_turn_outcome(events) {
+            return SampleOut::Outcome(outcome);
+        }
         return SampleOut::Outcome(TurnOutcome::Cancelled);
     }
     let message = error.to_string();
