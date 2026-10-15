@@ -97,17 +97,21 @@ impl BoundedHttpClient {
     }
 }
 
+pub(crate) fn reqwest_client(connect_timeout: Duration) -> Result<reqwest::Client, McpError> {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
+        .build()
+        .map_err(|err| McpError::Transport(err.to_string()))
+}
+
 pub(crate) fn http_transport(
     resolved: &ResolvedHttpConfig,
     exceeded: Arc<AtomicBool>,
 ) -> Result<StreamableHttpClientTransport<BoundedHttpClient>, McpError> {
     let connect_timeout = Duration::from_secs(resolved.startup_timeout_sec());
-    let inner = reqwest::Client::builder()
-        .pool_max_idle_per_host(0)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(connect_timeout)
-        .build()
-        .map_err(|err| McpError::Transport(err.to_string()))?;
+    let inner = reqwest_client(connect_timeout)?;
     let mut config = StreamableHttpClientTransportConfig::with_uri(resolved.url().to_string());
     config.auth_header = resolved.bearer_value().map(str::to_owned);
     config.custom_headers = custom_headers(resolved)?;

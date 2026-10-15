@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequestParams,
+    ElicitationAction, ElicitationSchema, ListToolsResult, PaginatedRequestParams,
+    ServerCapabilities, ServerInfo, Tool,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 use rmcp::{ErrorData, ServiceExt};
@@ -25,6 +26,7 @@ enum FixtureMode {
     SkipInvalid,
     NotifyDuringRefresh,
     GrowOnRefresh,
+    Elicit,
 }
 
 impl FixtureMode {
@@ -40,6 +42,7 @@ impl FixtureMode {
             Some("skip_invalid") => Self::SkipInvalid,
             Some("notify_during_refresh") => Self::NotifyDuringRefresh,
             Some("grow_on_refresh") => Self::GrowOnRefresh,
+            Some("elicit") => Self::Elicit,
             _ => Self::Normal,
         }
     }
@@ -64,6 +67,10 @@ fn echo_tool() -> Tool {
 
 fn fail_tool() -> Tool {
     Tool::new("fail", "return isError", object_schema())
+}
+
+fn hang_tool() -> Tool {
+    Tool::new("hang", "hang until cancelled", object_schema())
 }
 
 fn bulk_tools() -> Vec<Tool> {
@@ -119,6 +126,9 @@ impl FixtureServer {
     fn list_page(&self, cursor: Option<&str>) -> ListToolsResult {
         match (self.mode, cursor) {
             (FixtureMode::Bulk, _) => ListToolsResult::with_all_items(bulk_tools()),
+            (FixtureMode::Elicit, _) => {
+                ListToolsResult::with_all_items(vec![echo_tool(), hang_tool()])
+            }
             (FixtureMode::GrowOnRefresh, _) if self.list_calls.load(Ordering::SeqCst) > 1 => {
                 ListToolsResult::with_all_items(bulk_tools())
             }
@@ -214,10 +224,49 @@ impl ServerHandler for FixtureServer {
         let mode = self.mode;
         async move {
             append_call_log(request.name.as_ref());
-            if mode == FixtureMode::Hang {
+            if mode == FixtureMode::Hang
+                || (mode == FixtureMode::Elicit && request.name.as_ref() == "hang")
+            {
                 context.ct.cancelled().await;
                 append_call_log("cancelled");
                 return Ok(CallToolResult::error(vec![ContentBlock::text("hung")]).into());
+            }
+            if mode == FixtureMode::Elicit && request.name.as_ref() == "echo" {
+                let schema = match ElicitationSchema::builder()
+                    .optional_bool("ok", false)
+                    .build()
+                {
+                    Ok(schema) => schema,
+                    Err(err) => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                            "elicit-error: {err}"
+                        ))])
+                        .into());
+                    }
+                };
+                let action = match context
+                    .peer
+                    .create_elicitation(ElicitRequestParams::FormElicitationParams {
+                        meta: None,
+                        message: "confirm".into(),
+                        requested_schema: schema,
+                    })
+                    .await
+                {
+                    Ok(result) => match result.action {
+                        ElicitationAction::Accept => "accept",
+                        ElicitationAction::Decline => "decline",
+                        ElicitationAction::Cancel => "cancel",
+                        _ => "other",
+                    },
+                    Err(err) => {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                            "elicit-error: {err}"
+                        ))])
+                        .into());
+                    }
+                };
+                return Ok(CallToolResult::success(vec![ContentBlock::text(action)]).into());
             }
             match request.name.as_ref() {
                 "echo" => {

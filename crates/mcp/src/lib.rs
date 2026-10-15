@@ -3,24 +3,42 @@ mod catalog;
 mod client;
 mod config;
 mod http;
+mod interaction;
 mod names;
 mod output;
+mod resources;
 mod runtime;
+mod sse;
 mod stdio;
+mod transport;
+mod workspace_backend;
 
-pub use adapter::{prepare_image_blocks, McpToolAdapter};
+pub use adapter::{
+    insert_controlled_tool, prepare_image_blocks, read_mcp_resource_tool, McpToolAdapter,
+    ResourceToolConfig,
+};
 pub use catalog::normalize_input_schema;
 pub use client::McpClient;
 pub use config::{
-    config_fingerprint, resolve_http_config, McpError, McpServerConfig, ResolvedHttpConfig,
-    ResolvedSecrets, DEFAULT_STARTUP_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC, MAX_TIMEOUT_SEC,
-    MIN_TIMEOUT_SEC,
+    config_fingerprint, resolve_http_config, role_from_config, McpError, McpProtocolGeneration,
+    McpServerConfig, McpServerRole, ResolvedHttpConfig, ResolvedSecrets,
+    DEFAULT_STARTUP_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC, MAX_TIMEOUT_SEC, MIN_TIMEOUT_SEC,
+};
+pub use interaction::{
+    dispatch_mcp_input, split_mcp_input, McpElicitation, McpElicitationEvent, McpElicitationReply,
+    McpInbound, McpInteractionError, McpInteractionHandler, McpSource,
 };
 pub use names::qualified_name;
 pub use output::{render_result, render_result_with_images, PreparedImageBlock};
+pub use resources::{
+    McpResourceAccess, McpResourceCatalog, McpResourceContent, McpResourceDescriptor,
+    McpResourcePage, McpResourceService, McpResourceSubscription, MAX_RESOURCE_CONTENT_BYTES,
+};
 pub use runtime::{
     redact_status_error, McpRuntime, McpRuntimeSnapshot, McpServerInfo, McpServerStatus,
 };
+pub use transport::{McpMessageTransport, McpNotification, McpNotificationStream, McpRpcError};
+pub use workspace_backend::{McpRuntimeBinding, McpWorkspaceBackend, McpWorkspaceBinding};
 
 use std::path::{Path, PathBuf};
 use std::sync::Once;

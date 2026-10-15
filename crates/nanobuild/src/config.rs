@@ -2696,6 +2696,8 @@ pub(crate) fn parse_one_mcp_server(
             .startup_timeout_sec
             .unwrap_or(DEFAULT_STARTUP_TIMEOUT_SEC),
         tool_timeout_sec: parsed.tool_timeout_sec.unwrap_or(DEFAULT_TOOL_TIMEOUT_SEC),
+        legacy_sse: false,
+        role: Default::default(),
     };
     if let Some(cwd) = &mut config.cwd {
         if !cwd.is_absolute() {

@@ -24,6 +24,25 @@ pub(crate) struct IngestedTools {
     pub diagnostics: Vec<String>,
 }
 
+pub(crate) fn resource_names(items: &[serde_json::Value]) -> Vec<(String, String)> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let uri = item.get("uri").and_then(serde_json::Value::as_str)?;
+            if uri.trim().is_empty() {
+                return None;
+            }
+            let name = item
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(uri)
+                .to_string();
+            Some((uri.to_string(), name))
+        })
+        .collect()
+}
+
 pub fn normalize_input_schema(schema: serde_json::Value) -> Result<serde_json::Value, McpError> {
     let mut object = match schema {
         serde_json::Value::Object(object) => object,

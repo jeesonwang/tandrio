@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -40,6 +40,22 @@ fn default_tool() -> u64 {
     DEFAULT_TOOL_TIMEOUT_SEC
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpServerRole {
+    #[default]
+    ModelTools,
+    WorkspaceHelper,
+}
+
+/// Protocol generation used when converting a server config.
+/// v1 may keep legacy SSE. v2 rejects it before a connection starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpProtocolGeneration {
+    V1,
+    V2,
+}
+
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct McpServerConfig {
     #[serde(default, skip)]
@@ -66,6 +82,12 @@ pub struct McpServerConfig {
     pub startup_timeout_sec: u64,
     #[serde(default = "default_tool")]
     pub tool_timeout_sec: u64,
+    /// Legacy HTTP+SSE (protocol 2024-11-05). Not streamable HTTP.
+    #[serde(default)]
+    pub legacy_sse: bool,
+    /// Trusted role. Tool names never select this.
+    #[serde(default)]
+    pub role: McpServerRole,
 }
 
 impl fmt::Debug for McpServerConfig {
@@ -86,8 +108,14 @@ impl fmt::Debug for McpServerConfig {
             )
             .field("startup_timeout_sec", &self.startup_timeout_sec)
             .field("tool_timeout_sec", &self.tool_timeout_sec)
+            .field("legacy_sse", &self.legacy_sse)
+            .field("role", &self.role)
             .finish()
     }
+}
+
+pub fn role_from_config(config: &McpServerConfig) -> McpServerRole {
+    config.role
 }
 
 impl McpServerConfig {
@@ -105,6 +133,8 @@ impl McpServerConfig {
             bearer_token_env_var: None,
             startup_timeout_sec: DEFAULT_STARTUP_TIMEOUT_SEC,
             tool_timeout_sec: DEFAULT_TOOL_TIMEOUT_SEC,
+            legacy_sse: false,
+            role: McpServerRole::ModelTools,
         }
     }
 
@@ -122,11 +152,51 @@ impl McpServerConfig {
             bearer_token_env_var: None,
             startup_timeout_sec: DEFAULT_STARTUP_TIMEOUT_SEC,
             tool_timeout_sec: DEFAULT_TOOL_TIMEOUT_SEC,
+            legacy_sse: false,
+            role: McpServerRole::ModelTools,
         }
     }
 
+    pub fn sse(name: impl Into<String>, url: impl Into<String>) -> Self {
+        let mut config = Self::http(name, url);
+        config.legacy_sse = true;
+        config
+    }
+
+    pub fn for_generation(self, generation: McpProtocolGeneration) -> Result<Self, McpError> {
+        if matches!(generation, McpProtocolGeneration::V2) && self.legacy_sse {
+            return Err(McpError::Config(format!(
+                "server '{}' cannot use SSE on protocol v2",
+                self.name
+            )));
+        }
+        Ok(self)
+    }
+
+    pub fn session_jsonl(&self) -> String {
+        serde_json::json!({
+            "name": self.name,
+            "transport": self.transport_kind(),
+            "enabled": self.enabled,
+            "role": match self.role {
+                McpServerRole::ModelTools => "model_tools",
+                McpServerRole::WorkspaceHelper => "workspace_helper",
+            },
+            "command": self.command,
+            "args": self.args,
+            "env_keys": self.env.keys().collect::<Vec<_>>(),
+            "env_vars": self.env_vars,
+            "has_url": self.url.is_some(),
+            "header_keys": self.headers.keys().collect::<Vec<_>>(),
+            "has_bearer_env": self.bearer_token_env_var.is_some(),
+        })
+        .to_string()
+    }
+
     pub fn transport_kind(&self) -> &'static str {
-        if self.url.is_some() {
+        if self.legacy_sse {
+            "sse"
+        } else if self.url.is_some() {
             "http"
         } else {
             "stdio"
@@ -143,11 +213,19 @@ impl McpServerConfig {
                 self.name
             )));
         }
+        validate_env_names(self)?;
+        validate_header_names(self)?;
         let has_command = self
             .command
             .as_ref()
             .is_some_and(|command| !command.trim().is_empty());
         let has_url = self.url.as_ref().is_some_and(|url| !url.trim().is_empty());
+        if self.legacy_sse && !has_url {
+            return Err(McpError::Config(format!(
+                "server '{}' legacy SSE requires a url",
+                self.name
+            )));
+        }
         match (has_command, has_url) {
             (true, false) | (false, true) => {}
             (false, false) => {
@@ -246,6 +324,7 @@ pub struct ResolvedHttpConfig {
     headers: BTreeMap<String, String>,
     bearer_value: Option<String>,
     startup_timeout_sec: u64,
+    #[allow(dead_code)]
     tool_timeout_sec: u64,
 }
 
@@ -283,6 +362,7 @@ impl ResolvedHttpConfig {
         self.startup_timeout_sec
     }
 
+    #[allow(dead_code)]
     pub(crate) fn tool_timeout_sec(&self) -> u64 {
         self.tool_timeout_sec
     }
@@ -365,6 +445,68 @@ fn validate_http_url(server: &str, raw: &str) -> Result<String, McpError> {
         )));
     }
     Ok(parsed.to_string())
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_') && !name.contains('\0')
+}
+
+fn validate_env_names(config: &McpServerConfig) -> Result<(), McpError> {
+    let mut seen = HashSet::new();
+    for key in &config.env_vars {
+        if !valid_env_name(key) {
+            return Err(McpError::Config(format!(
+                "server '{}' has invalid env name '{key}'",
+                config.name
+            )));
+        }
+        if !seen.insert(key.as_str()) || config.env.contains_key(key) {
+            return Err(McpError::Config(format!(
+                "server '{}' has duplicate env name '{key}'",
+                config.name
+            )));
+        }
+    }
+    for key in config.env.keys() {
+        if !valid_env_name(key) {
+            return Err(McpError::Config(format!(
+                "server '{}' has invalid env name '{key}'",
+                config.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_header_names(config: &McpServerConfig) -> Result<(), McpError> {
+    let mut seen = HashSet::new();
+    for (name, value) in &config.headers {
+        let header_name = http::HeaderName::try_from(name.as_str()).map_err(|_| {
+            McpError::Config(format!(
+                "server '{}' has invalid HTTP header name '{name}'",
+                config.name
+            ))
+        })?;
+        http::HeaderValue::try_from(value.as_str()).map_err(|_| {
+            McpError::Config(format!(
+                "server '{}' has invalid HTTP header value for '{name}'",
+                config.name
+            ))
+        })?;
+        let canonical = header_name.as_str().to_ascii_lowercase();
+        if !seen.insert(canonical) {
+            return Err(McpError::Config(format!(
+                "server '{}' has duplicate HTTP header name '{name}'",
+                config.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn is_loopback_url(url: &url::Url) -> bool {

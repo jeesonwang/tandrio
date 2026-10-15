@@ -10,8 +10,121 @@ use tools::{
 };
 
 use crate::client::McpClient;
-use crate::config::McpError;
+use crate::config::{McpError, McpServerRole};
 use crate::output::{render_result_with_images, PreparedImageBlock};
+use crate::resources::{McpResourceAccess, McpResourceContent};
+
+pub struct ResourceToolConfig {
+    pub access: Arc<dyn McpResourceAccess>,
+    pub role_of: Arc<dyn Fn(&str) -> McpServerRole + Send + Sync>,
+    pub permit: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
+}
+
+pub struct ReadMcpResourceTool {
+    access: Arc<dyn McpResourceAccess>,
+    role_of: Arc<dyn Fn(&str) -> McpServerRole + Send + Sync>,
+    permit: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
+}
+
+pub fn read_mcp_resource_tool(config: ResourceToolConfig) -> tools::RegisteredTool {
+    tools::RegisteredTool {
+        tool: Arc::new(ReadMcpResourceTool {
+            access: config.access,
+            role_of: config.role_of,
+            permit: config.permit,
+        }),
+        origin: tools::ToolOrigin::Builtin,
+        access: tools::RegistrationAccess::Builtin,
+    }
+}
+
+pub fn insert_controlled_tool(
+    tools: &mut Vec<tools::RegisteredTool>,
+    tool: tools::RegisteredTool,
+) -> Result<(), McpError> {
+    if tool.tool.id() != "read_mcp_resource" {
+        return Err(McpError::InvalidCatalog(format!(
+            "invalid tool name: {}",
+            tool.tool.id()
+        )));
+    }
+    if tools
+        .iter()
+        .any(|existing| existing.tool.id() == tool.tool.id())
+    {
+        return Err(McpError::InvalidCatalog(format!(
+            "duplicate tool name: {}",
+            tool.tool.id()
+        )));
+    }
+    tools.push(tool);
+    Ok(())
+}
+
+#[async_trait]
+impl ErasedTool for ReadMcpResourceTool {
+    fn id(&self) -> &str {
+        "read_mcp_resource"
+    }
+
+    fn definition(&self) -> ToolSpec {
+        ToolSpec {
+            name: "read_mcp_resource".into(),
+            description: "Read one resource from an explicit MCP server and uri.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string"},
+                    "uri": {"type": "string"}
+                },
+                "required": ["server", "uri"],
+                "additionalProperties": false
+            }),
+        }
+    }
+
+    async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult {
+        let server = args.get("server").and_then(serde_json::Value::as_str);
+        let uri = args.get("uri").and_then(serde_json::Value::as_str);
+        let (Some(server), Some(uri)) = (server, uri) else {
+            return ToolRunResult::new(
+                false,
+                "read_mcp_resource requires server and uri",
+                "permission denied",
+            );
+        };
+        if (self.role_of)(server) != McpServerRole::ModelTools {
+            return ToolRunResult::new(
+                false,
+                "server is not available to read_mcp_resource",
+                "permission denied",
+            );
+        }
+        if !(self.permit)(server, uri) {
+            return ToolRunResult::new(false, "permission denied", "permission denied");
+        }
+        match self.access.read(server, uri, ctx.cancel).await {
+            Ok(contents) => {
+                let text = render_resource_contents(&contents);
+                ToolRunResult::new(true, text, "read resource")
+            }
+            Err(err) => ToolRunResult::new(false, err.to_string(), "mcp resource error"),
+        }
+    }
+}
+
+fn render_resource_contents(contents: &[McpResourceContent]) -> String {
+    let mut out = String::new();
+    for content in contents {
+        match content {
+            McpResourceContent::Text { text, .. } => out.push_str(text),
+            McpResourceContent::Blob { bytes, .. } => {
+                out.push_str(&format!("blob bytes={}", bytes.len()));
+            }
+        }
+    }
+    out
+}
 
 pub struct McpToolAdapter {
     qualified: String,

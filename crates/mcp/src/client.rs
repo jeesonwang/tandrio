@@ -6,13 +6,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
+
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CancelledNotification, CancelledNotificationParam,
-    ClientInfo, ClientRequest, Implementation, ServerResult,
+    ClientCapabilities, ClientInfo, ClientRequest, ElicitRequestParams, ElicitResult,
+    ElicitationAction, ElicitationCapability, ErrorData as RmcpErrorData,
+    FormElicitationCapability, Implementation, NumberOrString, RequestId, ServerResult,
+    UrlElicitationCapability,
 };
-use rmcp::service::{NotificationContext, PeerRequestOptions, RoleClient, RunningService};
+use rmcp::service::{
+    NotificationContext, PeerRequestOptions, RequestContext, RoleClient, RunningService,
+};
 use rmcp::{ClientHandler, ServiceExt};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{broadcast, watch, Mutex};
 use tokio_util::sync::CancellationToken;
 use tools::{RegisteredTool, RegistrationAccess, ToolOrigin};
 
@@ -20,20 +27,38 @@ use crate::adapter::McpToolAdapter;
 use crate::catalog::{list_server_tools, map_service_error, CatalogEntry, IngestedTools};
 use crate::config::{
     config_fingerprint, resolve_env_vars, resolve_http_config, McpError, McpServerConfig,
-    ResolvedHttpConfig, ResolvedSecrets,
+    McpServerRole, ResolvedHttpConfig, ResolvedSecrets,
 };
 use crate::http::{classify_http_init, http_transport};
+use crate::interaction::{
+    DeclineHandler, McpElicitation, McpElicitationEvent, McpElicitationReply, McpInteractionError,
+    McpInteractionHandler, McpSource,
+};
 use crate::names::qualified_name;
+use crate::sse::connect_legacy_sse;
 use crate::stdio::{classify_transport, spawn_stdio, ProcessGuard, StderrTail};
+use crate::transport::{McpMessageTransport, McpNotification, McpNotificationStream, McpRpcError};
 
-struct ListChangedHandler {
-    tx: watch::Sender<u64>,
+struct SessionHandler {
+    list_changed: watch::Sender<u64>,
+    resources_changed: watch::Sender<u64>,
+    resource_updates: Arc<std::sync::Mutex<Vec<String>>>,
+    notes: broadcast::Sender<McpNotification>,
+    interaction: Arc<dyn McpInteractionHandler>,
+    source: McpSource,
+    events: Arc<std::sync::Mutex<Vec<McpElicitationEvent>>>,
 }
 
-impl ClientHandler for ListChangedHandler {
+impl ClientHandler for SessionHandler {
     fn get_info(&self) -> ClientInfo {
+        let mut capabilities = ClientCapabilities::default();
+        capabilities.elicitation = Some(
+            ElicitationCapability::new()
+                .with_form(FormElicitationCapability::new())
+                .with_url(UrlElicitationCapability::new()),
+        );
         ClientInfo::new(
-            Default::default(),
+            capabilities,
             Implementation::new("nanobuild", env!("CARGO_PKG_VERSION")),
         )
     }
@@ -42,9 +67,63 @@ impl ClientHandler for ListChangedHandler {
         &self,
         _context: NotificationContext<RoleClient>,
     ) -> impl Future<Output = ()> + Send + '_ {
-        self.tx
+        self.list_changed
             .send_modify(|value| *value = value.saturating_add(1));
         std::future::ready(())
+    }
+
+    fn on_resource_list_changed(
+        &self,
+        _context: NotificationContext<RoleClient>,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.resources_changed
+            .send_modify(|value| *value = value.saturating_add(1));
+        let _ = self.notes.send(McpNotification {
+            method: "notifications/resources/list_changed".into(),
+            params: None,
+        });
+        std::future::ready(())
+    }
+
+    fn on_resource_updated(
+        &self,
+        params: rmcp::model::ResourceUpdatedNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        self.resource_updates
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(params.uri.clone());
+        let _ = self.notes.send(McpNotification {
+            method: "notifications/resources/updated".into(),
+            params: Some(serde_json::json!({"uri": params.uri})),
+        });
+        std::future::ready(())
+    }
+
+    fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        context: RequestContext<RoleClient>,
+    ) -> impl Future<Output = Result<ElicitResult, RmcpErrorData>> + Send + '_ {
+        let interaction = Arc::clone(&self.interaction);
+        let source = self.source.clone();
+        let events = Arc::clone(&self.events);
+        async move {
+            let mapped = map_elicitation(&context.id, request);
+            let reply = interaction
+                .elicit(source.clone(), mapped, context.ct)
+                .await
+                .map_err(interaction_error)?;
+            events
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(McpElicitationEvent {
+                    source,
+                    reply: reply.clone(),
+                });
+            Ok(reply_to_result(reply))
+        }
     }
 }
 
@@ -53,7 +132,7 @@ pub struct McpClient {
     fingerprint: String,
     enabled: bool,
     peer: rmcp::service::Peer<RoleClient>,
-    service: Mutex<Option<RunningService<RoleClient, ListChangedHandler>>>,
+    service: Mutex<Option<RunningService<RoleClient, SessionHandler>>>,
     list_changed: watch::Sender<u64>,
     tools: std::sync::Mutex<Vec<CatalogEntry>>,
     catalog_diagnostics: std::sync::Mutex<Vec<String>>,
@@ -65,6 +144,11 @@ pub struct McpClient {
     pid: u32,
     guard: Option<Arc<ProcessGuard>>,
     transport_kind: &'static str,
+    role: McpServerRole,
+    session_id: String,
+    events: Arc<std::sync::Mutex<Vec<McpElicitationEvent>>>,
+    notes: broadcast::Sender<McpNotification>,
+    resource_updates: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl fmt::Debug for McpClient {
@@ -91,7 +175,26 @@ impl McpClient {
         cwd: PathBuf,
         lifetime: CancellationToken,
     ) -> Result<Arc<Self>, McpError> {
+        Self::connect_scoped(config, cwd, lifetime, "session").await
+    }
+
+    pub async fn connect_scoped(
+        config: McpServerConfig,
+        cwd: PathBuf,
+        lifetime: CancellationToken,
+        session_id: &str,
+    ) -> Result<Arc<Self>, McpError> {
         config.validate()?;
+        let session_id = session_id.to_string();
+        if config.legacy_sse {
+            let resolved = resolve_http_config(&config, |key| std::env::var(key).ok())?;
+            let secrets = ResolvedSecrets {
+                env_vars_resolved: BTreeMap::new(),
+                bearer_value: resolved.bearer_value().map(str::to_owned),
+            };
+            let fingerprint = config_fingerprint(&config, &secrets);
+            return connect_sse(config, lifetime, resolved, fingerprint, session_id).await;
+        }
         if config.url.is_some() {
             let resolved = resolve_http_config(&config, |key| std::env::var(key).ok())?;
             let secrets = ResolvedSecrets {
@@ -99,11 +202,69 @@ impl McpClient {
                 bearer_value: resolved.bearer_value().map(str::to_owned),
             };
             let fingerprint = config_fingerprint(&config, &secrets);
-            return connect_http(config, lifetime, resolved, fingerprint).await;
+            return connect_http(config, lifetime, resolved, fingerprint, session_id).await;
         }
         let resolved = resolve_env_vars(&config)?;
         let fingerprint = config_fingerprint(&config, &resolved);
-        connect_stdio(config, cwd, lifetime, resolved, fingerprint).await
+        connect_stdio(config, cwd, lifetime, resolved, fingerprint, session_id).await
+    }
+
+    pub async fn connect_injected(
+        config: McpServerConfig,
+        transport: Arc<dyn McpMessageTransport>,
+        lifetime: CancellationToken,
+        session_id: &str,
+    ) -> Result<Arc<Self>, McpError> {
+        config.validate()?;
+        let fingerprint = config_fingerprint(&config, &ResolvedSecrets::default());
+        let session_id = session_id.to_string();
+        let injected = InjectedRmcpTransport::new(transport);
+        let parts = session_parts(&config.name, &session_id);
+        let startup = Duration::from_secs(config.startup_timeout_sec);
+        let deadline = Instant::now() + startup;
+        let kept = parts.keep();
+        let serve = parts.handler.serve_with_ct(injected, lifetime.clone());
+        let service = tokio::select! {
+            biased;
+            _ = lifetime.cancelled() => return Err(McpError::Cancelled),
+            result = tokio::time::timeout(startup, serve) => {
+                match result {
+                    Ok(Ok(service)) => service,
+                    Ok(Err(err)) => return Err(McpError::Transport(err.to_string())),
+                    Err(_) => return Err(McpError::Timeout),
+                }
+            }
+        };
+        let catalog = tokio::select! {
+            biased;
+            _ = lifetime.cancelled() => Err(McpError::Cancelled),
+            result = list_server_tools(&config.name, service.peer(), deadline, &lifetime) => result,
+        };
+        let catalog = match catalog {
+            Ok(catalog) => catalog,
+            Err(err) => {
+                let mut service = service;
+                let _ = service
+                    .close_with_timeout(Duration::from_secs(crate::SHUTDOWN_GRACE_SECS))
+                    .await;
+                return Err(err);
+            }
+        };
+        Ok(assemble_client(
+            config,
+            fingerprint,
+            startup,
+            lifetime,
+            Arc::new(AtomicBool::new(false)),
+            StderrTail::new(),
+            0,
+            None,
+            "injected",
+            session_id,
+            kept,
+            service,
+            catalog,
+        ))
     }
 
     pub fn name(&self) -> &str {
@@ -265,6 +426,37 @@ impl McpClient {
         self.stderr.snapshot()
     }
 
+    pub fn elicitation_events(&self) -> Vec<McpElicitationEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    pub fn role(&self) -> McpServerRole {
+        self.role
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn resource_updates(&self) -> Vec<String> {
+        self.resource_updates
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    pub fn message_transport(self: &Arc<Self>) -> Arc<dyn McpMessageTransport> {
+        Arc::new(PeerTransport {
+            peer: self.peer.clone(),
+            tool_timeout: self.tool_timeout,
+            lifetime: self.lifetime.clone(),
+            notes: self.notes.clone(),
+        })
+    }
+
     fn limit_exceeded(&self) -> bool {
         self.exceeded.load(Ordering::SeqCst)
     }
@@ -284,19 +476,20 @@ async fn connect_stdio(
     lifetime: CancellationToken,
     resolved: ResolvedSecrets,
     fingerprint: String,
+    session_id: String,
 ) -> Result<Arc<McpClient>, McpError> {
     let spawned = spawn_stdio(&config, &cwd, &resolved)?;
     let exceeded_flag = spawned.exceeded;
     let stderr = spawned.stderr;
     let pid = spawned.pid;
     let guard = spawned.guard;
-    let (list_changed, _) = watch::channel(0u64);
-    let handler = ListChangedHandler {
-        tx: list_changed.clone(),
-    };
+    let parts = session_parts(&config.name, &session_id);
     let startup = Duration::from_secs(config.startup_timeout_sec);
     let deadline = Instant::now() + startup;
-    let serve = handler.serve_with_ct(spawned.transport, lifetime.clone());
+    let kept = parts.keep();
+    let serve = parts
+        .handler
+        .serve_with_ct(spawned.transport, lifetime.clone());
     let outcome = tokio::select! {
         biased;
         _ = lifetime.cancelled() => Err(McpError::Cancelled),
@@ -340,24 +533,21 @@ async fn connect_stdio(
         }
     };
 
-    Ok(Arc::new(McpClient {
-        name: config.name,
+    Ok(assemble_client(
+        config,
         fingerprint,
-        enabled: config.enabled,
-        peer: service.peer().clone(),
-        service: Mutex::new(Some(service)),
-        list_changed,
-        tools: std::sync::Mutex::new(catalog.entries),
-        catalog_diagnostics: std::sync::Mutex::new(catalog.diagnostics),
-        tool_timeout: Duration::from_secs(config.tool_timeout_sec),
-        startup_timeout: startup,
+        startup,
         lifetime,
-        exceeded: exceeded_flag,
+        exceeded_flag,
         stderr,
         pid,
-        guard: Some(guard),
-        transport_kind: "stdio",
-    }))
+        Some(guard),
+        "stdio",
+        session_id,
+        kept,
+        service,
+        catalog,
+    ))
 }
 
 async fn connect_http(
@@ -365,16 +555,15 @@ async fn connect_http(
     lifetime: CancellationToken,
     resolved: ResolvedHttpConfig,
     fingerprint: String,
+    session_id: String,
 ) -> Result<Arc<McpClient>, McpError> {
     let exceeded_flag = Arc::new(AtomicBool::new(false));
     let transport = http_transport(&resolved, Arc::clone(&exceeded_flag))?;
-    let (list_changed, _) = watch::channel(0u64);
-    let handler = ListChangedHandler {
-        tx: list_changed.clone(),
-    };
+    let parts = session_parts(&config.name, &session_id);
     let startup = Duration::from_secs(resolved.startup_timeout_sec());
     let deadline = Instant::now() + startup;
-    let serve = handler.serve_with_ct(transport, lifetime.clone());
+    let kept = parts.keep();
+    let serve = parts.handler.serve_with_ct(transport, lifetime.clone());
     let service = tokio::select! {
         biased;
         _ = lifetime.cancelled() => return Err(McpError::Cancelled),
@@ -412,24 +601,383 @@ async fn connect_http(
         }
     };
 
-    Ok(Arc::new(McpClient {
+    Ok(assemble_client(
+        config,
+        fingerprint,
+        startup,
+        lifetime,
+        exceeded_flag,
+        StderrTail::new(),
+        0,
+        None,
+        "http",
+        session_id,
+        kept,
+        service,
+        catalog,
+    ))
+}
+
+async fn connect_sse(
+    config: McpServerConfig,
+    lifetime: CancellationToken,
+    resolved: ResolvedHttpConfig,
+    fingerprint: String,
+    session_id: String,
+) -> Result<Arc<McpClient>, McpError> {
+    let exceeded_flag = Arc::new(AtomicBool::new(false));
+    let startup = Duration::from_secs(resolved.startup_timeout_sec());
+    let transport = connect_legacy_sse(&resolved, Arc::clone(&exceeded_flag), startup).await?;
+    let parts = session_parts(&config.name, &session_id);
+    let deadline = Instant::now() + startup;
+    let kept = parts.keep();
+    let serve = parts.handler.serve_with_ct(transport, lifetime.clone());
+    let service = tokio::select! {
+        biased;
+        _ = lifetime.cancelled() => return Err(McpError::Cancelled),
+        result = tokio::time::timeout(startup, serve) => {
+            match result {
+                Ok(Ok(service)) => service,
+                Ok(Err(err)) => {
+                    return Err(if exceeded_flag.load(Ordering::SeqCst) {
+                        McpError::CatalogLimit("RPC message exceeds 8 MiB before decode".into())
+                    } else {
+                        McpError::Transport(err.to_string())
+                    });
+                }
+                Err(_) => return Err(McpError::Timeout),
+            }
+        }
+    };
+    let catalog = tokio::select! {
+        biased;
+        _ = lifetime.cancelled() => Err(McpError::Cancelled),
+        result = list_server_tools(&config.name, service.peer(), deadline, &lifetime) => result,
+    };
+    let catalog = match catalog {
+        Ok(catalog) => catalog,
+        Err(err) => {
+            let mut service = service;
+            let _ = service
+                .close_with_timeout(Duration::from_secs(crate::SHUTDOWN_GRACE_SECS))
+                .await;
+            return Err(if exceeded_flag.load(Ordering::SeqCst) {
+                McpError::CatalogLimit("RPC message exceeds 8 MiB before decode".into())
+            } else {
+                err
+            });
+        }
+    };
+    Ok(assemble_client(
+        config,
+        fingerprint,
+        startup,
+        lifetime,
+        exceeded_flag,
+        StderrTail::new(),
+        0,
+        None,
+        "sse",
+        session_id,
+        kept,
+        service,
+        catalog,
+    ))
+}
+
+struct KeptSession {
+    list_changed: watch::Sender<u64>,
+    events: Arc<std::sync::Mutex<Vec<McpElicitationEvent>>>,
+    notes: broadcast::Sender<McpNotification>,
+    resource_updates: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+struct SessionParts {
+    handler: SessionHandler,
+    list_changed: watch::Sender<u64>,
+    events: Arc<std::sync::Mutex<Vec<McpElicitationEvent>>>,
+    notes: broadcast::Sender<McpNotification>,
+    resource_updates: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl SessionParts {
+    fn keep(&self) -> KeptSession {
+        KeptSession {
+            list_changed: self.list_changed.clone(),
+            events: Arc::clone(&self.events),
+            notes: self.notes.clone(),
+            resource_updates: Arc::clone(&self.resource_updates),
+        }
+    }
+}
+
+fn session_parts(server: &str, session_id: &str) -> SessionParts {
+    let (list_changed, _) = watch::channel(0u64);
+    let (resources_changed, _) = watch::channel(0u64);
+    let resource_updates = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (notes, _) = broadcast::channel(32);
+    let handler = SessionHandler {
+        list_changed: list_changed.clone(),
+        resources_changed,
+        resource_updates: Arc::clone(&resource_updates),
+        notes: notes.clone(),
+        interaction: Arc::new(DeclineHandler),
+        source: McpSource {
+            server: server.to_string(),
+            session_id: session_id.to_string(),
+        },
+        events: Arc::clone(&events),
+    };
+    SessionParts {
+        handler,
+        list_changed,
+        events,
+        notes,
+        resource_updates,
+    }
+}
+
+fn assemble_client(
+    config: McpServerConfig,
+    fingerprint: String,
+    startup: Duration,
+    lifetime: CancellationToken,
+    exceeded: Arc<AtomicBool>,
+    stderr: Arc<StderrTail>,
+    pid: u32,
+    guard: Option<Arc<ProcessGuard>>,
+    transport_kind: &'static str,
+    session_id: String,
+    parts: KeptSession,
+    service: RunningService<RoleClient, SessionHandler>,
+    catalog: IngestedTools,
+) -> Arc<McpClient> {
+    Arc::new(McpClient {
         name: config.name,
         fingerprint,
         enabled: config.enabled,
         peer: service.peer().clone(),
         service: Mutex::new(Some(service)),
-        list_changed,
+        list_changed: parts.list_changed,
         tools: std::sync::Mutex::new(catalog.entries),
         catalog_diagnostics: std::sync::Mutex::new(catalog.diagnostics),
-        tool_timeout: Duration::from_secs(resolved.tool_timeout_sec()),
+        tool_timeout: Duration::from_secs(config.tool_timeout_sec.max(1)),
         startup_timeout: startup,
         lifetime,
-        exceeded: exceeded_flag,
-        stderr: StderrTail::new(),
-        pid: 0,
-        guard: None,
-        transport_kind: "http",
-    }))
+        exceeded,
+        stderr,
+        pid,
+        guard,
+        transport_kind,
+        role: config.role,
+        session_id,
+        events: parts.events,
+        notes: parts.notes,
+        resource_updates: parts.resource_updates,
+    })
+}
+
+struct InjectedRmcpTransport {
+    inner: Arc<dyn McpMessageTransport>,
+    tx: tokio::sync::mpsc::UnboundedSender<rmcp::model::ServerJsonRpcMessage>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<rmcp::model::ServerJsonRpcMessage>,
+}
+
+impl InjectedRmcpTransport {
+    fn new(inner: Arc<dyn McpMessageTransport>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Self { inner, tx, rx }
+    }
+}
+
+impl rmcp::transport::Transport<RoleClient> for InjectedRmcpTransport {
+    type Error = std::io::Error;
+
+    fn send(
+        &mut self,
+        item: rmcp::service::TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let inner = Arc::clone(&self.inner);
+        let tx = self.tx.clone();
+        async move {
+            let value = serde_json::to_value(&item).map_err(|err| std::io::Error::other(err))?;
+            let method = value
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let params = value.get("params").cloned();
+            if value.get("id").is_some() && !method.is_empty() {
+                let id = value.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let result = inner
+                    .request(&method, params, CancellationToken::new())
+                    .await
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                let message = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result
+                });
+                let parsed =
+                    serde_json::from_value(message).map_err(|err| std::io::Error::other(err))?;
+                tx.send(parsed)
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                return Ok(());
+            }
+            if !method.is_empty() {
+                inner
+                    .notify(&method, params)
+                    .await
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+            }
+            Ok(())
+        }
+    }
+
+    fn receive(
+        &mut self,
+    ) -> impl Future<Output = Option<rmcp::service::RxJsonRpcMessage<RoleClient>>> + Send {
+        async move { self.rx.recv().await }
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+struct PeerTransport {
+    peer: rmcp::service::Peer<RoleClient>,
+    tool_timeout: Duration,
+    lifetime: CancellationToken,
+    notes: broadcast::Sender<McpNotification>,
+}
+
+#[async_trait]
+impl McpMessageTransport for PeerTransport {
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<serde_json::Value>,
+        cancel: CancellationToken,
+    ) -> Result<serde_json::Value, McpRpcError> {
+        if cancel.is_cancelled() || self.lifetime.is_cancelled() {
+            return Err(McpRpcError::cancelled());
+        }
+        let request = rmcp::model::ClientRequest::CustomRequest(rmcp::model::CustomRequest::new(
+            method, params,
+        ));
+        let handle = self
+            .peer
+            .send_cancellable_request(request, PeerRequestOptions::with_timeout(self.tool_timeout))
+            .await
+            .map_err(map_rpc_error)?;
+        let peer = handle.peer.clone();
+        let request_id = handle.id.clone();
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            _ = self.lifetime.cancelled() => None,
+            result = handle.await_response() => Some(result),
+        };
+        match outcome {
+            Some(Ok(result)) => serde_json::to_value(&result)
+                .map_err(|err| McpRpcError::new(-32603, err.to_string(), None)),
+            Some(Err(err)) => Err(map_rpc_error(err)),
+            None => {
+                tokio::spawn(async move {
+                    notify_request_cancelled(&peer, request_id, "cancelled").await;
+                });
+                Err(McpRpcError::cancelled())
+            }
+        }
+    }
+
+    async fn notify(
+        &self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<(), McpRpcError> {
+        let notification = rmcp::model::ClientNotification::CustomNotification(
+            rmcp::model::CustomNotification::new(method, params),
+        );
+        self.peer
+            .send_notification(notification)
+            .await
+            .map_err(map_rpc_error)
+    }
+
+    fn notification_stream(&self) -> McpNotificationStream {
+        let rx = self.notes.subscribe();
+        Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            match rx.recv().await {
+                Ok(note) => Some((note, rx)),
+                Err(_) => None,
+            }
+        }))
+    }
+}
+
+fn map_rpc_error(err: rmcp::service::ServiceError) -> McpRpcError {
+    match err {
+        rmcp::service::ServiceError::McpError(data) => {
+            McpRpcError::new(i64::from(data.code.0), data.message.to_string(), data.data)
+        }
+        rmcp::service::ServiceError::Cancelled { .. } => McpRpcError::cancelled(),
+        other => McpRpcError::new(-32603, other.to_string(), None),
+    }
+}
+
+fn map_elicitation(id: &RequestId, request: ElicitRequestParams) -> McpElicitation {
+    let request_id = match id {
+        NumberOrString::Number(number) => number.to_string(),
+        NumberOrString::String(value) => value.to_string(),
+    };
+    match request {
+        ElicitRequestParams::UrlElicitationParams {
+            message,
+            url,
+            elicitation_id,
+            ..
+        } => McpElicitation::Url {
+            request_id,
+            message,
+            url,
+            elicitation_id,
+        },
+        ElicitRequestParams::FormElicitationParams {
+            message,
+            requested_schema,
+            ..
+        } => McpElicitation::Form {
+            request_id,
+            message,
+            requested_schema: serde_json::to_value(requested_schema)
+                .unwrap_or(serde_json::Value::Null),
+        },
+        _ => McpElicitation::Form {
+            request_id,
+            message: String::new(),
+            requested_schema: serde_json::Value::Null,
+        },
+    }
+}
+
+fn reply_to_result(reply: McpElicitationReply) -> ElicitResult {
+    let action = match reply.action.as_str() {
+        "accept" => ElicitationAction::Accept,
+        "cancel" => ElicitationAction::Cancel,
+        _ => ElicitationAction::Decline,
+    };
+    let mut result = ElicitResult::new(action);
+    if let Some(content) = reply.content {
+        result = result.with_content(content);
+    }
+    result
+}
+
+fn interaction_error(err: McpInteractionError) -> RmcpErrorData {
+    RmcpErrorData::internal_error(err.to_string(), None)
 }
 
 pub(crate) async fn notify_request_cancelled(

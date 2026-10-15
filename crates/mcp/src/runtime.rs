@@ -9,8 +9,12 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tools::{RegisteredTool, ToolOrigin};
 
+use crate::adapter::{read_mcp_resource_tool, ResourceToolConfig};
 use crate::client::McpClient;
-use crate::config::{McpError, McpServerConfig};
+use crate::config::{McpError, McpServerConfig, McpServerRole};
+use crate::resources::ScopedResourceAccess;
+use crate::transport::McpMessageTransport;
+use crate::workspace_backend::McpRuntimeBinding;
 use crate::{
     MAX_CONCURRENT_STARTUPS, MAX_SESSION_SCHEMA_BYTES, MAX_TOOLS_PER_SESSION,
     SESSION_STARTUP_DEADLINE_SECS,
@@ -44,6 +48,7 @@ pub struct McpRuntimeSnapshot {
 
 struct ServerSlot {
     status: McpServerStatus,
+    role: McpServerRole,
     client: Option<Arc<McpClient>>,
     registrations: Vec<RegisteredTool>,
     last_error: Option<String>,
@@ -59,6 +64,8 @@ struct RuntimeState {
 struct Inner {
     cwd: PathBuf,
     configs: BTreeMap<String, McpServerConfig>,
+    session_id: String,
+    injected: BTreeMap<String, Arc<dyn McpMessageTransport>>,
     lifetime: CancellationToken,
     concurrency: usize,
     startup_deadline: Duration,
@@ -87,6 +94,24 @@ impl McpRuntime {
         concurrency: usize,
         startup_deadline: Duration,
     ) -> Self {
+        Self::assemble(
+            configs,
+            cwd,
+            concurrency,
+            startup_deadline,
+            "session".into(),
+            BTreeMap::new(),
+        )
+    }
+
+    fn assemble(
+        configs: BTreeMap<String, McpServerConfig>,
+        cwd: PathBuf,
+        concurrency: usize,
+        startup_deadline: Duration,
+        session_id: String,
+        injected: BTreeMap<String, Arc<dyn McpMessageTransport>>,
+    ) -> Self {
         let mut servers = BTreeMap::new();
         for (name, config) in &configs {
             servers.insert(
@@ -97,6 +122,7 @@ impl McpRuntime {
                     } else {
                         McpServerStatus::Disabled
                     },
+                    role: config.role,
                     client: None,
                     registrations: Vec::new(),
                     last_error: None,
@@ -107,6 +133,8 @@ impl McpRuntime {
             inner: Arc::new(Inner {
                 cwd,
                 configs,
+                session_id,
+                injected,
                 lifetime: CancellationToken::new(),
                 concurrency: concurrency.max(1),
                 startup_deadline,
@@ -119,6 +147,77 @@ impl McpRuntime {
                 refresh_dirty_count: AtomicU64::new(0),
             }),
         }
+    }
+
+    pub fn from_bindings(
+        session_id: impl Into<String>,
+        bindings: Vec<McpRuntimeBinding>,
+        cwd: PathBuf,
+    ) -> Self {
+        let mut configs = BTreeMap::new();
+        let mut injected = BTreeMap::new();
+        for binding in bindings {
+            let mut config = binding.config;
+            config.role = binding.role;
+            if let Some(transport) = binding.transport {
+                injected.insert(config.name.clone(), transport);
+            }
+            configs.insert(config.name.clone(), config);
+        }
+        Self::assemble(
+            configs,
+            cwd,
+            MAX_CONCURRENT_STARTUPS,
+            Duration::from_secs(SESSION_STARTUP_DEADLINE_SECS),
+            session_id.into(),
+            injected,
+        )
+    }
+
+    pub fn model_tools(&self) -> Vec<RegisteredTool> {
+        let state = self.inner.lock_state();
+        let mut tools = collect_registrations(&state.servers);
+        let has_model = state.servers.values().any(|slot| {
+            slot.role == McpServerRole::ModelTools && slot.status == McpServerStatus::Ready
+        });
+        if !has_model {
+            return tools;
+        }
+        let roles = {
+            let map: BTreeMap<String, McpServerRole> = state
+                .servers
+                .iter()
+                .map(|(name, slot)| (name.clone(), slot.role))
+                .collect();
+            Arc::new(move |server: &str| {
+                map.get(server)
+                    .copied()
+                    .unwrap_or(McpServerRole::WorkspaceHelper)
+            }) as Arc<dyn Fn(&str) -> McpServerRole + Send + Sync>
+        };
+        let mut servers = BTreeMap::new();
+        for (name, slot) in &state.servers {
+            if let Some(client) = &slot.client {
+                servers.insert(name.clone(), (slot.role, client.message_transport()));
+            }
+        }
+        let access = Arc::new(ScopedResourceAccess {
+            session_id: self.inner.session_id.clone(),
+            servers,
+        });
+        let tool = read_mcp_resource_tool(ResourceToolConfig {
+            access,
+            role_of: roles,
+            permit: Arc::new(|_server, _uri| true),
+        });
+        if tools
+            .iter()
+            .any(|existing| existing.tool.id() == tool.tool.id())
+        {
+            return tools;
+        }
+        tools.push(tool);
+        tools
     }
 
     pub fn snapshot(&self) -> McpRuntimeSnapshot {
@@ -251,6 +350,8 @@ impl McpRuntime {
             let cwd = self.inner.cwd.clone();
             let lifetime = self.inner.lifetime.child_token();
             let init_cancel = init_cancel.clone();
+            let session_id = self.inner.session_id.clone();
+            let injected = self.inner.injected.get(&config.name).cloned();
             joins.spawn(async move {
                 let _permit = permit.acquire_owned().await.ok();
                 if init_cancel.is_cancelled() || lifetime.is_cancelled() {
@@ -268,7 +369,7 @@ impl McpRuntime {
                         Err(connect_abort_error(&init_cancel, &lifetime))
                     }
                     _ = lifetime.cancelled() => Err(McpError::Cancelled),
-                    result = McpClient::connect(config, cwd, lifetime.clone()) => result,
+                    result = connect_configured(config, cwd, lifetime.clone(), &session_id, injected) => result,
                 };
                 (name, result)
             });
@@ -551,10 +652,12 @@ impl McpRuntime {
                 connect_lifetime.cancel();
                 Err(McpError::Cancelled)
             }
-            result = McpClient::connect(
+            result = connect_configured(
                 config,
                 self.inner.cwd.clone(),
                 connect_lifetime.clone(),
+                &self.inner.session_id,
+                self.inner.injected.get(server).cloned(),
             ) => result,
         };
         watchdog.abort();
@@ -718,12 +821,15 @@ fn set_ready(
     registrations: Vec<RegisteredTool>,
 ) {
     let diagnostics = client.catalog_diagnostics();
+    let role = client.role();
     let slot = state.servers.entry(name).or_insert_with(|| ServerSlot {
         status: McpServerStatus::Stopped,
+        role,
         client: None,
         registrations: Vec::new(),
         last_error: None,
     });
+    slot.role = role;
     slot.status = McpServerStatus::Ready;
     slot.client = Some(client);
     slot.registrations = registrations;
@@ -884,9 +990,25 @@ fn apply_session_catalog_limits(
 fn collect_registrations(servers: &BTreeMap<String, ServerSlot>) -> Vec<RegisteredTool> {
     servers
         .values()
-        .filter(|slot| slot.status == McpServerStatus::Ready)
+        .filter(|slot| {
+            slot.status == McpServerStatus::Ready && slot.role == McpServerRole::ModelTools
+        })
         .flat_map(|slot| slot.registrations.iter().cloned())
         .collect()
+}
+
+async fn connect_configured(
+    config: McpServerConfig,
+    cwd: PathBuf,
+    lifetime: CancellationToken,
+    session_id: &str,
+    injected: Option<Arc<dyn McpMessageTransport>>,
+) -> Result<Arc<McpClient>, McpError> {
+    if let Some(transport) = injected {
+        McpClient::connect_injected(config, transport, lifetime, session_id).await
+    } else {
+        McpClient::connect_scoped(config, cwd, lifetime, session_id).await
+    }
 }
 
 async fn close_late(clients: Vec<Arc<McpClient>>) {
