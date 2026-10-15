@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{
     ApiBackend, ContentBudget, ConversationItem, ConversationRequest, ConversationResponse,
-    ProviderScope, ToolCall,
+    ProviderScope, TokenUsage, ToolCall, UsageCompleteness,
 };
 use sampler::{
     scripted_handle, scripted_handle_with_event_capacity, PreludeGate, SamplingError,
@@ -20,7 +20,7 @@ use shell::{
     session_event_channel, AgentHost, ChildConfigResolver, ChildSessionConfig, ChildSessionFactory,
     EventDeliveryPolicy, FollowUpRoute, PersistedChildConfig, QueuedKind, QueuedPromptView,
     ReloadConfigError, SessionCommand, SessionEvent, SessionHandle, SessionWiring, StopCause,
-    SubagentBoot, SubagentManager, SubagentParent, SubagentStore, TurnOutcome,
+    SubagentBoot, SubagentManager, SubagentParent, SubagentStore, TurnKey, TurnOutcome,
 };
 use tokio_util::sync::CancellationToken;
 use tools::{AtomicPermission, FileOpLock};
@@ -1138,5 +1138,474 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
     assert!(
         !saw_cancel,
         "transcript budget failure must not be StopCause::Cancel / TurnOutcome::Cancelled"
+    );
+}
+
+fn release_received(events: &mut shell::SessionEventReceiver) {
+    events.finish_write();
+}
+
+#[tokio::test]
+async fn prompt_started_budget_ends_before_worker() {
+    let budget = ContentBudget::new(8, 32);
+    let (handle, probe, _) = spawn_reliable(budget, vec![completed_text("should-not-run")]).await;
+    let mut events = handle.subscribe().unwrap();
+    let outcome_rx = send_prompt(&handle, "p-big", &"p".repeat(500));
+    let outcome = timeout(Duration::from_secs(5), outcome_rx)
+        .await
+        .expect("prompt started budget turn")
+        .unwrap();
+    assert!(
+        matches!(outcome, TurnOutcome::Error { .. }),
+        "PromptStarted budget failure must end the turn with TurnOutcome::Error before the worker starts, got {outcome:?}"
+    );
+    assert_ne!(outcome, TurnOutcome::Cancelled);
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        0,
+        "PromptStarted budget failure must not start the worker"
+    );
+    let mut cause = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Some(event)) => {
+                release_received(&mut events);
+                if let SessionEvent::Stopped {
+                    prompt_id,
+                    cause: stop,
+                } = event
+                {
+                    if prompt_id == "p-big" {
+                        cause = Some(stop);
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    assert_eq!(cause, Some(StopCause::Error));
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn prompt_queue_budget_is_not_a_successful_send() {
+    let budget = ContentBudget::new(32, 200);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let scripts = vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("held", vec![]),
+        }],
+    }];
+    let (handle, probe, _) = spawn_reliable(budget, scripts).await;
+    let mut events = handle.subscribe().unwrap();
+    let parent = send_prompt(&handle, "p-hold", "hold");
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("parent sample started");
+    let queued_text = "q".repeat(2_000);
+    let queued = send_prompt(&handle, "p-queued", &queued_text);
+    let queued_outcome = timeout(Duration::from_secs(2), queued).await;
+    release.notify_one();
+    let parent_outcome = timeout(Duration::from_secs(5), parent).await;
+    let mut cause = None;
+    let mut delivered_queue_body = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Some(event)) => {
+                release_received(&mut events);
+                match event {
+                    SessionEvent::PromptQueueState { queued, .. } => {
+                        if queued.iter().any(|row| row.text == queued_text) {
+                            delivered_queue_body = true;
+                        }
+                    }
+                    SessionEvent::Stopped {
+                        prompt_id,
+                        cause: stop,
+                    } if prompt_id == "p-hold" => {
+                        cause = Some(stop);
+                    }
+                    _ => {}
+                }
+            }
+            _ => break,
+        }
+    }
+    handle.send(SessionCommand::Shutdown);
+    assert!(
+        matches!(queued_outcome, Ok(Ok(TurnOutcome::Error { .. }))),
+        "PromptQueueState budget failure was treated as a successful queue send: {queued_outcome:?}"
+    );
+    assert!(
+        !delivered_queue_body,
+        "the queued prompt body was delivered after the content budget rejected it"
+    );
+    let parent_outcome = parent_outcome.expect("parent turn").unwrap();
+    assert!(
+        matches!(parent_outcome, TurnOutcome::Error { .. }),
+        "queue budget failure must not leave the running turn to complete, got {parent_outcome:?}"
+    );
+    assert_ne!(parent_outcome, TurnOutcome::Cancelled);
+    assert_eq!(cause, Some(StopCause::Error));
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        1,
+        "the queued prompt must not start after PromptQueueState was rejected"
+    );
+}
+
+#[tokio::test]
+async fn prompt_steered_budget_is_not_a_successful_send() {
+    // Early queue state is released. The lease republish stays charged, so a
+    // second copy of the steered text does not fit.
+    let budget = ContentBudget::new(64, 500);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let scripts = vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("ok", vec![]),
+            }],
+        },
+        completed_text("after-steer"),
+    ];
+    let (handle, _, _) = spawn_reliable(budget, scripts).await;
+    let mut events = handle.subscribe().unwrap();
+    let parent = send_prompt(&handle, "p-run", "run");
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("parent sample started");
+    let mut running_key = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while running_key.is_none() && tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(200), events.recv()).await {
+            Ok(Some(event)) => {
+                release_received(&mut events);
+                if let SessionEvent::PromptQueueState {
+                    running_key: Some(key),
+                    ..
+                } = event
+                {
+                    if key.prompt_id == "p-run" {
+                        running_key = Some(key);
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    let running_key = running_key.expect("running turn key");
+    let steer_text = "s".repeat(400);
+    let (steer_tx, mut steer_rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "p-steer".into(),
+        text: steer_text.clone(),
+        route: FollowUpRoute::SteerCurrent {
+            expected_target: TurnKey {
+                prompt_id: running_key.prompt_id.clone(),
+                generation: running_key.generation,
+            },
+        },
+        respond_to: steer_tx,
+        image_spans: Vec::new(),
+    });
+    let mut saw_queue_body = false;
+    let queue_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !saw_queue_body && tokio::time::Instant::now() < queue_deadline {
+        match timeout(Duration::from_millis(200), events.recv()).await {
+            Ok(Some(event)) => {
+                release_received(&mut events);
+                if let SessionEvent::PromptQueueState { queued, .. } = event {
+                    if queued.iter().any(|row| row.text == steer_text) {
+                        saw_queue_body = true;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        saw_queue_body,
+        "the steer must be queued inside the budget before PromptSteered is sent"
+    );
+    release.notify_one();
+    let mut saw_steered_event = false;
+    let steer_outcome = timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                event = events.recv() => {
+                    let Some(event) = event else {
+                        break TurnOutcome::Error { message: "event channel closed".into() };
+                    };
+                    if let SessionEvent::PromptSteered { text, .. } = &event {
+                        if text == &steer_text {
+                            saw_steered_event = true;
+                        }
+                    }
+                    // Do not finish_write: the lease-time queue reservation must stay
+                    // charged so PromptSteered cannot reuse that budget.
+                }
+                result = &mut steer_rx => {
+                    break result.expect("steer reply");
+                }
+            }
+        }
+    })
+    .await
+    .expect("steer outcome");
+    let _ = timeout(Duration::from_secs(3), parent).await;
+    release_turn(&handle, "p-run");
+    handle.send(SessionCommand::Shutdown);
+    assert!(
+        saw_queue_body,
+        "PromptQueueState of the steered prompt must have fit"
+    );
+    assert!(
+        !saw_steered_event,
+        "PromptSteered text was delivered after the content budget rejected it"
+    );
+    assert!(
+        matches!(steer_outcome, TurnOutcome::Error { .. }),
+        "PromptSteered budget failure was treated as TurnOutcome::Steered, got {steer_outcome:?}"
+    );
+    assert!(!matches!(steer_outcome, TurnOutcome::Steered { .. }));
+}
+
+#[tokio::test]
+async fn subagent_updated_budget_ends_child_with_error() {
+    let description = "d".repeat(180);
+    let command = "sleep 2";
+    // Same string bash uses for the tool summary. The status snapshot adds the
+    // activity name and task line, so it does not fit once ToolStarted is held.
+    // Slack covers a short ToolFinished preview after ToolStarted is released.
+    let summary = format!("{description}\n$ {command}");
+    let budget = ContentBudget::new(64, summary.len() + 80);
+    let summary_len = summary.len();
+    let parent_started = Arc::new(tokio::sync::Notify::new());
+    let parent_release = Arc::new(tokio::sync::Notify::new());
+    let (parent_sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+        started: parent_started.clone(),
+        release: parent_release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("parent-done", vec![]),
+        }],
+    }]);
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        parent_sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(budget.clone()).with_file_op_lock(FileOpLock::new()),
+    );
+    let lock = handle.file_op_lock().expect("file op lock");
+    let parent = SubagentParent::from_session(&handle, Arc::new(UnusedResolver)).unwrap();
+    let store = SubagentStore::open(handle.session_path()).unwrap();
+    let description_for_child = description.clone();
+    let factory = ChildSessionFactory::new(
+        handle.permission(),
+        lock.clone(),
+        store.directory().to_path_buf(),
+    )
+    .with_sampler_factory(move |_| {
+        let (sampler, _) = scripted_handle(vec![
+            completed_with_calls(vec![tool_call(
+                "bash-1",
+                "bash",
+                &serde_json::json!({
+                    "command": command,
+                    "description": description_for_child,
+                })
+                .to_string(),
+            )]),
+            completed_text("child-done"),
+        ]);
+        sampler
+    });
+    let manager = SubagentManager::new(parent, factory, SubagentBoot::empty(store));
+    let mut events = handle.subscribe().unwrap();
+    let parent_turn = send_prompt(&handle, "p-parent", "hold");
+    timeout(Duration::from_secs(5), parent_started.notified())
+        .await
+        .expect("parent sample started");
+    let guard = lock.wait_for_exclusive().await;
+    timeout(
+        Duration::from_secs(5),
+        manager.spawn("go".into(), &CancellationToken::new()),
+    )
+    .await
+    .expect("spawn")
+    .expect("child");
+
+    let mut saw_prepared = false;
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < drain_deadline {
+        match timeout(Duration::from_millis(200), events.recv()).await {
+            Ok(Some(event)) => {
+                let prepared = matches!(
+                    &event,
+                    SessionEvent::SubagentTranscript { event, .. }
+                        if matches!(event.as_ref(), SessionEvent::ToolCallPrepared { summary, .. } if summary.len() == summary_len)
+                );
+                release_received(&mut events);
+                if prepared {
+                    saw_prepared = true;
+                }
+            }
+            _ => {
+                if saw_prepared {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_prepared,
+        "child tool preparation must be visible before the status snapshot"
+    );
+    assert_eq!(
+        budget.snapshot().bytes,
+        0,
+        "earlier reservations must be released before ToolStarted so only SubagentUpdated overflows"
+    );
+    drop(guard);
+
+    let mut saw_update = false;
+    let mut saw_error = false;
+    let mut saw_cancel = false;
+    let mut child_outcome = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(200), events.recv()).await {
+            Ok(Some(event)) => {
+                release_received(&mut events);
+                match event {
+                    SessionEvent::SubagentUpdated { snapshot } => {
+                        if snapshot
+                            .activity_summary
+                            .as_ref()
+                            .is_some_and(|summary| summary.len() >= summary_len)
+                        {
+                            saw_update = true;
+                        }
+                    }
+                    SessionEvent::SubagentTranscript { event, .. } => {
+                        if let SessionEvent::TurnEnded { outcome, .. } = event.as_ref() {
+                            saw_error = matches!(outcome, TurnOutcome::Error { .. });
+                            saw_cancel = matches!(outcome, TurnOutcome::Cancelled);
+                            child_outcome = Some(outcome.clone());
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = timeout(Duration::from_secs(3), manager.shutdown()).await;
+    parent_release.notify_one();
+    let _ = timeout(Duration::from_secs(2), parent_turn).await;
+    release_turn(&handle, "p-parent");
+    handle.send(SessionCommand::Shutdown);
+    std::mem::forget(dir);
+    assert!(
+        !saw_update,
+        "SubagentUpdated status text larger than the content budget was delivered"
+    );
+    assert!(
+        saw_error,
+        "SubagentUpdated budget failure must end the child turn with TurnOutcome::Error, got {child_outcome:?}"
+    );
+    assert!(
+        !saw_cancel,
+        "SubagentUpdated budget failure must not be StopCause::Cancel / TurnOutcome::Cancelled"
+    );
+}
+
+#[tokio::test]
+async fn refused_turn_usage_does_not_restore_excluded_text() {
+    let budget = ContentBudget::new(64, 32 * 1024);
+    let refused = "r".repeat(400);
+    let mut first = ConversationResponse::assistant("ok", vec![]);
+    first.usage = Some(TokenUsage {
+        total_tokens: Some(40),
+        completeness: UsageCompleteness::Complete,
+        ..TokenUsage::default()
+    });
+    let scripts = vec![
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: first,
+        }]),
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::ProviderRefusal {
+                message: "Provider finish_reason: refusal".into(),
+            },
+        }]),
+    ];
+    let (handle, _, _) = spawn_reliable(budget, scripts).await;
+    let mut events = handle.subscribe().unwrap();
+    let kept = send_prompt(&handle, "p-kept", "kept");
+    timeout(Duration::from_secs(5), kept)
+        .await
+        .expect("kept turn")
+        .unwrap();
+    release_turn(&handle, "p-kept");
+    let refused_turn = send_prompt(&handle, "p-refused", &refused);
+    timeout(Duration::from_secs(5), refused_turn)
+        .await
+        .expect("refused turn")
+        .unwrap();
+    let mut used = None;
+    let mut cause = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Some(event)) => match event {
+                SessionEvent::Usage { used_tokens } => used = Some(used_tokens),
+                SessionEvent::Stopped {
+                    prompt_id,
+                    cause: stop,
+                } if prompt_id == "p-refused" => {
+                    cause = Some(stop);
+                    break;
+                }
+                _ => {}
+            },
+            _ => break,
+        }
+    }
+    release_turn(&handle, "p-refused");
+    handle.send(SessionCommand::Shutdown);
+    assert_eq!(cause, Some(StopCause::ProviderRefusal));
+    let refused_tokens = (refused.len() as u64).div_ceil(4);
+    let used = used.expect("usage after the refused turn");
+    assert!(
+        used < refused_tokens,
+        "SessionEvent::Usage added the refused user text back: {used} (refused tokens {refused_tokens})"
+    );
+    assert_eq!(
+        used, 40,
+        "the pre-exclusion authoritative total must stay in SessionEvent::Usage"
     );
 }

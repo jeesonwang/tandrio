@@ -112,28 +112,31 @@ impl TokenLedger {
             self.clear_authoritative();
             return;
         }
-        let mut extra = 0u64;
-        for (index, item) in items.iter().enumerate() {
-            if omitted.contains(&index) {
-                continue;
-            }
-            let ConversationItem::SubagentNotice(notice) = item else {
-                continue;
-            };
-            if notice.notice_seq > self.authoritative_notice_seq {
-                extra = extra.saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
-            }
+        self.estimated_since_model =
+            delta_outside_exclusion(items, anchor, &omitted, self.authoritative_notice_seq);
+    }
+
+    /// A provider total recorded before the excluded turns, and therefore not
+    /// covering their text, stays. Only the tail outside the exclusion set is
+    /// estimated. Any other baseline is dropped.
+    pub fn note_exclusion(
+        &mut self,
+        items: &[ConversationItem],
+        excluded_indexes: &std::collections::BTreeSet<u64>,
+        filtered_estimate: u64,
+    ) {
+        let omitted = omitted_turn_positions(items, excluded_indexes);
+        let anchor = usize::try_from(self.usage_anchor_item_count).ok();
+        let predates = self.authoritative_total.is_some()
+            && anchor.is_some_and(|anchor| {
+                anchor <= items.len() && omitted.iter().all(|index| *index >= anchor)
+            });
+        if let (true, Some(anchor)) = (predates, anchor) {
+            self.estimated_since_model =
+                delta_outside_exclusion(items, anchor, &omitted, self.authoritative_notice_seq);
+            return;
         }
-        for (offset, item) in items[anchor..].iter().enumerate() {
-            if omitted.contains(&(anchor + offset)) {
-                continue;
-            }
-            if matches!(item, ConversationItem::SubagentNotice(_)) {
-                continue;
-            }
-            extra = extra.saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
-        }
-        self.estimated_since_model = extra;
+        self.reset_after_exclusion(filtered_estimate, items.len() as u64);
     }
 
     /// Drop the provider baseline after a turn leaves the model context.
@@ -188,6 +191,39 @@ pub fn estimate_items_tokens_excluding(
         items,
         excluded_indexes,
     ))
+}
+
+fn delta_outside_exclusion(
+    items: &[ConversationItem],
+    anchor: usize,
+    omitted: &std::collections::BTreeSet<usize>,
+    authoritative_notice_seq: u64,
+) -> u64 {
+    let mut extra = 0u64;
+    for (index, item) in items.iter().enumerate() {
+        if omitted.contains(&index) {
+            continue;
+        }
+        let ConversationItem::SubagentNotice(notice) = item else {
+            continue;
+        };
+        if notice.notice_seq > authoritative_notice_seq {
+            extra = extra.saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
+        }
+    }
+    if anchor > items.len() {
+        return extra;
+    }
+    for (offset, item) in items[anchor..].iter().enumerate() {
+        if omitted.contains(&(anchor + offset)) {
+            continue;
+        }
+        if matches!(item, ConversationItem::SubagentNotice(_)) {
+            continue;
+        }
+        extra = extra.saturating_add(estimate_items_tokens(std::slice::from_ref(item)));
+    }
+    extra
 }
 
 fn omitted_turn_positions(

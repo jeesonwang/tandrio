@@ -461,7 +461,7 @@ impl TurnCtx {
     }
 
     pub(crate) async fn emit_usage(&self) {
-        let Ok(items) = self.chat.items().await else {
+        let Ok(items) = self.chat.model_context_items().await else {
             return;
         };
         let Ok(ledger) = self.chat.usage_snapshot().await else {

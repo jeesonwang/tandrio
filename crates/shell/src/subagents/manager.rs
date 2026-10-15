@@ -3943,10 +3943,13 @@ fn emit_subagent_updated(shared: &Shared, agent_id: &str) {
         }
         snapshot
     };
-    let _ = shared
+    if let Err(SessionSendError::Budget(_)) = shared
         .parent
         .events
-        .send(SessionEvent::SubagentUpdated { snapshot });
+        .send(SessionEvent::SubagentUpdated { snapshot })
+    {
+        fail_child_content_budget(shared, agent_id);
+    }
 }
 
 async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {

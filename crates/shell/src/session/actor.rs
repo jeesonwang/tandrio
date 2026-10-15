@@ -16,7 +16,7 @@ use super::commands::{
     SteerPayload, SteerResolveReason, TurnKey,
 };
 use super::compact::{compact_chat, CompactFailKind, CompactOutcome, SessionOperationGuard};
-use super::events::StopCause;
+use super::events::{SessionSendError, StopCause};
 use super::rewind_cmd::run_rewind;
 use super::route_bind::{
     bind_recorded_route, clamp_retained_thinking, in_effect_endpoint, last_route,
@@ -193,7 +193,7 @@ impl SessionActor {
         actor
     }
 
-    fn publish_queue_state(&self) {
+    fn publish_queue_state(&mut self) {
         let running_key = self
             .running
             .as_ref()
@@ -210,11 +210,26 @@ impl SessionActor {
             parent_input_pending,
             any_queued,
         );
-        let _ = self.turn_ctx.events.send(SessionEvent::PromptQueueState {
-            running_prompt_id,
-            running_key,
-            queued,
+        if matches!(
+            self.turn_ctx.events.send(SessionEvent::PromptQueueState {
+                running_prompt_id,
+                running_key,
+                queued,
+            }),
+            Err(SessionSendError::Budget(_))
+        ) {
+            self.fail_queue_budget();
+        }
+    }
+
+    /// A rejected queue body is not a successful publish. Fail the prompts it
+    /// carried and stop the running turn with a resource error, not a cancel.
+    fn fail_queue_budget(&mut self) {
+        self.turn_ctx.events.note_budget_failure();
+        self.fail_queue(TurnOutcome::Error {
+            message: "content budget exceeded".into(),
         });
+        self.signal_cancel_worker();
     }
 
     fn admit_steer_target(&self, expected: &TurnKey) -> bool {
@@ -572,13 +587,23 @@ impl SessionActor {
                     self.queue_edit_hold = None;
                 }
                 let text = queued_text(&row);
-                let _ = self.turn_ctx.events.send(SessionEvent::PromptSteered {
-                    prompt_id: row.prompt_id.clone(),
-                    text,
-                });
-                let _ = row.respond_to.send(TurnOutcome::Steered {
-                    target_prompt_id: target_prompt_id.clone(),
-                });
+                if matches!(
+                    self.turn_ctx.events.send(SessionEvent::PromptSteered {
+                        prompt_id: row.prompt_id.clone(),
+                        text,
+                    }),
+                    Err(SessionSendError::Budget(_))
+                ) {
+                    self.turn_ctx.events.note_budget_failure();
+                    self.signal_cancel_worker();
+                    let _ = row.respond_to.send(TurnOutcome::Error {
+                        message: "content budget exceeded".into(),
+                    });
+                } else {
+                    let _ = row.respond_to.send(TurnOutcome::Steered {
+                        target_prompt_id: target_prompt_id.clone(),
+                    });
+                }
             } else {
                 index += 1;
             }
@@ -890,11 +915,26 @@ impl SessionActor {
                 ..
             } => (original_input.clone(), Some(name.clone())),
         };
-        let _ = self.turn_ctx.events.send(SessionEvent::PromptStarted {
-            prompt_id: prompt_id.clone(),
-            text,
-            skill_name,
-        });
+        if matches!(
+            self.turn_ctx.events.send(SessionEvent::PromptStarted {
+                prompt_id: prompt_id.clone(),
+                text,
+                skill_name,
+            }),
+            Err(SessionSendError::Budget(_))
+        ) {
+            self.turn_ctx.events.note_budget_failure();
+            let outcome = TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            };
+            self.emit_stopped(&prompt_id, &outcome);
+            let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
+                prompt_id: prompt_id.clone(),
+                outcome: outcome.clone(),
+            });
+            let _ = respond_to.send(outcome);
+            return false;
+        }
         self.hub.admission.note_prompt_started(&prompt_id);
         if let Some(hook) = self
             .hub
@@ -1015,19 +1055,26 @@ impl SessionActor {
             return;
         }
         if let Some(index) = next.persisted_prompt_index {
-            if self.start_turn_input(
+            let started = self.start_turn_input(
                 next.prompt_id,
                 TurnStart {
                     request: next.request,
                     persisted_prompt_index: Some(index),
                 },
                 next.respond_to,
-            ) {
+            );
+            if started {
                 self.publish_queue_state();
+            } else if self.turn_ctx.events.budget_failed() {
+                self.maybe_start_next();
             }
             return;
         }
-        self.start_turn(next.prompt_id, next.request, next.respond_to);
+        if !self.start_turn(next.prompt_id, next.request, next.respond_to)
+            && self.turn_ctx.events.budget_failed()
+        {
+            self.maybe_start_next();
+        }
     }
 
     fn maybe_start_next(&mut self) {

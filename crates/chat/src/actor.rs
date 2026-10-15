@@ -395,7 +395,7 @@ pub(crate) async fn run(
                 let filtered = crate::model_context::omit_excluded_turns(&items, &indexes);
                 // Anchor is the full on-disk history. The estimate is the filtered
                 // context, so a reload does not put the refused user text back.
-                ledger.reset_after_exclusion(estimate_items_tokens(&filtered), items.len() as u64);
+                ledger.note_exclusion(&items, &indexes, estimate_items_tokens(&filtered));
                 let result = (|| -> ChatResult<()> {
                     if let Some(path) = persistence.session_path() {
                         boundary.store(path)?;
@@ -712,6 +712,7 @@ pub(crate) async fn run(
                         next_prompt_index,
                         history_epoch,
                         &notices,
+                        &boundary,
                         anchor,
                         response_items,
                         usage,
@@ -1862,6 +1863,7 @@ async fn commit_sample(
     next_prompt_index: u64,
     history_epoch: u64,
     notices: &NoticeBook,
+    boundary: &crate::model_context::ModelContextBoundary,
     anchor: RequestAnchor,
     response_items: Vec<ConversationItem>,
     usage: TokenUsage,
@@ -1909,9 +1911,11 @@ async fn commit_sample(
     }
     {
         let delta = uncovered_notice_tokens(items, anchor.notice_seq);
+        let indexes = boundary.applicable_indexes(items, history_epoch);
+        let filtered = crate::model_context::omit_excluded_turns(items, &indexes);
         ledger.record_usage(
             &usage,
-            estimate_items_tokens_with_extension_context(items, extension_context),
+            estimate_items_tokens_with_extension_context(&filtered, extension_context),
             items.len() as u64,
         );
         ledger.authoritative_notice_seq = anchor.notice_seq;
