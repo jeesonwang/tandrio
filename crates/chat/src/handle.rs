@@ -134,6 +134,7 @@ impl ChatStateHandle {
             format: persist::PersistenceFormat::from_schema_version(
                 persist::ROUTE_FREE_SCHEMA_VERSION,
             ),
+            skipped_raw_lines: Vec::new(),
         };
         Self::start(
             path.clone(),
@@ -203,6 +204,7 @@ impl ChatStateHandle {
             path: path.clone(),
             writer: file,
             format,
+            skipped_raw_lines: transcript.skipped_raw_lines,
         };
         Self::start(
             path.clone(),

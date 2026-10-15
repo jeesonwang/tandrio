@@ -671,7 +671,7 @@ pub(crate) async fn write_jsonl_file(path: &Path, items: &[ConversationItem]) ->
     write_jsonl_file_keeping_raw(path, items, &[]).await
 }
 
-async fn write_jsonl_file_keeping_raw(
+pub(crate) async fn write_jsonl_file_keeping_raw(
     path: &Path,
     items: &[ConversationItem],
     raw_lines: &[Vec<u8>],

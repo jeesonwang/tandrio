@@ -66,6 +66,7 @@ pub(crate) async fn spawn_supervised(
         path,
         mut writer,
         format,
+        skipped_raw_lines,
     } = persistence
     else {
         return Err(ChatError::PersistenceFailed(
@@ -94,6 +95,7 @@ pub(crate) async fn spawn_supervised(
                         path,
                         writer,
                         format,
+                        skipped_raw_lines,
                     },
                     Err(error) => {
                         let _ = ready_tx.send(Err(ChatError::from(error)));
@@ -143,6 +145,8 @@ pub(crate) enum ChatPersistence {
         path: PathBuf,
         writer: tokio::fs::File,
         format: persist::PersistenceFormat,
+        /// Newline-terminated lines `read_jsonl` could not parse. Not items.
+        skipped_raw_lines: Vec<Vec<u8>>,
     },
     Injected(Box<dyn AsyncWrite + Unpin + Send>),
 }
@@ -187,8 +191,12 @@ impl ChatPersistence {
                 path,
                 writer,
                 format,
+                skipped_raw_lines,
             } => {
-                persist::write_jsonl_file_atomic(path, items)
+                // Compact, rewind, and the first sample commit replace items.
+                // These lines are not items, so keep them instead of guessing
+                // that they belonged to the dropped prefix.
+                persist::write_jsonl_file_atomic_keeping_raw(path, items, skipped_raw_lines)
                     .await
                     .map_err(BatchRewriteError::Uncommitted)?;
                 *format = persist::PersistenceFormat::from_schema_version(
@@ -234,6 +242,15 @@ impl ChatPersistence {
         match self {
             Self::File { path, .. } => Some(path),
             Self::Injected(_) => None,
+        }
+    }
+
+    fn skipped_raw_lines(&self) -> &[Vec<u8>] {
+        match self {
+            Self::File {
+                skipped_raw_lines, ..
+            } => skipped_raw_lines,
+            Self::Injected(_) => &[],
         }
     }
 }
@@ -1278,7 +1295,8 @@ async fn prepare_rewind(
     crate::lease::pause_if_armed(&path, crate::lease::WriterPause::Rewind).await;
     persistence.flush_sync().await?;
     let conversation_tmp = sidecar_suffix(&path, &format!(".rewind-{txn_id}.tmp"));
-    persist::write_jsonl_file(&conversation_tmp, &new_items).await?;
+    let raw_lines = persistence.skipped_raw_lines().to_vec();
+    persist::write_jsonl_file_keeping_raw(&conversation_tmp, &new_items, &raw_lines).await?;
     let meta_tmp = sidecar_suffix(
         &crate::usage::meta_path_for(&path),
         &format!(".rewind-{txn_id}.tmp"),
@@ -1348,6 +1366,7 @@ async fn commit_rewind(
         path,
         writer,
         format,
+        ..
     } = persistence
     else {
         *rewind_pause = Some(pause);
@@ -1448,6 +1467,7 @@ async fn restore_after_rewind_rollback(
         path,
         writer,
         format,
+        ..
     } = persistence
     else {
         *failed = Some("rewind rollback restore failed".into());

@@ -5,7 +5,7 @@ use chat::{
 };
 use protocol::{
     ApiBackend, ConversationItem, ConversationRequest, DisplayKind, DisplayRecord, DisplaySource,
-    ExecutionOwner, ProviderScope, ToolChoice, UserItem,
+    ExecutionOwner, ProviderScope, TokenUsage, ToolChoice, UsageCompleteness, UserItem,
 };
 use serde_json::{json, Value};
 
@@ -629,6 +629,80 @@ async fn load_rewrite_keeps_unparsed_terminated_line() {
         kept.contains(&marker),
         "next load no longer sees the skipped line: {kept}"
     );
+    drop(dir);
+}
+
+#[tokio::test]
+async fn sample_commit_keeps_unparsed_terminated_line() {
+    let (dir, path, chat) = spawn().await;
+    chat.push_user_message("ask".into()).await.unwrap();
+    drop(chat);
+
+    let store = ClientContentStore::open(&path).unwrap();
+    let staged = store.stage(blocks("only-on-bad-line")).await.unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let content_path = store.resolve(prepared.content_ref()).unwrap();
+    let name = prepared.content_ref().relative_path.clone();
+    drop(prepared);
+
+    let mut raw = std::fs::read(&path).unwrap();
+    assert!(
+        raw.ends_with(b"\n"),
+        "fixture must be a newline-terminated transcript"
+    );
+    let marker = format!("{{not-json {name}");
+    raw.extend_from_slice(format!("{marker}\n").as_bytes());
+    std::fs::write(&path, &raw).unwrap();
+
+    let loaded = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    assert!(
+        content_path.exists(),
+        "load swept a sidecar that only a skipped line references"
+    );
+    let after_load = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        after_load.contains(&marker),
+        "load dropped the skipped line: {after_load}"
+    );
+
+    let built = loaded
+        .build_request(
+            Vec::new(),
+            ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+        )
+        .await
+        .unwrap();
+    loaded
+        .commit_sample(
+            built.anchor,
+            vec![ConversationItem::assistant("reply", Vec::new())],
+            TokenUsage {
+                total_tokens: Some(10),
+                completeness: UsageCompleteness::Complete,
+                ..TokenUsage::default()
+            },
+            "",
+        )
+        .await
+        .unwrap();
+    drop(loaded);
+
+    let load_error = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        content_path.exists(),
+        "next load sweeps a sidecar after a rewrite dropped the bad line: {load_error:?}"
+    );
+    let kept = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        kept.contains(&marker),
+        "next load no longer sees the skipped line: {kept}"
+    );
+    assert!(kept.contains("reply"), "sample commit did not land: {kept}");
     drop(dir);
 }
 
