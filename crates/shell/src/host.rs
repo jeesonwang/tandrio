@@ -549,14 +549,30 @@ pub(crate) fn finish_child_session(
         RewindState::new(chat.path()).with_writable_roots(config.policy.writable_roots.clone()),
     );
     let mcp_servers = std::mem::take(&mut config.mcp_servers);
-    let runtime = ExtensionRuntime::new(
-        mcp_servers.clone(),
-        config.cwd.clone(),
-        config.skills.clone(),
-        config.discovery_roots.user_dir.clone(),
-        config.discovery_roots.home.clone(),
-        config.discovery_roots.config_dir.clone(),
-    );
+    let explicit_discovery = inherited.as_ref().is_some_and(|inherited| {
+        crate::discovery_backend::uses_explicit_discovery(
+            inherited.backends.discovery_files.as_ref(),
+        )
+    });
+    let runtime = if explicit_discovery {
+        ExtensionRuntime::without_skill_scan(
+            mcp_servers.clone(),
+            config.cwd.clone(),
+            config.skills.clone(),
+            config.discovery_roots.user_dir.clone(),
+            config.discovery_roots.home.clone(),
+            config.discovery_roots.config_dir.clone(),
+        )
+    } else {
+        ExtensionRuntime::new(
+            mcp_servers.clone(),
+            config.cwd.clone(),
+            config.skills.clone(),
+            config.discovery_roots.user_dir.clone(),
+            config.discovery_roots.home.clone(),
+            config.discovery_roots.config_dir.clone(),
+        )
+    };
     let extensions = match &runtime.mcp {
         Some(mcp) => ExtensionOps::from_runtime(Arc::clone(mcp)),
         None => ExtensionOps::disabled(),
@@ -566,7 +582,9 @@ pub(crate) fn finish_child_session(
         config.discovery_roots.clone(),
         Arc::clone(&runtime.skills),
     );
-    extensions.publish_skills(&bridge);
+    if !explicit_discovery {
+        extensions.publish_skills(&bridge);
+    }
     let live_route = Arc::new(Mutex::new(config.route.clone()));
     let executor_session_id = session_stem(&chat.path());
     let turn_ctx = TurnCtx {

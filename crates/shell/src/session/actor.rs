@@ -2702,10 +2702,15 @@ impl SessionActor {
         let ops = self.turn_ctx.extensions.clone();
         let cmd_tx = self.cmd_tx.clone();
         let worker_id = operation_id.clone();
+        let worker_cancel = cancel.clone();
         let join = tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || ops.reload_skills())
-                .await
-                .unwrap_or_else(|err| Err(format!("skills reload failed: {err}")));
+            let result = if ops.discovery_source().is_some() {
+                ops.reload_discovered(&worker_cancel).await
+            } else {
+                tokio::task::spawn_blocking(move || ops.reload_skills())
+                    .await
+                    .unwrap_or_else(|err| Err(format!("skills reload failed: {err}")))
+            };
             let _ = cmd_tx.send(SessionCommand::SkillsReloadCompleted {
                 operation_id: worker_id,
                 epoch,

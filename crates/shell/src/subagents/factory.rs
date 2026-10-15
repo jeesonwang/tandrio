@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use sampler::SamplerHandle;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use tools::{FileOpLock, PermissionHandle};
 
 use super::permission::ChildPermissionHandle;
@@ -322,6 +323,31 @@ impl ChildSessionFactory {
             )) as Arc<dyn PermissionHandle>,
             None => Arc::clone(&self.permission),
         };
+        // A failed explicit catalog aborts before the child writer starts. Disk skills
+        // are not installed while that read is still pending.
+        let explicit_discovery = self.inherited.as_ref().is_some_and(|inherited| {
+            crate::discovery_backend::uses_explicit_discovery(
+                inherited.backends.discovery_files.as_ref(),
+            )
+        });
+        let skill_config = config.skills.clone();
+        let skill_roots = config.discovery_roots.clone();
+        let authorized_skills = if explicit_discovery {
+            let inherited = self.inherited.as_ref().expect("explicit discovery");
+            let cancel = CancellationToken::new();
+            Some(
+                crate::discovery_backend::discover_authorized(
+                    Arc::clone(&inherited.backends.discovery_files),
+                    &skill_roots,
+                    &skill_config,
+                    cancel,
+                )
+                .await
+                .map_err(HostError::Resume)?,
+            )
+        } else {
+            None
+        };
         // Cancel drops this future at the load await. The sampler is created on the
         // synchronous path below, so that drop cannot leave its actor running.
         let loaded = load_child_chat(
@@ -359,16 +385,12 @@ impl ChildSessionFactory {
             self.delivery.clone(),
             self.inherited.clone(),
         );
-        if self.inherited.as_ref().is_some_and(|inherited| {
-            crate::discovery_backend::uses_explicit_discovery(
-                inherited.backends.discovery_files.as_ref(),
-            )
-        }) {
-            if let Ok(catalog) = handle.extensions().reload_skills() {
-                handle.extensions().replace_skills(Arc::clone(&catalog));
-                if let Some(bridge) = handle.tool_bridge() {
-                    handle.extensions().publish_skills(&bridge);
-                }
+        if let Some(catalog) = authorized_skills {
+            handle
+                .extensions()
+                .configure_skills(skill_config, skill_roots, Arc::new(catalog));
+            if let Some(bridge) = handle.tool_bridge() {
+                handle.extensions().publish_skills(&bridge);
             }
         }
         if let Some(hook) = self

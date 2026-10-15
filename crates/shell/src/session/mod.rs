@@ -58,6 +58,7 @@ pub use steer::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -67,7 +68,7 @@ use protocol::{ProviderScope, ThinkingLevel};
 use sampler::{SamplerHandle, SamplingEvent};
 use skills::{
     discover, discover_with, normalize_skill_name, DiscoveryRoots, DiscoverySource, SkillCatalog,
-    SkillInfo, SkillsConfig,
+    SkillInfo, SkillSourceError, SkillsConfig,
 };
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
@@ -925,6 +926,9 @@ impl ExtensionOps {
                     .expect("skills reload");
             }
         }
+        if self.discovery_source().is_some() {
+            return Err("discovery source must be awaited on the runtime".into());
+        }
         let config = self
             .inner
             .skills_config
@@ -932,30 +936,83 @@ impl ExtensionOps {
             .expect("skills_config")
             .clone();
         let roots = self.inner.skill_roots.lock().expect("skill_roots").clone();
-        if let Some(source) = self.discovery_source() {
-            return poll_discovery(source.as_ref(), &roots, &config).map(Arc::new);
-        }
         discover(&roots, &config)
             .map(Arc::new)
             .map_err(|error| error.to_string())
     }
-}
 
-fn poll_discovery(
-    source: &dyn DiscoverySource,
-    roots: &DiscoveryRoots,
-    config: &SkillsConfig,
-) -> Result<SkillCatalog, String> {
-    let mut future = std::pin::pin!(discover_with(source, roots, config));
-    let waker = std::task::Waker::noop();
-    let mut context = std::task::Context::from_waker(&waker);
-    for _ in 0..128 {
-        match future.as_mut().poll(&mut context) {
-            std::task::Poll::Ready(result) => return result.map_err(|error| error.to_string()),
-            std::task::Poll::Pending => {}
+    /// Await an explicit discovery source on the caller runtime. `cancel` stops the reload.
+    pub(crate) async fn reload_discovered(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<SkillCatalog>, String> {
+        self.inner
+            .skills_reload_started
+            .fetch_add(1, Ordering::SeqCst);
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let Some(source) = self.discovery_source() else {
+            return Err("discovery source missing".into());
+        };
+        let config = self.skills_config();
+        let roots = self.discovery_roots();
+        let bound = CancelDiscovery {
+            inner: source,
+            cancel: cancel.clone(),
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err("cancelled".into()),
+            result = discover_with(&bound, &roots, &config) => {
+                result.map(Arc::new).map_err(|error| error.to_string())
+            }
         }
     }
-    Err("discovery source did not finish".into())
+}
+
+struct CancelDiscovery {
+    inner: Arc<dyn DiscoverySource>,
+    cancel: CancellationToken,
+}
+
+impl DiscoverySource for CancelDiscovery {
+    fn read(
+        &self,
+        path: PathBuf,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SkillSourceError>> + Send>> {
+        let inner = self.inner.read(path);
+        let cancel = self.cancel.clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(SkillSourceError::cancelled());
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(SkillSourceError::cancelled()),
+                result = inner => result,
+            }
+        })
+    }
+
+    fn list(
+        &self,
+        path: PathBuf,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<skills::SkillSourceEntry>, SkillSourceError>> + Send>>
+    {
+        let inner = self.inner.list(path);
+        let cancel = self.cancel.clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(SkillSourceError::cancelled());
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(SkillSourceError::cancelled()),
+                result = inner => result,
+            }
+        })
+    }
 }
 
 impl ExtensionOps {

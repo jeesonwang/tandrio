@@ -46,7 +46,8 @@ impl Tool for WriteFileTool {
             .as_ref()
             .is_some_and(|guard| guard.blocks_read(&path, &ctx.read_phase));
         let (existed, precondition) = if read_blocked {
-            (false, WritePrecondition::None)
+            // The guard hid the bytes, so this is not TextSnapshot::Missing.
+            (true, WritePrecondition::None)
         } else {
             match ctx.read_text_snapshot(&path).await {
                 Ok(TextSnapshot::Present { revision, .. }) => {
@@ -56,7 +57,13 @@ impl Tool for WriteFileTool {
                 Err(err) if err.kind() == BackendErrorKind::Cancelled => {
                     return ToolRunResult::new(false, "cancelled", "write_file failed");
                 }
-                Err(_) => (false, WritePrecondition::None),
+                Err(err) => {
+                    return ToolRunResult::new(
+                        false,
+                        format!("failed to read {}: {err}", path.display()),
+                        "write_file failed",
+                    );
+                }
             }
         };
         let token = ctx.observe_change_before(&path).await;

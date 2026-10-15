@@ -31,6 +31,46 @@ impl ExtensionRuntime {
         skill_home: Option<PathBuf>,
         skill_config_dir: Option<PathBuf>,
     ) -> Self {
+        Self::assemble(
+            configs,
+            cwd,
+            skills_config,
+            skill_user_dir,
+            skill_home,
+            skill_config_dir,
+            true,
+        )
+    }
+
+    /// Explicit discovery installs its catalog only after that read succeeds.
+    pub(crate) fn without_skill_scan(
+        configs: BTreeMap<String, McpServerConfig>,
+        cwd: PathBuf,
+        skills_config: SkillsConfig,
+        skill_user_dir: Option<PathBuf>,
+        skill_home: Option<PathBuf>,
+        skill_config_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::assemble(
+            configs,
+            cwd,
+            skills_config,
+            skill_user_dir,
+            skill_home,
+            skill_config_dir,
+            false,
+        )
+    }
+
+    fn assemble(
+        configs: BTreeMap<String, McpServerConfig>,
+        cwd: PathBuf,
+        skills_config: SkillsConfig,
+        skill_user_dir: Option<PathBuf>,
+        skill_home: Option<PathBuf>,
+        skill_config_dir: Option<PathBuf>,
+        scan_local_skills: bool,
+    ) -> Self {
         let discovery_roots = DiscoveryRoots {
             git_root: git_root(&cwd),
             cwd,
@@ -38,7 +78,11 @@ impl ExtensionRuntime {
             home: skill_home,
             config_dir: skill_config_dir,
         };
-        let skills = Arc::new(discover_catalog(&discovery_roots, &skills_config));
+        let skills = if scan_local_skills {
+            Arc::new(discover_catalog(&discovery_roots, &skills_config))
+        } else {
+            Arc::new(SkillCatalog::default())
+        };
         let mcp = if configs.is_empty() {
             None
         } else {

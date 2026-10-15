@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -8,17 +9,18 @@ use sampler::{scripted_handle, EndpointUpdate};
 use shell::{
     definition_fingerprint, AgentHost, ChildSessionConfig, ChildSessionFactory, ConfigRef,
     ConfigSourceRef, EventDeliveryPolicy, PersistedAgentDefinition, PersistedChildConfig,
-    PersistedRouteSettings, PersistedSessionPolicy, RouteSnapshot, SessionInheritance,
-    SessionWiring, ToolBackends,
+    PersistedRouteSettings, PersistedSessionPolicy, RouteSnapshot, SessionCommand,
+    SessionInheritance, SessionWiring, ToolBackends,
 };
 use skills::{DiscoveryRoots, SkillsConfig};
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, watch, Notify};
 use tokio_util::sync::CancellationToken;
 use tools::{
     workspace_mutations, BackendError, BackendErrorKind, BackendOperationContext, DiffLineKind,
-    DirectoryEntry, DirectoryEntryKind, FileBackend, FileChangeCall, FileIntent,
-    NativeCommandBackend, PathIdentity, PermissionPreview, SessionPolicy, TextRevision,
-    TextSnapshot, Tool, ToolContext, ToolDisplayData, WriteGuarantee, WritePrecondition,
+    DirectoryEntry, DirectoryEntryKind, EditKind, FileBackend, FileChangeCall, FileIntent,
+    NativeCommandBackend, PathIdentity, PermissionPolicy, PermissionPreview, PermissionRule,
+    ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, TextRevision, TextSnapshot,
+    Tool, ToolContext, ToolDisplayData, WriteGuarantee, WritePathGuard, WritePrecondition,
     WriteReceipt,
 };
 
@@ -35,6 +37,31 @@ struct MemFile {
     hold: Mutex<Option<Arc<Notify>>>,
     unknown_id: Mutex<Option<String>>,
     outside: Mutex<Vec<PathBuf>>,
+    list_gate: Mutex<Option<Arc<ListGate>>>,
+    read_error: Mutex<Option<String>>,
+}
+
+struct ListGate {
+    tx: watch::Sender<bool>,
+    entered: AtomicBool,
+}
+
+impl ListGate {
+    fn new() -> Arc<Self> {
+        let (tx, _rx) = watch::channel(false);
+        Arc::new(Self {
+            tx,
+            entered: AtomicBool::new(false),
+        })
+    }
+
+    fn release(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    fn entered(&self) -> bool {
+        self.entered.load(Ordering::SeqCst)
+    }
 }
 
 impl MemFile {
@@ -48,7 +75,19 @@ impl MemFile {
             hold: Mutex::new(None),
             unknown_id: Mutex::new(None),
             outside: Mutex::new(Vec::new()),
+            list_gate: Mutex::new(None),
+            read_error: Mutex::new(None),
         })
+    }
+
+    fn arm_list_gate(&self) -> Arc<ListGate> {
+        let gate = ListGate::new();
+        *self.list_gate.lock().expect("list gate") = Some(Arc::clone(&gate));
+        gate
+    }
+
+    fn fail_reads(&self, message: &str) {
+        *self.read_error.lock().expect("read error") = Some(message.into());
     }
 
     fn push_outside(&self, path: PathBuf) {
@@ -157,6 +196,9 @@ impl FileBackend for MemFile {
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled());
         }
+        if let Some(message) = self.read_error.lock().expect("read error").clone() {
+            return Err(BackendError::io(message));
+        }
         self.reads
             .lock()
             .expect("reads")
@@ -190,6 +232,28 @@ impl FileBackend for MemFile {
     ) -> Result<Vec<DirectoryEntry>, BackendError> {
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled());
+        }
+        let gate = self.list_gate.lock().expect("list gate").clone();
+        if let Some(gate) = gate {
+            gate.entered.store(true, Ordering::SeqCst);
+            let mut rx = gate.tx.subscribe();
+            loop {
+                if *rx.borrow_and_update() {
+                    break;
+                }
+                if op.cancel.is_cancelled() {
+                    return Err(BackendError::cancelled());
+                }
+                tokio::select! {
+                    biased;
+                    _ = op.cancel.cancelled() => return Err(BackendError::cancelled()),
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
         }
         let dir = normalize(&path.logical_path);
         let mut names: BTreeMap<String, DirectoryEntryKind> = BTreeMap::new();
@@ -519,7 +583,12 @@ async fn preview_commit_and_ledger_share_authority() {
     );
     assert!(!loaded.prompt_text.contains("DISK-BODY"));
     let files_before = handle.files_addr();
-    handle.extensions().reload_skills().expect("reload");
+    let reloaded = handle.submit_skills_reload();
+    tokio::time::timeout(std::time::Duration::from_secs(2), reloaded.completion)
+        .await
+        .expect("reload")
+        .expect("reload oneshot")
+        .expect("reload");
     assert_eq!(handle.files_addr(), files_before);
     assert!(handle
         .skills_status()
@@ -755,4 +824,369 @@ async fn preview_read_selects_cancel() {
         "summary was {}",
         preview.summary
     );
+}
+
+async fn wait_flag(flag: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !flag() {
+        if start.elapsed() > std::time::Duration::from_secs(3) {
+            panic!("timed out waiting for discovery");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+async fn remote_discovery_session() -> (
+    tempfile::TempDir,
+    PathBuf,
+    Arc<MemFile>,
+    shell::SessionHandle,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let discovery = MemFile::new("remote-discovery");
+    let skill = cwd
+        .join(".nanobuild")
+        .join("skills")
+        .join("remote-skill")
+        .join("SKILL.md");
+    discovery.insert(
+        skill.clone(),
+        "---\nname: remote-skill\ndescription: remote skill\n---\nREMOTE-BODY\n",
+    );
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill,
+        "---\nname: remote-skill\ndescription: disk skill\n---\nDISK-BODY\n",
+    )
+    .unwrap();
+    let disk_only = cwd
+        .join(".agents")
+        .join("skills")
+        .join("disk-only")
+        .join("SKILL.md");
+    std::fs::create_dir_all(disk_only.parent().unwrap()).unwrap();
+    std::fs::write(
+        &disk_only,
+        "---\nname: disk-only\ndescription: only on disk\n---\nDISK-ONLY\n",
+    )
+    .unwrap();
+    let workspace = WorkspaceIdentity::new("editor-ns".into(), cwd.clone(), vec![]).unwrap();
+    let backends = ToolBackends {
+        files: MemFile::new("editor"),
+        commands: Arc::new(NativeCommandBackend::new()),
+        discovery_files: discovery.clone(),
+    };
+    let handle = AgentHost::new_session_in_workspace(
+        workspace,
+        agent::AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(tools::AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring().with_backends(workspace_of(&cwd), backends),
+    )
+    .await
+    .expect("session");
+    (dir, cwd, discovery, handle)
+}
+
+#[tokio::test]
+async fn pending_discovery_reload_completes_when_woken() {
+    let (_dir, _cwd, discovery, handle) = remote_discovery_session().await;
+    let gate = discovery.arm_list_gate();
+    let mut submitted = handle.submit_skills_reload();
+    wait_flag(|| gate.entered()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        matches!(
+            submitted.completion.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ),
+        "a pending discovery future must stay parked until it is woken"
+    );
+    gate.release();
+    let reloaded = tokio::time::timeout(std::time::Duration::from_secs(2), submitted.completion)
+        .await
+        .expect("woken discovery must finish the reload")
+        .expect("reload oneshot");
+    assert!(reloaded.is_ok(), "{reloaded:?}");
+    assert!(handle
+        .skills_status()
+        .iter()
+        .any(|skill| skill.name == "remote-skill" && skill.description == "remote skill"));
+
+    let gate = discovery.arm_list_gate();
+    let mut submitted = handle.submit_skills_reload();
+    wait_flag(|| gate.entered()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        matches!(
+            submitted.completion.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ),
+        "cancel must observe a reload that is still waiting"
+    );
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: tx,
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+        .await
+        .expect("cancel ack")
+        .expect("cancel ack dropped");
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(2), submitted.completion)
+        .await
+        .expect("cancel must stop the reload")
+        .expect("reload oneshot");
+    assert!(
+        matches!(cancelled, Err(ref message) if message.contains("cancelled")),
+        "{cancelled:?}"
+    );
+    assert!(handle
+        .skills_status()
+        .iter()
+        .any(|skill| skill.description == "remote skill"));
+    assert!(handle
+        .skills_status()
+        .iter()
+        .all(|skill| skill.name != "disk-only"));
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn child_explicit_discovery_does_not_keep_disk_skills() {
+    let (dir, cwd, discovery, parent) = remote_discovery_session().await;
+    let gate = discovery.arm_list_gate();
+    let inherited = parent.inheritance().expect("inheritance");
+    let factory = ChildSessionFactory::new(
+        parent.permission(),
+        parent.file_op_lock().unwrap(),
+        cwd.join("children"),
+    )
+    .with_inherited(inherited)
+    .with_sampler_factory(|_| scripted_handle(vec![]).0);
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_flag = Arc::clone(&finished);
+    let child_cwd = cwd.clone();
+    let create = tokio::spawn(async move {
+        let result = factory.create(child_config(child_cwd)).await;
+        finished_flag.store(true, Ordering::SeqCst);
+        result
+    });
+    wait_flag(|| gate.entered()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !finished.load(Ordering::SeqCst),
+        "disk skills must not be published before discovery finishes"
+    );
+    gate.release();
+    let child = tokio::time::timeout(std::time::Duration::from_secs(2), create)
+        .await
+        .expect("woken child discovery")
+        .expect("child task")
+        .expect("child");
+    let skills = child.skills_status();
+    let names: Vec<_> = skills.iter().map(|skill| skill.name.as_str()).collect();
+    assert!(
+        !names.contains(&"disk-only"),
+        "disk-only skills stayed in the child: {names:?}"
+    );
+    assert!(
+        child
+            .skills_status()
+            .iter()
+            .any(|skill| { skill.name == "remote-skill" && skill.description == "remote skill" }),
+        "{names:?}"
+    );
+
+    let mut failing = child_config(cwd.clone());
+    failing.skills.paths = vec!["~".into()];
+    failing.reload_spec.skills = failing.skills.clone();
+    let failed = ChildSessionFactory::new(
+        parent.permission(),
+        parent.file_op_lock().unwrap(),
+        dir.path().join("failed-children"),
+    )
+    .with_inherited(parent.inheritance().expect("inheritance"))
+    .with_sampler_factory(|_| scripted_handle(vec![]).0)
+    .create(failing)
+    .await;
+    if let Ok(handle) = failed {
+        let names: Vec<_> = handle
+            .skills_status()
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect();
+        handle.shutdown().await.ok();
+        panic!("failed explicit discovery returned a child with {names:?}");
+    }
+    child.shutdown().await.unwrap();
+    parent.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn quarantine_uses_resolved_logical_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let file = cwd.join("note.txt");
+    std::fs::create_dir_all(cwd.join("nested")).unwrap();
+    let editor = MemFile::new("alias-editor").insert(file.clone(), "before");
+    editor.arm_unknown("op-alias");
+    let ctx = ToolContext::new(cwd.clone(), CancellationToken::new()).with_files(editor.clone());
+    let first = tools::implementations::write_file::WriteFileTool
+        .run(
+            &ctx,
+            tools::implementations::write_file::WriteFileArgs {
+                path: file.display().to_string(),
+                content: "after".into(),
+            },
+        )
+        .await;
+    assert!(!first.ok, "{}", first.prompt_text);
+    let authority = editor.authority();
+    let coordinator = workspace_mutations();
+    assert!(coordinator.is_quarantined(&authority, &normalize(&file)));
+    let dotted = cwd.join("nested").join("..").join("note.txt");
+    assert_ne!(dotted, file);
+    assert_eq!(normalize(&dotted), normalize(&file));
+    let second = tools::implementations::write_file::WriteFileTool
+        .run(
+            &ctx,
+            tools::implementations::write_file::WriteFileArgs {
+                path: dotted.display().to_string(),
+                content: "smuggled".into(),
+            },
+        )
+        .await;
+    assert!(
+        !second.ok,
+        "dotted path must still see the quarantine: {}",
+        second.prompt_text
+    );
+    assert_eq!(editor.text(&file).as_deref(), Some("before"));
+    assert!(coordinator.is_quarantined(&authority, &normalize(&dotted)));
+    let dot = cwd.join(".").join("note.txt");
+    let third = tools::implementations::write_file::WriteFileTool
+        .run(
+            &ctx,
+            tools::implementations::write_file::WriteFileArgs {
+                path: dot.display().to_string(),
+                content: "smuggled-dot".into(),
+            },
+        )
+        .await;
+    assert!(!third.ok, "{}", third.prompt_text);
+    assert_eq!(editor.text(&file).as_deref(), Some("before"));
+    let receipt = WriteReceipt {
+        operation_id: "op-alias".into(),
+        after: None,
+        guarantee: WriteGuarantee::BestEffort,
+    };
+    assert!(coordinator.clear_receipt(&authority, &normalize(&file), &receipt));
+    assert!(!coordinator.is_quarantined(&authority, &normalize(&dot)));
+}
+
+#[tokio::test]
+async fn write_file_read_error_is_not_a_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let binary = cwd.join("binary.txt");
+    let original = [0xff, 0xfe, b'a'];
+    std::fs::write(&binary, original).unwrap();
+    let ctx = ToolContext::new(cwd.clone(), CancellationToken::new());
+    let result = tools::implementations::write_file::WriteFileTool
+        .run(
+            &ctx,
+            tools::implementations::write_file::WriteFileArgs {
+                path: "binary.txt".into(),
+                content: "replaced".into(),
+            },
+        )
+        .await;
+    assert!(!result.ok, "{}", result.prompt_text);
+    assert_eq!(std::fs::read(&binary).unwrap(), original);
+    assert!(
+        !matches!(
+            result.display,
+            Some(ToolDisplayData::Edit(ref display)) if display.kind == EditKind::Create
+        ),
+        "non-utf8 before must not be shown as Create"
+    );
+
+    let io_file = cwd.join("kept.txt");
+    let editor = MemFile::new("io-editor").insert(io_file.clone(), "keep");
+    editor.fail_reads("backend io failed");
+    let io_result = tools::implementations::write_file::WriteFileTool
+        .run(
+            &ToolContext::new(cwd.clone(), CancellationToken::new()).with_files(editor.clone()),
+            tools::implementations::write_file::WriteFileArgs {
+                path: io_file.display().to_string(),
+                content: "overwritten".into(),
+            },
+        )
+        .await;
+    assert!(!io_result.ok, "{}", io_result.prompt_text);
+    assert_eq!(editor.text(&io_file).as_deref(), Some("keep"));
+    assert!(
+        !matches!(
+            io_result.display,
+            Some(ToolDisplayData::Edit(ref display)) if display.kind == EditKind::Create
+        ),
+        "an io error must not be shown as Create"
+    );
+
+    let secret = cwd.join("secret.txt");
+    std::fs::write(&secret, "hidden").unwrap();
+    let session = SessionPolicy {
+        policy: PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("**/secret.txt".into()),
+        }])
+        .unwrap(),
+        writable_roots: vec![],
+        enforce_workspace_boundary: false,
+        bash_enforcement: tools::BashEnforcement::Unrestricted,
+        sandbox_available: false,
+    };
+    let guarded = ToolContext::new(cwd, CancellationToken::new())
+        .with_read_phase(ReadGuardPhase::Preview)
+        .with_guards(
+            Some(ReadPathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+            Some(WritePathGuard::from_policy(
+                &session,
+                dir.path().to_path_buf(),
+            )),
+        );
+    let denied = tools::implementations::write_file::WriteFileTool
+        .run(
+            &guarded,
+            tools::implementations::write_file::WriteFileArgs {
+                path: "secret.txt".into(),
+                content: "still written".into(),
+            },
+        )
+        .await;
+    assert!(
+        denied.ok,
+        "a denied read must not block a write the write guard allows: {}",
+        denied.prompt_text
+    );
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "still written");
+    match denied.display {
+        Some(ToolDisplayData::Edit(display)) => {
+            assert_ne!(
+                display.kind,
+                EditKind::Create,
+                "an unreadable existing file must not be shown as Create"
+            );
+        }
+        other => panic!("expected an edit display, got {other:?}"),
+    }
 }

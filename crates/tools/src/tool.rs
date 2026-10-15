@@ -332,15 +332,15 @@ impl ToolContext {
     ) -> Result<WriteReceipt, BackendError> {
         let backend = self.file_backend();
         let authority = backend.authority();
-        if workspace_mutations().is_quarantined(&authority, path) {
-            return Err(BackendError::conflict(
-                "path is quarantined after an unconfirmed write",
-            ));
-        }
         let op = self.backend_operation();
         let identity =
             select_backend(&self.cancel, backend.resolve(path, FileIntent::Write, &op)).await?;
         let quarantine_path = identity.logical_path.clone();
+        if workspace_mutations().is_quarantined(&authority, &quarantine_path) {
+            return Err(BackendError::conflict(
+                "path is quarantined after an unconfirmed write",
+            ));
+        }
         let result = select_backend(
             &self.cancel,
             backend.write_text(&identity, text, precondition, &op),
