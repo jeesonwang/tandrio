@@ -125,7 +125,23 @@ pub async fn remove_session_artifacts(session_path: &Path) -> io::Result<()> {
         }
     }
     remove_changes_temps(session_path).await?;
-    remove_image_dir(&crate::images::image_dir_for(session_path)).await
+    remove_image_dir(&crate::images::image_dir_for(session_path)).await?;
+    remove_client_dir(&crate::client_content::client_dir_for(session_path)).await?;
+    match tokio::fs::remove_file(crate::projection::projection_path(session_path)).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+async fn remove_client_dir(path: &Path) -> io::Result<()> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.file_type().is_symlink() => tokio::fs::remove_file(path).await,
+        Ok(meta) if meta.is_dir() => remove_dir_nofollow(path).await,
+        Ok(_) => tokio::fs::remove_file(path).await,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 async fn remove_changes_temps(session_path: &Path) -> io::Result<()> {

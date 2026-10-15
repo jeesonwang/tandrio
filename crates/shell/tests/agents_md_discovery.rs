@@ -152,6 +152,8 @@ async fn spawn_in_with_permission(
 async fn prompt_and_wait(h: &SessionHandle, text: &str) -> TurnOutcome {
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "p1".into(),
         text: text.into(),
         route: FollowUpRoute::Queue,
@@ -430,6 +432,8 @@ async fn cancel_after_discovering_allow_still_persists_path_only_reminder() {
     let mut ev = h.subscribe().unwrap();
     let (ptx, prx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "p1".into(),
         text: "read then write".into(),
         route: FollowUpRoute::Queue,

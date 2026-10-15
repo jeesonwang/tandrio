@@ -139,6 +139,8 @@ async fn immediate_prompt_waits_for_initialize_instead_of_sampling() {
     let mut spawned = spawn_with(servers([hang]), sampler, probe).await;
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "p1".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -189,6 +191,8 @@ async fn cancel_hanging_initialize_without_prompt() {
     let _ = (sampler2, probe2);
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "after-cancel".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -217,6 +221,8 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
     let mut spawned = spawn_with(servers([hang]), sampler, probe).await;
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "prep".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -235,6 +241,8 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
     .await;
     let (queued_tx, queued_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "queued".into(),
         text: "queued".into(),
         route: FollowUpRoute::Queue,
@@ -279,6 +287,8 @@ async fn cancel_during_prepare_does_not_sample_and_queued_prompt_does_not_start(
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "resume".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -311,6 +321,8 @@ async fn cancel_hanging_list_changed_refresh() {
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "refresh".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -347,6 +359,8 @@ async fn cancel_hanging_list_changed_refresh() {
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "resume".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -386,6 +400,8 @@ async fn notify_during_refresh_does_not_block_sampling() {
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "notify".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -439,6 +455,8 @@ async fn next_prompt_after_idle_dirty_refreshes_generation() {
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "dirty".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -503,6 +521,8 @@ async fn failed_refresh_removes_that_server_and_keeps_others() {
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "refresh-fail".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -728,6 +748,8 @@ async fn prompt_during_reconnect_waits_for_extensions() {
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "during-reconnect".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,

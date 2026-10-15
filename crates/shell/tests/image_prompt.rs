@@ -91,6 +91,8 @@ fn send_prompt(
 ) -> oneshot::Receiver<TurnOutcome> {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: prompt_id.into(),
         text: text.into(),
         image_spans,

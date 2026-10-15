@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use super::client_prompt::ClientSubmission;
 use super::commands::{
     merge_pending_transition, FollowUpRoute, PendingTurnTransition, RestoredQueueItem, SteerLease,
     SteerPayload, SteerResolveReason, TurnKey,
@@ -44,6 +45,9 @@ struct QueuedPrompt {
     respond_to: oneshot::Sender<TurnOutcome>,
     inject_target: Option<TurnKey>,
     lease_id: Option<u64>,
+    client_submission: Option<ClientSubmission>,
+    accepted_to: Option<oneshot::Sender<Result<chat::PromptAccepted, chat::PromptInsertError>>>,
+    persisted_prompt_index: Option<u64>,
 }
 
 struct CancelEpisode {
@@ -116,6 +120,7 @@ pub(crate) struct SessionActor {
     hub: SessionHub,
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
     shutdown_finished: bool,
+    client_insert_pending: bool,
 }
 
 impl SessionActor {
@@ -172,6 +177,7 @@ impl SessionActor {
             hub,
             shutdown_replies: Vec::new(),
             shutdown_finished: false,
+            client_insert_pending: false,
         };
         actor.prime_initialize();
         actor
@@ -277,16 +283,24 @@ impl SessionActor {
         self.cancel_skills_reload();
     }
 
-    fn handle_prompt(
+    async fn handle_prompt(
         &mut self,
         prompt_id: String,
         text: String,
         image_spans: Vec<ImageSpan>,
         route: FollowUpRoute,
         respond_to: oneshot::Sender<TurnOutcome>,
+        accepted_to: Option<oneshot::Sender<Result<chat::PromptAccepted, chat::PromptInsertError>>>,
+        client_submission: Option<ClientSubmission>,
         start_if_idle: bool,
     ) {
         if self.cancel_episode.is_some() {
+            if let Some(submission) = client_submission {
+                submission.reclaim();
+            }
+            if let Some(accepted_to) = accepted_to {
+                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+            }
             self.capture_submit_during_episode(prompt_id, text, image_spans, respond_to);
             return;
         }
@@ -297,12 +311,160 @@ impl SessionActor {
                 .then_some(expected_target),
         };
         let request = TurnRequest::Prompt { text, image_spans };
+        if client_submission.is_some() {
+            let queued = QueuedPrompt {
+                prompt_id,
+                request,
+                respond_to,
+                inject_target,
+                lease_id: None,
+                client_submission,
+                accepted_to,
+                persisted_prompt_index: None,
+            };
+            if self.running.is_some() || !start_if_idle {
+                self.enqueue_queued(queued);
+                return;
+            }
+            self.insert_client_and_start(queued).await;
+            return;
+        }
+        if let Some(accepted_to) = accepted_to {
+            let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+            let _ = respond_to.send(TurnOutcome::Error {
+                message: "prompt was not inserted".into(),
+            });
+            return;
+        }
         if self.running.is_some() || !start_if_idle {
             self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
             return;
         }
         if self.start_turn(prompt_id, request, respond_to) {
             self.publish_queue_state();
+        }
+    }
+
+    async fn drain_pending_client_insert(&mut self) {
+        self.client_insert_pending = false;
+        if self.running.is_some() || self.queue_edit_hold.is_some() {
+            return;
+        }
+        let Some(next) = self.queued.pop_front() else {
+            return;
+        };
+        if next.client_submission.is_some() && next.persisted_prompt_index.is_none() {
+            self.insert_client_and_start(next).await;
+            return;
+        }
+        self.queued.push_front(next);
+        self.start_next_queued();
+    }
+
+    async fn insert_client_and_start(&mut self, mut queued: QueuedPrompt) {
+        let Some(submission) = queued.client_submission.take() else {
+            self.queued.push_front(queued);
+            self.start_next_queued();
+            return;
+        };
+        if self.turn_ctx.sampling_blocked && self.running.is_none() {
+            submission.reclaim();
+            if let Some(accepted_to) = queued.accepted_to.take() {
+                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+            }
+            let _ = queued.respond_to.send(TurnOutcome::Error {
+                message: "model switch failed".into(),
+            });
+            return;
+        }
+        if !turn_request_spans_ok(&queued.request) {
+            submission.reclaim();
+            if let Some(accepted_to) = queued.accepted_to.take() {
+                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+            }
+            let _ = queued.respond_to.send(TurnOutcome::Error {
+                message: "image attachment state invalid".into(),
+            });
+            return;
+        }
+        let TurnRequest::Prompt { text, image_spans } = &queued.request else {
+            submission.reclaim();
+            if let Some(accepted_to) = queued.accepted_to.take() {
+                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+            }
+            let _ = queued.respond_to.send(TurnOutcome::Error {
+                message: "prompt was not inserted".into(),
+            });
+            return;
+        };
+        let text = text.clone();
+        let image_spans = image_spans.clone();
+        let index = match self.turn_ctx.chat.reserve_prompt_index().await {
+            Ok(index) => index,
+            Err(_) => {
+                submission.reclaim();
+                if let Some(accepted_to) = queued.accepted_to.take() {
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                let _ = queued.respond_to.send(TurnOutcome::Error {
+                    message: "prompt was not inserted".into(),
+                });
+                return;
+            }
+        };
+        let (prepared, meta) = submission.into_parts();
+        let item = protocol::UserItem {
+            content: text,
+            images: super::commands::image_refs_in_span_order(&image_spans),
+            prompt_index: Some(index),
+            skill_invocation: None,
+            created_at: None,
+            interjection: false,
+            client_message: None,
+        };
+        match self
+            .turn_ctx
+            .chat
+            .append_client_user(item, prepared, meta)
+            .await
+        {
+            Ok(mut accepted) => {
+                accepted.prompt_id = queued.prompt_id.clone();
+                if let Some(accepted_to) = queued.accepted_to.take() {
+                    if accepted_to.send(Ok(accepted)).is_err() {
+                        let _ = self.turn_ctx.chat.seal_uncertain_receipt().await;
+                        let _ = queued.respond_to.send(TurnOutcome::Error {
+                            message: "prompt commit outcome is unknown".into(),
+                        });
+                        return;
+                    }
+                }
+                if self.running.is_some() {
+                    queued.persisted_prompt_index = Some(index);
+                    queued.client_submission = None;
+                    queued.accepted_to = None;
+                    self.queued.push_back(queued);
+                    self.publish_queue_state();
+                    return;
+                }
+                if self.start_turn_input(
+                    queued.prompt_id,
+                    TurnStart {
+                        request: queued.request,
+                        persisted_prompt_index: Some(index),
+                    },
+                    queued.respond_to,
+                ) {
+                    self.publish_queue_state();
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if let Some(accepted_to) = queued.accepted_to.take() {
+                    let _ = accepted_to.send(Err(error));
+                }
+                let _ = queued.respond_to.send(TurnOutcome::Error { message });
+            }
         }
     }
 
@@ -478,7 +640,15 @@ impl SessionActor {
         }
     }
 
-    fn complete_queued(&mut self, queued: QueuedPrompt, outcome: TurnOutcome) {
+    fn complete_queued(&mut self, mut queued: QueuedPrompt, outcome: TurnOutcome) {
+        if queued.persisted_prompt_index.is_none() {
+            if let Some(submission) = queued.client_submission.take() {
+                submission.reclaim();
+            }
+            if let Some(accepted_to) = queued.accepted_to.take() {
+                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+            }
+        }
         if let TurnRequest::Skill { .. } = &queued.request {
             let invocation = match &outcome {
                 TurnOutcome::Cancelled => InvocationOutcome::Cancelled,
@@ -534,12 +704,20 @@ impl SessionActor {
         self.queue_edit_hold = None;
         let drained: Vec<_> = self.queued.drain(..).collect();
         let mut restored = Vec::with_capacity(drained.len());
-        for queued in drained {
+        for mut queued in drained {
             restored.push(RestoredQueueItem {
                 prompt_id: queued.prompt_id.clone(),
                 text: queued_text(&queued),
                 image_spans: queued_image_spans(&queued),
             });
+            if queued.persisted_prompt_index.is_none() {
+                if let Some(submission) = queued.client_submission.take() {
+                    submission.reclaim();
+                }
+                if let Some(accepted_to) = queued.accepted_to.take() {
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+            }
             let _ = queued.respond_to.send(TurnOutcome::Cancelled);
         }
         restored
@@ -584,8 +762,16 @@ impl SessionActor {
                     text,
                     image_spans,
                     respond_to,
+                    accepted_to,
+                    client_submission,
                     ..
                 } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    if let Some(accepted_to) = accepted_to {
+                        let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    }
                     self.capture_submit_during_episode(prompt_id, text, image_spans, respond_to);
                 }
                 SessionCommand::SkillPrompt {
@@ -742,12 +928,31 @@ impl SessionActor {
             self.fail_blocked_queue();
             return;
         }
+        if self.queued.front().is_some_and(|row| {
+            row.client_submission.is_some() && row.persisted_prompt_index.is_none()
+        }) {
+            self.client_insert_pending = true;
+            return;
+        }
         let next = match self.queued.pop_front() {
             Some(next) => next,
             None => return,
         };
         if !turn_request_spans_ok(&next.request) {
             self.queued.push_front(next);
+            return;
+        }
+        if let Some(index) = next.persisted_prompt_index {
+            if self.start_turn_input(
+                next.prompt_id,
+                TurnStart {
+                    request: next.request,
+                    persisted_prompt_index: Some(index),
+                },
+                next.respond_to,
+            ) {
+                self.publish_queue_state();
+            }
             return;
         }
         self.start_turn(next.prompt_id, next.request, next.respond_to);
@@ -798,6 +1003,9 @@ impl SessionActor {
             respond_to,
             inject_target,
             lease_id: None,
+            client_submission: None,
+            accepted_to: None,
+            persisted_prompt_index: None,
         };
         if prompt.inject_target.is_some() {
             let index = self.steer_insert_index();
@@ -807,6 +1015,25 @@ impl SessionActor {
         }
         self.publish_queue_state();
         true
+    }
+
+    fn enqueue_queued(&mut self, prompt: QueuedPrompt) {
+        let prompt_id = prompt.prompt_id.clone();
+        let preview = match &prompt.request {
+            TurnRequest::Prompt { text, .. } => first_line_truncated(text, 80),
+            TurnRequest::Skill { original_input, .. } => first_line_truncated(original_input, 80),
+        };
+        let _ = self
+            .turn_ctx
+            .events
+            .send(SessionEvent::PromptQueued { prompt_id, preview });
+        if prompt.inject_target.is_some() {
+            let index = self.steer_insert_index();
+            self.queued.insert(index, prompt);
+        } else {
+            self.queued.push_back(prompt);
+        }
+        self.publish_queue_state();
     }
 
     fn take_queued(&mut self, prompt_id: &str) -> Option<QueuedPrompt> {
@@ -1468,6 +1695,7 @@ impl SessionActor {
                 self.turn_ctx
                     .chat
                     .push_item(protocol::ConversationItem::User(protocol::UserItem {
+                        client_message: None,
                         content: text.clone(),
                         images: super::commands::image_refs_in_span_order(image_spans),
                         prompt_index: Some(index),
@@ -1715,8 +1943,21 @@ impl SessionActor {
                 let _ = accept.send(Err("session shut down".into()));
                 let _ = respond_to.send(TurnOutcome::Cancelled);
             }
-            SessionCommand::Prompt { respond_to, .. }
-            | SessionCommand::SkillPrompt { respond_to, .. } => {
+            SessionCommand::Prompt {
+                respond_to,
+                accepted_to,
+                client_submission,
+                ..
+            } => {
+                if let Some(submission) = client_submission {
+                    submission.reclaim();
+                }
+                if let Some(accepted_to) = accepted_to {
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                let _ = respond_to.send(TurnOutcome::Cancelled);
+            }
+            SessionCommand::SkillPrompt { respond_to, .. } => {
                 let _ = respond_to.send(TurnOutcome::Cancelled);
             }
             SessionCommand::SnapshotForSubagent { respond_to } => {
@@ -2641,8 +2882,20 @@ impl SessionActor {
                         image_spans,
                         route,
                         respond_to,
+                        accepted_to,
+                        client_submission,
                     }) => {
-                        self.handle_prompt(prompt_id, text, image_spans, route, respond_to, false);
+                        self.handle_prompt(
+                            prompt_id,
+                            text,
+                            image_spans,
+                            route,
+                            respond_to,
+                            accepted_to,
+                            client_submission,
+                            false,
+                        )
+                        .await;
                     }
                     Some(SessionCommand::SkillPrompt {
                         prompt_id,
@@ -2908,8 +3161,20 @@ impl SessionActor {
                         image_spans,
                         route,
                         respond_to,
+                        accepted_to,
+                        client_submission,
                     }) => {
-                        self.handle_prompt(prompt_id, text, image_spans, route, respond_to, false);
+                        self.handle_prompt(
+                            prompt_id,
+                            text,
+                            image_spans,
+                            route,
+                            respond_to,
+                            accepted_to,
+                            client_submission,
+                            false,
+                        )
+                        .await;
                     }
                     Some(SessionCommand::SkillPrompt {
                         prompt_id,
@@ -3050,6 +3315,10 @@ impl SessionActor {
         let mut windows_open = true;
         let mut stop = false;
         loop {
+            if self.client_insert_pending {
+                self.drain_pending_client_insert().await;
+                continue;
+            }
             let cmd = if let Some(cmd) = self.deferred.pop_front() {
                 Some(cmd)
             } else if stop {
@@ -3089,8 +3358,20 @@ impl SessionActor {
                     image_spans,
                     route,
                     respond_to,
+                    accepted_to,
+                    client_submission,
                 }) => {
-                    self.handle_prompt(prompt_id, text, image_spans, route, respond_to, true);
+                    self.handle_prompt(
+                        prompt_id,
+                        text,
+                        image_spans,
+                        route,
+                        respond_to,
+                        accepted_to,
+                        client_submission,
+                        true,
+                    )
+                    .await;
                 }
                 Some(SessionCommand::SkillPrompt {
                     prompt_id,
@@ -3559,6 +3840,9 @@ mod tests {
                 respond_to: b_tx,
                 inject_target: None,
                 lease_id: None,
+                client_submission: None,
+                accepted_to: None,
+                persisted_prompt_index: None,
             },
             QueuedPrompt {
                 prompt_id: "C".into(),
@@ -3571,6 +3855,9 @@ mod tests {
                 respond_to: c_tx,
                 inject_target: None,
                 lease_id: None,
+                client_submission: None,
+                accepted_to: None,
+                persisted_prompt_index: None,
             },
         ]);
         let views: Vec<_> = queued.iter().map(queued_prompt_view).collect();

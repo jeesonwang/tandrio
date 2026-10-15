@@ -371,6 +371,8 @@ async fn spawn_fixture(
 async fn prompt(handle: &SessionHandle, prompt_id: &str, text: &str) -> TurnOutcome {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: prompt_id.into(),
         text: text.into(),
         route: FollowUpRoute::Queue,
@@ -942,6 +944,8 @@ async fn tool_cancel_does_not_retry_rpc() {
     wait_ready(&spawned.handle).await;
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "hang".into(),
         text: "call".into(),
         route: FollowUpRoute::Queue,
@@ -1027,6 +1031,8 @@ async fn stale_refresh_generation_stays_until_next_turn() {
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "refresh".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,

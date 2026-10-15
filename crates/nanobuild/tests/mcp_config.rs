@@ -565,6 +565,8 @@ async fn ask_without_input_returns_error_and_does_not_call_tool() {
     .await;
     let (tx, rx) = tokio::sync::oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "p1".into(),
         text: "call echo".into(),
         route: FollowUpRoute::Queue,

@@ -2008,6 +2008,8 @@ fn wiring_with(
 fn begin_prompt(handle: &SessionHandle) -> oneshot::Receiver<TurnOutcome> {
     let (tx, rx) = oneshot::channel();
     handle.send(shell::SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "prompt-parent".into(),
         text: "parent-turn".into(),
         image_spans: Vec::new(),

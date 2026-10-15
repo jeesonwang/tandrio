@@ -168,6 +168,10 @@ pub enum SessionCommand {
         image_spans: Vec<ImageSpan>,
         route: FollowUpRoute,
         respond_to: oneshot::Sender<TurnOutcome>,
+        /// Filled by ordinary callers that do not need an insert receipt.
+        accepted_to: Option<oneshot::Sender<Result<chat::PromptAccepted, chat::PromptInsertError>>>,
+        /// Owns the sidecar until the chat writer commits or proves it was not inserted.
+        client_submission: Option<super::client_prompt::ClientSubmission>,
     },
     SkillPrompt {
         prompt_id: String,

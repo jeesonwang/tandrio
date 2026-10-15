@@ -366,6 +366,8 @@ async fn reload_busy_while_turn_running() {
     let (tx, _rx) = tokio::sync::oneshot::channel();
     let mut events = handle.subscribe().unwrap();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "p1".into(),
         text: "hang".into(),
         route: FollowUpRoute::Queue,
@@ -455,6 +457,8 @@ async fn set_skill_enabled_busy_during_turn() {
     let (tx, _rx) = tokio::sync::oneshot::channel();
     let mut events = handle.subscribe().unwrap();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "p1".into(),
         text: "hang".into(),
         route: FollowUpRoute::Queue,

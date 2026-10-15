@@ -121,6 +121,8 @@ async fn spawn_kit(scripts: Vec<ScriptedResponse>) -> Kit {
 async fn prompt(handle: &SessionHandle, id: &str, text: &str) -> TurnOutcome {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: id.into(),
         text: text.into(),
         image_spans: Vec::new(),
@@ -501,6 +503,8 @@ async fn session_route_set_effort_during_running_changes_next_request() {
     let model_after_route = kit.sampler.model();
     let (tx, rx) = oneshot::channel();
     kit.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "live".into(),
         text: "in-flight".into(),
         image_spans: Vec::new(),
@@ -620,6 +624,7 @@ async fn session_route_base_url_changes_provider_scope() {
         .unwrap();
     kit.chat
         .push_item(ConversationItem::User(UserItem {
+            client_message: None,
             content: "see".into(),
             images: vec![ImageRef::path("/tmp/pic.png")],
             prompt_index: None,
@@ -1621,6 +1626,8 @@ fn send_prompt(
 ) -> oneshot::Receiver<TurnOutcome> {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: prompt_id.into(),
         text: text.into(),
         image_spans: Vec::new(),

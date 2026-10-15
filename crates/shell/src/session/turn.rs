@@ -590,6 +590,7 @@ pub(crate) async fn process_conversation_turn(
         if let Err(error) = ctx
             .chat
             .push_item(ConversationItem::User(UserItem {
+                client_message: None,
                 content: input.content,
                 images: input.images,
                 prompt_index: Some(prompt_index),
@@ -1270,6 +1271,8 @@ mod tests {
         let mut events = handle.subscribe().unwrap();
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "panic-1".into(),
             text: "__panic__".into(),
             route: FollowUpRoute::Queue,
@@ -1289,6 +1292,8 @@ mod tests {
         assert_eq!(ended, 1);
         let (tx2, rx2) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "after-panic".into(),
             text: "hi".into(),
             route: FollowUpRoute::Queue,
@@ -1331,6 +1336,8 @@ mod tests {
         );
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p1".into(),
             text: "hi".into(),
             route: FollowUpRoute::Queue,
@@ -1387,6 +1394,8 @@ mod tests {
         );
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p1".into(),
             text: "hi".into(),
             route: FollowUpRoute::Queue,
@@ -1433,6 +1442,8 @@ mod tests {
         );
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p1".into(),
             text: "hi".into(),
             route: FollowUpRoute::Queue,
@@ -1472,6 +1483,8 @@ mod tests {
         );
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p1".into(),
             text: "hi".into(),
             route: FollowUpRoute::Queue,
@@ -1522,6 +1535,8 @@ mod tests {
         let mut events = handle.subscribe().unwrap();
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p1".into(),
             text: "hi".into(),
             route: FollowUpRoute::Queue,
@@ -1591,6 +1606,8 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p1".into(),
             text: "hi".into(),
             route: FollowUpRoute::Queue,
@@ -1615,6 +1632,8 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p2".into(),
             text: "again".into(),
             route: FollowUpRoute::Queue,
@@ -1654,6 +1673,8 @@ mod tests {
         );
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p1".into(),
             text: "hi".into(),
             route: FollowUpRoute::Queue,
@@ -1673,6 +1694,8 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p2".into(),
             text: "more".into(),
             route: FollowUpRoute::Queue,
@@ -1733,6 +1756,8 @@ mod tests {
             );
             let (tx, rx) = oneshot::channel();
             handle.send(SessionCommand::Prompt {
+                accepted_to: None,
+                client_submission: None,
                 prompt_id: "p1".into(),
                 text: "hi".into(),
                 route: FollowUpRoute::Queue,
@@ -1754,6 +1779,8 @@ mod tests {
 
             let (tx, rx) = oneshot::channel();
             handle.send(SessionCommand::Prompt {
+                accepted_to: None,
+                client_submission: None,
                 prompt_id: "p2".into(),
                 text: "go".into(),
                 route: FollowUpRoute::Queue,
@@ -1807,6 +1834,8 @@ mod tests {
         );
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p1".into(),
             text: "hi".into(),
             route: FollowUpRoute::Queue,
@@ -1871,6 +1900,8 @@ mod tests {
         );
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p1".into(),
             text: "@src/a.rs".into(),
             route: FollowUpRoute::Queue,
@@ -1926,6 +1957,8 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p2".into(),
             text: "next".into(),
             route: FollowUpRoute::Queue,
@@ -1974,6 +2007,8 @@ mod tests {
         let mut events = handle.subscribe().unwrap();
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "p1".into(),
             text: "@bin.dat".into(),
             route: FollowUpRoute::Queue,

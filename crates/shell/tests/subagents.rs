@@ -911,6 +911,8 @@ async fn scripted_session(
 fn send_prompt(handle: &SessionHandle, id: &str, text: &str) -> oneshot::Receiver<TurnOutcome> {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: id.into(),
         text: text.into(),
         image_spans: Vec::new(),
@@ -928,6 +930,8 @@ fn send_steer(
 ) -> oneshot::Receiver<TurnOutcome> {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: id.into(),
         text: text.into(),
         image_spans: Vec::new(),
@@ -1668,6 +1672,8 @@ fn completed(text: &str) -> ScriptedResponse {
 async fn prompt(handle: &SessionHandle, text: &str) -> TurnOutcome {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: format!("prompt-{text}"),
         text: text.into(),
         image_spans: Vec::new(),
@@ -2063,6 +2069,8 @@ impl ParentFixture {
         let (tx, rx) = oneshot::channel();
         let seq = self.prompt_seq.fetch_add(1, Ordering::SeqCst);
         self.handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: format!("parent-open-{seq}"),
             text: "hold the checkpoint".into(),
             image_spans: Vec::new(),

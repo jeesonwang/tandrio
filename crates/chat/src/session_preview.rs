@@ -337,6 +337,7 @@ mod tests {
 
     fn image_user() -> ConversationItem {
         ConversationItem::User(UserItem {
+            client_message: None,
             content: "  \n".into(),
             images: vec![ImageRef::path("img")],
             prompt_index: None,
@@ -633,6 +634,7 @@ mod tests {
 
     fn user_with_created(content: &str, created_at: &str) -> ConversationItem {
         ConversationItem::User(protocol::UserItem {
+            client_message: None,
             content: content.into(),
             images: Vec::new(),
             prompt_index: Some(1),

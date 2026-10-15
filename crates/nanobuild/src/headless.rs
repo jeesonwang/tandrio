@@ -17,6 +17,8 @@ pub async fn run_headless(
     let mut events = handle.subscribe().expect("subscribe once");
     let (reply_tx, mut reply_rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: Uuid::now_v7().to_string(),
         text: prompt,
         image_spans: Vec::new(),

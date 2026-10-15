@@ -1,11 +1,12 @@
 use std::path::PathBuf;
 
 use protocol::{
-    ConversationItem, ConversationRequest, ProviderScope, RouteItem, SubagentNoticeDraft,
-    SubagentNoticeReceipt, TokenUsage, ToolSpec,
+    ClientMessageMeta, ConversationItem, ConversationRequest, ProviderScope, RouteItem,
+    SubagentNoticeDraft, SubagentNoticeReceipt, TokenUsage, ToolSpec, UserItem,
 };
 use tokio::sync::oneshot;
 
+use crate::client_content::{PreparedContent, PromptAccepted, PromptInsertError};
 use crate::usage::TokenLedger;
 use crate::{ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
 
@@ -122,5 +123,14 @@ pub(crate) enum ChatCommand {
         usage: TokenUsage,
         extension_context: String,
         reply: oneshot::Sender<ChatResult<()>>,
+    },
+    AppendClientUser {
+        item: UserItem,
+        prepared: PreparedContent,
+        meta: ClientMessageMeta,
+        reply: oneshot::Sender<Result<PromptAccepted, PromptInsertError>>,
+    },
+    SealUncertainReceipt {
+        reply: oneshot::Sender<Result<(), PromptInsertError>>,
     },
 }

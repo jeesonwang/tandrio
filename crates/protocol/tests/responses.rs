@@ -267,6 +267,7 @@ fn tool_choice_omitted_for_auto_or_empty_tools() {
 
 fn user_item(content: &str, images: Vec<ImageRef>) -> ConversationItem {
     ConversationItem::User(UserItem {
+        client_message: None,
         content: content.into(),
         images,
         prompt_index: None,

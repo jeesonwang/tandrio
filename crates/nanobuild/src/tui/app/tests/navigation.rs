@@ -1896,6 +1896,7 @@ fn user_skill_is_foldable_and_replace_items_clears_focus() {
         other => panic!("{other:?}"),
     }
     v.replace_items(&[ConversationItem::User(protocol::UserItem {
+        client_message: None,
         content: "body".into(),
         images: Vec::new(),
         prompt_index: Some(1),

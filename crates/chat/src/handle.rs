@@ -2,12 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use protocol::{
-    AssistantItem, ConversationItem, ProviderScope, RouteItem, SubagentNoticeDraft,
-    SubagentNoticeReceipt, TokenUsage, ToolResultItem, ToolSpec,
+    AssistantItem, ClientMessageMeta, ConversationItem, ProviderScope, RouteItem,
+    SubagentNoticeDraft, SubagentNoticeReceipt, TokenUsage, ToolResultItem, ToolSpec, UserItem,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::client_content::{PreparedContent, PromptAccepted, PromptInsertError};
 use crate::commands::ChatCommand;
 use crate::images::SessionImageStore;
 use crate::lease::SessionWriteLease;
@@ -160,6 +161,7 @@ impl ChatStateHandle {
         let lease = SessionWriteLease::acquire(&path)?;
         crate::rewind::recover_incomplete_rewind(&path).await?;
         let (version, mut items) = persist::read_jsonl(&path)?;
+        crate::client_content::verify_and_sweep(&path, &items)?;
         let system_changed = persist::apply_current_system(&mut items, current_system);
         let env_changed = match environment {
             Some(environment) => protocol::apply_environment_context(&mut items, environment),
@@ -292,6 +294,48 @@ impl ChatStateHandle {
 
     pub async fn push_item(&self, item: ConversationItem) -> ChatResult<()> {
         self.push(item).await
+    }
+
+    /// Persist one client user item, then return its receipt.
+    ///
+    /// `prepared` stays armed until this call proves the user row was not
+    /// committed. A successful receipt disarms it. An uncertain sync or
+    /// receipt keeps the sidecar.
+    pub async fn append_client_user(
+        &self,
+        item: UserItem,
+        prepared: PreparedContent,
+        meta: ClientMessageMeta,
+    ) -> Result<PromptAccepted, PromptInsertError> {
+        let (reply, rx) = oneshot::channel();
+        if let Err(error) = self.cmd_tx.send(ChatCommand::AppendClientUser {
+            item,
+            prepared,
+            meta,
+            reply,
+        }) {
+            let tokio::sync::mpsc::error::SendError(command) = error;
+            let ChatCommand::AppendClientUser { prepared, .. } = command else {
+                return Err(PromptInsertError::CommitUnknown);
+            };
+            return Err(crate::client_content::reject_uncommitted(prepared));
+        }
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(PromptInsertError::CommitUnknown),
+        }
+    }
+
+    /// The user row is already durable and the caller did not observe the receipt.
+    pub async fn seal_uncertain_receipt(&self) -> Result<(), PromptInsertError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::SealUncertainReceipt { reply })
+            .map_err(|_| PromptInsertError::CommitUnknown)?;
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => Err(PromptInsertError::CommitUnknown),
+        }
     }
 
     /// Append one route through the open writer. v1/v2 files are rewritten to header 3

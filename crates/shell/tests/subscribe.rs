@@ -56,6 +56,8 @@ async fn spawn_stub_session() -> SessionHandle {
 async fn prompt_and_wait(h: &SessionHandle, prompt_id: &str, text: &str) -> TurnOutcome {
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: prompt_id.into(),
         text: text.into(),
         route: FollowUpRoute::Queue,
@@ -137,6 +139,8 @@ async fn shutdown_aborts_running_worker_and_resolves_prompt() {
     let mut events = h.subscribe().unwrap();
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "hang-1".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -175,6 +179,8 @@ async fn shutdown_fails_queued_prompt_with_cancelled() {
     let _events = h.subscribe().unwrap();
     let (a_tx, a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first".into(),
         route: FollowUpRoute::Queue,
@@ -186,6 +192,8 @@ async fn shutdown_fails_queued_prompt_with_cancelled() {
         .expect("A sample should start");
     let (b_tx, b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second".into(),
         route: FollowUpRoute::Queue,

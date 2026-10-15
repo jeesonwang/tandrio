@@ -214,6 +214,8 @@ async fn immediate_prompt_waits_for_in_flight_initialize_instead_of_sampling() {
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "p1".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -269,6 +271,8 @@ async fn cancel_during_turn_preparation_does_not_sample() {
     let mut spawned = spawn_hanging().await;
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "prep-cancel".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -323,6 +327,8 @@ async fn dirty_catalog_with_no_in_flight_refresh_is_started_by_next_turn() {
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "dirty-1".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -424,6 +430,8 @@ async fn cancelled_refresh_leaves_dirty_so_next_turn_starts_refresh() {
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "refresh-cancel".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -464,6 +472,8 @@ async fn cancelled_refresh_leaves_dirty_so_next_turn_starts_refresh() {
 
     let (tx2, _rx2) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "refresh-again".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -497,6 +507,8 @@ async fn failed_refresh_leaves_dirty_so_next_turn_starts_refresh() {
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "refresh-fail".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -525,6 +537,8 @@ async fn failed_refresh_leaves_dirty_so_next_turn_starts_refresh() {
 
     let (tx2, rx2) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "refresh-fail-2".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -869,6 +883,8 @@ async fn skills_reload_completion_during_running_turn_does_not_publish_until_idl
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "live-turn".into(),
         text: "hello".into(),
         route: FollowUpRoute::Queue,
@@ -941,6 +957,8 @@ async fn cancel_during_turn_does_not_publish_held_skills_reload() {
 
     let (tx, rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "cancel-turn".into(),
         text: "hello".into(),
         route: FollowUpRoute::Queue,

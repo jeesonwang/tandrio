@@ -15,6 +15,7 @@ use tools::{
 
 use protocol::ThinkingLevel;
 
+use super::client_prompt::ClientSubmission;
 use super::{
     ExtensionOps, ExtensionSnapshot, FollowUpRoute, InjectTestPause, NoticeBoard,
     NoticePublishHold, ParentInputWatch, RewindRecheckHold, RewindState, RewindTestHold,
@@ -388,6 +389,37 @@ impl SessionHandle {
             Some(bridge) => bridge.tasks.running_snapshots(),
             None => Vec::new(),
         }
+    }
+
+    /// Ordinary prompt with a durable client-content receipt.
+    ///
+    /// Sampling starts only after `accepted` resolves to [`chat::PromptAccepted`].
+    pub fn prompt_client(
+        &self,
+        prompt_id: String,
+        text: String,
+        submission: ClientSubmission,
+    ) -> Result<
+        (
+            oneshot::Receiver<Result<chat::PromptAccepted, chat::PromptInsertError>>,
+            oneshot::Receiver<TurnOutcome>,
+        ),
+        String,
+    > {
+        let (accepted_tx, accepted) = oneshot::channel();
+        let (done_tx, completion) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt_id,
+                text,
+                image_spans: Vec::new(),
+                route: FollowUpRoute::Queue,
+                respond_to: done_tx,
+                accepted_to: Some(accepted_tx),
+                client_submission: Some(submission),
+            })
+            .map_err(|_| "session actor closed".to_string())?;
+        Ok((accepted, completion))
     }
 
     pub fn submit_prompt(&self, text: String) -> Result<SubmittedPrompt, String> {

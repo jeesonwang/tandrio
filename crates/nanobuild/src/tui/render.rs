@@ -6377,6 +6377,7 @@ diff --git a/script.sql b/script.sql
     fn user_skill_command_is_copyable_without_body() {
         let mut t = TranscriptModel::default();
         t.replace_items(&[ConversationItem::User(protocol::UserItem {
+            client_message: None,
             content: "B".repeat(200 * 1024),
             images: Vec::new(),
             prompt_index: Some(1),

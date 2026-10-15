@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::client_content::ClientMessageMeta;
 use crate::image::ImageRef;
 use crate::ApiBackend;
 
@@ -120,6 +121,9 @@ pub struct UserItem {
     pub created_at: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub interjection: bool,
+    /// Stable client identity and private content pointer. Not model input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_message: Option<ClientMessageMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -838,6 +842,7 @@ impl ConversationItem {
             skill_invocation: None,
             created_at: None,
             interjection: false,
+            client_message: None,
         })
     }
     pub fn indexed_user(content: impl Into<String>, prompt_index: u64) -> Self {
@@ -848,6 +853,7 @@ impl ConversationItem {
             skill_invocation: None,
             created_at: None,
             interjection: false,
+            client_message: None,
         })
     }
     pub fn interjection_user(content: impl Into<String>) -> Self {
@@ -858,6 +864,7 @@ impl ConversationItem {
             skill_invocation: None,
             created_at: None,
             interjection: true,
+            client_message: None,
         })
     }
     pub fn assistant(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {

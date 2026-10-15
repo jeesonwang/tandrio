@@ -2170,6 +2170,8 @@ thinking_level_map = { low = "low", high = "high" }
         );
         let (prompt_tx, prompt_rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "first".into(),
             text: "before switch".into(),
             image_spans: vec![],

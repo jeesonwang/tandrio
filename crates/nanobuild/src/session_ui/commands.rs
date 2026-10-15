@@ -51,6 +51,8 @@ pub(crate) fn send_prompt_with_images(
     let prompt_id = uuid::Uuid::now_v7().to_string();
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: prompt_id.clone(),
         text,
         image_spans,

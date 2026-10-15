@@ -3044,6 +3044,8 @@ mod tests {
     async fn prompt(handle: &SessionHandle, id: &str, text: &str) -> TurnOutcome {
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: id.into(),
             text: text.into(),
             image_spans: Vec::new(),

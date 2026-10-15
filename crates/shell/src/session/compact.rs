@@ -2165,6 +2165,8 @@ mod tests {
         seed_user_turns(&chat, 5, &"x".repeat(400)).await;
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "go".into(),
             text: "go".into(),
             route: FollowUpRoute::Queue,

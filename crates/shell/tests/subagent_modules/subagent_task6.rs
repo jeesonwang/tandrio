@@ -1330,6 +1330,8 @@ async fn open_root(
 fn begin_prompt(handle: &SessionHandle, name: &str) -> oneshot::Receiver<TurnOutcome> {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: format!("prompt-{name}"),
         text: name.into(),
         image_spans: Vec::new(),

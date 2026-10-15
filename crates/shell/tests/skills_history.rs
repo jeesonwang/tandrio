@@ -251,6 +251,8 @@ async fn prompt_and_wait(
 ) -> TurnOutcome {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: prompt_id.into(),
         text: text.into(),
         route: FollowUpRoute::Queue,
@@ -502,6 +504,7 @@ async fn skill_invocation_outcome_display_round_trip_and_provider_omits_ui() {
         .await
         .unwrap();
     let user = ConversationItem::User(UserItem {
+        client_message: None,
         content: "FULL_CONTENT loaded skill body".into(),
         images: Vec::new(),
         prompt_index: Some(1),
@@ -604,6 +607,7 @@ async fn user_slash_keeps_full_content_and_uses_saved_snapshot() {
         .await
         .unwrap();
     chat.push_item(ConversationItem::User(UserItem {
+        client_message: None,
         content: "FULL_SLASH_BODY from load".into(),
         images: Vec::new(),
         prompt_index: Some(1),

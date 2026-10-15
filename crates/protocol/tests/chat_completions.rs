@@ -342,6 +342,7 @@ const UNTRUSTED_TOOL_IMAGE_PREFACE: &str =
 
 fn user_item(content: &str, images: Vec<ImageRef>) -> ConversationItem {
     ConversationItem::User(UserItem {
+        client_message: None,
         content: content.into(),
         images,
         prompt_index: None,

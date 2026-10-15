@@ -494,6 +494,7 @@ fn reasoning_merges_into_assistant_before_tool_results() {
 fn user_images_encode_as_content_parts() {
     let req = ConversationRequest {
         items: vec![ConversationItem::User(UserItem {
+            client_message: None,
             content: "look".into(),
             images: vec![ImageRef::remote("https://x/i.png").unwrap()],
             prompt_index: None,
@@ -524,6 +525,7 @@ fn user_images_encode_as_content_parts() {
 
 fn user_item(content: &str, images: Vec<ImageRef>) -> ConversationItem {
     ConversationItem::User(UserItem {
+        client_message: None,
         content: content.into(),
         images,
         prompt_index: None,

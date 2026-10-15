@@ -48,6 +48,7 @@ fn legacy_jsonl_without_extension_fields_still_loads() {
 #[test]
 fn extension_fields_roundtrip_through_jsonl() {
     let user = ConversationItem::User(UserItem {
+        client_message: None,
         content: "loaded skill body".into(),
         images: Vec::new(),
         prompt_index: Some(3),
@@ -127,6 +128,7 @@ fn provider_encoders_do_not_leak_extension_fields() {
         scope(ApiBackend::ChatCompletions, "test", "grok-4"),
         vec![
             ConversationItem::User(UserItem {
+                client_message: None,
                 content: "please review".into(),
                 images: Vec::new(),
                 prompt_index: Some(1),

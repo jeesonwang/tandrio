@@ -140,6 +140,7 @@ pub(crate) async fn inject_pending_steers(
         let batch = vec![
             ConversationItem::system_reminder(steer_reminder(ctx.steer_note)),
             ConversationItem::User(UserItem {
+                client_message: None,
                 content,
                 images: super::commands::image_refs_in_span_order(&item.image_spans),
                 prompt_index: None,

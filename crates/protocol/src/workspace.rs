@@ -1,9 +1,10 @@
 use std::path::{Component, Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Who is executing a command, budget check, or file operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExecutionOwner {
     pub session_id: String,
     pub executor_id: Option<String>,

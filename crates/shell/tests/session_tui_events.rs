@@ -80,6 +80,8 @@ async fn spawn_resumed_session(path: std::path::PathBuf) -> SessionHandle {
 async fn prompt(handle: &SessionHandle, id: &str, text: &str) -> TurnOutcome {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: id.into(),
         text: text.into(),
         route: FollowUpRoute::Queue,
@@ -140,6 +142,8 @@ async fn get_items_answers_while_turn_hangs() {
     let _ = handle.subscribe().unwrap();
     let (tx, _rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "hang".into(),
         text: "wait".into(),
         route: FollowUpRoute::Queue,
@@ -436,6 +440,8 @@ async fn operation_rewind_busy_emits_no_operation_events() {
     let mut ev = handle.subscribe().unwrap();
     let (tx, _rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "hang".into(),
         text: "wait".into(),
         route: FollowUpRoute::Queue,

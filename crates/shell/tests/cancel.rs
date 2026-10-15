@@ -202,6 +202,8 @@ async fn cancel_during_http() {
     let _ev = spawned.handle.subscribe().unwrap();
     let (ptx, prx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "http-1".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -236,6 +238,8 @@ async fn cancel_immediately_after_prompt_cannot_miss_sampler_submit() {
         let _ev = h.subscribe().unwrap();
         let (ptx, prx) = oneshot::channel();
         h.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: format!("race-{i}"),
             text: "hi".into(),
             route: FollowUpRoute::Queue,
@@ -267,6 +271,8 @@ async fn cancel_during_retry_backoff_completes_promptly() {
     let _ev = h.subscribe().unwrap();
     let (ptx, prx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "retry-1".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -306,6 +312,8 @@ async fn cancel_during_permission() {
     let _ev = spawned.handle.subscribe().unwrap();
     let (ptx, prx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "perm-1".into(),
         text: "write".into(),
         route: FollowUpRoute::Queue,
@@ -352,6 +360,8 @@ async fn cancel_during_bash() {
     let mut ev = spawned.handle.subscribe().unwrap();
     let (ptx, prx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "bash-1".into(),
         text: "sleep".into(),
         route: FollowUpRoute::Queue,
@@ -402,6 +412,8 @@ async fn remaining_calls_get_cancelled_results() {
     let _ev = spawned.handle.subscribe().unwrap();
     let (ptx, prx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "remain-1".into(),
         text: "write two".into(),
         route: FollowUpRoute::Queue,
@@ -449,6 +461,8 @@ async fn cancel_persist_failure_is_error_not_cancelled() {
     let mut ev = spawned.handle.subscribe().unwrap();
     let (ptx, prx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "persist-fail-1".into(),
         text: "write".into(),
         route: FollowUpRoute::Queue,
@@ -519,6 +533,8 @@ async fn idle_shutdown_kills_and_reaps_background_tasks() {
     let pid_path = spawned.cwd.join("bg.pid");
     let (ptx, prx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "idle-bg".into(),
         text: "bg".into(),
         route: FollowUpRoute::Queue,
@@ -585,6 +601,8 @@ async fn cancel_drops_queued_prompt() {
 
     let (a_tx, a_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first".into(),
         route: FollowUpRoute::Queue,
@@ -597,6 +615,8 @@ async fn cancel_drops_queued_prompt() {
 
     let (b_tx, b_rx) = oneshot::channel();
     spawned.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second".into(),
         route: FollowUpRoute::Queue,

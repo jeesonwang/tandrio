@@ -1,12 +1,14 @@
 mod actor;
 mod catalog;
 mod changes;
+mod client_content;
 mod commands;
 mod compact;
 mod handle;
 mod images;
 mod lease;
 mod persist;
+mod projection;
 pub mod rewind;
 mod rewind_txn;
 mod session_id;
@@ -20,6 +22,10 @@ pub use catalog::{
 pub use changes::{
     changes_lock_path, changes_path_for, read_changes_bytes, with_changes_lock,
     write_changes_bytes_atomic,
+};
+pub use client_content::{
+    fault as client_insert_fault, ClientContentStore, PreparedContent, PromptAccepted,
+    PromptInsertError, StagedContent,
 };
 pub use compact::{
     assemble_compacted_history, assemble_compacted_history_with, drop_extra_compaction_reminders,
@@ -39,6 +45,7 @@ pub use persist::{
     append_route_item, ensure_private_session_dir, remove_session_artifacts, rewind_history_path,
     session_artifact_paths, validate_jsonl_items,
 };
+pub use projection::{projection_path, ProjectionJournal};
 pub use protocol::UsageCompleteness;
 pub use session_id::{
     create_session, create_session_file, cwd_hash, format_time_ago, latest_session_path,

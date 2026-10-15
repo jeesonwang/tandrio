@@ -3406,6 +3406,8 @@ async fn clear_creation_failure_keeps_old_session_alive() {
 
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "after-clear-fail".into(),
         text: "hello".into(),
         route: FollowUpRoute::Queue,
@@ -3481,6 +3483,8 @@ async fn clear_failure_keeps_subagent_spawn_alive() {
     .expect("session");
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "open-checkpoint".into(),
         text: "hold the checkpoint".into(),
         image_spans: Vec::new(),

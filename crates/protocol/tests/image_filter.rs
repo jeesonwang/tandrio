@@ -5,6 +5,7 @@ const TOOL_OMITTED: &str = "(tool image omitted: model does not support images)"
 
 fn user_with_images(content: &str, paths: &[&str]) -> ConversationItem {
     ConversationItem::User(UserItem {
+        client_message: None,
         content: content.into(),
         images: paths.iter().copied().map(ImageRef::path).collect(),
         prompt_index: Some(7),

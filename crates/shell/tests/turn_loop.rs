@@ -293,6 +293,8 @@ async fn spawn_session(scripts: Vec<ScriptedResponse>) -> (SessionHandle, Script
 async fn prompt_and_wait(h: &SessionHandle, prompt_id: &str, text: &str) -> TurnOutcome {
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: prompt_id.into(),
         text: text.into(),
         route: FollowUpRoute::Queue,
@@ -1968,6 +1970,8 @@ async fn manual_compact_serializes_prompt_behind_history_rewrite() {
 
     let (prompt_tx, mut prompt_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "after-compact".into(),
         text: "go".into(),
         route: FollowUpRoute::Queue,
@@ -2451,6 +2455,8 @@ async fn delete_during_compact_cancels_queued_prompt() {
 
     let (prompt_tx, prompt_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "queued-during-compact".into(),
         text: "go".into(),
         route: FollowUpRoute::Queue,
@@ -2516,6 +2522,8 @@ async fn cancel_during_overflow_compact_keeps_history() {
     seed_user_turns(&chat, 5).await;
     let (prompt_tx, prompt_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "p1".into(),
         text: "go".into(),
         route: FollowUpRoute::Queue,
@@ -2602,6 +2610,8 @@ async fn second_prompt_queues_and_runs_after_first() {
 
     let (a_tx, a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first".into(),
         route: FollowUpRoute::Queue,
@@ -2614,6 +2624,8 @@ async fn second_prompt_queues_and_runs_after_first() {
 
     let (b_tx, mut b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second".into(),
         route: FollowUpRoute::Queue,
@@ -2725,6 +2737,8 @@ async fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
 
     let (a_tx, a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first".into(),
         route: FollowUpRoute::Queue,
@@ -2737,6 +2751,8 @@ async fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
 
     let (b_tx, b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second".into(),
         route: FollowUpRoute::Queue,
@@ -2745,6 +2761,8 @@ async fn publish_queue_state_after_enqueue_includes_text_and_fifo_order() {
     });
     let (c_tx, c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "third".into(),
         route: FollowUpRoute::Queue,
@@ -2800,6 +2818,8 @@ async fn send_now_cancels_running_and_starts_selected_keeping_rest() {
 
     let (c_tx, c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -2812,6 +2832,8 @@ async fn send_now_cancels_running_and_starts_selected_keeping_rest() {
 
     let (a_tx, mut a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -2820,6 +2842,8 @@ async fn send_now_cancels_running_and_starts_selected_keeping_rest() {
     });
     let (b_tx, mut b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
@@ -2872,6 +2896,8 @@ async fn cancel_drop_queue_true_cancels_running_and_queued() {
 
     let (c_tx, c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -2884,6 +2910,8 @@ async fn cancel_drop_queue_true_cancels_running_and_queued() {
 
     let (a_tx, a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -2892,6 +2920,8 @@ async fn cancel_drop_queue_true_cancels_running_and_queued() {
     });
     let (b_tx, b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
@@ -3360,6 +3390,8 @@ async fn queue_take_returns_text_and_decrements_count() {
 
     let (c_tx, mut c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -3372,6 +3404,8 @@ async fn queue_take_returns_text_and_decrements_count() {
 
     let (a_tx, a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -3380,6 +3414,8 @@ async fn queue_take_returns_text_and_decrements_count() {
     });
     let (b_tx, mut b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
@@ -3447,6 +3483,8 @@ async fn queue_edit_hold_blocks_drip_feed_until_abort() {
 
     let (c_tx, _c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -3458,6 +3496,8 @@ async fn queue_edit_hold_blocks_drip_feed_until_abort() {
         .expect("C should start");
     let (a_tx, _a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -3466,6 +3506,8 @@ async fn queue_edit_hold_blocks_drip_feed_until_abort() {
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
@@ -3617,6 +3659,8 @@ async fn queue_edit_saves_in_place_then_starts_head_when_idle() {
     let mut ev = h.subscribe().unwrap();
     let (c_tx, _c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -3628,6 +3672,8 @@ async fn queue_edit_saves_in_place_then_starts_head_when_idle() {
         .expect("C should start");
     let (a_tx, _a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -3636,6 +3682,8 @@ async fn queue_edit_saves_in_place_then_starts_head_when_idle() {
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
@@ -3692,6 +3740,8 @@ async fn queue_edit_while_running_then_turn_end_starts_edited_head() {
     let mut ev = h.subscribe().unwrap();
     let (c_tx, _c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -3703,6 +3753,8 @@ async fn queue_edit_while_running_then_turn_end_starts_edited_head() {
         .expect("C should start");
     let (a_tx, _a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -3711,6 +3763,8 @@ async fn queue_edit_while_running_then_turn_end_starts_edited_head() {
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
@@ -3762,6 +3816,8 @@ async fn queue_edit_non_head_starts_original_head() {
     let mut ev = h.subscribe().unwrap();
     let (c_tx, _c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -3773,6 +3829,8 @@ async fn queue_edit_non_head_starts_original_head() {
         .expect("C should start");
     let (a_tx, _a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -3781,6 +3839,8 @@ async fn queue_edit_non_head_starts_original_head() {
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
@@ -3825,6 +3885,8 @@ async fn queue_edit_skill_keeps_name() {
     let mut ev = h.subscribe().unwrap();
     let (c_tx, _c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -3885,6 +3947,8 @@ async fn queue_edit_empty_text_keeps_hold() {
     let mut ev = h.subscribe().unwrap();
     let (c_tx, _c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -3896,6 +3960,8 @@ async fn queue_edit_empty_text_keeps_hold() {
         .expect("C should start");
     let (a_tx, _a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -3940,6 +4006,8 @@ async fn queue_edit_hold_defers_steer_lease_until_saved() {
     let mut ev = h.subscribe().unwrap();
     let (c_tx, _c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -3952,6 +4020,8 @@ async fn queue_edit_hold_defers_steer_lease_until_saved() {
     let c_key = wait_running_key(&mut ev, "C").await;
     let (a_tx, a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -4024,6 +4094,8 @@ async fn queue_edit_with_stale_steer_target_drains_when_idle() {
     let mut ev = h.subscribe().unwrap();
     let (c_tx, _c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -4036,6 +4108,8 @@ async fn queue_edit_with_stale_steer_target_drains_when_idle() {
     let stale_target = wait_running_key(&mut ev, "C").await;
     let (a_tx, _a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "old".into(),
         route: FollowUpRoute::Queue,
@@ -4090,6 +4164,8 @@ async fn queue_remove_held_id_clears_hold_and_starts_head() {
     let mut ev = h.subscribe().unwrap();
     let (c_tx, _c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -4101,6 +4177,8 @@ async fn queue_remove_held_id_clears_hold_and_starts_head() {
         .expect("C should start");
     let (a_tx, _a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -4109,6 +4187,8 @@ async fn queue_remove_held_id_clears_hold_and_starts_head() {
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
@@ -4156,6 +4236,8 @@ async fn queue_take_non_held_row_does_not_start_head() {
     let mut ev = h.subscribe().unwrap();
     let (c_tx, _c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -4167,6 +4249,8 @@ async fn queue_take_non_held_row_does_not_start_head() {
         .expect("C should start");
     let (a_tx, _a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -4175,6 +4259,8 @@ async fn queue_take_non_held_row_does_not_start_head() {
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
@@ -4252,6 +4338,8 @@ async fn queue_edit_send_now_non_head_does_not_start_head_first() {
     let mut ev = h.subscribe().unwrap();
     let (c_tx, _c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -4263,6 +4351,8 @@ async fn queue_edit_send_now_non_head_does_not_start_head_first() {
         .expect("C should start");
     let (a_tx, _a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -4271,6 +4361,8 @@ async fn queue_edit_send_now_non_head_does_not_start_head_first() {
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
@@ -4329,6 +4421,8 @@ async fn queue_send_now_other_row_while_held_starts_that_row() {
     let mut ev = h.subscribe().unwrap();
     let (c_tx, _c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -4340,6 +4434,8 @@ async fn queue_send_now_other_row_while_held_starts_that_row() {
         .expect("C should start");
     let (a_tx, _a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "first-queued".into(),
         route: FollowUpRoute::Queue,
@@ -4348,6 +4444,8 @@ async fn queue_send_now_other_row_while_held_starts_that_row() {
     });
     let (b_tx, _b_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "B".into(),
         text: "second-queued".into(),
         route: FollowUpRoute::Queue,
@@ -4383,6 +4481,8 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
 
     let (c_tx, c_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "C".into(),
         text: "running".into(),
         route: FollowUpRoute::Queue,
@@ -4404,6 +4504,8 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
     });
     let (a_tx, a_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A".into(),
         text: "plain".into(),
         route: FollowUpRoute::Queue,
@@ -4495,6 +4597,8 @@ async fn skill_queued_items_keep_skill_except_take_returns_original_input() {
     });
     let (a2_tx, mut a2_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "A2".into(),
         text: "after-skill".into(),
         route: FollowUpRoute::Queue,
@@ -4725,6 +4829,8 @@ async fn set_model_returns_busy_while_turn_is_running() {
     .await;
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "p-busy".into(),
         text: "hi".into(),
         route: FollowUpRoute::Queue,
@@ -4797,6 +4903,8 @@ fn send_prompt(
 ) -> oneshot::Receiver<TurnOutcome> {
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: prompt_id.into(),
         text: text.into(),
         route,
@@ -7715,6 +7823,8 @@ async fn quiet_drop_omits_steered_row_and_prompt_sent_after_cancel() {
 
     let (late_tx, late_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "L".into(),
         text: "late".into(),
         route: FollowUpRoute::Queue,
@@ -7818,6 +7928,8 @@ async fn quiet_drop_submit_while_worker_still_running_restores_text() {
     });
     let (late_tx, late_rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "L".into(),
         text: "late-text".into(),
         route: FollowUpRoute::Queue,

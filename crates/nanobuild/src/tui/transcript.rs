@@ -5761,6 +5761,7 @@ mod tests {
 
     fn user_skill_item(content: String, invocation: SkillInvocationDisplay) -> ConversationItem {
         ConversationItem::User(protocol::UserItem {
+            client_message: None,
             content,
             images: Vec::new(),
             prompt_index: Some(1),
@@ -6276,6 +6277,7 @@ mod tests {
         let mut with_clock = TranscriptModel::default();
         with_clock.replace_items(&[
             ConversationItem::User(protocol::UserItem {
+                client_message: None,
                 content: "hello".into(),
                 images: Vec::new(),
                 prompt_index: None,

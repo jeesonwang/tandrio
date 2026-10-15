@@ -50,6 +50,8 @@ fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
 async fn prompt_and_wait(h: &SessionHandle, prompt_id: &str, text: &str) -> TurnOutcome {
     let (tx, rx) = oneshot::channel();
     h.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: prompt_id.into(),
         text: text.into(),
         route: FollowUpRoute::Queue,

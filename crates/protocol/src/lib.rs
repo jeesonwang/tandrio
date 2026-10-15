@@ -1,11 +1,15 @@
+pub mod client_content;
 pub mod conversation;
+pub mod display;
 pub mod error;
 pub mod image;
 pub mod thinking;
 pub mod types;
 pub mod workspace;
 
+pub use client_content::*;
 pub use conversation::*;
+pub use display::*;
 pub use error::*;
 pub use image::*;
 pub use thinking::*;

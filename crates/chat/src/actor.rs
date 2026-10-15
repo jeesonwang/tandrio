@@ -2,13 +2,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use protocol::{
-    ConversationItem, RouteItem, SubagentNoticeDraft, SubagentNoticeItem, SubagentNoticeReceipt,
-    TokenUsage,
+    ClientMessageMeta, ConversationItem, RouteItem, SubagentNoticeDraft, SubagentNoticeItem,
+    SubagentNoticeReceipt, TokenUsage, UserItem,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
+use crate::client_content::{
+    self, fault as client_fault, PreparedContent, PromptAccepted, PromptInsertError,
+};
 use crate::commands::{ChatCommand, ChatRequest, RewindPrepareInfo};
 use crate::compact::merge_rewind_history;
 use crate::lease::SessionWriteLease;
@@ -265,6 +268,36 @@ pub(crate) async fn run(
                     )
                     .await,
                 );
+            }
+            ChatCommand::AppendClientUser {
+                item,
+                prepared,
+                meta,
+                reply,
+            } => {
+                let _ = reply.send(
+                    append_client_user(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &rewind_pause,
+                        &mut next_prompt_index,
+                        history_epoch,
+                        &notices,
+                        &mut meta_dirty,
+                        item,
+                        prepared,
+                        meta,
+                    )
+                    .await,
+                );
+            }
+            ChatCommand::SealUncertainReceipt { reply } => {
+                if failed.is_none() {
+                    failed = Some("uncertain prompt receipt".into());
+                }
+                let _ = reply.send(Ok(()));
             }
             ChatCommand::AppendRoute { item, reply } => {
                 let _ = reply.send(
@@ -822,6 +855,113 @@ async fn short_append(writer: &mut tokio::fs::File, item: &ConversationItem) -> 
     writer.write_all(&bytes[..n]).await?;
     writer.flush().await?;
     Err(std::io::Error::other("injected short write").into())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_client_user(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    rewind_pause: &Option<RewindPause>,
+    next_prompt_index: &mut u64,
+    history_epoch: u64,
+    notices: &NoticeBook,
+    meta_dirty: &mut bool,
+    mut item: UserItem,
+    prepared: PreparedContent,
+    mut meta: ClientMessageMeta,
+) -> Result<PromptAccepted, PromptInsertError> {
+    if rewind_pause.is_some() {
+        return Err(client_content::reject_uncommitted(prepared));
+    }
+    if failed.is_some() {
+        let _ = prepared.reclaim();
+        return Err(PromptInsertError::CommitUnknown);
+    }
+    let Some(session_path) = persistence.session_path().map(std::path::PathBuf::from) else {
+        return Err(client_content::reject_uncommitted(prepared));
+    };
+    let store = match client_content::ClientContentStore::open(&session_path) {
+        Ok(store) => store,
+        Err(_) => {
+            *failed = Some("client content store unavailable".into());
+            let _ = prepared.disarm();
+            return Err(PromptInsertError::CommitUnknown);
+        }
+    };
+    if let Err(error) = store.load(prepared.content_ref()).await {
+        let message = error.to_string();
+        if message.contains("damaged") || message.contains("hash") {
+            return Err(client_content::reject_uncommitted(prepared));
+        }
+        *failed = Some(message);
+        let _ = prepared.disarm();
+        return Err(PromptInsertError::CommitUnknown);
+    }
+    if meta.message_id.trim().is_empty() || meta.content_ref != *prepared.content_ref() {
+        return Err(client_content::reject_uncommitted(prepared));
+    }
+    if client_fault::take(&session_path, client_fault::InsertPoint::Append) {
+        return Err(client_content::reject_uncommitted(prepared));
+    }
+    if item.prompt_index.is_none() {
+        match reserve_prompt_index(
+            persistence,
+            items,
+            ledger,
+            next_prompt_index,
+            failed,
+            meta_dirty,
+            rewind_pause,
+            history_epoch,
+            notices,
+        ) {
+            Ok(index) => item.prompt_index = Some(index),
+            Err(_) => return Err(client_content::reject_uncommitted(prepared)),
+        }
+    }
+    meta.history_epoch = history_epoch;
+    let message_id = meta.message_id.clone();
+    item.client_message = Some(meta);
+    let mut stored = ConversationItem::User(item);
+    stamp_created_at(&mut stored);
+    if let Err(error) = persistence.append(&stored).await {
+        if matches!(error, ChatError::OversizedJsonlItem { .. }) {
+            return Err(client_content::reject_uncommitted(prepared));
+        }
+        *failed = Some(error.to_string());
+        let _ = prepared.disarm();
+        return Err(PromptInsertError::CommitUnknown);
+    }
+    if client_fault::take(&session_path, client_fault::InsertPoint::Flush) {
+        *failed = Some("injected client content flush failure".into());
+        let _ = prepared.disarm();
+        return Err(PromptInsertError::CommitUnknown);
+    }
+    if let Err(error) = persistence.flush_sync().await {
+        *failed = Some(error.to_string());
+        let _ = prepared.disarm();
+        return Err(PromptInsertError::CommitUnknown);
+    }
+    if !is_provider_output_item(&stored) {
+        ledger.estimated_since_model = ledger
+            .estimated_since_model
+            .saturating_add(estimate_items_tokens(std::slice::from_ref(&stored)));
+    }
+    items.push(stored);
+    if client_fault::take(&session_path, client_fault::InsertPoint::Receipt) {
+        *failed = Some("injected client content receipt failure".into());
+        let _ = prepared.disarm();
+        return Err(PromptInsertError::CommitUnknown);
+    }
+    client_fault::pause_after_prefix(&session_path).await;
+    let _ = prepared.disarm();
+    Ok(PromptAccepted {
+        message_id: message_id.clone(),
+        prompt_id: message_id,
+        history_epoch,
+    })
 }
 
 async fn push(

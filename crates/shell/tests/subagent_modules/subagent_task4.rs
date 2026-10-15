@@ -836,6 +836,8 @@ async fn subagent_wait_consumes_existing_notice() {
     tokio::task::yield_now().await;
     let (tx, rx) = oneshot::channel();
     fixture.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "parent-interrupt".into(),
         text: "still injectable".into(),
         image_spans: Vec::new(),
@@ -1406,6 +1408,8 @@ async fn subagent_notice_survives_compact() {
     assert_eq!(replay.notice_seq, early.notice_seq);
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
         prompt_id: "after-compact".into(),
         text: "continue".into(),
         image_spans: Vec::new(),
@@ -1470,6 +1474,8 @@ async fn subagent_notice_enters_summary_when_working_tail_exceeds_budget() {
         )));
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Prompt {
+            accepted_to: None,
+            client_submission: None,
             prompt_id: "after-long-tail-compact".into(),
             text: "continue".into(),
             image_spans: Vec::new(),
