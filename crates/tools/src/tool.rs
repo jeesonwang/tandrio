@@ -341,11 +341,9 @@ impl ToolContext {
                 "path is quarantined after an unconfirmed write",
             ));
         }
-        let result = select_backend(
-            &self.cancel,
-            backend.write_text(&identity, text, precondition, &op),
-        )
-        .await;
+        // Keep write_text's result after it has started. A ready caller token
+        // must not drop the future or invent a cancelled error with no operation id.
+        let result = backend.write_text(&identity, text, precondition, &op).await;
         match result {
             Ok(receipt) => {
                 workspace_mutations().clear_receipt(&authority, &quarantine_path, &receipt);
@@ -361,13 +359,23 @@ impl ToolContext {
                 );
                 Err(error)
             }
-            Err(error) if error.kind() == BackendErrorKind::Cancelled => {
+            Err(error) if error.proved_unstarted() => {
                 let operation_id = error.operation_id.clone().unwrap_or_default();
                 workspace_mutations().clear_proved_stop(
                     &authority,
                     &quarantine_path,
                     &operation_id,
                     &self.cancel,
+                );
+                Err(error)
+            }
+            Err(error) if error.kind() == BackendErrorKind::Cancelled => {
+                let operation_id = error.operation_id.clone().unwrap_or_default();
+                workspace_mutations().note_unconfirmed(
+                    &authority,
+                    &quarantine_path,
+                    &operation_id,
+                    &self.execution_owner,
                 );
                 Err(error)
             }
@@ -580,7 +588,7 @@ impl FileBackend for LocalToolFiles {
         op: &BackendOperationContext,
     ) -> Result<WriteReceipt, BackendError> {
         if op.cancel.is_cancelled() {
-            return Err(BackendError::cancelled());
+            return Err(BackendError::cancelled_before_start());
         }
         if let Some(guard) = &self.write_guard {
             if let Err(reason) = guard.check(&path.logical_path) {

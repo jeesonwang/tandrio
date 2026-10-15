@@ -149,44 +149,90 @@ pub async fn discover_authorized(
 }
 
 /// Read AGENTS.md through the discovery authority. Does not stat the local disk.
+///
+/// Eligible files are inside workspace roots or an already authorized user dir.
+/// Local parent directories are not joined onto remote paths. A resolved path
+/// outside those roots is not copied into the prompt.
 pub async fn read_agents_markdown(
     files: Arc<dyn FileBackend>,
     workspace: &WorkspaceIdentity,
     roots: &DiscoveryRoots,
     cancel: CancellationToken,
 ) -> (String, Vec<PathBuf>, Vec<PathBuf>) {
-    let source = BackendDiscoverySource::new(files, cancel, startup_owner());
-    let mut dirs = Vec::new();
-    if let Some(root) = workspace.roots().first() {
-        let mut cursor = root.clone();
-        loop {
-            dirs.push(cursor.clone());
-            match cursor.parent() {
-                Some(parent) if parent != cursor => cursor = parent.to_path_buf(),
-                _ => break,
-            }
-            if dirs.len() >= 8 {
-                break;
-            }
-        }
-        dirs.reverse();
-    }
-    if let Some(user) = &roots.user_dir {
-        dirs.insert(0, user.clone());
-    }
+    let allowed = allowed_agent_dirs(workspace, roots);
+    let op = BackendOperationContext {
+        owner: startup_owner(),
+        cancel: cancel.clone(),
+        phase: ReadGuardPhase::Preview,
+    };
     let mut chunks = Vec::new();
     let mut paths = Vec::new();
-    for dir in &dirs {
-        let path = dir.join(AGENTS_MD_FILENAME);
-        match source.read(path.clone()).await {
-            Ok(bytes) => {
-                if let Ok(text) = String::from_utf8(bytes) {
-                    chunks.push(format!("{}\n{text}", path.display()));
-                    paths.push(path);
-                }
+    for dir in &allowed {
+        let requested = dir.join(AGENTS_MD_FILENAME);
+        if !agent_file_allowed(&requested, &allowed) {
+            continue;
+        }
+        let found =
+            read_allowed_agent_file(Arc::clone(&files), &cancel, &op, requested, allowed.clone())
+                .await;
+        if let Some((path, text)) = found {
+            if !agent_file_allowed(&path, &allowed) {
+                continue;
             }
-            Err(_) => {}
+            chunks.push(format!("{}\n{text}", path.display()));
+            paths.push(path);
         }
     }
-    (chunks.join("\n\n"), paths, dirs)
+    (chunks.join("\n\n"), paths, allowed)
+}
+
+fn allowed_agent_dirs(workspace: &WorkspaceIdentity, roots: &DiscoveryRoots) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(user) = &roots.user_dir {
+        push_unique_dir(&mut dirs, user);
+    }
+    for root in workspace.roots() {
+        push_unique_dir(&mut dirs, root);
+    }
+    dirs
+}
+
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, path: &std::path::Path) {
+    let path = protocol::workspace::normalize_lexically(path);
+    if dirs.iter().any(|existing| existing == &path) {
+        return;
+    }
+    dirs.push(path);
+}
+
+fn agent_file_allowed(path: &std::path::Path, dirs: &[PathBuf]) -> bool {
+    let path = protocol::workspace::normalize_lexically(path);
+    if path.file_name().and_then(|name| name.to_str()) != Some(AGENTS_MD_FILENAME) {
+        return false;
+    }
+    dirs.iter().any(|dir| path.starts_with(dir))
+}
+
+async fn read_allowed_agent_file(
+    files: Arc<dyn FileBackend>,
+    cancel: &CancellationToken,
+    op: &BackendOperationContext,
+    requested: PathBuf,
+    allowed: Vec<PathBuf>,
+) -> Option<(PathBuf, String)> {
+    let read = async move {
+        let identity = files.resolve(&requested, FileIntent::Read, op).await.ok()?;
+        if !agent_file_allowed(&identity.logical_path, &allowed) {
+            return None;
+        }
+        match files.read_text(&identity, op).await.ok()? {
+            TextSnapshot::Present { text, .. } => Some((identity.logical_path, text)),
+            TextSnapshot::Missing => None,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = read => result,
+    }
 }

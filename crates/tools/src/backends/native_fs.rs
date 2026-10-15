@@ -63,6 +63,15 @@ impl NativeFileBackend {
         }
     }
 
+    /// Cancel before the write is issued. This is not an in-flight commit.
+    fn ensure_write_not_started(op: &BackendOperationContext) -> BackendResult<()> {
+        if op.cancel.is_cancelled() {
+            Err(BackendError::cancelled_before_start())
+        } else {
+            Ok(())
+        }
+    }
+
     fn ensure_identity(&self, path: &PathIdentity) -> BackendResult<()> {
         if path.authority != NATIVE_AUTHORITY || path.namespace != self.workspace.namespace() {
             return Err(BackendError::denied(
@@ -221,7 +230,7 @@ impl FileBackend for NativeFileBackend {
         precondition: WritePrecondition,
         op: &BackendOperationContext,
     ) -> BackendResult<WriteReceipt> {
-        Self::ensure_active(op)?;
+        Self::ensure_write_not_started(op)?;
         self.ensure_identity(path)?;
         self.authorize(&path.logical_path, FileIntent::Write, op)?;
         if matches!(precondition, WritePrecondition::AtomicRevision(_)) {
@@ -232,7 +241,7 @@ impl FileBackend for NativeFileBackend {
         let operation_id = uuid::Uuid::now_v7().to_string();
         let lock_key = self.verified_identity(&path.logical_path)?;
         let _guard = self.lock.wait_for_path(&lock_key).await;
-        Self::ensure_active(op)?;
+        Self::ensure_write_not_started(op)?;
         if let WritePrecondition::CheckRevision(expected) = &precondition {
             match self.read_snapshot(&path.logical_path)? {
                 TextSnapshot::Present { revision, .. } if revision.token == expected.token => {}

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -39,6 +39,41 @@ struct MemFile {
     outside: Mutex<Vec<PathBuf>>,
     list_gate: Mutex<Option<Arc<ListGate>>>,
     read_error: Mutex<Option<String>>,
+    resolve_alias: Mutex<BTreeMap<PathBuf, PathBuf>>,
+    write_gate: Mutex<Option<Arc<WriteGate>>>,
+    writes: AtomicUsize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StartedWrite {
+    Receipt,
+    Cancelled,
+    ProvedUnstarted,
+}
+
+struct WriteGate {
+    tx: watch::Sender<bool>,
+    entered: AtomicBool,
+    outcome: StartedWrite,
+}
+
+impl WriteGate {
+    fn new(outcome: StartedWrite) -> Arc<Self> {
+        let (tx, _rx) = watch::channel(false);
+        Arc::new(Self {
+            tx,
+            entered: AtomicBool::new(false),
+            outcome,
+        })
+    }
+
+    fn release(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    fn entered(&self) -> bool {
+        self.entered.load(Ordering::SeqCst)
+    }
 }
 
 struct ListGate {
@@ -77,7 +112,28 @@ impl MemFile {
             outside: Mutex::new(Vec::new()),
             list_gate: Mutex::new(None),
             read_error: Mutex::new(None),
+            resolve_alias: Mutex::new(BTreeMap::new()),
+            write_gate: Mutex::new(None),
+            writes: AtomicUsize::new(0),
         })
+    }
+
+    fn alias_resolve(self: &Arc<Self>, from: PathBuf, to: PathBuf) -> Arc<Self> {
+        self.resolve_alias
+            .lock()
+            .expect("alias")
+            .insert(normalize(&from), normalize(&to));
+        Arc::clone(self)
+    }
+
+    fn arm_write_gate(&self, outcome: StartedWrite) -> Arc<WriteGate> {
+        let gate = WriteGate::new(outcome);
+        *self.write_gate.lock().expect("write gate") = Some(Arc::clone(&gate));
+        gate
+    }
+
+    fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
     }
 
     fn arm_list_gate(&self) -> Arc<ListGate> {
@@ -171,7 +227,14 @@ impl FileBackend for MemFile {
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled());
         }
-        let logical = normalize(path);
+        let requested = normalize(path);
+        let logical = self
+            .resolve_alias
+            .lock()
+            .expect("alias")
+            .get(&requested)
+            .cloned()
+            .unwrap_or(requested);
         Ok(PathIdentity {
             authority: self.authority.clone(),
             namespace: self.authority.clone(),
@@ -297,6 +360,28 @@ impl FileBackend for MemFile {
         precondition: WritePrecondition,
         op: &BackendOperationContext,
     ) -> Result<WriteReceipt, BackendError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let gate = self.write_gate.lock().expect("write gate").clone();
+        if let Some(gate) = gate {
+            *self.write_gate.lock().expect("write gate") = None;
+            gate.entered.store(true, Ordering::SeqCst);
+            let mut rx = gate.tx.subscribe();
+            loop {
+                if *rx.borrow_and_update() {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            match gate.outcome {
+                StartedWrite::Receipt => {}
+                StartedWrite::Cancelled => return Err(BackendError::cancelled()),
+                StartedWrite::ProvedUnstarted => {
+                    return Err(BackendError::cancelled_before_start());
+                }
+            }
+        }
         self.preconditions
             .lock()
             .expect("preconditions")
@@ -1189,4 +1274,225 @@ async fn write_file_read_error_is_not_a_create() {
         }
         other => panic!("expected an edit display, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn agents_outside_workspace_do_not_enter_the_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let parent = root.join("parent");
+    let project = parent.join("project");
+    let extra = project.join("extra");
+    let user_dir = root.join("user-dir");
+    let home_dir = root.join("home-dir");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&extra).unwrap();
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let parent_agents = parent.join("AGENTS.md");
+    let project_agents = project.join("AGENTS.md");
+    let extra_agents = extra.join("AGENTS.md");
+    let user_agents = user_dir.join("AGENTS.md");
+    let home_agents = home_dir.join("AGENTS.md");
+    let outside_agents = outside.join("AGENTS.md");
+    let discovery = MemFile::new("boundary-discovery")
+        .insert(parent_agents.clone(), "PARENT-OUTSIDE-MARKER\n")
+        .insert(extra_agents.clone(), "EXTRA-INSIDE-MARKER\n")
+        .insert(user_agents.clone(), "USER-AGENTS-MARKER\n")
+        .insert(home_agents.clone(), "HOME-NOT-AUTHORIZED-MARKER\n")
+        .insert(outside_agents.clone(), "SMUGGLED-OUTSIDE-MARKER\n");
+    discovery.alias_resolve(project_agents.clone(), outside_agents.clone());
+
+    let workspace =
+        WorkspaceIdentity::new("editor-ns".into(), project.clone(), vec![extra.clone()]).unwrap();
+    let backends = ToolBackends {
+        files: MemFile::new("editor"),
+        commands: Arc::new(NativeCommandBackend::new()),
+        discovery_files: discovery.clone(),
+    };
+    let handle = AgentHost::new_session_in_workspace(
+        workspace.clone(),
+        agent::AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(tools::AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring()
+            .with_backends(workspace, backends)
+            .with_skill_roots(Some(user_dir), Some(home_dir), None),
+    )
+    .await
+    .expect("session");
+    let prompt = handle
+        .items()
+        .await
+        .unwrap()
+        .iter()
+        .map(|item| format!("{item:?}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !prompt.contains("PARENT-OUTSIDE-MARKER") && !prompt.contains("SMUGGLED-OUTSIDE-MARKER"),
+        "outside discovery text entered the system prompt:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("USER-AGENTS-MARKER"),
+        "authorized user dir was dropped:\n{prompt}"
+    );
+    assert!(
+        prompt.contains("EXTRA-INSIDE-MARKER"),
+        "workspace root AGENTS.md was dropped:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("HOME-NOT-AUTHORIZED-MARKER"),
+        "unauthorized home instructions entered the prompt:\n{prompt}"
+    );
+    assert!(!discovery.saw_read(&parent_agents));
+    assert!(!discovery.saw_read(&outside_agents));
+    assert!(discovery.saw_read(&user_agents));
+    assert!(discovery.saw_read(&extra_agents));
+    assert!(!discovery.saw_read(&home_agents));
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn inflight_write_keeps_receipt_when_cancel_is_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let file = cwd.join("note.txt");
+    let editor = MemFile::new("receipt-editor").insert(file.clone(), "before");
+    let gate = editor.arm_write_gate(StartedWrite::Receipt);
+    let cancel = CancellationToken::new();
+    let ctx = ToolContext::new(cwd.clone(), cancel.clone()).with_files(editor.clone());
+    let write = tokio::spawn(async move {
+        tools::implementations::write_file::WriteFileTool
+            .run(
+                &ctx,
+                tools::implementations::write_file::WriteFileArgs {
+                    path: file.display().to_string(),
+                    content: "after-body".into(),
+                },
+            )
+            .await
+    });
+    wait_flag(|| gate.entered()).await;
+    cancel.cancel();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    gate.release();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), write)
+        .await
+        .expect("in-flight write_text must finish with its own result")
+        .expect("write task");
+    assert!(
+        result.ok,
+        "in-flight write_text result was dropped: {}",
+        result.prompt_text
+    );
+    assert_eq!(
+        editor.text(&cwd.join("note.txt")).as_deref(),
+        Some("after-body")
+    );
+    assert!(!workspace_mutations()
+        .is_quarantined(&editor.authority(), &normalize(&cwd.join("note.txt"))));
+}
+
+#[tokio::test]
+async fn inflight_cancel_without_receipt_stays_quarantined() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir_all(cwd.join("nested")).unwrap();
+    let file = cwd.join("note.txt");
+    let editor = MemFile::new("noreceipt-editor").insert(file.clone(), "before");
+    let gate = editor.arm_write_gate(StartedWrite::Cancelled);
+    let cancel = CancellationToken::new();
+    let ctx = ToolContext::new(cwd.clone(), cancel.clone()).with_files(editor.clone());
+    let write_path = file.display().to_string();
+    let write = tokio::spawn(async move {
+        tools::implementations::write_file::WriteFileTool
+            .run(
+                &ctx,
+                tools::implementations::write_file::WriteFileArgs {
+                    path: write_path,
+                    content: "after".into(),
+                },
+            )
+            .await
+    });
+    wait_flag(|| gate.entered()).await;
+    cancel.cancel();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    gate.release();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), write)
+        .await
+        .expect("in-flight write must not be dropped")
+        .expect("write task");
+    assert!(!result.ok, "{}", result.prompt_text);
+    assert_eq!(editor.text(&file).as_deref(), Some("before"));
+    let authority = editor.authority();
+    let coordinator = workspace_mutations();
+    assert!(coordinator.is_quarantined(&authority, &normalize(&file)));
+    let dotted = cwd.join("nested").join("..").join("note.txt");
+    let second = tools::implementations::write_file::WriteFileTool
+        .run(
+            &ToolContext::new(cwd, CancellationToken::new()).with_files(editor.clone()),
+            tools::implementations::write_file::WriteFileArgs {
+                path: dotted.display().to_string(),
+                content: "smuggled".into(),
+            },
+        )
+        .await;
+    assert!(
+        !second.ok,
+        "a later spelling stayed writable after an in-flight write with no receipt: {}",
+        second.prompt_text
+    );
+    assert_eq!(editor.text(&file).as_deref(), Some("before"));
+    assert!(coordinator.is_quarantined(&authority, &normalize(&dotted)));
+}
+
+#[tokio::test]
+async fn cancel_before_start_lets_the_backend_prove_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir_all(cwd.join("nested")).unwrap();
+    let file = cwd.join("note.txt");
+    let editor = MemFile::new("unstarted-editor").insert(file.clone(), "before");
+    let gate = editor.arm_write_gate(StartedWrite::ProvedUnstarted);
+    let cancel = CancellationToken::new();
+    let ctx = ToolContext::new(cwd.clone(), cancel.clone()).with_files(editor.clone());
+    let target = file.clone();
+    let write = tokio::spawn(async move {
+        ctx.commit_text(&target, "after", WritePrecondition::None)
+            .await
+    });
+    wait_flag(|| gate.entered()).await;
+    cancel.cancel();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    gate.release();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(2), write)
+        .await
+        .expect("backend proof must be kept")
+        .expect("write task")
+        .expect_err("proved unstarted write is not a receipt");
+    assert!(
+        editor.writes() >= 1 && error.proved_unstarted(),
+        "in-flight write_text was dropped; synthetic cancel proved_unstarted={} writes={}: {error}",
+        error.proved_unstarted(),
+        editor.writes()
+    );
+    let authority = editor.authority();
+    let coordinator = workspace_mutations();
+    assert!(!coordinator.is_quarantined(&authority, &normalize(&file)));
+    assert_eq!(editor.text(&file).as_deref(), Some("before"));
+    let dotted = cwd.join("nested").join("..").join("note.txt");
+    let later = ToolContext::new(cwd, CancellationToken::new())
+        .with_files(editor.clone())
+        .commit_text(&dotted, "later", WritePrecondition::None)
+        .await
+        .expect("a proved stop must leave the path writable");
+    assert!(!later.operation_id.is_empty());
+    assert_eq!(editor.text(&file).as_deref(), Some("later"));
+    assert!(!coordinator.is_quarantined(&authority, &normalize(&dotted)));
 }

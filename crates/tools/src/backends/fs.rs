@@ -99,6 +99,8 @@ pub struct BackendError {
     pub message: String,
     pub operation_id: Option<String>,
     pub owner: Option<ExecutionOwner>,
+    /// Set only when this backend observed cancel before it issued the write.
+    proved_unstarted: bool,
 }
 
 impl BackendError {
@@ -126,6 +128,21 @@ impl BackendError {
         Self::plain(BackendErrorKind::Cancelled, "cancelled")
     }
 
+    /// Cancel was observed before this backend issued the write.
+    pub fn cancelled_before_start() -> Self {
+        Self {
+            kind: BackendErrorKind::Cancelled,
+            message: "cancelled".into(),
+            operation_id: None,
+            owner: None,
+            proved_unstarted: true,
+        }
+    }
+
+    pub fn proved_unstarted(&self) -> bool {
+        self.proved_unstarted
+    }
+
     pub fn io(message: impl Into<String>) -> Self {
         Self::plain(BackendErrorKind::Io, message)
     }
@@ -141,6 +158,7 @@ impl BackendError {
             message: message.into(),
             operation_id: Some(operation_id.into()),
             owner: Some(owner),
+            proved_unstarted: false,
         }
     }
 
@@ -150,6 +168,7 @@ impl BackendError {
             message: message.into(),
             operation_id: None,
             owner: None,
+            proved_unstarted: false,
         }
     }
 }
