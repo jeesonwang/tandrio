@@ -18,7 +18,8 @@ use crate::error::{AcpResult, ProtocolError};
 /// One admitted outbound message, confirmed when its frame is flushed.
 ///
 /// Notification tickets follow send order. A flushed batch confirms every
-/// response ticket whose JSON-RPC id is in that frame. The id is not a wire field.
+/// response ticket whose JSON-RPC id is in that frame, including several null
+/// ids. The id is not a wire field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WriteTicket {
     /// Monotonic id assigned when the payload is admitted.
@@ -56,7 +57,9 @@ struct State {
     next_flush: u64,
     notifications: VecDeque<Pending>,
     requests: VecDeque<Pending>,
-    responses: HashMap<String, Pending>,
+    // One queue per id. Null and duplicate ids would overwrite a map entry and
+    // drop the previous admission without releasing its bytes.
+    responses: HashMap<String, VecDeque<Pending>>,
     others: VecDeque<Pending>,
     tokens: HashMap<u64, AdmitKind>,
     written: Vec<WriteTicket>,
@@ -157,10 +160,13 @@ impl SdkTransportControl {
     pub async fn written(&self, ticket: WriteTicket) -> AcpResult<()> {
         let wait = async {
             loop {
+                // `notified()` records `notify_waiters` calls immediately, so one
+                // flush wakes every waiter created before that flush.
+                let notified = self.inner.flushed.notified();
                 if self.is_written(ticket) {
                     return;
                 }
-                self.inner.flushed.notified().await;
+                notified.await;
             }
         };
         tokio::time::timeout(Duration::from_secs(10), wait)
@@ -190,6 +196,32 @@ impl SdkTransportControl {
             .expect("transport budget")
             .response_flush
             .get(id)
+            .copied()
+    }
+
+    /// Response tickets for `id` that are still queued, in admission order.
+    ///
+    /// Null and duplicate ids share one key. Each admission stays visible until
+    /// its own flush pop or rollback.
+    pub fn response_tickets(&self, id: &str) -> Vec<WriteTicket> {
+        self.inner
+            .state
+            .lock()
+            .expect("transport budget")
+            .responses
+            .get(id)
+            .map(|queue| queue.iter().map(|pending| pending.ticket).collect())
+            .unwrap_or_default()
+    }
+
+    /// Flush index that confirmed `ticket`, once that frame has been written.
+    pub fn ticket_flush(&self, ticket: WriteTicket) -> Option<u64> {
+        self.inner
+            .state
+            .lock()
+            .expect("transport budget")
+            .flush_of
+            .get(&ticket.id)
             .copied()
     }
 
@@ -252,7 +284,11 @@ impl TransportBudgetHook for ControlInner {
             }
             AdmitKind::Request => state.requests.push_back(pending),
             AdmitKind::Response(id) => {
-                state.responses.insert(id.clone(), pending);
+                state
+                    .responses
+                    .entry(id.clone())
+                    .or_default()
+                    .push_back(pending);
             }
             AdmitKind::Other => state.others.push_back(pending),
         }
@@ -268,10 +304,7 @@ impl TransportBudgetHook for ControlInner {
         let pending = match kind {
             AdmitKind::Notification => take_token(&mut state.notifications, token),
             AdmitKind::Request => take_token(&mut state.requests, token),
-            AdmitKind::Response(id) => state
-                .responses
-                .remove(&id)
-                .filter(|pending| pending.token == token),
+            AdmitKind::Response(id) => take_response(&mut state.responses, &id, token),
             AdmitKind::Other => take_token(&mut state.others, token),
         };
         if let Some(pending) = pending {
@@ -309,7 +342,7 @@ impl TransportBudgetHook for ControlInner {
             }
         }
         for id in &account.responses {
-            if let Some(pending) = state.responses.remove(id) {
+            if let Some(pending) = pop_response(&mut state.responses, id) {
                 state.response_flush.insert(id.clone(), flush);
                 finish_pending(&mut state, pending, flush);
             }
@@ -320,8 +353,32 @@ impl TransportBudgetHook for ControlInner {
             }
         }
         drop(state);
-        self.flushed.notify_one();
+        self.flushed.notify_waiters();
     }
+}
+
+fn pop_response(responses: &mut HashMap<String, VecDeque<Pending>>, id: &str) -> Option<Pending> {
+    let pending = responses.get_mut(id)?.pop_front()?;
+    if responses.get(id).is_some_and(|queue| queue.is_empty()) {
+        responses.remove(id);
+    }
+    Some(pending)
+}
+
+fn take_response(
+    responses: &mut HashMap<String, VecDeque<Pending>>,
+    id: &str,
+    token: u64,
+) -> Option<Pending> {
+    let index = responses
+        .get(id)?
+        .iter()
+        .position(|pending| pending.token == token)?;
+    let pending = responses.get_mut(id)?.remove(index)?;
+    if responses.get(id).is_some_and(|queue| queue.is_empty()) {
+        responses.remove(id);
+    }
+    Some(pending)
 }
 
 fn take_token(queue: &mut VecDeque<Pending>, token: u64) -> Option<Pending> {

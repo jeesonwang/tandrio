@@ -309,6 +309,43 @@ async fn sdk_payload_is_not_logged_or_echoed() {
         !diagnostics_or_parse_error.contains(secret_canary),
         "parse error or trace leaked the canary: {diagnostics_or_parse_error}"
     );
+    let prompt_and_notification = SdkWireRig::logged_payload(secret_canary).await;
+    assert!(
+        !prompt_and_notification.contains(secret_canary),
+        "prompt or notification leaked the canary: {prompt_and_notification}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sdk_automatic_null_ids_are_all_confirmed() {
+    let observed = SdkWireRig::null_error_batch().await;
+    assert_eq!(
+        observed.null_tickets.len(),
+        2,
+        "second null-id ticket lost (queued {} bytes, tickets {:?})",
+        observed.queued_bytes_while_paused,
+        observed.null_tickets
+    );
+    assert!(
+        observed.both_written,
+        "second written() timed out: {}",
+        observed.write_error
+    );
+    assert_eq!(observed.flush_a, observed.flush_b);
+    assert!(observed.flush_a > 0, "null-id batch was not flushed");
+    assert_eq!(
+        observed.queued_bytes_after, 0,
+        "automatic errors stayed in the budget after flush"
+    );
+    let entries = observed
+        .response
+        .as_array()
+        .expect("null-id errors were not one batch");
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert!(
+        entries.iter().all(|entry| entry["id"].is_null()),
+        "{entries:?}"
+    );
 }
 
 fn assert_method_manifest() {

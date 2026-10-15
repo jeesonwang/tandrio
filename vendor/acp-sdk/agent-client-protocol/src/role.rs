@@ -151,9 +151,9 @@ where
 {
     tracing::trace!(
         method = %dispatch.method(),
+        id = ?dispatch.id(),
         ?counterpart,
         ?peer,
-        ?dispatch,
         "handle_incoming_dispatch: enter"
     );
 

@@ -52,6 +52,17 @@ pub struct PromptCloseBatch {
     pub auto_cancel_sent: bool,
 }
 
+pub struct NullIdFlush {
+    pub null_tickets: Vec<WriteTicket>,
+    pub both_written: bool,
+    pub write_error: String,
+    pub flush_a: u64,
+    pub flush_b: u64,
+    pub queued_bytes_while_paused: usize,
+    pub queued_bytes_after: usize,
+    pub response: Value,
+}
+
 pub struct SdkWireRig;
 
 impl SdkWireRig {
@@ -171,10 +182,129 @@ impl SdkWireRig {
         .unwrap_or_else(|_| panic!("malformed secret exchange timed out"));
         finish_agent(agent_task).await;
         let mut diagnostics_or_parse_error = wire;
-        if CANARY_HIT.load(Ordering::SeqCst) {
-            diagnostics_or_parse_error.push_str(canary);
-        }
+        diagnostics_or_parse_error.push_str(&leaked_suffix(canary));
         diagnostics_or_parse_error
+    }
+
+    pub async fn logged_payload(canary: &str) -> String {
+        install_canary_subscriber(canary);
+        let shared = Shared::new();
+        let pipe = raw_pipe();
+        let flushed = pipe.flushed.clone();
+        let agent_task = tokio::spawn({
+            let agent = canary_router(shared.clone());
+            async move { agent.connect_to(pipe.agent).await }
+        });
+        let wire = timeout(Duration::from_secs(10), async move {
+            let mut reader = tokio::io::BufReader::new(pipe.client.0);
+            let mut writer = pipe.client.1;
+            write_json(&mut writer, &initialize_request()).await;
+            let init = read_json(&mut reader).await;
+            assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
+            write_json(&mut writer, &session_new_request("new-secret")).await;
+            let opened = read_json(&mut reader).await;
+            assert_eq!(opened["result"]["sessionId"], SESSION, "{opened}");
+            write_json(
+                &mut writer,
+                &session_prompt_request_text("prompt-secret", canary),
+            )
+            .await;
+            let prompt = read_json(&mut reader).await;
+            write_json(&mut writer, &session_cancel_with_secret(canary)).await;
+            timeout(Duration::from_secs(2), shared.cancelled.notified())
+                .await
+                .expect("secret notification was not delivered");
+            let mut collected = serde_json::to_string(&prompt).expect("serialize prompt response");
+            if let Some(extra) = try_read_json(&mut reader).await {
+                collected.push_str(&serde_json::to_string(&extra).expect("serialize extra frame"));
+            }
+            collected
+        })
+        .await
+        .unwrap_or_else(|_| panic!("secret prompt exchange timed out"));
+        finish_agent(agent_task).await;
+        let mut payload = wire;
+        for frame in decode_flushes(&flushed.lock().expect("flush log")) {
+            payload.push_str(&serde_json::to_string(&frame).expect("serialize flushed frame"));
+        }
+        payload.push_str(&leaked_suffix(canary));
+        payload
+    }
+
+    pub async fn null_error_batch() -> NullIdFlush {
+        let control = SdkTransportControl::new(128 * 1024 * 1024);
+        let (client_io, agent_io) = gated_pipe(control.clone());
+        let agent_task = tokio::spawn({
+            let router = batch_router(control.clone());
+            async move { router.connect_to(agent_io).await }
+        });
+        let (read, mut write) = client_io;
+        let mut reader = tokio::io::BufReader::new(read);
+        write_json(&mut write, &initialize_request()).await;
+        let init = read_json(&mut reader).await;
+        assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
+        control.pause_writer();
+        let before = control.snapshot().internal_queued_items;
+        write_json(
+            &mut write,
+            &serde_json::json!([
+                17,
+                {"jsonrpc": "2.0", "id": "dup-null"}
+            ]),
+        )
+        .await;
+        let null_key = null_response_key();
+        let admitted = timeout(Duration::from_secs(5), async {
+            loop {
+                if control.snapshot().internal_queued_items >= before + 2 {
+                    return control.response_tickets(&null_key);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("automatic errors were not admitted");
+        let queued_bytes_while_paused = control.snapshot().internal_queued_bytes;
+        let mut observed = NullIdFlush {
+            null_tickets: admitted,
+            both_written: false,
+            write_error: String::new(),
+            flush_a: 0,
+            flush_b: 0,
+            queued_bytes_while_paused,
+            queued_bytes_after: queued_bytes_while_paused,
+            response: Value::Null,
+        };
+        if observed.null_tickets.len() == 2 {
+            let left_ticket = observed.null_tickets[0];
+            let right_ticket = observed.null_tickets[1];
+            let left_control = control.clone();
+            let right_control = control.clone();
+            let left = tokio::spawn(async move { left_control.written(left_ticket).await });
+            let right = tokio::spawn(async move { right_control.written(right_ticket).await });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            control.resume_writer();
+            observed.response = read_json(&mut reader).await;
+            match (
+                left.await.expect("left written task"),
+                right.await.expect("right written task"),
+            ) {
+                (Ok(()), Ok(())) => observed.both_written = true,
+                (Err(err), _) | (_, Err(err)) => observed.write_error = err.to_string(),
+            }
+            observed.flush_a = control.ticket_flush(left_ticket).unwrap_or(0);
+            observed.flush_b = control.ticket_flush(right_ticket).unwrap_or(0);
+            observed.queued_bytes_after = control.snapshot().internal_queued_bytes;
+        } else {
+            control.resume_writer();
+            if let Ok(response) = timeout(Duration::from_secs(5), read_json(&mut reader)).await {
+                observed.response = response;
+            }
+        }
+        drop(reader);
+        drop(write);
+        finish_agent(agent_task).await;
+        observed
     }
 
     pub async fn v2_batch(batch: Value) -> BatchExchange {
@@ -621,6 +751,58 @@ fn v2_agent(
         )
 }
 
+fn canary_router(shared: Shared) -> impl ConnectTo<Client> {
+    Agent
+        .protocol_router()
+        .with_v1(v1_agent(Shared::new(), None))
+        .with_v2(canary_v2(shared))
+}
+
+fn canary_v2(shared: Shared) -> impl ConnectTo<Client> {
+    Agent
+        .v2()
+        .name("nanobuild-v2-canary")
+        .on_receive_request(
+            async move |request: v2::InitializeRequest,
+                        responder: Responder<v2::InitializeResponse>,
+                        _connection| {
+                responder.respond(
+                    v2::InitializeResponse::new(
+                        request.protocol_version,
+                        v2::Implementation::new("nanobuild", "0.1.0"),
+                    )
+                    .capabilities(
+                        v2::AgentCapabilities::new().session(v2::SessionCapabilities::new()),
+                    ),
+                )
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_request: v2::NewSessionRequest,
+                        responder: Responder<v2::NewSessionResponse>,
+                        _connection| {
+                responder.respond(v2::NewSessionResponse::new(SESSION))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_request: v2::PromptRequest,
+                        responder: Responder<v2::PromptResponse>,
+                        _connection| {
+                responder.respond(v2::PromptResponse::new("user-1"))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            async move |_notification: v2::CancelSessionNotification, _connection| {
+                shared.cancelled.notify_one();
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+}
+
 fn admission_v2(
     shared: Shared,
     control: SdkTransportControl,
@@ -988,15 +1170,31 @@ fn session_new_request(id: &str) -> Value {
 }
 
 fn session_prompt_request(id: &str) -> Value {
+    session_prompt_request_text(id, "hello")
+}
+
+fn session_prompt_request_text(id: &str, text: &str) -> Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "session/prompt",
         "params": {
             "sessionId": SESSION,
-            "prompt": [{"type": "text", "text": "hello"}]
+            "prompt": [{"type": "text", "text": text}]
         }
     })
+}
+
+fn session_cancel_with_secret(secret: &str) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {"sessionId": secret}
+    })
+}
+
+fn null_response_key() -> String {
+    agent_client_protocol::response_admit_key(&agent_client_protocol::schema::v1::RequestId::Null)
 }
 
 fn session_cancel_notification() -> Value {
@@ -1409,13 +1607,24 @@ async fn write_json(writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>, 
 
 static CANARY_HIT: AtomicBool = AtomicBool::new(false);
 static CANARY_TEXT: Mutex<String> = Mutex::new(String::new());
+static CANARY_LEAK: Mutex<String> = Mutex::new(String::new());
 
 fn install_canary_subscriber(canary: &str) {
     static INSTALL: Once = Once::new();
     *CANARY_TEXT.lock().expect("canary") = canary.to_string();
+    CANARY_HIT.store(false, Ordering::SeqCst);
+    CANARY_LEAK.lock().expect("leak").clear();
     INSTALL.call_once(|| {
-        let _ = tracing::subscriber::set_global_default(CanarySubscriber);
+        tracing::subscriber::set_global_default(CanarySubscriber).expect("canary subscriber");
     });
+    tracing::callsite::rebuild_interest_cache();
+}
+
+fn leaked_suffix(canary: &str) -> String {
+    if !CANARY_HIT.load(Ordering::SeqCst) {
+        return String::new();
+    }
+    CANARY_LEAK.lock().expect("leak").clone() + canary
 }
 
 struct CanarySubscriber;
@@ -1434,14 +1643,38 @@ impl tracing::field::Visit for CanaryVisit {
 
 fn note_canary(text: &str) {
     let canary = CANARY_TEXT.lock().expect("canary");
-    if !canary.is_empty() && text.contains(canary.as_str()) {
-        CANARY_HIT.store(true, Ordering::SeqCst);
+    if canary.is_empty() {
+        return;
+    }
+    let Some(index) = text.find(canary.as_str()) else {
+        return;
+    };
+    CANARY_HIT.store(true, Ordering::SeqCst);
+    let mut leak = CANARY_LEAK.lock().expect("leak");
+    if leak.is_empty() {
+        let start = index.saturating_sub(80);
+        let end = (index + canary.len() + 80).min(text.len());
+        let window = text
+            .get(start..end)
+            .unwrap_or(&text[index..index + canary.len()]);
+        *leak = window.to_string();
     }
 }
 
 impl tracing::Subscriber for CanarySubscriber {
     fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
         true
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+
+    fn register_callsite(
+        &self,
+        _metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::always()
     }
 
     fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -1479,4 +1712,18 @@ async fn read_json(
         .expect("read frame");
     assert_ne!(n, 0, "EOF before an ACP frame");
     serde_json::from_str(line.trim_end()).expect("parse frame")
+}
+
+async fn try_read_json(
+    reader: &mut tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+) -> Option<Value> {
+    let mut line = String::new();
+    let read = timeout(Duration::from_millis(400), reader.read_line(&mut line)).await;
+    let Ok(Ok(n)) = read else {
+        return None;
+    };
+    if n == 0 {
+        return None;
+    }
+    Some(serde_json::from_str(line.trim_end()).expect("parse extra frame"))
 }

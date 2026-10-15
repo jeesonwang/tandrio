@@ -25,3 +25,6 @@ queue, or batch aggregation, and cannot stop payload traces or parse-error `data
 4. Payload traces no longer record line text, message bodies, or parsed values.
    Malformed input is not copied into parse-error `data`. `json_cast` /
    `json_cast_params` no longer attach the original JSON value.
+5. `handlers.rs`, `role.rs`, and `session.rs` log method, id, byte count, or an
+   error code. They do not debug request or notification params, typed
+   payloads, dispatches, or session updates.

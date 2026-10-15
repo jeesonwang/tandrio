@@ -1196,7 +1196,11 @@ where
         let mut output = String::new();
         loop {
             let update = self.read_update().await?;
-            tracing::trace!(?update, "read_to_string update");
+            let method = match &update {
+                SessionMessage::SessionMessage(dispatch) => dispatch.method().to_string(),
+                SessionMessage::StopReason(_) => "stop_reason".to_string(),
+            };
+            tracing::trace!(%method, "read_to_string update");
             match update {
                 SessionMessage::SessionMessage(dispatch) => MatchDispatch::new(dispatch)
                     .if_notification(async |notif: SessionNotification| match notif.update {
@@ -1335,7 +1339,8 @@ where
     ) -> Result<Handled<Dispatch>, crate::Error> {
         // If this is a message for our session, grab it.
         tracing::trace!(
-            ?message,
+            method = %message.method(),
+            id = ?message.id(),
             handler_session_id = ?self.session_id,
             "ActiveSessionHandler::handle_dispatch"
         );
