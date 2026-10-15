@@ -153,6 +153,10 @@ impl Gateway {
         self.inner.outbox.clone()
     }
 
+    pub fn peer(&self) -> ClientPeer {
+        self.inner.peer.clone()
+    }
+
     pub fn pending_reverse_requests(&self) -> usize {
         self.inner.pending_reverse.load(Ordering::SeqCst)
     }
@@ -206,12 +210,10 @@ impl Gateway {
     }
 
     pub async fn serve_stdio(&self) -> AcpResult<()> {
-        // Same admission path as the duplex rig, including the frame ceiling.
-        self.serve_streams(
-            futures::io::AllowStdIo::new(std::io::stdin()),
-            futures::io::AllowStdIo::new(std::io::stdout()),
-        )
-        .await
+        // Same adapter as the SDK stdio transport. AllowStdIo would read on a worker.
+        let incoming = blocking::Unblock::new(std::io::stdin());
+        let outgoing = blocking::Unblock::new(std::io::stdout());
+        self.serve_streams(incoming, outgoing).await
     }
 }
 

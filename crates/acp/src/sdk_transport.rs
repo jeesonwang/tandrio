@@ -69,6 +69,9 @@ struct State {
     // Survives flush so a caller can still name a response ticket after the
     // queue entry has been popped.
     last_response: HashMap<String, WriteTicket>,
+    // A notification reserved by the outbox keeps this id through admit.
+    arm_pin: bool,
+    pinned_ticket: Option<WriteTicket>,
 }
 
 struct ControlInner {
@@ -111,6 +114,8 @@ impl SdkTransportControl {
                     response_flush: HashMap::new(),
                     last_notification: None,
                     last_response: HashMap::new(),
+                    arm_pin: false,
+                    pinned_ticket: None,
                 }),
                 paused: AtomicBool::new(false),
                 accepted: AtomicUsize::new(0),
@@ -182,6 +187,23 @@ impl SdkTransportControl {
                 )
             })?;
         Ok(())
+    }
+
+    /// Reserve a notification id before the SDK admits the frame.
+    pub(crate) fn reserve_ticket(&self) -> WriteTicket {
+        let mut state = self.inner.state.lock().expect("transport budget");
+        let ticket = WriteTicket {
+            id: state.next_ticket,
+        };
+        state.next_ticket = state.next_ticket.saturating_add(1);
+        ticket
+    }
+
+    /// The next notification admission uses `ticket` instead of minting one.
+    pub(crate) fn use_reserved_ticket(&self, ticket: WriteTicket) {
+        let mut state = self.inner.state.lock().expect("transport budget");
+        state.arm_pin = true;
+        state.pinned_ticket = Some(ticket);
     }
 
     pub fn notification_ticket(&self) -> Option<WriteTicket> {
@@ -275,16 +297,29 @@ impl TransportBudgetHook for ControlInner {
     fn admit(&self, kind: AdmitKind, bytes: usize) -> Result<u64, agent_client_protocol::Error> {
         let mut state = self.state.lock().expect("transport budget");
         if state.queued_bytes.saturating_add(bytes) > state.limit_bytes {
+            if matches!(kind, AdmitKind::Notification) {
+                state.arm_pin = false;
+                state.pinned_ticket = None;
+            }
             return Err(
                 agent_client_protocol::Error::internal_error().data("outbound budget exceeded")
             );
         }
         let token = state.next_token;
         state.next_token += 1;
-        let ticket = WriteTicket {
-            id: state.next_ticket,
+        let pinned = if matches!(kind, AdmitKind::Notification) && state.arm_pin {
+            state.arm_pin = false;
+            state.pinned_ticket.take()
+        } else {
+            None
         };
-        state.next_ticket += 1;
+        let ticket = pinned.unwrap_or_else(|| {
+            let ticket = WriteTicket {
+                id: state.next_ticket,
+            };
+            state.next_ticket += 1;
+            ticket
+        });
         state.queued_items += 1;
         state.queued_bytes += bytes;
         let pending = Pending {

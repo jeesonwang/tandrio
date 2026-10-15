@@ -23,6 +23,7 @@ agent-client-protocol-schema = { version = "=1.11.0", default-features = false, 
     "unstable_subagents",
 ] }
 async-trait = { workspace = true }
+blocking = "1"
 chat = { path = "../chat" }
 futures = { workspace = true }
 mcp = { path = "../mcp" }

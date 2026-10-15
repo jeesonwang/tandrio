@@ -10,6 +10,7 @@ dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
  "async-trait",
+ "blocking",
  "chat",
  "futures",
  "mcp",

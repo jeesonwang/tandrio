@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use agent_client_protocol::schema::{v1, v2};
-use agent_client_protocol::{Agent, Client, ConnectTo, Error, Responder};
+use agent_client_protocol::{Agent, Client, ConnectTo, Error, JsonRpcMessage, Responder};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -359,7 +359,7 @@ fn start_v1_peer(
     let task_connection = connection.clone();
     connection.spawn(async move {
         while let Some(cmd) = rx.recv().await {
-            drive_peer(&task_connection, cmd, v1_permission).await;
+            drive_peer(&task_connection, cmd, v1_permission, v1_notify).await;
         }
         Ok(())
     })
@@ -375,16 +375,17 @@ fn start_v2_peer(
     let task_connection = connection.clone();
     connection.spawn(async move {
         while let Some(cmd) = rx.recv().await {
-            drive_peer(&task_connection, cmd, v2_permission).await;
+            drive_peer(&task_connection, cmd, v2_permission, v2_notify).await;
         }
         Ok(())
     })
 }
 
-async fn drive_peer<C, T, F>(connection: &C, cmd: PeerCmd, permission: F)
+async fn drive_peer<C, T, F, N>(connection: &C, cmd: PeerCmd, permission: F, notify: N)
 where
     T: Serialize,
     F: FnOnce(&C, &str) -> agent_client_protocol::SentRequest<T>,
+    N: FnOnce(&C, &str, &Value) -> Result<(), Error>,
 {
     match cmd {
         PeerCmd::Request(request) => {
@@ -411,7 +412,8 @@ where
             let _ = request.reply.send(result);
         }
         PeerCmd::Notify { method, params } => {
-            let _ = (method, params);
+            // A failed typed send leaves the outbox reservation held.
+            let _ = notify(connection, &method, &params);
         }
     }
 }
@@ -432,6 +434,24 @@ fn v1_permission(
         )],
     );
     connection.send_request(request)
+}
+
+fn v1_notify(
+    connection: &agent_client_protocol::ConnectionTo<agent_client_protocol::Client>,
+    method: &str,
+    params: &Value,
+) -> Result<(), Error> {
+    let notification = v1::AgentNotification::parse_message(method, params)?;
+    connection.send_notification(notification)
+}
+
+fn v2_notify(
+    connection: &agent_client_protocol::V2ConnectionTo<agent_client_protocol::Client>,
+    method: &str,
+    params: &Value,
+) -> Result<(), Error> {
+    let notification = v2::AgentNotification::parse_message(method, params)?;
+    connection.send_notification(notification)
 }
 
 fn v2_permission(

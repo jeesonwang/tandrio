@@ -150,6 +150,7 @@ struct Reservation {
     bytes: usize,
     kind: ReserveKind,
     admitted: bool,
+    ticket: WriteTicket,
 }
 
 struct ItemAccount {
@@ -217,35 +218,58 @@ impl OutboxState {
 impl TransportBudgetHook for OutboxState {
     fn admit(&self, kind: AdmitKind, bytes: usize) -> Result<u64, agent_client_protocol::Error> {
         let control = matches!(kind, AdmitKind::Response(_) | AdmitKind::Other);
-        let mut items = self.items.lock().expect("outbox items");
-        let matched = items.reservations.iter().position(|reservation| {
-            !reservation.admitted && reservation_matches(&kind, reservation.kind)
-        });
-        if let Some(index) = matched {
-            let reserved_bytes = items.reservations[index].bytes;
-            items.reservations[index].admitted = true;
-            items.reserved_items = items.reserved_items.saturating_sub(1);
-            items.reserved_bytes = items.reserved_bytes.saturating_sub(reserved_bytes);
-            items.admitted_items = items.admitted_items.saturating_add(1);
-        } else if !items.fits(
-            control,
-            1,
-            bytes,
-            &self.limits,
-            self.control.snapshot().internal_queued_bytes,
-        ) {
-            return Err(
-                agent_client_protocol::Error::internal_error().data("outbound budget exceeded")
-            );
-        } else {
-            items.admitted_items = items.admitted_items.saturating_add(1);
-        }
-        drop(items);
-        let token = self.hook.admit(kind.clone(), bytes).map_err(|error| {
+        let matched_ticket = {
             let mut items = self.items.lock().expect("outbox items");
-            items.admitted_items = items.admitted_items.saturating_sub(1);
+            let found = items
+                .reservations
+                .iter()
+                .find(|reservation| {
+                    !reservation.admitted && reservation_matches(&kind, reservation.kind)
+                })
+                .map(|reservation| reservation.ticket);
+            if found.is_some() {
+                found
+            } else if !items.fits(
+                control,
+                1,
+                bytes,
+                &self.limits,
+                self.control.snapshot().internal_queued_bytes,
+            ) {
+                return Err(
+                    agent_client_protocol::Error::internal_error().data("outbound budget exceeded")
+                );
+            } else {
+                items.admitted_items = items.admitted_items.saturating_add(1);
+                None
+            }
+        };
+        if matches!(kind, AdmitKind::Notification) {
+            if let Some(ticket) = matched_ticket {
+                self.control.use_reserved_ticket(ticket);
+            }
+        }
+        let token = self.hook.admit(kind.clone(), bytes).map_err(|error| {
+            if matched_ticket.is_none() {
+                let mut items = self.items.lock().expect("outbox items");
+                items.admitted_items = items.admitted_items.saturating_sub(1);
+            }
             error
         })?;
+        if let Some(ticket) = matched_ticket {
+            let mut items = self.items.lock().expect("outbox items");
+            if let Some(reservation) = items
+                .reservations
+                .iter_mut()
+                .find(|reservation| reservation.ticket == ticket && !reservation.admitted)
+            {
+                let reserved_bytes = reservation.bytes;
+                reservation.admitted = true;
+                items.reserved_items = items.reserved_items.saturating_sub(1);
+                items.reserved_bytes = items.reserved_bytes.saturating_sub(reserved_bytes);
+                items.admitted_items = items.admitted_items.saturating_add(1);
+            }
+        }
         if let AdmitKind::Response(id) = kind {
             if let Some(ticket) = self.control.response_tickets(&id).last().copied() {
                 self.remember(&id, ticket);
@@ -368,16 +392,22 @@ impl OrderedOutbox {
         if !items.fits(control, 1, bytes, &self.state.limits, inner_bytes) {
             return Err(ProtocolError::internal("outbound budget exceeded"));
         }
-        let ticket = WriteTicket {
-            id: items.next_ticket,
+        let ticket = if kind == ReserveKind::Notification {
+            self.state.control.reserve_ticket()
+        } else {
+            let ticket = WriteTicket {
+                id: items.next_ticket,
+            };
+            items.next_ticket = items.next_ticket.saturating_add(1);
+            ticket
         };
-        items.next_ticket = items.next_ticket.saturating_add(1);
         items.reserved_items = items.reserved_items.saturating_add(1);
         items.reserved_bytes = items.reserved_bytes.saturating_add(bytes);
         items.reservations.push_back(Reservation {
             bytes,
             kind,
             admitted: false,
+            ticket,
         });
         Ok(ticket)
     }

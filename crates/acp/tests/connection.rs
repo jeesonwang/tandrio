@@ -464,6 +464,90 @@ async fn same_id_and_batch(gateway: &mut AcpTestRig, session: &str) {
     assert_eq!(gateway.pending_reverse_requests(), 0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notify_ticket_flushes_with_the_writer() {
+    assert_notify_flush(ProtocolFlavor::V1).await;
+    assert_notify_flush(ProtocolFlavor::V2).await;
+}
+
+async fn assert_notify_flush(version: ProtocolFlavor) {
+    let mut gateway = AcpTestRig::start(version).await;
+    let init = gateway.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let session = gateway.open_session().await;
+    let version = version.version();
+
+    gateway.gate().pause();
+    let paused_marker = format!("paused-notify-v{version}");
+    let paused = gateway
+        .peer_notify("session/update", session_update(&session, &paused_marker))
+        .expect("notify reserves a ticket");
+    assert!(
+        gateway.outbox_queued_bytes() > 0,
+        "reservation stays until the notification is flushed"
+    );
+    assert!(
+        timeout(Duration::from_millis(200), gateway.written(paused))
+            .await
+            .is_err(),
+        "paused writer leaves the notify ticket unfinished"
+    );
+    gateway.collect().await;
+    assert!(
+        !gateway.trace().contains_text(&paused_marker),
+        "paused writer must not emit the notification"
+    );
+    let held = gateway.outbox_queued_bytes();
+    assert!(held > 0, "quota stays until the real flush");
+    gateway.gate().resume();
+    gateway
+        .written(paused)
+        .await
+        .expect("resume flushes the reserved notify ticket");
+    wait_for_notify(&mut gateway, &paused_marker).await;
+    assert!(
+        gateway.outbox_queued_bytes() < held,
+        "flush returns the outbox quota"
+    );
+
+    let running_marker = format!("running-notify-v{version}");
+    let running = gateway
+        .peer_notify("session/update", session_update(&session, &running_marker))
+        .expect("notify while the writer is running");
+    gateway
+        .written(running)
+        .await
+        .expect("running writer flushes the notify ticket");
+    wait_for_notify(&mut gateway, &running_marker).await;
+}
+
+fn session_update(session: &str, text: &str) -> serde_json::Value {
+    json!({
+        "sessionId": session,
+        "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": "m-notify",
+            "content": {"type": "text", "text": text}
+        }
+    })
+}
+
+async fn wait_for_notify(gateway: &mut AcpTestRig, marker: &str) {
+    let found = timeout(Duration::from_secs(2), async {
+        loop {
+            if gateway.trace().contains_text(marker) {
+                return;
+            }
+            gateway.collect().await;
+        }
+    })
+    .await;
+    assert!(
+        found.is_ok(),
+        "notification {marker} was not flushed to the peer"
+    );
+}
+
 async fn assert_frame_limit_and_utf8() {
     let mut limits = ServerLimits::default();
     limits.frame_bytes = 48;

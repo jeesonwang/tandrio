@@ -156,6 +156,14 @@ impl AcpTestRig {
         self.peer.notify(method, params).await;
     }
 
+    pub fn peer_notify(&self, method: &str, params: Value) -> acp::AcpResult<WriteTicket> {
+        self.gateway.peer().notify(method, params)
+    }
+
+    pub fn outbox_queued_bytes(&self) -> usize {
+        self.gateway.outbox().queued_bytes()
+    }
+
     pub async fn reply(&mut self, id: &str, result: Value) {
         self.peer.reply(id, result).await;
     }
