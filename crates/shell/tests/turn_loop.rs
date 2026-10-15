@@ -758,10 +758,8 @@ async fn eighth_identical_tool_call_injects_nudge_before_next_sample() {
         jsonl.contains("read_file") && jsonl.contains("8"),
         "{jsonl}"
     );
-    let chat = ChatStateHandle::load(h.session_path(), "sys".into())
-        .await
-        .unwrap();
-    let items = chat.items().await.unwrap();
+    // The live session still holds the writer lease. Read the JSONL; do not open another writer.
+    let items = jsonl_conversation_items(&h.session_path());
     assert!(items
         .iter()
         .any(|i| matches!(i, ConversationItem::SystemReminder(_))));
@@ -4745,10 +4743,8 @@ async fn structured_display_on_background_bash_tool_finished() {
     let outcome = prompt_and_wait(&h, "p1", "run").await;
     assert!(matches!(outcome, TurnOutcome::Completed { .. }));
     let events = recv_until_ended(&mut ev).await;
-    let chat = ChatStateHandle::load(h.session_path(), "sys".into())
-        .await
-        .unwrap();
-    let items = chat.items().await.unwrap();
+    // The live session still holds the writer lease. Read the JSONL; do not open another writer.
+    let items = jsonl_conversation_items(&h.session_path());
     let prompt_text = items
         .iter()
         .find_map(|item| match item {
