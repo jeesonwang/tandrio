@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use protocol::{
@@ -147,5 +148,8 @@ pub(crate) enum ChatCommand {
     },
     ModelContextItems {
         reply: oneshot::Sender<ChatResult<Vec<ConversationItem>>>,
+    },
+    ExcludedPromptIndexes {
+        reply: oneshot::Sender<ChatResult<BTreeSet<u64>>>,
     },
 }

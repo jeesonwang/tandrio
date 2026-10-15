@@ -32,8 +32,8 @@ pub use compact::{
     assemble_compacted_history, assemble_compacted_history_with, drop_extra_compaction_reminders,
     drop_working_tail, fit_conversation_to_budget, fit_skeleton_working_tail, is_compactable,
     last_user_index, merge_rewind_history, overlay_live_envelope, prepare_compact_history,
-    prepare_lossy_history, select_working_tail, CompactAssembleError, CompactAssembleOptions,
-    CONTINUATION_PREFIX, WORKING_TAIL_TOKEN_BUDGET,
+    prepare_compact_history_excluding, prepare_lossy_history, select_working_tail,
+    CompactAssembleError, CompactAssembleOptions, CONTINUATION_PREFIX, WORKING_TAIL_TOKEN_BUDGET,
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
 pub use images::{image_dir_for, SessionImageStore};

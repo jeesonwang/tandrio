@@ -50,6 +50,10 @@ impl EventIdentity {
         }
     }
 
+    pub fn set_history_epoch(&mut self, history_epoch: u64) {
+        self.history_epoch = history_epoch;
+    }
+
     pub fn bind_session(&mut self, session_path: &Path, history_epoch: u64) {
         self.history_epoch = history_epoch;
         let path = identity_path(session_path);

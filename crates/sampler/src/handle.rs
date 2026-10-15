@@ -357,9 +357,15 @@ impl SamplerHandle {
         self.sink.set_budget(budget);
     }
 
-    /// The shell consumed one sampling event from this sink.
-    pub fn release_delivered(&self) {
-        self.sink.release_one();
+    /// Move the reservation for one consumed sampling event to the caller.
+    /// Dropping it here would free the bytes while they are still pending.
+    pub fn take_delivered(&self) -> Option<protocol::ContentReservation> {
+        self.sink.take_one()
+    }
+
+    /// `Lagged(n)` skipped `n` events. Release that many inflight reservations.
+    pub fn release_lagged(&self, skipped: u64) {
+        self.sink.release_n(skipped);
     }
 
     pub fn context_window(&self) -> u64 {

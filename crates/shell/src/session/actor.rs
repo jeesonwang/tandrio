@@ -124,6 +124,8 @@ pub(crate) struct SessionActor {
     client_insert_pending: bool,
     phase: CoreTurnPhase,
     holding_release: Option<String>,
+    /// When the held turn is released, start the queue only if the worker end asked to.
+    release_starts_queue: bool,
     released_turns: HashSet<String>,
 }
 
@@ -184,6 +186,7 @@ impl SessionActor {
             client_insert_pending: false,
             phase: CoreTurnPhase::Idle,
             holding_release: None,
+            release_starts_queue: false,
             released_turns: HashSet::new(),
         };
         actor.prime_initialize();
@@ -864,6 +867,7 @@ impl SessionActor {
         start_input: TurnStart,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) -> bool {
+        self.turn_ctx.events.clear_budget_failure();
         let request = &start_input.request;
         if self.turn_ctx.sampling_blocked {
             let _ = respond_to.send(TurnOutcome::Error {
@@ -936,27 +940,44 @@ impl SessionActor {
         true
     }
 
-    fn after_worker(&mut self, prompt_id: String) {
+    /// Every worker end, including cancel, walks the same phase. Native has no
+    /// commit queue, so CommittingConfig advances immediately and may start the
+    /// next turn. Reliable mode holds that start until ReleaseTurn.
+    fn finish_worker(&mut self, prompt_id: String, start_next: bool) {
         self.phase = CoreTurnPhase::CommittingConfig;
         // Task 17 owns the commit queue. With none, this phase advances.
         self.phase = CoreTurnPhase::Draining;
         if self.turn_ctx.events.is_reliable() && !self.released_turns.remove(&prompt_id) {
             self.holding_release = Some(prompt_id);
+            self.release_starts_queue = start_next;
             return;
         }
+        self.release_starts_queue = false;
         self.phase = CoreTurnPhase::Idle;
-        self.maybe_start_next();
+        if start_next {
+            self.maybe_start_next();
+        }
     }
 
     fn release_turn(&mut self, prompt_id: String) {
         if self.holding_release.as_deref() == Some(prompt_id.as_str()) {
+            let start = self.release_starts_queue;
             self.holding_release = None;
+            self.release_starts_queue = false;
             self.phase = CoreTurnPhase::Idle;
-            self.maybe_start_next();
+            if start {
+                self.maybe_start_next();
+            }
             self.publish_queue_state();
             return;
         }
         self.released_turns.insert(prompt_id);
+    }
+
+    async fn refresh_live_epoch(&self) {
+        if let Ok(epoch) = self.turn_ctx.chat.history_epoch().await {
+            self.turn_ctx.events.set_history_epoch(epoch);
+        }
     }
 
     fn emit_stopped(&self, prompt_id: &str, outcome: &TurnOutcome) {
@@ -972,6 +993,9 @@ impl SessionActor {
     }
 
     fn start_next_queued(&mut self) {
+        if self.holding_release.is_some() {
+            return;
+        }
         if self.turn_ctx.sampling_blocked {
             self.fail_blocked_queue();
             return;
@@ -1007,6 +1031,9 @@ impl SessionActor {
     }
 
     fn maybe_start_next(&mut self) {
+        if self.holding_release.is_some() {
+            return;
+        }
         if self.queue_edit_hold.is_none() && self.running.is_none() {
             self.start_next_queued();
         }
@@ -1447,26 +1474,24 @@ impl SessionActor {
         self.flush_pending_skills_reload();
         match pending {
             PendingTurnTransition::QueueSendNow { .. } => {
-                if self.turn_ctx.events.is_reliable() {
-                    self.after_worker(run.prompt_id.clone());
-                } else {
-                    self.phase = CoreTurnPhase::Idle;
-                    self.start_next_queued();
-                }
+                self.finish_worker(run.prompt_id.clone(), true);
             }
             PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => {
-                self.after_worker(run.prompt_id.clone());
+                self.finish_worker(run.prompt_id.clone(), true);
             }
             PendingTurnTransition::Cancel {
                 drop_queue: false, ..
             } => {
-                if self.turn_ctx.resume_queue_after_cancel {
-                    self.maybe_start_next();
-                }
+                self.finish_worker(
+                    run.prompt_id.clone(),
+                    self.turn_ctx.resume_queue_after_cancel,
+                );
             }
             PendingTurnTransition::Cancel {
                 drop_queue: true, ..
-            } => {}
+            } => {
+                self.finish_worker(run.prompt_id.clone(), false);
+            }
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete => {}
         }
         self.publish_queue_state();
@@ -1787,7 +1812,10 @@ impl SessionActor {
                     .discard_unaccepted_prompt(index, items, ledger)
                     .await
                 {
-                    Ok(()) => TurnOutcome::Cancelled,
+                    Ok(()) => {
+                        self.refresh_live_epoch().await;
+                        TurnOutcome::Cancelled
+                    }
                     Err(error) => TurnOutcome::Error {
                         message: error.to_string(),
                     },
@@ -3068,6 +3096,9 @@ impl SessionActor {
             self.shutdown_session().await;
             return (true, report);
         }
+        if report.message == "rewound" {
+            self.refresh_live_epoch().await;
+        }
         self.maybe_start_next();
         self.publish_queue_state();
         (false, report)
@@ -3370,6 +3401,7 @@ impl SessionActor {
     }
 
     pub(crate) async fn run(mut self) {
+        self.refresh_live_epoch().await;
         // Resume restores the ledger from sidecar; header/status only paint after Usage.
         self.turn_ctx.emit_usage().await;
         let mut windows = self.turn_ctx.sampler.model_windows();

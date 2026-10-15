@@ -19,6 +19,7 @@ pub enum ScriptedResponse {
     RetryThenHang {
         reason: String,
     },
+    PreludeGate(PreludeGate),
     /// Test-only: notify `started` (keeping the permit), then wait for `release` or cancel.
     Gated {
         started: Arc<Notify>,
@@ -43,6 +44,15 @@ impl ScriptedProbe {
     }
 }
 
+/// Send `prelude`, notify `started`, then wait. The shell can observe a
+/// reservation that must stay charged while the text is still pending.
+pub struct PreludeGate {
+    pub started: Arc<Notify>,
+    pub release: Arc<Notify>,
+    pub prelude: Vec<SamplingEvent>,
+    pub events: Vec<SamplingEvent>,
+}
+
 pub fn scripted_handle(scripts: Vec<ScriptedResponse>) -> (SamplerHandle, ScriptedProbe) {
     scripted_handle_with_limits(
         scripts,
@@ -51,13 +61,34 @@ pub fn scripted_handle(scripts: Vec<ScriptedResponse>) -> (SamplerHandle, Script
     )
 }
 
+pub fn scripted_handle_with_event_capacity(
+    scripts: Vec<ScriptedResponse>,
+    event_capacity: usize,
+) -> (SamplerHandle, ScriptedProbe) {
+    scripted_handle_inner(
+        scripts,
+        crate::config::DEFAULT_CONTEXT_WINDOW,
+        crate::config::DEFAULT_MAX_COMPLETION_TOKENS,
+        event_capacity.max(1),
+    )
+}
+
 pub fn scripted_handle_with_limits(
     scripts: Vec<ScriptedResponse>,
     context_window: u64,
     max_completion_tokens: u32,
 ) -> (SamplerHandle, ScriptedProbe) {
+    scripted_handle_inner(scripts, context_window, max_completion_tokens, 1024)
+}
+
+fn scripted_handle_inner(
+    scripts: Vec<ScriptedResponse>,
+    context_window: u64,
+    max_completion_tokens: u32,
+    event_capacity: usize,
+) -> (SamplerHandle, ScriptedProbe) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (event_tx, _) = broadcast::channel(1024);
+    let (event_tx, _) = broadcast::channel(event_capacity);
     let sink = crate::delivery::SamplingSink::new(event_tx.clone());
     let submits = Arc::new(AtomicU32::new(0));
     let subscriptions = Arc::new(AtomicU32::new(0));
@@ -250,6 +281,44 @@ async fn run_script(
             release,
             events,
         }) => {
+            started.notify_one();
+            tokio::select! {
+                _ = release.notified() => {
+                    for ev in events {
+                        if cancel.is_cancelled() {
+                            let _ = event_tx.send(SamplingEvent::Error {
+                                request_id,
+                                error: SamplingError::Cancelled,
+                            });
+                            return;
+                        }
+                        let _ = event_tx.send(bind_request_id(ev, &request_id));
+                    }
+                }
+                _ = cancel.cancelled() => {
+                    let _ = event_tx.send(SamplingEvent::Error {
+                        request_id,
+                        error: SamplingError::Cancelled,
+                    });
+                }
+            }
+        }
+        Some(ScriptedResponse::PreludeGate(PreludeGate {
+            started,
+            release,
+            prelude,
+            events,
+        })) => {
+            for ev in prelude {
+                if cancel.is_cancelled() {
+                    let _ = event_tx.send(SamplingEvent::Error {
+                        request_id,
+                        error: SamplingError::Cancelled,
+                    });
+                    return;
+                }
+                let _ = event_tx.send(bind_request_id(ev, &request_id));
+            }
             started.notify_one();
             tokio::select! {
                 _ = release.notified() => {

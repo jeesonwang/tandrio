@@ -128,13 +128,22 @@ async fn try_hard_compact(
             HardCompactAction::FallThrough
         }
         Ok(CompactOutcome::Failed { kind, .. }) => {
+            if let Some(outcome) = budget_turn_outcome(&ctx.events) {
+                return HardCompactAction::Return(outcome);
+            }
             match kind {
                 CompactFailKind::Size => ctx.compact.suppress_sticky(),
                 CompactFailKind::Transient => ctx.compact.suppress_turn(),
             }
             HardCompactAction::FallThrough
         }
-        Ok(CompactOutcome::Cancelled) => HardCompactAction::Return(TurnOutcome::Cancelled),
+        Ok(CompactOutcome::Cancelled) => {
+            if let Some(outcome) = budget_turn_outcome(&ctx.events) {
+                HardCompactAction::Return(outcome)
+            } else {
+                HardCompactAction::Return(TurnOutcome::Cancelled)
+            }
+        }
         Err(error) => HardCompactAction::Return(persistence_outcome(&ctx.events, error)),
     }
 }
@@ -722,16 +731,29 @@ pub(crate) async fn process_conversation_turn(
                         ctx.compact.suppress_sticky();
                     }
                 }
-                Ok(CompactOutcome::Failed { kind, .. }) => match kind {
-                    CompactFailKind::Size => ctx.compact.suppress_sticky(),
-                    CompactFailKind::Transient => ctx.compact.suppress_turn(),
-                },
-                Ok(CompactOutcome::Cancelled) => return TurnOutcome::Cancelled,
+                Ok(CompactOutcome::Failed { kind, .. }) => {
+                    if let Some(outcome) = budget_turn_outcome(&ctx.events) {
+                        return outcome;
+                    }
+                    match kind {
+                        CompactFailKind::Size => ctx.compact.suppress_sticky(),
+                        CompactFailKind::Transient => ctx.compact.suppress_turn(),
+                    }
+                }
+                Ok(CompactOutcome::Cancelled) => {
+                    if let Some(outcome) = budget_turn_outcome(&ctx.events) {
+                        return outcome;
+                    }
+                    return TurnOutcome::Cancelled;
+                }
                 Err(error) => return persistence_outcome(&ctx.events, error),
             }
         }
         let request_id = uuid::Uuid::now_v7().to_string();
         let _current = CurrentRequestGuard::set(ctx.current_request_id.clone(), request_id.clone());
+        if let Some(outcome) = budget_turn_outcome(&ctx.events) {
+            return outcome;
+        }
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
@@ -768,7 +790,7 @@ pub(crate) async fn process_conversation_turn(
                     };
                 }
                 if matches!(error, SamplingError::BudgetExceeded { .. }) {
-                    ctx.events.set_stop_cause(super::events::StopCause::Error);
+                    fail_content_budget(&ctx, &cancel);
                     return TurnOutcome::Error {
                         message: error.to_string(),
                     };
@@ -957,8 +979,38 @@ pub(crate) async fn process_conversation_turn(
                 }
                 tool_turn_count = next_turn;
             }
-            ToolBatch::Stop(outcome) => return outcome,
+            ToolBatch::Stop(outcome) => {
+                if let Some(outcome) = budget_turn_outcome(&ctx.events) {
+                    return outcome;
+                }
+                return outcome;
+            }
         }
+    }
+}
+
+struct HeldText {
+    text: String,
+    reservations: Vec<protocol::ContentReservation>,
+}
+
+pub(crate) fn fail_content_budget(ctx: &TurnCtx, cancel: &CancellationToken) {
+    ctx.events.note_budget_failure();
+    if let Ok(guard) = ctx.current_request_id.lock() {
+        if let Some(request_id) = guard.as_ref() {
+            ctx.sampler.cancel(request_id);
+        }
+    }
+    cancel.cancel();
+}
+
+fn budget_turn_outcome(events: &SessionEventSender) -> Option<TurnOutcome> {
+    if events.budget_failed() {
+        Some(TurnOutcome::Error {
+            message: "content budget exceeded".into(),
+        })
+    } else {
+        None
     }
 }
 
@@ -972,7 +1024,7 @@ pub(crate) async fn drain_sample(
     // Drain events for this request until it completes, fails, is cancelled, or
     // the shared sampler event channel becomes unusable.
     let mut rx = sampler_events.lock().await;
-    let mut pending_text: Option<String> = None;
+    let mut pending_text: Option<HeldText> = None;
     let mut opened_text = false;
     loop {
         tokio::select! {
@@ -980,30 +1032,63 @@ pub(crate) async fn drain_sample(
                 // submit and this cancel are sent sequentially by the same worker;
                 // even if the actor's best-effort cancel ran before registration,
                 // this cancellation happens after submit.
-                let _ = flush_text(events, &mut pending_text, &mut opened_text);
+                let _ = flush_text(
+                    events,
+                    &sampler,
+                    cancel,
+                    request_id,
+                    &mut pending_text,
+                    &mut opened_text,
+                );
+                if let Some(outcome) = budget_turn_outcome(events) {
+                    return SampleOut::Outcome(outcome);
+                }
                 sampler.cancel(request_id);
                 return SampleOut::Outcome(TurnOutcome::Cancelled);
             }
             event = rx.recv() => match event {
                 Ok(event) => {
-                    sampler.release_delivered();
+                    let reservation = sampler.take_delivered();
                     if sampling_request_id(&event) != request_id {
+                        drop(reservation);
                         continue;
                     }
                     if events.is_reliable() {
                         if let SamplingEvent::TextDelta { text, .. } = &event {
-                            pending_text.get_or_insert_with(String::new).push_str(text);
+                            if let Some(out) = append_pending_text(
+                                events,
+                                &sampler,
+                                cancel,
+                                request_id,
+                                &mut pending_text,
+                                text,
+                                reservation,
+                            ) {
+                                return out;
+                            }
                             continue;
                         }
-                        if let Some(out) = flush_text(events, &mut pending_text, &mut opened_text) {
+                        if let Some(out) = flush_text(
+                            events,
+                            &sampler,
+                            cancel,
+                            request_id,
+                            &mut pending_text,
+                            &mut opened_text,
+                        ) {
                             return out;
                         }
                     }
-                    if let Some(out) = handle_sample_event(event, request_id, events) {
+                    if let Some(out) =
+                        handle_sample_event(event, request_id, events, &sampler, cancel)
+                    {
+                        drop(reservation);
                         return out;
                     }
+                    drop(reservation);
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    sampler.release_lagged(skipped);
                     return sample_error(events, SamplingError::Lagged);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
@@ -1018,35 +1103,94 @@ pub(crate) async fn drain_sample(
     }
 }
 
+fn append_pending_text(
+    events: &SessionEventSender,
+    sampler: &SamplerHandle,
+    cancel: &CancellationToken,
+    request_id: &str,
+    pending_text: &mut Option<HeldText>,
+    text: &str,
+    reservation: Option<protocol::ContentReservation>,
+) -> Option<SampleOut> {
+    let held = pending_text.get_or_insert_with(|| HeldText {
+        text: String::new(),
+        reservations: Vec::new(),
+    });
+    if let Some(reservation) = reservation {
+        held.reservations.push(reservation);
+    } else if let Err(()) = events.reserve_content(1, text.len()).map(|reservation| {
+        if let Some(reservation) = reservation {
+            held.reservations.push(reservation);
+        }
+    }) {
+        events.note_budget_failure();
+        sampler.cancel(request_id);
+        cancel.cancel();
+        return Some(SampleOut::Outcome(TurnOutcome::Error {
+            message: "content budget exceeded".into(),
+        }));
+    }
+    held.text.push_str(text);
+    None
+}
+
 fn flush_text(
     events: &SessionEventSender,
-    pending_text: &mut Option<String>,
+    sampler: &SamplerHandle,
+    cancel: &CancellationToken,
+    request_id: &str,
+    pending_text: &mut Option<HeldText>,
     opened_text: &mut bool,
 ) -> Option<SampleOut> {
-    let text = pending_text.take()?;
+    let held = pending_text.take()?;
     if !*opened_text && events.is_reliable() {
         if let Ok((id, source)) = events.display_id(protocol::DisplayKind::Assistant) {
             if let Some(out) = deliver_session(
                 events,
+                sampler,
+                cancel,
+                request_id,
                 SessionEvent::DisplayStarted {
                     id,
                     kind: protocol::DisplayKind::Assistant,
                     source,
                 },
+                Vec::new(),
             ) {
                 return Some(out);
             }
         }
         *opened_text = true;
     }
-    deliver_session(events, SessionEvent::TextDelta { text })
+    deliver_session(
+        events,
+        sampler,
+        cancel,
+        request_id,
+        SessionEvent::TextDelta { text: held.text },
+        held.reservations,
+    )
 }
 
-fn deliver_session(events: &SessionEventSender, event: SessionEvent) -> Option<SampleOut> {
-    match events.send(event) {
+fn deliver_session(
+    events: &SessionEventSender,
+    sampler: &SamplerHandle,
+    cancel: &CancellationToken,
+    request_id: &str,
+    event: SessionEvent,
+    reservations: Vec<protocol::ContentReservation>,
+) -> Option<SampleOut> {
+    let sent = if reservations.is_empty() {
+        events.send(event)
+    } else {
+        events.send_with_reservations(event, reservations)
+    };
+    match sent {
         Ok(()) => None,
         Err(super::events::SessionSendError::Budget(_)) => {
-            events.set_stop_cause(super::events::StopCause::Error);
+            events.note_budget_failure();
+            sampler.cancel(request_id);
+            cancel.cancel();
             Some(SampleOut::Outcome(TurnOutcome::Error {
                 message: "content budget exceeded".into(),
             }))
@@ -1063,26 +1207,57 @@ fn handle_sample_event(
     event: SamplingEvent,
     request_id: &str,
     events: &SessionEventSender,
+    sampler: &SamplerHandle,
+    cancel: &CancellationToken,
 ) -> Option<SampleOut> {
     if sampling_request_id(&event) != request_id {
         return None;
     }
     match event {
-        SamplingEvent::TextDelta { text, .. } => {
-            deliver_session(events, SessionEvent::TextDelta { text })
-        }
-        SamplingEvent::ReasoningDelta { text, .. } => {
-            deliver_session(events, SessionEvent::ReasoningDelta { text })
-        }
+        SamplingEvent::TextDelta { text, .. } => deliver_session(
+            events,
+            sampler,
+            cancel,
+            request_id,
+            SessionEvent::TextDelta { text },
+            Vec::new(),
+        ),
+        SamplingEvent::ReasoningDelta { text, .. } => deliver_session(
+            events,
+            sampler,
+            cancel,
+            request_id,
+            SessionEvent::ReasoningDelta { text },
+            Vec::new(),
+        ),
         SamplingEvent::Completed { response, .. } => Some(SampleOut::Response(response)),
         SamplingEvent::Error { error, .. } => Some(SampleOut::Error(error)),
-        SamplingEvent::StreamStarted { .. } => deliver_session(events, SessionEvent::StreamStarted),
+        SamplingEvent::StreamStarted { .. } => deliver_session(
+            events,
+            sampler,
+            cancel,
+            request_id,
+            SessionEvent::StreamStarted,
+            Vec::new(),
+        ),
         SamplingEvent::ToolCallDelta {
             tool_index, name, ..
-        } => deliver_session(events, SessionEvent::ToolCallWriting { tool_index, name }),
-        SamplingEvent::Retrying { attempt, .. } => {
-            deliver_session(events, SessionEvent::Retrying { attempt })
-        }
+        } => deliver_session(
+            events,
+            sampler,
+            cancel,
+            request_id,
+            SessionEvent::ToolCallWriting { tool_index, name },
+            Vec::new(),
+        ),
+        SamplingEvent::Retrying { attempt, .. } => deliver_session(
+            events,
+            sampler,
+            cancel,
+            request_id,
+            SessionEvent::Retrying { attempt },
+            Vec::new(),
+        ),
     }
 }
 

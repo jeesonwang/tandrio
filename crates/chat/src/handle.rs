@@ -420,6 +420,15 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    /// Prompt indexes excluded from the next model context and from compaction input.
+    pub async fn excluded_prompt_indexes(&self) -> ChatResult<std::collections::BTreeSet<u64>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ExcludedPromptIndexes { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn build_request(
         &self,
         tools: Vec<ToolSpec>,

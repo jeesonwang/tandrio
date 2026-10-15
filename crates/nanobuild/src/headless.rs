@@ -69,6 +69,7 @@ pub async fn run_headless(
                     {
                         saw_turn_end = true;
                     }
+                    events.finish_write();
                 }
                 None => saw_turn_end = true,
             }
@@ -116,6 +117,7 @@ pub async fn run_headless(
             &mut latest_todo_generation,
             &mut images_omitted_noted,
         );
+        events.finish_write();
     }
     if let Ok(rows) = handle.subagents().await {
         for row in rows {

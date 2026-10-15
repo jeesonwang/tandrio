@@ -15,6 +15,10 @@ pub struct ModelContextBoundary {
     prompts: BTreeMap<String, u64>,
     #[serde(default)]
     excluded: BTreeSet<String>,
+    /// Epoch this boundary was written for. A mismatch means the indexes belong
+    /// to a replaced history and must not exclude the restored turns.
+    #[serde(default)]
+    history_epoch: u64,
 }
 
 impl ModelContextBoundary {
@@ -30,7 +34,11 @@ impl ModelContextBoundary {
         self.prompts.insert(prompt_id.to_string(), prompt_index);
     }
 
-    pub fn exclude(&mut self, prompt_id: &str) {
+    pub fn exclude(&mut self, prompt_id: &str, items: &[ConversationItem], history_epoch: u64) {
+        if self.history_epoch != history_epoch {
+            self.rebind(items, history_epoch);
+        }
+        self.history_epoch = history_epoch;
         self.excluded.insert(prompt_id.to_string());
     }
 
@@ -39,6 +47,35 @@ impl ModelContextBoundary {
             .iter()
             .filter_map(|prompt_id| self.prompts.get(prompt_id).copied())
             .collect()
+    }
+
+    /// Indexes that still name a user turn in `items` for this epoch.
+    pub fn applicable_indexes(
+        &self,
+        items: &[ConversationItem],
+        history_epoch: u64,
+    ) -> BTreeSet<u64> {
+        if self.history_epoch != history_epoch {
+            return BTreeSet::new();
+        }
+        let live = live_user_indexes(items);
+        self.excluded_indexes()
+            .into_iter()
+            .filter(|index| live.contains(index))
+            .collect()
+    }
+
+    /// Drop exclusions whose prompt index is not on the current items, and stamp
+    /// the epoch that replaced or rewound the history.
+    pub fn rebind(&mut self, items: &[ConversationItem], history_epoch: u64) {
+        let live = live_user_indexes(items);
+        self.prompts.retain(|_, index| live.contains(index));
+        self.excluded.retain(|prompt_id| {
+            self.prompts
+                .get(prompt_id)
+                .is_some_and(|index| live.contains(index))
+        });
+        self.history_epoch = history_epoch;
     }
 
     pub fn store(&self, session: &Path) -> ChatResult<()> {
@@ -58,6 +95,16 @@ pub fn boundary_path(session: &Path) -> PathBuf {
     let mut name = session.file_name().unwrap_or_default().to_os_string();
     name.push(".model-context");
     session.with_file_name(name)
+}
+
+fn live_user_indexes(items: &[ConversationItem]) -> BTreeSet<u64> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::User(user) => user.prompt_index,
+            _ => None,
+        })
+        .collect()
 }
 
 pub fn omit_excluded_turns(

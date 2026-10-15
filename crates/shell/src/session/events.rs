@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -267,7 +267,7 @@ struct Outbox {
 }
 
 struct Inflight {
-    reservation: Option<ContentReservation>,
+    reservations: Vec<ContentReservation>,
     outbox_items: usize,
     outbox_bytes: usize,
 }
@@ -278,6 +278,7 @@ struct DeliveryShared {
     outbox: Mutex<Outbox>,
     stop_cause: Mutex<Option<StopCause>>,
     identity: Mutex<EventIdentity>,
+    budget_failed: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -301,6 +302,9 @@ pub struct SessionEventReceiver {
     rx: mpsc::UnboundedReceiver<SessionEvent>,
     pending_tool_output_cost: Arc<AtomicUsize>,
     shared: Arc<DeliveryShared>,
+    /// Content reservations for events already dequeued. They stay charged until
+    /// [`Self::finish_write`] after the bytes have been written.
+    pending_content: VecDeque<Vec<ContentReservation>>,
 }
 
 pub fn session_event_channel() -> (SessionEventSender, SessionEventReceiver) {
@@ -318,6 +322,7 @@ fn session_event_channel_with_limit(
         outbox: Mutex::new(Outbox { items: 0, bytes: 0 }),
         stop_cause: Mutex::new(None),
         identity: Mutex::new(EventIdentity::new(String::new(), String::new())),
+        budget_failed: AtomicBool::new(false),
     });
     (
         SessionEventSender {
@@ -330,6 +335,7 @@ fn session_event_channel_with_limit(
             rx,
             pending_tool_output_cost,
             shared,
+            pending_content: VecDeque::new(),
         },
     )
 }
@@ -371,6 +377,15 @@ impl SessionEventSender {
         identity.bind_session(session_path, history_epoch);
     }
 
+    /// Update the epoch used by later sources. Already written projection rows stay.
+    pub fn set_history_epoch(&self, history_epoch: u64) {
+        self.shared
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_history_epoch(history_epoch);
+    }
+
     pub fn set_turn(&self, turn_id: &str) {
         self.shared
             .identity
@@ -401,6 +416,30 @@ impl SessionEventSender {
         Ok((id, source))
     }
 
+    pub fn note_budget_failure(&self) {
+        self.shared.budget_failed.store(true, Ordering::Release);
+        self.set_stop_cause(StopCause::Error);
+    }
+
+    pub fn budget_failed(&self) -> bool {
+        self.shared.budget_failed.load(Ordering::Acquire)
+    }
+
+    pub fn clear_budget_failure(&self) {
+        self.shared.budget_failed.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn reserve_content(
+        &self,
+        items: usize,
+        bytes: usize,
+    ) -> Result<Option<ContentReservation>, ()> {
+        let Some(budget) = self.budget() else {
+            return Ok(None);
+        };
+        budget.try_reserve(items, bytes).map(Some).map_err(|_| ())
+    }
+
     pub fn set_stop_cause(&self, cause: StopCause) {
         *self
             .shared
@@ -429,7 +468,7 @@ impl SessionEventSender {
     #[allow(clippy::result_large_err)]
     pub fn send(&self, event: SessionEvent) -> Result<(), SessionSendError> {
         if self.is_reliable() {
-            return self.send_reliable(event);
+            return self.send_reliable(event, Vec::new());
         }
         let cost = tool_output_cost(&event);
         if cost > 0 && !self.reserve_tool_output(cost) {
@@ -447,19 +486,35 @@ impl SessionEventSender {
         }
     }
 
-    fn send_reliable(&self, event: SessionEvent) -> Result<(), SessionSendError> {
+    pub(crate) fn send_with_reservations(
+        &self,
+        event: SessionEvent,
+        reservations: Vec<ContentReservation>,
+    ) -> Result<(), SessionSendError> {
+        if self.is_reliable() {
+            return self.send_reliable(event, reservations);
+        }
+        self.send(event)
+    }
+
+    fn send_reliable(
+        &self,
+        event: SessionEvent,
+        carried: Vec<ContentReservation>,
+    ) -> Result<(), SessionSendError> {
         let control = event_is_control(&event);
         let bytes = event_payload_bytes(&event);
-        let budget = self.budget();
-        let reservation = if control {
-            None
-        } else if let Some(budget) = budget.as_ref() {
+        let reservations = if !carried.is_empty() {
+            carried
+        } else if control {
+            Vec::new()
+        } else if let Some(budget) = self.budget().as_ref() {
             match budget.try_reserve(1, bytes) {
-                Ok(reservation) => Some(reservation),
+                Ok(reservation) => vec![reservation],
                 Err(_) => return Err(SessionSendError::Budget(event)),
             }
         } else {
-            None
+            Vec::new()
         };
         if !self.acquire_outbox(control, 1, bytes) {
             return Err(SessionSendError::Budget(event));
@@ -471,7 +526,7 @@ impl SessionEventSender {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push_back(Inflight {
-                        reservation,
+                        reservations,
                         outbox_items: 1,
                         outbox_bytes: bytes,
                     });
@@ -564,17 +619,22 @@ impl WeakSessionEventSender {
 impl SessionEventReceiver {
     pub async fn recv(&mut self) -> Option<SessionEvent> {
         let event = self.rx.recv().await?;
-        self.release_held(&event);
+        self.detach_content(&event);
         Some(event)
     }
 
     pub fn try_recv(&mut self) -> Result<SessionEvent, mpsc::error::TryRecvError> {
         let event = self.rx.try_recv()?;
-        self.release_held(&event);
+        self.detach_content(&event);
         Ok(event)
     }
 
-    fn release_held(&self, event: &SessionEvent) {
+    /// Release one dequeued event's content reservation after its bytes are written.
+    pub fn finish_write(&mut self) {
+        self.pending_content.pop_front();
+    }
+
+    fn detach_content(&mut self, event: &SessionEvent) {
         self.release_tool_output(event);
         let Some(inflight) = self
             .shared
@@ -592,7 +652,7 @@ impl SessionEventReceiver {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         outbox.items = outbox.items.saturating_sub(inflight.outbox_items);
         outbox.bytes = outbox.bytes.saturating_sub(inflight.outbox_bytes);
-        drop(inflight.reservation);
+        self.pending_content.push_back(inflight.reservations);
     }
 
     fn release_tool_output(&self, event: &SessionEvent) {

@@ -41,12 +41,25 @@ impl SamplingSink {
             .clone()
     }
 
-    pub(crate) fn release_one(&self) {
+    pub(crate) fn take_one(&self) -> Option<ContentReservation> {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .items
+            .pop_front()
+    }
+
+    /// Drop `n` skipped inflight reservations. `Lagged(n)` did not deliver them.
+    pub(crate) fn release_n(&self, n: u64) {
         let mut inflight = self
             .inflight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inflight.items.pop_front();
+        for _ in 0..n {
+            if inflight.items.pop_front().is_none() {
+                break;
+            }
+        }
     }
 
     /// Reserve a transient copy such as parsed JSON or decoded pixels.

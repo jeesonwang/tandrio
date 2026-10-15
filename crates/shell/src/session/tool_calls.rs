@@ -19,7 +19,8 @@ use tools::{
     MCP_STATUS_RUNNING,
 };
 
-use super::turn::persistence_outcome;
+use super::events::SessionSendError;
+use super::turn::{fail_content_budget, persistence_outcome};
 use super::{SessionEvent, TurnCtx, TurnOutcome};
 
 // Slow UI consumers may lose preview deltas; the capped final ToolResult remains available.
@@ -858,24 +859,34 @@ async fn execute_prepared(
         call_id: call_id.clone(),
         phase: InvocationPhase::Running,
     });
-    let _ = ctx.events.send(SessionEvent::ToolStarted {
+    if let Err(SessionSendError::Budget(_)) = ctx.events.send(SessionEvent::ToolStarted {
         call_id: call_id.clone(),
         name: name.clone(),
         summary: started_summary,
         display: started,
-    });
+    }) {
+        fail_content_budget(&ctx, &cancel);
+        return cancelled_execution(&name, &prepared.origin, &prepared.args);
+    }
     let (out_tx, mut out_rx) = mpsc::channel::<ToolOutputDelta>(TOOL_OUTPUT_CHANNEL_CAPACITY);
     let events = ctx.events.clone();
+    let pump_ctx = ctx.clone();
+    let pump_cancel = cancel.clone();
     let pump_call_id = call_id.clone();
     let pump_name = name.clone();
     let mut pump = UnattachedPump {
         handle: Some(tokio::spawn(async move {
             while let Some(delta) = out_rx.recv().await {
-                let _ = events.send(SessionEvent::ToolOutputDelta {
-                    call_id: pump_call_id.clone(),
-                    name: pump_name.clone(),
-                    text: delta.text,
-                });
+                if let Err(SessionSendError::Budget(_)) =
+                    events.send(SessionEvent::ToolOutputDelta {
+                        call_id: pump_call_id.clone(),
+                        name: pump_name.clone(),
+                        text: delta.text,
+                    })
+                {
+                    fail_content_budget(&pump_ctx, &pump_cancel);
+                    break;
+                }
             }
         })),
     };
@@ -968,6 +979,11 @@ async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> 
     }
     if let Err(error) = persist_agents_md_reminder(ctx, &discovered).await {
         return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
+    }
+    if ctx.events.budget_failed() {
+        return ToolBatch::Stop(TurnOutcome::Error {
+            message: "content budget exceeded".into(),
+        });
     }
     if cancelled {
         ToolBatch::Stop(TurnOutcome::Cancelled)

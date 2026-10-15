@@ -11,7 +11,10 @@ use protocol::{
     ApiBackend, ContentBudget, ConversationItem, ConversationRequest, ConversationResponse,
     ProviderScope, ToolCall,
 };
-use sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedProbe, ScriptedResponse};
+use sampler::{
+    scripted_handle, scripted_handle_with_event_capacity, PreludeGate, SamplingError,
+    SamplingEvent, ScriptedProbe, ScriptedResponse,
+};
 use shell::{
     AgentHost, EventDeliveryPolicy, FollowUpRoute, SessionCommand, SessionEvent, SessionHandle,
     SessionWiring, StopCause, TurnOutcome,
@@ -200,6 +203,7 @@ async fn reliable_events_preserve_identity_and_stop() {
     let collector = tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             collect_into.lock().expect("events").push(event);
+            events.finish_write();
         }
     });
 
@@ -410,4 +414,459 @@ async fn reliable_events_preserve_identity_and_stop() {
 
     let pending_bytes_after_cleanup = budget.snapshot().bytes;
     assert_eq!(pending_bytes_after_cleanup, 0);
+}
+
+#[tokio::test]
+async fn holding_release_blocks_idle_queue_send_now() {
+    let budget = ContentBudget::new(64, 32 * 1024);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let scripts = vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("first", vec![]),
+            }],
+        },
+        completed_text("second"),
+    ];
+    let (handle, probe, _) = spawn_reliable(budget, scripts).await;
+    let mut events = handle.subscribe().unwrap();
+    let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
+    let first = send_prompt(&handle, "p-hold", "first prompt");
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("first sample starts");
+    let second = send_prompt(&handle, "p-queued", "queued prompt");
+    release.notify_one();
+    let first_outcome = timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first turn")
+        .unwrap();
+    assert!(matches!(first_outcome, TurnOutcome::Completed { .. }));
+    let submits = probe.submits.load(Ordering::SeqCst);
+    handle.queue_send_now("p-queued".into());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        submits,
+        "queue_send_now must not start the next turn while release is held"
+    );
+    release_turn(&handle, "p-hold");
+    let second_outcome = timeout(Duration::from_secs(5), second)
+        .await
+        .expect("queued turn after release")
+        .unwrap();
+    assert_eq!(
+        second_outcome,
+        TurnOutcome::Completed {
+            final_text: "second".into()
+        }
+    );
+    release_turn(&handle, "p-queued");
+    handle.send(SessionCommand::Shutdown);
+    drain.abort();
+}
+
+#[tokio::test]
+async fn merged_text_keeps_content_reservation_until_flushed() {
+    let budget = ContentBudget::new(32, 4096);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let scripts = vec![ScriptedResponse::PreludeGate(PreludeGate {
+        started: started.clone(),
+        release: release.clone(),
+        prelude: vec![SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: "aa".into(),
+        }],
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("aa", vec![]),
+        }],
+    })];
+    let (handle, _, _) = spawn_reliable(budget.clone(), scripts).await;
+    let _events = handle.subscribe().unwrap();
+    let prompt = send_prompt(&handle, "p-pend", "hi");
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("prelude sent");
+    let mut saw_zero = false;
+    let mut saw_positive = false;
+    for _ in 0..20 {
+        let bytes = budget.snapshot().bytes;
+        if bytes == 0 {
+            saw_zero = true;
+        }
+        if bytes >= 2 {
+            saw_positive = true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_positive,
+        "sampler reservation was never charged for the pending delta"
+    );
+    assert!(
+        !saw_zero,
+        "merged pending text dropped its content reservation"
+    );
+    release.notify_one();
+    let _ = timeout(Duration::from_secs(5), prompt).await;
+    release_turn(&handle, "p-pend");
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn lagged_sampler_events_release_skipped_reservations() {
+    let budget = ContentBudget::new(16, 100);
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let scripts = vec![ScriptedResponse::Events(
+        (0..5)
+            .map(|_| SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "abcd".into(),
+            })
+            .collect(),
+    )];
+    let (sampler, _) = scripted_handle_with_event_capacity(scripts, 1);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(budget.clone()),
+    );
+    let _events = handle.subscribe().unwrap();
+    let prompt = send_prompt(&handle, "p-lag", "lag");
+    let outcome = timeout(Duration::from_secs(5), prompt)
+        .await
+        .expect("lagged turn")
+        .unwrap();
+    assert!(
+        matches!(outcome, TurnOutcome::Error { .. }),
+        "lag is an error, got {outcome:?}"
+    );
+    assert_ne!(outcome, TurnOutcome::Cancelled);
+    assert_eq!(
+        budget.snapshot().bytes,
+        4,
+        "Lagged(n) must release n inflight reservations and keep only the unread tail"
+    );
+    release_turn(&handle, "p-lag");
+    handle.send(SessionCommand::Shutdown);
+    std::mem::forget(dir);
+}
+
+#[tokio::test]
+async fn reliable_tool_output_budget_is_resource_error_not_cancel() {
+    let budget = ContentBudget::new(32, 64);
+    let scripts = vec![
+        completed_with_calls(vec![tool_call(
+            "bash-1",
+            "bash",
+            r#"{"command":"printf '%4000s' ''"}"#,
+        )]),
+        completed_text("after-tool"),
+    ];
+    let (handle, probe, _) = spawn_reliable(budget, scripts).await;
+    let mut events = handle.subscribe().unwrap();
+    let outcome_rx = send_prompt(&handle, "p-budget", "run it");
+    let outcome = timeout(Duration::from_secs(5), outcome_rx)
+        .await
+        .expect("budget turn")
+        .unwrap();
+    assert!(
+        matches!(outcome, TurnOutcome::Error { .. }),
+        "tool output budget failure must be a resource error, got {outcome:?}"
+    );
+    assert_ne!(outcome, TurnOutcome::Cancelled);
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        1,
+        "budget failure must cancel the turn before the next sample"
+    );
+    let mut cause = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(100), events.recv()).await {
+            Ok(Some(SessionEvent::Stopped {
+                prompt_id,
+                cause: stop,
+            })) if prompt_id == "p-budget" => {
+                cause = Some(stop);
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert_eq!(cause, Some(StopCause::Error));
+    release_turn(&handle, "p-budget");
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn restored_epoch_binds_display_source_and_rewind_keeps_old_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let path = cwd.join("session.jsonl");
+    {
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        drop(chat);
+    }
+    let mut meta = chat::usage::SessionMeta::new(1, 1, chat::usage::TokenLedger::default());
+    meta.history_epoch = 4;
+    chat::usage::write_meta_atomic(&chat::usage::meta_path_for(&path), &meta).unwrap();
+    let chat = ChatStateHandle::load(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    assert_eq!(chat.history_epoch().await.unwrap(), 4);
+    let budget = ContentBudget::new(64, 32 * 1024);
+    let (sampler, _) = scripted_handle(vec![
+        ScriptedResponse::Events(vec![
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "hi".into(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("hi", vec![]),
+            },
+        ]),
+        ScriptedResponse::Events(vec![
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "next".into(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("next", vec![]),
+            },
+        ]),
+    ]);
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(budget),
+    );
+    let mut events = handle.subscribe().unwrap();
+    let first = send_prompt(&handle, "p-epoch", "hello");
+    let first_epoch = timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::DisplayStarted { source, .. }) => return source.history_epoch,
+                Some(_) => {}
+                None => panic!("event stream closed"),
+            }
+        }
+    })
+    .await
+    .expect("display source");
+    assert_eq!(
+        first_epoch, 4,
+        "restored history epoch must bind the live source"
+    );
+    let first_outcome = timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first turn")
+        .unwrap();
+    assert!(matches!(first_outcome, TurnOutcome::Completed { .. }));
+    release_turn(&handle, "p-epoch");
+    let projection_path = cwd.join("session.jsonl.projection");
+    let projection_before = std::fs::read_to_string(&projection_path).unwrap_or_default();
+    assert!(
+        projection_before.contains("\"history_epoch\":4"),
+        "projection={projection_before}"
+    );
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target: None,
+        respond_to: tx,
+    });
+    let report = timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("rewind")
+        .unwrap();
+    assert_eq!(report.message, "rewound", "{report:?}");
+    let second = send_prompt(&handle, "p-after", "again");
+    let second_epoch = timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::DisplayStarted { source, .. }) => return source.history_epoch,
+                Some(_) => {}
+                None => panic!("event stream closed"),
+            }
+        }
+    })
+    .await
+    .expect("second display source");
+    assert_eq!(second_epoch, chat.history_epoch().await.unwrap());
+    assert!(second_epoch > first_epoch);
+    let _ = timeout(Duration::from_secs(5), second).await;
+    release_turn(&handle, "p-after");
+    let projection_after = std::fs::read_to_string(&projection_path).unwrap_or_default();
+    assert!(
+        projection_after.contains(&projection_before),
+        "rewind must not rewrite projection rows already written\nbefore={projection_before}\nafter={projection_after}"
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+#[tokio::test]
+async fn compaction_omits_refused_text_and_rewind_drops_stale_exclusion() {
+    let budget = ContentBudget::new(128, 64 * 1024);
+    let summary = format!("<summary>\nkept going\n{}\n</summary>", "y".repeat(500));
+    let scripts = vec![
+        completed_text("ok-a"),
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::ProviderRefusal {
+                message: "Provider finish_reason: refusal".into(),
+            },
+        }]),
+        completed_text("ok-b"),
+        completed_text(&summary),
+    ];
+    let (handle, probe, _cwd) = spawn_reliable(budget, scripts).await;
+    let mut events = handle.subscribe().unwrap();
+    let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
+    let kept = send_prompt(&handle, "p-kept", "kept-user-turn");
+    timeout(Duration::from_secs(5), kept)
+        .await
+        .unwrap()
+        .unwrap();
+    release_turn(&handle, "p-kept");
+    let refused = send_prompt(&handle, "p-refused", REFUSED_PROMPT);
+    timeout(Duration::from_secs(5), refused)
+        .await
+        .unwrap()
+        .unwrap();
+    release_turn(&handle, "p-refused");
+    let tail = send_prompt(&handle, "p-tail", "tail-user-turn");
+    timeout(Duration::from_secs(5), tail)
+        .await
+        .unwrap()
+        .unwrap();
+    release_turn(&handle, "p-tail");
+
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    let compact = timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("compact")
+        .unwrap();
+    assert!(compact.is_ok(), "{compact:?}");
+    let requests = probe.captured_requests();
+    let summarizer = requests
+        .iter()
+        .find(|request| context_text(request).contains("Primary Request and Intent"))
+        .expect("summarizer request");
+    let summarized = context_text(summarizer);
+    assert!(
+        !summarized.contains(REFUSED_PROMPT),
+        "refused turn entered the summary input: {summarized}"
+    );
+    assert!(summarized.contains("kept-user-turn"));
+    handle.send(SessionCommand::Shutdown);
+    drain.abort();
+}
+
+#[tokio::test]
+async fn rewind_restamps_exclusion_boundary_for_the_new_epoch() {
+    let budget = ContentBudget::new(64, 32 * 1024);
+    let scripts = vec![
+        completed_text("ok-a"),
+        ScriptedResponse::Events(vec![SamplingEvent::Error {
+            request_id: String::new(),
+            error: SamplingError::ProviderRefusal {
+                message: "Provider finish_reason: refusal".into(),
+            },
+        }]),
+    ];
+    let (handle, _, cwd) = spawn_reliable(budget, scripts).await;
+    let mut events = handle.subscribe().unwrap();
+    let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
+    let kept = send_prompt(&handle, "p-kept", "kept-user-turn");
+    timeout(Duration::from_secs(5), kept)
+        .await
+        .unwrap()
+        .unwrap();
+    release_turn(&handle, "p-kept");
+    let refused = send_prompt(&handle, "p-refused", REFUSED_PROMPT);
+    timeout(Duration::from_secs(5), refused)
+        .await
+        .unwrap()
+        .unwrap();
+    release_turn(&handle, "p-refused");
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::GetItems { respond_to: tx });
+    let items = timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("items")
+        .unwrap()
+        .unwrap();
+    let refused_index = items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::User(user) if user.content.contains(REFUSED_PROMPT) => {
+                user.prompt_index
+            }
+            _ => None,
+        })
+        .expect("refused prompt index");
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target: Some(refused_index),
+        respond_to: tx,
+    });
+    let report = timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("rewind")
+        .unwrap();
+    assert_eq!(report.message, "rewound", "{report:?}");
+    let meta: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(cwd.join("session.jsonl.meta.json")).unwrap_or_default(),
+    )
+    .unwrap_or(serde_json::Value::Null);
+    let epoch = meta
+        .get("history_epoch")
+        .and_then(|epoch| epoch.as_u64())
+        .expect("chat epoch");
+    assert!(epoch > 0, "rewind must advance history epoch, meta={meta}");
+    let boundary =
+        std::fs::read_to_string(cwd.join("session.jsonl.model-context")).unwrap_or_default();
+    let value: serde_json::Value =
+        serde_json::from_str(&boundary).unwrap_or(serde_json::Value::Null);
+    assert_eq!(
+        value.get("history_epoch").and_then(|epoch| epoch.as_u64()),
+        Some(epoch),
+        "rewind must restamp the exclusion boundary, file={boundary}"
+    );
+    let excluded = value
+        .get("excluded")
+        .and_then(|ids| ids.as_array())
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        excluded.iter().all(|id| id.as_str() != Some("p-refused")),
+        "an index that is gone must not keep excluding a restored turn: {boundary}"
+    );
+    handle.send(SessionCommand::Shutdown);
+    drain.abort();
 }

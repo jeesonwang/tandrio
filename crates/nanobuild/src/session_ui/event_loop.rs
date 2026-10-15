@@ -385,6 +385,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         }
                     }
                     rt.apply_prompt_lifecycle(&event, view);
+                    events.finish_write();
                     if matches!(event, SessionEvent::PromptStarted { .. }) {
                         rt.images_omitted_noted = false;
                     }

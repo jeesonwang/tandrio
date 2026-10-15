@@ -390,11 +390,11 @@ pub(crate) async fn run(
                 let _ = reply.send(result);
             }
             ChatCommand::ExcludeTurn { prompt_id, reply } => {
-                boundary.exclude(&prompt_id);
-                let filtered =
-                    crate::model_context::omit_excluded_turns(&items, &boundary.excluded_indexes());
+                boundary.exclude(&prompt_id, &items, history_epoch);
+                let indexes = boundary.applicable_indexes(&items, history_epoch);
+                let filtered = crate::model_context::omit_excluded_turns(&items, &indexes);
                 ledger.reset_after_exclusion(
-                    estimate_items_tokens_excluding(&filtered, &boundary.excluded_indexes()),
+                    estimate_items_tokens_excluding(&filtered, &indexes),
                     filtered.len() as u64,
                 );
                 let result = match persistence.session_path() {
@@ -407,9 +407,14 @@ pub(crate) async fn run(
                 let _ = reply.send(snapshot(&failed, || history_epoch));
             }
             ChatCommand::ModelContextItems { reply } => {
-                let indexes = boundary.excluded_indexes();
+                let indexes = boundary.applicable_indexes(&items, history_epoch);
                 let _ = reply.send(snapshot(&failed, || {
                     crate::model_context::omit_excluded_turns(&items, &indexes)
+                }));
+            }
+            ChatCommand::ExcludedPromptIndexes { reply } => {
+                let _ = reply.send(snapshot(&failed, || {
+                    boundary.applicable_indexes(&items, history_epoch)
                 }));
             }
             ChatCommand::Items { reply } => {
@@ -451,21 +456,23 @@ pub(crate) async fn run(
                 } else {
                     next
                 };
-                let _ = reply.send(
-                    replace(
-                        &mut persistence,
-                        &mut items,
-                        &ledger,
-                        &mut failed,
-                        &mut meta_dirty,
-                        &rewind_pause,
-                        &mut history_epoch,
-                        &notices,
-                        next_prompt_index,
-                        next,
-                    )
-                    .await,
-                );
+                let result = replace(
+                    &mut persistence,
+                    &mut items,
+                    &ledger,
+                    &mut failed,
+                    &mut meta_dirty,
+                    &rewind_pause,
+                    &mut history_epoch,
+                    &notices,
+                    next_prompt_index,
+                    next,
+                )
+                .await;
+                if result.is_ok() {
+                    store_boundary(&mut boundary, &persistence, &items, history_epoch);
+                }
+                let _ = reply.send(result);
             }
             ChatCommand::DiscardUnacceptedPrompt {
                 prompt_index,
@@ -495,6 +502,7 @@ pub(crate) async fn run(
                     .await;
                     if result.is_ok() {
                         ledger = previous_ledger;
+                        store_boundary(&mut boundary, &persistence, &items, history_epoch);
                     }
                     result
                 } else {
@@ -586,19 +594,21 @@ pub(crate) async fn run(
                 );
             }
             ChatCommand::CommitRewind { txn_id, reply } => {
-                let _ = reply.send(
-                    commit_rewind(
-                        &mut persistence,
-                        &mut items,
-                        &mut ledger,
-                        &mut rewind_history,
-                        &mut failed,
-                        &mut rewind_pause,
-                        &mut history_epoch,
-                        txn_id,
-                    )
-                    .await,
-                );
+                let result = commit_rewind(
+                    &mut persistence,
+                    &mut items,
+                    &mut ledger,
+                    &mut rewind_history,
+                    &mut failed,
+                    &mut rewind_pause,
+                    &mut history_epoch,
+                    txn_id,
+                )
+                .await;
+                if result.is_ok() {
+                    store_boundary(&mut boundary, &persistence, &items, history_epoch);
+                }
+                let _ = reply.send(result);
             }
             ChatCommand::AbortRewind { txn_id, reply } => {
                 let _ = reply.send(abort_rewind(&mut rewind_pause, txn_id).await);
@@ -651,24 +661,26 @@ pub(crate) async fn run(
                 budget,
                 reply,
             } => {
-                let _ = reply.send(
-                    commit_compact(
-                        &mut persistence,
-                        &mut items,
-                        &mut ledger,
-                        &mut failed,
-                        &mut meta_dirty,
-                        &rewind_pause,
-                        &mut history_epoch,
-                        &notices,
-                        next_prompt_index,
-                        &extension_context,
-                        snapshot,
-                        candidate,
-                        budget,
-                    )
-                    .await,
-                );
+                let result = commit_compact(
+                    &mut persistence,
+                    &mut items,
+                    &mut ledger,
+                    &mut failed,
+                    &mut meta_dirty,
+                    &rewind_pause,
+                    &mut history_epoch,
+                    &notices,
+                    next_prompt_index,
+                    &extension_context,
+                    snapshot,
+                    candidate,
+                    budget,
+                )
+                .await;
+                if result.is_ok() {
+                    store_boundary(&mut boundary, &persistence, &items, history_epoch);
+                }
+                let _ = reply.send(result);
             }
             ChatCommand::CommitSample {
                 anchor,
@@ -1123,6 +1135,18 @@ async fn replace(
     }
 }
 
+fn store_boundary(
+    boundary: &mut crate::model_context::ModelContextBoundary,
+    persistence: &ChatPersistence,
+    items: &[ConversationItem],
+    history_epoch: u64,
+) {
+    boundary.rebind(items, history_epoch);
+    if let Some(path) = persistence.session_path() {
+        let _ = boundary.store(path);
+    }
+}
+
 fn snapshot<T>(failed: &Option<String>, build: impl FnOnce() -> T) -> ChatResult<T> {
     if let Some(msg) = failed {
         Err(ChatError::PersistenceFailed(msg.clone()))
@@ -1152,8 +1176,10 @@ async fn repair_and_build(
         let rewrite = persistence.rewrite(items).await;
         recover_committed_rewrite(persistence, rewrite, failed).await?;
     }
-    let mut request_items =
-        crate::model_context::omit_excluded_turns(items, &boundary.excluded_indexes());
+    let mut request_items = crate::model_context::omit_excluded_turns(
+        items,
+        &boundary.applicable_indexes(items, history_epoch),
+    );
     attach_extension_context(&mut request_items, &extension_context);
     ledger.invalidate_if_generation_changed(extension_generation(&extension_context));
     let mut request = protocol::ConversationRequest::new(provider_scope, request_items, tools);

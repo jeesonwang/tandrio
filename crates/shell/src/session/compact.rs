@@ -7,7 +7,7 @@ use std::time::Instant;
 use chat::{
     assemble_compacted_history_with, drop_extra_compaction_reminders, estimate_items_tokens,
     fit_conversation_to_budget, fit_skeleton_working_tail, is_compactable, last_user_index,
-    prepare_compact_history, prepare_lossy_history, ChatError, CompactAssembleError,
+    prepare_compact_history_excluding, prepare_lossy_history, ChatError, CompactAssembleError,
     CompactAssembleOptions, CompactCommitBudget, CompactSnapshot, WORKING_TAIL_TOKEN_BUDGET,
 };
 use protocol::{ConversationItem, ConversationRequest, ProviderScope, ToolChoice};
@@ -17,7 +17,8 @@ use tools::{
     parse_agents_md_discovery_reminder, workspace_display_path, TaskSnapshot, AGENTS_MD_FILENAME,
 };
 
-use super::turn::{drain_sample, CurrentRequestGuard, SampleOut};
+use super::events::SessionSendError;
+use super::turn::{drain_sample, fail_content_budget, CurrentRequestGuard, SampleOut};
 use super::{
     session_event_channel, SessionEvent, SessionEventSender, SessionOperation, TurnCtx, TurnOutcome,
 };
@@ -140,10 +141,19 @@ pub async fn compact_chat(
             after_tokens: *after_tokens,
         });
         if let Some((id, _)) = compaction_id {
-            let _ = ctx.events.send(SessionEvent::CompactionSummary {
-                id: id.clone(),
-                text: format!("{before_tokens} -> {after_tokens}"),
-            });
+            let summary = format!("{before_tokens} -> {after_tokens}");
+            if let Err(SessionSendError::Budget(_)) =
+                ctx.events.send(SessionEvent::CompactionSummary {
+                    id: id.clone(),
+                    text: summary,
+                })
+            {
+                fail_content_budget(ctx, cancel);
+                return Ok(CompactOutcome::Failed {
+                    message: "content budget exceeded".into(),
+                    kind: CompactFailKind::Transient,
+                });
+            }
             let _ = ctx.events.send(SessionEvent::CompactionFinished { id });
         }
     }
@@ -327,6 +337,7 @@ async fn compact_full_replace(
     if cancel.is_cancelled() {
         return Ok(CompactOutcome::Cancelled);
     }
+    let excluded = ctx.chat.excluded_prompt_indexes().await?;
     let context_window = ctx.sampler.context_window();
     let (quiet_events, _quiet_rx) = session_event_channel();
     let prompt = ConversationItem::user(build_summarizer_prompt(focus));
@@ -356,7 +367,10 @@ async fn compact_full_replace(
             .cloned()
             .collect();
         let summary_filter = protocol::filter_images_for_model(
-            &prepare_compact_history(summarizer_source(&items, &retained_notices)),
+            &prepare_compact_history_excluding(
+                summarizer_source(&items, &retained_notices),
+                &excluded,
+            ),
             ctx.accepts_images,
         );
         let summary_omitted = summary_filter.omitted;
@@ -594,6 +608,9 @@ async fn compact_full_replace(
         }),
     };
     let committed = ctx.chat.commit_compact(snapshot, fitted, budget).await?;
+    if let Ok(epoch) = ctx.chat.history_epoch().await {
+        ctx.events.set_history_epoch(epoch);
+    }
     let request_tokens = estimate_candidate_request_tokens(
         &committed,
         tools,
