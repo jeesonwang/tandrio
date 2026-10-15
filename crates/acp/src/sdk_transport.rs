@@ -69,9 +69,9 @@ struct State {
     // Survives flush so a caller can still name a response ticket after the
     // queue entry has been popped.
     last_response: HashMap<String, WriteTicket>,
-    // A notification reserved by the outbox keeps this id through admit.
-    arm_pin: bool,
-    pinned_ticket: Option<WriteTicket>,
+    // The outbox records which tickets a flush confirmed so it can release slots.
+    track_flushed_tokens: bool,
+    flushed_tokens: Vec<u64>,
 }
 
 struct ControlInner {
@@ -114,8 +114,8 @@ impl SdkTransportControl {
                     response_flush: HashMap::new(),
                     last_notification: None,
                     last_response: HashMap::new(),
-                    arm_pin: false,
-                    pinned_ticket: None,
+                    track_flushed_tokens: false,
+                    flushed_tokens: Vec::new(),
                 }),
                 paused: AtomicBool::new(false),
                 accepted: AtomicUsize::new(0),
@@ -189,7 +189,7 @@ impl SdkTransportControl {
         Ok(())
     }
 
-    /// Reserve a notification id before the SDK admits the frame.
+    /// Reserve an id from the same counter the SDK uses when it mints one.
     pub(crate) fn reserve_ticket(&self) -> WriteTicket {
         let mut state = self.inner.state.lock().expect("transport budget");
         let ticket = WriteTicket {
@@ -199,11 +199,40 @@ impl SdkTransportControl {
         ticket
     }
 
-    /// The next notification admission uses `ticket` instead of minting one.
-    pub(crate) fn use_reserved_ticket(&self, ticket: WriteTicket) {
+    pub(crate) fn enable_flush_tracking(&self) {
+        self.inner
+            .state
+            .lock()
+            .expect("transport budget")
+            .track_flushed_tokens = true;
+    }
+
+    /// Admit with a pre-reserved ticket. `None` mints the next id.
+    pub(crate) fn admit_with_ticket(
+        &self,
+        kind: AdmitKind,
+        bytes: usize,
+        reserved: Option<WriteTicket>,
+    ) -> Result<u64, agent_client_protocol::Error> {
         let mut state = self.inner.state.lock().expect("transport budget");
-        state.arm_pin = true;
-        state.pinned_ticket = Some(ticket);
+        admit_state(&mut state, kind, bytes, reserved)
+    }
+
+    /// Roll back one admission. False means the token was already flushed or unknown.
+    pub(crate) fn rollback_token(&self, token: u64) -> bool {
+        let mut state = self.inner.state.lock().expect("transport budget");
+        rollback_state(&mut state, token)
+    }
+
+    pub(crate) fn take_flushed_tokens(&self) -> Vec<u64> {
+        std::mem::take(
+            &mut self
+                .inner
+                .state
+                .lock()
+                .expect("transport budget")
+                .flushed_tokens,
+        )
     }
 
     pub fn notification_ticket(&self) -> Option<WriteTicket> {
@@ -293,77 +322,80 @@ impl SdkTransportControl {
     }
 }
 
+fn admit_state(
+    state: &mut State,
+    kind: AdmitKind,
+    bytes: usize,
+    reserved: Option<WriteTicket>,
+) -> Result<u64, agent_client_protocol::Error> {
+    if state.queued_bytes.saturating_add(bytes) > state.limit_bytes {
+        return Err(agent_client_protocol::Error::internal_error().data("outbound budget exceeded"));
+    }
+    let token = state.next_token;
+    state.next_token += 1;
+    let ticket = reserved.unwrap_or_else(|| {
+        let ticket = WriteTicket {
+            id: state.next_ticket,
+        };
+        state.next_ticket += 1;
+        ticket
+    });
+    state.queued_items += 1;
+    state.queued_bytes += bytes;
+    let pending = Pending {
+        token,
+        bytes,
+        ticket,
+    };
+    match &kind {
+        AdmitKind::Notification => {
+            state.last_notification = Some(ticket);
+            state.notifications.push_back(pending);
+        }
+        AdmitKind::Request => state.requests.push_back(pending),
+        AdmitKind::Response(id) => {
+            state.last_response.insert(id.clone(), ticket);
+            state
+                .responses
+                .entry(id.clone())
+                .or_default()
+                .push_back(pending);
+        }
+        AdmitKind::Other => state.others.push_back(pending),
+    }
+    state.tokens.insert(token, kind);
+    Ok(token)
+}
+
+fn rollback_state(state: &mut State, token: u64) -> bool {
+    let Some(kind) = state.tokens.remove(&token) else {
+        return false;
+    };
+    let pending = match kind {
+        AdmitKind::Notification => take_token(&mut state.notifications, token),
+        AdmitKind::Request => take_token(&mut state.requests, token),
+        AdmitKind::Response(id) => take_response(&mut state.responses, &id, token),
+        AdmitKind::Other => take_token(&mut state.others, token),
+    };
+    let Some(pending) = pending else {
+        return false;
+    };
+    release_queued(state, pending.bytes);
+    if state.last_notification == Some(pending.ticket) {
+        state.last_notification = state.notifications.back().map(|item| item.ticket);
+    }
+    true
+}
+
 impl TransportBudgetHook for ControlInner {
     fn admit(&self, kind: AdmitKind, bytes: usize) -> Result<u64, agent_client_protocol::Error> {
         let mut state = self.state.lock().expect("transport budget");
-        if state.queued_bytes.saturating_add(bytes) > state.limit_bytes {
-            if matches!(kind, AdmitKind::Notification) {
-                state.arm_pin = false;
-                state.pinned_ticket = None;
-            }
-            return Err(
-                agent_client_protocol::Error::internal_error().data("outbound budget exceeded")
-            );
-        }
-        let token = state.next_token;
-        state.next_token += 1;
-        let pinned = if matches!(kind, AdmitKind::Notification) && state.arm_pin {
-            state.arm_pin = false;
-            state.pinned_ticket.take()
-        } else {
-            None
-        };
-        let ticket = pinned.unwrap_or_else(|| {
-            let ticket = WriteTicket {
-                id: state.next_ticket,
-            };
-            state.next_ticket += 1;
-            ticket
-        });
-        state.queued_items += 1;
-        state.queued_bytes += bytes;
-        let pending = Pending {
-            token,
-            bytes,
-            ticket,
-        };
-        match &kind {
-            AdmitKind::Notification => {
-                state.last_notification = Some(ticket);
-                state.notifications.push_back(pending);
-            }
-            AdmitKind::Request => state.requests.push_back(pending),
-            AdmitKind::Response(id) => {
-                state.last_response.insert(id.clone(), ticket);
-                state
-                    .responses
-                    .entry(id.clone())
-                    .or_default()
-                    .push_back(pending);
-            }
-            AdmitKind::Other => state.others.push_back(pending),
-        }
-        state.tokens.insert(token, kind);
-        Ok(token)
+        admit_state(&mut state, kind, bytes, None)
     }
 
     fn rollback(&self, token: u64) {
         let mut state = self.state.lock().expect("transport budget");
-        let Some(kind) = state.tokens.remove(&token) else {
-            return;
-        };
-        let pending = match kind {
-            AdmitKind::Notification => take_token(&mut state.notifications, token),
-            AdmitKind::Request => take_token(&mut state.requests, token),
-            AdmitKind::Response(id) => take_response(&mut state.responses, &id, token),
-            AdmitKind::Other => take_token(&mut state.others, token),
-        };
-        if let Some(pending) = pending {
-            release_queued(&mut state, pending.bytes);
-            if state.last_notification == Some(pending.ticket) {
-                state.last_notification = state.notifications.back().map(|item| item.ticket);
-            }
-        }
+        let _ = rollback_state(&mut state, token);
     }
 
     fn begin_dispatch(&self) {
@@ -444,6 +476,9 @@ fn release_queued(state: &mut State, bytes: usize) {
 
 fn finish_pending(state: &mut State, pending: Pending, flush: u64) {
     state.tokens.remove(&pending.token);
+    if state.track_flushed_tokens {
+        state.flushed_tokens.push(pending.token);
+    }
     release_queued(state, pending.bytes);
     state.flush_of.insert(pending.ticket.id, flush);
     state.written.push(pending.ticket);

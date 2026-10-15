@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::gateway::{from_sdk, to_sdk, GatewayInner, PeerCmd};
-use crate::transport::ClientMethod;
+use crate::transport::{ClientMethod, OrderedOutbox};
 
 pub(crate) fn build_router(inner: Arc<GatewayInner>) -> impl ConnectTo<Client> {
     let hook = inner.outbox.hook();
@@ -32,7 +32,7 @@ fn v1_agent(
                 async move |request: v1::InitializeRequest,
                             responder: Responder<v1::InitializeResponse>,
                             connection| {
-                    let _guard = match inner.admit_inbound(128) {
+                    let _guard = match inner.admit_inbound(message_bytes(&request)) {
                         Ok(guard) => guard,
                         Err(error) => return responder.respond_with_error(error),
                     };
@@ -58,9 +58,12 @@ fn v1_agent(
                 async move |request: v1::NewSessionRequest,
                             responder: Responder<v1::NewSessionResponse>,
                             _connection| {
-                    open_session(&inner, request.cwd, |session_id| {
-                        responder.respond(v1::NewSessionResponse::new(session_id))
-                    })
+                    open_session(
+                        &inner,
+                        request.cwd.clone(),
+                        message_bytes(&request),
+                        |session_id| responder.respond(v1::NewSessionResponse::new(session_id)),
+                    )
                     .await
                 }
             },
@@ -75,7 +78,7 @@ fn v1_agent(
                     if let Err(error) = inner.ensure_ready() {
                         return responder.respond_with_error(error);
                     }
-                    let guard = match inner.admit_inbound(256) {
+                    let guard = match inner.admit_inbound(message_bytes(&request)) {
                         Ok(guard) => guard,
                         Err(error) => return responder.respond_with_error(error),
                     };
@@ -114,9 +117,12 @@ fn v1_agent(
                 async move |request: v1::SetSessionConfigOptionRequest,
                             responder: Responder<v1::SetSessionConfigOptionResponse>,
                             _connection| {
-                    config_session(&inner, &request.session_id.to_string(), || {
-                        responder.respond(v1::SetSessionConfigOptionResponse::new(Vec::new()))
-                    })
+                    config_session(
+                        &inner,
+                        &request.session_id.to_string(),
+                        message_bytes(&request),
+                        || responder.respond(v1::SetSessionConfigOptionResponse::new(Vec::new())),
+                    )
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -127,9 +133,13 @@ fn v1_agent(
                 async move |request: v1::CloseSessionRequest,
                             responder: Responder<v1::CloseSessionResponse>,
                             connection| {
-                    close_session(&inner, &request.session_id.to_string(), connection, || {
-                        responder.respond(v1::CloseSessionResponse::new())
-                    })
+                    close_session(
+                        &inner,
+                        &request.session_id.to_string(),
+                        message_bytes(&request),
+                        connection,
+                        || responder.respond(v1::CloseSessionResponse::new()),
+                    )
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -163,7 +173,7 @@ fn v2_agent(
                 async move |request: v2::InitializeRequest,
                             responder: Responder<v2::InitializeResponse>,
                             connection| {
-                    let _guard = match inner.admit_inbound(128) {
+                    let _guard = match inner.admit_inbound(message_bytes(&request)) {
                         Ok(guard) => guard,
                         Err(error) => return responder.respond_with_error(error),
                     };
@@ -193,9 +203,12 @@ fn v2_agent(
                 async move |request: v2::NewSessionRequest,
                             responder: Responder<v2::NewSessionResponse>,
                             _connection| {
-                    open_session(&inner, request.cwd.0, |session_id| {
-                        responder.respond(v2::NewSessionResponse::new(session_id))
-                    })
+                    open_session(
+                        &inner,
+                        request.cwd.0.clone(),
+                        message_bytes(&request),
+                        |session_id| responder.respond(v2::NewSessionResponse::new(session_id)),
+                    )
                     .await
                 }
             },
@@ -210,7 +223,7 @@ fn v2_agent(
                     if let Err(error) = inner.ensure_ready() {
                         return responder.respond_with_error(error);
                     }
-                    let guard = match inner.admit_inbound(256) {
+                    let guard = match inner.admit_inbound(message_bytes(&request)) {
                         Ok(guard) => guard,
                         Err(error) => return responder.respond_with_error(error),
                     };
@@ -251,9 +264,12 @@ fn v2_agent(
                 async move |request: v2::SetSessionConfigOptionRequest,
                             responder: Responder<v2::SetSessionConfigOptionResponse>,
                             _connection| {
-                    config_session(&inner, &request.session_id.to_string(), || {
-                        responder.respond(v2::SetSessionConfigOptionResponse::new(Vec::new()))
-                    })
+                    config_session(
+                        &inner,
+                        &request.session_id.to_string(),
+                        message_bytes(&request),
+                        || responder.respond(v2::SetSessionConfigOptionResponse::new(Vec::new())),
+                    )
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -264,9 +280,13 @@ fn v2_agent(
                 async move |request: v2::CloseSessionRequest,
                             responder: Responder<v2::CloseSessionResponse>,
                             connection| {
-                    close_session(&inner, &request.session_id.to_string(), connection, || {
-                        responder.respond(v2::CloseSessionResponse::new())
-                    })
+                    close_session(
+                        &inner,
+                        &request.session_id.to_string(),
+                        message_bytes(&request),
+                        connection,
+                        || responder.respond(v2::CloseSessionResponse::new()),
+                    )
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -289,6 +309,7 @@ fn v2_agent(
 async fn open_session<F>(
     inner: &GatewayInner,
     cwd: std::path::PathBuf,
+    bytes: usize,
     respond: F,
 ) -> Result<(), Error>
 where
@@ -297,7 +318,7 @@ where
     if let Err(error) = inner.ensure_ready() {
         return Err(error);
     }
-    let _guard = inner.admit_inbound(128)?;
+    let _guard = inner.admit_inbound(bytes)?;
     let bindings = inner.bindings(cwd).map_err(to_sdk)?;
     let workspace = bindings.workspace.clone();
     let start = inner.start_for(workspace);
@@ -309,14 +330,19 @@ where
     respond(setup.session.handle.session_id())
 }
 
-fn config_session<F>(inner: &GatewayInner, session_id: &str, respond: F) -> Result<(), Error>
+fn config_session<F>(
+    inner: &GatewayInner,
+    session_id: &str,
+    bytes: usize,
+    respond: F,
+) -> Result<(), Error>
 where
     F: FnOnce() -> Result<(), Error>,
 {
     if let Err(error) = inner.ensure_ready() {
         return Err(error);
     }
-    let _guard = inner.admit_inbound(64)?;
+    let _guard = inner.admit_inbound(bytes)?;
     if !inner.lifecycle.contains(session_id) {
         return Err(Error::invalid_params().data("unknown session"));
     }
@@ -326,6 +352,7 @@ where
 fn close_session<C, F>(
     inner: &GatewayInner,
     session_id: &str,
+    bytes: usize,
     connection: C,
     respond: F,
 ) -> Result<(), Error>
@@ -336,7 +363,7 @@ where
     if let Err(error) = inner.ensure_ready() {
         return Err(error);
     }
-    let _guard = inner.admit_inbound(64)?;
+    let _guard = inner.admit_inbound(bytes)?;
     if !inner.lifecycle.contains(session_id) {
         return Err(Error::invalid_params().data("unknown session"));
     }
@@ -357,9 +384,10 @@ fn start_v1_peer(
         return Ok(());
     };
     let task_connection = connection.clone();
+    let outbox = inner.outbox.clone();
     connection.spawn(async move {
         while let Some(cmd) = rx.recv().await {
-            drive_peer(&task_connection, cmd, v1_permission, v1_notify).await;
+            drive_peer(&task_connection, cmd, v1_permission, v1_notify, &outbox).await;
         }
         Ok(())
     })
@@ -373,16 +401,22 @@ fn start_v2_peer(
         return Ok(());
     };
     let task_connection = connection.clone();
+    let outbox = inner.outbox.clone();
     connection.spawn(async move {
         while let Some(cmd) = rx.recv().await {
-            drive_peer(&task_connection, cmd, v2_permission, v2_notify).await;
+            drive_peer(&task_connection, cmd, v2_permission, v2_notify, &outbox).await;
         }
         Ok(())
     })
 }
 
-async fn drive_peer<C, T, F, N>(connection: &C, cmd: PeerCmd, permission: F, notify: N)
-where
+async fn drive_peer<C, T, F, N>(
+    connection: &C,
+    cmd: PeerCmd,
+    permission: F,
+    notify: N,
+    outbox: &OrderedOutbox,
+) where
     T: Serialize,
     F: FnOnce(&C, &str) -> agent_client_protocol::SentRequest<T>,
     N: FnOnce(&C, &str, &Value) -> Result<(), Error>,
@@ -411,9 +445,14 @@ where
             };
             let _ = request.reply.send(result);
         }
-        PeerCmd::Notify { method, params } => {
-            // A failed typed send leaves the outbox reservation held.
-            let _ = notify(connection, &method, &params);
+        PeerCmd::Notify {
+            method,
+            params,
+            ticket,
+        } => {
+            if notify(connection, &method, &params).is_err() {
+                outbox.release_unsent(ticket);
+            }
         }
     }
 }
@@ -495,6 +534,12 @@ impl SpawnClose for agent_client_protocol::V2ConnectionTo<agent_client_protocol:
     {
         self.spawn(task)
     }
+}
+
+fn message_bytes(message: &impl Serialize) -> usize {
+    serde_json::to_vec(message)
+        .map(|bytes| bytes.len().max(1))
+        .unwrap_or(usize::MAX / 4)
 }
 
 fn prompt_text(prompt: &impl Serialize) -> String {

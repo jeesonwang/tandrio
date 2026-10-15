@@ -1,5 +1,6 @@
 //! SDK gateway. Invalid connection state is -32600. Bad shapes stay -32602.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -65,7 +66,11 @@ pub(crate) struct PeerRequest {
 
 pub(crate) enum PeerCmd {
     Request(PeerRequest),
-    Notify { method: String, params: Value },
+    Notify {
+        method: String,
+        params: Value,
+        ticket: WriteTicket,
+    },
 }
 
 pub(crate) struct GatewayInner {
@@ -114,6 +119,8 @@ impl Gateway {
             resources: Arc::clone(&resources),
             pending: Arc::clone(&pending_reverse),
             limit: options.limits.reverse_rpcs_per_connection,
+            permissions_per_session: options.limits.permissions_per_session,
+            session_permissions: Arc::new(Mutex::new(HashMap::new())),
             outbox: outbox.clone(),
         };
         let inner = Arc::new(GatewayInner {
@@ -155,6 +162,21 @@ impl Gateway {
 
     pub fn peer(&self) -> ClientPeer {
         self.inner.peer.clone()
+    }
+
+    pub fn connection_id(&self) -> ConnectionId {
+        self.inner.connection_id
+    }
+
+    pub fn lifecycle(&self) -> SessionLifecycleService {
+        self.inner.lifecycle.clone()
+    }
+
+    /// Inputs for one `session/new`, including that call's cancel token.
+    pub fn open_inputs(&self, cwd: PathBuf) -> AcpResult<(SessionStart, SessionBindings)> {
+        let bindings = self.inner.bindings(cwd)?;
+        let start = self.inner.start_for(bindings.workspace.clone());
+        Ok((start, bindings))
     }
 
     pub fn pending_reverse_requests(&self) -> usize {
@@ -230,6 +252,8 @@ pub struct ClientPeer {
     resources: Arc<ResourceRegistry>,
     pending: Arc<AtomicUsize>,
     limit: usize,
+    permissions_per_session: usize,
+    session_permissions: Arc<Mutex<HashMap<String, usize>>>,
     outbox: OrderedOutbox,
 }
 
@@ -242,14 +266,38 @@ impl ClientPeer {
         owner: ResourceOwner,
         cancel: CancellationToken,
     ) -> AcpResult<Value> {
-        if self.pending.load(Ordering::SeqCst) >= self.limit {
-            return Err(ProtocolError::internal("reverse rpc limit"));
-        }
+        let session_limited = matches!(
+            method,
+            ClientMethod::RequestPermission | ClientMethod::CreateElicitation
+        );
+        let session_id = owner.execution.session_id.clone();
+        let _pending = {
+            let mut sessions = self
+                .session_permissions
+                .lock()
+                .expect("session permissions");
+            if session_limited {
+                let count = sessions.get(&session_id).copied().unwrap_or(0);
+                if count >= self.permissions_per_session {
+                    return Err(ProtocolError::internal("session permission limit"));
+                }
+            }
+            if self.pending.load(Ordering::SeqCst) >= self.limit {
+                return Err(ProtocolError::internal("reverse rpc limit"));
+            }
+            if session_limited {
+                *sessions.entry(session_id.clone()).or_insert(0) += 1;
+            }
+            self.pending.fetch_add(1, Ordering::SeqCst);
+            PendingCount {
+                pending: Arc::clone(&self.pending),
+                session: session_limited
+                    .then(|| (Arc::clone(&self.session_permissions), session_id)),
+            }
+        };
         let lease = self
             .resources
-            .register(owner, Box::new(CancelResource::new(cancel.child_token())))?;
-        self.pending.fetch_add(1, Ordering::SeqCst);
-        let _pending = PendingCount(Arc::clone(&self.pending));
+            .register(owner, Box::new(CancelResource::new(cancel.clone())))?;
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(PeerCmd::Request(PeerRequest {
@@ -270,21 +318,40 @@ impl ClientPeer {
         let ticket = self
             .outbox
             .enqueue(OutboundAction::notification(method, params.clone()))?;
-        self.tx
+        if self
+            .tx
             .send(PeerCmd::Notify {
                 method: method.to_string(),
                 params,
+                ticket,
             })
-            .map_err(|_| ProtocolError::internal("peer loop closed"))?;
+            .is_err()
+        {
+            self.outbox.release_unsent(ticket);
+            return Err(ProtocolError::internal("peer loop closed"));
+        }
         Ok(ticket)
     }
 }
 
-struct PendingCount(Arc<AtomicUsize>);
+struct PendingCount {
+    pending: Arc<AtomicUsize>,
+    session: Option<(Arc<Mutex<HashMap<String, usize>>>, String)>,
+}
 
 impl Drop for PendingCount {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.pending.fetch_sub(1, Ordering::SeqCst);
+        let Some((sessions, session_id)) = &self.session else {
+            return;
+        };
+        let mut sessions = sessions.lock().expect("session permissions");
+        if let Some(count) = sessions.get_mut(session_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                sessions.remove(session_id);
+            }
+        }
     }
 }
 

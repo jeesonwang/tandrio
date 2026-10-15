@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use acp::{
     response_flush_key, AcpServerOptions, Gateway, OrderedOutbox, OutboundAction, ProtocolFlavor,
-    RpcToken, SdkTransportControl, ServerLimits, SessionStorageLayout, ShellSessionFactory,
-    WorkspaceProfile, WriteTicket,
+    RpcToken, SdkTransportControl, ServerLimits, SessionFactory, SessionStorageLayout,
+    ShellSessionFactory, WorkspaceProfile, WriteTicket,
 };
 use sampler::scripted_handle;
 use serde_json::{json, Value};
@@ -50,15 +50,27 @@ impl AcpTestRig {
 
     pub async fn start_with(version: ProtocolFlavor, limits: ServerLimits) -> Self {
         let home = tempfile::tempdir().expect("temp home");
+        let storage = SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        };
+        let factory = Arc::new(
+            ShellSessionFactory::new(storage)
+                .with_sampler_factory(|| scripted_handle(Vec::new()).0),
+        );
+        Self::start_with_factory(version, limits, factory, home).await
+    }
+
+    pub async fn start_with_factory(
+        version: ProtocolFlavor,
+        limits: ServerLimits,
+        factory: Arc<dyn SessionFactory>,
+        home: tempfile::TempDir,
+    ) -> Self {
         let cwd = home.path().join("workspace");
         std::fs::create_dir_all(&cwd).expect("workspace");
         let storage = SessionStorageLayout {
             root: home.path().to_path_buf(),
         };
-        let factory = Arc::new(
-            ShellSessionFactory::new(storage.clone())
-                .with_sampler_factory(|| scripted_handle(Vec::new()).0),
-        );
         let gateway = Gateway::new(
             factory,
             AcpServerOptions {
@@ -158,6 +170,14 @@ impl AcpTestRig {
 
     pub fn peer_notify(&self, method: &str, params: Value) -> acp::AcpResult<WriteTicket> {
         self.gateway.peer().notify(method, params)
+    }
+
+    pub fn outbox(&self) -> OrderedOutbox {
+        self.gateway.outbox()
+    }
+
+    pub fn gateway(&self) -> Gateway {
+        self.gateway.clone()
     }
 
     pub fn outbox_queued_bytes(&self) -> usize {

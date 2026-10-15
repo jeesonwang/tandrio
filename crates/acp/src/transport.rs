@@ -1,6 +1,6 @@
 //! Connection ids and the ordered outbox. Quota stays until the SDK flushes.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -47,6 +47,17 @@ pub struct ResourceOwner {
 }
 
 impl ResourceOwner {
+    pub fn new(connection: ConnectionId, session_id: impl Into<String>) -> Self {
+        Self {
+            connection,
+            execution: ExecutionOwner {
+                session_id: session_id.into(),
+                executor_id: None,
+                turn_id: None,
+            },
+        }
+    }
+
     pub(crate) fn key(&self) -> String {
         format!("{}:{}", self.connection.raw(), self.execution.session_id)
     }
@@ -149,16 +160,18 @@ enum ReserveKind {
 struct Reservation {
     bytes: usize,
     kind: ReserveKind,
+    claimed: bool,
     admitted: bool,
     ticket: WriteTicket,
+    token: Option<u64>,
 }
 
 struct ItemAccount {
-    next_ticket: u64,
     reserved_items: usize,
     reserved_bytes: usize,
     admitted_items: usize,
     reservations: VecDeque<Reservation>,
+    unmatched: HashSet<u64>,
     remembered: Vec<(String, WriteTicket)>,
 }
 
@@ -220,15 +233,14 @@ impl TransportBudgetHook for OutboxState {
         let control = matches!(kind, AdmitKind::Response(_) | AdmitKind::Other);
         let matched_ticket = {
             let mut items = self.items.lock().expect("outbox items");
-            let found = items
-                .reservations
-                .iter()
-                .find(|reservation| {
-                    !reservation.admitted && reservation_matches(&kind, reservation.kind)
-                })
-                .map(|reservation| reservation.ticket);
-            if found.is_some() {
-                found
+            let found = items.reservations.iter_mut().find(|reservation| {
+                !reservation.admitted
+                    && !reservation.claimed
+                    && reservation_matches(&kind, reservation.kind)
+            });
+            if let Some(reservation) = found {
+                reservation.claimed = true;
+                Some(reservation.ticket)
             } else if !items.fits(
                 control,
                 1,
@@ -244,30 +256,41 @@ impl TransportBudgetHook for OutboxState {
                 None
             }
         };
-        if matches!(kind, AdmitKind::Notification) {
-            if let Some(ticket) = matched_ticket {
-                self.control.use_reserved_ticket(ticket);
-            }
-        }
-        let token = self.hook.admit(kind.clone(), bytes).map_err(|error| {
-            if matched_ticket.is_none() {
+        let token = self
+            .control
+            .admit_with_ticket(kind.clone(), bytes, matched_ticket)
+            .map_err(|error| {
                 let mut items = self.items.lock().expect("outbox items");
-                items.admitted_items = items.admitted_items.saturating_sub(1);
-            }
-            error
-        })?;
-        if let Some(ticket) = matched_ticket {
+                if let Some(ticket) = matched_ticket {
+                    if let Some(reservation) = items
+                        .reservations
+                        .iter_mut()
+                        .find(|reservation| reservation.ticket == ticket)
+                    {
+                        reservation.claimed = false;
+                    }
+                } else {
+                    items.admitted_items = items.admitted_items.saturating_sub(1);
+                }
+                error
+            })?;
+        {
             let mut items = self.items.lock().expect("outbox items");
-            if let Some(reservation) = items
-                .reservations
-                .iter_mut()
-                .find(|reservation| reservation.ticket == ticket && !reservation.admitted)
-            {
-                let reserved_bytes = reservation.bytes;
-                reservation.admitted = true;
-                items.reserved_items = items.reserved_items.saturating_sub(1);
-                items.reserved_bytes = items.reserved_bytes.saturating_sub(reserved_bytes);
-                items.admitted_items = items.admitted_items.saturating_add(1);
+            if let Some(ticket) = matched_ticket {
+                if let Some(reservation) = items
+                    .reservations
+                    .iter_mut()
+                    .find(|reservation| reservation.ticket == ticket && !reservation.admitted)
+                {
+                    let reserved_bytes = reservation.bytes;
+                    reservation.admitted = true;
+                    reservation.token = Some(token);
+                    items.reserved_items = items.reserved_items.saturating_sub(1);
+                    items.reserved_bytes = items.reserved_bytes.saturating_sub(reserved_bytes);
+                    items.admitted_items = items.admitted_items.saturating_add(1);
+                }
+            } else {
+                items.unmatched.insert(token);
             }
         }
         if let AdmitKind::Response(id) = kind {
@@ -279,7 +302,24 @@ impl TransportBudgetHook for OutboxState {
     }
 
     fn rollback(&self, token: u64) {
-        self.hook.rollback(token);
+        // The SDK refunds its own bytes. The outbox slot stays consumed unless
+        // this also drops the reservation that admit already marked.
+        if !self.control.rollback_token(token) {
+            return;
+        }
+        let mut items = self.items.lock().expect("outbox items");
+        let had_reservation = items
+            .reservations
+            .iter()
+            .any(|reservation| reservation.token == Some(token));
+        if had_reservation {
+            items
+                .reservations
+                .retain(|reservation| reservation.token != Some(token));
+            items.admitted_items = items.admitted_items.saturating_sub(1);
+        } else if items.unmatched.remove(&token) {
+            items.admitted_items = items.admitted_items.saturating_sub(1);
+        }
     }
 
     fn begin_dispatch(&self) {
@@ -292,22 +332,26 @@ impl TransportBudgetHook for OutboxState {
 
     fn flushed(&self, account: &FlushAccount) {
         self.hook.flushed(account);
-        let finished = account
-            .notifications
-            .saturating_add(account.requests)
-            .saturating_add(account.responses.len())
-            .saturating_add(account.others);
+        let tokens = self.control.take_flushed_tokens();
+        if tokens.is_empty() {
+            return;
+        }
         let mut items = self.items.lock().expect("outbox items");
-        items.admitted_items = items.admitted_items.saturating_sub(finished);
-        let mut left = finished;
-        items.reservations.retain(|reservation| {
-            if left > 0 && reservation.admitted {
-                left -= 1;
-                false
-            } else {
-                true
+        for token in tokens {
+            let had_reservation = items
+                .reservations
+                .iter()
+                .any(|reservation| reservation.token == Some(token));
+            let had_unmatched = items.unmatched.remove(&token);
+            if had_reservation || had_unmatched {
+                items.admitted_items = items.admitted_items.saturating_sub(1);
             }
-        });
+            if had_reservation {
+                items
+                    .reservations
+                    .retain(|reservation| reservation.token != Some(token));
+            }
+        }
     }
 }
 
@@ -333,6 +377,7 @@ impl OrderedOutbox {
     }
 
     pub fn with_control(control: SdkTransportControl, limits: ServerLimits) -> Self {
+        control.enable_flush_tracking();
         let hook = control.hook();
         Self {
             state: Arc::new(OutboxState {
@@ -340,11 +385,11 @@ impl OrderedOutbox {
                 hook,
                 limits,
                 items: Mutex::new(ItemAccount {
-                    next_ticket: 1,
                     reserved_items: 0,
                     reserved_bytes: 0,
                     admitted_items: 0,
                     reservations: VecDeque::new(),
+                    unmatched: HashSet::new(),
                     remembered: Vec::new(),
                 }),
             }),
@@ -392,24 +437,37 @@ impl OrderedOutbox {
         if !items.fits(control, 1, bytes, &self.state.limits, inner_bytes) {
             return Err(ProtocolError::internal("outbound budget exceeded"));
         }
-        let ticket = if kind == ReserveKind::Notification {
-            self.state.control.reserve_ticket()
-        } else {
-            let ticket = WriteTicket {
-                id: items.next_ticket,
-            };
-            items.next_ticket = items.next_ticket.saturating_add(1);
-            ticket
-        };
+        let ticket = self.state.control.reserve_ticket();
         items.reserved_items = items.reserved_items.saturating_add(1);
         items.reserved_bytes = items.reserved_bytes.saturating_add(bytes);
         items.reservations.push_back(Reservation {
             bytes,
             kind,
+            claimed: false,
             admitted: false,
             ticket,
+            token: None,
         });
         Ok(ticket)
+    }
+
+    /// Drop a reservation that never reached the SDK. Admitted work is rolled
+    /// back by the hook instead.
+    pub(crate) fn release_unsent(&self, ticket: WriteTicket) {
+        let mut items = self.state.items.lock().expect("outbox items");
+        let Some(index) = items
+            .reservations
+            .iter()
+            .position(|reservation| reservation.ticket == ticket && !reservation.admitted)
+        else {
+            return;
+        };
+        let reservation = items
+            .reservations
+            .remove(index)
+            .expect("indexed reservation");
+        items.reserved_items = items.reserved_items.saturating_sub(1);
+        items.reserved_bytes = items.reserved_bytes.saturating_sub(reservation.bytes);
     }
 
     /// Wait until this ticket's frame has been flushed. Does not wait for any

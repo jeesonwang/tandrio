@@ -1,15 +1,21 @@
 //! Gateway connection state, outbound budget, and the real session/new path.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use acp::{
-    ConnectionId, ContentBudget, FactoryContext, OutboundAction, ProtocolError, ProtocolFlavor,
-    ProviderEndpointOverride, ProviderOverlaySnapshot, SecretHeaders, ServerLimits, SessionFactory,
-    ShellSessionFactory, CONNECTION_CONTENT_BYTES,
+    AcpServerOptions, ConnectionId, ContentBudget, FactoryContext, Gateway, OutboundAction,
+    ProtocolError, ProtocolFlavor, ProviderEndpointOverride, ProviderOverlaySnapshot,
+    ResourceOwner, RuntimeSession, SecretHeaders, ServerLimits, SessionBindings, SessionFactory,
+    SessionStart, SessionStorageLayout, ShellSessionFactory, WorkspaceProfile,
+    CONNECTION_CONTENT_BYTES,
 };
-use serde_json::json;
+use async_trait::async_trait;
+use serde_json::{json, Value};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 mod common;
 
@@ -546,6 +552,465 @@ async fn wait_for_notify(gateway: &mut AcpTestRig, marker: &str) {
         found.is_ok(),
         "notification {marker} was not flushed to the peer"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_releases_outbox_slot() {
+    let limits = ServerLimits {
+        outbound_items: 1,
+        outbound_reserved_items: 0,
+        outbound_bytes: 64 * 1024,
+        outbound_reserved_bytes: 0,
+        ..ServerLimits::default()
+    };
+    let outbox = AcpTestRig::outbox_probe(limits);
+    let first = AcpTestRig::notification("session/update", json!({"text": "held"}));
+    assert!(
+        outbox.enqueue(first).is_ok(),
+        "the only slot can be reserved"
+    );
+    let token = outbox
+        .hook()
+        .admit(agent_client_protocol::AdmitKind::Notification, 32)
+        .expect("sdk admit marks the reservation");
+    outbox.hook().rollback(token);
+    let second = AcpTestRig::notification("session/update", json!({"text": "again"}));
+    assert!(
+        outbox.enqueue(second).is_ok(),
+        "rollback must release the outbox item slot and the marked reservation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_notify_releases_outbox_slot() {
+    let mut gateway = AcpTestRig::start(ProtocolFlavor::V2).await;
+    let init = gateway.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let baseline = gateway.outbox_queued_bytes();
+    gateway
+        .peer_notify("not-a-real-notification", json!({"text": "parse-miss"}))
+        .expect("enqueue reserves a slot before the typed send");
+    let released = timeout(Duration::from_secs(2), async {
+        loop {
+            if gateway.outbox_queued_bytes() <= baseline {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        released.is_ok(),
+        "a failed typed send must release the outbox slot, bytes stayed at {}",
+        gateway.outbox_queued_bytes()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reply_and_request_tickets_follow_the_flush() {
+    let mut gateway = AcpTestRig::start(ProtocolFlavor::V2).await;
+    let init = gateway.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let session = gateway.open_session().await;
+
+    gateway.gate().pause();
+    let reply = gateway
+        .outbox()
+        .enqueue(OutboundAction::Reply(AcpTestRig::fresh_token()))
+        .expect("reply reserves a ticket");
+    gateway
+        .begin_call_id(
+            "cfg-ticket",
+            "session/set_config_option",
+            json!({
+                "sessionId": session,
+                "configId": "model",
+                "type": "id",
+                "value": "model-ticket"
+            }),
+        )
+        .await;
+    assert!(
+        timeout(Duration::from_millis(200), gateway.written(reply))
+            .await
+            .is_err(),
+        "a reply ticket must not complete on an already flushed id"
+    );
+    gateway.gate().resume();
+    gateway
+        .written(reply)
+        .await
+        .expect("reply ticket flushes with its response");
+    let config = gateway.wait_id("cfg-ticket").await;
+    assert!(config.get("result").is_some(), "{config}");
+
+    gateway.gate().pause();
+    let request = gateway
+        .outbox()
+        .enqueue(OutboundAction::ClientRequest {
+            token: AcpTestRig::fresh_token(),
+            method: acp::ClientMethod::RequestPermission,
+            params: json!({"sessionId": session}),
+            owner: ResourceOwner::new(gateway.gateway().connection_id(), &session),
+        })
+        .expect("client request reserves a ticket");
+    gateway
+        .begin_call_id(
+            "perm-ticket",
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "permission"}]
+            }),
+        )
+        .await;
+    assert!(
+        timeout(Duration::from_millis(200), gateway.written(request))
+            .await
+            .is_err(),
+        "a client request ticket must not complete on an already flushed id"
+    );
+    gateway.gate().resume();
+    gateway
+        .written(request)
+        .await
+        .expect("client request ticket flushes with the permission request");
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if gateway.trace().contains_text("session/request_permission") {
+                return;
+            }
+            gateway.collect().await;
+        }
+    })
+    .await
+    .expect("permission request was not flushed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permission_lease_cancels_inflight_request() {
+    let mut gateway = AcpTestRig::start(ProtocolFlavor::V2).await;
+    let init = gateway.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let session = gateway.open_session().await;
+    gateway
+        .begin_call_id(
+            "perm-live",
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "permission"}]
+            }),
+        )
+        .await;
+    let prompt = gateway.wait_id("perm-live").await;
+    assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if gateway.pending_reverse_requests() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("permission request did not start");
+    let closed = gateway
+        .call("session/close", json!({"sessionId": session}))
+        .await;
+    assert!(closed.get("result").is_some(), "{closed}");
+    let cancelled = timeout(Duration::from_secs(2), async {
+        loop {
+            if gateway.pending_reverse_requests() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        cancelled.is_ok(),
+        "dropping the permission lease did not cancel the in-flight session/request_permission"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_admission_counts_serialized_bytes() {
+    let mut limits = ServerLimits::default();
+    limits.outbound_bytes = 6 * 1024;
+    limits.outbound_reserved_bytes = 512;
+    let mut gateway = AcpTestRig::start_with(ProtocolFlavor::V2, limits).await;
+    let init = gateway.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let session = gateway.open_session().await;
+    let small = gateway
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "hi"}]
+            }),
+        )
+        .await;
+    assert!(
+        small["result"]["messageId"].is_string(),
+        "a small prompt still fits: {small}"
+    );
+    let huge = "x".repeat(20_000);
+    let oversized = gateway
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": huge}]
+            }),
+        )
+        .await;
+    assert!(
+        oversized.get("result").is_none(),
+        "inbound admission must count serialized bytes, got {oversized}"
+    );
+    gateway
+        .send_value(json!([{
+            "jsonrpc": "2.0",
+            "id": "big-batch",
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": huge}]
+            }
+        }]))
+        .await;
+    let batch = gateway.wait_id("big-batch").await;
+    assert!(
+        batch.get("result").is_none(),
+        "a batch entry is admitted by its serialized size, got {batch}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resident_sessions_are_held_during_create() {
+    let entered = Arc::new(AtomicUsize::new(0));
+    let release = CancellationToken::new();
+    let factory = Arc::new(GateFactory {
+        entered: Arc::clone(&entered),
+        release: release.clone(),
+    });
+    let home = tempfile::tempdir().expect("temp home");
+    let cwd = home.path().join("workspace");
+    std::fs::create_dir_all(&cwd).expect("workspace");
+    let gateway = Gateway::new(
+        factory,
+        AcpServerOptions {
+            limits: ServerLimits {
+                resident_sessions: 16,
+                ..ServerLimits::default()
+            },
+            storage: SessionStorageLayout {
+                root: home.path().to_path_buf(),
+            },
+            workspace: WorkspaceProfile {
+                namespace: "test".into(),
+                writable_roots: Vec::new(),
+            },
+            shutdown: CancellationToken::new(),
+        },
+    );
+    let lifecycle = gateway.lifecycle();
+    let mut tasks = Vec::new();
+    for _ in 0..17 {
+        let lifecycle = lifecycle.clone();
+        let (start, bindings) = gateway.open_inputs(cwd.clone()).expect("inputs");
+        tasks.push(tokio::spawn(async move {
+            lifecycle.create(start, bindings).await
+        }));
+    }
+    let observed = timeout(Duration::from_secs(3), async {
+        loop {
+            let started = entered.load(Ordering::SeqCst);
+            let done = tasks.iter().filter(|task| task.is_finished()).count();
+            if started > 16 || (started == 16 && done >= 1) {
+                return started;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("creates did not reach the factory");
+    assert_eq!(
+        observed, 16,
+        "concurrent session/new exceeded the 16 resident slots"
+    );
+    assert_eq!(
+        gateway.session_count(),
+        16,
+        "session/new must hold a resident slot before factory.create returns"
+    );
+    release.cancel();
+    for task in tasks {
+        let result = task.await.expect("create task");
+        assert!(result.is_err(), "gated create should stop");
+    }
+    assert_eq!(
+        gateway.session_count(),
+        0,
+        "a failed create must release its resident slot"
+    );
+    let (start, bindings) = gateway.open_inputs(cwd).expect("inputs");
+    let before = entered.load(Ordering::SeqCst);
+    let again = lifecycle.create(start, bindings).await;
+    assert!(again.is_err(), "the follow-up create should stop");
+    assert_eq!(
+        entered.load(Ordering::SeqCst),
+        before + 1,
+        "releasing a failed create must free a slot for the next one"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_create_cancel_uses_the_same_token() {
+    let entered = Arc::new(AtomicUsize::new(0));
+    let release = CancellationToken::new();
+    let factory = Arc::new(GateFactory {
+        entered: Arc::clone(&entered),
+        release,
+    });
+    let home = tempfile::tempdir().expect("temp home");
+    let cwd = home.path().join("workspace");
+    std::fs::create_dir_all(&cwd).expect("workspace");
+    let gateway = Gateway::new(
+        factory,
+        AcpServerOptions {
+            limits: ServerLimits::default(),
+            storage: SessionStorageLayout {
+                root: home.path().to_path_buf(),
+            },
+            workspace: WorkspaceProfile {
+                namespace: "test".into(),
+                writable_roots: Vec::new(),
+            },
+            shutdown: CancellationToken::new(),
+        },
+    );
+    let lifecycle = gateway.lifecycle();
+    let (start, bindings) = gateway.open_inputs(cwd).expect("inputs");
+    let create = tokio::spawn(async move { lifecycle.create(start, bindings).await });
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if entered.load(Ordering::SeqCst) == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("create did not enter the factory");
+    gateway
+        .lifecycle()
+        .registry()
+        .cleanup(ResourceOwner::new(gateway.connection_id(), "pending"))
+        .await;
+    let result = timeout(Duration::from_secs(2), create)
+        .await
+        .expect("pending create was not cancelled when its resource was dropped")
+        .expect("create task");
+    assert!(result.is_err(), "cancelled create must fail");
+    assert_eq!(gateway.session_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_permission_limit_rejects_excess() {
+    let mut gateway = AcpTestRig::start(ProtocolFlavor::V2).await;
+    let init = gateway.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let session = gateway.open_session().await;
+    for index in 0..20 {
+        gateway
+            .begin_call_id(
+                &format!("perm-{index}"),
+                "session/prompt",
+                json!({
+                    "sessionId": session,
+                    "prompt": [{"type": "text", "text": "permission"}]
+                }),
+            )
+            .await;
+    }
+    for index in 0..20 {
+        let response = gateway.wait_id(&format!("perm-{index}")).await;
+        assert!(response["result"]["messageId"].is_string(), "{response}");
+    }
+    let pending = timeout(Duration::from_secs(3), async {
+        loop {
+            let pending = gateway.pending_reverse_requests();
+            if pending > 16 {
+                return pending;
+            }
+            if pending == 16 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return gateway.pending_reverse_requests();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("permission requests were not admitted");
+    gateway.collect().await;
+    let sent = count_method_frames(gateway.trace().frames.iter(), "session/request_permission");
+    assert_eq!(
+        pending, 16,
+        "one session admitted {pending} permission requests and sent {sent}"
+    );
+    assert!(
+        sent <= 16,
+        "one session sent {sent} permission requests, above the session limit"
+    );
+    assert!(
+        sent >= 1,
+        "the session limit must still allow a permission request"
+    );
+}
+
+struct GateFactory {
+    entered: Arc<AtomicUsize>,
+    release: CancellationToken,
+}
+
+#[async_trait]
+impl SessionFactory for GateFactory {
+    async fn create(
+        &self,
+        _start: SessionStart,
+        bindings: SessionBindings,
+    ) -> acp::AcpResult<RuntimeSession> {
+        self.entered.fetch_add(1, Ordering::SeqCst);
+        tokio::select! {
+            _ = self.release.cancelled() => {}
+            _ = bindings.cancel.cancelled() => {}
+        }
+        Err(ProtocolError::internal("gated create stopped"))
+    }
+
+    async fn catalog(
+        &self,
+        _context: &FactoryContext,
+    ) -> acp::AcpResult<Vec<shell::RouteSnapshot>> {
+        Ok(Vec::new())
+    }
+}
+
+fn count_method_frames<'a>(frames: impl Iterator<Item = &'a Value>, method: &str) -> usize {
+    frames.map(|frame| count_method(frame, method)).sum()
+}
+
+fn count_method(value: &Value, method: &str) -> usize {
+    if let Some(entries) = value.as_array() {
+        return entries
+            .iter()
+            .map(|entry| count_method(entry, method))
+            .sum();
+    }
+    usize::from(value.get("method").and_then(Value::as_str) == Some(method))
 }
 
 async fn assert_frame_limit_and_utf8() {
