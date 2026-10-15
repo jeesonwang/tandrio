@@ -29,11 +29,11 @@ pub use anchored::{
 };
 pub use backends::{
     command_model_text, BackendAuthorityId, BackendError, BackendErrorKind,
-    BackendOperationContext, BackendResult, ClientCommandBackend, CommandBackend, CommandExit,
-    CommandHandle, CommandOutput, CommandSpec, DirectoryEntry, DirectoryEntryKind, FileBackend,
-    FileIntent, HelperCommandBackend, IdleCommandHandle, NativeCommandBackend, NativeFileBackend,
-    OutputCursor, OutputView, PathIdentity, SandboxRequirement, TextRevision, TextSnapshot,
-    WriteGuarantee, WritePrecondition, WriteReceipt,
+    BackendOperationContext, BackendResult, ByteSpan, ClientCommandBackend, CommandBackend,
+    CommandExit, CommandHandle, CommandOutput, CommandSpec, DirectoryEntry, DirectoryEntryKind,
+    FileBackend, FileIntent, HelperCommandBackend, IdleCommandHandle, NativeCommandBackend,
+    NativeFileBackend, OutputCursor, OutputView, PathIdentity, SandboxRequirement, TextRevision,
+    TextSnapshot, WriteGuarantee, WritePrecondition, WriteReceipt,
 };
 pub use bridge::{BashRegistry, ToolBridge};
 pub use changes::{

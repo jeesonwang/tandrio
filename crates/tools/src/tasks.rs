@@ -317,9 +317,12 @@ async fn terminate_groups(targets: KillTargets) {
         notifies,
         ..
     } = targets;
-    // Handle RPC stays outside the registry lock. The handle owns the grace period.
-    for handle in handles {
-        let _ = handle.kill().await;
+    // Cancel every kill token before joining waits so SIGTERM grace periods overlap.
+    for handle in &handles {
+        handle.request_kill();
+    }
+    for handle in &handles {
+        let _ = handle.wait().await;
     }
     if !waiters.is_empty() || !pumps.is_empty() {
         let _ = tokio::time::timeout(REAP_TIMEOUT, async {

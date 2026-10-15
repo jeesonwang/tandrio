@@ -1,16 +1,19 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use tools::implementations::bash::{BashArgs, BashTool};
 use tools::implementations::kill_task::{KillTaskArgs, KillTaskTool};
 use tools::implementations::task_output::{TaskOutputArgs, TaskOutputTool};
 use tools::{
-    command_model_text, BashRegistry, ClientCommandBackend, CommandBackend, CommandSpec,
-    ExecutionOwner, HelperCommandBackend, KillOutcome, NativeCommandBackend, OutputCursor,
-    OutputView, OwnedStateDump, SandboxRequirement, ShellState, ShellStateSnapshot, TaskRegistry,
-    Tool, ToolContext,
+    command_model_text, BackgroundTask, BashRegistry, ClientCommandBackend, CommandBackend,
+    CommandHandle, CommandOutput, CommandSpec, ExecutionOwner, HelperCommandBackend, KillOutcome,
+    NativeCommandBackend, OutputCursor, OutputView, OwnedStateDump, SandboxRequirement, ShellState,
+    ShellStateSnapshot, TaskRegistry, TaskStatus, Tool, ToolContext,
 };
 
 fn owner() -> ExecutionOwner {
@@ -360,4 +363,260 @@ fn task_id(text: &str) -> String {
         .unwrap()
         .trim()
         .to_string()
+}
+
+async fn wait_file(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_stdout_at_least(handle: &dyn CommandHandle, min: u64) -> CommandOutput {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let snap = handle.output(None).await.expect("snapshot");
+        if snap.cursor.stdout >= min {
+            return snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stdout stayed at {} before {min}",
+            snap.cursor.stdout
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn truncated_chunk_cursor_follows_tail_slide() {
+    let dir = tempfile::tempdir().unwrap();
+    let ready = dir.path().join("ready");
+    let more = dir.path().join("more");
+    let done = dir.path().join("done");
+    let script = dir.path().join("slide.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "python3 -c 'import sys; sys.stdout.buffer.write(b\"A\"*40000); sys.stdout.flush()'\n\
+             : > '{}'\n\
+             while [ ! -f '{}' ]; do sleep 0.02; done\n\
+             python3 -c 'import sys; sys.stdout.buffer.write(b\"B\"*100); sys.stdout.flush()'\n\
+             : > '{}'\n",
+            ready.display(),
+            more.display(),
+            done.display(),
+        ),
+    )
+    .unwrap();
+    let backend = NativeCommandBackend::new();
+    let mut spec = CommandSpec::new(
+        format!("sh '{}'", script.display()),
+        dir.path().to_path_buf(),
+        Default::default(),
+        Duration::from_secs(15),
+        owner(),
+        SandboxRequirement::NotRequired,
+    );
+    spec.capture_shell_state = false;
+    let handle = backend
+        .spawn(spec, CancellationToken::new())
+        .await
+        .expect("spawn");
+    wait_file(&ready).await;
+    let snap = wait_stdout_at_least(handle.as_ref(), 40_000).await;
+    assert!(snap.truncated, "first wave should exceed the output budget");
+    assert!(
+        command_model_text(&snap).contains("[truncated"),
+        "snapshot model text should mark truncation"
+    );
+    assert_eq!(snap.cursor.stdout, 40_000);
+    assert_eq!(snap.cursor.stdout, snap.stdout_total as u64);
+    let head = snap.stdout_head_span.expect("stdout head span");
+    let tail = snap.stdout_tail_span.expect("stdout tail span");
+    assert_eq!(head.start, 0);
+    assert!(
+        head.end < tail.start,
+        "head and tail must stay separate ranges, got {head:?} {tail:?}"
+    );
+    let gap = snap
+        .stdout_gap
+        .expect("snapshot must record the discarded gap");
+    assert_eq!(gap.start, head.end);
+    assert_eq!(gap.end, tail.start);
+    assert_eq!(tail.end, snap.cursor.stdout);
+
+    let from_start = handle
+        .output(Some(OutputCursor {
+            stdout: 0,
+            stderr: 0,
+        }))
+        .await
+        .expect("chunk from zero");
+    assert_eq!(from_start.view, OutputView::Chunk);
+    assert_eq!(
+        from_start.cursor, snap.cursor,
+        "chunk and snapshot share absolute offsets"
+    );
+    assert!(from_start.truncated);
+    assert!(
+        command_model_text(&from_start).contains("[truncated"),
+        "truncated chunk must still insert the truncation marker: {}",
+        command_model_text(&from_start)
+    );
+    assert!(!from_start.stdout.is_empty());
+    assert!(!from_start.stdout_tail.is_empty());
+    assert!(from_start.stdout_gap.is_some());
+    assert_eq!(from_start.stdout_total, snap.stdout_total);
+
+    let mid = gap.start + (gap.end - gap.start) / 2;
+    let landed = handle
+        .output(Some(OutputCursor {
+            stdout: mid,
+            stderr: 0,
+        }))
+        .await
+        .expect("gap read");
+    assert!(
+        landed.stdout.is_empty(),
+        "a gap read must not treat head bytes as contiguous"
+    );
+    let landed_gap = landed
+        .stdout_gap
+        .expect("gap read must say the offset was discarded");
+    assert!(landed_gap.start <= mid && mid < landed_gap.end);
+    assert!(
+        !landed.stdout_tail.is_empty(),
+        "retained tail stays readable"
+    );
+    let landed_tail = landed.stdout_tail_span.expect("tail span");
+    assert!(landed_gap.end <= landed_tail.start);
+    assert_eq!(landed.cursor.stdout, snap.cursor.stdout);
+    assert_eq!(landed.stdout_total, snap.stdout_total);
+    assert!(landed.truncated);
+    assert!(command_model_text(&landed).contains("[truncated"));
+
+    std::fs::write(&more, b"1").unwrap();
+    wait_file(&done).await;
+    let after = wait_stdout_at_least(handle.as_ref(), snap.cursor.stdout + 100).await;
+    let slid = handle
+        .output(Some(snap.cursor))
+        .await
+        .expect("chunk after tail slide");
+    assert_eq!(after.cursor.stdout, snap.cursor.stdout + 100);
+    assert!(
+        slid.stdout_tail.iter().all(|byte| *byte == b'B') && !slid.stdout_tail.is_empty(),
+        "cursor stuck after truncation: total {} cursor {:?} stdout {} tail {} stream {}",
+        slid.stdout_total,
+        slid.cursor,
+        slid.stdout.len(),
+        slid.stdout_tail.len(),
+        after.cursor.stdout
+    );
+    assert!(slid.stdout.is_empty());
+    assert!(slid.stdout_gap.is_none());
+    let slid_tail = slid.stdout_tail_span.expect("slid tail");
+    assert_eq!(slid_tail.start, snap.cursor.stdout);
+    assert_eq!(slid.cursor.stdout, after.cursor.stdout);
+    assert_eq!(slid.stdout_total, after.stdout_total);
+    assert!(slid.truncated);
+    let slid_text = command_model_text(&slid);
+    assert!(
+        slid_text.contains("[truncated") && slid_text.contains('B'),
+        "truncated chunk must still insert the truncation marker: {slid_text}"
+    );
+    handle.release().await.expect("release");
+}
+
+fn running_task(command: &str, handle: Arc<dyn CommandHandle>) -> BackgroundTask {
+    BackgroundTask {
+        command: command.to_string(),
+        handle,
+        output: Arc::new(Mutex::new(String::new())),
+        status: Arc::new(Mutex::new(TaskStatus::Running)),
+        notify: Arc::new(Notify::new()),
+        waiter: Mutex::new(None),
+        pump: Mutex::new(None),
+        completed_seq: Arc::new(AtomicU64::new(0)),
+        active_waiters: Arc::new(AtomicUsize::new(0)),
+    }
+}
+
+#[tokio::test]
+async fn kill_all_signals_term_ignoring_commands_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(NativeCommandBackend::new());
+    let registry = Arc::new(TaskRegistry::new());
+    let mut pids = Vec::new();
+    for index in 0..2 {
+        let ready = dir.path().join(format!("ready-{index}"));
+        let pid_path = dir.path().join(format!("pid-{index}"));
+        let mut spec = CommandSpec::new(
+            format!(
+                "trap '' TERM; echo $$ > '{}'; : > '{}'; while true; do sleep 30; done",
+                pid_path.display(),
+                ready.display()
+            ),
+            dir.path().to_path_buf(),
+            Default::default(),
+            Duration::from_secs(15),
+            owner(),
+            SandboxRequirement::NotRequired,
+        );
+        spec.capture_shell_state = false;
+        let handle = backend
+            .spawn(spec, CancellationToken::new())
+            .await
+            .expect("spawn");
+        wait_file(&ready).await;
+        let pid: i32 = std::fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "command should be alive");
+        registry.insert(running_task(&format!("ignore-{index}"), handle));
+        pids.push(pid);
+    }
+
+    let registry_kill = Arc::clone(&registry);
+    let kill = tokio::spawn(async move {
+        registry_kill.kill_all().await;
+    });
+    // Grace is 200ms. A command signaled only after the other grace finishes is
+    // still alive at 350ms, and the two deaths are ~200ms apart.
+    let started = Instant::now();
+    let mut dead = [None, None];
+    while dead.iter().any(|stamp| stamp.is_none()) {
+        for (index, pid) in pids.iter().copied().enumerate() {
+            if dead[index].is_none() && unsafe { libc::kill(pid, 0) } != 0 {
+                dead[index] = Some(Instant::now());
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(350),
+            "second SIGTERM waited on the first grace: elapsed {:?} dead {dead:?}",
+            started.elapsed()
+        );
+        if dead.iter().all(|stamp| stamp.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let first = dead.iter().flatten().copied().min().unwrap();
+    let second = dead.iter().flatten().copied().max().unwrap();
+    assert!(
+        second.saturating_duration_since(first) < Duration::from_millis(150),
+        "SIGKILL deaths were serial: {:?}",
+        second.saturating_duration_since(first)
+    );
+    tokio::time::timeout(Duration::from_secs(2), kill)
+        .await
+        .expect("kill_all did not finish")
+        .expect("kill task");
 }

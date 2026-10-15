@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 use crate::shell_state::{append_shell_state_capture, OwnedStateDump};
 
 use super::command::{
-    command_model_text, ensure_command_sandbox, CommandBackend, CommandExit, CommandHandle,
-    CommandOutput, CommandSpec, OutputCursor, OutputView,
+    command_model_text, ensure_command_sandbox, ByteSpan, CommandBackend, CommandExit,
+    CommandHandle, CommandOutput, CommandSpec, OutputCursor, OutputView,
 };
 use super::{BackendError, BackendResult};
 
@@ -53,6 +53,10 @@ struct CappedAcc {
     tail: Vec<u8>,
     total: usize,
     budget: usize,
+    /// Absolute end of `head`. Retained head always starts at offset 0.
+    head_end: u64,
+    /// Absolute start of `tail` once `tail` is non-empty.
+    tail_start: u64,
 }
 
 impl CappedAcc {
@@ -62,29 +66,49 @@ impl CappedAcc {
             tail: Vec::new(),
             total: 0,
             budget,
+            head_end: 0,
+            tail_start: 0,
         }
     }
 
     fn push(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
         let keep = self.budget / 2;
+        let mut at = self.total as u64;
         self.total += chunk.len();
         if self.head.len() < keep {
             let take = (keep - self.head.len()).min(chunk.len());
             self.head.extend_from_slice(&chunk[..take]);
+            self.head_end = self.head.len() as u64;
+            at += take as u64;
             if take < chunk.len() {
-                push_tail(&mut self.tail, keep, &chunk[take..]);
+                self.append_tail(keep, &chunk[take..], at);
             }
         } else {
-            push_tail(&mut self.tail, keep, chunk);
+            self.append_tail(keep, chunk, at);
         }
     }
-}
 
-fn push_tail(tail: &mut Vec<u8>, keep: usize, data: &[u8]) {
-    tail.extend_from_slice(data);
-    if tail.len() > keep {
-        let excess = tail.len() - keep;
-        tail.drain(..excess);
+    fn append_tail(&mut self, keep: usize, data: &[u8], at: u64) {
+        self.tail.extend_from_slice(data);
+        let end = at + data.len() as u64;
+        if self.tail.len() > keep {
+            let excess = self.tail.len() - keep;
+            self.tail.drain(..excess);
+        }
+        self.tail_start = end - self.tail.len() as u64;
+    }
+
+    fn gap(&self) -> Option<ByteSpan> {
+        if self.tail.is_empty() || self.head_end >= self.tail_start {
+            return None;
+        }
+        Some(ByteSpan {
+            start: self.head_end,
+            end: self.tail_start,
+        })
     }
 }
 
@@ -201,8 +225,12 @@ impl CommandHandle for NativeHandle {
         }
     }
 
-    async fn kill(&self) -> BackendResult<()> {
+    fn request_kill(&self) {
         self.shared.kill.cancel();
+    }
+
+    async fn kill(&self) -> BackendResult<()> {
+        self.request_kill();
         let _ = self.wait().await?;
         Ok(())
     }
@@ -369,59 +397,132 @@ fn signal_group(pgid: i32, sig: i32) {
     let _ = unsafe { libc::kill(-pgid, sig) };
 }
 
-fn snapshot_output(shared: &Shared, cursor: Option<OutputCursor>) -> CommandOutput {
-    let (stdout_head, stdout_tail, stdout_total, budget) = {
-        let acc = shared.stdout.lock().expect("stdout");
-        (acc.head.clone(), acc.tail.clone(), acc.total, acc.budget)
+struct ProjectedStream {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    head_span: Option<ByteSpan>,
+    tail_span: Option<ByteSpan>,
+    gap: Option<ByteSpan>,
+    total: usize,
+    budget: usize,
+    end: u64,
+}
+
+fn project_stream(acc: &CappedAcc, from: Option<u64>) -> ProjectedStream {
+    debug_assert_eq!(acc.head_end, acc.head.len() as u64);
+    debug_assert!(
+        acc.tail.is_empty() || acc.tail_start + acc.tail.len() as u64 == acc.total as u64
+    );
+    let total = acc.total as u64;
+    let head_end = acc.head_end;
+    let tail_start = if acc.tail.is_empty() {
+        total
+    } else {
+        acc.tail_start
     };
-    let (stderr_head, stderr_tail, stderr_total, _) = {
-        let acc = shared.stderr.lock().expect("stderr");
-        (acc.head.clone(), acc.tail.clone(), acc.total, acc.budget)
-    };
-    let truncated = stdout_total > budget || stderr_total > budget;
-    if let Some(cursor) = cursor {
-        let stdout = slice_retained(&stdout_head, &stdout_tail, cursor.stdout);
-        let stderr = slice_retained(&stderr_head, &stderr_tail, cursor.stderr);
-        let stdout_len = stdout.len();
-        let stderr_len = stderr.len();
-        return CommandOutput {
-            stdout,
-            stderr,
-            stdout_tail: Vec::new(),
-            stderr_tail: Vec::new(),
-            stdout_total: stdout_len,
-            stderr_total: stderr_len,
-            budget: stdout_len.max(stderr_len).max(1),
-            truncated,
-            view: OutputView::Chunk,
-            cursor: OutputCursor {
-                stdout: cursor.stdout.saturating_add(stdout_len as u64),
-                stderr: cursor.stderr.saturating_add(stderr_len as u64),
-            },
-        };
-    }
-    CommandOutput {
-        stdout: stdout_head,
-        stderr: stderr_head,
-        stdout_tail,
-        stderr_tail,
-        stdout_total,
-        stderr_total,
-        budget,
-        truncated,
-        view: OutputView::Snapshot,
-        cursor: OutputCursor {
-            stdout: stdout_total as u64,
-            stderr: stderr_total as u64,
+    let tail_end = total;
+    let retained_gap = acc.gap();
+    match from {
+        None => ProjectedStream {
+            head: acc.head.clone(),
+            tail: acc.tail.clone(),
+            head_span: (!acc.head.is_empty()).then_some(ByteSpan {
+                start: 0,
+                end: head_end,
+            }),
+            tail_span: (!acc.tail.is_empty()).then_some(ByteSpan {
+                start: tail_start,
+                end: tail_end,
+            }),
+            gap: retained_gap,
+            total: acc.total,
+            budget: acc.budget,
+            end: total,
         },
+        Some(from) => {
+            let head = if from < head_end {
+                let start = usize::try_from(from)
+                    .unwrap_or(usize::MAX)
+                    .min(acc.head.len());
+                acc.head[start..].to_vec()
+            } else {
+                Vec::new()
+            };
+            let head_span = (!head.is_empty()).then_some(ByteSpan {
+                start: from,
+                end: head_end,
+            });
+            let tail = if !acc.tail.is_empty() && from < tail_end {
+                let start_at = from.max(tail_start);
+                let idx =
+                    usize::try_from(start_at.saturating_sub(tail_start)).unwrap_or(acc.tail.len());
+                if start_at < tail_end && idx < acc.tail.len() {
+                    acc.tail[idx..].to_vec()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let tail_span = (!tail.is_empty()).then_some(ByteSpan {
+                start: from.max(tail_start),
+                end: tail_end,
+            });
+            let gap = retained_gap.and_then(|gap| {
+                let start = from.max(gap.start);
+                let end = total.min(gap.end);
+                (start < end).then_some(ByteSpan { start, end })
+            });
+            let end = if from > total { from } else { total };
+            ProjectedStream {
+                head,
+                tail,
+                head_span,
+                tail_span,
+                gap,
+                total: acc.total,
+                budget: acc.budget,
+                end,
+            }
+        }
     }
 }
 
-fn slice_retained(head: &[u8], tail: &[u8], offset: u64) -> Vec<u8> {
-    let mut all = head.to_vec();
-    all.extend_from_slice(tail);
-    let start = usize::try_from(offset).unwrap_or(usize::MAX).min(all.len());
-    all.split_off(start)
+fn snapshot_output(shared: &Shared, cursor: Option<OutputCursor>) -> CommandOutput {
+    let stdout = {
+        let acc = shared.stdout.lock().expect("stdout");
+        project_stream(&acc, cursor.map(|cursor| cursor.stdout))
+    };
+    let stderr = {
+        let acc = shared.stderr.lock().expect("stderr");
+        project_stream(&acc, cursor.map(|cursor| cursor.stderr))
+    };
+    let truncated = stdout.total > stdout.budget || stderr.total > stderr.budget;
+    CommandOutput {
+        stdout: stdout.head,
+        stderr: stderr.head,
+        stdout_tail: stdout.tail,
+        stderr_tail: stderr.tail,
+        stdout_total: stdout.total,
+        stderr_total: stderr.total,
+        budget: stdout.budget,
+        truncated,
+        view: if cursor.is_some() {
+            OutputView::Chunk
+        } else {
+            OutputView::Snapshot
+        },
+        cursor: OutputCursor {
+            stdout: stdout.end,
+            stderr: stderr.end,
+        },
+        stdout_head_span: stdout.head_span,
+        stdout_tail_span: stdout.tail_span,
+        stderr_head_span: stderr.head_span,
+        stderr_tail_span: stderr.tail_span,
+        stdout_gap: stdout.gap,
+        stderr_gap: stderr.gap,
+    }
 }
 
 fn publish_live(shared: &Shared) {

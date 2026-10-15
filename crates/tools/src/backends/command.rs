@@ -43,6 +43,13 @@ pub struct OutputCursor {
     pub stderr: u64,
 }
 
+/// Half-open `[start, end)` byte range in the original stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
 #[derive(Clone)]
 pub struct CommandSpec {
     pub command: String,
@@ -97,6 +104,16 @@ pub struct CommandOutput {
     pub truncated: bool,
     pub view: OutputView,
     pub cursor: OutputCursor,
+    /// Absolute range of `stdout` in the original stream.
+    pub stdout_head_span: Option<ByteSpan>,
+    /// Absolute range of `stdout_tail` in the original stream.
+    pub stdout_tail_span: Option<ByteSpan>,
+    pub stderr_head_span: Option<ByteSpan>,
+    pub stderr_tail_span: Option<ByteSpan>,
+    /// Discarded stdout bytes this read crossed or landed in.
+    pub stdout_gap: Option<ByteSpan>,
+    /// Discarded stderr bytes this read crossed or landed in.
+    pub stderr_gap: Option<ByteSpan>,
 }
 
 impl CommandOutput {
@@ -115,6 +132,12 @@ impl CommandOutput {
                 stdout: 0,
                 stderr: 0,
             },
+            stdout_head_span: None,
+            stdout_tail_span: None,
+            stderr_head_span: None,
+            stderr_tail_span: None,
+            stdout_gap: None,
+            stderr_gap: None,
         }
     }
 
@@ -188,6 +211,8 @@ pub struct CommandExit {
 pub trait CommandHandle: Send + Sync {
     async fn output(&self, cursor: Option<OutputCursor>) -> BackendResult<CommandOutput>;
     async fn wait(&self) -> BackendResult<CommandExit>;
+    /// Cancel the kill token without waiting for grace or exit.
+    fn request_kill(&self);
     async fn kill(&self) -> BackendResult<()>;
     async fn release(&self) -> BackendResult<()>;
 }
@@ -235,6 +260,8 @@ impl CommandHandle for IdleCommandHandle {
             shell: None,
         })
     }
+
+    fn request_kill(&self) {}
 
     async fn kill(&self) -> BackendResult<()> {
         Ok(())
