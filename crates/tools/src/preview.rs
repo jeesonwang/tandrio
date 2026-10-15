@@ -216,8 +216,19 @@ async fn search_replace_preview(
     args: &Value,
 ) -> (String, Option<ToolDisplayData>) {
     match search_replace_edit(ctx, args).await {
-        Ok(edit) => (edit.path.clone(), Some(ToolDisplayData::Edit(edit))),
+        Ok(edit) => (
+            mark_disk_edit(ctx, edit.path.clone()),
+            Some(ToolDisplayData::Edit(edit)),
+        ),
         Err(summary) => (summary, None),
+    }
+}
+
+fn mark_disk_edit(ctx: &ToolContext, summary: String) -> String {
+    if ctx.file_backend().disk_edit() {
+        format!("disk edit {summary}")
+    } else {
+        summary
     }
 }
 

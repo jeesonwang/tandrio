@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use tools::{
     default_sensitive_rules, BackendErrorKind, BackendOperationContext, BashEnforcement,
     DirectoryEntryKind, ExecutionOwner, FileBackend, FileIntent, FileOpLock, NativeFileBackend,
-    PermissionPolicy, ReadGuardPhase, SessionPolicy, TextSnapshot, WorkspaceIdentity,
+    PermissionPolicy, ReadGuardPhase, SessionPolicy, TextRevision, TextSnapshot, WorkspaceIdentity,
     WriteGuarantee, WritePrecondition,
 };
 
@@ -358,4 +358,64 @@ async fn cancelled_operation_does_not_touch_the_file() {
         .expect_err("cancelled");
     assert_eq!(err.kind(), BackendErrorKind::Cancelled);
     assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+}
+
+#[tokio::test]
+async fn disk_edit_is_a_full_native_operation_on_the_shared_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let note = cwd.join("note.txt");
+    let text = "héllo\r\n世界";
+    fs::write(&note, text).unwrap();
+    fs::create_dir(cwd.join("sub")).unwrap();
+    let shared = tools::workspace_mutations().lock_for(&"native".into());
+    let again = tools::workspace_mutations().lock_for(&"native".into());
+    assert!(FileOpLock::ptr_eq(&shared, &again));
+    let workspace = WorkspaceIdentity::new("shared".into(), cwd.clone(), vec![]).unwrap();
+    let backend = NativeFileBackend::new(workspace, policy(), again).with_disk_edit();
+    assert!(backend.disk_edit());
+    let op = operation(CancellationToken::new());
+    let id = backend.resolve(&note, FileIntent::Read, &op).await.unwrap();
+    match backend.read_text(&id, &op).await.unwrap() {
+        TextSnapshot::Present { text: got, .. } => assert_eq!(got, text),
+        TextSnapshot::Missing => panic!("unicode file is present"),
+    }
+    assert_eq!(
+        backend.read_binary(&id, &op).await.unwrap(),
+        text.as_bytes()
+    );
+    let root = backend.resolve(&cwd, FileIntent::Read, &op).await.unwrap();
+    let listed = backend.list_dir(&root, &op).await.unwrap();
+    assert!(listed.iter().any(|entry| entry.path.ends_with("note.txt")));
+    assert!(listed.iter().any(|entry| entry.path.ends_with("sub")));
+    let unchanged = backend
+        .write_text(
+            &id,
+            "x",
+            WritePrecondition::AtomicRevision(TextRevision { token: "no".into() }),
+            &op,
+        )
+        .await
+        .expect_err("text read is not compare-and-swap");
+    assert_eq!(unchanged.kind(), BackendErrorKind::Unsupported);
+    assert_eq!(fs::read_to_string(&note).unwrap(), text);
+    let held = shared.wait_for_path(&id.verified).await;
+    let pending = tokio::spawn(async move {
+        backend
+            .write_text(&id, "next", WritePrecondition::None, &op)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !pending.is_finished(),
+        "disk edit must take the shared path lock"
+    );
+    drop(held);
+    let receipt = tokio::time::timeout(Duration::from_secs(2), pending)
+        .await
+        .expect("write unblocked")
+        .expect("join")
+        .expect("write");
+    assert_eq!(receipt.guarantee, WriteGuarantee::BestEffort);
+    assert_eq!(fs::read_to_string(&note).unwrap(), "next");
 }

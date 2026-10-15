@@ -196,15 +196,15 @@ async fn workspace_methods_are_explicit_and_revision_is_not_cas() {
         "read_file" | "tools/call" | "workspace/cas" => json!({"should": "not be called"}),
         other => json!({"unexpected": other}),
     }));
-    let binding = McpWorkspaceBinding {
-        namespace: "ns-1".into(),
-        read_method: "workspace/read".into(),
-        write_method: "workspace/write".into(),
-        directory_method: "workspace/list".into(),
-        binary_method: "workspace/binary".into(),
-        metadata_method: "workspace/metadata".into(),
-        revision_method: "workspace/revision".into(),
-    };
+    let binding = McpWorkspaceBinding::new(
+        "ns-1",
+        "workspace/read",
+        "workspace/write",
+        "workspace/list",
+        "workspace/binary",
+        "workspace/metadata",
+        "workspace/revision",
+    );
     let backend = McpWorkspaceBackend::new(binding, transport.clone(), source());
     assert_ne!(backend.authority(), "native");
     let op = operation(CancellationToken::new());
@@ -704,16 +704,79 @@ async fn review_fix_sent_write_is_commit_unknown_unless_server_rejects() {
     );
 }
 
+#[tokio::test]
+async fn omitted_methods_are_not_called_and_text_does_not_prove_them() {
+    let transport = Arc::new(ResultTransport::new(|method, _params| {
+        Ok(match method {
+            "workspace/read" => json!({"text": "hello", "revision": "r1"}),
+            "workspace/write" => json!({"operationId": "op-1", "text": "next", "revision": "r2"}),
+            _ => json!({"called": method}),
+        })
+    }));
+    let binding = McpWorkspaceBinding::new(
+        "ns-1",
+        "workspace/read",
+        "workspace/write",
+        "",
+        "",
+        "workspace/metadata",
+        "",
+    );
+    let backend = McpWorkspaceBackend::new(binding, transport.clone(), source());
+    let op = operation(CancellationToken::new());
+    let path = workspace_identity("note.txt");
+    assert!(matches!(
+        backend.read_binary(&path, &op).await,
+        Err(err) if err.kind() == BackendErrorKind::Unsupported
+    ));
+    assert!(matches!(
+        backend.list_dir(&path, &op).await,
+        Err(err) if err.kind() == BackendErrorKind::Unsupported
+    ));
+    assert!(matches!(
+        backend
+            .write_text(
+                &path,
+                "next",
+                WritePrecondition::CheckRevision(tools::TextRevision { token: "r1".into() }),
+                &op,
+            )
+            .await,
+        Err(err) if err.kind() == BackendErrorKind::Unsupported
+    ));
+    assert!(matches!(
+        backend
+            .write_text(
+                &path,
+                "next",
+                WritePrecondition::AtomicRevision(tools::TextRevision { token: "r1".into() }),
+                &op,
+            )
+            .await,
+        Err(err) if err.kind() == BackendErrorKind::Unsupported
+    ));
+    assert!(
+        transport.methods().is_empty(),
+        "omitted methods must not fall back into another rpc: {:?}",
+        transport.methods()
+    );
+    backend
+        .write_text(&path, "next", WritePrecondition::None, &op)
+        .await
+        .expect("configured write still runs");
+    assert_eq!(transport.methods(), ["workspace/write"]);
+}
+
 fn workspace_binding() -> McpWorkspaceBinding {
-    McpWorkspaceBinding {
-        namespace: "ns-1".into(),
-        read_method: "workspace/read".into(),
-        write_method: "workspace/write".into(),
-        directory_method: "workspace/list".into(),
-        binary_method: "workspace/binary".into(),
-        metadata_method: "workspace/metadata".into(),
-        revision_method: "workspace/revision".into(),
-    }
+    McpWorkspaceBinding::new(
+        "ns-1",
+        "workspace/read",
+        "workspace/write",
+        "workspace/list",
+        "workspace/binary",
+        "workspace/metadata",
+        "workspace/revision",
+    )
 }
 
 fn workspace_backend(transport: Arc<dyn McpMessageTransport>) -> McpWorkspaceBackend {

@@ -124,6 +124,7 @@ impl Gateway {
             permissions_per_session: options.limits.permissions_per_session,
             session_permissions: Arc::new(Mutex::new(HashMap::new())),
             outbox: outbox.clone(),
+            connection: connection_id,
         };
         let notify_peer = peer.clone();
         let transport_stop = CancellationToken::new();
@@ -278,6 +279,7 @@ pub struct ClientPeer {
     permissions_per_session: usize,
     session_permissions: Arc<Mutex<HashMap<String, usize>>>,
     outbox: OrderedOutbox,
+    connection: ConnectionId,
 }
 
 impl ClientPeer {
@@ -335,6 +337,10 @@ impl ClientPeer {
             .map_err(|_| ProtocolError::internal("peer loop dropped the reply"))?;
         drop(lease);
         result
+    }
+
+    pub fn connection_id(&self) -> ConnectionId {
+        self.connection
     }
 
     pub fn notify(&self, method: &str, params: Value) -> AcpResult<WriteTicket> {
@@ -459,6 +465,7 @@ impl GatewayInner {
             discovery_lock,
         ));
         let permit = Arc::new(SessionPermit::default());
+        let fs_caps = self.fs_caps(Arc::clone(&permit));
         let permission = Arc::new(AcpPermission::new(
             Arc::clone(&permit),
             self.peer.clone(),
@@ -478,7 +485,33 @@ impl GatewayInner {
             delivery: EventDeliveryPolicy::Reliable(Arc::clone(&self.content)),
             content_budget: Arc::clone(&self.content),
             cancel: self.shutdown.child_token(),
+            fs_caps,
+            workspace_mcp: None,
         })
+    }
+
+    fn fs_caps(&self, permit: Arc<SessionPermit>) -> crate::client_fs::FsCaps {
+        let v2 = matches!(
+            *self.phase.lock().expect("phase"),
+            Phase::Ready {
+                flavor: ProtocolFlavor::V2
+            }
+        );
+        let stored = self.capabilities.lock().expect("capabilities").clone();
+        let read = stored
+            .pointer("/fs/readTextFile")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let write = stored
+            .pointer("/fs/writeTextFile")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut caps =
+            crate::client_fs::FsCaps::new(read, write).with_timeout(self.limits.short_rpc);
+        if v2 {
+            caps = caps.v2();
+        }
+        caps.with_peer(self.peer.clone(), "").with_permit(permit)
     }
 
     pub(crate) fn start_for(&self, workspace: WorkspaceIdentity) -> SessionStart {

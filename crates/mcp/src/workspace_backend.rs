@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -15,7 +15,7 @@ use crate::config::{McpServerConfig, McpServerRole};
 use crate::interaction::McpSource;
 use crate::transport::{McpMessageTransport, McpRpcError};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct McpWorkspaceBinding {
     pub namespace: String,
     pub read_method: String,
@@ -24,6 +24,71 @@ pub struct McpWorkspaceBinding {
     pub binary_method: String,
     pub metadata_method: String,
     pub revision_method: String,
+    transport: Option<Arc<dyn McpMessageTransport>>,
+    session_id: String,
+}
+
+impl McpWorkspaceBinding {
+    pub fn new(
+        namespace: impl Into<String>,
+        read_method: impl Into<String>,
+        write_method: impl Into<String>,
+        directory_method: impl Into<String>,
+        binary_method: impl Into<String>,
+        metadata_method: impl Into<String>,
+        revision_method: impl Into<String>,
+    ) -> Self {
+        Self {
+            namespace: namespace.into(),
+            read_method: read_method.into(),
+            write_method: write_method.into(),
+            directory_method: directory_method.into(),
+            binary_method: binary_method.into(),
+            metadata_method: metadata_method.into(),
+            revision_method: revision_method.into(),
+            transport: None,
+            session_id: String::new(),
+        }
+    }
+
+    pub fn with_transport(
+        mut self,
+        transport: Arc<dyn McpMessageTransport>,
+        session_id: impl Into<String>,
+    ) -> Self {
+        self.session_id = session_id.into();
+        self.transport = Some(transport);
+        self
+    }
+
+    pub fn transport(&self) -> Option<Arc<dyn McpMessageTransport>> {
+        self.transport.clone()
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Text read and write are both configured. An empty method is omitted.
+    pub fn serves_text(&self) -> bool {
+        !self.read_method.is_empty() && !self.write_method.is_empty()
+    }
+}
+
+impl std::fmt::Debug for McpWorkspaceBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpWorkspaceBinding")
+            .field("namespace", &self.namespace)
+            .field("read_method", &self.read_method)
+            .field("write_method", &self.write_method)
+            .field("directory_method", &self.directory_method)
+            .field("binary_method", &self.binary_method)
+            .field("metadata_method", &self.metadata_method)
+            .field("revision_method", &self.revision_method)
+            .field("has_transport", &self.transport.is_some())
+            .finish()
+    }
 }
 
 pub struct McpRuntimeBinding {
@@ -36,6 +101,7 @@ pub struct McpWorkspaceBackend {
     binding: McpWorkspaceBinding,
     transport: Arc<dyn McpMessageTransport>,
     source: McpSource,
+    session_slot: Option<Arc<Mutex<String>>>,
 }
 
 impl McpWorkspaceBackend {
@@ -48,7 +114,26 @@ impl McpWorkspaceBackend {
             binding,
             transport,
             source,
+            session_slot: None,
         }
+    }
+
+    pub fn with_session_slot(mut self, slot: Arc<Mutex<String>>) -> Self {
+        self.session_slot = Some(slot);
+        self
+    }
+
+    fn session_id(&self) -> BackendResult<String> {
+        if let Some(slot) = &self.session_slot {
+            let id = slot.lock().expect("session").clone();
+            if !id.is_empty() && id != "pending" {
+                return Ok(id);
+            }
+        }
+        if !self.source.session_id.is_empty() && self.source.session_id != "pending" {
+            return Ok(self.source.session_id.clone());
+        }
+        Err(BackendError::denied("workspace session id is not bound"))
     }
 
     fn ensure_identity(&self, path: &PathIdentity) -> BackendResult<()> {
@@ -60,13 +145,13 @@ impl McpWorkspaceBackend {
         Ok(())
     }
 
-    fn request_params(&self, params: Value) -> Value {
+    fn request_params(&self, session_id: &str, params: Value) -> Value {
         let mut body = match params {
             Value::Object(map) => map,
             _ => serde_json::Map::new(),
         };
         body.insert("namespace".into(), json!(self.binding.namespace));
-        body.insert("sessionId".into(), json!(self.source.session_id));
+        body.insert("sessionId".into(), json!(session_id));
         Value::Object(body)
     }
 
@@ -76,11 +161,19 @@ impl McpWorkspaceBackend {
         params: Value,
         op: &BackendOperationContext,
     ) -> BackendResult<Value> {
+        if method.is_empty() {
+            return Err(BackendError::unsupported("workspace method is omitted"));
+        }
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled_before_start());
         }
+        let session_id = self.session_id()?;
         self.transport
-            .request(method, Some(self.request_params(params)), op.cancel.clone())
+            .request(
+                method,
+                Some(self.request_params(&session_id, params)),
+                op.cancel.clone(),
+            )
             .await
             .map_err(backend_rpc)
     }
@@ -158,6 +251,11 @@ impl FileBackend for McpWorkspaceBackend {
             return Err(BackendError::cancelled_before_start());
         }
         self.ensure_identity(path)?;
+        if self.binding.write_method.is_empty() {
+            return Err(BackendError::unsupported(
+                "workspace write method is omitted",
+            ));
+        }
         match &precondition {
             WritePrecondition::AtomicRevision(_) => {
                 return Err(BackendError::unsupported(
@@ -165,6 +263,11 @@ impl FileBackend for McpWorkspaceBackend {
                 ));
             }
             WritePrecondition::CheckRevision(expected) => {
+                if self.binding.revision_method.is_empty() {
+                    return Err(BackendError::unsupported(
+                        "workspace revision method is omitted",
+                    ));
+                }
                 let current = self
                     .call(
                         &self.binding.revision_method,
@@ -188,11 +291,13 @@ impl FileBackend for McpWorkspaceBackend {
             return Err(BackendError::cancelled_before_start());
         }
         let local_id = next_write_operation_id();
+        let session_id = self.session_id()?;
         let written = self
             .transport
             .request(
                 &self.binding.write_method,
                 Some(self.request_params(
+                    &session_id,
                     json!({"path": path_string(&path.logical_path), "text": text}),
                 )),
                 op.cancel.clone(),
@@ -219,6 +324,11 @@ impl FileBackend for McpWorkspaceBackend {
         op: &BackendOperationContext,
     ) -> BackendResult<Vec<u8>> {
         self.ensure_identity(path)?;
+        if self.binding.binary_method.is_empty() {
+            return Err(BackendError::unsupported(
+                "text read does not prove binary content",
+            ));
+        }
         let value = self
             .call(
                 &self.binding.binary_method,
@@ -244,6 +354,11 @@ impl FileBackend for McpWorkspaceBackend {
         op: &BackendOperationContext,
     ) -> BackendResult<Vec<DirectoryEntry>> {
         self.ensure_identity(path)?;
+        if self.binding.directory_method.is_empty() {
+            return Err(BackendError::unsupported(
+                "text read does not prove a directory",
+            ));
+        }
         let value = self
             .call(
                 &self.binding.directory_method,

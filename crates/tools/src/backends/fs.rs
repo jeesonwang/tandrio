@@ -233,4 +233,9 @@ pub trait FileBackend: Send + Sync {
         path: &PathIdentity,
         op: &BackendOperationContext,
     ) -> BackendResult<Vec<DirectoryEntry>>;
+
+    /// Partial client caps fell back to a full disk write. Editor buffers do not.
+    fn disk_edit(&self) -> bool {
+        false
+    }
 }

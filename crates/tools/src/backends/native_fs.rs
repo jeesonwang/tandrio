@@ -28,6 +28,7 @@ pub struct NativeFileBackend {
     read_guard: ReadPathGuard,
     write_guard: WritePathGuard,
     lock: FileOpLock,
+    disk_edit: bool,
 }
 
 impl NativeFileBackend {
@@ -52,7 +53,14 @@ impl NativeFileBackend {
             read_guard,
             write_guard,
             lock,
+            disk_edit: false,
         }
+    }
+
+    /// The whole native read/write/binary/directory operation is a disk edit.
+    pub fn with_disk_edit(mut self) -> Self {
+        self.disk_edit = true;
+        self
     }
 
     fn ensure_active(op: &BackendOperationContext) -> BackendResult<()> {
@@ -156,6 +164,10 @@ impl NativeFileBackend {
 
 #[async_trait]
 impl FileBackend for NativeFileBackend {
+    fn disk_edit(&self) -> bool {
+        self.disk_edit
+    }
+
     async fn resolve(
         &self,
         path: &Path,

@@ -335,6 +335,28 @@ impl WorkspaceMutationCoordinator {
         true
     }
 
+    /// The server rejected the write. A timeout is not this proof.
+    pub fn clear_rejected(
+        &self,
+        authority: &BackendAuthorityId,
+        path: &Path,
+        operation_id: &str,
+    ) -> bool {
+        let key = quarantine_key(authority, path);
+        let mut quarantine = self
+            .quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = quarantine.get(&key) else {
+            return false;
+        };
+        if entry.operation_id != operation_id {
+            return false;
+        }
+        quarantine.remove(&key);
+        true
+    }
+
     /// Cancelled while the caller's token is cancelled. A timeout is not this proof.
     pub fn clear_proved_stop(
         &self,

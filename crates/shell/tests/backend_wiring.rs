@@ -1496,3 +1496,61 @@ async fn cancel_before_start_lets_the_backend_prove_it() {
     assert_eq!(editor.text(&file).as_deref(), Some("later"));
     assert!(!coordinator.is_quarantined(&authority, &normalize(&dotted)));
 }
+
+#[tokio::test]
+async fn disk_edit_preview_commit_and_ledger_share_the_native_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let file = cwd.join("note.txt");
+    std::fs::write(&file, "disk original").unwrap();
+    let lock = workspace_mutations().lock_for(&"native".into());
+    let files = Arc::new(
+        tools::NativeFileBackend::new(
+            WorkspaceIdentity::new("editor-ns".into(), cwd.clone(), vec![]).unwrap(),
+            SessionPolicy::default(),
+            lock.clone(),
+        )
+        .with_disk_edit(),
+    );
+    assert!(tools::FileOpLock::ptr_eq(
+        &lock,
+        &workspace_mutations().lock_for(&"native".into())
+    ));
+    let ledger = shell::ChangesLedger::new("disk-session".into(), cwd.clone());
+    let ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
+        .with_files(files)
+        .with_changes(Arc::clone(&ledger) as Arc<dyn tools::FileChangeObserver>)
+        .with_change_call(FileChangeCall {
+            executor_session_id: "disk-session".into(),
+            turn_id: "turn-1".into(),
+            call_id: "edit-1".into(),
+        });
+    let args = serde_json::json!({
+        "file_path": "note.txt",
+        "old_string": "disk original",
+        "new_string": "disk changed",
+    });
+    let permission = tools::permission_preview(&ctx, "edit-1", "search_replace", &args).await;
+    assert!(
+        permission.summary.contains("disk edit"),
+        "native fallback must be marked as a disk edit: {}",
+        permission.summary
+    );
+    let permission_before = deleted_line(&permission);
+    let edited = tools::implementations::search_replace::SearchReplaceTool
+        .run(
+            &ctx,
+            tools::implementations::search_replace::SearchReplaceArgs {
+                file_path: "note.txt".into(),
+                old_string: "disk original".into(),
+                new_string: "disk changed".into(),
+                replace_all: false,
+            },
+        )
+        .await;
+    assert!(edited.ok, "{}", edited.prompt_text);
+    let (ledger_before, ledger_after) = ledger.file_text("note.txt").expect("ledger text");
+    assert_eq!(permission_before, ledger_before);
+    assert_eq!(ledger_after, "disk changed");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "disk changed");
+}

@@ -43,18 +43,32 @@ struct PendingReply {
 }
 
 /// Filled with the real session id after `session/new` creates it.
-#[derive(Default)]
 pub(crate) struct SessionPermit {
-    id: Mutex<String>,
+    id: Arc<Mutex<String>>,
+}
+
+impl Default for SessionPermit {
+    fn default() -> Self {
+        Self {
+            id: Arc::new(Mutex::new(String::new())),
+        }
+    }
 }
 
 impl SessionPermit {
     pub(crate) fn bind(&self, id: String) {
+        if id.is_empty() || id == "pending" {
+            return;
+        }
         *self.id.lock().expect("session permit") = id;
     }
 
     pub(crate) fn id(&self) -> String {
         self.id.lock().expect("session permit").clone()
+    }
+
+    pub(crate) fn id_slot(&self) -> Arc<Mutex<String>> {
+        Arc::clone(&self.id)
     }
 }
 

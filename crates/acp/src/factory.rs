@@ -22,10 +22,11 @@ use shell::{
 use tokio_util::sync::CancellationToken;
 use tools::PermissionHandle;
 
+use crate::client_fs::{select_file_backend, FsCaps};
 use crate::error::{AcpResult, ProtocolError};
 use crate::session::{RuntimeSession, SessionPermit};
 use crate::transport::ConnectionId;
-use mcp::McpServerConfig;
+use mcp::{McpServerConfig, McpWorkspaceBinding};
 
 /// Header pairs whose Debug output is only a count.
 #[derive(Clone)]
@@ -96,6 +97,8 @@ pub struct SessionBindings {
     pub delivery: EventDeliveryPolicy,
     pub content_budget: Arc<ContentBudget>,
     pub cancel: CancellationToken,
+    pub fs_caps: FsCaps,
+    pub workspace_mcp: Option<McpWorkspaceBinding>,
 }
 
 #[derive(Clone)]
@@ -164,12 +167,19 @@ impl SessionFactory for ShellSessionFactory {
             start.max_turns = Some(max_turns);
         }
         let scope = sampler_scope(&start);
+        let files = select_file_backend(
+            bindings.fs_caps.clone(),
+            &bindings.workspace,
+            bindings.workspace_mcp.clone(),
+        )?;
+        let mut tool_backends = bindings.backends.clone();
+        tool_backends.files = files;
         let mut wiring = SessionWiring::new(scope.provider_scope.clone())
             .with_subagents(false)
             .with_storage(self.storage.clone())
             .with_delivery_policy(bindings.delivery.clone())
             .with_mcp_servers(start.mcp_servers.clone())
-            .with_backends(bindings.workspace.clone(), bindings.backends.clone());
+            .with_backends(bindings.workspace.clone(), tool_backends);
         if let Some(factory) = &self.sampler_factory {
             wiring = wiring.with_sampler_override(factory());
         }

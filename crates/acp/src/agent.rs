@@ -6,6 +6,7 @@ use agent_client_protocol::schema::{v1, v2};
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, JsonRpcMessage, Responder};
 use serde::Serialize;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::gateway::{from_sdk, to_sdk, GatewayInner, PeerCmd};
 use crate::transport::{ClientMethod, OrderedOutbox};
@@ -416,7 +417,14 @@ fn start_v1_peer(
     let outbox = inner.outbox.clone();
     connection.spawn(async move {
         while let Some(cmd) = rx.recv().await {
-            drive_peer(&task_connection, cmd, v1_permission, v1_notify, &outbox).await;
+            match cmd {
+                PeerCmd::Request(request) if is_client_fs(request.method) => {
+                    drive_v1_fs(&task_connection, request);
+                }
+                other => {
+                    drive_peer(&task_connection, other, v1_permission, v1_notify, &outbox).await;
+                }
+            }
         }
         Ok(())
     })
@@ -433,10 +441,78 @@ fn start_v2_peer(
     let outbox = inner.outbox.clone();
     connection.spawn(async move {
         while let Some(cmd) = rx.recv().await {
-            drive_peer(&task_connection, cmd, v2_permission, v2_notify, &outbox).await;
+            match cmd {
+                PeerCmd::Request(request) if is_client_fs(request.method) => {
+                    let _ = request.reply.send(Err(crate::ProtocolError::invalid_params(
+                        "client fs callbacks are not available on v2",
+                    )));
+                }
+                other => {
+                    drive_peer(&task_connection, other, v2_permission, v2_notify, &outbox).await;
+                }
+            }
         }
         Ok(())
     })
+}
+
+fn is_client_fs(method: ClientMethod) -> bool {
+    matches!(
+        method,
+        ClientMethod::ReadTextFile | ClientMethod::WriteTextFile
+    )
+}
+
+fn drive_v1_fs(
+    connection: &agent_client_protocol::ConnectionTo<agent_client_protocol::Client>,
+    request: crate::gateway::PeerRequest,
+) {
+    match request.method {
+        ClientMethod::ReadTextFile => {
+            let Ok(typed) = serde_json::from_value::<v1::ReadTextFileRequest>(request.params)
+            else {
+                let _ = request.reply.send(Err(crate::ProtocolError::invalid_params(
+                    "fs/read_text_file params are invalid",
+                )));
+                return;
+            };
+            let sent = connection.send_request(typed);
+            spawn_fs_reply(request.cancel, request.reply, sent);
+        }
+        ClientMethod::WriteTextFile => {
+            let Ok(typed) = serde_json::from_value::<v1::WriteTextFileRequest>(request.params)
+            else {
+                let _ = request.reply.send(Err(crate::ProtocolError::invalid_params(
+                    "fs/write_text_file params are invalid",
+                )));
+                return;
+            };
+            let sent = connection.send_request(typed);
+            spawn_fs_reply(request.cancel, request.reply, sent);
+        }
+        _ => {}
+    }
+}
+
+fn spawn_fs_reply<T>(
+    cancel: CancellationToken,
+    reply: tokio::sync::oneshot::Sender<crate::AcpResult<Value>>,
+    sent: agent_client_protocol::SentRequest<T>,
+) where
+    T: serde::Serialize + Send + 'static,
+{
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            _ = cancel.cancelled() => Err(crate::ProtocolError::new(
+                crate::ProtocolError::REQUEST_CANCELLED,
+                "client request cancelled",
+            )),
+            result = sent.block_task() => result
+                .map(|response| serde_json::to_value(&response).unwrap_or(Value::Null))
+                .map_err(from_sdk),
+        };
+        let _ = reply.send(result);
+    });
 }
 
 async fn drive_peer<C, T, F, N>(
