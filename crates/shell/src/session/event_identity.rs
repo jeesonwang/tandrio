@@ -30,6 +30,7 @@ pub struct EventIdentity {
     history_epoch: u64,
     tools: BTreeMap<ToolKey, StoredTool>,
     displays: BTreeMap<(String, String), String>,
+    fresh_counts: BTreeMap<(String, String), u64>,
     next_ordinal: BTreeMap<String, u64>,
     active_turn: String,
 }
@@ -45,6 +46,7 @@ impl EventIdentity {
             history_epoch: 0,
             tools: BTreeMap::new(),
             displays: BTreeMap::new(),
+            fresh_counts: BTreeMap::new(),
             next_ordinal: BTreeMap::new(),
             active_turn: String::new(),
         }
@@ -167,6 +169,23 @@ impl EventIdentity {
     pub fn display_id(&mut self, kind: DisplayKind) -> Result<String, String> {
         let kind_name = kind_name(kind);
         let key = (self.active_turn.clone(), kind_name.to_string());
+        if matches!(kind, DisplayKind::Assistant | DisplayKind::Thought) {
+            let seen = self.fresh_counts.entry(key.clone()).or_insert(0);
+            *seen = seen.saturating_add(1);
+            if *seen > 1 {
+                let display_id = format!(
+                    "{kind_name}:{}:{}:{}:{seen}",
+                    self.session_id, self.executor_id, self.active_turn
+                );
+                self.persist_line(&serde_json::json!({
+                    "kind": kind_name,
+                    "turn_id": self.active_turn,
+                    "display_id": display_id,
+                }))?;
+                self.reserve_projection(&display_id, kind)?;
+                return Ok(display_id);
+            }
+        }
         if let Some(id) = self.displays.get(&key) {
             return Ok(id.clone());
         }

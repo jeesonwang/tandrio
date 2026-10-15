@@ -1,0 +1,892 @@
+//! Map shell session events onto v2 session updates.
+//!
+//! Message upserts, tool updates, plan entries, diff changes, and terminal
+//! bytes stay on the v2 shapes. Foreground state is idle, running, or
+//! requires_action, and background output does not leave idle.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use agent_client_protocol::schema::v2;
+use agent_client_protocol_schema::MaybeUndefined;
+use base64::Engine;
+use protocol::{InvocationOutcome, InvocationPhase};
+use shell::{SessionEvent, StopCause, TurnOutcome};
+use tools::{
+    DiffHunk, DiffLineKind, EditKind, ListRow, TodoStatus, ToolDisplayData, ToolDisplayStatus,
+};
+
+use crate::error::{AcpResult, ProtocolError};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Running,
+    RequiresAction,
+}
+
+/// Remembers foreground phase and how many interactions are still blocking it.
+#[derive(Debug)]
+pub(crate) struct V2ForegroundState {
+    phase: Phase,
+    pending: HashSet<String>,
+    idle_sent: bool,
+}
+
+impl Default for V2ForegroundState {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Idle,
+            pending: HashSet::new(),
+            idle_sent: false,
+        }
+    }
+}
+
+impl V2ForegroundState {
+    fn set(&mut self, phase: Phase) -> Option<v2::SessionUpdate> {
+        if self.phase == phase {
+            return None;
+        }
+        self.phase = phase;
+        Some(state_update(phase))
+    }
+
+    fn hold(&mut self, id: String) -> Option<v2::SessionUpdate> {
+        if self.idle_sent {
+            return None;
+        }
+        self.pending.insert(id);
+        self.set(Phase::RequiresAction)
+    }
+
+    fn release(&mut self, id: &str) -> Option<v2::SessionUpdate> {
+        if !self.pending.remove(id) || !self.pending.is_empty() || self.idle_sent {
+            return None;
+        }
+        self.set(Phase::Running)
+    }
+
+    fn begin_turn(&mut self) -> Option<v2::SessionUpdate> {
+        self.pending.clear();
+        self.idle_sent = false;
+        self.set(Phase::Running)
+    }
+
+    fn end_turn(&mut self, reason: v2::StopReason) -> Option<v2::SessionUpdate> {
+        self.pending.clear();
+        if self.idle_sent {
+            return None;
+        }
+        self.idle_sent = true;
+        self.phase = Phase::Idle;
+        Some(v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
+            v2::IdleStateUpdate::new().stop_reason(reason),
+        )))
+    }
+}
+
+fn state_update(phase: Phase) -> v2::SessionUpdate {
+    let state = match phase {
+        Phase::Idle => v2::StateUpdate::Idle(v2::IdleStateUpdate::new()),
+        Phase::Running => v2::StateUpdate::Running(v2::RunningStateUpdate::new()),
+        Phase::RequiresAction => {
+            v2::StateUpdate::RequiresAction(v2::RequiresActionStateUpdate::new())
+        }
+    };
+    v2::SessionUpdate::StateUpdate(state)
+}
+
+#[derive(Debug)]
+struct OpenText {
+    id: String,
+    fresh: bool,
+}
+
+/// Translates one session's events. Message ids come from projection when the
+/// shell reserved them, and from a local counter when a thought reopens.
+#[derive(Debug, Default)]
+pub(crate) struct V2Events {
+    foreground: V2ForegroundState,
+    cwd: PathBuf,
+    assistant: Option<OpenText>,
+    thought: Option<OpenText>,
+    local_ids: u64,
+    cause: Option<StopCause>,
+    used: Option<u64>,
+    window: Option<u64>,
+    terminals: HashMap<String, String>,
+}
+
+impl V2Events {
+    pub(crate) fn set_cwd(&mut self, cwd: PathBuf) {
+        self.cwd = cwd;
+    }
+
+    pub(crate) fn translate(&mut self, event: &SessionEvent) -> AcpResult<Vec<v2::SessionUpdate>> {
+        let mut updates = Vec::new();
+        match event {
+            SessionEvent::DisplayStarted { id, kind, .. } => match kind {
+                protocol::DisplayKind::Assistant => {
+                    self.thought = None;
+                    self.assistant = Some(OpenText {
+                        id: id.clone(),
+                        fresh: true,
+                    });
+                }
+                protocol::DisplayKind::Thought => {
+                    self.thought = Some(OpenText {
+                        id: id.clone(),
+                        fresh: true,
+                    });
+                }
+                _ => {}
+            },
+            SessionEvent::TextDelta { text } => {
+                self.thought = None;
+                updates.push(self.message_update(false, text));
+            }
+            SessionEvent::ReasoningDelta { text } => {
+                updates.push(self.message_update(true, text));
+            }
+            SessionEvent::PromptStarted {
+                prompt_id, text, ..
+            } => {
+                if let Some(state) = self.foreground.begin_turn() {
+                    updates.push(user_message(prompt_id, text));
+                    updates.push(state);
+                } else {
+                    updates.push(user_message(prompt_id, text));
+                }
+            }
+            SessionEvent::ToolPhaseChanged { call_id, phase } => {
+                if let Some(state) = self.phase_interaction(call_id, *phase) {
+                    updates.push(state);
+                }
+                updates.push(tool_status(call_id, phase_status(*phase)));
+            }
+            SessionEvent::ToolCallPrepared {
+                call_id,
+                name,
+                summary,
+                display,
+            } => updates.push(self.tool_update(
+                call_id,
+                name,
+                summary,
+                display.as_ref(),
+                v2::ToolCallStatus::Pending,
+                None,
+            )),
+            SessionEvent::ToolStarted {
+                call_id,
+                name,
+                summary,
+                display,
+            } => {
+                if let Some(state) = self.foreground.release(call_id) {
+                    updates.push(state);
+                }
+                self.note_terminal(call_id, display.as_ref(), &mut updates);
+                updates.push(self.tool_update(
+                    call_id,
+                    name,
+                    summary,
+                    display.as_ref(),
+                    v2::ToolCallStatus::InProgress,
+                    None,
+                ));
+            }
+            SessionEvent::ToolOutputDelta {
+                call_id,
+                name,
+                text,
+            } => {
+                if self.terminals.contains_key(call_id) || is_terminal_tool(name) {
+                    let terminal_id = self
+                        .terminals
+                        .entry(call_id.clone())
+                        .or_insert_with(|| call_id.clone())
+                        .clone();
+                    updates.push(v2::SessionUpdate::TerminalOutputChunk(
+                        v2::TerminalOutputChunk::new(terminal_id, encode_bytes(text.as_bytes())),
+                    ));
+                }
+                updates.push(v2::SessionUpdate::ToolCallContentChunk(
+                    v2::ToolCallContentChunk::new(call_id.clone(), text_tool(text)),
+                ));
+            }
+            SessionEvent::ToolFinished {
+                call_id,
+                name,
+                outcome,
+                summary,
+                preview,
+                display,
+                ..
+            } => {
+                if let Some(state) = self.foreground.release(call_id) {
+                    updates.push(state);
+                }
+                let reason = failure_reason(*outcome, summary, preview);
+                let status = if reason.is_some() {
+                    v2::ToolCallStatus::Failed
+                } else {
+                    v2::ToolCallStatus::Completed
+                };
+                updates.push(self.tool_update(
+                    call_id,
+                    name,
+                    summary,
+                    display.as_ref(),
+                    status,
+                    reason.as_deref(),
+                ));
+            }
+            SessionEvent::TodosUpdated { items, .. } => {
+                updates.push(v2::SessionUpdate::PlanUpdate(v2::PlanUpdate::new(
+                    v2::PlanUpdateContent::items(
+                        "plan",
+                        items
+                            .iter()
+                            .map(|item| {
+                                let (status, priority) = match item.status {
+                                    TodoStatus::InProgress => (
+                                        v2::PlanEntryStatus::InProgress,
+                                        v2::PlanEntryPriority::High,
+                                    ),
+                                    TodoStatus::Completed => (
+                                        v2::PlanEntryStatus::Completed,
+                                        v2::PlanEntryPriority::Medium,
+                                    ),
+                                    TodoStatus::Pending | TodoStatus::Cancelled => (
+                                        v2::PlanEntryStatus::Pending,
+                                        v2::PlanEntryPriority::Medium,
+                                    ),
+                                };
+                                v2::PlanEntry::new(item.content.clone(), priority, status)
+                            })
+                            .collect(),
+                    ),
+                )));
+            }
+            SessionEvent::Usage { used_tokens } => {
+                updates.extend(self.usage(Some(*used_tokens), None));
+            }
+            SessionEvent::ModelWindows { context_window, .. } => {
+                updates.extend(self.usage(None, Some(*context_window)));
+            }
+            SessionEvent::Notice { text } => {
+                updates.extend(notice(v2::NoticeSeverity::Info, text, None))
+            }
+            SessionEvent::Error { message } => {
+                updates.extend(notice(v2::NoticeSeverity::Error, "Error", Some(message)));
+            }
+            SessionEvent::Retrying { attempt } => updates.extend(notice(
+                v2::NoticeSeverity::Info,
+                "Retrying",
+                Some(&format!("attempt {attempt}")),
+            )),
+            SessionEvent::ImagesOmitted => {
+                updates.extend(notice(v2::NoticeSeverity::Warning, "Images omitted", None));
+            }
+            SessionEvent::Stopped { cause, .. } => {
+                self.cause = Some(cause.clone());
+            }
+            SessionEvent::TurnEnded { outcome, .. } => {
+                let reason = stop_reason(outcome, self.cause.as_ref());
+                self.cause = None;
+                if let Some(state) = self.foreground.end_turn(reason) {
+                    updates.push(state);
+                }
+            }
+            SessionEvent::CommandTerminal { id, name, ok } => {
+                let mut update = v2::TerminalUpdate::new(id.clone()).command(name.clone());
+                if *ok {
+                    update = update.exit_status(v2::TerminalExitStatus::new().exit_code(0));
+                }
+                updates.push(v2::SessionUpdate::TerminalUpdate(update));
+            }
+            SessionEvent::SkillInvocationUpdated {
+                prompt_id,
+                phase,
+                outcome,
+                display,
+                error,
+            } => {
+                if let Some(state) = match phase {
+                    Some(InvocationPhase::AwaitingPermission) => {
+                        self.foreground.hold(prompt_id.clone())
+                    }
+                    Some(_) | None => self.foreground.release(prompt_id),
+                } {
+                    updates.push(state);
+                }
+                let name = display
+                    .as_ref()
+                    .map(|skill| skill.name.clone())
+                    .unwrap_or_else(|| "skill".into());
+                let status = match outcome {
+                    Some(InvocationOutcome::Succeeded) => v2::ToolCallStatus::Completed,
+                    Some(_) => v2::ToolCallStatus::Failed,
+                    None => phase_status(phase.unwrap_or(InvocationPhase::Preparing)),
+                };
+                updates.push(self.tool_update(
+                    prompt_id,
+                    &name,
+                    error.as_deref().unwrap_or(&name),
+                    None,
+                    status,
+                    error.as_deref(),
+                ));
+            }
+            SessionEvent::CompactionStarted { id, .. } => {
+                updates.push(v2::SessionUpdate::CompactionUpdate(
+                    v2::CompactionUpdate::new(id.clone(), v2::CompactionStatus::InProgress),
+                ));
+            }
+            SessionEvent::CompactionFinished { id } => {
+                updates.push(v2::SessionUpdate::CompactionUpdate(
+                    v2::CompactionUpdate::new(id.clone(), v2::CompactionStatus::Completed),
+                ));
+            }
+            SessionEvent::CompactionSummary { id, text } => {
+                updates.push(v2::SessionUpdate::CompactionSummaryChunk(
+                    v2::CompactionSummaryChunk::new(
+                        id.clone(),
+                        v2::ContentBlock::Text(v2::TextContent::new(text.clone())),
+                    ),
+                ));
+            }
+            SessionEvent::StreamStarted
+            | SessionEvent::ToolCallWriting { .. }
+            | SessionEvent::PromptQueued { .. }
+            | SessionEvent::PromptQueueState { .. }
+            | SessionEvent::PromptSteered { .. }
+            | SessionEvent::TurnPreparing { .. }
+            | SessionEvent::OperationStarted { .. }
+            | SessionEvent::OperationFinished { .. }
+            | SessionEvent::CompactionCompleted { .. }
+            | SessionEvent::ExtensionOperationUpdated { .. }
+            | SessionEvent::McpServersUpdated { .. }
+            | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::SubagentTranscript { .. } => {}
+        }
+        Ok(updates)
+    }
+
+    fn message_update(&mut self, thought: bool, text: &str) -> v2::SessionUpdate {
+        let open = if thought {
+            if self.thought.is_none() {
+                self.local_ids = self.local_ids.saturating_add(1);
+                self.thought = Some(OpenText {
+                    id: format!("thought-{}", self.local_ids),
+                    fresh: true,
+                });
+            }
+            self.thought.as_mut().expect("thought")
+        } else {
+            if self.assistant.is_none() {
+                self.local_ids = self.local_ids.saturating_add(1);
+                self.assistant = Some(OpenText {
+                    id: format!("assistant-{}", self.local_ids),
+                    fresh: true,
+                });
+            }
+            self.assistant.as_mut().expect("assistant")
+        };
+        let id = open.id.clone();
+        if text.is_empty() {
+            open.fresh = false;
+            return message_upsert(thought, id, MaybeUndefined::Null);
+        }
+        if open.fresh {
+            open.fresh = false;
+            let block = v2::ContentBlock::Text(v2::TextContent::new(text.to_string()));
+            return message_upsert(thought, id, MaybeUndefined::Value(vec![block]));
+        }
+        let chunk = v2::ContentChunk::new(
+            v2::ContentBlock::Text(v2::TextContent::new(text.to_string())),
+            id,
+        );
+        if thought {
+            v2::SessionUpdate::AgentThoughtChunk(chunk)
+        } else {
+            v2::SessionUpdate::AgentMessageChunk(chunk)
+        }
+    }
+
+    fn phase_interaction(
+        &mut self,
+        call_id: &str,
+        phase: InvocationPhase,
+    ) -> Option<v2::SessionUpdate> {
+        if phase == InvocationPhase::AwaitingPermission {
+            self.foreground.hold(call_id.to_string())
+        } else {
+            self.foreground.release(call_id)
+        }
+    }
+
+    fn tool_update(
+        &self,
+        call_id: &str,
+        name: &str,
+        summary: &str,
+        display: Option<&ToolDisplayData>,
+        status: v2::ToolCallStatus,
+        reason: Option<&str>,
+    ) -> v2::SessionUpdate {
+        let (kind, locations, mut content) = display_parts(&self.cwd, name, display);
+        if let Some(reason) = reason {
+            content.insert(0, text_tool(reason));
+        }
+        v2::SessionUpdate::ToolCallUpdate(
+            v2::ToolCallUpdate::new(call_id)
+                .title(summary_or(summary, name))
+                .name(name.to_string())
+                .kind(kind)
+                .status(status)
+                .locations(locations)
+                .content(content),
+        )
+    }
+
+    fn note_terminal(
+        &mut self,
+        call_id: &str,
+        display: Option<&ToolDisplayData>,
+        updates: &mut Vec<v2::SessionUpdate>,
+    ) {
+        let Some(ToolDisplayData::Execute(execute)) = display else {
+            return;
+        };
+        let terminal_id = execute
+            .task_id
+            .clone()
+            .unwrap_or_else(|| call_id.to_string());
+        self.terminals
+            .insert(call_id.to_string(), terminal_id.clone());
+        updates.push(v2::SessionUpdate::TerminalUpdate(
+            v2::TerminalUpdate::new(terminal_id).command(execute.command.clone()),
+        ));
+    }
+
+    fn usage(&mut self, used: Option<u64>, window: Option<u64>) -> Vec<v2::SessionUpdate> {
+        if let Some(used) = used {
+            self.used = Some(used);
+        }
+        if let Some(window) = window {
+            self.window = Some(window);
+        }
+        match (self.used, self.window) {
+            (Some(used), Some(size)) => {
+                vec![v2::SessionUpdate::UsageUpdate(v2::UsageUpdate::new(
+                    used, size,
+                ))]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn user_message(id: &str, text: &str) -> v2::SessionUpdate {
+    v2::SessionUpdate::UserMessage(
+        v2::UserMessage::new(id).content(vec![v2::ContentBlock::Text(v2::TextContent::new(
+            text.to_string(),
+        ))]),
+    )
+}
+
+fn message_upsert(
+    thought: bool,
+    id: String,
+    content: MaybeUndefined<Vec<v2::ContentBlock>>,
+) -> v2::SessionUpdate {
+    if thought {
+        v2::SessionUpdate::AgentThought(v2::AgentThought::new(id).content(content))
+    } else {
+        v2::SessionUpdate::AgentMessage(v2::AgentMessage::new(id).content(content))
+    }
+}
+
+fn encode_bytes(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn is_terminal_tool(name: &str) -> bool {
+    matches!(name, "bash" | "get_task_output" | "kill_task")
+}
+
+fn tool_status(call_id: &str, status: v2::ToolCallStatus) -> v2::SessionUpdate {
+    v2::SessionUpdate::ToolCallUpdate(v2::ToolCallUpdate::new(call_id).status(status))
+}
+
+fn notice(
+    severity: v2::NoticeSeverity,
+    title: &str,
+    description: Option<&str>,
+) -> Vec<v2::SessionUpdate> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Vec::new();
+    }
+    let mut notice = v2::Notice::new(severity, title.to_string());
+    if let Some(description) = description.map(str::trim).filter(|text| !text.is_empty()) {
+        notice = notice.description(description.to_string());
+    }
+    vec![v2::SessionUpdate::Notice(notice)]
+}
+
+fn phase_status(phase: InvocationPhase) -> v2::ToolCallStatus {
+    match phase {
+        InvocationPhase::Preparing | InvocationPhase::AwaitingPermission => {
+            v2::ToolCallStatus::Pending
+        }
+        InvocationPhase::WaitingForExecution | InvocationPhase::Running => {
+            v2::ToolCallStatus::InProgress
+        }
+    }
+}
+
+fn failure_reason(outcome: InvocationOutcome, summary: &str, preview: &str) -> Option<String> {
+    let fallback = match outcome {
+        InvocationOutcome::Succeeded => return None,
+        InvocationOutcome::Denied => "permission denied",
+        InvocationOutcome::Cancelled => "cancelled",
+        InvocationOutcome::TimedOut => "timed out",
+        InvocationOutcome::Skipped => "skipped",
+        InvocationOutcome::Failed => "failed",
+    };
+    Some(first_text(&[summary, preview, fallback]).to_string())
+}
+
+fn first_text<'a>(parts: &[&'a str]) -> &'a str {
+    parts
+        .iter()
+        .copied()
+        .find(|part| !part.trim().is_empty())
+        .unwrap_or("failed")
+}
+
+fn summary_or(summary: &str, name: &str) -> String {
+    if summary.trim().is_empty() {
+        name.to_string()
+    } else {
+        summary.to_string()
+    }
+}
+
+fn text_tool(text: &str) -> v2::ToolCallContent {
+    v2::ToolCallContent::Content(Box::new(v2::Content::new(v2::ContentBlock::Text(
+        v2::TextContent::new(text.to_string()),
+    ))))
+}
+
+fn display_parts(
+    cwd: &std::path::Path,
+    name: &str,
+    display: Option<&ToolDisplayData>,
+) -> (
+    v2::ToolKind,
+    Vec<v2::ToolCallLocation>,
+    Vec<v2::ToolCallContent>,
+) {
+    let Some(display) = display else {
+        return (kind_for_name(name), Vec::new(), Vec::new());
+    };
+    match display {
+        ToolDisplayData::Execute(execute) => {
+            let mut content = vec![text_tool(&execute.command)];
+            if let Some(task_id) = &execute.task_id {
+                content.push(v2::ToolCallContent::Terminal(v2::Terminal::new(
+                    task_id.clone(),
+                )));
+            }
+            (v2::ToolKind::Execute, Vec::new(), content)
+        }
+        ToolDisplayData::Edit(edit) => {
+            let kind = match edit.kind {
+                EditKind::Delete => v2::ToolKind::Delete,
+                EditKind::Create | EditKind::Update => v2::ToolKind::Edit,
+            };
+            let path = absolute_path(cwd, &edit.path);
+            let change = match edit.kind {
+                EditKind::Delete => v2::DiffChange::delete(path).file_type(v2::DiffFileType::Text),
+                EditKind::Create => v2::DiffChange::add(path).file_type(v2::DiffFileType::Text),
+                EditKind::Update => v2::DiffChange::modify(path).file_type(v2::DiffFileType::Text),
+            };
+            let mut diff = v2::Diff::new(vec![change]);
+            let (old_text, new_text) = diff_texts(&edit.hunks, edit.preview.as_deref());
+            if !new_text.is_empty() || !old_text.is_empty() {
+                diff = diff.with_patch(v2::DiffPatch::new(patch_text(
+                    &edit.path, &old_text, &new_text,
+                )));
+            }
+            (
+                kind,
+                vec![v2::ToolCallLocation::new(PathBuf::from(&edit.path))],
+                vec![v2::ToolCallContent::Diff(diff)],
+            )
+        }
+        ToolDisplayData::Read(read) => (
+            v2::ToolKind::Read,
+            vec![location_line(&read.path, read.start_line)],
+            vec![text_tool(&read.content)],
+        ),
+        ToolDisplayData::Search(search) => {
+            let locations = search
+                .groups
+                .iter()
+                .map(|group| {
+                    let line = group.lines.first().map(|line| line.line_number);
+                    match line {
+                        Some(line) => location_line(&group.path, line),
+                        None => v2::ToolCallLocation::new(PathBuf::from(&group.path)),
+                    }
+                })
+                .collect();
+            (
+                v2::ToolKind::Search,
+                locations,
+                vec![text_tool(&search.pattern)],
+            )
+        }
+        ToolDisplayData::List(list) => {
+            let mut locations = vec![v2::ToolCallLocation::new(PathBuf::from(&list.root))];
+            for row in &list.rows {
+                match row {
+                    ListRow::File { path, .. } | ListRow::Directory { path, .. } => {
+                        locations.push(v2::ToolCallLocation::new(PathBuf::from(path)));
+                    }
+                    ListRow::Summary { .. } | ListRow::Notice { .. } => {}
+                }
+            }
+            (v2::ToolKind::Read, locations, Vec::new())
+        }
+        ToolDisplayData::Task(task) => {
+            let mut content = Vec::new();
+            for item in &task.tasks {
+                content.push(v2::ToolCallContent::Terminal(v2::Terminal::new(
+                    item.id.clone(),
+                )));
+                if !item.output.is_empty() {
+                    content.push(text_tool(&item.output));
+                }
+                if let ToolDisplayStatus::Failed { .. } | ToolDisplayStatus::Signaled { .. } =
+                    item.status
+                {
+                    content.push(text_tool("failed"));
+                }
+            }
+            (v2::ToolKind::Execute, Vec::new(), content)
+        }
+        ToolDisplayData::Mcp(mcp) => (
+            v2::ToolKind::Fetch,
+            Vec::new(),
+            vec![text_tool(&format!(
+                "{}\n{}",
+                mcp.arguments_preview, mcp.result_preview
+            ))],
+        ),
+        ToolDisplayData::Skill(skill) => {
+            let locations = if skill.base_directory.is_empty() {
+                Vec::new()
+            } else {
+                vec![v2::ToolCallLocation::new(PathBuf::from(
+                    &skill.base_directory,
+                ))]
+            };
+            (
+                v2::ToolKind::Other,
+                locations,
+                vec![text_tool(&skill.body_preview)],
+            )
+        }
+    }
+}
+
+fn kind_for_name(name: &str) -> v2::ToolKind {
+    match name {
+        "read_file" | "list_dir" => v2::ToolKind::Read,
+        "grep" => v2::ToolKind::Search,
+        "write_file" | "search_replace" => v2::ToolKind::Edit,
+        "bash" | "get_task_output" | "kill_task" => v2::ToolKind::Execute,
+        "todo_write" => v2::ToolKind::Think,
+        _ => v2::ToolKind::Other,
+    }
+}
+
+fn location_line(path: &str, line: usize) -> v2::ToolCallLocation {
+    let line = u32::try_from(line).ok();
+    v2::ToolCallLocation::new(PathBuf::from(path)).line(line)
+}
+
+fn absolute_path(cwd: &std::path::Path, path: &str) -> PathBuf {
+    let path = PathBuf::from(path);
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
+}
+
+fn diff_texts(hunks: &[DiffHunk], preview: Option<&str>) -> (String, String) {
+    let mut old_text = String::new();
+    let mut new_text = String::new();
+    for hunk in hunks {
+        for line in &hunk.lines {
+            match line.kind {
+                DiffLineKind::Context => {
+                    old_text.push_str(&line.text);
+                    old_text.push('\n');
+                    new_text.push_str(&line.text);
+                    new_text.push('\n');
+                }
+                DiffLineKind::Delete => {
+                    old_text.push_str(&line.text);
+                    old_text.push('\n');
+                }
+                DiffLineKind::Insert => {
+                    new_text.push_str(&line.text);
+                    new_text.push('\n');
+                }
+                DiffLineKind::Hunk => {}
+            }
+        }
+    }
+    if new_text.is_empty() {
+        if let Some(preview) = preview {
+            new_text = preview.to_string();
+        }
+    }
+    (old_text, new_text)
+}
+
+fn patch_text(path: &str, old_text: &str, new_text: &str) -> String {
+    format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{old_text}{new_text}")
+}
+
+fn stop_reason(outcome: &TurnOutcome, cause: Option<&StopCause>) -> v2::StopReason {
+    let finished_normally = matches!(outcome, TurnOutcome::Completed { .. } | TurnOutcome::Empty);
+    let cancelled =
+        matches!(outcome, TurnOutcome::Cancelled) || matches!(cause, Some(StopCause::Cancel));
+    if cancelled && !finished_normally {
+        return v2::StopReason::Cancelled;
+    }
+    if matches!(cause, Some(StopCause::ProviderRefusal)) {
+        return v2::StopReason::Refusal;
+    }
+    if matches!(cause, Some(StopCause::TokenLimit)) {
+        return v2::StopReason::MaxTokens;
+    }
+    if matches!(cause, Some(StopCause::RequestLimit))
+        || matches!(outcome, TurnOutcome::MaxTurnsReached { .. })
+    {
+        return v2::StopReason::MaxTurnRequests;
+    }
+    if matches!(cause, Some(StopCause::Stationarity))
+        || matches!(outcome, TurnOutcome::StationarityEnded)
+    {
+        return error_stop("stationarity");
+    }
+    if let TurnOutcome::Error { message } = outcome {
+        return error_stop(message);
+    }
+    if matches!(cause, Some(StopCause::Error)) {
+        return error_stop("turn failed");
+    }
+    v2::StopReason::EndTurn
+}
+
+fn error_stop(message: &str) -> v2::StopReason {
+    v2::StopReason::Error(
+        v2::ErrorStopReason::new().error(v2::Error::new(ProtocolError::INTERNAL_ERROR, message)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_interactions_hold_requires_action_until_all_release() {
+        let mut events = V2Events::default();
+        let started = events
+            .translate(&SessionEvent::PromptStarted {
+                prompt_id: "u1".into(),
+                text: "go".into(),
+                skill_name: None,
+            })
+            .unwrap();
+        assert!(started.iter().any(|update| matches!(
+            update,
+            v2::SessionUpdate::StateUpdate(v2::StateUpdate::Running(_))
+        )));
+        let first = events
+            .translate(&SessionEvent::ToolPhaseChanged {
+                call_id: "a".into(),
+                phase: InvocationPhase::AwaitingPermission,
+            })
+            .unwrap();
+        assert!(first.iter().any(|update| {
+            matches!(
+                update,
+                v2::SessionUpdate::StateUpdate(v2::StateUpdate::RequiresAction(_))
+            )
+        }));
+        let second = events
+            .translate(&SessionEvent::ToolPhaseChanged {
+                call_id: "b".into(),
+                phase: InvocationPhase::AwaitingPermission,
+            })
+            .unwrap();
+        assert!(second
+            .iter()
+            .all(|update| { !matches!(update, v2::SessionUpdate::StateUpdate(_)) }));
+        let one = events
+            .translate(&SessionEvent::ToolStarted {
+                call_id: "a".into(),
+                name: "bash".into(),
+                summary: "one".into(),
+                display: None,
+            })
+            .unwrap();
+        assert!(one
+            .iter()
+            .all(|update| !matches!(update, v2::SessionUpdate::StateUpdate(_))));
+        let both = events
+            .translate(&SessionEvent::ToolStarted {
+                call_id: "b".into(),
+                name: "bash".into(),
+                summary: "two".into(),
+                display: None,
+            })
+            .unwrap();
+        assert!(both.iter().any(|update| {
+            matches!(
+                update,
+                v2::SessionUpdate::StateUpdate(v2::StateUpdate::Running(_))
+            )
+        }));
+        let _ = events
+            .translate(&SessionEvent::TurnEnded {
+                prompt_id: "u1".into(),
+                outcome: TurnOutcome::Empty,
+            })
+            .unwrap();
+        let background = events
+            .translate(&SessionEvent::ToolOutputDelta {
+                call_id: "b".into(),
+                name: "bash".into(),
+                text: "later".into(),
+            })
+            .unwrap();
+        assert!(
+            background
+                .iter()
+                .all(|update| !matches!(update, v2::SessionUpdate::StateUpdate(_))),
+            "background output must not leave idle"
+        );
+    }
+}

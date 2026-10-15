@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use acp::{
-    AcpServerOptions, ConnectionId, ContentBudget, FactoryContext, Gateway, OutboundAction,
-    ProtocolError, ProtocolFlavor, ProviderEndpointOverride, ProviderOverlaySnapshot,
-    ResourceOwner, RuntimeSession, SecretHeaders, ServerLimits, SessionBindings, SessionFactory,
-    SessionStart, SessionStorageLayout, ShellSessionFactory, WorkspaceProfile,
-    CONNECTION_CONTENT_BYTES,
+    AcpServerOptions, ClientMethod, ConnectionId, ContentBudget, FactoryContext, Gateway,
+    OutboundAction, ProtocolError, ProtocolFlavor, ProviderEndpointOverride,
+    ProviderOverlaySnapshot, ResourceOwner, RuntimeSession, SecretHeaders, ServerLimits,
+    SessionBindings, SessionFactory, SessionStart, SessionStorageLayout, ShellSessionFactory,
+    WorkspaceProfile, CONNECTION_CONTENT_BYTES,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -20,6 +20,18 @@ use tokio_util::sync::CancellationToken;
 mod common;
 
 use common::runtime::AcpTestRig;
+
+fn spawn_permission(gateway: &AcpTestRig, session: &str) {
+    let peer = gateway.gateway().peer();
+    let owner = ResourceOwner::new(gateway.gateway().connection_id(), session);
+    let cancel = CancellationToken::new();
+    let params = json!({"sessionId": session});
+    tokio::spawn(async move {
+        let _ = peer
+            .request(ClientMethod::RequestPermission, params, owner, cancel)
+            .await;
+    });
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn connection_states_and_budget() {
@@ -339,6 +351,7 @@ async fn same_id_and_batch(gateway: &mut AcpTestRig, session: &str) {
         prompt["result"]["messageId"].is_string(),
         "v2 prompt returns messageId before the turn finishes: {prompt}"
     );
+    spawn_permission(gateway, session);
     let shared = timeout(Duration::from_secs(3), async {
         loop {
             let id = gateway.trace().frames.iter().find_map(|frame| {
@@ -403,6 +416,21 @@ async fn same_id_and_batch(gateway: &mut AcpTestRig, session: &str) {
     assert_eq!(gateway.session_count(), sessions);
 
     let early = gateway.response_ticket("init-1").await;
+    gateway
+        .notify("session/cancel", json!({"sessionId": session}))
+        .await;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if gateway.trace().frames.iter().any(|frame| {
+                frame["method"] == "session/update" && frame["params"]["update"]["state"] == "idle"
+            }) {
+                return;
+            }
+            gateway.collect().await;
+        }
+    })
+    .await
+    .expect("the permission prompt did not go idle before the mixed batch");
     gateway
         .send_value(json!([
             {
@@ -664,6 +692,7 @@ async fn reply_and_request_tickets_follow_the_flush() {
             }),
         )
         .await;
+    spawn_permission(&gateway, &session);
     assert!(
         timeout(Duration::from_millis(200), gateway.written(request))
             .await
@@ -705,6 +734,7 @@ async fn permission_lease_cancels_inflight_request() {
         .await;
     let prompt = gateway.wait_id("perm-live").await;
     assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
+    spawn_permission(&gateway, &session);
     timeout(Duration::from_secs(2), async {
         loop {
             if gateway.pending_reverse_requests() == 1 {
@@ -1125,21 +1155,8 @@ async fn session_permission_limit_rejects_excess() {
     let init = gateway.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
     let session = gateway.open_session().await;
-    for index in 0..20 {
-        gateway
-            .begin_call_id(
-                &format!("perm-{index}"),
-                "session/prompt",
-                json!({
-                    "sessionId": session,
-                    "prompt": [{"type": "text", "text": "permission"}]
-                }),
-            )
-            .await;
-    }
-    for index in 0..20 {
-        let response = gateway.wait_id(&format!("perm-{index}")).await;
-        assert!(response["result"]["messageId"].is_string(), "{response}");
+    for _ in 0..20 {
+        spawn_permission(&gateway, &session);
     }
     let pending = timeout(Duration::from_secs(3), async {
         loop {

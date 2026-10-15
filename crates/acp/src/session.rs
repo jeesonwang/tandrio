@@ -5,19 +5,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1;
+use agent_client_protocol::schema::{v1, v2};
+use agent_client_protocol::RequestCancellation;
 use async_trait::async_trait;
-use chat::ClientContentStore;
+use chat::{ClientContentStore, PromptInsertError};
 use protocol::ClientMessageMeta;
 use shell::{
     ClientSubmission, SessionCommand, SessionEvent, SessionEventReceiver, SessionHandle, StopCause,
     TurnOutcome,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AcpResult, ProtocolError};
-use crate::events::V1Events;
+use crate::events::{V1Events, V2Events};
 use crate::limits::ServerLimits;
 use crate::resources::{OwnedResource, ResourceCleanupError, ResourceId, TurnLease};
 use crate::sdk_transport::WriteTicket;
@@ -101,6 +102,7 @@ pub(crate) struct SessionLinks {
     pub turns: Arc<TurnSlots>,
     pub connection: ConnectionId,
     pub response_gate: Arc<tokio::sync::Mutex<()>>,
+    pub close_connection: Arc<dyn Fn() + Send + Sync>,
 }
 
 struct SessionInner {
@@ -116,7 +118,31 @@ struct SessionInner {
     links: SessionLinks,
     owner: ResourceOwner,
     replies: Mutex<HashMap<u64, PendingReply>>,
+    replies_v2: Mutex<HashMap<u64, PendingV2>>,
+    cancels_v2: Mutex<HashMap<u64, RequestCancellation>>,
     usage: Mutex<V1Events>,
+    pump: Mutex<Option<Arc<EventPump>>>,
+    messages: AtomicU64,
+}
+
+struct PendingV2 {
+    send: Box<
+        dyn FnOnce(
+                Result<v2::PromptResponse, ProtocolError>,
+            ) -> Result<(), agent_client_protocol::Error>
+            + Send,
+    >,
+}
+
+struct TurnTickets {
+    tickets: Vec<WriteTicket>,
+    ack: oneshot::Sender<()>,
+}
+
+struct EventPump {
+    waiters: Mutex<HashMap<String, oneshot::Sender<TurnTickets>>>,
+    ready: AtomicBool,
+    ready_notify: Notify,
 }
 
 /// Registered session. Cleanup asks the shell handle to stop; it does not take
@@ -158,7 +184,11 @@ impl SessionCell {
                 links,
                 owner,
                 replies: Mutex::new(HashMap::new()),
+                replies_v2: Mutex::new(HashMap::new()),
+                cancels_v2: Mutex::new(HashMap::new()),
                 usage: Mutex::new(V1Events::default()),
+                pump: Mutex::new(None),
+                messages: AtomicU64::new(0),
             }),
         }
     }
@@ -201,6 +231,46 @@ impl SessionCell {
             .replies
             .lock()
             .expect("replies")
+            .remove(&rpc.raw())
+        {
+            let _ = (reply.send)(Err(error));
+        }
+    }
+
+    pub(crate) fn arm_v2(
+        &self,
+        rpc: RpcToken,
+        cancel: RequestCancellation,
+        reply: impl FnOnce(
+                Result<v2::PromptResponse, ProtocolError>,
+            ) -> Result<(), agent_client_protocol::Error>
+            + Send
+            + 'static,
+    ) {
+        self.inner
+            .cancels_v2
+            .lock()
+            .expect("v2 cancels")
+            .insert(rpc.raw(), cancel);
+        self.inner.replies_v2.lock().expect("v2 replies").insert(
+            rpc.raw(),
+            PendingV2 {
+                send: Box::new(reply),
+            },
+        );
+    }
+
+    pub(crate) fn fail_v2(&self, rpc: RpcToken, error: ProtocolError) {
+        self.inner
+            .cancels_v2
+            .lock()
+            .expect("v2 cancels")
+            .remove(&rpc.raw());
+        if let Some(reply) = self
+            .inner
+            .replies_v2
+            .lock()
+            .expect("v2 replies")
             .remove(&rpc.raw())
         {
             let _ = (reply.send)(Err(error));
@@ -310,6 +380,319 @@ impl SessionCell {
             lease,
         )
         .await
+    }
+
+    /// Accept a v2 prompt as soon as the user message is inserted. The receipt
+    /// is the live message id. Idle, not this response, ends the turn.
+    pub(crate) async fn prompt_v2(
+        &self,
+        request: v2::PromptRequest,
+        rpc: RpcToken,
+    ) -> AcpResult<()> {
+        if !self.inner.links.turns.try_acquire() {
+            return Err(ProtocolError::invalid_request("foreground turn limit"));
+        }
+        let slot = SlotGuard {
+            turns: Arc::clone(&self.inner.links.turns),
+        };
+        if self.v2_cancelled(rpc) {
+            self.reply_v2(rpc, Err(cancelled_error()))?;
+            drop(slot);
+            return Ok(());
+        }
+        self.ensure_pump().await;
+        if self.v2_cancelled(rpc) {
+            self.reply_v2(rpc, Err(cancelled_error()))?;
+            drop(slot);
+            return Ok(());
+        }
+        let generation = self.inner.messages.fetch_add(1, Ordering::Relaxed) + 1;
+        let message_id = format!("u{generation}");
+        let text = prompt_body_v2(&request.prompt, &self.inner.links.limits)?;
+        let blocks = request
+            .prompt
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ProtocolError::invalid_params(error.to_string()))?;
+        let store = ClientContentStore::open(self.inner.handle.session_path().as_path())
+            .map_err(|error| ProtocolError::internal(error.to_string()))?;
+        let staged = store
+            .stage(blocks)
+            .await
+            .map_err(|error| ProtocolError::internal(error.to_string()))?;
+        let prepared = store
+            .publish_ready(staged)
+            .await
+            .map_err(|error| ProtocolError::internal(error.to_string()))?;
+        let content_ref = prepared.content_ref().clone();
+        let submission = ClientSubmission::new(
+            prepared,
+            ClientMessageMeta {
+                message_id: message_id.clone(),
+                content_ref,
+                history_epoch: 0,
+            },
+        );
+        let (done_tx, done_rx) = oneshot::channel();
+        self.inner
+            .pump
+            .lock()
+            .expect("event pump")
+            .as_ref()
+            .expect("pump")
+            .waiters
+            .lock()
+            .expect("pump waiters")
+            .insert(message_id.clone(), done_tx);
+        let (accepted_rx, _outcome_rx) = self
+            .inner
+            .handle
+            .prompt_client(message_id.clone(), text, submission)
+            .map_err(ProtocolError::internal)?;
+        let release_id = message_id.clone();
+        let handle = Arc::clone(&self.inner.handle);
+        let lease = TurnLease::hold(
+            self.inner.owner.clone(),
+            message_id.clone(),
+            generation,
+            move || {
+                handle.send(SessionCommand::ReleaseTurn {
+                    prompt_id: release_id,
+                });
+            },
+        );
+        tokio::pin!(accepted_rx);
+        let accepted = tokio::select! {
+            biased;
+            result = accepted_rx.as_mut() => result,
+            _ = self.v2_cancel_wait(rpc) => accepted_rx.await,
+        };
+        match accepted {
+            Ok(Ok(accepted)) => {
+                self.reply_v2(rpc, Ok(v2::PromptResponse::new(accepted.message_id)))?;
+            }
+            Ok(Err(PromptInsertError::NotInserted)) => {
+                self.forget_waiter(&message_id);
+                let error = if self.v2_cancelled(rpc) {
+                    cancelled_error()
+                } else {
+                    ProtocolError::internal("prompt was not inserted")
+                };
+                self.reply_v2(rpc, Err(error))?;
+                drop(lease);
+                drop(slot);
+                return Ok(());
+            }
+            Ok(Err(PromptInsertError::CommitUnknown)) => {
+                self.forget_waiter(&message_id);
+                self.abandon_v2(rpc);
+                (self.inner.links.close_connection)();
+                drop(lease);
+                drop(slot);
+                return Ok(());
+            }
+            Err(_) => {
+                self.forget_waiter(&message_id);
+                let error = if self.v2_cancelled(rpc) {
+                    cancelled_error()
+                } else {
+                    ProtocolError::internal("prompt receipt closed")
+                };
+                self.reply_v2(rpc, Err(error))?;
+                drop(lease);
+                drop(slot);
+                return Ok(());
+            }
+        }
+        let tickets = match done_rx.await {
+            Ok(done) => {
+                let barrier = self.inner.links.outbox.barrier(&done.tickets).await;
+                let _ = done.ack.send(());
+                barrier?
+            }
+            Err(_) => {
+                drop(lease);
+                drop(slot);
+                return Ok(());
+            }
+        };
+        let _ = tickets;
+        drop(lease);
+        drop(slot);
+        Ok(())
+    }
+
+    fn start_pump(&self) -> (Arc<EventPump>, bool) {
+        let mut slot = self.inner.pump.lock().expect("event pump");
+        if let Some(pump) = slot.clone() {
+            return (pump, false);
+        }
+        let pump = Arc::new(EventPump {
+            waiters: Mutex::new(HashMap::new()),
+            ready: AtomicBool::new(false),
+            ready_notify: Notify::new(),
+        });
+        *slot = Some(Arc::clone(&pump));
+        (pump, true)
+    }
+
+    async fn ensure_pump(&self) {
+        let (pump, created) = self.start_pump();
+        if !created {
+            loop {
+                let notified = pump.ready_notify.notified();
+                if pump.ready.load(Ordering::SeqCst) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+        let inner = Arc::clone(&self.inner);
+        let ready = Arc::clone(&pump);
+        tokio::spawn(async move {
+            let mut rx = {
+                let mut slot = inner.events.lock().expect("events");
+                match slot.take() {
+                    Some(rx) => rx,
+                    None => match inner.handle.subscribe() {
+                        Ok(rx) => rx,
+                        Err(_) => {
+                            ready.ready.store(true, Ordering::SeqCst);
+                            ready.ready_notify.notify_waiters();
+                            return;
+                        }
+                    },
+                }
+            };
+            ready.ready.store(true, Ordering::SeqCst);
+            ready.ready_notify.notify_waiters();
+            let mut translator = V2Events::default();
+            translator.set_cwd(inner.handle.cwd());
+            let mut tickets = Vec::new();
+            let mut reads = 0usize;
+            let session_id = inner.handle.session_id();
+            loop {
+                let Some(event) = rx.recv().await else {
+                    break;
+                };
+                reads = reads.saturating_add(1);
+                let ended = matches!(event, SessionEvent::TurnEnded { .. });
+                let prompt_id = match &event {
+                    SessionEvent::TurnEnded { prompt_id, .. } => Some(prompt_id.clone()),
+                    _ => None,
+                };
+                if let Ok(updates) = translator.translate(&event) {
+                    for update in updates {
+                        if let Ok(ticket) = emit_v2(&inner, &session_id, update) {
+                            tickets.push(ticket);
+                        }
+                    }
+                }
+                if ended {
+                    if let Some(prompt_id) = prompt_id {
+                        let (ack_tx, ack_rx) = oneshot::channel();
+                        let done = TurnTickets {
+                            tickets: std::mem::take(&mut tickets),
+                            ack: ack_tx,
+                        };
+                        let waiter =
+                            inner
+                                .pump
+                                .lock()
+                                .expect("event pump")
+                                .as_ref()
+                                .and_then(|pump| {
+                                    pump.waiters
+                                        .lock()
+                                        .expect("pump waiters")
+                                        .remove(&prompt_id)
+                                });
+                        if let Some(waiter) = waiter {
+                            if waiter.send(done).is_ok() {
+                                let _ = ack_rx.await;
+                            }
+                        }
+                    }
+                    for _ in 0..reads {
+                        rx.finish_write();
+                    }
+                    reads = 0;
+                }
+            }
+            *inner.events.lock().expect("events") = Some(rx);
+        });
+        loop {
+            let notified = pump.ready_notify.notified();
+            if pump.ready.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    fn v2_cancelled(&self, rpc: RpcToken) -> bool {
+        self.inner
+            .cancels_v2
+            .lock()
+            .expect("v2 cancels")
+            .get(&rpc.raw())
+            .is_some_and(RequestCancellation::is_cancelled)
+    }
+
+    async fn v2_cancel_wait(&self, rpc: RpcToken) {
+        let cancel = self
+            .inner
+            .cancels_v2
+            .lock()
+            .expect("v2 cancels")
+            .get(&rpc.raw())
+            .cloned();
+        match cancel {
+            Some(cancel) => cancel.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    }
+
+    fn forget_waiter(&self, prompt_id: &str) {
+        if let Some(pump) = self.inner.pump.lock().expect("event pump").clone() {
+            pump.waiters.lock().expect("pump waiters").remove(prompt_id);
+        }
+    }
+
+    fn abandon_v2(&self, rpc: RpcToken) {
+        self.inner
+            .cancels_v2
+            .lock()
+            .expect("v2 cancels")
+            .remove(&rpc.raw());
+        self.inner
+            .replies_v2
+            .lock()
+            .expect("v2 replies")
+            .remove(&rpc.raw());
+    }
+
+    fn reply_v2(
+        &self,
+        rpc: RpcToken,
+        result: Result<v2::PromptResponse, ProtocolError>,
+    ) -> AcpResult<()> {
+        self.inner
+            .cancels_v2
+            .lock()
+            .expect("v2 cancels")
+            .remove(&rpc.raw());
+        let reply = self
+            .inner
+            .replies_v2
+            .lock()
+            .expect("v2 replies")
+            .remove(&rpc.raw());
+        let Some(reply) = reply else {
+            return Err(ProtocolError::internal("prompt reply was already sent"));
+        };
+        (reply.send)(result).map_err(|error| ProtocolError::internal(error.to_string()))
     }
 
     async fn drive_turn(
@@ -543,6 +926,74 @@ impl Drop for EventHold<'_> {
             *self.slot.lock().expect("events") = Some(rx);
         }
     }
+}
+
+struct SlotGuard {
+    turns: Arc<TurnSlots>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.turns.release();
+    }
+}
+
+fn cancelled_error() -> ProtocolError {
+    ProtocolError::new(ProtocolError::REQUEST_CANCELLED, "cancelled")
+}
+
+fn emit_v2(
+    inner: &SessionInner,
+    session_id: &str,
+    update: v2::SessionUpdate,
+) -> AcpResult<WriteTicket> {
+    let note = v2::UpdateSessionNotification::new(session_id, update);
+    let params =
+        serde_json::to_value(&note).map_err(|error| ProtocolError::internal(error.to_string()))?;
+    (inner.links.notify)("session/update", params)
+}
+
+fn prompt_body_v2(blocks: &[v2::ContentBlock], limits: &ServerLimits) -> AcpResult<String> {
+    if blocks.is_empty() || blocks.len() > limits.max_blocks {
+        return Err(ProtocolError::invalid_params(
+            "prompt block count is invalid",
+        ));
+    }
+    let mut text = String::new();
+    for block in blocks {
+        match block {
+            v2::ContentBlock::Text(item) => {
+                text.push_str(&item.text);
+                text.push('\n');
+            }
+            v2::ContentBlock::ResourceLink(link) => {
+                text.push_str(&link.name);
+                text.push(' ');
+                text.push_str(&link.uri);
+                text.push('\n');
+            }
+            v2::ContentBlock::Image(_)
+            | v2::ContentBlock::Audio(_)
+            | v2::ContentBlock::Resource(_) => {
+                return Err(ProtocolError::invalid_params(
+                    "content block is not supported by this model",
+                ));
+            }
+            _ => {
+                return Err(ProtocolError::invalid_params(
+                    "content block is not supported by this model",
+                ));
+            }
+        }
+    }
+    if text.len() > limits.text_bytes {
+        return Err(ProtocolError::invalid_params("prompt text is too large"));
+    }
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::invalid_params("prompt text is empty"));
+    }
+    Ok(trimmed)
 }
 
 fn prompt_body(blocks: &[v1::ContentBlock], limits: &ServerLimits) -> AcpResult<String> {

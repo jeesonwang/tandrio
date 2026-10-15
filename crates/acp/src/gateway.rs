@@ -28,8 +28,7 @@ use tools::{
 use crate::agent::build_router;
 use crate::error::{AcpResult, ProtocolError};
 use crate::factory::{
-    execution_owner, FactoryContext, ProviderOverlaySnapshot, SessionBindings, SessionFactory,
-    SessionStart,
+    FactoryContext, ProviderOverlaySnapshot, SessionBindings, SessionFactory, SessionStart,
 };
 use crate::limits::ServerLimits;
 use crate::mcp::CancelResource;
@@ -96,8 +95,8 @@ pub(crate) struct GatewayInner {
     pub capabilities: Mutex<Value>,
     pub inbound: Arc<Mutex<crate::transport::InboundBudget>>,
     pub peer_rx: Mutex<Option<mpsc::UnboundedReceiver<PeerCmd>>>,
-    pub next_message: AtomicU64,
     pub peer: ClientPeer,
+    pub transport_stop: CancellationToken,
 }
 
 #[derive(Clone)]
@@ -127,6 +126,8 @@ impl Gateway {
             outbox: outbox.clone(),
         };
         let notify_peer = peer.clone();
+        let transport_stop = CancellationToken::new();
+        let close_connection = transport_stop.clone();
         let links = SessionLinks {
             notify: Arc::new(move |method, params| notify_peer.notify(method, params)),
             outbox: outbox.clone(),
@@ -134,6 +135,7 @@ impl Gateway {
             turns: Arc::new(TurnSlots::new(options.limits.parallel_foreground_turns)),
             connection: connection_id,
             response_gate: Arc::new(tokio::sync::Mutex::new(())),
+            close_connection: Arc::new(move || close_connection.cancel()),
         };
         let lifecycle = SessionLifecycleService::from_factory(
             factory,
@@ -158,8 +160,8 @@ impl Gateway {
             capabilities: Mutex::new(Value::Null),
             inbound,
             peer_rx: Mutex::new(Some(peer_rx)),
-            next_message: AtomicU64::new(1),
             peer,
+            transport_stop,
         });
         let watch = Arc::clone(&inner);
         let shutdown = options.shutdown.clone();
@@ -243,10 +245,13 @@ impl Gateway {
             LimitedRead::new(incoming, self.inner.limits.frame_bytes.max(1)),
         )
         .with_budget_hook(self.inner.outbox.hook());
-        build_router(Arc::clone(&self.inner))
-            .connect_to(streams)
-            .await
-            .map_err(from_sdk)
+        let stop = self.inner.transport_stop.clone();
+        tokio::select! {
+            result = build_router(Arc::clone(&self.inner)).connect_to(streams) => {
+                result.map_err(from_sdk)
+            }
+            _ = stop.cancelled() => Ok(()),
+        }
     }
 
     pub async fn serve_stdio(&self) -> AcpResult<()> {
@@ -424,11 +429,6 @@ impl GatewayInner {
         })
     }
 
-    pub(crate) fn next_message_id(&self) -> String {
-        let id = self.next_message.fetch_add(1, Ordering::Relaxed);
-        format!("m-{id}")
-    }
-
     pub(crate) fn note_cancel(&self) {
         self.cancels.fetch_add(1, Ordering::SeqCst);
     }
@@ -492,13 +492,6 @@ impl GatewayInner {
             resume_path: None,
             mcp_servers: Default::default(),
             max_turns: None,
-        }
-    }
-
-    pub(crate) fn owner(&self, session_id: &str) -> ResourceOwner {
-        ResourceOwner {
-            connection: self.connection_id,
-            execution: execution_owner(session_id),
         }
     }
 }

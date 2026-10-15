@@ -5,7 +5,7 @@ use std::sync::Arc;
 use agent_client_protocol::schema::{v1, v2};
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, JsonRpcMessage, Responder};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::gateway::{from_sdk, to_sdk, GatewayInner, PeerCmd};
 use crate::transport::{ClientMethod, OrderedOutbox};
@@ -252,27 +252,33 @@ fn v2_agent(
                         return responder
                             .respond_with_error(Error::invalid_params().data("unknown session"));
                     }
-                    // Copy what the turn needs, then leave the dispatch callback.
-                    let text = prompt_text(&request.prompt);
-                    let message_id = inner.next_message_id();
-                    responder.respond(v2::PromptResponse::new(message_id))?;
-                    let peer = inner.peer.clone();
-                    let owner = inner.owner(&session_id);
-                    let cancel = inner.shutdown.child_token();
-                    connection.spawn(async move {
-                        if text == "permission" {
-                            let _ = peer
-                                .request(
-                                    ClientMethod::RequestPermission,
-                                    json!({"sessionId": session_id}),
-                                    owner,
-                                    cancel,
-                                )
-                                .await;
-                        }
-                        drop(guard);
-                        Ok(())
-                    })?;
+                    let Some(cell) = inner.lifecycle.session(&session_id) else {
+                        return responder
+                            .respond_with_error(Error::invalid_params().data("unknown session"));
+                    };
+                    let rpc = crate::transport::RpcToken::fresh();
+                    let task_cell = cell.clone();
+                    let cancellation = responder.cancellation();
+                    cell.arm_v2(rpc, cancellation, move |result| match result {
+                        Ok(response) => responder.respond(response),
+                        Err(error) => responder.respond_with_error(to_sdk(error)),
+                    });
+                    if connection
+                        .spawn(async move {
+                            if let Err(error) = task_cell.prompt_v2(request, rpc).await {
+                                task_cell.fail_v2(rpc, error);
+                            }
+                            drop(guard);
+                            Ok(())
+                        })
+                        .is_err()
+                    {
+                        cell.fail_v2(
+                            rpc,
+                            crate::ProtocolError::internal("prompt task did not start"),
+                        );
+                        return Err(Error::internal_error().data("prompt task did not start"));
+                    }
                     Ok(())
                 }
             },
@@ -316,9 +322,12 @@ fn v2_agent(
                 let inner = Arc::clone(&inner);
                 async move |notification: v2::CancelSessionNotification, _connection| {
                     inner.note_cancel();
-                    let _ = inner
+                    if let Some(cell) = inner
                         .lifecycle
-                        .contains(&notification.session_id.to_string());
+                        .session(&notification.session_id.to_string())
+                    {
+                        let _ = cell.cancel_current().await;
+                    }
                     Ok(())
                 }
             },
@@ -530,21 +539,55 @@ fn v2_notify(
 fn v2_permission(
     connection: &agent_client_protocol::V2ConnectionTo<agent_client_protocol::Client>,
     session_id: &str,
-    _params: &Value,
+    params: &Value,
 ) -> agent_client_protocol::SentRequest<v2::RequestPermissionResponse> {
+    let title = params
+        .pointer("/toolCall/title")
+        .and_then(Value::as_str)
+        .unwrap_or("Read file");
+    let tool_call_id = params
+        .pointer("/toolCall/toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or("call-1");
     let request = v2::RequestPermissionRequest::new(
         session_id.to_string(),
-        "Read file",
+        title.to_string(),
+        v2_permission_options(params),
+    )
+    .subject(v2::RequestPermissionSubject::from(
+        v2::ToolCallUpdate::new(tool_call_id).title(title.to_string()),
+    ));
+    connection.send_request(request)
+}
+
+fn v2_permission_options(params: &Value) -> Vec<v2::PermissionOption> {
+    let parsed = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = item.get("optionId")?.as_str()?;
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or(id);
+                    let kind = match item.get("kind").and_then(Value::as_str) {
+                        Some("allow_always") => v2::PermissionOptionKind::AllowAlways,
+                        Some("reject_once") => v2::PermissionOptionKind::RejectOnce,
+                        Some("reject_always") => v2::PermissionOptionKind::RejectAlways,
+                        _ => v2::PermissionOptionKind::AllowOnce,
+                    };
+                    Some(v2::PermissionOption::new(id, name, kind))
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|options| !options.is_empty());
+    parsed.unwrap_or_else(|| {
         vec![v2::PermissionOption::new(
             "allow-once",
             "Allow once",
             v2::PermissionOptionKind::AllowOnce,
-        )],
-    )
-    .subject(v2::RequestPermissionSubject::from(
-        v2::ToolCallUpdate::new("call-1").title("Read file"),
-    ));
-    connection.send_request(request)
+        )]
+    })
 }
 
 trait SpawnClose {
@@ -575,31 +618,4 @@ fn message_bytes(message: &impl Serialize) -> usize {
     serde_json::to_vec(message)
         .map(|bytes| bytes.len().max(1))
         .unwrap_or(usize::MAX / 4)
-}
-
-fn prompt_text(prompt: &impl Serialize) -> String {
-    let Ok(value) = serde_json::to_value(prompt) else {
-        return String::new();
-    };
-    let mut texts = Vec::new();
-    collect_text(&value, &mut texts);
-    texts.join("\n")
-}
-
-fn collect_text(value: &Value, texts: &mut Vec<String>) {
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                collect_text(item, texts);
-            }
-        }
-        Value::Object(map) => {
-            if map.get("type").and_then(Value::as_str) == Some("text") {
-                if let Some(text) = map.get("text").and_then(Value::as_str) {
-                    texts.push(text.to_string());
-                }
-            }
-        }
-        _ => {}
-    }
 }

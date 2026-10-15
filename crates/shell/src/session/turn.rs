@@ -1026,6 +1026,7 @@ pub(crate) async fn drain_sample(
     let mut rx = sampler_events.lock().await;
     let mut pending_text: Option<HeldText> = None;
     let mut opened_text = false;
+    let mut opened_thought = false;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
@@ -1068,6 +1069,7 @@ pub(crate) async fn drain_sample(
                             }
                             continue;
                         }
+                        let flushed = pending_text.is_some();
                         if let Some(out) = flush_text(
                             events,
                             &sampler,
@@ -1078,6 +1080,34 @@ pub(crate) async fn drain_sample(
                         ) {
                             return out;
                         }
+                        if flushed {
+                            opened_thought = false;
+                        }
+                    }
+                    if matches!(event, SamplingEvent::ReasoningDelta { .. }) && !opened_thought {
+                        if let Ok((id, source)) = events.display_id(protocol::DisplayKind::Thought)
+                        {
+                            if let Some(out) = deliver_session(
+                                events,
+                                &sampler,
+                                cancel,
+                                request_id,
+                                SessionEvent::DisplayStarted {
+                                    id,
+                                    kind: protocol::DisplayKind::Thought,
+                                    source,
+                                },
+                                Vec::new(),
+                            ) {
+                                return out;
+                            }
+                        }
+                        opened_thought = true;
+                    } else if !matches!(
+                        event,
+                        SamplingEvent::ReasoningDelta { .. } | SamplingEvent::TextDelta { .. }
+                    ) {
+                        opened_thought = false;
                     }
                     if let Some(out) =
                         handle_sample_event(event, request_id, events, &sampler, cancel)
