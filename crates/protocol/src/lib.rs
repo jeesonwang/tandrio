@@ -3,12 +3,14 @@ pub mod error;
 pub mod image;
 pub mod thinking;
 pub mod types;
+pub mod workspace;
 
 pub use conversation::*;
 pub use error::*;
 pub use image::*;
 pub use thinking::*;
 pub use types::*;
+pub use workspace::{ExecutionOwner, WorkspaceError, WorkspaceIdentity};
 
 impl PartialOrd for ThinkingLevel {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {

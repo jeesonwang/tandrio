@@ -39,6 +39,34 @@ pub fn write_nofollow(root: &Path, path: &Path, contents: &[u8]) -> io::Result<(
     write_nofollow_with_mode(root, path, contents, None)
 }
 
+/// Result of an anchored write. `Unconfirmed` means the caller must not treat
+/// the attempt as side-effect free and must not automatically rewrite.
+#[derive(Debug)]
+pub enum AnchoredWrite {
+    Committed,
+    Failed(io::Error),
+    /// Produced when a rename may have landed but the result cannot be classified.
+    /// The only injector today is the test fault; production still matches this arm.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Unconfirmed(io::Error),
+}
+
+pub fn write_nofollow_anchored(root: &Path, path: &Path, contents: &[u8]) -> AnchoredWrite {
+    match write_nofollow(root, path, contents) {
+        Ok(()) => {
+            #[cfg(test)]
+            if fault::take_unconfirmed_write(path) {
+                return AnchoredWrite::Unconfirmed(io::Error::new(
+                    io::ErrorKind::Other,
+                    "commit result unconfirmed",
+                ));
+            }
+            AnchoredWrite::Committed
+        }
+        Err(err) => AnchoredWrite::Failed(err),
+    }
+}
+
 /// Like [`write_nofollow`], then `fchmod` the staged inode to `unix_mode` before rename.
 pub fn write_nofollow_with_mode(
     root: &Path,
@@ -145,6 +173,146 @@ pub fn open_snapshot_nofollow(root: &Path, path: &Path) -> io::Result<SnapshotOp
             Err(err) => Err(err),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchoredDirKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchoredDirEntry {
+    pub name: std::ffi::OsString,
+    pub kind: AnchoredDirKind,
+}
+
+/// List `path` from an anchored directory fd. The leaf is not followed, and
+/// entry kinds come from symlink metadata.
+pub fn read_dir_nofollow(root: &Path, path: &Path) -> io::Result<Vec<AnchoredDirEntry>> {
+    let dir = open_dir_nofollow(root, path)?;
+    read_dir_fd(&dir)
+}
+
+fn open_dir_nofollow(root: &Path, path: &Path) -> io::Result<File> {
+    #[cfg(not(unix))]
+    {
+        let _ = (root, path);
+        return Err(unsupported());
+    }
+    #[cfg(unix)]
+    {
+        let rel = relative_to_root(root, path)?;
+        if rel.as_os_str().is_empty() {
+            return open_root_dir(root);
+        }
+        let (parent, leaf) = walk_rel(root, &rel, Mkdir::No)?;
+        openat_dir(parent.as_raw_fd_unix(), &leaf)
+    }
+}
+
+fn read_dir_fd(dir: &File) -> io::Result<Vec<AnchoredDirEntry>> {
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        return Err(unsupported());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+        let owned = unsafe { libc::dup(dir.as_raw_fd()) };
+        if owned < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dirp = unsafe { libc::fdopendir(owned) };
+        if dirp.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(owned) };
+            return Err(err);
+        }
+        let _dir_guard = DirClose(dirp);
+        let stat_fd = dir.as_raw_fd();
+        let mut entries = Vec::new();
+        loop {
+            clear_errno();
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().unwrap_or(0) == 0 {
+                    return Ok(entries);
+                }
+                return Err(err);
+            }
+            let name_c = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let name = std::ffi::OsStr::from_bytes(name_c.to_bytes());
+            if name == "." || name == ".." {
+                continue;
+            }
+            let kind = dirent_kind(stat_fd, unsafe { &*ent }, name_c)?;
+            entries.push(AnchoredDirEntry {
+                name: name.to_os_string(),
+                kind,
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+struct DirClose(*mut libc::DIR);
+
+#[cfg(unix)]
+impl Drop for DirClose {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { libc::closedir(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn dirent_kind(
+    dirfd: i32,
+    ent: &libc::dirent,
+    name: &std::ffi::CStr,
+) -> io::Result<AnchoredDirKind> {
+    let kind = match ent.d_type {
+        libc::DT_REG => AnchoredDirKind::File,
+        libc::DT_DIR => AnchoredDirKind::Directory,
+        libc::DT_LNK => AnchoredDirKind::Symlink,
+        libc::DT_UNKNOWN => return kind_from_stat(dirfd, name),
+        _ => AnchoredDirKind::Other,
+    };
+    Ok(kind)
+}
+
+#[cfg(unix)]
+fn kind_from_stat(dirfd: i32, name: &std::ffi::CStr) -> io::Result<AnchoredDirKind> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mode = st.st_mode & libc::S_IFMT;
+    Ok(match mode {
+        libc::S_IFREG => AnchoredDirKind::File,
+        libc::S_IFDIR => AnchoredDirKind::Directory,
+        libc::S_IFLNK => AnchoredDirKind::Symlink,
+        _ => AnchoredDirKind::Other,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+fn clear_errno() {
+    unsafe { *libc::__error() = 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn clear_errno() {
+    unsafe { *libc::__errno_location() = 0 }
 }
 
 /// Relative path under `root` without canonicalizing `path` (so parent
@@ -520,6 +688,7 @@ pub(crate) mod fault {
     static BEFORE_RENAME: Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
     static BEFORE_OPEN: Mutex<Vec<(PathBuf, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
     static FAIL_RENAME: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static UNCONFIRM_WRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
     pub fn set_before_unlink_for(path: PathBuf, hook: impl FnOnce() + Send + 'static) {
         BEFORE_UNLINK
@@ -588,6 +757,20 @@ pub(crate) mod fault {
     pub fn take_fail_rename(path: &Path) -> bool {
         let mut pending = FAIL_RENAME.lock().expect("rename fault");
         if let Some(index) = pending.iter().position(|p| p == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn unconfirm_write_for(path: PathBuf) {
+        UNCONFIRM_WRITE.lock().expect("unconfirm fault").push(path);
+    }
+
+    pub fn take_unconfirmed_write(path: &Path) -> bool {
+        let mut pending = UNCONFIRM_WRITE.lock().expect("unconfirm fault");
+        if let Some(index) = pending.iter().position(|candidate| candidate == path) {
             pending.remove(index);
             true
         } else {

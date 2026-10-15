@@ -1,5 +1,6 @@
 mod agents_md;
 mod anchored;
+mod backends;
 mod bridge;
 mod changes;
 mod dispatch;
@@ -26,6 +27,11 @@ pub use anchored::{
     copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow, relative_to_root,
     rename_nofollow, unlink_nofollow, write_nofollow, write_nofollow_with_mode, SnapshotOpen,
 };
+pub use backends::{
+    BackendAuthorityId, BackendError, BackendErrorKind, BackendOperationContext, BackendResult,
+    DirectoryEntry, DirectoryEntryKind, FileBackend, FileIntent, NativeFileBackend, PathIdentity,
+    TextRevision, TextSnapshot, WriteGuarantee, WritePrecondition, WriteReceipt,
+};
 pub use bridge::{BashRegistry, ToolBridge};
 pub use changes::{
     inject_write_fault, text_line_delta, ChangesAvailability, FileChangeCall, FileChangeObserver,
@@ -37,7 +43,8 @@ pub use implementations::bash::truncate_head_tail;
 pub use implementations::load_skill::LoadSkillTool;
 pub use implementations::todo::{TodoItem, TodoListSnapshot, TodoStatus};
 pub use paths::{
-    canonicalize_nearest_existing, normalize_path, resolve_path, workspace_display_path,
+    canonicalize_nearest_existing, logical_workspace_path, normalize_path, resolve_path,
+    workspace_display_path,
 };
 pub use permission::{
     grant_for, grant_for_registered, is_auto_allow, is_edit_tool, AtomicPermission,
@@ -57,15 +64,17 @@ pub use preview::{
     history_summary, permission_preview, permission_preview_for, plain_text_preview,
     preview_summary, tool_argument_summary,
 };
+pub use protocol::{ExecutionOwner, WorkspaceError, WorkspaceIdentity};
 pub use registry::{
     PrepareError, PreparedAccess, PreparedInvocation, RegisteredTool, RegistrationAccess,
     RegistrationError, ToolOrigin, ToolSnapshot,
 };
 pub use rules::{
-    accesses_for, default_sensitive_rules, split_shell_commands, within_write_boundary,
-    ApprovalScope, ApprovedAccessSet, AskMatch, BashEnforcement, PermissionPolicy, PermissionRule,
-    PolicyCompileError, PolicyEvaluation, PolicyVerdict, ReadGuardPhase, ReadPathGuard, RuleAction,
-    RuleTool, SessionPolicy, ToolAccess, WritePathGuard,
+    accesses_for, anchored_workspace_root, default_sensitive_rules, path_within_roots,
+    split_shell_commands, within_write_boundary, ApprovalScope, ApprovedAccessSet, AskMatch,
+    BashEnforcement, PermissionPolicy, PermissionRule, PolicyCompileError, PolicyEvaluation,
+    PolicyVerdict, ReadGuardPhase, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, ToolAccess,
+    WritePathGuard,
 };
 pub use schema::{generate_schema, IntegerSchema};
 pub use shell_state::{private_state_file, ShellState};

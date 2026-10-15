@@ -821,6 +821,30 @@ pub fn within_write_boundary(path: &Path, cwd: &Path, writable_roots: &[PathBuf]
         })
 }
 
+/// Native membership test. It canonicalizes on this machine; do not use it to
+/// prove a remote workspace identity.
+pub fn path_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    let Some((primary, extra)) = roots.split_first() else {
+        return false;
+    };
+    within_write_boundary(path, primary, extra)
+}
+
+/// Root to anchor a no-follow walk. Lexical containment wins so a symlink leaf
+/// is not rewritten to its target before `O_NOFOLLOW`.
+pub fn anchored_workspace_root<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
+    if let Some(root) = roots
+        .iter()
+        .find(|root| crate::anchored::is_lexical_under(root, path))
+    {
+        return Some(root.as_path());
+    }
+    roots
+        .iter()
+        .find(|root| crate::anchored::relative_to_root(root, path).is_ok())
+        .map(PathBuf::as_path)
+}
+
 pub fn default_sensitive_rules() -> Vec<PermissionRule> {
     const PATTERNS: &[&str] = &[
         "**/.env",

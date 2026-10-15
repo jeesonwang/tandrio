@@ -1,5 +1,5 @@
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     if raw.is_empty() || raw == "." {
@@ -27,21 +27,20 @@ pub fn workspace_display_path(cwd: &Path, raw: &str) -> String {
 }
 
 pub fn normalize_lexically(path: &Path) -> PathBuf {
-    let mut stack: Vec<Component<'_>> = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => match stack.last() {
-                Some(Component::Normal(_)) => {
-                    stack.pop();
-                }
-                Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
-                _ => stack.push(component),
-            },
-            other => stack.push(other),
-        }
-    }
-    stack.iter().map(|c| c.as_os_str()).collect()
+    protocol::workspace::normalize_lexically(path)
+}
+
+/// Logical path under `root`. Relative inputs join `root`; `.` and `..` collapse.
+/// This never canonicalizes, so it cannot prove a remote path on this machine.
+pub fn logical_workspace_path(root: &Path, raw: &Path) -> PathBuf {
+    let joined = if raw.as_os_str().is_empty() || raw == Path::new(".") {
+        root.to_path_buf()
+    } else if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        root.join(raw)
+    };
+    normalize_lexically(&joined)
 }
 
 pub fn normalize_path(path: PathBuf) -> PathBuf {
