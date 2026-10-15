@@ -1,7 +1,6 @@
 //! Real session/new and close. Later tasks extend this service in place.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -21,12 +20,43 @@ struct LiveSession {
     leases: Vec<ResourceLease>,
 }
 
+struct Sessions {
+    live: HashMap<String, LiveSession>,
+    inflight: usize,
+}
+
 struct LifecycleInner {
     factory: Arc<dyn SessionFactory>,
     resources: Arc<ResourceRegistry>,
     limits: ServerLimits,
-    sessions: Mutex<HashMap<String, LiveSession>>,
-    next_placeholder: AtomicU64,
+    sessions: Mutex<Sessions>,
+}
+
+/// One in-flight `create`. Drop releases the slot. The success path disarms
+/// before inserting the factory id so Drop cannot free that slot.
+struct ResidentSlot {
+    inner: Arc<LifecycleInner>,
+    armed: bool,
+}
+
+impl Drop for ResidentSlot {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let mut sessions = self.inner.sessions.lock().expect("sessions");
+        sessions.inflight = sessions.inflight.saturating_sub(1);
+    }
+}
+
+impl ResidentSlot {
+    fn publish(&mut self, id: String, live: LiveSession) {
+        self.armed = false;
+        let mut sessions = self.inner.sessions.lock().expect("sessions");
+        sessions.inflight = sessions.inflight.saturating_sub(1);
+        sessions.live.insert(id, live);
+    }
 }
 
 #[derive(Clone)]
@@ -45,8 +75,10 @@ impl SessionLifecycleService {
                 factory,
                 resources,
                 limits,
-                sessions: Mutex::new(HashMap::new()),
-                next_placeholder: AtomicU64::new(1),
+                sessions: Mutex::new(Sessions {
+                    live: HashMap::new(),
+                    inflight: 0,
+                }),
             }),
         }
     }
@@ -56,39 +88,23 @@ impl SessionLifecycleService {
         start: SessionStart,
         bindings: SessionBindings,
     ) -> AcpResult<SessionSetup> {
-        let slot = self.insert_placeholder(start.context.connection)?;
-        match self.create_reserved(start, bindings).await {
-            Ok((id, live, setup)) => {
-                let mut sessions = self.inner.sessions.lock().expect("sessions");
-                sessions.remove(&slot);
-                sessions.insert(id, live);
-                Ok(setup)
-            }
-            Err(error) => {
-                self.inner.sessions.lock().expect("sessions").remove(&slot);
-                Err(error)
-            }
-        }
+        let mut slot = self.reserve_slot()?;
+        let (id, live, setup) = self.create_reserved(start, bindings).await?;
+        slot.publish(id, live);
+        Ok(setup)
     }
 
-    fn insert_placeholder(&self, connection: crate::transport::ConnectionId) -> AcpResult<String> {
+    fn reserve_slot(&self) -> AcpResult<ResidentSlot> {
         let mut sessions = self.inner.sessions.lock().expect("sessions");
-        if sessions.len() >= self.inner.limits.resident_sessions {
+        if sessions.live.len() + sessions.inflight >= self.inner.limits.resident_sessions {
             return Err(ProtocolError::internal("resident session limit"));
         }
-        let id = self.inner.next_placeholder.fetch_add(1, Ordering::Relaxed);
-        let key = format!("\u{0}resident-{id}");
-        sessions.insert(
-            key.clone(),
-            LiveSession {
-                owner: ResourceOwner {
-                    connection,
-                    execution: execution_owner("pending"),
-                },
-                leases: Vec::new(),
-            },
-        );
-        Ok(key)
+        sessions.inflight += 1;
+        drop(sessions);
+        Ok(ResidentSlot {
+            inner: Arc::clone(&self.inner),
+            armed: true,
+        })
     }
 
     async fn create_reserved(
@@ -168,7 +184,13 @@ impl SessionLifecycleService {
     }
 
     pub async fn close(&self, id: &str) -> AcpResult<CleanupReport> {
-        let live = self.inner.sessions.lock().expect("sessions").remove(id);
+        let live = self
+            .inner
+            .sessions
+            .lock()
+            .expect("sessions")
+            .live
+            .remove(id);
         let Some(live) = live else {
             return Err(ProtocolError::new(
                 ProtocolError::RESOURCE_NOT_FOUND,
@@ -185,7 +207,8 @@ impl SessionLifecycleService {
     }
 
     pub fn session_count(&self) -> usize {
-        self.inner.sessions.lock().expect("sessions").len()
+        let sessions = self.inner.sessions.lock().expect("sessions");
+        sessions.live.len() + sessions.inflight
     }
 
     pub fn contains(&self, id: &str) -> bool {
@@ -193,6 +216,7 @@ impl SessionLifecycleService {
             .sessions
             .lock()
             .expect("sessions")
+            .live
             .contains_key(id)
     }
 }

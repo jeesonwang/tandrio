@@ -868,6 +868,207 @@ async fn resident_sessions_are_held_during_create() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn placeholder_lookup_does_not_free_resident_slot() {
+    let entered = Arc::new(AtomicUsize::new(0));
+    let release = CancellationToken::new();
+    let factory = Arc::new(GateFactory {
+        entered: Arc::clone(&entered),
+        release: release.clone(),
+    });
+    let home = tempfile::tempdir().expect("temp home");
+    let mut gateway = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        ServerLimits {
+            resident_sessions: 16,
+            ..ServerLimits::default()
+        },
+        factory,
+        home,
+    )
+    .await;
+    let init = gateway.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let cwd = gateway.cwd().to_path_buf();
+    let host = gateway.gateway();
+    let lifecycle = host.lifecycle();
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let lifecycle = lifecycle.clone();
+        let (start, bindings) = host.open_inputs(cwd.clone()).expect("inputs");
+        tasks.push(tokio::spawn(async move {
+            lifecycle.create(start, bindings).await
+        }));
+    }
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if entered.load(Ordering::SeqCst) == 16 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sixteen creates did not enter the factory");
+    assert_eq!(gateway.session_count(), 16);
+
+    let placeholder = "\u{0}resident-1";
+    let prompted = gateway
+        .call(
+            "session/prompt",
+            json!({
+                "sessionId": placeholder,
+                "prompt": [{"type": "text", "text": "hello"}]
+            }),
+        )
+        .await;
+    assert!(
+        prompted.get("result").is_none(),
+        "prompting the resident placeholder must not see an in-flight slot: {prompted}"
+    );
+    assert_eq!(prompted["error"]["code"], -32602, "{prompted}");
+    let configured = gateway
+        .call(
+            "session/set_config_option",
+            json!({
+                "sessionId": "\u{0}resident-2",
+                "configId": "model",
+                "type": "id",
+                "value": "model-1"
+            }),
+        )
+        .await;
+    assert!(
+        configured.get("result").is_none(),
+        "set_config_option must not see an in-flight slot: {configured}"
+    );
+    let closed = gateway
+        .call("session/close", json!({"sessionId": "\u{0}resident-3"}))
+        .await;
+    assert!(
+        closed.get("result").is_none(),
+        "closing the resident placeholder must not succeed: {closed}"
+    );
+    assert_eq!(closed["error"]["code"], -32602, "{closed}");
+    let direct = lifecycle
+        .close("\u{0}resident-4")
+        .await
+        .expect_err("close of a placeholder must not succeed");
+    assert_eq!(direct.code, ProtocolError::RESOURCE_NOT_FOUND);
+    assert!(
+        !lifecycle.contains(placeholder),
+        "external lookup must not recognize a resident placeholder"
+    );
+    assert_eq!(
+        gateway.session_count(),
+        16,
+        "closing or prompting the placeholder must not free the in-flight slot"
+    );
+    assert_eq!(entered.load(Ordering::SeqCst), 16);
+    let (start, bindings) = host.open_inputs(cwd).expect("inputs");
+    let extra = lifecycle.create(start, bindings).await;
+    assert!(
+        extra.is_err(),
+        "a 17th session must not enter while creates are in flight"
+    );
+    assert_eq!(
+        entered.load(Ordering::SeqCst),
+        16,
+        "closing the placeholder must not let a 17th session into the factory"
+    );
+    assert_eq!(gateway.session_count(), 16);
+    release.cancel();
+    for task in tasks {
+        let result = task.await.expect("create task");
+        assert!(result.is_err(), "gated create should stop");
+    }
+    assert_eq!(gateway.session_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_create_releases_resident_slot() {
+    let entered = Arc::new(AtomicUsize::new(0));
+    let release = CancellationToken::new();
+    let factory = Arc::new(GateFactory {
+        entered: Arc::clone(&entered),
+        release: release.clone(),
+    });
+    let home = tempfile::tempdir().expect("temp home");
+    let cwd = home.path().join("workspace");
+    std::fs::create_dir_all(&cwd).expect("workspace");
+    let gateway = Gateway::new(
+        factory,
+        AcpServerOptions {
+            limits: ServerLimits {
+                resident_sessions: 1,
+                ..ServerLimits::default()
+            },
+            storage: SessionStorageLayout {
+                root: home.path().to_path_buf(),
+            },
+            workspace: WorkspaceProfile {
+                namespace: "test".into(),
+                writable_roots: Vec::new(),
+            },
+            shutdown: CancellationToken::new(),
+        },
+    );
+    let lifecycle = gateway.lifecycle();
+    let (start, bindings) = gateway.open_inputs(cwd.clone()).expect("inputs");
+    {
+        // `pin!` keeps the future until this block ends. Leaving the block
+        // drops it while `factory.create` is still pending.
+        let create = lifecycle.create(start, bindings);
+        let mut create = std::pin::pin!(create);
+        timeout(Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut create => {
+                        panic!("gated create finished before it was dropped");
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                        if entered.load(Ordering::SeqCst) == 1 {
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("create did not enter the factory");
+        assert_eq!(gateway.session_count(), 1);
+    }
+    assert_eq!(
+        gateway.session_count(),
+        0,
+        "dropping create must release the resident slot"
+    );
+    let (start, bindings) = gateway.open_inputs(cwd).expect("inputs");
+    let again = tokio::spawn({
+        let lifecycle = lifecycle.clone();
+        async move { lifecycle.create(start, bindings).await }
+    });
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if entered.load(Ordering::SeqCst) >= 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dropping create must release the resident slot");
+    assert_eq!(gateway.session_count(), 1);
+    release.cancel();
+    let result = timeout(Duration::from_secs(2), again)
+        .await
+        .expect("follow-up create did not finish")
+        .expect("create task");
+    assert!(result.is_err(), "gated create should stop");
+    assert_eq!(gateway.session_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_create_cancel_uses_the_same_token() {
     let entered = Arc::new(AtomicUsize::new(0));
     let release = CancellationToken::new();
