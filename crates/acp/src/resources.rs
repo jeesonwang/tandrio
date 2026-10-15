@@ -1,0 +1,208 @@
+//! Per-connection resource registry. Drop schedules cleanup; it does not finish it.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::AcpResult;
+use crate::limits::ServerLimits;
+use crate::transport::{ConnectionId, ResourceOwner};
+
+static NEXT_RESOURCE: AtomicU64 = AtomicU64::new(1);
+
+/// Opaque id assigned when a resource is registered.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ResourceId(u64);
+
+impl ResourceId {
+    fn fresh() -> Self {
+        Self(NEXT_RESOURCE.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) fn raw_zero() -> Self {
+        Self(0)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("resource {resource:?} cleanup failed: {message}")]
+pub struct ResourceCleanupError {
+    pub resource: ResourceId,
+    pub message: String,
+}
+
+impl ResourceCleanupError {
+    pub fn new(resource: ResourceId, message: impl Into<String>) -> Self {
+        Self {
+            resource,
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CleanupReport {
+    pub confirmed: usize,
+    pub unconfirmed: Vec<ResourceId>,
+    pub failed: Vec<ResourceCleanupError>,
+}
+
+#[async_trait]
+pub trait OwnedResource: Send {
+    async fn cleanup(&mut self) -> Result<(), ResourceCleanupError>;
+}
+
+struct Entry {
+    id: ResourceId,
+    key: String,
+    resource: Option<Box<dyn OwnedResource>>,
+}
+
+/// Lease is the only handle that can drop the registration. Drop asks the
+/// supervisor to clean up and returns before that cleanup finishes.
+pub struct ResourceLease {
+    id: ResourceId,
+    tx: mpsc::UnboundedSender<ResourceId>,
+}
+
+impl Drop for ResourceLease {
+    fn drop(&mut self) {
+        let _ = self.tx.send(self.id);
+    }
+}
+
+struct RegistryInner {
+    connection: ConnectionId,
+    entries: Mutex<Vec<Entry>>,
+    drop_tx: mpsc::UnboundedSender<ResourceId>,
+    hard: Duration,
+}
+
+pub struct ResourceRegistry {
+    inner: Arc<RegistryInner>,
+}
+
+impl ResourceRegistry {
+    pub fn new(connection: ConnectionId, cancel: CancellationToken) -> Arc<Self> {
+        let (drop_tx, mut drop_rx) = mpsc::unbounded_channel();
+        let limits = ServerLimits::default();
+        let inner = Arc::new(RegistryInner {
+            connection,
+            entries: Mutex::new(Vec::new()),
+            drop_tx,
+            hard: limits.cleanup_hard,
+        });
+        let supervisor = Arc::downgrade(&inner);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        if let Some(inner) = supervisor.upgrade() {
+                            let _ = cleanup_matching(&inner, None).await;
+                        }
+                        break;
+                    }
+                    id = drop_rx.recv() => {
+                        let Some(id) = id else { break; };
+                        let Some(inner) = supervisor.upgrade() else { break; };
+                        let _ = cleanup_one(&inner, id).await;
+                    }
+                }
+            }
+        });
+        Arc::new(Self { inner })
+    }
+
+    pub fn connection(&self) -> ConnectionId {
+        self.inner.connection
+    }
+
+    pub fn register(
+        &self,
+        owner: ResourceOwner,
+        resource: Box<dyn OwnedResource>,
+    ) -> AcpResult<ResourceLease> {
+        let id = ResourceId::fresh();
+        self.inner.entries.lock().expect("resources").push(Entry {
+            id,
+            key: owner.key(),
+            resource: Some(resource),
+        });
+        Ok(ResourceLease {
+            id,
+            tx: self.inner.drop_tx.clone(),
+        })
+    }
+
+    pub async fn cleanup(&self, owner: ResourceOwner) -> CleanupReport {
+        cleanup_matching(&self.inner, Some(owner.key())).await
+    }
+}
+
+async fn cleanup_one(inner: &RegistryInner, id: ResourceId) -> CleanupReport {
+    let resource = {
+        let mut entries = inner.entries.lock().expect("resources");
+        let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
+            return CleanupReport::default();
+        };
+        entry.resource.take()
+    };
+    finish_one(inner, id, resource).await
+}
+
+async fn cleanup_matching(inner: &RegistryInner, key: Option<String>) -> CleanupReport {
+    let taken = {
+        let mut entries = inner.entries.lock().expect("resources");
+        let mut taken = Vec::new();
+        let mut index = 0;
+        while index < entries.len() {
+            let matches = key.as_ref().is_none_or(|key| &entries[index].key == key);
+            if matches {
+                let entry = entries.remove(index);
+                taken.push((entry.id, entry.resource));
+            } else {
+                index += 1;
+            }
+        }
+        taken
+    };
+    let mut report = CleanupReport::default();
+    for (id, resource) in taken {
+        merge(&mut report, finish_one(inner, id, resource).await);
+    }
+    report
+}
+
+async fn finish_one(
+    inner: &RegistryInner,
+    id: ResourceId,
+    resource: Option<Box<dyn OwnedResource>>,
+) -> CleanupReport {
+    let mut report = CleanupReport::default();
+    let Some(mut resource) = resource else {
+        return report;
+    };
+    match tokio::time::timeout(inner.hard, resource.cleanup()).await {
+        Ok(Ok(())) => report.confirmed = 1,
+        Ok(Err(mut error)) => {
+            error.resource = id;
+            report.failed.push(error);
+        }
+        Err(_) => report.unconfirmed.push(id),
+    }
+    report
+}
+
+fn merge(into: &mut CleanupReport, extra: CleanupReport) {
+    into.confirmed = into.confirmed.saturating_add(extra.confirmed);
+    into.unconfirmed.extend(extra.unconfirmed);
+    into.failed.extend(extra.failed);
+}

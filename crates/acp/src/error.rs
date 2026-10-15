@@ -36,6 +36,18 @@ impl ProtocolError {
         self.data = Some(data.into());
         self
     }
+
+    pub fn invalid_request(message: impl Into<String>) -> Self {
+        Self::new(Self::INVALID_REQUEST, message)
+    }
+
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        Self::new(Self::INVALID_PARAMS, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(Self::INTERNAL_ERROR, message)
+    }
 }
 
 pub type AcpResult<T> = Result<T, ProtocolError>;

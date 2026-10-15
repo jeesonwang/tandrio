@@ -1,11 +1,35 @@
 //! ACP agent adapter.
 
+mod agent;
 mod error;
+mod factory;
+mod gateway;
 mod limits;
+mod mcp;
 mod protocol;
+mod resources;
 mod sdk_transport;
+mod session;
+mod session_lifecycle;
+mod transport;
 
+pub use ::protocol::{ContentBudget, CONNECTION_CONTENT_BYTES};
+pub use chat::SessionStorageLayout;
 pub use error::{AcpResult, ProtocolError};
+pub use factory::{
+    FactoryContext, ProviderEndpointOverride, ProviderOverlaySnapshot, SecretHeaders,
+    SessionBindings, SessionFactory, SessionSetup, SessionStart, ShellSessionFactory,
+};
+pub use gateway::{run_stdio, AcpServerOptions, ClientPeer, Gateway, WorkspaceProfile};
 pub use limits::ServerLimits;
-pub use protocol::ProtocolFlavor;
+pub use protocol::{response_flush_key, ProtocolFlavor};
+pub use resources::{
+    CleanupReport, OwnedResource, ResourceCleanupError, ResourceId, ResourceLease, ResourceRegistry,
+};
 pub use sdk_transport::{GatedWrite, SdkTransportControl, TransportBudgetSnapshot, WriteTicket};
+pub use session::RuntimeSession;
+pub use session_lifecycle::SessionLifecycleService;
+pub use transport::{
+    ClientMethod, ConnectionId, InboundBudget, OrderedOutbox, OutboundAction, ResourceOwner,
+    RpcToken,
+};

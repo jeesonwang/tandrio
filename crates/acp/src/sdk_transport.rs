@@ -66,6 +66,9 @@ struct State {
     flush_of: HashMap<u64, u64>,
     response_flush: HashMap<String, u64>,
     last_notification: Option<WriteTicket>,
+    // Survives flush so a caller can still name a response ticket after the
+    // queue entry has been popped.
+    last_response: HashMap<String, WriteTicket>,
 }
 
 struct ControlInner {
@@ -107,6 +110,7 @@ impl SdkTransportControl {
                     flush_of: HashMap::new(),
                     response_flush: HashMap::new(),
                     last_notification: None,
+                    last_response: HashMap::new(),
                 }),
                 paused: AtomicBool::new(false),
                 accepted: AtomicUsize::new(0),
@@ -199,6 +203,17 @@ impl SdkTransportControl {
             .copied()
     }
 
+    /// Latest response ticket admitted for `id`, including ones already flushed.
+    pub fn admitted_response(&self, id: &str) -> Option<WriteTicket> {
+        self.inner
+            .state
+            .lock()
+            .expect("transport budget")
+            .last_response
+            .get(id)
+            .copied()
+    }
+
     /// Response tickets for `id` that are still queued, in admission order.
     ///
     /// Null and duplicate ids share one key. Each admission stays visible until
@@ -284,6 +299,7 @@ impl TransportBudgetHook for ControlInner {
             }
             AdmitKind::Request => state.requests.push_back(pending),
             AdmitKind::Response(id) => {
+                state.last_response.insert(id.clone(), ticket);
                 state
                     .responses
                     .entry(id.clone())

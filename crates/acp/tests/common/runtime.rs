@@ -1,0 +1,261 @@
+//! In-process ACP agent. The SDK owns the JSON-RPC connection.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use acp::{
+    response_flush_key, AcpServerOptions, Gateway, OrderedOutbox, OutboundAction, ProtocolFlavor,
+    RpcToken, SdkTransportControl, ServerLimits, SessionStorageLayout, ShellSessionFactory,
+    WorkspaceProfile, WriteTicket,
+};
+use sampler::scripted_handle;
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::sync::CancellationToken;
+
+use super::peer::Peer;
+use super::trace::Trace;
+
+pub struct Gate {
+    control: SdkTransportControl,
+}
+
+impl Gate {
+    pub fn pause(&self) {
+        self.control.pause_writer();
+    }
+
+    pub fn resume(&self) {
+        self.control.resume_writer();
+    }
+}
+
+pub struct AcpTestRig {
+    peer: Peer,
+    gateway: Gateway,
+    control: SdkTransportControl,
+    version: ProtocolFlavor,
+    cwd: PathBuf,
+    capabilities: Value,
+    _agent: tokio::task::JoinHandle<()>,
+    _home: tempfile::TempDir,
+}
+
+impl AcpTestRig {
+    pub async fn start(version: ProtocolFlavor) -> Self {
+        Self::start_with(version, ServerLimits::default()).await
+    }
+
+    pub async fn start_with(version: ProtocolFlavor, limits: ServerLimits) -> Self {
+        let home = tempfile::tempdir().expect("temp home");
+        let cwd = home.path().join("workspace");
+        std::fs::create_dir_all(&cwd).expect("workspace");
+        let storage = SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        };
+        let factory = Arc::new(
+            ShellSessionFactory::new(storage.clone())
+                .with_sampler_factory(|| scripted_handle(Vec::new()).0),
+        );
+        let gateway = Gateway::new(
+            factory,
+            AcpServerOptions {
+                limits,
+                storage,
+                workspace: WorkspaceProfile {
+                    namespace: "test".into(),
+                    writable_roots: Vec::new(),
+                },
+                shutdown: CancellationToken::new(),
+            },
+        );
+        let control = gateway.control();
+        let (client, agent) = tokio::io::duplex(256 * 1024);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (agent_read, agent_write) = tokio::io::split(agent);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let gateway_task = gateway.clone();
+        let agent_task = tokio::spawn(async move {
+            let read = agent_read.compat();
+            let write = agent_write.compat_write();
+            let _ = ready_tx.send(());
+            let _ = gateway_task.serve_streams(read, write).await;
+        });
+        ready_rx.await.expect("gateway task did not start");
+        Self {
+            peer: Peer::spawn(client_read, client_write),
+            gateway,
+            control,
+            version,
+            cwd,
+            capabilities: json!({}),
+            _agent: agent_task,
+            _home: home,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn cwd(&self) -> &std::path::Path {
+        &self.cwd
+    }
+
+    pub fn set_client_capabilities(&mut self, capabilities: Value) {
+        self.capabilities = capabilities;
+    }
+
+    pub fn gate(&self) -> Gate {
+        Gate {
+            control: self.control.clone(),
+        }
+    }
+
+    pub fn pending_reverse_requests(&self) -> usize {
+        self.gateway.pending_reverse_requests()
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.gateway.session_count()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.gateway.generation()
+    }
+
+    pub fn cancel_count(&self) -> usize {
+        self.gateway.cancel_count()
+    }
+
+    pub fn observed_capabilities(&self) -> Value {
+        self.gateway.observed_capabilities()
+    }
+
+    pub fn content_bytes(&self) -> usize {
+        self.gateway.content_bytes()
+    }
+
+    pub fn queued_bytes(&self) -> usize {
+        self.control.snapshot().internal_queued_bytes
+    }
+
+    pub async fn call(&mut self, method: &str, params: Value) -> Value {
+        self.peer.call(method, params).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn begin_call(&mut self, method: &str, params: Value) -> String {
+        self.peer.begin_call(method, params).await
+    }
+
+    pub async fn begin_call_id(&mut self, id: &str, method: &str, params: Value) {
+        self.peer.begin_call_id(id, method, params).await;
+    }
+
+    pub async fn notify(&mut self, method: &str, params: Value) {
+        self.peer.notify(method, params).await;
+    }
+
+    pub async fn reply(&mut self, id: &str, result: Value) {
+        self.peer.reply(id, result).await;
+    }
+
+    pub async fn send_value(&mut self, value: Value) {
+        self.peer.send_value(value).await;
+    }
+
+    pub async fn write_raw(&mut self, bytes: &[u8]) {
+        self.peer.write_raw(bytes).await;
+    }
+
+    pub async fn collect(&mut self) -> Vec<Value> {
+        self.peer.collect().await
+    }
+
+    pub fn trace(&self) -> &Trace {
+        self.peer.trace()
+    }
+
+    pub fn set_crlf(&mut self, crlf: bool) {
+        self.peer.set_crlf(crlf);
+    }
+
+    pub async fn initialize(&mut self) -> Value {
+        let params = match self.version {
+            ProtocolFlavor::V1 => json!({
+                "protocolVersion": 1,
+                "clientInfo": {"name": "nanobuild-client", "version": "0.1.0"},
+                "clientCapabilities": self.capabilities.clone(),
+            }),
+            ProtocolFlavor::V2 => json!({
+                "protocolVersion": 2,
+                "info": {"name": "nanobuild-client", "version": "0.1.0"},
+                "capabilities": self.capabilities.clone(),
+            }),
+        };
+        self.peer
+            .begin_call_id("init-1", "initialize", params)
+            .await;
+        self.peer.wait_id("init-1", Duration::from_secs(10)).await
+    }
+
+    pub async fn open_session(&mut self) -> String {
+        let opened = self
+            .call(
+                "session/new",
+                json!({"cwd": self.cwd.display().to_string(), "mcpServers": []}),
+            )
+            .await;
+        opened["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("session/new failed: {opened}"))
+            .to_string()
+    }
+
+    pub async fn wait_id(&mut self, id: &str) -> Value {
+        self.peer.wait_id(id, Duration::from_secs(10)).await
+    }
+
+    pub async fn response_ticket(&self, id: &str) -> WriteTicket {
+        let key = response_flush_key(id);
+        let control = self.control.clone();
+        tokio::time::timeout(Duration::from_secs(3), async move {
+            loop {
+                if let Some(ticket) = control.admitted_response(&key) {
+                    return ticket;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("response ticket for {id} was not admitted"))
+    }
+
+    pub fn gateway_ticket_flush(&self, ticket: WriteTicket) -> Option<u64> {
+        self.control.ticket_flush(ticket)
+    }
+
+    pub fn take_matching(&mut self, id: &str) -> Option<Value> {
+        self.peer.take_id(id)
+    }
+
+    pub async fn written(&self, ticket: WriteTicket) -> acp::AcpResult<()> {
+        self.gateway.outbox().written(ticket).await
+    }
+
+    pub async fn barrier(&self, tickets: &[WriteTicket]) -> acp::AcpResult<()> {
+        self.gateway.outbox().barrier(tickets).await
+    }
+
+    pub fn outbox_probe(limits: ServerLimits) -> OrderedOutbox {
+        OrderedOutbox::new(limits)
+    }
+
+    pub fn fresh_token() -> RpcToken {
+        RpcToken::fresh()
+    }
+
+    pub fn notification(method: &str, params: Value) -> OutboundAction {
+        OutboundAction::notification(method, params)
+    }
+}

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+agent = { path = "../agent" }
 agent-client-protocol = { version = "=3.3.0", features = [
     "stdio",
     "unstable_llm_providers",
@@ -21,15 +22,26 @@ agent-client-protocol-schema = { version = "=1.11.0", default-features = false, 
     "unstable_session_fork",
     "unstable_subagents",
 ] }
+async-trait = { workspace = true }
+chat = { path = "../chat" }
 futures = { workspace = true }
+mcp = { path = "../mcp" }
+protocol = { path = "../protocol" }
+sampler = { path = "../sampler" }
+serde = { workspace = true }
 serde_json = { workspace = true }
+shell = { path = "../shell" }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
+tools = { path = "../tools" }
 
 [dev-dependencies]
 futures = { workspace = true }
+sampler = { path = "../sampler", features = ["test-util"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true, features = ["compat"] }
 tracing = "0.1"

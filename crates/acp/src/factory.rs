@@ -1,0 +1,287 @@
+//! Session factory. Provider headers stay out of Debug and out of route snapshots.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use chat::{ProjectionJournal, SessionDescriptor, SessionStorageLayout};
+use protocol::{
+    ApiBackend, AuthScheme, ContentBudget, ExecutionOwner, ThinkingLevel, WorkspaceIdentity,
+};
+use sampler::{
+    EndpointUpdate, SamplerConfig, SamplerHandle, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+    DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
+};
+use serde_json::Value;
+use shell::{
+    AgentHost, EventDeliveryPolicy, RouteSnapshot, SessionHandle, SessionWiring, ToolBackends,
+};
+use tokio_util::sync::CancellationToken;
+use tools::PermissionHandle;
+
+use crate::error::{AcpResult, ProtocolError};
+use crate::session::RuntimeSession;
+use crate::transport::ConnectionId;
+use mcp::McpServerConfig;
+
+/// Header pairs whose Debug output is only a count.
+#[derive(Clone)]
+pub struct SecretHeaders {
+    pairs: Vec<(String, String)>,
+}
+
+impl SecretHeaders {
+    pub fn from_pairs<I>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (String, String)>,
+    {
+        Self {
+            pairs: pairs.into_iter().collect(),
+        }
+    }
+
+    pub fn pairs(&self) -> &[(String, String)] {
+        &self.pairs
+    }
+}
+
+impl fmt::Debug for SecretHeaders {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SecretHeaders")
+            .field("redacted", &self.pairs.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderEndpointOverride {
+    pub api_type: String,
+    pub base_url: String,
+    pub headers: SecretHeaders,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ProviderOverlaySnapshot {
+    pub overrides: BTreeMap<String, ProviderEndpointOverride>,
+    pub disabled: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FactoryContext {
+    pub connection: ConnectionId,
+    pub providers: ProviderOverlaySnapshot,
+    pub auth_generation: u64,
+}
+
+#[derive(Clone)]
+pub struct SessionStart {
+    pub context: FactoryContext,
+    pub workspace: WorkspaceIdentity,
+    pub resume_path: Option<PathBuf>,
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    pub max_turns: Option<u32>,
+}
+
+pub struct SessionBindings {
+    pub workspace: WorkspaceIdentity,
+    pub backends: ToolBackends,
+    pub permission: Arc<dyn PermissionHandle>,
+    pub mcp_interaction: Arc<dyn mcp::McpInteractionHandler>,
+    pub mcp_bindings: Vec<mcp::McpRuntimeBinding>,
+    pub delivery: EventDeliveryPolicy,
+    pub content_budget: Arc<ContentBudget>,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Clone)]
+pub struct SessionSetup {
+    pub session: Arc<RuntimeSession>,
+    pub new_response: Value,
+}
+
+#[async_trait]
+pub trait SessionFactory: Send + Sync {
+    async fn create(
+        &self,
+        start: SessionStart,
+        bindings: SessionBindings,
+    ) -> AcpResult<RuntimeSession>;
+    async fn catalog(&self, context: &FactoryContext) -> AcpResult<Vec<RouteSnapshot>>;
+}
+
+pub struct ShellSessionFactory {
+    storage: SessionStorageLayout,
+    sampler_factory: Option<Arc<dyn Fn() -> SamplerHandle + Send + Sync>>,
+}
+
+impl ShellSessionFactory {
+    pub fn new(storage: SessionStorageLayout) -> Self {
+        Self {
+            storage,
+            sampler_factory: None,
+        }
+    }
+
+    pub fn with_sampler_factory<F>(mut self, factory: F) -> Self
+    where
+        F: Fn() -> SamplerHandle + Send + Sync + 'static,
+    {
+        self.sampler_factory = Some(Arc::new(factory));
+        self
+    }
+}
+
+#[async_trait]
+impl SessionFactory for ShellSessionFactory {
+    async fn create(
+        &self,
+        start: SessionStart,
+        bindings: SessionBindings,
+    ) -> AcpResult<RuntimeSession> {
+        // ChatStateHandle acquires the history lease. This factory must not.
+        let scope = sampler_scope(&start);
+        let mut wiring = SessionWiring::new(scope.provider_scope.clone())
+            .with_subagents(false)
+            .with_storage(self.storage.clone())
+            .with_delivery_policy(bindings.delivery.clone())
+            .with_mcp_servers(start.mcp_servers.clone())
+            .with_backends(bindings.workspace.clone(), bindings.backends.clone());
+        if let Some(factory) = &self.sampler_factory {
+            wiring = wiring.with_sampler_override(factory());
+        }
+        let handle = AgentHost::new_session_in_workspace(
+            bindings.workspace.clone(),
+            agent::AgentDefinition::builtin(),
+            scope,
+            bindings.permission,
+            start.resume_path,
+            start.max_turns,
+            wiring,
+        )
+        .await
+        .map_err(|error| ProtocolError::internal(error.to_string()))?;
+        runtime_from_handle(handle, bindings.workspace)
+    }
+
+    async fn catalog(&self, context: &FactoryContext) -> AcpResult<Vec<RouteSnapshot>> {
+        let mut routes = Vec::new();
+        for (name, overlay) in &context.providers.overrides {
+            if context.providers.disabled.contains(name) {
+                continue;
+            }
+            routes.push(route_snapshot(name, overlay)?);
+        }
+        Ok(routes)
+    }
+}
+
+fn runtime_from_handle(
+    handle: SessionHandle,
+    workspace: WorkspaceIdentity,
+) -> AcpResult<RuntimeSession> {
+    let session_id = handle.session_id();
+    let path = handle.session_path();
+    let journal = ProjectionJournal::open(&path)
+        .map_err(|error| ProtocolError::internal(error.to_string()))?;
+    let updated_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs().to_string())
+        .unwrap_or_else(|_| "0".into());
+    Ok(RuntimeSession {
+        handle: Arc::new(handle),
+        descriptor: SessionDescriptor {
+            session_id,
+            workspace,
+            title: None,
+            updated_at,
+        },
+        journal,
+    })
+}
+
+fn sampler_scope(start: &SessionStart) -> SamplerConfig {
+    let overlay = start
+        .context
+        .providers
+        .overrides
+        .iter()
+        .find(|(name, _)| !start.context.providers.disabled.contains(*name));
+    let (api_type, base_url, headers) = match overlay {
+        Some((_, overlay)) => (
+            overlay.api_type.as_str(),
+            overlay.base_url.clone(),
+            overlay.headers.pairs().to_vec(),
+        ),
+        None => (
+            "chat_completions",
+            "http://127.0.0.1:9/v1".to_string(),
+            Vec::new(),
+        ),
+    };
+    let api_backend = api_type.parse().unwrap_or(ApiBackend::ChatCompletions);
+    SamplerConfig {
+        base_url,
+        api_key: None,
+        model: "nanobuild".into(),
+        api_backend,
+        auth_scheme: AuthScheme::None,
+        headers,
+        query_params: Vec::new(),
+        context_window: DEFAULT_CONTEXT_WINDOW,
+        context_window_overridden: false,
+        max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
+        max_completion_tokens_overridden: false,
+        auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        include_stream_options: false,
+        accepts_images: false,
+        generation: start.context.auth_generation,
+        provider_scope: protocol::ProviderScope::new(api_backend, "local", "nanobuild"),
+    }
+}
+
+fn route_snapshot(name: &str, overlay: &ProviderEndpointOverride) -> AcpResult<RouteSnapshot> {
+    let api_backend = overlay
+        .api_type
+        .parse::<ApiBackend>()
+        .map_err(|error| ProtocolError::invalid_params(error.to_string()))?;
+    Ok(RouteSnapshot {
+        route_name: name.to_string(),
+        model_id: "nanobuild".into(),
+        endpoint: EndpointUpdate {
+            base_url: overlay.base_url.clone(),
+            api_key: None,
+            api_backend,
+            auth_scheme: AuthScheme::None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "nanobuild".into(),
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
+            context_window_overridden: false,
+            max_completion_tokens_overridden: false,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: false,
+        },
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: BTreeMap::<ThinkingLevel, String>::new(),
+    })
+}
+
+pub(crate) fn execution_owner(session_id: impl Into<String>) -> ExecutionOwner {
+    ExecutionOwner {
+        session_id: session_id.into(),
+        executor_id: None,
+        turn_id: None,
+    }
+}

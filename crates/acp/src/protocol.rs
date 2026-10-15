@@ -24,3 +24,10 @@ impl ProtocolFlavor {
         }
     }
 }
+
+/// Admit key used by the SDK response queue. One id keeps only its latest flush.
+pub fn response_flush_key(id: &str) -> String {
+    agent_client_protocol::response_admit_key(&agent_client_protocol::schema::v1::RequestId::Str(
+        id.to_string(),
+    ))
+}

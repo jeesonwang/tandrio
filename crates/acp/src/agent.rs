@@ -1,0 +1,505 @@
+//! Official router. Handlers validate, register, and spawn; they do not await a turn.
+
+use std::sync::Arc;
+
+use agent_client_protocol::schema::{v1, v2};
+use agent_client_protocol::{Agent, Client, ConnectTo, Error, Responder};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::gateway::{from_sdk, to_sdk, GatewayInner, PeerCmd};
+use crate::transport::ClientMethod;
+
+pub(crate) fn build_router(inner: Arc<GatewayInner>) -> impl ConnectTo<Client> {
+    let hook = inner.outbox.hook();
+    Agent
+        .protocol_router()
+        .with_v1(v1_agent(Arc::clone(&inner), hook.clone()))
+        .with_v2(v2_agent(inner, hook))
+}
+
+fn v1_agent(
+    inner: Arc<GatewayInner>,
+    hook: agent_client_protocol::SharedBudgetHook,
+) -> impl ConnectTo<Client> {
+    Agent
+        .builder()
+        .with_budget_hook(hook)
+        .name("nanobuild-v1")
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v1::InitializeRequest,
+                            responder: Responder<v1::InitializeResponse>,
+                            connection| {
+                    let _guard = match inner.admit_inbound(128) {
+                        Ok(guard) => guard,
+                        Err(error) => return responder.respond_with_error(error),
+                    };
+                    if let Err(error) = inner.mark_ready(crate::ProtocolFlavor::V1) {
+                        return responder.respond_with_error(error);
+                    }
+                    inner.store_capabilities(&request.client_capabilities);
+                    if let Err(error) = start_v1_peer(Arc::clone(&inner), connection.clone()) {
+                        return responder.respond_with_error(error);
+                    }
+                    responder.respond(
+                        v1::InitializeResponse::new(request.protocol_version)
+                            .agent_capabilities(v1::AgentCapabilities::new())
+                            .agent_info(v1::Implementation::new("nanobuild", "0.1.0")),
+                    )
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v1::NewSessionRequest,
+                            responder: Responder<v1::NewSessionResponse>,
+                            _connection| {
+                    open_session(&inner, request.cwd, |session_id| {
+                        responder.respond(v1::NewSessionResponse::new(session_id))
+                    })
+                    .await
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v1::PromptRequest,
+                            responder: Responder<v1::PromptResponse>,
+                            connection| {
+                    if let Err(error) = inner.ensure_ready() {
+                        return responder.respond_with_error(error);
+                    }
+                    let guard = match inner.admit_inbound(256) {
+                        Ok(guard) => guard,
+                        Err(error) => return responder.respond_with_error(error),
+                    };
+                    let session_id = request.session_id.to_string();
+                    if !inner.lifecycle.contains(&session_id) {
+                        return responder
+                            .respond_with_error(Error::invalid_params().data("unknown session"));
+                    }
+                    let text = prompt_text(&request.prompt);
+                    let peer = inner.peer.clone();
+                    let owner = inner.owner(&session_id);
+                    let cancel = inner.shutdown.child_token();
+                    connection.spawn(async move {
+                        if text == "permission" {
+                            let _ = peer
+                                .request(
+                                    ClientMethod::RequestPermission,
+                                    json!({"sessionId": session_id}),
+                                    owner,
+                                    cancel,
+                                )
+                                .await;
+                        }
+                        responder.respond(v1::PromptResponse::new(v1::StopReason::EndTurn))?;
+                        drop(guard);
+                        Ok(())
+                    })?;
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v1::SetSessionConfigOptionRequest,
+                            responder: Responder<v1::SetSessionConfigOptionResponse>,
+                            _connection| {
+                    config_session(&inner, &request.session_id.to_string(), || {
+                        responder.respond(v1::SetSessionConfigOptionResponse::new(Vec::new()))
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v1::CloseSessionRequest,
+                            responder: Responder<v1::CloseSessionResponse>,
+                            connection| {
+                    close_session(&inner, &request.session_id.to_string(), connection, || {
+                        responder.respond(v1::CloseSessionResponse::new())
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            {
+                let inner = Arc::clone(&inner);
+                async move |notification: v1::CancelNotification, _connection| {
+                    inner.note_cancel();
+                    let _ = inner
+                        .lifecycle
+                        .contains(&notification.session_id.to_string());
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+}
+
+fn v2_agent(
+    inner: Arc<GatewayInner>,
+    hook: agent_client_protocol::SharedBudgetHook,
+) -> impl ConnectTo<Client> {
+    Agent
+        .v2()
+        .with_budget_hook(hook)
+        .name("nanobuild-v2")
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v2::InitializeRequest,
+                            responder: Responder<v2::InitializeResponse>,
+                            connection| {
+                    let _guard = match inner.admit_inbound(128) {
+                        Ok(guard) => guard,
+                        Err(error) => return responder.respond_with_error(error),
+                    };
+                    if let Err(error) = inner.mark_ready(crate::ProtocolFlavor::V2) {
+                        return responder.respond_with_error(error);
+                    }
+                    inner.store_capabilities(&request.capabilities);
+                    if let Err(error) = start_v2_peer(Arc::clone(&inner), connection.clone()) {
+                        return responder.respond_with_error(error);
+                    }
+                    responder.respond(
+                        v2::InitializeResponse::new(
+                            request.protocol_version,
+                            v2::Implementation::new("nanobuild", "0.1.0"),
+                        )
+                        .capabilities(
+                            v2::AgentCapabilities::new().session(v2::SessionCapabilities::new()),
+                        ),
+                    )
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v2::NewSessionRequest,
+                            responder: Responder<v2::NewSessionResponse>,
+                            _connection| {
+                    open_session(&inner, request.cwd.0, |session_id| {
+                        responder.respond(v2::NewSessionResponse::new(session_id))
+                    })
+                    .await
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v2::PromptRequest,
+                            responder: Responder<v2::PromptResponse>,
+                            connection| {
+                    if let Err(error) = inner.ensure_ready() {
+                        return responder.respond_with_error(error);
+                    }
+                    let guard = match inner.admit_inbound(256) {
+                        Ok(guard) => guard,
+                        Err(error) => return responder.respond_with_error(error),
+                    };
+                    let session_id = request.session_id.to_string();
+                    if !inner.lifecycle.contains(&session_id) {
+                        return responder
+                            .respond_with_error(Error::invalid_params().data("unknown session"));
+                    }
+                    // Copy what the turn needs, then leave the dispatch callback.
+                    let text = prompt_text(&request.prompt);
+                    let message_id = inner.next_message_id();
+                    responder.respond(v2::PromptResponse::new(message_id))?;
+                    let peer = inner.peer.clone();
+                    let owner = inner.owner(&session_id);
+                    let cancel = inner.shutdown.child_token();
+                    connection.spawn(async move {
+                        if text == "permission" {
+                            let _ = peer
+                                .request(
+                                    ClientMethod::RequestPermission,
+                                    json!({"sessionId": session_id}),
+                                    owner,
+                                    cancel,
+                                )
+                                .await;
+                        }
+                        drop(guard);
+                        Ok(())
+                    })?;
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v2::SetSessionConfigOptionRequest,
+                            responder: Responder<v2::SetSessionConfigOptionResponse>,
+                            _connection| {
+                    config_session(&inner, &request.session_id.to_string(), || {
+                        responder.respond(v2::SetSessionConfigOptionResponse::new(Vec::new()))
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v2::CloseSessionRequest,
+                            responder: Responder<v2::CloseSessionResponse>,
+                            connection| {
+                    close_session(&inner, &request.session_id.to_string(), connection, || {
+                        responder.respond(v2::CloseSessionResponse::new())
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            {
+                let inner = Arc::clone(&inner);
+                async move |notification: v2::CancelSessionNotification, _connection| {
+                    inner.note_cancel();
+                    let _ = inner
+                        .lifecycle
+                        .contains(&notification.session_id.to_string());
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+}
+
+async fn open_session<F>(
+    inner: &GatewayInner,
+    cwd: std::path::PathBuf,
+    respond: F,
+) -> Result<(), Error>
+where
+    F: FnOnce(String) -> Result<(), Error>,
+{
+    if let Err(error) = inner.ensure_ready() {
+        return Err(error);
+    }
+    let _guard = inner.admit_inbound(128)?;
+    let bindings = inner.bindings(cwd).map_err(to_sdk)?;
+    let workspace = bindings.workspace.clone();
+    let start = inner.start_for(workspace);
+    let setup = inner
+        .lifecycle
+        .create(start, bindings)
+        .await
+        .map_err(to_sdk)?;
+    respond(setup.session.handle.session_id())
+}
+
+fn config_session<F>(inner: &GatewayInner, session_id: &str, respond: F) -> Result<(), Error>
+where
+    F: FnOnce() -> Result<(), Error>,
+{
+    if let Err(error) = inner.ensure_ready() {
+        return Err(error);
+    }
+    let _guard = inner.admit_inbound(64)?;
+    if !inner.lifecycle.contains(session_id) {
+        return Err(Error::invalid_params().data("unknown session"));
+    }
+    respond()
+}
+
+fn close_session<C, F>(
+    inner: &GatewayInner,
+    session_id: &str,
+    connection: C,
+    respond: F,
+) -> Result<(), Error>
+where
+    C: SpawnClose,
+    F: FnOnce() -> Result<(), Error>,
+{
+    if let Err(error) = inner.ensure_ready() {
+        return Err(error);
+    }
+    let _guard = inner.admit_inbound(64)?;
+    if !inner.lifecycle.contains(session_id) {
+        return Err(Error::invalid_params().data("unknown session"));
+    }
+    respond()?;
+    let lifecycle = inner.lifecycle.clone();
+    let session_id = session_id.to_string();
+    connection.spawn_close(async move {
+        let _ = lifecycle.close(&session_id).await;
+        Ok(())
+    })
+}
+
+fn start_v1_peer(
+    inner: Arc<GatewayInner>,
+    connection: agent_client_protocol::ConnectionTo<agent_client_protocol::Client>,
+) -> Result<(), Error> {
+    let Some(mut rx) = inner.take_peer_rx() else {
+        return Ok(());
+    };
+    let task_connection = connection.clone();
+    connection.spawn(async move {
+        while let Some(cmd) = rx.recv().await {
+            drive_peer(&task_connection, cmd, v1_permission).await;
+        }
+        Ok(())
+    })
+}
+
+fn start_v2_peer(
+    inner: Arc<GatewayInner>,
+    connection: agent_client_protocol::V2ConnectionTo<agent_client_protocol::Client>,
+) -> Result<(), Error> {
+    let Some(mut rx) = inner.take_peer_rx() else {
+        return Ok(());
+    };
+    let task_connection = connection.clone();
+    connection.spawn(async move {
+        while let Some(cmd) = rx.recv().await {
+            drive_peer(&task_connection, cmd, v2_permission).await;
+        }
+        Ok(())
+    })
+}
+
+async fn drive_peer<C, T, F>(connection: &C, cmd: PeerCmd, permission: F)
+where
+    T: Serialize,
+    F: FnOnce(&C, &str) -> agent_client_protocol::SentRequest<T>,
+{
+    match cmd {
+        PeerCmd::Request(request) => {
+            let result = if request.method == ClientMethod::RequestPermission {
+                let session_id = request.params["sessionId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let sent = permission(connection, &session_id);
+                tokio::select! {
+                    _ = request.cancel.cancelled() => Err(crate::ProtocolError::new(
+                        crate::ProtocolError::REQUEST_CANCELLED,
+                        "client request cancelled",
+                    )),
+                    result = sent.block_task() => result
+                        .map(|response| serde_json::to_value(&response).unwrap_or(Value::Null))
+                        .map_err(from_sdk),
+                }
+            } else {
+                Err(crate::ProtocolError::invalid_params(
+                    "client method is not available on this connection",
+                ))
+            };
+            let _ = request.reply.send(result);
+        }
+        PeerCmd::Notify { method, params } => {
+            let _ = (method, params);
+        }
+    }
+}
+
+fn v1_permission(
+    connection: &agent_client_protocol::ConnectionTo<agent_client_protocol::Client>,
+    session_id: &str,
+) -> agent_client_protocol::SentRequest<v1::RequestPermissionResponse> {
+    let mut fields = v1::ToolCallUpdateFields::default();
+    fields.title = Some("Read file".to_string());
+    let request = v1::RequestPermissionRequest::new(
+        session_id.to_string(),
+        v1::ToolCallUpdate::new("call-1", fields),
+        vec![v1::PermissionOption::new(
+            "allow-once",
+            "Allow once",
+            v1::PermissionOptionKind::AllowOnce,
+        )],
+    );
+    connection.send_request(request)
+}
+
+fn v2_permission(
+    connection: &agent_client_protocol::V2ConnectionTo<agent_client_protocol::Client>,
+    session_id: &str,
+) -> agent_client_protocol::SentRequest<v2::RequestPermissionResponse> {
+    let request = v2::RequestPermissionRequest::new(
+        session_id.to_string(),
+        "Read file",
+        vec![v2::PermissionOption::new(
+            "allow-once",
+            "Allow once",
+            v2::PermissionOptionKind::AllowOnce,
+        )],
+    )
+    .subject(v2::RequestPermissionSubject::from(
+        v2::ToolCallUpdate::new("call-1").title("Read file"),
+    ));
+    connection.send_request(request)
+}
+
+trait SpawnClose {
+    fn spawn_close<Fut>(&self, task: Fut) -> Result<(), Error>
+    where
+        Fut: std::future::Future<Output = Result<(), Error>> + Send + 'static;
+}
+
+impl SpawnClose for agent_client_protocol::ConnectionTo<agent_client_protocol::Client> {
+    fn spawn_close<Fut>(&self, task: Fut) -> Result<(), Error>
+    where
+        Fut: std::future::Future<Output = Result<(), Error>> + Send + 'static,
+    {
+        self.spawn(task)
+    }
+}
+
+impl SpawnClose for agent_client_protocol::V2ConnectionTo<agent_client_protocol::Client> {
+    fn spawn_close<Fut>(&self, task: Fut) -> Result<(), Error>
+    where
+        Fut: std::future::Future<Output = Result<(), Error>> + Send + 'static,
+    {
+        self.spawn(task)
+    }
+}
+
+fn prompt_text(prompt: &impl Serialize) -> String {
+    let Ok(value) = serde_json::to_value(prompt) else {
+        return String::new();
+    };
+    let mut texts = Vec::new();
+    collect_text(&value, &mut texts);
+    texts.join("\n")
+}
+
+fn collect_text(value: &Value, texts: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_text(item, texts);
+            }
+        }
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(text) = map.get("text").and_then(Value::as_str) {
+                    texts.push(text.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+}
