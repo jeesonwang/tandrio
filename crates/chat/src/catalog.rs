@@ -250,7 +250,8 @@ fn describe_session(
                 manifest.title.clone(),
             ));
         }
-        return Described::Diagnostic(unproved(&session_id, directory_name));
+        // Parsed but unproved (stale schema or roots). A hash-matching
+        // environment record or the caller-verified cwd may still list it.
     }
     if let Some(text) = environment_text(path) {
         if let Some(cwd) =
@@ -259,9 +260,8 @@ fn describe_session(
             if let Ok(workspace) = local_workspace(cwd) {
                 return Described::Listed(descriptor(path, session_id, workspace, None));
             }
-        } else if cwd_from_environment(&text).is_some() {
-            return Described::Diagnostic(unproved(&session_id, directory_name));
         }
+        // A `<cwd>` that does not prove this directory is not a verdict.
     }
     if let Some(verified) = verified {
         if verified

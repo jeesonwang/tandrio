@@ -246,11 +246,51 @@ fn old_history_backfill_uses_verified_cwd_or_environment_not_hash() {
         Some("wrong cwd"),
     );
 
+    // Expired manifest: parses, but the stored roots do not prove this directory.
+    let stale_id = Uuid::from_u128(12).to_string();
+    let stale_path = dir.join(format!("{stale_id}.jsonl"));
+    write_transcript(&stale_path, None, Some("stale manifest"));
+    let stale_manifest = serde_json::json!({
+        "schema_version": 0,
+        "session_id": stale_id,
+        "namespace": "local",
+        "roots": [other.display().to_string()],
+        "title": "stale manifest",
+        "updated_at": "2020-01-01T00:00:00Z",
+        "child": false,
+        "directory_hash": "0000000000000000",
+    });
+    fs::write(
+        session_manifest_path(&stale_path),
+        serde_json::to_vec(&stale_manifest).unwrap(),
+    )
+    .unwrap();
+
     let catalog = SessionCatalog::new(layout);
     let verified = catalog.snapshot(Some(&cwd)).unwrap();
     assert!(verified.session_ids.contains(&verified_id));
     assert!(verified.session_ids.contains(&env_id));
     assert!(!verified.session_ids.contains(&mystery_id));
+    assert!(
+        verified.session_ids.contains(&stale_id),
+        "stale manifest hid the session: ids={:?} diagnostics={:?}",
+        verified.session_ids,
+        verified.diagnostics
+    );
+    assert!(
+        verified.session_ids.contains(&mismatch_id),
+        "unproved environment cwd hid the session: ids={:?} diagnostics={:?}",
+        verified.session_ids,
+        verified.diagnostics
+    );
+    assert!(
+        !verified
+            .diagnostics
+            .iter()
+            .any(|line| { line.contains(&stale_id) || line.contains(&mismatch_id) }),
+        "{:?}",
+        verified.diagnostics
+    );
     let verified_page = catalog.page(&verified.snapshot_id, 0).unwrap();
     let verified_item = verified_page
         .items
@@ -260,11 +300,20 @@ fn old_history_backfill_uses_verified_cwd_or_environment_not_hash() {
     assert_eq!(verified_item.workspace.roots(), &[cwd.clone()]);
     assert_eq!(verified_item.title.as_deref(), Some("verified"));
     assert!(verified_item.updated_at.contains('T'));
+    for id in [&stale_id, &mismatch_id] {
+        let item = verified_page
+            .items
+            .iter()
+            .find(|item| item.session_id == *id)
+            .unwrap_or_else(|| panic!("proved directory hid {id}"));
+        assert_eq!(item.workspace.roots(), &[cwd.clone()]);
+    }
 
     let all = catalog.snapshot(None).unwrap();
     assert!(all.session_ids.contains(&env_id));
     assert!(!all.session_ids.contains(&mystery_id));
     assert!(!all.session_ids.contains(&mismatch_id));
+    assert!(!all.session_ids.contains(&stale_id));
     let env_item = catalog
         .page(&all.snapshot_id, 0)
         .unwrap()
@@ -288,6 +337,13 @@ fn old_history_backfill_uses_verified_cwd_or_environment_not_hash() {
         all.diagnostics
             .iter()
             .any(|line| line.contains(&mismatch_id) && line.contains("cannot be proved")),
+        "{:?}",
+        all.diagnostics
+    );
+    assert!(
+        all.diagnostics
+            .iter()
+            .any(|line| line.contains(&stale_id) && line.contains("cannot be proved")),
         "{:?}",
         all.diagnostics
     );
