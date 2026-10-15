@@ -1,5 +1,8 @@
+#[cfg(test)]
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Read};
+#[cfg(test)]
+use std::io::Read;
+use std::io::{BufRead, BufReader, Cursor};
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -72,22 +75,21 @@ impl Tool for ReadFileTool {
         if let Some(observer) = ctx.snapshot.as_ref() {
             let _ = observer.capture_read(&ctx.cwd, &args.target_file);
         }
-        let file = match ctx.open_guarded(&path) {
-            Ok(file) => file,
-            Err(err) => {
-                return failed_read(&path, err);
-            }
+        let bytes = match ctx.read_binary_snapshot(&path).await {
+            Ok(bytes) => bytes,
+            Err(err) => return failed_read(&path, std::io::Error::other(err.to_string())),
         };
-        let approved = match read_approved_file(file) {
-            Ok(approved) => approved,
+        if image_magic(&bytes) {
+            return image_read_result(ctx, &args.target_file, &bytes);
+        }
+        let lines = match BufReader::new(Cursor::new(bytes))
+            .lines()
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(lines) => lines,
             Err(err) => return failed_read(&path, err),
         };
-        match approved {
-            ApprovedFile::Image(bytes) => image_read_result(ctx, &args.target_file, &bytes),
-            ApprovedFile::Text { prefix, file } => {
-                text_read_result(ctx, &args, &path, prefix, file)
-            }
-        }
+        text_read_result(ctx, &args, &path, lines)
     }
 }
 
@@ -103,17 +105,9 @@ fn text_read_result(
     ctx: &ToolContext,
     args: &ReadFileArgs,
     path: &std::path::Path,
-    prefix: Vec<u8>,
-    file: File,
+    lines: Vec<String>,
 ) -> ToolRunResult {
-    let lines = match BufReader::new(Cursor::new(prefix).chain(file))
-        .lines()
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(lines) => lines,
-        Err(err) => return failed_read(path, err),
-    };
-
+    let _ = path;
     let total = lines.len() as i64;
     let start = match args.offset {
         None | Some(0) | Some(1) => 0usize,
@@ -205,6 +199,8 @@ fn image_success(
 
 const IMAGE_MAGIC_LEN: usize = 12;
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) enum ApprovedFile {
     Image(Vec<u8>),
     Text { prefix: Vec<u8>, file: File },
@@ -212,6 +208,7 @@ pub(crate) enum ApprovedFile {
 
 /// Sniff `file` and keep reading that same handle. The prefix already consumed
 /// stays in the result, so a FIFO does not need `seek`.
+#[cfg(test)]
 pub(crate) fn read_approved_file(mut file: File) -> std::io::Result<ApprovedFile> {
     let mut magic = [0u8; IMAGE_MAGIC_LEN];
     let read_len = read_prefix(&mut file, &mut magic)?;
@@ -225,6 +222,7 @@ pub(crate) fn read_approved_file(mut file: File) -> std::io::Result<ApprovedFile
     Ok(ApprovedFile::Text { prefix, file })
 }
 
+#[cfg(test)]
 fn read_prefix(file: &mut File, magic: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0usize;
     while filled < magic.len() {
@@ -238,6 +236,7 @@ fn read_prefix(file: &mut File, magic: &mut [u8]) -> std::io::Result<usize> {
     Ok(filled)
 }
 
+#[cfg(test)]
 fn read_limited(file: &mut File, max_len: usize) -> std::io::Result<Vec<u8>> {
     let mut limited = file.take(max_len as u64);
     let mut bytes = Vec::new();
@@ -337,6 +336,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let read = ReadFileTool
             .run(
@@ -411,6 +412,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let preview_read = ReadFileTool
             .run(
@@ -514,6 +517,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let allowed = ReadFileTool
             .run(
@@ -551,6 +556,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let blocked = ReadFileTool
             .run(
@@ -623,6 +630,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let result = GrepTool
             .run(
@@ -687,6 +696,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let result = ReadFileTool
             .run(
@@ -738,6 +749,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let swap_target = target.clone();
         let env_path = cwd.path().join(".env");
@@ -794,6 +807,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let result = ReadFileTool
             .run(

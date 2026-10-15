@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::catalog::SkillCatalog;
 use crate::config::SkillsConfig;
 use crate::parse::{hash_bytes, normalize_skill_name, parse_skill_with_diagnostics};
+use crate::source::{DiscoverySource, SkillSourceError};
 use crate::types::{
     SkillDiagnostic, SkillDiagnosticKind, SkillError, SkillInfo, MAX_SKILLS, MAX_SKILL_DEPTH,
     MAX_SKILL_ENTRIES_PER_ROOT, MAX_SKILL_FILE_BYTES,
@@ -50,6 +51,241 @@ pub fn discover(roots: &DiscoveryRoots, config: &SkillsConfig) -> Result<SkillCa
         }
     }
     resolve_catalog(candidates, diagnostics, &ignore, &config.disabled)
+}
+
+/// Walk already-authorized roots through `source`. Paths that escape a root are not read.
+pub async fn discover_with(
+    source: &dyn DiscoverySource,
+    roots: &DiscoveryRoots,
+    config: &SkillsConfig,
+) -> Result<SkillCatalog, SkillError> {
+    if !config.enabled {
+        return Ok(SkillCatalog::default());
+    }
+    let scan_roots = collect_scan_roots(roots, config)?;
+    let ignore = resolve_ignore(config, roots)?;
+    let mut candidates = Vec::new();
+    let mut diagnostics = Vec::new();
+    for root in &scan_roots {
+        if let Err(error) =
+            collect_from_source(source, root, &mut candidates, &mut diagnostics).await
+        {
+            diagnostics.push(skill_error_diagnostic(&root.path, error));
+        }
+    }
+    resolve_catalog(candidates, diagnostics, &ignore, &config.disabled)
+}
+
+async fn collect_from_source(
+    source: &dyn DiscoverySource,
+    root: &ScanRoot,
+    candidates: &mut Vec<Candidate>,
+    diagnostics: &mut Vec<SkillDiagnostic>,
+) -> Result<(), SkillError> {
+    let listed = match source.list(root.path.clone()).await {
+        Ok(entries) => entries,
+        Err(error) if source_missing(&error) => return Ok(()),
+        Err(error) => {
+            return Err(SkillError::Io(format!(
+                "{}: {}",
+                root.source, error.message
+            )))
+        }
+    };
+    let mut stack: Vec<(PathBuf, usize)> = Vec::new();
+    let mut files = Vec::new();
+    let mut entries = 0usize;
+    for entry in listed {
+        entries += 1;
+        if entries > MAX_SKILL_ENTRIES_PER_ROOT {
+            return Err(SkillError::Limit(format!(
+                "{}: exceeds {MAX_SKILL_ENTRIES_PER_ROOT} directory entries",
+                root.source
+            )));
+        }
+        if !lexical_under(&root.path, &entry.path) {
+            diagnostics.push(SkillDiagnostic {
+                path: entry.path,
+                kind: SkillDiagnosticKind::OutsideRoot,
+                message: format!("path is outside skill root {}", root.path.display()),
+            });
+            continue;
+        }
+        classify_entry(&entry, 0, &mut stack, &mut files);
+    }
+    while let Some((dir, depth)) = stack.pop() {
+        let children = match source.list(dir.clone()).await {
+            Ok(entries) => entries,
+            Err(error) if source_missing(&error) => continue,
+            Err(error) => {
+                return Err(SkillError::Io(format!(
+                    "{}: {}",
+                    root.source, error.message
+                )))
+            }
+        };
+        for entry in children {
+            entries += 1;
+            if entries > MAX_SKILL_ENTRIES_PER_ROOT {
+                return Err(SkillError::Limit(format!(
+                    "{}: exceeds {MAX_SKILL_ENTRIES_PER_ROOT} directory entries",
+                    root.source
+                )));
+            }
+            if !lexical_under(&root.path, &entry.path) {
+                diagnostics.push(SkillDiagnostic {
+                    path: entry.path,
+                    kind: SkillDiagnosticKind::OutsideRoot,
+                    message: format!("path is outside skill root {}", root.path.display()),
+                });
+                continue;
+            }
+            if entry.is_dir && depth >= MAX_SKILL_DEPTH {
+                return Err(SkillError::Limit(format!(
+                    "{}: exceeds depth {MAX_SKILL_DEPTH}",
+                    root.source
+                )));
+            }
+            classify_entry(&entry, depth + 1, &mut stack, &mut files);
+        }
+    }
+    for file in files {
+        let bytes = match source.read(file.clone()).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                diagnostics.push(SkillDiagnostic {
+                    path: file,
+                    kind: SkillDiagnosticKind::Io,
+                    message: error.message,
+                });
+                continue;
+            }
+        };
+        ingest_bytes(&file, &root.path, root, &bytes, candidates, diagnostics)?;
+    }
+    Ok(())
+}
+
+fn classify_entry(
+    entry: &crate::source::SkillSourceEntry,
+    depth: usize,
+    stack: &mut Vec<(PathBuf, usize)>,
+    files: &mut Vec<PathBuf>,
+) {
+    let is_skill = entry.path.file_name().and_then(|name| name.to_str()) == Some(SKILL_FILE);
+    if entry.is_dir {
+        stack.push((entry.path.clone(), depth));
+    } else if is_skill {
+        files.push(entry.path.clone());
+    }
+}
+
+fn source_missing(error: &SkillSourceError) -> bool {
+    let message = error.message.to_ascii_lowercase();
+    message.contains("not found") || message.contains("no such file")
+}
+
+fn lexical_under(root: &Path, path: &Path) -> bool {
+    let root = normalize_lexical(root);
+    let path = normalize_lexical(path);
+    path.starts_with(&root)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut stack: Vec<std::path::Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(stack.last(), Some(std::path::Component::Normal(_))) {
+                    stack.pop();
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    stack
+        .iter()
+        .map(|component| component.as_os_str())
+        .collect()
+}
+
+fn ingest_bytes(
+    path: &Path,
+    trust_root: &Path,
+    root: &ScanRoot,
+    bytes: &[u8],
+    candidates: &mut Vec<Candidate>,
+    diagnostics: &mut Vec<SkillDiagnostic>,
+) -> Result<(), SkillError> {
+    if !lexical_under(trust_root, path) {
+        diagnostics.push(SkillDiagnostic {
+            path: path.to_path_buf(),
+            kind: SkillDiagnosticKind::OutsideRoot,
+            message: format!(
+                "{} is outside skill root {}",
+                path.display(),
+                trust_root.display()
+            ),
+        });
+        return Ok(());
+    }
+    if bytes.len() > MAX_SKILL_FILE_BYTES {
+        diagnostics.push(SkillDiagnostic {
+            path: path.to_path_buf(),
+            kind: SkillDiagnosticKind::Limit,
+            message: format!("file exceeds {MAX_SKILL_FILE_BYTES} bytes"),
+        });
+        return Ok(());
+    }
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            diagnostics.push(SkillDiagnostic {
+                path: path.to_path_buf(),
+                kind: SkillDiagnosticKind::NotUtf8,
+                message: "SKILL.md is not valid UTF-8".into(),
+            });
+            return Ok(());
+        }
+    };
+    match parse_skill_with_diagnostics(path, text, hash_bytes(bytes)) {
+        Ok((mut info, mut parsed_diagnostics)) => {
+            info.source = root.source.clone();
+            info.path = path.to_path_buf();
+            info.base_directory = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| path.to_path_buf());
+            let relative = path
+                .strip_prefix(trust_root)
+                .map(path_to_unix)
+                .unwrap_or_else(|_| path_to_unix(path));
+            diagnostics.append(&mut parsed_diagnostics);
+            candidates.push(Candidate {
+                info,
+                canonical: path.to_path_buf(),
+                relative,
+                priority: root.priority,
+            });
+        }
+        Err(SkillError::InvalidMetadata(message)) => {
+            diagnostics.push(SkillDiagnostic {
+                path: path.to_path_buf(),
+                kind: SkillDiagnosticKind::InvalidMetadata,
+                message,
+            });
+        }
+        Err(SkillError::InvalidName(message)) => {
+            diagnostics.push(SkillDiagnostic {
+                path: path.to_path_buf(),
+                kind: SkillDiagnosticKind::InvalidName,
+                message,
+            });
+        }
+        Err(other) => return Err(other),
+    }
+    Ok(())
 }
 
 fn collect_scan_roots(

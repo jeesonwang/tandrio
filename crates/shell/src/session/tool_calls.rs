@@ -1056,6 +1056,12 @@ fn guarded_context(
     if let Some(ledger) = &ctx.changes {
         context = context.with_changes(Arc::clone(ledger) as Arc<dyn tools::FileChangeObserver>);
     }
+    if let Some(files) = ctx.bridge.files() {
+        context = context.with_files(files);
+    }
+    if let Some(discovery) = ctx.extensions.discovery_source() {
+        context = context.with_discovery(discovery);
+    }
     match ctx.chat.image_store() {
         Some(store) => context.with_image_store(store),
         None => context,

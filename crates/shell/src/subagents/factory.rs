@@ -100,6 +100,8 @@ pub struct ChildSessionFactory {
     sessions_dir: PathBuf,
     hooks: Arc<FactoryHooks>,
     changes: Option<Arc<crate::ChangesLedger>>,
+    inherited: Option<crate::SessionInheritance>,
+    delivery: crate::EventDeliveryPolicy,
 }
 
 impl ChildSessionFactory {
@@ -114,7 +116,19 @@ impl ChildSessionFactory {
             sessions_dir,
             hooks: Arc::new(FactoryHooks::new()),
             changes: None,
+            inherited: None,
+            delivery: crate::EventDeliveryPolicy::Native,
         }
+    }
+
+    pub fn with_inherited(mut self, inherited: crate::SessionInheritance) -> Self {
+        self.inherited = Some(inherited);
+        self
+    }
+
+    pub fn with_delivery(mut self, delivery: crate::EventDeliveryPolicy) -> Self {
+        self.delivery = delivery;
+        self
     }
 
     pub fn with_changes(mut self, ledger: Arc<crate::ChangesLedger>) -> Self {
@@ -310,8 +324,14 @@ impl ChildSessionFactory {
         };
         // Cancel drops this future at the load await. The sampler is created on the
         // synchronous path below, so that drop cannot leave its actor running.
-        let loaded =
-            load_child_chat(&config, session_path, self.file_op_lock.clone(), reload).await?;
+        let loaded = load_child_chat(
+            &config,
+            session_path,
+            self.file_op_lock.clone(),
+            reload,
+            self.inherited.clone(),
+        )
+        .await?;
         let sampler = match self
             .hooks
             .sampler_factory
@@ -336,7 +356,21 @@ impl ChildSessionFactory {
             permission,
             provider_scope,
             self.changes.clone(),
+            self.delivery.clone(),
+            self.inherited.clone(),
         );
+        if self.inherited.as_ref().is_some_and(|inherited| {
+            crate::discovery_backend::uses_explicit_discovery(
+                inherited.backends.discovery_files.as_ref(),
+            )
+        }) {
+            if let Ok(catalog) = handle.extensions().reload_skills() {
+                handle.extensions().replace_skills(Arc::clone(&catalog));
+                if let Some(bridge) = handle.tool_bridge() {
+                    handle.extensions().publish_skills(&bridge);
+                }
+            }
+        }
         if let Some(hook) = self
             .hooks
             .on_created

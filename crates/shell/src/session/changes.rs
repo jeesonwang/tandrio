@@ -259,6 +259,16 @@ impl ChangesLedger {
         self.lock().view(&self.parent_session_id)
     }
 
+    /// Baseline and latest text captured from the file backend, when both are text.
+    pub fn file_text(&self, path: &str) -> Option<(String, String)> {
+        let inner = self.lock();
+        let file = inner.files.get(path)?;
+        match (&file.baseline, &file.latest) {
+            (Body::Text(before), Body::Text(after)) => Some((before.clone(), after.clone())),
+            _ => None,
+        }
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, ChangesError> {
         let encoded = self.lock().encode(&self.parent_session_id, &self.cwd_canon);
         serde_json::to_vec(&encoded).map_err(|_| ChangesError::Invalid)
@@ -834,7 +844,7 @@ impl FileChangeObserver for ChangesLedger {
                 }
             }
         }
-        let before = read_snap(ctx, path);
+        let before = read_snap(ctx, path).await;
         let prepared = {
             let mut inner = self.lock();
             if let Some(origin) = &origin {
@@ -875,7 +885,7 @@ impl FileChangeObserver for ChangesLedger {
         let Some(pending) = pending else {
             return;
         };
-        let after = read_snap(ctx, &pending.absolute);
+        let after = read_snap(ctx, &pending.absolute).await;
         let save = PersistOp::Confirm {
             path: pending.path.clone(),
             executor: pending.origin.as_ref().map(|key| key.executor.clone()),
@@ -1687,7 +1697,7 @@ fn is_text(bytes: &[u8]) -> bool {
     !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
 }
 
-fn read_snap(ctx: &ToolContext, path: &Path) -> RawSnap {
+async fn read_snap(ctx: &ToolContext, path: &Path) -> RawSnap {
     if ctx
         .read_guard
         .as_ref()
@@ -1695,6 +1705,31 @@ fn read_snap(ctx: &ToolContext, path: &Path) -> RawSnap {
     {
         return RawSnap::Unreadable;
     }
+    if ctx.files.is_some() {
+        return read_snap_backend(ctx, path).await;
+    }
+    read_snap_local(ctx, path)
+}
+
+async fn read_snap_backend(ctx: &ToolContext, path: &Path) -> RawSnap {
+    match ctx.read_text_snapshot(path).await {
+        Ok(tools::TextSnapshot::Missing) => RawSnap::Absent,
+        Ok(tools::TextSnapshot::Present { text, .. }) => snap_from_bytes(text.into_bytes()),
+        Err(_) => RawSnap::Unreadable,
+    }
+}
+
+fn snap_from_bytes(bytes: Vec<u8>) -> RawSnap {
+    if bytes.len() > VERSION_BUDGET || !is_text(&bytes) {
+        return RawSnap::Digest {
+            len: bytes.len() as u64,
+            sha256: sha256_bytes(&bytes),
+        };
+    }
+    RawSnap::Bytes(bytes)
+}
+
+fn read_snap_local(ctx: &ToolContext, path: &Path) -> RawSnap {
     match std::fs::symlink_metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => RawSnap::Absent,
         Err(_) => RawSnap::Unreadable,

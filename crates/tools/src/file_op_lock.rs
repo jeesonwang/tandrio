@@ -5,9 +5,15 @@
 //! is aborted between oneshot send and guard construction.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use protocol::ExecutionOwner;
+
+use crate::backends::{BackendAuthorityId, WriteReceipt};
 
 #[derive(Clone)]
 pub struct FileOpLock {
@@ -19,6 +25,8 @@ struct LockInner {
     locked_files: HashMap<String, u64>,
     exclusive_owner: Option<u64>,
     wait_queue: VecDeque<QueuedWaiter>,
+    /// Task that holds each grant. Same-task reentry must not deadlock.
+    holders: HashMap<u64, String>,
 }
 
 struct QueuedWaiter {
@@ -53,6 +61,7 @@ impl FileOpLock {
                 locked_files: HashMap::new(),
                 exclusive_owner: None,
                 wait_queue: VecDeque::new(),
+                holders: HashMap::new(),
             })),
             next_id: Arc::new(AtomicU64::new(1)),
         }
@@ -79,12 +88,53 @@ impl FileOpLock {
         if inner.exclusive_owner == Some(id) {
             inner.exclusive_owner = None;
         }
+        inner.holders.remove(&id);
         inner.process_queue();
+    }
+
+    fn current_task() -> Option<String> {
+        tokio::task::try_id().map(|id| id.to_string())
+    }
+
+    fn held_by_current_task(&self, path: Option<&str>) -> bool {
+        let Some(task) = Self::current_task() else {
+            return false;
+        };
+        let inner = self.lock_inner();
+        let held = |id: u64| inner.holders.get(&id).is_some_and(|holder| holder == &task);
+        if inner.exclusive_owner.is_some_and(held) {
+            return true;
+        }
+        match path {
+            Some(path) => inner.locked_files.get(path).copied().is_some_and(held),
+            None => false,
+        }
+    }
+
+    fn remember_holder(&self, id: u64) {
+        let Some(task) = Self::current_task() else {
+            return;
+        };
+        self.lock_inner().holders.insert(id, task);
+    }
+
+    fn guard(&self, id: u64, release: bool) -> FileOpLockGuard {
+        if release {
+            self.remember_holder(id);
+        }
+        FileOpLockGuard {
+            manager: self.clone(),
+            id,
+            release,
+        }
     }
 
     /// Acquire a per-path lock. Blocks if an exclusive lock is active, the same
     /// path is already locked, or an exclusive waiter is ahead in the queue.
     pub async fn wait_for_path(&self, path: &str) -> FileOpLockGuard {
+        if self.held_by_current_task(Some(path)) {
+            return self.guard(0, false);
+        }
         let id = self.alloc_id();
         let rx = {
             let mut inner = self.lock_inner();
@@ -113,15 +163,15 @@ impl FileOpLock {
             let _ = rx.await;
             ticket.disarmed = true;
         }
-        FileOpLockGuard {
-            manager: self.clone(),
-            id,
-        }
+        self.guard(id, true)
     }
 
     /// Acquire an exclusive lock. Blocks until all per-path locks are released
     /// and no other exclusive lock is active.
     pub async fn wait_for_exclusive(&self) -> FileOpLockGuard {
+        if self.held_by_current_task(None) && self.lock_inner().exclusive_owner.is_some() {
+            return self.guard(0, false);
+        }
         let id = self.alloc_id();
         let rx = {
             let mut inner = self.lock_inner();
@@ -148,10 +198,7 @@ impl FileOpLock {
             let _ = rx.await;
             ticket.disarmed = true;
         }
-        FileOpLockGuard {
-            manager: self.clone(),
-            id,
-        }
+        self.guard(id, true)
     }
 }
 
@@ -164,11 +211,14 @@ impl Default for FileOpLock {
 pub struct FileOpLockGuard {
     manager: FileOpLock,
     id: u64,
+    release: bool,
 }
 
 impl Drop for FileOpLockGuard {
     fn drop(&mut self) {
-        self.manager.release_id(self.id);
+        if self.release {
+            self.manager.release_id(self.id);
+        }
     }
 }
 
@@ -211,6 +261,125 @@ impl LockInner {
             }
         }
     }
+}
+
+struct QuarantineEntry {
+    operation_id: String,
+    #[allow(dead_code)]
+    owner: ExecutionOwner,
+}
+
+/// One path lock per file authority in this process, plus unconfirmed-write quarantine.
+pub struct WorkspaceMutationCoordinator {
+    locks: Mutex<HashMap<String, FileOpLock>>,
+    quarantine: Mutex<HashMap<(String, String), QuarantineEntry>>,
+}
+
+impl WorkspaceMutationCoordinator {
+    fn new() -> Self {
+        Self {
+            locks: Mutex::new(HashMap::new()),
+            quarantine: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn lock_for(&self, authority: &BackendAuthorityId) -> FileOpLock {
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks
+            .entry(authority.clone())
+            .or_insert_with(FileOpLock::new)
+            .clone()
+    }
+
+    pub fn note_unconfirmed(
+        &self,
+        authority: &BackendAuthorityId,
+        path: &Path,
+        operation_id: &str,
+        owner: &ExecutionOwner,
+    ) {
+        self.quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                quarantine_key(authority, path),
+                QuarantineEntry {
+                    operation_id: operation_id.to_string(),
+                    owner: owner.clone(),
+                },
+            );
+    }
+
+    /// An explicit receipt is proof the write finished. A different operation does not clear it.
+    pub fn clear_receipt(
+        &self,
+        authority: &BackendAuthorityId,
+        path: &Path,
+        receipt: &WriteReceipt,
+    ) -> bool {
+        let key = quarantine_key(authority, path);
+        let mut quarantine = self
+            .quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = quarantine.get(&key) else {
+            return false;
+        };
+        if entry.operation_id != receipt.operation_id {
+            return false;
+        }
+        quarantine.remove(&key);
+        true
+    }
+
+    /// Cancelled while the caller's token is cancelled. A timeout is not this proof.
+    pub fn clear_proved_stop(
+        &self,
+        authority: &BackendAuthorityId,
+        path: &Path,
+        operation_id: &str,
+        cancel: &CancellationToken,
+    ) -> bool {
+        if !cancel.is_cancelled() {
+            return false;
+        }
+        let key = quarantine_key(authority, path);
+        let mut quarantine = self
+            .quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = quarantine.get(&key) else {
+            return false;
+        };
+        if entry.operation_id != operation_id {
+            return false;
+        }
+        quarantine.remove(&key);
+        true
+    }
+
+    pub fn note_reread(&self, _authority: &BackendAuthorityId, _path: &Path) {}
+
+    pub fn note_timeout(&self, _authority: &BackendAuthorityId, _path: &Path) {}
+
+    pub fn is_quarantined(&self, authority: &BackendAuthorityId, path: &Path) -> bool {
+        self.quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&quarantine_key(authority, path))
+    }
+}
+
+fn quarantine_key(authority: &str, path: &Path) -> (String, String) {
+    (authority.to_string(), path.to_string_lossy().into_owned())
+}
+
+pub fn workspace_mutations() -> &'static WorkspaceMutationCoordinator {
+    static COORDINATOR: OnceLock<WorkspaceMutationCoordinator> = OnceLock::new();
+    COORDINATOR.get_or_init(WorkspaceMutationCoordinator::new)
 }
 
 #[cfg(test)]

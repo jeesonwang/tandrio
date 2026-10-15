@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::anchored::write_nofollow;
+use crate::backends::{BackendErrorKind, TextSnapshot, WritePrecondition};
 use crate::paths::resolve_path;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 use crate::{clamp_display_text, EditDisplay, EditKind, ToolDisplayData, MAX_DISPLAY_BYTES};
@@ -41,20 +41,32 @@ impl Tool for WriteFileTool {
                 return permission_denied(&reason);
             }
         }
-        let existed = std::fs::symlink_metadata(&path).is_ok();
+        let read_blocked = ctx
+            .read_guard
+            .as_ref()
+            .is_some_and(|guard| guard.blocks_read(&path, &ctx.read_phase));
+        let (existed, precondition) = if read_blocked {
+            (false, WritePrecondition::None)
+        } else {
+            match ctx.read_text_snapshot(&path).await {
+                Ok(TextSnapshot::Present { revision, .. }) => {
+                    (true, WritePrecondition::CheckRevision(revision))
+                }
+                Ok(TextSnapshot::Missing) => (false, WritePrecondition::None),
+                Err(err) if err.kind() == BackendErrorKind::Cancelled => {
+                    return ToolRunResult::new(false, "cancelled", "write_file failed");
+                }
+                Err(_) => (false, WritePrecondition::None),
+            }
+        };
         let token = ctx.observe_change_before(&path).await;
-        let mut write_result =
-            if let Some(root) = ctx.write_guard.as_ref().and_then(|g| g.write_root(&path)) {
-                write_nofollow(&root, &path, args.content.as_bytes())
-            } else if ctx
-                .write_guard
-                .as_ref()
-                .is_some_and(|g| !g.enforces_boundary())
-            {
-                std::fs::write(&path, args.content.as_bytes())
-            } else {
-                write_nofollow(&ctx.cwd, &path, args.content.as_bytes())
-            };
+        let mut write_result = match ctx.commit_text(&path, &args.content, precondition).await {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == BackendErrorKind::Cancelled => {
+                return ToolRunResult::new(false, "cancelled", "write_file failed");
+            }
+            Err(err) => Err(std::io::Error::other(err.to_string())),
+        };
         if let Some(fault) = crate::changes::take_write_fault(&path) {
             write_result = fault(write_result);
         }
@@ -131,6 +143,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let result = WriteFileTool
             .run(

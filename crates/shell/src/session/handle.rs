@@ -106,6 +106,10 @@ pub struct SessionHandle {
     hub: SessionHub,
     shutdown_gate: ShutdownGate,
     changes: Option<Arc<super::ChangesLedger>>,
+    turn_gate: Arc<()>,
+    budget: Option<Arc<protocol::ContentBudget>>,
+    discovery_files: Option<Arc<dyn tools::FileBackend>>,
+    workspace: Option<protocol::WorkspaceIdentity>,
     /// Keeps a no-ledger subscription pending. A dropped sender would make
     /// `recv` ready forever and spin the session loop.
     changes_keepalive: Mutex<Vec<mpsc::UnboundedSender<tools::SessionChangesSnapshot>>>,
@@ -154,7 +158,26 @@ impl SessionHandle {
             shutdown_gate: ShutdownGate::new(),
             changes: None,
             changes_keepalive: Mutex::new(Vec::new()),
+            turn_gate: Arc::new(()),
+            budget: None,
+            discovery_files: None,
+            workspace: None,
         }
+    }
+
+    pub(crate) fn with_workspace(mut self, workspace: protocol::WorkspaceIdentity) -> Self {
+        self.workspace = Some(workspace);
+        self
+    }
+
+    pub(crate) fn with_budget(mut self, budget: Arc<protocol::ContentBudget>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    pub(crate) fn with_discovery_files(mut self, files: Arc<dyn tools::FileBackend>) -> Self {
+        self.discovery_files = Some(files);
+        self
     }
 
     pub(crate) fn with_changes(mut self, changes: Option<Arc<super::ChangesLedger>>) -> Self {
@@ -175,8 +198,70 @@ impl SessionHandle {
         }
     }
 
-    pub(crate) fn changes_ledger(&self) -> Option<Arc<super::ChangesLedger>> {
+    pub fn changes_ledger(&self) -> Option<Arc<super::ChangesLedger>> {
         self.changes.clone()
+    }
+
+    pub fn tool_bridge(&self) -> Option<Arc<tools::ToolBridge>> {
+        self.bridge.clone()
+    }
+
+    pub fn shell_state_owner(&self) -> Option<usize> {
+        self.bridge
+            .as_ref()
+            .map(|bridge| bridge.shell_state_owner())
+    }
+
+    pub fn turn_gate_id(&self) -> usize {
+        Arc::as_ptr(&self.turn_gate) as *const () as usize
+    }
+
+    pub fn files_addr(&self) -> Option<usize> {
+        self.bridge.as_ref().and_then(|bridge| bridge.files_addr())
+    }
+
+    pub fn commands_addr(&self) -> Option<usize> {
+        self.bridge.as_ref().map(|bridge| bridge.commands_addr())
+    }
+
+    pub fn registry_addr(&self) -> Option<usize> {
+        self.bridge
+            .as_ref()
+            .map(|bridge| Arc::as_ptr(bridge) as *const () as usize)
+    }
+
+    pub fn budget_addr(&self) -> Option<usize> {
+        self.budget
+            .as_ref()
+            .map(|budget| Arc::as_ptr(budget) as *const () as usize)
+    }
+
+    pub fn inheritance(&self) -> Option<crate::SessionInheritance> {
+        let bridge = self.bridge.as_ref()?;
+        let files = bridge.files()?;
+        let discovery_files = self
+            .discovery_files
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&files));
+        let backends = crate::ToolBackends {
+            files,
+            commands: bridge.commands(),
+            discovery_files,
+        };
+        let workspace = self.workspace.clone().or_else(|| {
+            protocol::WorkspaceIdentity::new(
+                "inherited".into(),
+                self.cwd.clone(),
+                self.policy.writable_roots.clone(),
+            )
+            .ok()
+        })?;
+        Some(crate::SessionInheritance {
+            workspace,
+            backends,
+            budget: self.budget.clone(),
+            discovery: self.extensions.discovery_source(),
+        })
     }
 
     pub fn subscribe_changes(&self) -> mpsc::UnboundedReceiver<tools::SessionChangesSnapshot> {

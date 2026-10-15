@@ -8,8 +8,13 @@ use tokio_util::sync::CancellationToken;
 
 use protocol::{ExecutionOwner, FittedImage, ImageRef, InvocationOutcome};
 
-use crate::backends::SandboxRequirement;
+use crate::backends::{
+    BackendError, BackendErrorKind, BackendOperationContext, FileBackend, FileIntent, PathIdentity,
+    SandboxRequirement, TextRevision, TextSnapshot, WriteGuarantee, WritePrecondition,
+    WriteReceipt,
+};
 use crate::changes::{FileChangeObserver, FileChangeToken};
+use crate::file_op_lock::{workspace_mutations, FileOpLock};
 use crate::presentation::ToolDisplayData;
 use crate::rules::{ReadGuardPhase, ReadPathGuard, WritePathGuard};
 
@@ -90,6 +95,10 @@ pub struct ToolContext {
     pub sandbox: SandboxRequirement,
     /// Set when an ACP client confirmed the call. Backends must not treat this as a sandbox.
     pub acp_confirmed: bool,
+    /// Workspace file authority. `None` uses the guarded local backend, not a second read in the tool.
+    pub files: Option<Arc<dyn FileBackend>>,
+    /// Already-authorized AGENTS and skill reads. Not the workspace editor.
+    pub discovery: Option<Arc<dyn skills::DiscoverySource>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -103,6 +112,8 @@ impl std::fmt::Debug for ToolContext {
             .field("has_changes", &self.changes.is_some())
             .field("sandbox", &format_args!("{:?}", self.sandbox))
             .field("acp_confirmed", &self.acp_confirmed)
+            .field("has_files", &self.files.is_some())
+            .field("has_discovery", &self.discovery.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -127,7 +138,40 @@ impl ToolContext {
             },
             sandbox: SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         }
+    }
+
+    pub fn with_files(mut self, files: Arc<dyn FileBackend>) -> Self {
+        self.files = Some(files);
+        self
+    }
+
+    pub fn with_discovery(mut self, discovery: Arc<dyn skills::DiscoverySource>) -> Self {
+        self.discovery = Some(discovery);
+        self
+    }
+
+    pub fn backend_operation(&self) -> BackendOperationContext {
+        BackendOperationContext {
+            owner: self.execution_owner.clone(),
+            cancel: self.cancel.clone(),
+            phase: self.read_phase.clone(),
+        }
+    }
+
+    pub fn file_backend(&self) -> Arc<dyn FileBackend> {
+        if let Some(files) = &self.files {
+            return Arc::clone(files);
+        }
+        Arc::new(LocalToolFiles {
+            cwd: self.cwd.clone(),
+            read_guard: self.read_guard.clone(),
+            write_guard: self.write_guard.clone(),
+            phase: self.read_phase.clone(),
+            lock: FileOpLock::new(),
+        })
     }
 
     pub fn with_execution(mut self, owner: ExecutionOwner) -> Self {
@@ -250,6 +294,339 @@ impl ToolContext {
             return Some(self.cwd.clone());
         }
         None
+    }
+
+    pub async fn read_text_snapshot(&self, path: &Path) -> Result<TextSnapshot, BackendError> {
+        let backend = self.file_backend();
+        let op = self.backend_operation();
+        let identity =
+            select_backend(&self.cancel, backend.resolve(path, FileIntent::Read, &op)).await?;
+        select_backend(&self.cancel, backend.read_text(&identity, &op)).await
+    }
+
+    pub async fn read_binary_snapshot(&self, path: &Path) -> Result<Vec<u8>, BackendError> {
+        let backend = self.file_backend();
+        let op = self.backend_operation();
+        let identity =
+            select_backend(&self.cancel, backend.resolve(path, FileIntent::Read, &op)).await?;
+        select_backend(&self.cancel, backend.read_binary(&identity, &op)).await
+    }
+
+    pub async fn list_backend_dir(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<crate::DirectoryEntry>, BackendError> {
+        let backend = self.file_backend();
+        let op = self.backend_operation();
+        let identity =
+            select_backend(&self.cancel, backend.resolve(path, FileIntent::Read, &op)).await?;
+        select_backend(&self.cancel, backend.list_dir(&identity, &op)).await
+    }
+
+    /// Write through the file authority. Unconfirmed commits stay quarantined until a receipt or a proved stop.
+    pub async fn commit_text(
+        &self,
+        path: &Path,
+        text: &str,
+        precondition: WritePrecondition,
+    ) -> Result<WriteReceipt, BackendError> {
+        let backend = self.file_backend();
+        let authority = backend.authority();
+        if workspace_mutations().is_quarantined(&authority, path) {
+            return Err(BackendError::conflict(
+                "path is quarantined after an unconfirmed write",
+            ));
+        }
+        let op = self.backend_operation();
+        let identity =
+            select_backend(&self.cancel, backend.resolve(path, FileIntent::Write, &op)).await?;
+        let quarantine_path = identity.logical_path.clone();
+        let result = select_backend(
+            &self.cancel,
+            backend.write_text(&identity, text, precondition, &op),
+        )
+        .await;
+        match result {
+            Ok(receipt) => {
+                workspace_mutations().clear_receipt(&authority, &quarantine_path, &receipt);
+                Ok(receipt)
+            }
+            Err(error) if error.kind() == BackendErrorKind::CommitUnknown => {
+                let operation_id = error.operation_id.clone().unwrap_or_default();
+                workspace_mutations().note_unconfirmed(
+                    &authority,
+                    &quarantine_path,
+                    &operation_id,
+                    &self.execution_owner,
+                );
+                Err(error)
+            }
+            Err(error) if error.kind() == BackendErrorKind::Cancelled => {
+                let operation_id = error.operation_id.clone().unwrap_or_default();
+                workspace_mutations().clear_proved_stop(
+                    &authority,
+                    &quarantine_path,
+                    &operation_id,
+                    &self.cancel,
+                );
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+async fn select_backend<T>(
+    cancel: &tokio_util::sync::CancellationToken,
+    fut: impl std::future::Future<Output = Result<T, BackendError>>,
+) -> Result<T, BackendError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(BackendError::cancelled()),
+        result = fut => result,
+    }
+}
+
+struct LocalToolFiles {
+    cwd: PathBuf,
+    read_guard: Option<ReadPathGuard>,
+    write_guard: Option<WritePathGuard>,
+    phase: ReadGuardPhase,
+    lock: FileOpLock,
+}
+
+impl LocalToolFiles {
+    fn open_read(&self, path: &Path) -> std::io::Result<File> {
+        let anchored = self
+            .write_guard
+            .as_ref()
+            .and_then(|guard| guard.lexical_write_root(path))
+            .or_else(|| {
+                if self.read_guard.is_some() && crate::anchored::is_lexical_under(&self.cwd, path) {
+                    Some(self.cwd.clone())
+                } else {
+                    None
+                }
+            });
+        let result = if let Some(root) = anchored {
+            crate::anchored::open_nofollow(&root, path)
+        } else if self.read_guard.is_some() || self.write_guard.is_some() {
+            crate::anchored::open_leaf_nofollow(path)
+        } else {
+            #[cfg(test)]
+            crate::anchored::fault::take_before_open(path);
+            return File::open(path);
+        };
+        match result {
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => File::open(path),
+            other => other,
+        }
+    }
+
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, BackendError> {
+        if self
+            .read_guard
+            .as_ref()
+            .is_some_and(|guard| guard.blocks_read(path, &self.phase))
+        {
+            return Err(BackendError::denied("read denied by permission policy"));
+        }
+        let mut file = self.open_read(path).map_err(map_local_io)?;
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut buf).map_err(map_local_io)?;
+        Ok(buf)
+    }
+
+    fn snapshot(&self, path: &Path) -> Result<TextSnapshot, BackendError> {
+        match self.read_bytes(path) {
+            Ok(bytes) => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|err| BackendError::io(format!("file is not utf-8: {err}")))?;
+                Ok(TextSnapshot::Present {
+                    revision: TextRevision {
+                        token: local_revision(text.as_bytes()),
+                    },
+                    text,
+                })
+            }
+            Err(error) if error.kind() == BackendErrorKind::NotFound => Ok(TextSnapshot::Missing),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn write_bytes(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        if let Some(root) = self
+            .write_guard
+            .as_ref()
+            .and_then(|guard| guard.write_root(path))
+        {
+            crate::anchored::write_nofollow(&root, path, bytes)
+        } else if self
+            .write_guard
+            .as_ref()
+            .is_some_and(|guard| !guard.enforces_boundary())
+        {
+            std::fs::write(path, bytes)
+        } else {
+            crate::anchored::write_nofollow(&self.cwd, path, bytes)
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl FileBackend for LocalToolFiles {
+    fn authority(&self) -> String {
+        "local".into()
+    }
+
+    async fn resolve(
+        &self,
+        path: &Path,
+        intent: FileIntent,
+        op: &BackendOperationContext,
+    ) -> Result<PathIdentity, BackendError> {
+        if op.cancel.is_cancelled() {
+            return Err(BackendError::cancelled());
+        }
+        let logical = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.cwd.join(path)
+        };
+        match intent {
+            FileIntent::Read => {
+                if self
+                    .read_guard
+                    .as_ref()
+                    .is_some_and(|guard| guard.blocks_read(&logical, &op.phase))
+                {
+                    return Err(BackendError::denied("read denied by permission policy"));
+                }
+            }
+            FileIntent::Write => {
+                if let Some(guard) = &self.write_guard {
+                    if let Err(reason) = guard.check(&logical) {
+                        return Err(BackendError::denied(reason));
+                    }
+                }
+            }
+        }
+        Ok(PathIdentity {
+            authority: "local".into(),
+            namespace: "local".into(),
+            logical_path: logical.clone(),
+            verified: logical.to_string_lossy().into_owned(),
+        })
+    }
+
+    async fn read_text(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> Result<TextSnapshot, BackendError> {
+        if op.cancel.is_cancelled() {
+            return Err(BackendError::cancelled());
+        }
+        self.snapshot(&path.logical_path)
+    }
+
+    async fn read_binary(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> Result<Vec<u8>, BackendError> {
+        if op.cancel.is_cancelled() {
+            return Err(BackendError::cancelled());
+        }
+        self.read_bytes(&path.logical_path)
+    }
+
+    async fn list_dir(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> Result<Vec<crate::DirectoryEntry>, BackendError> {
+        if op.cancel.is_cancelled() {
+            return Err(BackendError::cancelled());
+        }
+        let entries = std::fs::read_dir(&path.logical_path).map_err(map_local_io)?;
+        let mut listed = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(map_local_io)?;
+            let child = entry.path();
+            if self
+                .read_guard
+                .as_ref()
+                .is_some_and(|guard| guard.blocks_read(&child, &op.phase))
+            {
+                continue;
+            }
+            let kind = match entry.file_type().map_err(map_local_io)? {
+                meta if meta.is_symlink() => crate::DirectoryEntryKind::Symlink,
+                meta if meta.is_dir() => crate::DirectoryEntryKind::Directory,
+                meta if meta.is_file() => crate::DirectoryEntryKind::File,
+                _ => continue,
+            };
+            listed.push(crate::DirectoryEntry { path: child, kind });
+        }
+        Ok(listed)
+    }
+
+    async fn write_text(
+        &self,
+        path: &PathIdentity,
+        text: &str,
+        precondition: WritePrecondition,
+        op: &BackendOperationContext,
+    ) -> Result<WriteReceipt, BackendError> {
+        if op.cancel.is_cancelled() {
+            return Err(BackendError::cancelled());
+        }
+        if let Some(guard) = &self.write_guard {
+            if let Err(reason) = guard.check(&path.logical_path) {
+                return Err(BackendError::denied(reason));
+            }
+        }
+        if matches!(precondition, WritePrecondition::AtomicRevision(_)) {
+            return Err(BackendError::unsupported(
+                "local file backend has no atomic compare-and-swap",
+            ));
+        }
+        let _guard = self.lock.wait_for_path(&path.verified).await;
+        if let WritePrecondition::CheckRevision(expected) = &precondition {
+            match self.snapshot(&path.logical_path)? {
+                TextSnapshot::Present { revision, .. } if revision.token == expected.token => {}
+                TextSnapshot::Present { .. } | TextSnapshot::Missing => {
+                    return Err(BackendError::conflict(
+                        "revision changed; preview and authorize again before writing",
+                    ));
+                }
+            }
+        }
+        self.write_bytes(&path.logical_path, text.as_bytes())
+            .map_err(map_local_io)?;
+        Ok(WriteReceipt {
+            operation_id: uuid::Uuid::now_v7().to_string(),
+            after: self.snapshot(&path.logical_path).ok(),
+            guarantee: WriteGuarantee::BestEffort,
+        })
+    }
+}
+
+fn local_revision(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}:{}", bytes.len())
+}
+
+fn map_local_io(err: std::io::Error) -> BackendError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => BackendError::not_found(err.to_string()),
+        std::io::ErrorKind::PermissionDenied => BackendError::denied(err.to_string()),
+        _ => BackendError::io(err.to_string()),
     }
 }
 

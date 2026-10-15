@@ -9,6 +9,7 @@ use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
+use crate::backends::{DirectoryEntryKind, TextSnapshot};
 use crate::paths::resolve_path;
 use crate::schema::IntegerSchema;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
@@ -157,6 +158,10 @@ impl Tool for GrepTool {
             .is_some_and(|g| g.blocks_read(&root, &ctx.read_phase))
         {
             return permission_denied("");
+        }
+        let authority = ctx.file_backend().authority();
+        if authority != "native" && authority != "local" {
+            return grep_via_backend(ctx, &args, &root).await;
         }
         let meta = match std::fs::symlink_metadata(&root) {
             Ok(meta) => meta,
@@ -400,6 +405,112 @@ impl Tool for GrepTool {
 
 fn no_matches() -> ToolRunResult {
     ToolRunResult::new(true, "No matches found", "0 matches")
+}
+
+async fn grep_via_backend(ctx: &ToolContext, args: &GrepArgs, root: &Path) -> ToolRunResult {
+    let pattern = if args.case_insensitive {
+        format!("(?i){}", args.pattern)
+    } else {
+        args.pattern.clone()
+    };
+    let regex = match regex::Regex::new(&pattern) {
+        Ok(regex) => regex,
+        Err(err) => {
+            return ToolRunResult::new(false, format!("Error calling tool: {err}"), "grep failed");
+        }
+    };
+    let head_limit = effective_head_limit(args);
+    let mut files = Vec::new();
+    if let Err(err) = collect_backend_files(ctx, root, &mut files).await {
+        return ToolRunResult::new(false, format!("Error calling tool: {err}"), "grep failed");
+    }
+    let mut lines = Vec::new();
+    for file in files {
+        if lines.len() >= head_limit {
+            break;
+        }
+        if let Some(glob) = args.glob.as_deref().filter(|glob| !glob.is_empty()) {
+            let name = file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if !glob_match(glob, name) && !glob_match(glob, &file.display().to_string()) {
+                continue;
+            }
+        }
+        let text = match ctx.read_text_snapshot(&file).await {
+            Ok(TextSnapshot::Present { text, .. }) => text,
+            _ => continue,
+        };
+        for (index, line) in text.lines().enumerate() {
+            if regex.is_match(line) {
+                lines.push(format!("{}:{}:{line}", file.display(), index + 1));
+                if lines.len() >= head_limit {
+                    break;
+                }
+            }
+        }
+    }
+    if lines.is_empty() {
+        return no_matches();
+    }
+    let truncated = lines.len() >= head_limit;
+    let match_count = lines.len();
+    let prompt_text = lines.join("\n");
+    let summary = if truncated {
+        format!("{match_count} matches (truncated)")
+    } else {
+        format!("{match_count} matches")
+    };
+    ToolRunResult::new(true, prompt_text, summary)
+}
+
+fn glob_match(glob: &str, name: &str) -> bool {
+    if glob.contains('*') {
+        let pattern = glob.replace('.', "\\.").replace('*', ".*");
+        regex::Regex::new(&format!("^{pattern}$"))
+            .map(|regex| regex.is_match(name))
+            .unwrap_or(false)
+    } else {
+        name.ends_with(glob)
+    }
+}
+
+async fn collect_backend_files(
+    ctx: &ToolContext,
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    match ctx.read_text_snapshot(root).await {
+        Ok(TextSnapshot::Present { .. }) => {
+            files.push(root.to_path_buf());
+            return Ok(());
+        }
+        Ok(TextSnapshot::Missing) => {}
+        Err(err) if err.kind() == crate::BackendErrorKind::NotFound => {}
+        Err(_) => {}
+    }
+    let entries = ctx
+        .list_backend_dir(root)
+        .await
+        .map_err(|err| err.to_string())?;
+    for entry in entries {
+        if ctx
+            .read_guard
+            .as_ref()
+            .is_some_and(|guard| guard.blocks_read(&entry.path, &ctx.read_phase))
+        {
+            continue;
+        }
+        match entry.kind {
+            DirectoryEntryKind::Directory => {
+                Box::pin(collect_backend_files(ctx, &entry.path, files)).await?;
+            }
+            DirectoryEntryKind::File => files.push(entry.path),
+            DirectoryEntryKind::Symlink => {}
+        }
+    }
+    Ok(())
 }
 
 fn is_nofollow_open_err(err: &std::io::Error) -> bool {
@@ -807,6 +918,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let result = grep
             .run(
@@ -863,6 +976,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let result = GrepTool
             .run(
@@ -954,6 +1069,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let swap_target = target.clone();
         crate::anchored::fault::set_before_open_for(target.clone(), move || {
@@ -1005,6 +1122,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let result = GrepTool
             .run(
@@ -1056,6 +1175,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
 
         let result = GrepTool
@@ -1109,6 +1230,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
 
         let result = GrepTool
@@ -1180,6 +1303,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let walked = GrepTool
             .run(

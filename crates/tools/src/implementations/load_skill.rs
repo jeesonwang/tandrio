@@ -41,6 +41,12 @@ impl LoadSkillTool {
             return permission_denied("");
         }
         let args = prepared.args.clone();
+        if let Some(source) = &ctx.discovery {
+            return match skills::load_prepared_from(&prepared, source.as_ref()).await {
+                Ok(loaded) => loaded_result(loaded, &args),
+                Err(err) => skill_fail(err),
+            };
+        }
         match tokio::task::spawn_blocking(move || load_prepared(&prepared)).await {
             Ok(Ok(loaded)) => loaded_result(loaded, &args),
             Ok(Err(err)) => skill_fail(err),

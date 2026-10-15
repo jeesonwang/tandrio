@@ -12,11 +12,15 @@ use crate::session::{
 use agent::{Agent, AgentBuilder, AgentDefinition, DelegationPromptMode, PermissionMode};
 use chat::ChatStateHandle;
 use mcp::McpServerConfig;
-use protocol::{ProviderScope, RouteItem, ThinkingLevel};
+use protocol::{ProviderScope, RouteItem, ThinkingLevel, WorkspaceIdentity};
 use sampler::{SamplerConfig, SamplerHandle};
-use skills::SkillsConfig;
+use skills::{DiscoveryRoots, DiscoverySource, SkillsConfig};
 use tokio::sync::mpsc;
-use tools::{FileOpLock, PermissionHandle, SessionPolicy, SubagentControl, ToolBridge};
+use tokio_util::sync::CancellationToken;
+use tools::{
+    workspace_mutations, FileBackend, FileOpLock, NativeCommandBackend, NativeFileBackend,
+    PermissionHandle, SessionPolicy, SubagentControl, ToolBridge,
+};
 
 use crate::subagents::{
     ChildConfigResolver, ChildSamplerFactory, ChildSessionConfig, ChildSessionFactory,
@@ -32,6 +36,21 @@ pub enum HostError {
     Chat(#[from] chat::ChatError),
     #[error("cannot resume session: {0}")]
     Resume(String),
+}
+
+#[derive(Clone)]
+pub struct ToolBackends {
+    pub files: Arc<dyn FileBackend>,
+    pub commands: Arc<dyn tools::CommandBackend>,
+    pub discovery_files: Arc<dyn FileBackend>,
+}
+
+#[derive(Clone)]
+pub struct SessionInheritance {
+    pub workspace: WorkspaceIdentity,
+    pub backends: ToolBackends,
+    pub budget: Option<Arc<protocol::ContentBudget>>,
+    pub discovery: Option<Arc<dyn DiscoverySource>>,
 }
 
 #[derive(Clone)]
@@ -67,6 +86,9 @@ pub struct SessionWiring {
     /// Test seam. Production startup leaves this false.
     fail_subagent_bind: bool,
     delivery_policy: EventDeliveryPolicy,
+    workspace: Option<WorkspaceIdentity>,
+    backends: Option<ToolBackends>,
+    storage: Option<chat::SessionStorageLayout>,
 }
 
 impl SessionWiring {
@@ -96,7 +118,29 @@ impl SessionWiring {
             prepared_subagent_boot: Arc::new(Mutex::new(None)),
             fail_subagent_bind: false,
             delivery_policy: EventDeliveryPolicy::Native,
+            workspace: None,
+            backends: None,
+            storage: None,
         }
+    }
+
+    pub fn with_backends(mut self, workspace: WorkspaceIdentity, backends: ToolBackends) -> Self {
+        self.workspace = Some(workspace);
+        self.backends = Some(backends);
+        self
+    }
+
+    pub fn with_storage(mut self, layout: chat::SessionStorageLayout) -> Self {
+        self.storage = Some(layout);
+        self
+    }
+
+    pub fn backends(&self) -> Option<&ToolBackends> {
+        self.backends.as_ref()
+    }
+
+    pub fn workspace(&self) -> Option<&WorkspaceIdentity> {
+        self.workspace.as_ref()
     }
 
     pub fn with_delivery_policy(mut self, policy: EventDeliveryPolicy) -> Self {
@@ -246,19 +290,40 @@ fn build_agent_and_bridge(
     file_op_lock: Option<FileOpLock>,
     delegation: DelegationPromptMode,
     subagent_slot: Option<Arc<SubagentControlSlot>>,
+    backends: Option<&ToolBackends>,
+    agents_text: Option<String>,
+    agent_paths: Option<(
+        Vec<std::path::PathBuf>,
+        Option<std::path::PathBuf>,
+        Vec<std::path::PathBuf>,
+    )>,
 ) -> BuiltTools {
-    let mut bridge = match file_op_lock {
-        Some(lock) => ToolBridge::mvp().with_file_op_lock(lock),
-        None => ToolBridge::mvp(),
-    };
+    let commands = backends
+        .map(|backends| Arc::clone(&backends.commands))
+        .unwrap_or_else(|| Arc::new(NativeCommandBackend::new()) as Arc<dyn tools::CommandBackend>);
+    let files = backends.map(|backends| Arc::clone(&backends.files));
+    let lock = file_op_lock.unwrap_or_else(|| {
+        let authority = files
+            .as_ref()
+            .map(|files| files.authority())
+            .unwrap_or_else(|| "native".into());
+        workspace_mutations().lock_for(&authority)
+    });
+    let mut bridge = ToolBridge::mvp_with(files, commands, lock);
     if let Some(slot) = subagent_slot {
         bridge.register_subagents(slot as Arc<dyn SubagentControl>);
     }
     let bridge = Arc::new(bridge);
-    let agent = AgentBuilder::new(cwd, definition)
+    let mut builder = AgentBuilder::new(cwd, definition)
         .tools(bridge.clone())
-        .delegation_prompt_mode(delegation)
-        .build();
+        .delegation_prompt_mode(delegation);
+    if let Some(text) = agents_text {
+        builder = builder.with_agents_text(text);
+    }
+    if let Some((paths, git_root, chain)) = agent_paths {
+        builder = builder.with_agent_paths(paths, git_root, chain);
+    }
+    let agent = builder.build();
     BuiltTools { agent, bridge }
 }
 
@@ -398,12 +463,37 @@ pub(crate) async fn load_child_chat(
     session_path: PathBuf,
     file_op_lock: FileOpLock,
     reload: bool,
+    inherited: Option<SessionInheritance>,
 ) -> Result<LoadedChildChat, HostError> {
-    let bridge = Arc::new(ToolBridge::mvp().with_file_op_lock(file_op_lock));
-    let agent = AgentBuilder::new(config.cwd.clone(), config.definition.clone())
-        .tools(bridge.clone())
-        .delegation_prompt_mode(DelegationPromptMode::Child)
-        .build();
+    let bridge = match &inherited {
+        Some(inherited) => ToolBridge::mvp_with(
+            Some(Arc::clone(&inherited.backends.files)),
+            Arc::clone(&inherited.backends.commands),
+            file_op_lock,
+        ),
+        None => ToolBridge::mvp().with_file_op_lock(file_op_lock),
+    };
+    let mut builder = AgentBuilder::new(config.cwd.clone(), config.definition.clone())
+        .tools(Arc::new(bridge))
+        .delegation_prompt_mode(DelegationPromptMode::Child);
+    if let Some(inherited) = &inherited {
+        if crate::discovery_backend::uses_explicit_discovery(
+            inherited.backends.discovery_files.as_ref(),
+        ) {
+            let (text, paths, chain) = crate::discovery_backend::read_agents_markdown(
+                Arc::clone(&inherited.backends.discovery_files),
+                &inherited.workspace,
+                &config.discovery_roots,
+                CancellationToken::new(),
+            )
+            .await;
+            builder = builder
+                .with_agents_text(text)
+                .with_agent_paths(paths, None, chain);
+        }
+    }
+    let agent = builder.build();
+    let bridge = Arc::clone(&agent.tools);
     let chat = if reload {
         ChatStateHandle::load_with_environment(
             session_path,
@@ -433,6 +523,8 @@ pub(crate) fn finish_child_session(
     permission: Arc<dyn PermissionHandle>,
     provider_scope: ProviderScope,
     changes: Option<Arc<crate::ChangesLedger>>,
+    delivery: EventDeliveryPolicy,
+    inherited: Option<SessionInheritance>,
 ) -> SessionHandle {
     let LoadedChildChat {
         agent,
@@ -440,8 +532,19 @@ pub(crate) fn finish_child_session(
         bridge,
     } = loaded;
     sampler.set_auto_compact_threshold_percent(config.auto_compact_threshold_percent);
+    let inherited_budget = inherited
+        .as_ref()
+        .and_then(|inherited| inherited.budget.clone());
+    let delivery = match (&delivery, inherited_budget.clone()) {
+        (EventDeliveryPolicy::Reliable(_), Some(budget)) => EventDeliveryPolicy::Reliable(budget),
+        _ => delivery,
+    };
+    if let EventDeliveryPolicy::Reliable(budget) = &delivery {
+        sampler.set_content_budget(Some(Arc::clone(budget)));
+    }
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
     let (event_tx, event_rx) = session_event_channel();
+    let event_tx = event_tx.with_policy(delivery.clone());
     let rewind = Arc::new(
         RewindState::new(chat.path()).with_writable_roots(config.policy.writable_roots.clone()),
     );
@@ -500,14 +603,30 @@ pub(crate) fn finish_child_session(
         executor_session_id,
         change_turn: TurnCtx::idle_change_turn(),
     };
-    session::spawn(
+    let mut handle = session::spawn(
         agent,
         turn_ctx,
         event_rx,
         mcp_servers,
         Some(config.reload_spec),
         false,
-    )
+    );
+    if let Some(inherited) = inherited {
+        handle = handle.with_workspace(inherited.workspace);
+        handle = handle.with_discovery_files(inherited.backends.discovery_files);
+        if let Some(budget) = inherited.budget {
+            handle = handle.with_budget(budget);
+        }
+        if let Some(source) = inherited.discovery {
+            handle.extensions().set_discovery_source(Some(source));
+        }
+    }
+    if let EventDeliveryPolicy::Reliable(budget) = delivery {
+        if handle.budget_addr().is_none() {
+            handle = handle.with_budget(budget);
+        }
+    }
+    handle
 }
 
 impl AgentHost {
@@ -519,8 +638,12 @@ impl AgentHost {
         resume_path: Option<PathBuf>,
         wiring: SessionWiring,
     ) -> Result<SessionHandle, HostError> {
-        Self::new_session_with_max_turns(
-            cwd,
+        let cwd = tokio::fs::canonicalize(cwd).await?;
+        let workspace =
+            WorkspaceIdentity::new("native".into(), cwd, wiring.policy.writable_roots.clone())
+                .map_err(|err| HostError::Resume(err.to_string()))?;
+        Self::new_session_in_workspace(
+            workspace,
             definition,
             sampler,
             permission,
@@ -538,8 +661,51 @@ impl AgentHost {
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
         max_turns: Option<u32>,
+        wiring: SessionWiring,
+    ) -> Result<SessionHandle, HostError> {
+        let cwd = tokio::fs::canonicalize(cwd).await?;
+        let workspace =
+            WorkspaceIdentity::new("native".into(), cwd, wiring.policy.writable_roots.clone())
+                .map_err(|err| HostError::Resume(err.to_string()))?;
+        Self::new_session_in_workspace(
+            workspace,
+            definition,
+            sampler,
+            permission,
+            resume_path,
+            max_turns,
+            wiring,
+        )
+        .await
+    }
+
+    pub async fn new_session_in_workspace(
+        workspace: WorkspaceIdentity,
+        definition: AgentDefinition,
+        sampler: SamplerConfig,
+        permission: Arc<dyn PermissionHandle>,
+        resume_path: Option<PathBuf>,
+        max_turns: Option<u32>,
         mut wiring: SessionWiring,
     ) -> Result<SessionHandle, HostError> {
+        if wiring.backends.is_none() {
+            wiring = install_native(&workspace, wiring);
+        } else {
+            wiring.workspace = Some(workspace.clone());
+            if wiring.file_op_lock.is_none() {
+                let authority = wiring
+                    .backends
+                    .as_ref()
+                    .map(|backends| backends.files.authority())
+                    .unwrap_or_else(|| "native".into());
+                wiring.file_op_lock = Some(workspace_mutations().lock_for(&authority));
+            }
+        }
+        let cwd = workspace
+            .roots()
+            .first()
+            .cloned()
+            .ok_or_else(|| HostError::Resume("workspace has no root".into()))?;
         let auto_compact = sampler.auto_compact_threshold_percent;
         let sampler_config = match &wiring.active_route {
             Some(active) => {
@@ -548,7 +714,6 @@ impl AgentHost {
             None => sampler,
         };
         wiring.provider_scope = sampler_config.provider_scope.clone();
-        let cwd = tokio::fs::canonicalize(cwd).await?;
         let assemble = wiring.subagents_enabled && wiring.child_config_resolver.is_some();
         let slot = assemble.then(SubagentControlSlot::new);
         let delegation = if assemble {
@@ -556,12 +721,18 @@ impl AgentHost {
         } else {
             DelegationPromptMode::Disabled
         };
+        let agents = prepare_agents(&wiring, &workspace).await;
         let built = build_agent_and_bridge(
             cwd.clone(),
             definition,
             wiring.file_op_lock.clone(),
             delegation,
             slot.clone(),
+            wiring.backends.as_ref(),
+            agents.as_ref().map(|(text, _, _)| text.clone()),
+            agents
+                .as_ref()
+                .map(|(_, paths, chain)| (paths.clone(), None, chain.clone())),
         );
         let resuming = resume_path.is_some();
         let chat = match resume_path {
@@ -573,12 +744,19 @@ impl AgentHost {
             .await
             .map_err(|error| HostError::Resume(error.to_string()))?,
             None => {
-                let home = dirs::home_dir().ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "home directory not found")
-                })?;
-                let dir = chat::sessions_dir(&home, &cwd)?;
-                chat::ensure_private_session_dir(&dir)?;
-                let (_id, path) = chat::create_session_file(&dir)?;
+                let path = if let Some(layout) = &wiring.storage {
+                    chat::create_session(layout, &workspace)?.1
+                } else {
+                    let home = dirs::home_dir().ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "home directory not found",
+                        )
+                    })?;
+                    let dir = chat::sessions_dir(&home, &cwd)?;
+                    chat::ensure_private_session_dir(&dir)?;
+                    chat::create_session_file(&dir)?.1
+                };
                 ChatStateHandle::spawn_with_environment(
                     path,
                     built.agent.system_prompt.clone(),
@@ -650,7 +828,7 @@ impl AgentHost {
         } else {
             ChangesLedger::open_new(parent_id, cwd.clone(), session_path).await
         });
-        let prepared = finish_session(
+        let mut prepared = finish_session(
             cwd,
             built,
             sampler,
@@ -660,6 +838,44 @@ impl AgentHost {
             boot,
             changes,
         );
+        prepared.handle = prepared.handle.with_workspace(workspace.clone());
+        if let Some(backends) = wiring.backends.clone() {
+            prepared.handle = prepared
+                .handle
+                .with_discovery_files(Arc::clone(&backends.discovery_files));
+            if crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref())
+            {
+                let roots = prepared.handle.extensions().discovery_roots();
+                let config = prepared.handle.extensions().skills_config();
+                let catalog = crate::discovery_backend::discover_authorized(
+                    Arc::clone(&backends.discovery_files),
+                    &roots,
+                    &config,
+                    CancellationToken::new(),
+                )
+                .await
+                .map_err(HostError::Resume)?;
+                let source = Arc::new(crate::discovery_backend::BackendDiscoverySource::new(
+                    Arc::clone(&backends.discovery_files),
+                    CancellationToken::new(),
+                    crate::discovery_backend::startup_owner(),
+                ));
+                prepared
+                    .handle
+                    .extensions()
+                    .set_discovery_source(Some(source));
+                prepared
+                    .handle
+                    .extensions()
+                    .configure_skills(config, roots, Arc::new(catalog));
+                if let Some(bridge) = prepared.handle.tool_bridge() {
+                    prepared.handle.extensions().publish_skills(&bridge);
+                }
+            }
+        }
+        if let EventDeliveryPolicy::Reliable(budget) = &wiring.delivery_policy {
+            prepared.handle = prepared.handle.with_budget(Arc::clone(budget));
+        }
         if let Some((resolver, subagent_boot)) = loaded {
             let slot =
                 slot.ok_or_else(|| HostError::Resume("subagent control slot missing".into()))?;
@@ -706,6 +922,9 @@ impl AgentHost {
             wiring.file_op_lock.clone(),
             delegation,
             slot.clone(),
+            wiring.backends.as_ref(),
+            None,
+            None,
         );
         let boot = session_boot(&sampler, &wiring, max_turns);
         let session_path = chat.path();
@@ -735,6 +954,52 @@ impl AgentHost {
         }
         session::start_prepared(prepared)
     }
+}
+
+fn install_native(workspace: &WorkspaceIdentity, mut wiring: SessionWiring) -> SessionWiring {
+    let lock = wiring
+        .file_op_lock
+        .clone()
+        .unwrap_or_else(|| workspace_mutations().lock_for(&"native".into()));
+    let files = Arc::new(NativeFileBackend::new(
+        workspace.clone(),
+        wiring.policy.clone(),
+        lock.clone(),
+    ));
+    wiring.file_op_lock = Some(lock);
+    wiring.with_backends(
+        workspace.clone(),
+        ToolBackends {
+            files: files.clone(),
+            commands: Arc::new(NativeCommandBackend::new()),
+            discovery_files: files,
+        },
+    )
+}
+
+async fn prepare_agents(
+    wiring: &SessionWiring,
+    workspace: &WorkspaceIdentity,
+) -> Option<(String, Vec<PathBuf>, Vec<PathBuf>)> {
+    let backends = wiring.backends.as_ref()?;
+    if !crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref()) {
+        return None;
+    }
+    let roots = DiscoveryRoots {
+        cwd: workspace.roots().first().cloned().unwrap_or_default(),
+        git_root: None,
+        user_dir: wiring.skill_user_dir.clone(),
+        home: wiring.skill_home.clone(),
+        config_dir: wiring.skill_config_dir.clone(),
+    };
+    let (text, paths, chain) = crate::discovery_backend::read_agents_markdown(
+        Arc::clone(&backends.discovery_files),
+        workspace,
+        &roots,
+        CancellationToken::new(),
+    )
+    .await;
+    Some((text, paths, chain))
 }
 
 fn take_sampler_override(wiring: &SessionWiring) -> Option<SamplerHandle> {
@@ -768,7 +1033,11 @@ fn bind_subagent_manager(
     let sessions_dir = boot.sessions_dir();
     let lock = handle.file_op_lock().unwrap_or_default();
     let mut factory = ChildSessionFactory::new(handle.permission(), lock, sessions_dir)
-        .with_changes_if_absent(handle.changes_ledger());
+        .with_changes_if_absent(handle.changes_ledger())
+        .with_delivery(wiring.delivery_policy.clone());
+    if let Some(inherited) = handle.inheritance() {
+        factory = factory.with_inherited(inherited);
+    }
     if let Some(make) = wiring.child_sampler_factory.clone() {
         factory = factory.with_sampler_factory(move |config| make(config));
     }
@@ -883,6 +1152,9 @@ mod tests {
             AgentDefinition::builtin(),
             None,
             DelegationPromptMode::Disabled,
+            None,
+            None,
+            None,
             None,
         );
         assert!(Arc::ptr_eq(&built.agent.tools, &built.bridge));

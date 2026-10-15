@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use similar::{ChangeTag, TextDiff};
 
-use crate::anchored::write_nofollow;
+use crate::backends::{BackendErrorKind, TextSnapshot, WritePrecondition};
 use crate::paths::resolve_path;
 use crate::tool::{permission_denied, Tool, ToolContext, ToolRunResult};
 use crate::{
@@ -69,8 +69,15 @@ impl Tool for SearchReplaceTool {
                 return permission_denied(&reason);
             }
         }
-        let src = match ctx.read_to_string_guarded(&path) {
-            Ok(s) => s,
+        let (src, revision) = match ctx.read_text_snapshot(&path).await {
+            Ok(TextSnapshot::Present { text, revision }) => (text, revision),
+            Ok(TextSnapshot::Missing) => {
+                return ToolRunResult::new(
+                    false,
+                    format!("failed to read {}: not found", path.display()),
+                    String::new(),
+                );
+            }
             Err(err) => {
                 return ToolRunResult::new(
                     false,
@@ -105,18 +112,16 @@ impl Tool for SearchReplaceTool {
         };
 
         let token = ctx.observe_change_before(&path).await;
-        let mut write_result =
-            if let Some(root) = ctx.write_guard.as_ref().and_then(|g| g.write_root(&path)) {
-                write_nofollow(&root, &path, new.as_bytes())
-            } else if ctx
-                .write_guard
-                .as_ref()
-                .is_some_and(|g| !g.enforces_boundary())
-            {
-                std::fs::write(&path, new.as_bytes())
-            } else {
-                write_nofollow(&ctx.cwd, &path, new.as_bytes())
-            };
+        let mut write_result = match ctx
+            .commit_text(&path, &new, WritePrecondition::CheckRevision(revision))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == BackendErrorKind::Cancelled => {
+                return ToolRunResult::new(false, "cancelled", String::new());
+            }
+            Err(err) => Err(std::io::Error::other(err.to_string())),
+        };
         if let Some(fault) = crate::changes::take_write_fault(&path) {
             write_result = fault(write_result);
         }
@@ -380,6 +385,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let result = SearchReplaceTool
             .run(
@@ -445,6 +452,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let swap_target = target.clone();
         let swap_sentinel = sentinel.clone();

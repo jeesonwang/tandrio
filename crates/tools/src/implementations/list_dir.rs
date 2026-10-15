@@ -55,6 +55,10 @@ impl Tool for ListDirTool {
         {
             return crate::tool::permission_denied("");
         }
+        let authority = ctx.file_backend().authority();
+        if authority != "native" && authority != "local" {
+            return list_via_backend(ctx, &args, &root).await;
+        }
         if !root.is_dir() {
             return ToolRunResult::new(
                 false,
@@ -95,6 +99,56 @@ impl Tool for ListDirTool {
             },
         ))
     }
+}
+
+async fn list_via_backend(ctx: &ToolContext, args: &ListDirArgs, root: &Path) -> ToolRunResult {
+    let entries = match ctx.list_backend_dir(root).await {
+        Ok(entries) => entries,
+        Err(err) => {
+            return ToolRunResult::new(
+                false,
+                format!("not a directory: {} ({err})", root.display()),
+                "list_dir failed",
+            );
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        if blocked(ctx, &entry.path) {
+            continue;
+        }
+        let Some(name) = entry.path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let rendered = match entry.kind {
+            crate::DirectoryEntryKind::Directory => format!("{name}/"),
+            _ => name.to_string(),
+        };
+        names.push(rendered);
+    }
+    names.sort();
+    let entry_count = names.len();
+    let display_path = compute_display_path(&ctx.cwd, &args.target_directory);
+    let body = names
+        .iter()
+        .map(|name| format!("  - {name}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt_text = if body.is_empty() {
+        format!("- {}/", display_path.display())
+    } else {
+        format!("- {}/\n{body}", display_path.display())
+    };
+    let summary_path = workspace_display_path(&ctx.cwd, &args.target_directory);
+    let noun = if entry_count == 1 { "entry" } else { "entries" };
+    ToolRunResult::new(
+        true,
+        prompt_text,
+        format!("{summary_path} ({entry_count} {noun})"),
+    )
 }
 
 fn compute_display_path(display_base: &Path, target: &str) -> PathBuf {
@@ -552,6 +606,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
         let listed = ListDirTool
             .run(
@@ -608,6 +664,8 @@ mod tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         };
 
         let listed = ListDirTool

@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+use crate::backends::{BackendErrorKind, TextSnapshot};
 use crate::implementations::search_replace::{cap_hunks, structured_edit, SearchReplaceArgs};
 use crate::paths::{resolve_path, workspace_display_path};
 use crate::registry::RegisteredTool;
@@ -16,7 +17,7 @@ pub async fn permission_preview(
     args: &Value,
 ) -> PermissionPreview {
     let (summary, display) = match name {
-        "search_replace" => search_replace_preview(ctx, args),
+        "search_replace" => search_replace_preview(ctx, args).await,
         "bash" => (
             args.get("description")
                 .and_then(Value::as_str)
@@ -170,7 +171,7 @@ fn bash_summary(args: &Value) -> String {
 }
 
 async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
-    let (summary, display) = search_replace_preview(ctx, args);
+    let (summary, display) = search_replace_preview(ctx, args).await;
     plain_text_preview(&PermissionPreview {
         call_id: String::new(),
         summary,
@@ -210,14 +211,17 @@ pub fn plain_text_preview(preview: &PermissionPreview) -> String {
     diff
 }
 
-fn search_replace_preview(ctx: &ToolContext, args: &Value) -> (String, Option<ToolDisplayData>) {
-    match search_replace_edit(ctx, args) {
+async fn search_replace_preview(
+    ctx: &ToolContext,
+    args: &Value,
+) -> (String, Option<ToolDisplayData>) {
+    match search_replace_edit(ctx, args).await {
         Ok(edit) => (edit.path.clone(), Some(ToolDisplayData::Edit(edit))),
         Err(summary) => (summary, None),
     }
 }
 
-fn search_replace_edit(ctx: &ToolContext, args: &Value) -> Result<EditDisplay, String> {
+async fn search_replace_edit(ctx: &ToolContext, args: &Value) -> Result<EditDisplay, String> {
     let SearchReplaceArgs {
         file_path,
         old_string,
@@ -240,8 +244,14 @@ fn search_replace_edit(ctx: &ToolContext, args: &Value) -> Result<EditDisplay, S
             "{file_path}: old_string must not be empty; use write_file to replace the whole file"
         ));
     }
-    let src = match ctx.read_to_string_guarded(&path) {
-        Ok(src) => src,
+    let src = match ctx.read_text_snapshot(&path).await {
+        Ok(TextSnapshot::Present { text, .. }) => text,
+        Ok(TextSnapshot::Missing) => {
+            return Err(format!("{file_path}: failed to read: not found"));
+        }
+        Err(err) if err.kind() == BackendErrorKind::Cancelled => {
+            return Err(format!("{file_path}: cancelled"));
+        }
         Err(err) => return Err(format!("{file_path}: failed to read: {err}")),
     };
     let count = src.matches(&old_string).count();
@@ -294,6 +304,8 @@ mod permission_preview_tests {
             },
             sandbox: crate::SandboxRequirement::NotRequired,
             acp_confirmed: false,
+            files: None,
+            discovery: None,
         }
     }
 

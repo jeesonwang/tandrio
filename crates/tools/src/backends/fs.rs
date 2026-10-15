@@ -177,6 +177,11 @@ impl std::error::Error for BackendError {}
 
 #[async_trait]
 pub trait FileBackend: Send + Sync {
+    /// File authority that shares one in-process path lock. Native disk is `"native"`.
+    fn authority(&self) -> BackendAuthorityId {
+        "native".into()
+    }
+
     async fn resolve(
         &self,
         path: &Path,

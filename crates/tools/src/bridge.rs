@@ -10,6 +10,7 @@ use ignore::gitignore::Gitignore;
 use crate::agents_md::AgentsMdTracker;
 use skills::SkillCatalog;
 
+use crate::backends::{CommandBackend, FileBackend, NativeCommandBackend};
 use crate::dispatch::ToolAdapter;
 use crate::file_op_lock::FileOpLock;
 use crate::implementations::load_skill::LoadSkillTool;
@@ -82,6 +83,8 @@ pub struct ToolBridge {
     shell_state: Arc<Mutex<ShellState>>,
     agents_md: Arc<Mutex<AgentsMdTracker>>,
     file_op_lock: FileOpLock,
+    files: Option<Arc<dyn FileBackend>>,
+    commands: Arc<dyn CommandBackend>,
     subagents: Option<Arc<dyn SubagentControl>>,
 }
 
@@ -95,8 +98,32 @@ impl ToolBridge {
             shell_state: Arc::new(Mutex::new(ShellState::new(PathBuf::new()))),
             agents_md: Arc::new(Mutex::new(AgentsMdTracker::new())),
             file_op_lock: FileOpLock::new(),
+            files: None,
+            commands: Arc::new(NativeCommandBackend::new()),
             subagents: None,
         }
+    }
+
+    pub fn files(&self) -> Option<Arc<dyn FileBackend>> {
+        self.files.clone()
+    }
+
+    pub fn commands(&self) -> Arc<dyn CommandBackend> {
+        Arc::clone(&self.commands)
+    }
+
+    pub fn files_addr(&self) -> Option<usize> {
+        self.files
+            .as_ref()
+            .map(|files| Arc::as_ptr(files) as *const () as usize)
+    }
+
+    pub fn commands_addr(&self) -> usize {
+        Arc::as_ptr(&self.commands) as *const () as usize
+    }
+
+    pub fn shell_state_owner(&self) -> usize {
+        Arc::as_ptr(&self.shell_state) as *const () as usize
     }
 
     pub fn file_op_lock(&self) -> &FileOpLock {
@@ -180,7 +207,22 @@ impl ToolBridge {
     }
 
     pub fn mvp() -> Self {
+        Self::mvp_with(
+            None,
+            Arc::new(NativeCommandBackend::new()),
+            FileOpLock::new(),
+        )
+    }
+
+    pub fn mvp_with(
+        files: Option<Arc<dyn FileBackend>>,
+        commands: Arc<dyn CommandBackend>,
+        lock: FileOpLock,
+    ) -> Self {
         let mut b = Self::new();
+        b.files = files;
+        b.commands = Arc::clone(&commands);
+        b.file_op_lock = lock;
         b.register(crate::implementations::read_file::ReadFileTool);
         b.register(crate::implementations::list_dir::ListDirTool);
         b.register(crate::implementations::grep::GrepTool);
@@ -193,7 +235,7 @@ impl ToolBridge {
             registry: bash,
             state,
             tasks: tasks.clone(),
-            backend: Arc::new(crate::NativeCommandBackend::new()),
+            backend: commands,
         });
         b.register(crate::implementations::task_output::TaskOutputTool {
             tasks: tasks.clone(),

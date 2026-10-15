@@ -6,7 +6,8 @@ use tools::{build_gitignore, startup_dir_chain, ToolBridge, AGENTS_MD_FILENAME};
 use crate::agent::Agent;
 use crate::config::AgentDefinition;
 use crate::prompt::{
-    nanobuild_user_dir, render_delegation_prompt, render_environment_context, DelegationPromptMode,
+    nanobuild_user_dir, render_delegation_prompt_with_agents, render_environment_context,
+    DelegationPromptMode,
 };
 
 pub struct AgentBuilder {
@@ -14,6 +15,9 @@ pub struct AgentBuilder {
     definition: AgentDefinition,
     tools: Option<Arc<ToolBridge>>,
     delegation: DelegationPromptMode,
+    /// When set, project rules come from this text instead of a local AGENTS.md scan.
+    agents_text: Option<String>,
+    agent_paths: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
 }
 
 impl AgentBuilder {
@@ -23,7 +27,25 @@ impl AgentBuilder {
             definition,
             tools: None,
             delegation: DelegationPromptMode::Disabled,
+            agents_text: None,
+            agent_paths: None,
         }
+    }
+
+    /// Pre-read AGENTS.md text. `None` keeps the local scan. `Some` never reads the local files.
+    pub fn with_agents_text(mut self, text: String) -> Self {
+        self.agents_text = Some(text);
+        self
+    }
+
+    pub fn with_agent_paths(
+        mut self,
+        paths: Vec<PathBuf>,
+        git_root: Option<PathBuf>,
+        chain: Vec<PathBuf>,
+    ) -> Self {
+        self.agent_paths = Some((paths, git_root, chain));
+        self
     }
 
     pub fn tools(mut self, tools: Arc<ToolBridge>) -> Self {
@@ -39,11 +61,20 @@ impl AgentBuilder {
     pub fn build(self) -> Agent {
         let tools = self.tools.unwrap_or_else(|| Arc::new(ToolBridge::mvp()));
         if self.definition.agents_md {
-            seed_agents_md_tracker(&tools, &self.cwd);
+            if let Some((paths, git_root, chain)) = self.agent_paths.clone() {
+                tools.seed_agents_md(paths, git_root, chain, None);
+            } else if self.agents_text.is_none() {
+                seed_agents_md_tracker(&tools, &self.cwd);
+            }
         }
         let now = chrono::Local::now().date_naive();
-        let system_prompt =
-            render_delegation_prompt(&self.cwd, &self.definition, now, self.delegation);
+        let system_prompt = render_delegation_prompt_with_agents(
+            &self.cwd,
+            &self.definition,
+            now,
+            self.delegation,
+            self.agents_text.as_deref(),
+        );
         let environment_context = render_environment_context(&self.cwd, now);
         Agent {
             definition: self.definition,

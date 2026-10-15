@@ -58,9 +58,30 @@ pub fn load_skill(
     )?)
 }
 
+pub async fn load_prepared_from(
+    prepared: &PreparedSkillCall,
+    source: &dyn crate::DiscoverySource,
+) -> Result<LoadedSkill, SkillError> {
+    let bytes = source
+        .read(prepared.path.clone())
+        .await
+        .map_err(|error| SkillError::Io(error.message))?;
+    if bytes.len() > MAX_SKILL_FILE_BYTES {
+        return Err(SkillError::Limit(format!(
+            "file {} exceeds {MAX_SKILL_FILE_BYTES} bytes",
+            prepared.path.display()
+        )));
+    }
+    finish_load(prepared, &bytes)
+}
+
 pub fn load_prepared(prepared: &PreparedSkillCall) -> Result<LoadedSkill, SkillError> {
     let bytes = read_skill_bytes(&prepared.path)?;
-    let actual_hash = hash_bytes(&bytes);
+    finish_load(prepared, &bytes)
+}
+
+fn finish_load(prepared: &PreparedSkillCall, bytes: &[u8]) -> Result<LoadedSkill, SkillError> {
+    let actual_hash = hash_bytes(bytes);
     if actual_hash != prepared.expected_hash {
         return Err(SkillError::Changed(prepared.name.clone()));
     }

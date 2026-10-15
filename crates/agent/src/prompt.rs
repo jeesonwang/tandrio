@@ -159,7 +159,16 @@ pub fn render_environment_context(cwd: &Path, now: NaiveDate) -> String {
     format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n{body}\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}")
 }
 
-pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, _now: NaiveDate) -> String {
+pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, now: NaiveDate) -> String {
+    render_system_prompt_with_agents(cwd, definition, now, None)
+}
+
+fn render_system_prompt_with_agents(
+    cwd: &Path,
+    definition: &AgentDefinition,
+    _now: NaiveDate,
+    agents: Option<&str>,
+) -> String {
     let mut parts = Vec::new();
 
     if definition.prompt_mode == PromptMode::Extend {
@@ -167,7 +176,10 @@ pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, _now: Naiv
     }
 
     if definition.agents_md {
-        let agents = collect_agents_md(cwd);
+        let agents = match agents {
+            Some(text) => text.to_string(),
+            None => collect_agents_md(cwd),
+        };
         if agents.is_empty() {
             parts.push(format!("# AGENTS.md\n{ADDITIONAL_AGENTS_HINT}"));
         } else {
@@ -197,7 +209,18 @@ pub fn render_delegation_prompt(
     now: NaiveDate,
     mode: DelegationPromptMode,
 ) -> String {
-    let mut prompt = render_system_prompt(cwd, definition, now);
+    render_delegation_prompt_with_agents(cwd, definition, now, mode, None)
+}
+
+/// `agents` replaces the local AGENTS.md scan. `None` reads this machine.
+pub fn render_delegation_prompt_with_agents(
+    cwd: &Path,
+    definition: &AgentDefinition,
+    now: NaiveDate,
+    mode: DelegationPromptMode,
+    agents: Option<&str>,
+) -> String {
+    let mut prompt = render_system_prompt_with_agents(cwd, definition, now, agents);
     let extra = match mode {
         DelegationPromptMode::Disabled => "",
         DelegationPromptMode::Root => SUBAGENT_COORDINATION,

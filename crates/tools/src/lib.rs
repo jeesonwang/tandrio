@@ -41,7 +41,9 @@ pub use changes::{
     FileChangeSnapshot, FileChangeStatus, FileChangeToken, SessionChangesSnapshot,
 };
 pub use dispatch::{ErasedTool, ToolAdapter};
-pub use file_op_lock::{FileOpLock, FileOpLockGuard};
+pub use file_op_lock::{
+    workspace_mutations, FileOpLock, FileOpLockGuard, WorkspaceMutationCoordinator,
+};
 pub use implementations::bash::truncate_head_tail;
 pub use implementations::load_skill::LoadSkillTool;
 pub use implementations::todo::{TodoItem, TodoListSnapshot, TodoStatus};

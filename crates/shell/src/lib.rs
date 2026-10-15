@@ -1,10 +1,11 @@
+mod discovery_backend;
 mod extensions;
 mod host;
 pub mod session;
 mod subagents;
 
 pub use extensions::{skill_extension_context, ExtensionRuntime, ExtensionTurnSnapshot};
-pub use host::{AgentHost, HostError, SessionWiring};
+pub use host::{AgentHost, HostError, SessionInheritance, SessionWiring, ToolBackends};
 pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;
 pub use session::{

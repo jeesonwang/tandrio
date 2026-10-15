@@ -3,14 +3,18 @@ mod config;
 mod discovery;
 mod load;
 mod parse;
+mod source;
 mod template;
 mod types;
 
 pub use catalog::SkillCatalog;
 pub use config::SkillsConfig;
-pub use discovery::{discover, DiscoveryRoots};
-pub use load::{load_prepared, load_skill, prepare_skill_call, PreparedSkillCall};
+pub use discovery::{discover, discover_with, DiscoveryRoots};
+pub use load::{
+    load_prepared, load_prepared_from, load_skill, prepare_skill_call, PreparedSkillCall,
+};
 pub use parse::{normalize_skill_name, parse_skill};
+pub use source::{DiscoverySource, SkillSourceEntry, SkillSourceError};
 pub use template::expand_template;
 pub use types::{
     InvocationSource, LoadedSkill, SkillDiagnostic, SkillDiagnosticKind, SkillError, SkillInfo,

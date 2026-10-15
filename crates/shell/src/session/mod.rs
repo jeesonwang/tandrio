@@ -56,6 +56,7 @@ pub use steer::{
 };
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -65,7 +66,8 @@ use mcp::{redact_status_error, McpRuntime, McpServerStatus};
 use protocol::{ProviderScope, ThinkingLevel};
 use sampler::{SamplerHandle, SamplingEvent};
 use skills::{
-    discover, normalize_skill_name, DiscoveryRoots, SkillCatalog, SkillInfo, SkillsConfig,
+    discover, discover_with, normalize_skill_name, DiscoveryRoots, DiscoverySource, SkillCatalog,
+    SkillInfo, SkillsConfig,
 };
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
@@ -499,6 +501,7 @@ struct ExtensionOpsInner {
     skills: Mutex<Arc<SkillCatalog>>,
     skills_config: Mutex<SkillsConfig>,
     skill_roots: Mutex<DiscoveryRoots>,
+    discovery_source: Mutex<Option<Arc<dyn DiscoverySource>>>,
     has_enabled_mcp: bool,
     hang_initialize: bool,
     hang_refresh: bool,
@@ -590,6 +593,7 @@ impl ExtensionOps {
                 skills: Mutex::new(Arc::new(SkillCatalog::default())),
                 skills_config: Mutex::new(SkillsConfig::default()),
                 skill_roots: Mutex::new(DiscoveryRoots::default()),
+                discovery_source: Mutex::new(None),
                 has_enabled_mcp,
                 hang_initialize,
                 hang_refresh,
@@ -872,6 +876,22 @@ impl ExtensionOps {
         self.replace_skills(Arc::new(self.skills().with_skill_enabled(name, enabled)));
     }
 
+    pub fn set_discovery_source(&self, source: Option<Arc<dyn DiscoverySource>>) {
+        *self
+            .inner
+            .discovery_source
+            .lock()
+            .expect("discovery source") = source;
+    }
+
+    pub fn discovery_source(&self) -> Option<Arc<dyn DiscoverySource>> {
+        self.inner
+            .discovery_source
+            .lock()
+            .expect("discovery source")
+            .clone()
+    }
+
     pub fn configure_skills(
         &self,
         config: SkillsConfig,
@@ -912,11 +932,33 @@ impl ExtensionOps {
             .expect("skills_config")
             .clone();
         let roots = self.inner.skill_roots.lock().expect("skill_roots").clone();
+        if let Some(source) = self.discovery_source() {
+            return poll_discovery(source.as_ref(), &roots, &config).map(Arc::new);
+        }
         discover(&roots, &config)
             .map(Arc::new)
             .map_err(|error| error.to_string())
     }
+}
 
+fn poll_discovery(
+    source: &dyn DiscoverySource,
+    roots: &DiscoveryRoots,
+    config: &SkillsConfig,
+) -> Result<SkillCatalog, String> {
+    let mut future = std::pin::pin!(discover_with(source, roots, config));
+    let waker = std::task::Waker::noop();
+    let mut context = std::task::Context::from_waker(&waker);
+    for _ in 0..128 {
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(result) => return result.map_err(|error| error.to_string()),
+            std::task::Poll::Pending => {}
+        }
+    }
+    Err("discovery source did not finish".into())
+}
+
+impl ExtensionOps {
     pub fn publish_skills(&self, bridge: &ToolBridge) {
         let catalog = self.skills();
         let enabled = self
