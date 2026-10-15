@@ -362,6 +362,8 @@ impl Tool for BashTool {
             let (generation, bash_cancel) = self.registry.arm();
             let parent = ctx.cancel.clone();
             let linked = bash_cancel.clone();
+            // Same token the supervisor selects on. The link task can lag a poll.
+            let supervisor_cancel = bash_cancel.clone();
             let link = tokio::spawn(async move {
                 parent.cancelled().await;
                 linked.cancel();
@@ -376,28 +378,50 @@ impl Tool for BashTool {
                 Err(err) => return spawn_failed(summary, err),
             };
             if let Some(block_ms) = block_ms {
+                // Grace keeps wait() pending after cancel or timeout; those arms
+                // stay ahead of block_until.
+                let deadline_at =
+                    timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
                 let step = tokio::select! {
                     biased;
                     exit = spawned.wait() => BlockStep::Exited(exit),
-                    _ = tokio::time::sleep(Duration::from_millis(block_ms)) => BlockStep::Background,
+                    _ = ctx.cancel.cancelled() => BlockStep::Cancelled,
+                    _ = async {
+                        if let Some(at) = deadline_at {
+                            tokio::time::sleep_until(at).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => BlockStep::Deadline,
+                    _ = tokio::time::sleep(Duration::from_millis(block_ms)) => {
+                        BlockStep::Background
+                    }
                 };
-                match step {
-                    BlockStep::Exited(Ok(exit)) => {
+                let exit_result = match step {
+                    BlockStep::Exited(result) => result,
+                    BlockStep::Cancelled => {
+                        supervisor_cancel.cancel();
+                        spawned.wait().await
+                    }
+                    BlockStep::Deadline => spawned.wait().await,
+                    BlockStep::Background => {
+                        let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
+                        return self.register_background(&args.command, summary, spawned, output);
+                    }
+                };
+                match exit_result {
+                    Ok(exit) => {
                         return self
                             .finish_foreground(spawned, exit, summary, &args.command, timeout_ms)
                             .await;
                     }
-                    BlockStep::Exited(Err(err)) => {
+                    Err(err) => {
                         let _ = spawned.release().await;
                         return ToolRunResult::new(
                             false,
                             format!("failed to wait for command: {err}"),
                             summary,
                         );
-                    }
-                    BlockStep::Background => {
-                        let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
-                        return self.register_background(&args.command, summary, spawned, output);
                     }
                 }
             }
@@ -428,5 +452,7 @@ impl Tool for BashTool {
 
 enum BlockStep {
     Exited(crate::BackendResult<CommandExit>),
+    Cancelled,
+    Deadline,
     Background,
 }

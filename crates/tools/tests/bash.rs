@@ -384,6 +384,27 @@ async fn timeout_shorter_than_block_until_kills() {
 }
 
 #[tokio::test]
+async fn block_until_timeout_during_sigterm_grace_is_not_background() {
+    // 100ms timeout starts ~200ms SIGTERM grace, which still covers block_until 150ms.
+    let out = run_on(
+        "trap '' TERM; while true; do sleep 30; done",
+        serde_json::json!({"timeout": 100, "block_until_ms": 150}),
+    )
+    .await;
+    assert!(
+        !out.prompt_text.contains("task_id:"),
+        "timeout during SIGTERM grace returned a background task id: {}",
+        out.prompt_text
+    );
+    assert!(!out.ok, "{}", out.prompt_text);
+    assert!(
+        out.prompt_text.to_lowercase().contains("timeout"),
+        "{}",
+        out.prompt_text
+    );
+}
+
+#[tokio::test]
 async fn get_task_output_snapshot_and_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let bridge = live_bridge(dir.path());
