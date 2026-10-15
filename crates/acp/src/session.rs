@@ -123,6 +123,8 @@ struct SessionInner {
     usage: Mutex<V1Events>,
     pump: Mutex<Option<Arc<EventPump>>>,
     messages: AtomicU64,
+    /// One foreground slot for the running turn and every prompt queued behind it.
+    v2_foreground: Mutex<V2Foreground>,
 }
 
 struct PendingV2 {
@@ -139,8 +141,14 @@ struct TurnTickets {
     ack: oneshot::Sender<()>,
 }
 
+enum TurnDone {
+    Finished(TurnTickets),
+    /// The idle update was not written. The prompt task must not `ReleaseTurn`.
+    TerminalUnsent,
+}
+
 struct EventPump {
-    waiters: Mutex<HashMap<String, oneshot::Sender<TurnTickets>>>,
+    waiters: Mutex<HashMap<String, oneshot::Sender<TurnDone>>>,
     ready: AtomicBool,
     ready_notify: Notify,
 }
@@ -189,6 +197,7 @@ impl SessionCell {
                 usage: Mutex::new(V1Events::default()),
                 pump: Mutex::new(None),
                 messages: AtomicU64::new(0),
+                v2_foreground: Mutex::new(V2Foreground::default()),
             }),
         }
     }
@@ -389,21 +398,18 @@ impl SessionCell {
         request: v2::PromptRequest,
         rpc: RpcToken,
     ) -> AcpResult<()> {
-        if !self.inner.links.turns.try_acquire() {
-            return Err(ProtocolError::invalid_request("foreground turn limit"));
-        }
-        let slot = SlotGuard {
-            turns: Arc::clone(&self.inner.links.turns),
-        };
+        // Queued prompts share the session's one slot. A new slot is taken only
+        // when this prompt is the one that will run.
+        let share = self.share_foreground()?;
         if self.v2_cancelled(rpc) {
             self.reply_v2(rpc, Err(cancelled_error()))?;
-            drop(slot);
+            drop(share);
             return Ok(());
         }
         self.ensure_pump().await;
         if self.v2_cancelled(rpc) {
             self.reply_v2(rpc, Err(cancelled_error()))?;
-            drop(slot);
+            drop(share);
             return Ok(());
         }
         let generation = self.inner.messages.fetch_add(1, Ordering::Relaxed) + 1;
@@ -452,7 +458,7 @@ impl SessionCell {
             .map_err(ProtocolError::internal)?;
         let release_id = message_id.clone();
         let handle = Arc::clone(&self.inner.handle);
-        let lease = TurnLease::hold(
+        let mut lease = TurnLease::hold(
             self.inner.owner.clone(),
             message_id.clone(),
             generation,
@@ -481,7 +487,7 @@ impl SessionCell {
                 };
                 self.reply_v2(rpc, Err(error))?;
                 drop(lease);
-                drop(slot);
+                drop(share);
                 return Ok(());
             }
             Ok(Err(PromptInsertError::CommitUnknown)) => {
@@ -489,7 +495,7 @@ impl SessionCell {
                 self.abandon_v2(rpc);
                 (self.inner.links.close_connection)();
                 drop(lease);
-                drop(slot);
+                drop(share);
                 return Ok(());
             }
             Err(_) => {
@@ -501,26 +507,55 @@ impl SessionCell {
                 };
                 self.reply_v2(rpc, Err(error))?;
                 drop(lease);
-                drop(slot);
+                drop(share);
                 return Ok(());
             }
         }
         let tickets = match done_rx.await {
-            Ok(done) => {
+            Ok(TurnDone::Finished(done)) => {
                 let barrier = self.inner.links.outbox.barrier(&done.tickets).await;
                 let _ = done.ack.send(());
-                barrier?
+                if let Err(error) = barrier {
+                    lease.disarm();
+                    share.hold_unfinished();
+                    return Err(error);
+                }
+            }
+            Ok(TurnDone::TerminalUnsent) => {
+                // Idle never reached the client. Keep the session slot and do
+                // not ReleaseTurn, or the shell starts the next queued prompt.
+                lease.disarm();
+                share.hold_unfinished();
+                return Ok(());
             }
             Err(_) => {
                 drop(lease);
-                drop(slot);
+                drop(share);
                 return Ok(());
             }
         };
         let _ = tickets;
         drop(lease);
-        drop(slot);
+        drop(share);
         Ok(())
+    }
+
+    /// Hold one connection foreground slot for this session's running turn and
+    /// its queue. A prompt that only waits does not take another slot.
+    fn share_foreground(&self) -> AcpResult<ForegroundShare> {
+        let mut gate = self.inner.v2_foreground.lock().expect("v2 foreground");
+        if gate.slot.is_none() {
+            if !self.inner.links.turns.try_acquire() {
+                return Err(ProtocolError::invalid_request("foreground turn limit"));
+            }
+            gate.slot = Some(SlotGuard {
+                turns: Arc::clone(&self.inner.links.turns),
+            });
+        }
+        gate.inflight = gate.inflight.saturating_add(1);
+        Ok(ForegroundShare {
+            inner: Arc::clone(&self.inner),
+        })
     }
 
     fn start_pump(&self) -> (Arc<EventPump>, bool) {
@@ -571,53 +606,71 @@ impl SessionCell {
             translator.set_cwd(inner.handle.cwd());
             let mut tickets = Vec::new();
             let mut reads = 0usize;
+            let mut after_idle = false;
             let session_id = inner.handle.session_id();
             loop {
                 let Some(event) = rx.recv().await else {
                     break;
                 };
+                if matches!(event, SessionEvent::PromptStarted { .. }) {
+                    after_idle = false;
+                }
                 reads = reads.saturating_add(1);
                 let ended = matches!(event, SessionEvent::TurnEnded { .. });
                 let prompt_id = match &event {
                     SessionEvent::TurnEnded { prompt_id, .. } => Some(prompt_id.clone()),
                     _ => None,
                 };
-                if let Ok(updates) = translator.translate(&event) {
-                    for update in updates {
-                        if let Ok(ticket) = emit_v2(&inner, &session_id, update) {
-                            tickets.push(ticket);
-                        }
-                    }
-                }
-                if ended {
-                    if let Some(prompt_id) = prompt_id {
-                        let (ack_tx, ack_rx) = oneshot::channel();
-                        let done = TurnTickets {
-                            tickets: std::mem::take(&mut tickets),
-                            ack: ack_tx,
-                        };
-                        let waiter =
-                            inner
-                                .pump
-                                .lock()
-                                .expect("event pump")
-                                .as_ref()
-                                .and_then(|pump| {
-                                    pump.waiters
-                                        .lock()
-                                        .expect("pump waiters")
-                                        .remove(&prompt_id)
-                                });
-                        if let Some(waiter) = waiter {
-                            if waiter.send(done).is_ok() {
-                                let _ = ack_rx.await;
+                let mut idle_required = false;
+                let mut idle_sent = false;
+                match translator.translate(&event) {
+                    Ok(updates) => {
+                        for update in updates {
+                            let idle = is_idle_update(&update);
+                            if idle {
+                                idle_required = true;
+                            }
+                            match emit_v2(&inner, &session_id, update) {
+                                Ok(ticket) => {
+                                    if idle {
+                                        idle_sent = true;
+                                    }
+                                    tickets.push(ticket);
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
-                    for _ in 0..reads {
-                        rx.finish_write();
+                    Err(_) if ended => idle_required = true,
+                    Err(_) => {}
+                }
+                if ended {
+                    let terminal_ok = !idle_required || idle_sent;
+                    if terminal_ok {
+                        if let Some(prompt_id) = prompt_id {
+                            let (ack_tx, ack_rx) = oneshot::channel();
+                            let done = TurnDone::Finished(TurnTickets {
+                                tickets: std::mem::take(&mut tickets),
+                                ack: ack_tx,
+                            });
+                            if let Some(waiter) = take_waiter(&inner, &prompt_id) {
+                                if waiter.send(done).is_ok() {
+                                    let _ = ack_rx.await;
+                                }
+                            }
+                        }
+                        finish_reads(&mut rx, &mut reads);
+                    } else {
+                        release_written(&inner, &mut rx, &mut tickets, &mut reads).await;
+                        if let Some(prompt_id) = prompt_id {
+                            if let Some(waiter) = take_waiter(&inner, &prompt_id) {
+                                let _ = waiter.send(TurnDone::TerminalUnsent);
+                            }
+                        }
                     }
-                    reads = 0;
+                    after_idle = true;
+                } else if after_idle {
+                    release_written(&inner, &mut rx, &mut tickets, &mut reads).await;
                 }
             }
             *inner.events.lock().expect("events") = Some(rx);
@@ -928,6 +981,41 @@ impl Drop for EventHold<'_> {
     }
 }
 
+struct V2Foreground {
+    slot: Option<SlotGuard>,
+    inflight: usize,
+}
+
+impl Default for V2Foreground {
+    fn default() -> Self {
+        Self {
+            slot: None,
+            inflight: 0,
+        }
+    }
+}
+
+struct ForegroundShare {
+    inner: Arc<SessionInner>,
+}
+
+impl ForegroundShare {
+    /// Idle was not delivered. Keep this session's foreground slot.
+    fn hold_unfinished(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for ForegroundShare {
+    fn drop(&mut self) {
+        let mut gate = self.inner.v2_foreground.lock().expect("v2 foreground");
+        gate.inflight = gate.inflight.saturating_sub(1);
+        if gate.inflight == 0 {
+            gate.slot.take();
+        }
+    }
+}
+
 struct SlotGuard {
     turns: Arc<TurnSlots>,
 }
@@ -940,6 +1028,40 @@ impl Drop for SlotGuard {
 
 fn cancelled_error() -> ProtocolError {
     ProtocolError::new(ProtocolError::REQUEST_CANCELLED, "cancelled")
+}
+
+fn is_idle_update(update: &v2::SessionUpdate) -> bool {
+    matches!(
+        update,
+        v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(_))
+    )
+}
+
+fn take_waiter(inner: &SessionInner, prompt_id: &str) -> Option<oneshot::Sender<TurnDone>> {
+    inner
+        .pump
+        .lock()
+        .expect("event pump")
+        .as_ref()
+        .and_then(|pump| pump.waiters.lock().expect("pump waiters").remove(prompt_id))
+}
+
+fn finish_reads(rx: &mut SessionEventReceiver, reads: &mut usize) {
+    for _ in 0..*reads {
+        rx.finish_write();
+    }
+    *reads = 0;
+}
+
+async fn release_written(
+    inner: &SessionInner,
+    rx: &mut SessionEventReceiver,
+    tickets: &mut Vec<WriteTicket>,
+    reads: &mut usize,
+) {
+    let pending = std::mem::take(tickets);
+    let _ = inner.links.outbox.barrier(&pending).await;
+    finish_reads(rx, reads);
 }
 
 fn emit_v2(

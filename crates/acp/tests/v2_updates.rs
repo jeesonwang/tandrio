@@ -544,3 +544,151 @@ async fn v2_acceptance_and_upserts() {
         .count();
     assert_eq!(idles_after_second_running, 1, "{queued_updates:?}");
 }
+
+async fn answer_permissions(
+    gateway: &mut AcpTestRig,
+    answered: &mut std::collections::HashSet<String>,
+) {
+    while let Some(id) = permission_id(gateway.trace(), answered) {
+        answered.insert(id.clone());
+        gateway
+            .reply(
+                &id,
+                json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}}),
+            )
+            .await;
+    }
+}
+
+/// Schema 1.11.0 serializes a cancelled plan entry as "cancelled", not "pending".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_cancelled_todo_is_plan_status_cancelled() {
+    let (mut gateway, _) = start(Scripts::new(vec![vec![
+        finish(
+            vec![],
+            "",
+            vec![tool(
+                "todo-1",
+                "todo_write",
+                r#"{"merge":false,"todos":[{"id":"1","content":"Drop this","status":"cancelled"}]}"#,
+            )],
+        ),
+        finish(vec![], "done", vec![]),
+    ]]))
+    .await;
+    let session = gateway.open_session().await;
+    let response = gateway
+        .call("session/prompt", prompt(&session, "cancel the plan"))
+        .await;
+    assert!(response["result"]["messageId"].is_string(), "{response}");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut answered = std::collections::HashSet::new();
+    loop {
+        answer_permissions(&mut gateway, &mut answered).await;
+        let updates = session_updates(gateway.trace());
+        if let Some(entry) = updates.iter().find_map(|update| {
+            let entries = update["plan"]["entries"].as_array()?;
+            entries.iter().find(|entry| entry["content"] == "Drop this")
+        }) {
+            assert_eq!(
+                entry["status"], "cancelled",
+                "TodoStatus::Cancelled must be plan status cancelled: {entry}"
+            );
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cancelled plan entry was not sent: {}",
+            serde_json::to_string(&gateway.trace().frames).unwrap_or_default()
+        );
+        gateway.collect().await;
+    }
+}
+
+/// Background output written after idle must release its content reservation
+/// without waiting for the next turn to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_background_output_releases_content_after_idle() {
+    let command = "sleep 1.2; printf '%4096s' '' | tr ' ' 'Q'";
+    let (mut gateway, _) = start(Scripts::new(vec![vec![
+        finish(
+            vec![],
+            "",
+            vec![tool(
+                "bash-bg",
+                "bash",
+                &format!(r#"{{"command":"{command}","background":true}}"#),
+            )],
+        ),
+        finish(
+            vec![SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "after-tool".into(),
+            }],
+            "after-tool",
+            vec![],
+        ),
+    ]]))
+    .await;
+    let session = gateway.open_session().await;
+    let response = gateway
+        .call("session/prompt", prompt(&session, "background later"))
+        .await;
+    assert!(response["result"]["messageId"].is_string(), "{response}");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut answered = std::collections::HashSet::new();
+    loop {
+        answer_permissions(&mut gateway, &mut answered).await;
+        let idle = session_updates(gateway.trace())
+            .iter()
+            .any(|update| update["sessionUpdate"] == "state_update" && update["state"] == "idle");
+        if idle {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "idle was not reached before background output: {}",
+            serde_json::to_string(&gateway.trace().frames).unwrap_or_default()
+        );
+        gateway.collect().await;
+    }
+    gateway.collect().await;
+    let baseline = gateway.content_bytes();
+    let background_deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        answer_permissions(&mut gateway, &mut answered).await;
+        let updates = session_updates(gateway.trace());
+        let idle_at = updates
+            .iter()
+            .position(|update| {
+                update["sessionUpdate"] == "state_update" && update["state"] == "idle"
+            })
+            .unwrap_or(0);
+        let saw_background = updates.iter().skip(idle_at + 1).any(|update| {
+            let raw = update.to_string();
+            raw.contains("QQQQQQ") || raw.contains("UVFRUVFR")
+        });
+        if saw_background {
+            break;
+        }
+        assert!(
+            Instant::now() < background_deadline,
+            "background output after idle was not written: {}",
+            serde_json::to_string(&gateway.trace().frames).unwrap_or_default()
+        );
+        gateway.collect().await;
+    }
+    let release_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if gateway.content_bytes() <= baseline {
+            return;
+        }
+        assert!(
+            Instant::now() < release_deadline,
+            "background output kept {} content bytes after the frame was written (baseline {baseline})",
+            gateway.content_bytes()
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        gateway.collect().await;
+    }
+}

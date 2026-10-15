@@ -45,16 +45,15 @@ impl Scripts {
 }
 
 async fn start(scripts: Scripts) -> AcpTestRig {
+    start_with(scripts, acp::ServerLimits::default()).await
+}
+
+async fn start_with(scripts: Scripts, limits: acp::ServerLimits) -> AcpTestRig {
     let home = tempfile::tempdir().expect("temp home");
     let root = home.path().to_path_buf();
     let factory = scripts.factory(&root);
-    let mut gateway = AcpTestRig::start_with_factory(
-        acp::ProtocolFlavor::V2,
-        acp::ServerLimits::default(),
-        factory,
-        home,
-    )
-    .await;
+    let mut gateway =
+        AcpTestRig::start_with_factory(acp::ProtocolFlavor::V2, limits, factory, home).await;
     let init = gateway.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
     gateway
@@ -302,4 +301,169 @@ async fn v2_inserted_failure_and_cancel() {
         0,
         "session/cancel must not replace the messageId receipt"
     );
+}
+
+fn completed(text: &str) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: {
+            let mut response = ConversationResponse::assistant(text, vec![]);
+            response.stop_reason = Some(StopReason::Stop);
+            response
+        },
+    }])
+}
+
+/// One running turn plus three queued prompts on the same session must leave a
+/// foreground slot, so another session can still start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_queued_prompts_do_not_fill_foreground_slots() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut gateway = start(Scripts::new(vec![
+        vec![ScriptedResponse::Gated {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: {
+                    let mut response = ConversationResponse::assistant("held", vec![]);
+                    response.stop_reason = Some(StopReason::Stop);
+                    response
+                },
+            }],
+        }],
+        vec![completed("other-session")],
+    ]))
+    .await;
+    let busy = gateway.open_session().await;
+    let other = gateway.open_session().await;
+    let accepted = gateway
+        .call("session/prompt", prompt(&busy, "running-turn"))
+        .await;
+    assert!(
+        accepted["result"]["messageId"].is_string(),
+        "the running turn must be accepted: {accepted}"
+    );
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("running turn did not reach the sampler");
+    gateway.collect().await;
+    let mut queued_bytes = gateway.content_bytes();
+    for index in 1..=3 {
+        gateway
+            .begin_call_id(
+                &format!("queued-{index}"),
+                "session/prompt",
+                prompt(&busy, &format!("queued-waiter-{index}")),
+            )
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if gateway.content_bytes() > queued_bytes {
+                queued_bytes = gateway.content_bytes();
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "queued prompt {index} was not admitted: {}",
+                serde_json::to_string(&gateway.trace().frames).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let started_other = gateway
+        .call("session/prompt", prompt(&other, "other-session"))
+        .await;
+    assert!(
+        started_other["result"]["messageId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "one running turn and three waiters must not fill the connection quota: {started_other}"
+    );
+    release.notify_one();
+}
+
+/// A budget rejection of the idle update must not ReleaseTurn. The messageId
+/// receipt stays, and the next queued prompt must not start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_rejected_idle_does_not_start_the_queued_turn() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let limits = acp::ServerLimits {
+        outbound_items: 4,
+        outbound_reserved_items: 1,
+        ..acp::ServerLimits::default()
+    };
+    let mut gateway = start_with(
+        Scripts::new(vec![vec![
+            ScriptedResponse::Gated {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                events: vec![
+                    SamplingEvent::TextDelta {
+                        request_id: String::new(),
+                        text: "FIRST-BODY".into(),
+                    },
+                    SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: {
+                            let mut response =
+                                ConversationResponse::assistant("FIRST-BODY", vec![]);
+                            response.stop_reason = Some(StopReason::Stop);
+                            response
+                        },
+                    },
+                ],
+            },
+            completed("SECOND-BODY"),
+        ]]),
+        limits,
+    )
+    .await;
+    let session = gateway.open_session().await;
+    gateway.gate().pause();
+    gateway
+        .begin_call_id(
+            "held-prompt",
+            "session/prompt",
+            prompt(&session, "hold-idle"),
+        )
+        .await;
+    timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("held turn did not reach the sampler");
+    gateway
+        .begin_call_id(
+            "queued-prompt",
+            "session/prompt",
+            prompt(&session, "queued-after-idle"),
+        )
+        .await;
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    gateway.gate().resume();
+    let receipt = gateway.wait_id("held-prompt").await;
+    assert!(
+        receipt["result"]["messageId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "the accepted messageId receipt must stay: {receipt}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let frames = serde_json::to_string(&gateway.trace().frames).unwrap_or_default();
+        assert!(
+            !frames.contains("\"state\":\"idle\""),
+            "idle was written, so the outbound budget did not reject the terminal update: {frames}"
+        );
+        assert!(
+            !frames.contains("SECOND-BODY") && !frames.contains("queued-after-idle"),
+            "the shell started the next queued turn without a delivered idle update: {frames}"
+        );
+        if Instant::now() >= deadline {
+            break;
+        }
+        gateway.collect().await;
+    }
 }

@@ -259,8 +259,12 @@ impl V2Events {
                                         v2::PlanEntryStatus::Completed,
                                         v2::PlanEntryPriority::Medium,
                                     ),
-                                    TodoStatus::Pending | TodoStatus::Cancelled => (
+                                    TodoStatus::Pending => (
                                         v2::PlanEntryStatus::Pending,
+                                        v2::PlanEntryPriority::Medium,
+                                    ),
+                                    TodoStatus::Cancelled => (
+                                        v2::PlanEntryStatus::Cancelled,
                                         v2::PlanEntryPriority::Medium,
                                     ),
                                 };

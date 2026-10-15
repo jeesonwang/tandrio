@@ -232,6 +232,11 @@ impl TurnLease {
             release: Some(Box::new(release)),
         }
     }
+
+    /// Drop without sending `ReleaseTurn`.
+    pub(crate) fn disarm(&mut self) {
+        self.release.take();
+    }
 }
 
 impl Drop for TurnLease {
