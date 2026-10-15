@@ -9,8 +9,8 @@ use agent::AgentDefinition;
 use async_trait::async_trait;
 use chat::ChatStateHandle;
 use protocol::{
-    ApiBackend, ContentBudget, ConversationItem, ConversationRequest, ConversationResponse,
-    ProviderScope, TokenUsage, ToolCall, UsageCompleteness,
+    ApiBackend, ClientMessageMeta, ContentBudget, ConversationItem, ConversationRequest,
+    ConversationResponse, ProviderScope, TokenUsage, ToolCall, UsageCompleteness,
 };
 use sampler::{
     scripted_handle, scripted_handle_with_event_capacity, PreludeGate, SamplingError,
@@ -18,9 +18,10 @@ use sampler::{
 };
 use shell::{
     session_event_channel, AgentHost, ChildConfigResolver, ChildSessionConfig, ChildSessionFactory,
-    EventDeliveryPolicy, FollowUpRoute, PersistedChildConfig, QueuedKind, QueuedPromptView,
-    ReloadConfigError, SessionCommand, SessionEvent, SessionHandle, SessionWiring, StopCause,
-    SubagentBoot, SubagentManager, SubagentParent, SubagentStore, TurnKey, TurnOutcome,
+    ClientSubmission, EventDeliveryPolicy, FollowUpRoute, PersistedChildConfig, QueuedKind,
+    QueuedPromptView, ReloadConfigError, SessionCommand, SessionEvent, SessionHandle,
+    SessionWiring, StopCause, SubagentBoot, SubagentManager, SubagentParent, SubagentStore,
+    TurnKey, TurnOutcome,
 };
 use tokio_util::sync::CancellationToken;
 use tools::{AtomicPermission, FileOpLock};
@@ -1608,4 +1609,249 @@ async fn refused_turn_usage_does_not_restore_excluded_text() {
         used, 40,
         "the pre-exclusion authoritative total must stay in SessionEvent::Usage"
     );
+}
+
+fn write_held_skill(cwd: &std::path::Path) {
+    let skill_dir = cwd.join(".nanobuild").join("skills").join("heldreview");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: heldreview\ndescription: Notes held for release.\n---\nReview the held notes.\n",
+    )
+    .unwrap();
+}
+
+async fn stage_client_submission(
+    path: &std::path::Path,
+    message_id: &str,
+    text: &str,
+) -> ClientSubmission {
+    let store = chat::ClientContentStore::open(path).unwrap();
+    let staged = store
+        .stage(vec![serde_json::json!({
+            "type": "text",
+            "text": text,
+            "annotations": {"audience": ["user"], "note": "not-a-system-instruction"}
+        })])
+        .await
+        .unwrap();
+    let prepared = store.publish_ready(staged).await.unwrap();
+    let meta = ClientMessageMeta {
+        message_id: message_id.into(),
+        content_ref: prepared.content_ref().clone(),
+        history_epoch: 0,
+    };
+    ClientSubmission::new(prepared, meta)
+}
+
+fn user_contains(items: &[ConversationItem], needle: &str) -> bool {
+    items.iter().any(|item| match item {
+        ConversationItem::User(user) => user.content.contains(needle),
+        _ => false,
+    })
+}
+
+#[tokio::test]
+async fn holding_release_queues_prompt_skill_and_subagent() {
+    let budget = ContentBudget::new(128, 64 * 1024);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let scripts = vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("held", vec![]),
+            }],
+        },
+        completed_text("from-prompt"),
+        completed_text("from-skill"),
+        completed_text("from-client"),
+        completed_text("from-subagent"),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    write_held_skill(&cwd);
+    let session_path = cwd.join("session.jsonl");
+    let chat = ChatStateHandle::spawn(session_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(scripts);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(budget.clone()),
+    );
+    std::mem::forget(dir);
+    let mut events = handle.subscribe().unwrap();
+    let drain = tokio::spawn(async move {
+        while events.recv().await.is_some() {
+            events.finish_write();
+        }
+    });
+
+    let first = send_prompt(&handle, "p-hold", "first prompt");
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("first sample starts");
+    release.notify_one();
+    let first_outcome = timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first turn")
+        .unwrap();
+    assert!(matches!(first_outcome, TurnOutcome::Completed { .. }));
+    let quiet = tokio::time::Instant::now() + Duration::from_secs(2);
+    while budget.snapshot().bytes != 0 && tokio::time::Instant::now() < quiet {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        budget.snapshot().bytes,
+        0,
+        "first turn reservations must be released before the barrier check"
+    );
+    let submits = probe.submits.load(Ordering::SeqCst);
+
+    let mut prompt = send_prompt(&handle, "p-prompt", "ordinary-held");
+    let (skill_tx, mut skill_rx) = oneshot::channel();
+    handle.send(SessionCommand::SkillPrompt {
+        prompt_id: "p-skill".into(),
+        name: "heldreview".into(),
+        args: "notes".into(),
+        original_input: "/heldreview notes".into(),
+        image_spans: Vec::new(),
+        respond_to: skill_tx,
+    });
+    let submission = stage_client_submission(&session_path, "msg-held", "client-held").await;
+    let (accept_tx, mut accept_rx) = oneshot::channel();
+    let (client_tx, mut client_rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "p-client".into(),
+        text: "client-held".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        respond_to: client_tx,
+        accepted_to: Some(accept_tx),
+        client_submission: Some(submission),
+    });
+    let (sub_accept_tx, sub_accept_rx) = oneshot::channel();
+    let (sub_tx, mut sub_rx) = oneshot::channel();
+    handle.send(SessionCommand::SubmitSubagentPrompt {
+        prompt_id: "p-sub".into(),
+        text: "subagent-held".into(),
+        image_spans: Vec::new(),
+        route: FollowUpRoute::Queue,
+        accept: sub_accept_tx,
+        respond_to: sub_tx,
+    });
+    let accepted_id = timeout(Duration::from_secs(2), sub_accept_rx)
+        .await
+        .expect("subagent accept")
+        .unwrap();
+    assert!(accepted_id.is_ok(), "{accepted_id:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        submits,
+        "prompt, skill, or subagent submission must not start a turn before ReleaseTurn"
+    );
+    assert!(
+        timeout(Duration::from_millis(50), &mut prompt)
+            .await
+            .is_err(),
+        "prompt must not start a turn before ReleaseTurn"
+    );
+    assert!(
+        timeout(Duration::from_millis(50), &mut skill_rx)
+            .await
+            .is_err(),
+        "skill must not start a turn before ReleaseTurn"
+    );
+    assert!(
+        timeout(Duration::from_millis(50), &mut client_rx)
+            .await
+            .is_err(),
+        "client submission must not start a turn before ReleaseTurn"
+    );
+    assert!(
+        timeout(Duration::from_millis(50), &mut sub_rx)
+            .await
+            .is_err(),
+        "subagent submission must not start a turn before ReleaseTurn"
+    );
+    let items = handle.items().await.expect("items while release is held");
+    assert!(
+        !user_contains(&items, "subagent-held"),
+        "subagent idle persist must wait until after ReleaseTurn"
+    );
+    assert!(
+        !user_contains(&items, "client-held"),
+        "client submission must stay queued until after ReleaseTurn"
+    );
+    assert!(
+        timeout(Duration::from_millis(50), &mut accept_rx)
+            .await
+            .is_err(),
+        "client submission must not insert before ReleaseTurn"
+    );
+
+    release_turn(&handle, "p-hold");
+    let prompt_outcome = timeout(Duration::from_secs(5), &mut prompt)
+        .await
+        .expect("prompt after release")
+        .unwrap();
+    assert_eq!(
+        prompt_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-prompt".into()
+        }
+    );
+    release_turn(&handle, "p-prompt");
+    let skill_outcome = timeout(Duration::from_secs(5), &mut skill_rx)
+        .await
+        .expect("skill after release")
+        .unwrap();
+    assert_eq!(
+        skill_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-skill".into()
+        }
+    );
+    release_turn(&handle, "p-skill");
+    let accepted = timeout(Duration::from_secs(5), &mut accept_rx)
+        .await
+        .expect("client accept")
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.prompt_id, "p-client");
+    let client_outcome = timeout(Duration::from_secs(5), &mut client_rx)
+        .await
+        .expect("client after release")
+        .unwrap();
+    assert_eq!(
+        client_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-client".into()
+        }
+    );
+    release_turn(&handle, "p-client");
+    let sub_outcome = timeout(Duration::from_secs(5), &mut sub_rx)
+        .await
+        .expect("subagent after release")
+        .unwrap();
+    assert_eq!(
+        sub_outcome,
+        TurnOutcome::Completed {
+            final_text: "from-subagent".into()
+        }
+    );
+    let items = handle.items().await.expect("items after release");
+    assert!(user_contains(&items, "subagent-held"));
+    release_turn(&handle, "p-sub");
+    handle.send(SessionCommand::Shutdown);
+    drain.abort();
 }

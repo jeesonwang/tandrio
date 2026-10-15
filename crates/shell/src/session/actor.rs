@@ -347,7 +347,7 @@ impl SessionActor {
                 accepted_to,
                 persisted_prompt_index: None,
             };
-            if self.running.is_some() || !start_if_idle {
+            if self.running.is_some() || self.holding_release.is_some() || !start_if_idle {
                 self.enqueue_queued(queued);
                 return;
             }
@@ -361,7 +361,7 @@ impl SessionActor {
             });
             return;
         }
-        if self.running.is_some() || !start_if_idle {
+        if self.running.is_some() || self.holding_release.is_some() || !start_if_idle {
             self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
             return;
         }
@@ -464,7 +464,7 @@ impl SessionActor {
                         return;
                     }
                 }
-                if self.running.is_some() {
+                if self.running.is_some() || self.holding_release.is_some() {
                     queued.persisted_prompt_index = Some(index);
                     queued.client_submission = None;
                     queued.accepted_to = None;
@@ -1765,7 +1765,11 @@ impl SessionActor {
             Self::finish_cancelled_subagent_submit(accept, respond_to);
             return;
         }
-        if start_if_idle && self.turn_ctx.sampling_blocked && self.running.is_none() {
+        if start_if_idle
+            && self.turn_ctx.sampling_blocked
+            && self.running.is_none()
+            && self.holding_release.is_none()
+        {
             let _ = accept.send(Err("route is not sampleable".into()));
             let _ = respond_to.send(TurnOutcome::Error {
                 message: "model switch failed".into(),
@@ -1813,41 +1817,42 @@ impl SessionActor {
         }
         // Only idle input can be appended without changing queue/steer ordering.
         // New and reloaded children enter through this path before MCP preparation.
-        let registered = if self.running.is_none() && start_if_idle {
-            let registration = async {
-                let previous_items = self.turn_ctx.chat.items().await?;
-                let previous_ledger = self.turn_ctx.chat.usage_snapshot().await?;
-                let index = self.turn_ctx.chat.reserve_prompt_index().await?;
-                let TurnRequest::Prompt { text, image_spans } = &request else {
-                    unreachable!()
-                };
-                self.turn_ctx
-                    .chat
-                    .push_item(protocol::ConversationItem::User(protocol::UserItem {
-                        client_message: None,
-                        content: text.clone(),
-                        images: super::commands::image_refs_in_span_order(image_spans),
-                        prompt_index: Some(index),
-                        skill_invocation: None,
-                        created_at: None,
-                        interjection: false,
-                    }))
-                    .await?;
-                Ok::<_, chat::ChatError>((index, previous_items, previous_ledger))
-            }
-            .await;
-            match registration {
-                Ok(registered) => Some(registered),
-                Err(error) => {
-                    let message = error.to_string();
-                    let _ = accept.send(Err(message.clone()));
-                    let _ = respond_to.send(TurnOutcome::Error { message });
-                    return;
+        let registered =
+            if self.running.is_none() && self.holding_release.is_none() && start_if_idle {
+                let registration = async {
+                    let previous_items = self.turn_ctx.chat.items().await?;
+                    let previous_ledger = self.turn_ctx.chat.usage_snapshot().await?;
+                    let index = self.turn_ctx.chat.reserve_prompt_index().await?;
+                    let TurnRequest::Prompt { text, image_spans } = &request else {
+                        unreachable!()
+                    };
+                    self.turn_ctx
+                        .chat
+                        .push_item(protocol::ConversationItem::User(protocol::UserItem {
+                            client_message: None,
+                            content: text.clone(),
+                            images: super::commands::image_refs_in_span_order(image_spans),
+                            prompt_index: Some(index),
+                            skill_invocation: None,
+                            created_at: None,
+                            interjection: false,
+                        }))
+                        .await?;
+                    Ok::<_, chat::ChatError>((index, previous_items, previous_ledger))
                 }
-            }
-        } else {
-            None
-        };
+                .await;
+                match registration {
+                    Ok(registered) => Some(registered),
+                    Err(error) => {
+                        let message = error.to_string();
+                        let _ = accept.send(Err(message.clone()));
+                        let _ = respond_to.send(TurnOutcome::Error { message });
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
         if !self
             .deliver_subagent_accept(accept, accepted_id.clone(), hold)
             .await
@@ -1878,7 +1883,7 @@ impl SessionActor {
             .last_accepted
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(accepted_id);
-        if self.running.is_some() || !start_if_idle {
+        if self.running.is_some() || self.holding_release.is_some() || !start_if_idle {
             let _ = self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
             return;
         }
@@ -3538,7 +3543,7 @@ impl SessionActor {
                         original_input,
                         image_spans,
                     };
-                    if self.running.is_some() {
+                    if self.running.is_some() || self.holding_release.is_some() {
                         self.enqueue_prompt(prompt_id, request, respond_to, None);
                         continue;
                     }
