@@ -96,9 +96,11 @@ fn v1_agent(
                         Err(error) => return responder.respond_with_error(to_sdk(error)),
                     };
                     let rpc = crate::transport::RpcToken::fresh();
+                    let wire_id = agent_client_protocol::response_admit_key(responder.id());
                     let task_cell = cell.clone();
                     cell.arm_reply(
                         rpc,
+                        wire_id,
                         Box::new(move |result| match result {
                             Ok(response) => responder.respond(response),
                             Err(error) => responder.respond_with_error(to_sdk(error)),

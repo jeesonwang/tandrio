@@ -21,7 +21,7 @@ use crate::events::V1Events;
 use crate::limits::ServerLimits;
 use crate::resources::{OwnedResource, ResourceCleanupError, ResourceId, TurnLease};
 use crate::sdk_transport::WriteTicket;
-use crate::transport::{ConnectionId, OrderedOutbox, OutboundAction, ResourceOwner, RpcToken};
+use crate::transport::{ConnectionId, OrderedOutbox, ResourceOwner, RpcToken};
 
 pub struct RuntimeSession {
     pub handle: Arc<SessionHandle>,
@@ -35,6 +35,11 @@ pub(crate) type PromptReply = Box<
         ) -> Result<(), agent_client_protocol::Error>
         + Send,
 >;
+
+struct PendingReply {
+    wire_id: String,
+    send: PromptReply,
+}
 
 /// Filled with the real session id after `session/new` creates it.
 #[derive(Default)]
@@ -110,7 +115,8 @@ struct SessionInner {
     active_generation: AtomicU64,
     links: SessionLinks,
     owner: ResourceOwner,
-    replies: Mutex<HashMap<u64, PromptReply>>,
+    replies: Mutex<HashMap<u64, PendingReply>>,
+    usage: Mutex<V1Events>,
 }
 
 /// Registered session. Cleanup asks the shell handle to stop; it does not take
@@ -152,6 +158,7 @@ impl SessionCell {
                 links,
                 owner,
                 replies: Mutex::new(HashMap::new()),
+                usage: Mutex::new(V1Events::default()),
             }),
         }
     }
@@ -178,12 +185,14 @@ impl SessionCell {
         })
     }
 
-    pub(crate) fn arm_reply(&self, rpc: RpcToken, reply: PromptReply) {
-        self.inner
-            .replies
-            .lock()
-            .expect("replies")
-            .insert(rpc.raw(), reply);
+    pub(crate) fn arm_reply(&self, rpc: RpcToken, wire_id: String, reply: PromptReply) {
+        self.inner.replies.lock().expect("replies").insert(
+            rpc.raw(),
+            PendingReply {
+                wire_id,
+                send: reply,
+            },
+        );
     }
 
     pub(crate) fn fail_reply(&self, rpc: RpcToken, error: ProtocolError) {
@@ -194,7 +203,7 @@ impl SessionCell {
             .expect("replies")
             .remove(&rpc.raw())
         {
-            let _ = reply(Err(error));
+            let _ = (reply.send)(Err(error));
         }
     }
 
@@ -364,8 +373,32 @@ impl SessionCell {
                         }
                         _ => {}
                     }
-                    for update in V1Events::translate(&event)? {
-                        tickets.push(self.emit(session_id, update)?);
+                    let updates = match {
+                        let mut usage = self.inner.usage.lock().expect("usage");
+                        usage.translate(&event)
+                    } {
+                        Ok(updates) => updates,
+                        Err(error) => {
+                            return self
+                                .finish(rpc, Err(error), Some(events), tickets, Some(lease))
+                                .await;
+                        }
+                    };
+                    for update in updates {
+                        match self.emit(session_id, update) {
+                            Ok(ticket) => tickets.push(ticket),
+                            Err(error) => {
+                                return self
+                                    .finish(
+                                        rpc,
+                                        Err(error),
+                                        Some(events),
+                                        tickets,
+                                        Some(lease),
+                                    )
+                                    .await;
+                            }
+                        }
                     }
                 }
                 _ = sleep_deadline(deadline), if deadline.is_some() => break,
@@ -433,11 +466,15 @@ impl SessionCell {
             return Err(error);
         }
         let _gate = self.inner.links.response_gate.lock().await;
-        let ticket = self
+        let wire_id = self
             .inner
-            .links
-            .outbox
-            .enqueue(OutboundAction::Reply(rpc))?;
+            .replies
+            .lock()
+            .expect("replies")
+            .get(&rpc.raw())
+            .map(|pending| pending.wire_id.clone())
+            .unwrap_or_default();
+        let ticket = self.inner.links.outbox.enqueue_reply(rpc, &wire_id)?;
         self.send_reply(rpc, result)?;
         self.inner.links.outbox.written(ticket).await?;
         drop(_gate);
@@ -459,7 +496,7 @@ impl SessionCell {
         let Some(reply) = reply else {
             return Err(ProtocolError::internal("prompt reply was already sent"));
         };
-        reply(result).map_err(|error| ProtocolError::internal(error.to_string()))
+        (reply.send)(result).map_err(|error| ProtocolError::internal(error.to_string()))
     }
 }
 

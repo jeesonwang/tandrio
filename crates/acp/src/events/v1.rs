@@ -11,10 +11,16 @@ use tools::{
 
 use crate::error::AcpResult;
 
-pub(crate) struct V1Events;
+/// Remembers the latest context count and window so a usage frame is
+/// `{ used, size: window }`. A window event must not publish `used: 0`.
+#[derive(Default)]
+pub(crate) struct V1Events {
+    used: Option<u64>,
+    window: Option<u64>,
+}
 
 impl V1Events {
-    pub(crate) fn translate(event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
+    pub(crate) fn translate(&mut self, event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
         Ok(match event {
             SessionEvent::TextDelta { text } => {
                 vec![v1::SessionUpdate::AgentMessageChunk(chunk(text, "agent"))]
@@ -111,14 +117,9 @@ impl V1Events {
                         .collect(),
                 ))]
             }
-            SessionEvent::Usage { used_tokens } => vec![v1::SessionUpdate::UsageUpdate(
-                v1::UsageUpdate::new(*used_tokens, (*used_tokens).max(1)),
-            )],
+            SessionEvent::Usage { used_tokens } => self.usage(Some(*used_tokens), None),
             SessionEvent::ModelWindows { context_window, .. } => {
-                vec![v1::SessionUpdate::UsageUpdate(v1::UsageUpdate::new(
-                    0,
-                    *context_window,
-                ))]
+                self.usage(None, Some(*context_window))
             }
             SessionEvent::Notice { text } => notice(v1::NoticeSeverity::Info, text, None),
             SessionEvent::Error { message } => {
@@ -234,6 +235,23 @@ impl V1Events {
             | SessionEvent::SubagentTranscript { .. }
             | SessionEvent::DisplayStarted { .. } => Vec::new(),
         })
+    }
+
+    fn usage(&mut self, used: Option<u64>, window: Option<u64>) -> Vec<v1::SessionUpdate> {
+        if let Some(used) = used {
+            self.used = Some(used);
+        }
+        if let Some(window) = window {
+            self.window = Some(window);
+        }
+        match (self.used, self.window) {
+            (Some(used), Some(size)) => {
+                vec![v1::SessionUpdate::UsageUpdate(v1::UsageUpdate::new(
+                    used, size,
+                ))]
+            }
+            _ => Vec::new(),
+        }
     }
 }
 

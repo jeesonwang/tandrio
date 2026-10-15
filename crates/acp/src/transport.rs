@@ -168,6 +168,8 @@ struct Reservation {
     admitted: bool,
     ticket: WriteTicket,
     token: Option<u64>,
+    /// JSON-RPC admit key for a prompt reply. `None` matches the next response.
+    response_id: Option<String>,
 }
 
 struct ItemAccount {
@@ -237,12 +239,9 @@ impl TransportBudgetHook for OutboxState {
         let control = matches!(kind, AdmitKind::Response(_) | AdmitKind::Other);
         let matched_ticket = {
             let mut items = self.items.lock().expect("outbox items");
-            let found = items.reservations.iter_mut().find(|reservation| {
-                !reservation.admitted
-                    && !reservation.claimed
-                    && reservation_matches(&kind, reservation.kind)
-            });
-            if let Some(reservation) = found {
+            let index = claim_index(&items, &kind);
+            if let Some(index) = index {
+                let reservation = &mut items.reservations[index];
                 reservation.claimed = true;
                 Some(reservation.ticket)
             } else if !items.fits(
@@ -359,11 +358,31 @@ impl TransportBudgetHook for OutboxState {
     }
 }
 
-fn reservation_matches(kind: &AdmitKind, reserved: ReserveKind) -> bool {
+fn claim_index(items: &ItemAccount, kind: &AdmitKind) -> Option<usize> {
+    if let AdmitKind::Response(id) = kind {
+        if let Some(index) = items.reservations.iter().position(|reservation| {
+            !reservation.admitted
+                && !reservation.claimed
+                && reservation.kind == ReserveKind::Reply
+                && reservation.response_id.as_deref() == Some(id.as_str())
+        }) {
+            return Some(index);
+        }
+    }
+    items.reservations.iter().position(|reservation| {
+        !reservation.admitted && !reservation.claimed && reservation_matches(kind, reservation)
+    })
+}
+
+fn reservation_matches(kind: &AdmitKind, reservation: &Reservation) -> bool {
     match kind {
-        AdmitKind::Notification => reserved == ReserveKind::Notification,
-        AdmitKind::Request => reserved == ReserveKind::Request,
-        AdmitKind::Response(_) => reserved == ReserveKind::Reply,
+        AdmitKind::Notification => reservation.kind == ReserveKind::Notification,
+        AdmitKind::Request => reservation.kind == ReserveKind::Request,
+        // An unbound reply still matches whichever response arrives next.
+        // A bound reply is claimed only by `claim_index`'s id match above.
+        AdmitKind::Response(_) => {
+            reservation.kind == ReserveKind::Reply && reservation.response_id.is_none()
+        }
         AdmitKind::Other => false,
     }
 }
@@ -429,6 +448,19 @@ impl OrderedOutbox {
     }
 
     pub fn enqueue(&self, action: OutboundAction) -> AcpResult<WriteTicket> {
+        self.enqueue_reserved(action, None)
+    }
+
+    /// Reserve a prompt reply that only this request's wire id can claim.
+    pub fn enqueue_reply(&self, token: RpcToken, wire_id: &str) -> AcpResult<WriteTicket> {
+        self.enqueue_reserved(OutboundAction::Reply(token), Some(wire_id.to_string()))
+    }
+
+    fn enqueue_reserved(
+        &self,
+        action: OutboundAction,
+        response_id: Option<String>,
+    ) -> AcpResult<WriteTicket> {
         let bytes = action.estimated_bytes();
         let control = action.is_control();
         let kind = match action.kind_tag() {
@@ -451,6 +483,7 @@ impl OrderedOutbox {
             admitted: false,
             ticket,
             token: None,
+            response_id,
         });
         Ok(ticket)
     }

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -118,6 +118,7 @@ pub struct ShellSessionFactory {
     storage: SessionStorageLayout,
     sampler_factory: Option<Arc<dyn Fn() -> SamplerHandle + Send + Sync>>,
     max_turns: Option<u32>,
+    route: Option<RouteSnapshot>,
 }
 
 impl ShellSessionFactory {
@@ -126,6 +127,7 @@ impl ShellSessionFactory {
             storage,
             sampler_factory: None,
             max_turns: None,
+            route: None,
         }
     }
 
@@ -139,6 +141,12 @@ impl ShellSessionFactory {
         F: Fn() -> SamplerHandle + Send + Sync + 'static,
     {
         self.sampler_factory = Some(Arc::new(factory));
+        self
+    }
+
+    /// Publish this route as the live model so window changes emit `ModelWindows`.
+    pub fn with_route(mut self, route: RouteSnapshot) -> Self {
+        self.route = Some(route);
         self
     }
 }
@@ -164,6 +172,10 @@ impl SessionFactory for ShellSessionFactory {
             .with_backends(bindings.workspace.clone(), bindings.backends.clone());
         if let Some(factory) = &self.sampler_factory {
             wiring = wiring.with_sampler_override(factory());
+        }
+        if let Some(route) = self.route.clone() {
+            wiring.active_route = Some(route.clone());
+            wiring.live_route = Some(Arc::new(Mutex::new(route)));
         }
         let handle = AgentHost::new_session_in_workspace(
             bindings.workspace.clone(),

@@ -11,8 +11,12 @@ use acp::{
 };
 use chat::client_insert_fault::{self, InsertPoint};
 use protocol::{ConversationResponse, StopReason, ToolCall};
-use sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedProbe, ScriptedResponse};
+use sampler::EndpointUpdate;
+use sampler::{
+    scripted_handle, SamplerHandle, SamplingError, SamplingEvent, ScriptedProbe, ScriptedResponse,
+};
 use serde_json::{json, Value};
+use shell::RouteSnapshot;
 use tokio::time::timeout;
 
 mod common;
@@ -23,6 +27,8 @@ use common::trace::Trace;
 struct Scripts {
     queue: Arc<Mutex<VecDeque<Vec<ScriptedResponse>>>>,
     probes: Arc<Mutex<Vec<ScriptedProbe>>>,
+    handles: Arc<Mutex<Vec<SamplerHandle>>>,
+    route: Option<RouteSnapshot>,
 }
 
 impl Scripts {
@@ -30,12 +36,15 @@ impl Scripts {
         Self {
             queue: Arc::new(Mutex::new(VecDeque::from(sessions))),
             probes: Arc::new(Mutex::new(Vec::new())),
+            handles: Arc::new(Mutex::new(Vec::new())),
+            route: None,
         }
     }
 
     fn factory(&self, root: &Path, max_turns: Option<u32>) -> Arc<dyn SessionFactory> {
         let queue = Arc::clone(&self.queue);
         let probes = Arc::clone(&self.probes);
+        let handles = Arc::clone(&self.handles);
         let mut factory = ShellSessionFactory::new(SessionStorageLayout {
             root: root.to_path_buf(),
         })
@@ -47,10 +56,14 @@ impl Scripts {
                 .unwrap_or_default();
             let (handle, probe) = scripted_handle(scripts);
             probes.lock().expect("probes").push(probe);
+            handles.lock().expect("handles").push(handle.clone());
             handle
         });
         if let Some(max_turns) = max_turns {
             factory = factory.with_max_turns(max_turns);
+        }
+        if let Some(route) = self.route.clone() {
+            factory = factory.with_route(route);
         }
         Arc::new(factory)
     }
@@ -687,6 +700,34 @@ async fn v1_two_workspaces_prompt_in_parallel() {
     assert!(text.contains("beta"), "{text}");
 }
 
+fn live_route(context_window: u64) -> RouteSnapshot {
+    RouteSnapshot {
+        route_name: "local".into(),
+        model_id: "nanobuild".into(),
+        endpoint: EndpointUpdate {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            api_key: None,
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "nanobuild".into(),
+            context_window,
+            max_completion_tokens: 4_096,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: false,
+        },
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: std::collections::BTreeMap::new(),
+    }
+}
+
 fn done_turn_with(text: &str) -> ScriptedResponse {
     let mut response = ConversationResponse::assistant(text, vec![]);
     response.stop_reason = Some(StopReason::Stop);
@@ -700,4 +741,203 @@ fn done_turn_with(text: &str) -> ScriptedResponse {
             response,
         },
     ])
+}
+
+fn witness_turn() -> ScriptedResponse {
+    let mut events = Vec::new();
+    for index in 0..6 {
+        events.push(SamplingEvent::ReasoningDelta {
+            request_id: String::new(),
+            text: format!("WITNESS-{index}"),
+        });
+    }
+    let mut response = ConversationResponse::assistant("WITNESS", vec![]);
+    response.stop_reason = Some(StopReason::Stop);
+    events.push(SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    });
+    ScriptedResponse::Events(events)
+}
+
+fn usage_updates(trace: &Trace) -> Vec<Value> {
+    trace
+        .frames
+        .iter()
+        .filter(|frame| frame["method"] == "session/update")
+        .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "usage_update")
+        .map(|frame| frame["params"]["update"].clone())
+        .collect()
+}
+
+fn frame_position(trace: &Trace, id: &str) -> Option<usize> {
+    trace.frames.iter().position(|frame| {
+        frame["id"].as_str() == Some(id)
+            && (frame.get("result").is_some() || frame.get("error").is_some())
+    })
+}
+
+/// Context window is `size`. A later window event must not publish `used: 0`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_usage_reports_window_not_used_count() {
+    const WINDOW: u64 = 777_777;
+    let mut scripts = Scripts::new(vec![vec![done_turn()]]);
+    scripts.route = Some(live_route(256_000));
+    let (mut gateway, _, scripts) = start(scripts, None).await;
+    let session = open(&mut gateway).await;
+    {
+        let handles = scripts.handles.lock().expect("handles");
+        handles[0].test_set_runtime_windows(WINDOW, 4_096);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let response = gateway
+        .call(
+            "session/prompt",
+            prompt(&session, json!([text_block("usage")])),
+        )
+        .await;
+    assert_eq!(stop_reason(&response), "end_turn", "{response}");
+    let updates = usage_updates(gateway.trace());
+    assert!(
+        !updates.is_empty(),
+        "expected usage_update frames: {}",
+        trace_of(&gateway)
+    );
+    for update in &updates {
+        assert_eq!(
+            update["size"].as_u64(),
+            Some(WINDOW),
+            "size is the context window, not used: {update} in {}",
+            trace_of(&gateway)
+        );
+        assert_ne!(
+            update["used"].as_u64(),
+            Some(0),
+            "a window event must not clear used: {updates:?}"
+        );
+    }
+}
+
+/// Exhausting the outbox must still finish this turn before a queued successor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_exhausted_outbox_keeps_terminal_ahead_of_next_turn() {
+    let scripts = Scripts::new(vec![vec![witness_turn(), done_turn_with("NEXT-TURN")]]);
+    let limits = ServerLimits {
+        outbound_items: 2,
+        outbound_reserved_items: 0,
+        outbound_bytes: 1024 * 1024,
+        outbound_reserved_bytes: 0,
+        ..ServerLimits::default()
+    };
+    let home = tempfile::tempdir().expect("budget home");
+    let factory = scripts.factory(home.path(), None);
+    let mut gateway =
+        AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, factory, home).await;
+    let init = gateway.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let session = open(&mut gateway).await;
+
+    gateway.gate().pause();
+    gateway
+        .begin_call_id(
+            "budget",
+            "session/prompt",
+            prompt(&session, json!([text_block("fill")])),
+        )
+        .await;
+    let filled = timeout(Duration::from_secs(3), async {
+        loop {
+            if gateway.outbox_queued_bytes() > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(filled.is_ok(), "the turn never reserved an outbound slot");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    gateway.gate().resume();
+
+    let found = timeout(Duration::from_secs(4), async {
+        loop {
+            if frame_position(gateway.trace(), "budget").is_some() {
+                return;
+            }
+            gateway.collect().await;
+        }
+    })
+    .await;
+    assert!(
+        found.is_ok(),
+        "exhausted outbox dropped this turn's terminal response, so the next turn can pass it: {}",
+        trace_of(&gateway)
+    );
+    let trace = gateway.trace().clone();
+    let budget_at = frame_position(&trace, "budget").expect("budget frame");
+    assert!(
+        trace.frames[..budget_at]
+            .iter()
+            .any(|frame| frame["method"] == "session/update"),
+        "terminal response was written before this turn's notifications: {}",
+        trace_of(&gateway)
+    );
+    gateway
+        .begin_call_id(
+            "next",
+            "session/prompt",
+            prompt(&session, json!([text_block("queued-next")])),
+        )
+        .await;
+    let next = gateway.wait_id("next").await;
+    let next_at = frame_position(gateway.trace(), "next").expect("next frame");
+    assert!(
+        budget_at < next_at,
+        "next queued turn passed this turn's terminal state: {next} {}",
+        trace_of(&gateway)
+    );
+}
+
+/// The prompt reply ticket has to flush with that request's wire id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_prompt_reply_waits_for_its_wire_id() {
+    let scripts = Scripts::new(vec![vec![done_turn(), done_turn_with("after-wire")]]);
+    let (mut gateway, _, _) = start(scripts, None).await;
+    let session = open(&mut gateway).await;
+    let decoy = gateway
+        .outbox()
+        .enqueue(acp::OutboundAction::Reply(AcpTestRig::fresh_token()))
+        .expect("decoy reply reservation");
+    gateway
+        .begin_call_id(
+            "prompt-wire",
+            "session/prompt",
+            prompt(&session, json!([text_block("wire")])),
+        )
+        .await;
+    let admitted = gateway.response_ticket("prompt-wire").await;
+    assert_ne!(
+        admitted, decoy,
+        "prompt reply ticket must be bound to prompt-wire, not an earlier response reservation"
+    );
+    let response = gateway.wait_id("prompt-wire").await;
+    assert_eq!(stop_reason(&response), "end_turn", "{response}");
+    let next = gateway
+        .call(
+            "session/prompt",
+            prompt(&session, json!([text_block("after-wire")])),
+        )
+        .await;
+    assert_eq!(stop_reason(&next), "end_turn", "{next}");
+    let trace = gateway.trace();
+    let first = frame_position(trace, "prompt-wire").expect("prompt frame");
+    let second = trace
+        .frames
+        .iter()
+        .position(|frame| frame["result"]["stopReason"].is_string() && frame["id"] != "prompt-wire")
+        .expect("second prompt frame");
+    assert!(
+        first < second,
+        "ReleaseTurn ran before the bound prompt response flushed: {}",
+        trace_of(&gateway)
+    );
 }
