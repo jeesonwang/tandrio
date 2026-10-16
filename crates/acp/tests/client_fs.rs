@@ -14,8 +14,9 @@ use shell::ChangesLedger;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    BackendErrorKind, ExecutionOwner, FileBackend, FileChangeCall, FileIntent, PathIdentity,
-    SessionPolicy, TextSnapshot, Tool, ToolContext, WritePathGuard, WritePrecondition,
+    workspace_mutations, BackendErrorKind, ExecutionOwner, FileBackend, FileChangeCall, FileIntent,
+    PathIdentity, SessionPolicy, TextSnapshot, Tool, ToolContext, WritePathGuard,
+    WritePrecondition,
 };
 
 mod common;
@@ -48,6 +49,13 @@ impl Editor {
             .expect("editor")
             .insert(path.display().to_string(), text.to_string());
         Arc::clone(self)
+    }
+
+    fn note_answered(&self, id: &Value) {
+        self.answered
+            .lock()
+            .expect("answered")
+            .insert(id.to_string());
     }
 
     fn text(&self, path: &Path) -> String {
@@ -447,6 +455,500 @@ async fn unsaved_buffer_and_four_capability_combinations() {
     answer_held_writes(&mut rig, &editor).await;
     assert_eq!(editor.text(&note), EDITOR_AFTER);
     assert_eq!(std::fs::read_to_string(&note).unwrap(), DISK_ORIGINAL);
+}
+
+#[tokio::test]
+async fn review_fix_internal_error_after_sent_write_stays_quarantined() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("internal.txt");
+    let editor = Editor::new().insert(&path, "before");
+    let detail = "response to `fs/write_text_file` never received: Canceled";
+    let (ctx, logical) = client.context_for(&path, CancellationToken::new());
+    let task = tokio::spawn(async move {
+        ctx.commit_text(&logical, "after", WritePrecondition::None)
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    editor.note_answered(&id);
+    client
+        .rig
+        .send_value(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32603, "message": "Internal error", "data": detail}
+        }))
+        .await;
+    let err = task.await.expect("write task").unwrap_err();
+    assert_eq!(
+        err.kind(),
+        BackendErrorKind::CommitUnknown,
+        "internal error after send must stay commit_unknown, not clear the path: {err}"
+    );
+    assert!(
+        err.to_string().contains("never received"),
+        "sdk error data must stay visible so a channel drop is not a client rejection: {err}"
+    );
+    assert!(!err.proved_unstarted());
+    assert!(!err.operation_id.as_deref().unwrap_or("").is_empty());
+    assert!(
+        client_quarantined(&path),
+        "uncertain write must quarantine the path"
+    );
+    let writes = fs_count(&client.rig, "fs/write_text_file");
+    let (retry_ctx, retry_path) = client.context_for(&path, CancellationToken::new());
+    let retry = tokio::spawn(async move {
+        retry_ctx
+            .commit_text(&retry_path, "again", WritePrecondition::None)
+            .await
+    });
+    let retried = tokio::time::timeout(Duration::from_secs(2), retry)
+        .await
+        .expect("retry must not wait on another client write")
+        .expect("retry task");
+    assert!(
+        matches!(retried, Err(ref err) if err.kind() == BackendErrorKind::Conflict),
+        "the same path must not be written again: {retried:?}"
+    );
+    client.rig.collect().await;
+    assert_eq!(
+        fs_count(&client.rig, "fs/write_text_file"),
+        writes,
+        "commit_unknown must not send a second write"
+    );
+}
+
+#[tokio::test]
+async fn review_fix_peer_loop_dropped_reply_stays_quarantined() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("dropped-reply.txt");
+    let (ctx, logical) = client.context_for(&path, CancellationToken::new());
+    let task = tokio::spawn(async move {
+        ctx.commit_text(&logical, "after", WritePrecondition::None)
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    client
+        .rig
+        .send_value(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32603, "message": "peer loop dropped the reply"}
+        }))
+        .await;
+    let err = task.await.expect("write task").unwrap_err();
+    assert_eq!(
+        err.kind(),
+        BackendErrorKind::CommitUnknown,
+        "peer loop dropped the reply after send must stay commit_unknown: {err}"
+    );
+    assert!(
+        err.to_string().contains("peer loop dropped the reply"),
+        "{err}"
+    );
+    assert!(client_quarantined(&path));
+    let writes = fs_count(&client.rig, "fs/write_text_file");
+    let (retry_ctx, retry_path) = client.context_for(&path, CancellationToken::new());
+    let retry = tokio::time::timeout(Duration::from_secs(2), async move {
+        retry_ctx
+            .commit_text(&retry_path, "again", WritePrecondition::None)
+            .await
+    })
+    .await
+    .expect("retry must not send another write");
+    assert!(
+        matches!(retry, Err(ref err) if err.kind() == BackendErrorKind::Conflict),
+        "dropped reply must not allow the same path to be written again: {retry:?}"
+    );
+    client.rig.collect().await;
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), writes);
+}
+
+#[tokio::test]
+async fn review_fix_late_internal_error_keeps_timeout_quarantine() {
+    let mut client = RunningClient::start(Duration::from_millis(300)).await;
+    let path = client.touch("late-internal.txt");
+    let (ctx, logical) = client.context_for(&path, CancellationToken::new());
+    let task = tokio::spawn(async move {
+        ctx.commit_text(&logical, "after", WritePrecondition::None)
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    let err = task.await.expect("write task").unwrap_err();
+    assert_eq!(err.kind(), BackendErrorKind::CommitUnknown, "{err}");
+    assert!(
+        client.rig.pending_reverse_requests() >= 1,
+        "a sent write keeps its lease until the client answers"
+    );
+    client
+        .rig
+        .send_value(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32603,
+                "message": "Internal error",
+                "data": "response to `fs/write_text_file` never received: Canceled"
+            }
+        }))
+        .await;
+    wait_pending(&client.rig, 0).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        client_quarantined(&path),
+        "a late internal error must not clear a quarantine the timeout already recorded"
+    );
+    let writes = fs_count(&client.rig, "fs/write_text_file");
+    let (retry_ctx, retry_path) = client.context_for(&path, CancellationToken::new());
+    let retry = tokio::time::timeout(Duration::from_secs(2), async move {
+        retry_ctx
+            .commit_text(&retry_path, "again", WritePrecondition::None)
+            .await
+    })
+    .await
+    .expect("retry must not wait to send another write");
+    assert!(
+        matches!(retry, Err(ref err) if err.kind() == BackendErrorKind::Conflict),
+        "the same path must not be written again: {retry:?}"
+    );
+    client.rig.collect().await;
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), writes);
+}
+
+#[tokio::test]
+async fn review_fix_dropped_response_channel_stays_quarantined() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("channel-drop.txt");
+    let (ctx, logical) = client.context_for(&path, CancellationToken::new());
+    let task = tokio::spawn(async move {
+        ctx.commit_text(&logical, "after", WritePrecondition::None)
+            .await
+    });
+    let _id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    client.rig.close_client().await;
+    let err = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("dropped response channel must finish the sent write")
+        .expect("write task")
+        .unwrap_err();
+    assert_eq!(
+        err.kind(),
+        BackendErrorKind::CommitUnknown,
+        "dropped sdk response channel after send must stay commit_unknown: {err}"
+    );
+    assert!(
+        err.to_string().contains("incoming_transport_closed")
+            || err.to_string().contains("never received")
+            || err.to_string().contains("peer loop dropped the reply"),
+        "sdk error data must stay on the uncertain write: {err}"
+    );
+    assert!(!err.operation_id.as_deref().unwrap_or("").is_empty());
+    assert!(
+        client_quarantined(&path),
+        "dropped response channel must leave the path quarantined"
+    );
+    let (retry_ctx, retry_path) = client.context_for(&path, CancellationToken::new());
+    let retry = tokio::time::timeout(Duration::from_secs(2), async move {
+        retry_ctx
+            .commit_text(&retry_path, "again", WritePrecondition::None)
+            .await
+    })
+    .await
+    .expect("quarantine must reject the retry without another receipt");
+    assert!(
+        matches!(retry, Err(ref err) if err.kind() == BackendErrorKind::Conflict),
+        "the same path must not be written again: {retry:?}"
+    );
+}
+
+#[tokio::test]
+async fn review_fix_explicit_rejection_keeps_sdk_data_and_can_retry() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let editor = Editor::new();
+    let rejected = client.touch("rejected.txt");
+    editor.insert(&rejected, "before");
+    let (ctx, logical) = client.context_for(&rejected, CancellationToken::new());
+    let task = tokio::spawn(async move {
+        ctx.commit_text(&logical, "nope", WritePrecondition::None)
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    editor.note_answered(&id);
+    client
+        .rig
+        .send_value(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32602,
+                "message": "rejected",
+                "data": {"reason": "client refused"}
+            }
+        }))
+        .await;
+    let err = task.await.expect("write task").unwrap_err();
+    assert_ne!(
+        err.kind(),
+        BackendErrorKind::CommitUnknown,
+        "invalid params proves the write did not happen: {err}"
+    );
+    assert!(
+        err.to_string().contains("client refused"),
+        "rejection data must stay visible so it is not an internal channel loss: {err}"
+    );
+    assert!(
+        !client_quarantined(&rejected),
+        "an explicit rejection clears quarantine"
+    );
+    let writes = fs_count(&client.rig, "fs/write_text_file");
+    let (retry_ctx, retry_path) = client.context_for(&rejected, CancellationToken::new());
+    let retry_task = tokio::spawn(async move {
+        retry_ctx
+            .commit_text(&retry_path, "later", WritePrecondition::None)
+            .await
+    });
+    drive(&mut client.rig, &editor, Drive::All, retry_task)
+        .await
+        .expect("explicit rejection allows another write");
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), writes + 1);
+
+    let missing = client.touch("missing.txt");
+    let (ctx, logical) = client.context_for(&missing, CancellationToken::new());
+    let task = tokio::spawn(async move {
+        ctx.commit_text(&logical, "nope", WritePrecondition::None)
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", writes + 2).await;
+    client
+        .rig
+        .send_value(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32002, "message": "missing", "data": {"uri": "missing.txt"}}
+        }))
+        .await;
+    let err = task.await.expect("write task").unwrap_err();
+    assert_eq!(err.kind(), BackendErrorKind::NotFound, "{err}");
+    assert!(
+        err.to_string().contains("missing.txt"),
+        "resource-not-found data must stay visible: {err}"
+    );
+    assert!(!client_quarantined(&missing));
+}
+
+#[tokio::test]
+async fn review_fix_revision_reread_cancel_is_before_start() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("reread-cancel.txt");
+    let editor = Editor::new().insert(&path, "before");
+    let (read_ctx, logical) = client.context_for(&path, CancellationToken::new());
+    let read_task = tokio::spawn(async move { read_ctx.read_text_snapshot(&logical).await });
+    let snapshot = drive(&mut client.rig, &editor, Drive::All, read_task)
+        .await
+        .expect("revision read");
+    let revision = match snapshot {
+        TextSnapshot::Present { revision, .. } => revision,
+        TextSnapshot::Missing => panic!("revision read looked missing"),
+    };
+    let reads_before = fs_count(&client.rig, "fs/read_text_file");
+    let writes_before = fs_count(&client.rig, "fs/write_text_file");
+    let cancel = CancellationToken::new();
+    let (ctx, logical) = client.context_for(&path, cancel.clone());
+    let task = tokio::spawn(async move {
+        ctx.commit_text(
+            &logical,
+            "after",
+            WritePrecondition::CheckRevision(revision),
+        )
+        .await
+    });
+    wait_method_id(&mut client.rig, "fs/read_text_file", reads_before + 1).await;
+    cancel.cancel();
+    let err = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("cancel during the revision reread must finish")
+        .expect("write task")
+        .unwrap_err();
+    assert!(
+        err.proved_unstarted(),
+        "cancel during CheckRevision reread, before the write is sent, must be cancelled_before_start: {err:?}"
+    );
+    assert_eq!(err.kind(), BackendErrorKind::Cancelled, "{err:?}");
+    assert!(
+        err.operation_id.as_deref().unwrap_or("").is_empty(),
+        "pre-write cancel must not invent an operation id: {err:?}"
+    );
+    client.rig.collect().await;
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), writes_before);
+    assert!(
+        !client_quarantined(&path),
+        "pre-write cancel must not quarantine the path"
+    );
+    let (retry_ctx, retry_path) = client.context_for(&path, CancellationToken::new());
+    let retry_task = tokio::spawn(async move {
+        retry_ctx
+            .commit_text(&retry_path, "after", WritePrecondition::None)
+            .await
+    });
+    drive(&mut client.rig, &editor, Drive::All, retry_task)
+        .await
+        .expect("path stays writable after a proved stop");
+    assert_eq!(
+        fs_count(&client.rig, "fs/write_text_file"),
+        writes_before + 1
+    );
+}
+
+#[tokio::test]
+async fn review_fix_read_timeout_releases_lease_without_quarantine() {
+    let mut client = RunningClient::start(Duration::from_millis(300)).await;
+    let path = client.touch("read-timeout.txt");
+    let editor = Editor::new().insert(&path, "before");
+    let baseline = client.rig.pending_reverse_requests();
+    let (ctx, logical) = client.context_for(&path, CancellationToken::new());
+    let read = tokio::time::timeout(Duration::from_secs(2), async move {
+        ctx.read_text_snapshot(&logical).await
+    })
+    .await;
+    let err = read
+        .expect("read hangs past the short RPC deadline")
+        .unwrap_err();
+    assert_ne!(
+        err.kind(),
+        BackendErrorKind::CommitUnknown,
+        "a timed out read is not a commit quarantine: {err}"
+    );
+    assert!(
+        err.to_string().contains("timed out"),
+        "read must fail because caps.timeout was reached: {err}"
+    );
+    assert!(!client_quarantined(&path));
+    wait_pending(&client.rig, baseline).await;
+
+    let (read_ctx, logical) = client.context_for(&path, CancellationToken::new());
+    let read_task = tokio::spawn(async move { read_ctx.read_text_snapshot(&logical).await });
+    let snapshot = drive(&mut client.rig, &editor, Drive::All, read_task)
+        .await
+        .expect("read after the timed out lease was released");
+    let revision = match snapshot {
+        TextSnapshot::Present { revision, .. } => revision,
+        TextSnapshot::Missing => panic!("file looked missing"),
+    };
+    let reads_before = fs_count(&client.rig, "fs/read_text_file");
+    let writes_before = fs_count(&client.rig, "fs/write_text_file");
+    let (ctx, logical) = client.context_for(&path, CancellationToken::new());
+    let reread = tokio::time::timeout(Duration::from_secs(2), async move {
+        ctx.commit_text(
+            &logical,
+            "after",
+            WritePrecondition::CheckRevision(revision),
+        )
+        .await
+    })
+    .await;
+    let err = reread
+        .expect("revision reread hangs past the short RPC deadline")
+        .unwrap_err();
+    assert_ne!(
+        err.kind(),
+        BackendErrorKind::CommitUnknown,
+        "a timed out revision reread must not record commit quarantine: {err}"
+    );
+    assert!(err.to_string().contains("timed out"), "{err}");
+    client.rig.collect().await;
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), writes_before);
+    assert!(reads_before < fs_count(&client.rig, "fs/read_text_file"));
+    assert!(!client_quarantined(&path));
+    wait_pending(&client.rig, baseline).await;
+
+    let (retry_ctx, retry_path) = client.context_for(&path, CancellationToken::new());
+    let retry_task = tokio::spawn(async move {
+        retry_ctx
+            .commit_text(&retry_path, "after", WritePrecondition::None)
+            .await
+    });
+    drive(&mut client.rig, &editor, Drive::All, retry_task)
+        .await
+        .expect("read timeout must release the path lock");
+    assert_eq!(
+        fs_count(&client.rig, "fs/write_text_file"),
+        writes_before + 1
+    );
+}
+
+struct RunningClient {
+    rig: AcpTestRig,
+    cwd: PathBuf,
+    files: Arc<dyn FileBackend>,
+}
+
+impl RunningClient {
+    async fn start(timeout: Duration) -> Self {
+        let mut rig = AcpTestRig::start(ProtocolFlavor::V1).await;
+        let cwd = std::fs::canonicalize(rig.cwd()).unwrap();
+        rig.set_client_capabilities(json!({"fs": {"readTextFile": true, "writeTextFile": true}}));
+        let init = rig.initialize().await;
+        assert!(init.get("result").is_some(), "{init}");
+        let workspace =
+            tools::WorkspaceIdentity::new("editor-ns".into(), cwd.clone(), vec![]).unwrap();
+        let files: Arc<dyn FileBackend> = Arc::new(ClientFileBackend::new(
+            rig.gateway().peer(),
+            "sess-editor".into(),
+            workspace,
+            FsCaps::new(true, true)
+                .with_peer(rig.gateway().peer(), "sess-editor")
+                .with_timeout(timeout),
+        ));
+        Self { rig, cwd, files }
+    }
+
+    fn touch(&self, name: &str) -> PathBuf {
+        let path = self.cwd.join(name);
+        std::fs::write(&path, DISK_ORIGINAL).unwrap();
+        path
+    }
+
+    fn context_for(&self, path: &Path, cancel: CancellationToken) -> (ToolContext, PathBuf) {
+        let (mut ctx, _) = context(&self.cwd, Arc::clone(&self.files));
+        ctx.cancel = cancel;
+        (ctx, path.to_path_buf())
+    }
+}
+
+fn client_quarantined(path: &Path) -> bool {
+    workspace_mutations().is_quarantined(&"client".to_string(), path)
+}
+
+async fn wait_method_id(rig: &mut AcpTestRig, method: &str, count: usize) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        rig.collect().await;
+        let frames = fs_frames(rig, method);
+        if frames.len() >= count {
+            return frames[count - 1]["id"].clone();
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!(
+                "did not see {count} {method} frames; trace={}",
+                trace_text(rig)
+            );
+        }
+    }
+}
+
+async fn wait_pending(rig: &AcpTestRig, target: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if rig.pending_reverse_requests() == target {
+            return;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!(
+                "pending reverse requests stayed at {}, want {target}",
+                rig.pending_reverse_requests()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn context(cwd: &Path, files: Arc<dyn FileBackend>) -> (ToolContext, Arc<ChangesLedger>) {

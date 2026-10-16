@@ -194,6 +194,10 @@ impl AcpTestRig {
         self.peer.send_value(value).await;
     }
 
+    pub async fn close_client(&mut self) {
+        self.peer.shutdown().await;
+    }
+
     pub async fn write_raw(&mut self, bytes: &[u8]) {
         self.peer.write_raw(bytes).await;
     }

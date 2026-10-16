@@ -128,6 +128,11 @@ impl Peer {
         self.writer.flush().await.expect("flush raw frame");
     }
 
+    /// Close the client write half so the agent observes incoming EOF.
+    pub async fn shutdown(&mut self) {
+        let _ = self.writer.shutdown().await;
+    }
+
     pub async fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.begin_call(method, params).await;
         self.wait_id(&id, Duration::from_secs(10)).await

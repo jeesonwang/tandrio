@@ -551,7 +551,12 @@ impl McpInteractionHandler for DeclineInteraction {
 }
 
 pub(crate) fn from_sdk(error: Error) -> ProtocolError {
-    ProtocolError::new(i32::from(error.code), error.message)
+    // SDK channel loss is `-32603` "Internal error" with the real cause in `data`.
+    let mut mapped = ProtocolError::new(i32::from(error.code), error.message);
+    if let Some(data) = error.data {
+        mapped = mapped.with_data(data);
+    }
+    mapped
 }
 
 pub(crate) fn to_sdk(error: ProtocolError) -> Error {

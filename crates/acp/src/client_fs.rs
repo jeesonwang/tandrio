@@ -196,21 +196,37 @@ impl FileBackend for ClientFileBackend {
             path.logical_path.clone(),
         ))
         .map_err(|err| BackendError::io(err.to_string()))?;
-        // Cleanup of the reverse-request lease cancels its token. A child keeps
-        // the caller's token alive for the next read on this operation.
-        match self
-            .peer
-            .request(
+        // A read is not a mutation. The short RPC deadline fails it and drops
+        // the reverse-request lease. Cancelling the child does not cancel the
+        // caller's token, and a sent write does not use this deadline.
+        let cancel = op.cancel.child_token();
+        let result = tokio::select! {
+            biased;
+            result = self.peer.request(
                 ClientMethod::ReadTextFile,
                 params,
                 self.owner(&session_id),
-                op.cancel.child_token(),
-            )
-            .await
-        {
+                cancel.clone(),
+            ) => result,
+            _ = op.cancel.cancelled() => {
+                cancel.cancel();
+                return Err(BackendError::cancelled_before_start());
+            }
+            _ = tokio::time::sleep(self.caps.timeout) => {
+                cancel.cancel();
+                return Err(BackendError::io(format!(
+                    "client read timed out after {}ms",
+                    self.caps.timeout.as_millis()
+                )));
+            }
+        };
+        match result {
             Ok(value) => snapshot_from_read(&value),
             Err(error) if error.code == ProtocolError::RESOURCE_NOT_FOUND => {
                 Ok(TextSnapshot::Missing)
+            }
+            Err(error) if error.code == ProtocolError::REQUEST_CANCELLED => {
+                Err(BackendError::cancelled_before_start())
             }
             Err(error) => Err(map_read_error(error)),
         }
@@ -254,7 +270,14 @@ impl FileBackend for ClientFileBackend {
             return Err(BackendError::cancelled_before_start());
         }
         if let WritePrecondition::CheckRevision(expected) = &precondition {
-            match self.read_text(path, op).await? {
+            let current = match self.read_text(path, op).await {
+                Ok(snapshot) => snapshot,
+                Err(error) if error.kind() == BackendErrorKind::Cancelled => {
+                    return Err(BackendError::cancelled_before_start());
+                }
+                Err(error) => return Err(error),
+            };
+            match current {
                 TextSnapshot::Present { revision, .. } if revision.token == expected.token => {}
                 _ => {
                     return Err(BackendError::conflict(
@@ -295,6 +318,8 @@ impl FileBackend for ClientFileBackend {
                 }
                 Err(error) => {
                     let mapped = map_write_error(error, &exec, &sent_id);
+                    // A late internal error must not clear a timeout quarantine.
+                    // Only an explicit rejection proves the write did not happen.
                     if mapped.kind() != BackendErrorKind::CommitUnknown {
                         workspace_mutations().clear_rejected(&authority, &logical, &sent_id);
                     }
@@ -461,30 +486,35 @@ fn receipt_for(operation_id: &str, text: &str) -> WriteReceipt {
 
 fn map_read_error(error: ProtocolError) -> BackendError {
     if error.code == ProtocolError::REQUEST_CANCELLED {
-        BackendError::cancelled()
+        BackendError::cancelled_before_start()
     } else {
-        BackendError::io(error.to_string())
+        BackendError::io(protocol_detail(&error))
     }
 }
 
+/// After `fs/write_text_file` is sent, only `-32602` and `-32002` prove the
+/// write did not happen. Channel loss, "Internal error", and a dropped peer
+/// reply stay `commit_unknown` and must not clear quarantine.
 fn map_write_error(
     error: ProtocolError,
     owner: &tools::ExecutionOwner,
     operation_id: &str,
 ) -> BackendError {
-    if error.code == ProtocolError::REQUEST_CANCELLED || outcome_unknown(&error.message) {
-        BackendError::commit_unknown(operation_id, owner.clone(), error.message)
+    let detail = protocol_detail(&error);
+    if error.code == ProtocolError::INVALID_PARAMS {
+        BackendError::io(detail)
     } else if error.code == ProtocolError::RESOURCE_NOT_FOUND {
-        BackendError::not_found(error.message)
+        BackendError::not_found(detail)
     } else {
-        BackendError::io(error.to_string())
+        BackendError::commit_unknown(operation_id, owner.clone(), detail)
     }
 }
 
-fn outcome_unknown(message: &str) -> bool {
-    message.starts_with("request timeout after ")
-        || message.starts_with("Transport send error")
-        || message == "Transport closed"
+fn protocol_detail(error: &ProtocolError) -> String {
+    match &error.data {
+        Some(data) => format!("{error} {data}"),
+        None => error.to_string(),
+    }
 }
 
 fn revision_token(bytes: &[u8]) -> String {
