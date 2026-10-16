@@ -475,7 +475,12 @@ impl CommandBackend for ClientTerminalBackend {
                 vec![job.script.display().to_string()],
             )
         } else {
-            (spec.command.clone(), Vec::new())
+            // Remote clients exec argv. The user command is one `-c` argument.
+            // restored_shell exports stay out of terminal/create.
+            (
+                "/bin/bash".to_string(),
+                vec!["-c".to_string(), spec.command.clone()],
+            )
         };
         self.inner.creates.fetch_add(1, Ordering::SeqCst);
         let deadline = if spec.deadline == Duration::MAX {

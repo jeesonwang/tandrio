@@ -1075,9 +1075,14 @@ async fn terminal_capability_without_shared_filesystem_is_remote() {
         args.iter().all(|arg| !arg.contains(".nanobuild/terminals")),
         "client args point at the agent workspace: {args:?}"
     );
+    assert!(
+        matches!(command.as_str(), "/bin/bash" | "bash"),
+        "a terminal-only client must exec bash, got {command} args={args:?}"
+    );
     assert_eq!(
-        command, "printf hi",
-        "a terminal-only client without a shared filesystem must run the command itself, got {command} args={args:?}"
+        args,
+        vec!["-c".to_string(), "printf hi".to_string()],
+        "remote terminal/create must be bash -c the user command, got {command} args={args:?}"
     );
 }
 
