@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::backends::CommandHandle;
+use crate::backends::{command_model_text, CommandExit, CommandHandle};
 use crate::presentation::ToolDisplayStatus;
 
 const REAP_TIMEOUT: Duration = Duration::from_millis(500);
@@ -75,6 +75,23 @@ pub struct TaskSnapshot {
 pub struct RunningTaskSnapshot {
     pub id: String,
     pub command: String,
+}
+
+/// Read the finished command and cache its model text. Callers release after
+/// this returns so a background task is not released while it is still running.
+pub async fn cached_output(handle: &Arc<dyn CommandHandle>) -> (CommandExit, String) {
+    let exit = handle.wait().await.unwrap_or(CommandExit {
+        code: None,
+        signal: None,
+        timed_out: false,
+        cancelled: false,
+        shell: None,
+    });
+    let text = match handle.output(None).await {
+        Ok(output) => command_model_text(&output),
+        Err(_) => String::new(),
+    };
+    (exit, text)
 }
 
 pub struct BackgroundTask {

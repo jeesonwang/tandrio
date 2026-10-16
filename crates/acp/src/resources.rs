@@ -37,6 +37,8 @@ impl ResourceId {
 pub struct ResourceCleanupError {
     pub resource: ResourceId,
     pub message: String,
+    /// The remote cleanup could not be sent. Local cleanup still ran.
+    pub unconfirmed: bool,
 }
 
 impl ResourceCleanupError {
@@ -44,6 +46,15 @@ impl ResourceCleanupError {
         Self {
             resource,
             message: message.into(),
+            unconfirmed: false,
+        }
+    }
+
+    pub fn unconfirmed(message: impl Into<String>) -> Self {
+        Self {
+            resource: ResourceId::raw_zero(),
+            message: message.into(),
+            unconfirmed: true,
         }
     }
 }
@@ -194,7 +205,11 @@ async fn finish_one(
         Ok(Ok(())) => report.confirmed = 1,
         Ok(Err(mut error)) => {
             error.resource = id;
-            report.failed.push(error);
+            if error.unconfirmed {
+                report.unconfirmed.push(id);
+            } else {
+                report.failed.push(error);
+            }
         }
         Err(_) => report.unconfirmed.push(id),
     }

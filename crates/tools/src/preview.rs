@@ -28,6 +28,7 @@ pub async fn permission_preview(
                 ToolDisplayData::Execute(ExecuteDisplay {
                     command: command.to_string(),
                     task_id: None,
+                    terminal_id: None,
                 })
             }),
         ),

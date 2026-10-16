@@ -3661,6 +3661,7 @@ mod tests {
             display: Some(ToolDisplayData::Execute(ExecuteDisplay {
                 command: summary.into(),
                 task_id: None,
+                terminal_id: None,
             })),
         }
     }
@@ -3762,6 +3763,7 @@ mod tests {
                 display: Some(ToolDisplayData::Execute(ExecuteDisplay {
                     command: "echo hi".into(),
                     task_id: None,
+                    terminal_id: None,
                 })),
             },
             now(),
@@ -4981,6 +4983,7 @@ mod tests {
                 display: Some(ToolDisplayData::Execute(ExecuteDisplay {
                     command: "printf hello".into(),
                     task_id: None,
+                    terminal_id: None,
                 })),
             },
             now(),
@@ -4998,6 +5001,7 @@ mod tests {
                 display: Some(ToolDisplayData::Execute(ExecuteDisplay {
                     command: "printf hello".into(),
                     task_id: Some("task-1".into()),
+                    terminal_id: None,
                 })),
             },
             now(),
@@ -5026,6 +5030,7 @@ mod tests {
                 display: Some(ToolDisplayData::Execute(ExecuteDisplay {
                     command: "printf hello".into(),
                     task_id: None,
+                    terminal_id: None,
                 })),
             },
             now(),

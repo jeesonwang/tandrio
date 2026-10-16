@@ -10,13 +10,12 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::backends::{
-    combine_model_text, command_model_text, CommandBackend, CommandExit, CommandHandle,
-    CommandOutput, CommandSpec,
+    combine_model_text, CommandBackend, CommandExit, CommandHandle, CommandOutput, CommandSpec,
 };
 use crate::bridge::BashRegistry;
 use crate::presentation::{clamp_display_text, ExecuteDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
 use crate::shell_state::ShellState;
-use crate::tasks::{BackgroundTask, TaskRegistry, TaskStatus};
+use crate::tasks::{cached_output, BackgroundTask, TaskRegistry, TaskStatus};
 use crate::tool::{Tool, ToolContext, ToolOutputDelta, ToolRunResult};
 
 fn schema_default_timeout_ms() -> Option<u64> {
@@ -117,10 +116,15 @@ fn spawn_failed(summary: String, err: impl std::fmt::Display) -> ToolRunResult {
     ToolRunResult::new(false, format!("failed to spawn command: {err}"), summary)
 }
 
-fn execute_display(command: &str, task_id: Option<String>) -> ToolDisplayData {
+fn execute_display(
+    command: &str,
+    task_id: Option<String>,
+    terminal_id: Option<String>,
+) -> ToolDisplayData {
     ToolDisplayData::Execute(ExecuteDisplay {
         command: clamp_display_text(command, MAX_DISPLAY_BYTES),
         task_id,
+        terminal_id,
     })
 }
 
@@ -129,10 +133,11 @@ fn foreground_result(
     prompt_text: String,
     summary: String,
     command: &str,
+    terminal_id: Option<String>,
 ) -> ToolRunResult {
     let result = ToolRunResult::new(ok, prompt_text, summary);
     if ok {
-        result.with_display(execute_display(command, None))
+        result.with_display(execute_display(command, None, terminal_id))
     } else {
         result
     }
@@ -214,17 +219,7 @@ fn spawn_waiter(
     tasks: Arc<TaskRegistry>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let exit = handle.wait().await.unwrap_or(CommandExit {
-            code: None,
-            signal: Some(0),
-            timed_out: false,
-            cancelled: false,
-            shell: None,
-        });
-        let text = match handle.output(None).await {
-            Ok(output) => command_model_text(&output),
-            Err(_) => String::new(),
-        };
+        let (exit, text) = cached_output(&handle).await;
         *output.lock().expect("task output") = text;
         {
             let mut slot = status.lock().expect("task status");
@@ -249,6 +244,7 @@ impl BashTool {
         let status = Arc::new(Mutex::new(TaskStatus::Running));
         let notify = Arc::new(Notify::new());
         let completed_seq = Arc::new(AtomicU64::new(0));
+        let terminal_id = handle.terminal_label();
         let waiter = spawn_waiter(
             Arc::clone(&handle),
             output.clone(),
@@ -270,7 +266,7 @@ impl BashTool {
         });
         let existing = output.lock().expect("task output").clone();
         ToolRunResult::new(true, background_prompt(&existing, &id), summary)
-            .with_display(execute_display(command, Some(id)))
+            .with_display(execute_display(command, Some(id), terminal_id))
     }
 
     async fn finish_foreground(
@@ -284,6 +280,7 @@ impl BashTool {
         if let Some(shell) = &exit.shell {
             apply_snapshot(&self.state, shell);
         }
+        let terminal_id = handle.terminal_label();
         let output = handle
             .output(None)
             .await
@@ -302,6 +299,7 @@ impl BashTool {
             prompt_text(output.stdout_text(), output.stderr_text(), outcome),
             summary,
             command,
+            terminal_id,
         )
     }
 }
@@ -340,8 +338,13 @@ impl Tool for BashTool {
         } else {
             None
         };
+        let command = if self.backend.accepts_shell_wrapper() {
+            snapshot.wrap_restore_only(&args.command)
+        } else {
+            args.command.clone()
+        };
         let mut spec = CommandSpec::new(
-            snapshot.wrap_restore_only(&args.command),
+            command,
             ctx.cwd.clone(),
             Default::default(),
             timeout_ms
@@ -350,6 +353,7 @@ impl Tool for BashTool {
             ctx.execution_owner.clone(),
             ctx.sandbox,
         );
+        spec.restored_shell = Some(snapshot.snapshot());
         // ACP confirmation must not downgrade RequireSandbox.
         spec.acp_confirmed = ctx.acp_confirmed;
         spec.capture_shell_state = !immediate_bg;

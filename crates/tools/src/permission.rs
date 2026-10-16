@@ -319,6 +319,7 @@ mod preview_compatibility_tests {
             display: Some(crate::ToolDisplayData::Execute(crate::ExecuteDisplay {
                 command: command.clone(),
                 task_id: None,
+                terminal_id: None,
             })),
         };
         assert_eq!(

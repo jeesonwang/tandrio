@@ -2769,6 +2769,7 @@ mod tests {
                 display: Some(ToolDisplayData::Execute(ExecuteDisplay {
                     command: "echo".into(),
                     task_id: None,
+                    terminal_id: None,
                 })),
             },
             now(),
@@ -2786,6 +2787,7 @@ mod tests {
                 display: Some(ToolDisplayData::Execute(ExecuteDisplay {
                     command: "echo".into(),
                     task_id: None,
+                    terminal_id: None,
                 })),
             },
             now(),
@@ -2821,6 +2823,7 @@ mod tests {
                 display: Some(ToolDisplayData::Execute(ExecuteDisplay {
                     command: "echo replaced-display".into(),
                     task_id: Some("task-9".into()),
+                    terminal_id: None,
                 })),
             },
             now(),
@@ -3154,6 +3157,7 @@ mod tests {
                 display: Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
                     command: "git log --oneline HEAD~20..HEAD | wc -l".into(),
                     task_id: None,
+                    terminal_id: None,
                 })),
             },
             now(),

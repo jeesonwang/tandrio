@@ -1667,6 +1667,7 @@ fn wheel_down_through_bash_blocks_reaches_bottom_without_bouncing() {
         let display = Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
             command: "git log --oneline HEAD~20..HEAD | wc -l".into(),
             task_id: None,
+            terminal_id: None,
         }));
         v.apply_event(&SessionEvent::ToolStarted {
             call_id: format!("wheel-{i}"),

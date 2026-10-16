@@ -63,6 +63,8 @@ pub struct CommandSpec {
     /// Ignored by every backend. A client terminal does not prove an OS sandbox.
     pub client_terminal: bool,
     pub capture_shell_state: bool,
+    /// Private cwd and exports. Client terminals must not copy this onto the wire.
+    pub restored_shell: Option<ShellStateSnapshot>,
     pub stream: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub live_output: Option<Arc<std::sync::Mutex<String>>>,
 }
@@ -86,6 +88,7 @@ impl CommandSpec {
             acp_confirmed: false,
             client_terminal: false,
             capture_shell_state: false,
+            restored_shell: None,
             stream: None,
             live_output: None,
         }
@@ -215,6 +218,10 @@ pub trait CommandHandle: Send + Sync {
     fn request_kill(&self);
     async fn kill(&self) -> BackendResult<()>;
     async fn release(&self) -> BackendResult<()>;
+    /// Client terminal id, when this handle is a v1 client terminal.
+    fn terminal_label(&self) -> Option<String> {
+        None
+    }
 }
 
 #[async_trait]
@@ -224,6 +231,12 @@ pub trait CommandBackend: Send + Sync {
         spec: CommandSpec,
         cancel: CancellationToken,
     ) -> BackendResult<Arc<dyn CommandHandle>>;
+
+    /// Native and helper backends run the wrapped command locally. A client
+    /// terminal must not receive exports inside the RPC command.
+    fn accepts_shell_wrapper(&self) -> bool {
+        true
+    }
 }
 
 /// Client terminal capability and ACP confirmation are not an OS sandbox.

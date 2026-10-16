@@ -250,6 +250,9 @@ pub struct SkillDisplay {
 pub struct ExecuteDisplay {
     pub command: String,
     pub task_id: Option<String>,
+    /// v1 client terminal id. Absent for native and agent-owned terminals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -379,6 +382,7 @@ pub fn started_display(name: &str, args: &serde_json::Value) -> Option<ToolDispl
         "bash" => Some(ToolDisplayData::Execute(ExecuteDisplay {
             command: clamp_display_text(args.get("command")?.as_str()?, MAX_DISPLAY_BYTES),
             task_id: None,
+            terminal_id: None,
         })),
         "read_file" => read_started(args),
         "list_dir" => list_started(args),

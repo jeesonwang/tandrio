@@ -116,6 +116,7 @@ pub(crate) struct V2Events {
     used: Option<u64>,
     window: Option<u64>,
     terminals: HashMap<String, String>,
+    logs: HashMap<String, crate::client_terminal::TerminalDisplay>,
 }
 
 impl V2Events {
@@ -206,11 +207,24 @@ impl V2Events {
                     let terminal_id = self
                         .terminals
                         .entry(call_id.clone())
-                        .or_insert_with(|| call_id.clone())
+                        .or_insert_with(|| format!("agent-owned:{call_id}"))
                         .clone();
-                    updates.push(v2::SessionUpdate::TerminalOutputChunk(
-                        v2::TerminalOutputChunk::new(terminal_id, encode_bytes(text.as_bytes())),
-                    ));
+                    let display = self.logs.entry(call_id.clone()).or_insert_with(|| {
+                        crate::client_terminal::TerminalDisplay::agent_owned(terminal_id.clone())
+                    });
+                    if let Some(chunk) = display.append_private(text.as_bytes()) {
+                        let replay = display.v2_replay();
+                        updates.push(v2::SessionUpdate::TerminalOutputChunk(
+                            v2::TerminalOutputChunk::new(
+                                replay.reference_id.clone(),
+                                encode_bytes(&chunk),
+                            ),
+                        ));
+                        updates.push(v2::SessionUpdate::TerminalUpdate(
+                            v2::TerminalUpdate::new(replay.reference_id)
+                                .output(v2::TerminalOutput::new(encode_bytes(&replay.snapshot))),
+                        ));
+                    }
                 }
                 updates.push(v2::SessionUpdate::ToolCallContentChunk(
                     v2::ToolCallContentChunk::new(call_id.clone(), text_tool(text)),
@@ -305,7 +319,11 @@ impl V2Events {
                 }
             }
             SessionEvent::CommandTerminal { id, name, ok } => {
-                let mut update = v2::TerminalUpdate::new(id.clone()).command(name.clone());
+                let display = crate::client_terminal::TerminalDisplay::agent_owned(format!(
+                    "agent-owned:{id}"
+                ));
+                let mut update =
+                    v2::TerminalUpdate::new(display.reference_id()).command(name.clone());
                 if *ok {
                     update = update.exit_status(v2::TerminalExitStatus::new().exit_code(0));
                 }
@@ -465,10 +483,13 @@ impl V2Events {
         let Some(ToolDisplayData::Execute(execute)) = display else {
             return;
         };
-        let terminal_id = execute
-            .task_id
-            .clone()
-            .unwrap_or_else(|| call_id.to_string());
+        let terminal_id = format!(
+            "agent-owned:{}",
+            execute
+                .task_id
+                .clone()
+                .unwrap_or_else(|| call_id.to_string())
+        );
         self.terminals
             .insert(call_id.to_string(), terminal_id.clone());
         updates.push(v2::SessionUpdate::TerminalUpdate(
@@ -603,8 +624,11 @@ fn display_parts(
         ToolDisplayData::Execute(execute) => {
             let mut content = vec![text_tool(&execute.command)];
             if let Some(task_id) = &execute.task_id {
+                let display = crate::client_terminal::TerminalDisplay::agent_owned(format!(
+                    "agent-owned:{task_id}"
+                ));
                 content.push(v2::ToolCallContent::Terminal(v2::Terminal::new(
-                    task_id.clone(),
+                    display.reference_id(),
                 )));
             }
             (v2::ToolKind::Execute, Vec::new(), content)

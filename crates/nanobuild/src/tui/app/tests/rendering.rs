@@ -161,6 +161,7 @@ fn bash_bare_arguments_use_secondary_text_in_command_rows() {
             let display = Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
                 command: command.into(),
                 task_id: None,
+                terminal_id: None,
             }));
             v.apply_event(&SessionEvent::ToolStarted {
                 call_id: "c1".into(),
@@ -229,6 +230,7 @@ fn bash_shell_syntax_and_parameter_length_paths_keep_colors_in_command_rows() {
                 let display = Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
                     command: command.into(),
                     task_id: None,
+                    terminal_id: None,
                 }));
                 v.apply_event(&SessionEvent::ToolStarted {
                     call_id: "c1".into(),

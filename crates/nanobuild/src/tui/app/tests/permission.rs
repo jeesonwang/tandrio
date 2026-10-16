@@ -674,6 +674,7 @@ fn permission_collapsed_bash_keeps_command_when_description_is_long() {
             display: Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
                 command: "unique-approved-command".into(),
                 task_id: None,
+                terminal_id: None,
             })),
         },
     );

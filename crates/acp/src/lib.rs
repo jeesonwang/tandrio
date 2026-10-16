@@ -2,6 +2,7 @@
 
 mod agent;
 mod client_fs;
+mod client_terminal;
 mod error;
 mod events;
 mod factory;
@@ -18,6 +19,10 @@ mod transport;
 pub use ::protocol::{ContentBudget, CONNECTION_CONTENT_BYTES};
 pub use chat::SessionStorageLayout;
 pub use client_fs::{select_file_backend, ClientFileBackend, FsCaps};
+pub use client_terminal::{
+    select_command_backend, ClientTerminalBackend, TerminalCaps, TerminalDisplay,
+    TerminalLeaseRegistry, TransferredTerminal,
+};
 pub use error::{AcpResult, ProtocolError};
 pub use factory::{
     FactoryContext, ProviderEndpointOverride, ProviderOverlaySnapshot, SecretHeaders,

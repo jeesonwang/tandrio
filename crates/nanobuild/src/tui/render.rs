@@ -3062,6 +3062,7 @@ mod tests {
                 display: Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
                     command: command.into(),
                     task_id: None,
+                    terminal_id: None,
                 })),
             },
         );
@@ -5594,6 +5595,7 @@ diff --git a/script.sql b/script.sql
             ToolDisplayData::Execute(tools::ExecuteDisplay {
                 command: "printf output".into(),
                 task_id: Some("b-123".into()),
+                terminal_id: None,
             }),
         )
         .entries()[0]
@@ -6145,6 +6147,7 @@ diff --git a/script.sql b/script.sql
                 ToolDisplayData::Execute(tools::ExecuteDisplay {
                     command: String::new(),
                     task_id: None,
+                    terminal_id: None,
                 }),
             );
             let mut entry = t.entries()[0].clone();

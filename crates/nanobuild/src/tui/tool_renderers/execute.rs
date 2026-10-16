@@ -160,6 +160,7 @@ diff --git a/card.rs b/card.rs
         let display = ExecuteDisplay {
             command: command.into(),
             task_id: None,
+            terminal_id: None,
         };
         render_execute_display(&display, output)
     }
@@ -216,6 +217,7 @@ diff --git a/card.rs b/card.rs
         let display = ExecuteDisplay {
             command: "sleep 30".into(),
             task_id: Some("b-123".into()),
+            terminal_id: None,
         };
         let lines = render_execute_display(&display, "task_id: b-123\n");
         assert!(lines

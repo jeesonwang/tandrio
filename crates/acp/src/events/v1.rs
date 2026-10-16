@@ -165,9 +165,12 @@ impl V1Events {
                         } else {
                             v1::ToolCallStatus::Failed
                         })
-                        .content(vec![v1::ToolCallContent::Terminal(v1::Terminal::new(
-                            id.clone(),
-                        ))]),
+                        .content(vec![v1::ToolCallContent::Terminal(v1::Terminal::new({
+                            let display = crate::client_terminal::TerminalDisplay::client_reference(
+                                id.clone(),
+                            );
+                            display.v1_terminal_id().unwrap_or(id).to_string()
+                        }))]),
                 ))]
             }
             SessionEvent::SkillInvocationUpdated {
@@ -389,10 +392,14 @@ fn display_parts(
     match display {
         ToolDisplayData::Execute(execute) => {
             let mut content = vec![text_tool(&execute.command)];
-            if let Some(task_id) = &execute.task_id {
-                content.push(v1::ToolCallContent::Terminal(v1::Terminal::new(
-                    task_id.clone(),
-                )));
+            if let Some(terminal_id) = execute.terminal_id.clone() {
+                let display =
+                    crate::client_terminal::TerminalDisplay::client_reference(terminal_id.clone());
+                let id = display
+                    .v1_terminal_id()
+                    .unwrap_or(terminal_id.as_str())
+                    .to_string();
+                content.push(v1::ToolCallContent::Terminal(v1::Terminal::new(id)));
             }
             (v1::ToolKind::Execute, Vec::new(), content)
         }

@@ -21,8 +21,8 @@ use shell::{EventDeliveryPolicy, ToolBackends};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tools::{
-    NativeCommandBackend, NativeFileBackend, PermissionDecision, PermissionGrant, PermissionHandle,
-    PermissionPreview, SessionPolicy,
+    NativeFileBackend, PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview,
+    SessionPolicy,
 };
 
 use crate::agent::build_router;
@@ -444,6 +444,7 @@ impl GatewayInner {
     }
 
     pub(crate) fn bindings(&self, cwd: PathBuf) -> AcpResult<SessionBindings> {
+        let terminal_cwd = cwd.clone();
         let workspace = WorkspaceIdentity::new(
             self.workspace.namespace.clone(),
             cwd,
@@ -466,6 +467,10 @@ impl GatewayInner {
         ));
         let permit = Arc::new(SessionPermit::default());
         let fs_caps = self.fs_caps(Arc::clone(&permit));
+        let commands = crate::client_terminal::select_command_backend(
+            self.terminal_caps(Arc::clone(&permit), &terminal_cwd),
+            self.lifecycle.registry(),
+        )?;
         let permission = Arc::new(AcpPermission::new(
             Arc::clone(&permit),
             self.peer.clone(),
@@ -475,7 +480,7 @@ impl GatewayInner {
             workspace: workspace.clone(),
             backends: ToolBackends {
                 files,
-                commands: Arc::new(NativeCommandBackend::new()),
+                commands,
                 discovery_files,
             },
             permission,
@@ -512,6 +517,34 @@ impl GatewayInner {
             caps = caps.v2();
         }
         caps.with_peer(self.peer.clone(), "").with_permit(permit)
+    }
+
+    fn terminal_caps(
+        &self,
+        permit: Arc<SessionPermit>,
+        cwd: &std::path::Path,
+    ) -> crate::client_terminal::TerminalCaps {
+        let v2 = matches!(
+            *self.phase.lock().expect("phase"),
+            Phase::Ready {
+                flavor: ProtocolFlavor::V2
+            }
+        );
+        let stored = self.capabilities.lock().expect("capabilities").clone();
+        let terminal = stored
+            .pointer("/terminal")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let mut caps = crate::client_terminal::TerminalCaps::new(terminal)
+            .with_timeout(self.limits.short_rpc)
+            .with_peer(self.peer.clone(), "")
+            .with_permit(permit);
+        if v2 {
+            caps = caps.v2();
+        } else if terminal {
+            caps = caps.shared(cwd.join(".nanobuild").join("terminals"));
+        }
+        caps
     }
 
     pub(crate) fn start_for(&self, workspace: WorkspaceIdentity) -> SessionStart {

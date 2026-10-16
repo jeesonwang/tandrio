@@ -394,6 +394,9 @@ async fn reap_after_signal(child: &mut Child, pgid: i32) -> Option<ExitStatus> {
 }
 
 fn signal_group(pgid: i32, sig: i32) {
+    if pgid <= 0 {
+        return;
+    }
     let _ = unsafe { libc::kill(-pgid, sig) };
 }
 

@@ -421,6 +421,9 @@ fn start_v1_peer(
                 PeerCmd::Request(request) if is_client_fs(request.method) => {
                     drive_v1_fs(&task_connection, request);
                 }
+                PeerCmd::Request(request) if is_client_terminal(request.method) => {
+                    drive_v1_terminal(&task_connection, request);
+                }
                 other => {
                     drive_peer(&task_connection, other, v1_permission, v1_notify, &outbox).await;
                 }
@@ -447,6 +450,11 @@ fn start_v2_peer(
                         "client fs callbacks are not available on v2",
                     )));
                 }
+                PeerCmd::Request(request) if is_client_terminal(request.method) => {
+                    let _ = request.reply.send(Err(crate::ProtocolError::invalid_params(
+                        "client terminal callbacks are not available on v2",
+                    )));
+                }
                 other => {
                     drive_peer(&task_connection, other, v2_permission, v2_notify, &outbox).await;
                 }
@@ -461,6 +469,79 @@ fn is_client_fs(method: ClientMethod) -> bool {
         method,
         ClientMethod::ReadTextFile | ClientMethod::WriteTextFile
     )
+}
+
+fn is_client_terminal(method: ClientMethod) -> bool {
+    matches!(
+        method,
+        ClientMethod::CreateTerminal
+            | ClientMethod::TerminalOutput
+            | ClientMethod::ReleaseTerminal
+            | ClientMethod::WaitForTerminalExit
+            | ClientMethod::KillTerminal
+    )
+}
+
+fn drive_v1_terminal(
+    connection: &agent_client_protocol::ConnectionTo<agent_client_protocol::Client>,
+    request: crate::gateway::PeerRequest,
+) {
+    match request.method {
+        ClientMethod::CreateTerminal => {
+            send_terminal::<v1::CreateTerminalRequest, v1::CreateTerminalResponse>(
+                connection,
+                request,
+                "terminal/create params are invalid",
+            );
+        }
+        ClientMethod::TerminalOutput => {
+            send_terminal::<v1::TerminalOutputRequest, v1::TerminalOutputResponse>(
+                connection,
+                request,
+                "terminal/output params are invalid",
+            );
+        }
+        ClientMethod::ReleaseTerminal => {
+            send_terminal::<v1::ReleaseTerminalRequest, v1::ReleaseTerminalResponse>(
+                connection,
+                request,
+                "terminal/release params are invalid",
+            );
+        }
+        ClientMethod::WaitForTerminalExit => {
+            send_terminal::<v1::WaitForTerminalExitRequest, v1::WaitForTerminalExitResponse>(
+                connection,
+                request,
+                "terminal/wait_for_exit params are invalid",
+            );
+        }
+        ClientMethod::KillTerminal => {
+            send_terminal::<v1::KillTerminalRequest, v1::KillTerminalResponse>(
+                connection,
+                request,
+                "terminal/kill params are invalid",
+            );
+        }
+        _ => {}
+    }
+}
+
+fn send_terminal<Req, Resp>(
+    connection: &agent_client_protocol::ConnectionTo<agent_client_protocol::Client>,
+    request: crate::gateway::PeerRequest,
+    invalid: &'static str,
+) where
+    Req: serde::de::DeserializeOwned + agent_client_protocol::JsonRpcRequest<Response = Resp>,
+    Resp: serde::Serialize + Send + 'static,
+{
+    let Ok(typed) = serde_json::from_value::<Req>(request.params) else {
+        let _ = request
+            .reply
+            .send(Err(crate::ProtocolError::invalid_params(invalid)));
+        return;
+    };
+    let sent = connection.send_request(typed);
+    spawn_fs_reply(request.cancel, request.reply, sent);
 }
 
 fn drive_v1_fs(
