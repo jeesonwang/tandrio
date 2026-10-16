@@ -32,6 +32,18 @@ use super::{
     TurnPreparation, TurnRequest,
 };
 
+struct ClearTurn {
+    permission: Arc<dyn tools::PermissionHandle>,
+    owner: protocol::ExecutionOwner,
+    generation: u64,
+}
+
+impl Drop for ClearTurn {
+    fn drop(&mut self) {
+        self.permission.clear_turn(&self.owner, self.generation);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreTurnPhase {
     Executing,
@@ -595,6 +607,17 @@ pub(crate) async fn process_conversation_turn(
     if let Ok(mut turn) = ctx.change_turn.lock() {
         *turn = prompt_index.to_string();
     }
+    let turn_owner = protocol::ExecutionOwner {
+        session_id: ctx.executor_session_id.clone(),
+        executor_id: Some(ctx.executor_session_id.clone()),
+        turn_id: Some(prompt_index.to_string()),
+    };
+    ctx.permission.bind_turn(&turn_owner, prompt_index, &cancel);
+    let _clear_turn = ClearTurn {
+        permission: Arc::clone(&ctx.permission),
+        owner: turn_owner,
+        generation: prompt_index,
+    };
     ctx.events.set_turn(&target.prompt_id);
     if let Err(error) = ctx
         .chat

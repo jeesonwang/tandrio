@@ -3057,6 +3057,7 @@ mod tests {
             "bash",
             &tools::PermissionPreview {
                 source_agent_id: None,
+                execution_owner: None,
                 call_id: "bash-1".into(),
                 summary: command.into(),
                 display: Some(ToolDisplayData::Execute(tools::ExecuteDisplay {

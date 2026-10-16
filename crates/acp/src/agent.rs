@@ -698,6 +698,11 @@ fn v2_permission(
     session_id: &str,
     params: &Value,
 ) -> agent_client_protocol::SentRequest<v2::RequestPermissionResponse> {
+    if let Ok(request) = serde_json::from_value::<v2::RequestPermissionRequest>(params.clone()) {
+        if !request.title.is_empty() && !request.options.is_empty() {
+            return connection.send_request(request);
+        }
+    }
     let title = params
         .pointer("/toolCall/title")
         .and_then(Value::as_str)

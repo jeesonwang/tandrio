@@ -42,6 +42,7 @@ pub async fn permission_preview(
         summary,
         display,
         source_agent_id: None,
+        execution_owner: Some(ctx.execution_owner.clone()),
     }
 }
 
@@ -61,6 +62,7 @@ pub async fn permission_preview_for(
             summary: mcp_header_summary(&server, &tool, MCP_STATUS_RUNNING),
             display: Some(display),
             source_agent_id: None,
+            execution_owner: Some(ctx.execution_owner.clone()),
         };
     }
     permission_preview(ctx, call_id, registered.tool.id(), args).await
@@ -178,6 +180,7 @@ async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
         summary,
         display,
         source_agent_id: None,
+        execution_owner: Some(ctx.execution_owner.clone()),
     })
 }
 

@@ -531,6 +531,7 @@ fn permission_edit_preview_is_visible_above_compact_card() {
     let mut v = TuiView::headless_for_test(100, 30);
     let mut preview = tools::PermissionPreview {
         source_agent_id: None,
+        execution_owner: None,
         call_id: "edit-ui".into(),
         summary: "src/main.rs".into(),
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
@@ -628,6 +629,7 @@ fn permission_transcript_viewport_shrinks_only_for_edit_preview() {
 
     let preview = tools::PermissionPreview {
         source_agent_id: None,
+        execution_owner: None,
         call_id: "edit-ui".into(),
         summary: "src/main.rs".into(),
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
@@ -666,6 +668,7 @@ fn permission_collapsed_bash_keeps_command_when_description_is_long() {
         "bash",
         &tools::PermissionPreview {
             source_agent_id: None,
+            execution_owner: None,
             call_id: "bash-1".into(),
             summary: (0..8)
                 .map(|i| format!("desc-line-{i}"))
@@ -700,6 +703,7 @@ fn permission_collapsed_bash_keeps_command_when_description_is_long() {
 fn permission_edit_preview_jk_scroll_transcript_not_options() {
     let mut preview = tools::PermissionPreview {
         source_agent_id: None,
+        execution_owner: None,
         call_id: "edit-ui".into(),
         summary: "src/main.rs".into(),
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {

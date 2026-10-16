@@ -222,6 +222,59 @@ fn merge(into: &mut CleanupReport, extra: CleanupReport) {
     into.failed.extend(extra.failed);
 }
 
+/// Identity checked before a permission reply may run.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TurnKey {
+    pub session_id: String,
+    pub executor_id: Option<String>,
+    pub turn_id: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct LiveTurn {
+    pub connection: crate::transport::ConnectionId,
+    pub generation: u64,
+    pub cancel: CancellationToken,
+}
+
+pub(crate) fn turn_key(owner: &protocol::ExecutionOwner) -> Option<TurnKey> {
+    let turn_id = owner.turn_id.as_deref().filter(|id| !id.is_empty())?;
+    Some(TurnKey {
+        session_id: owner.session_id.clone(),
+        executor_id: owner.executor_id.clone(),
+        turn_id: turn_id.to_string(),
+    })
+}
+
+/// A late reply executes nothing. An idle parent does not supply a child turn.
+pub(crate) fn reply_is_current(
+    connection: crate::transport::ConnectionId,
+    closed: bool,
+    owner: Option<&protocol::ExecutionOwner>,
+    generation: Option<u64>,
+    live: Option<&LiveTurn>,
+) -> bool {
+    if closed || connection != live.map(|entry| entry.connection).unwrap_or(connection) {
+        return false;
+    }
+    let Some(owner) = owner else {
+        return false;
+    };
+    let Some(key) = turn_key(owner) else {
+        return false;
+    };
+    let Some(generation) = generation else {
+        return false;
+    };
+    let Some(live) = live else {
+        return false;
+    };
+    !key.turn_id.is_empty()
+        && live.connection == connection
+        && live.generation == generation
+        && !live.cancel.is_cancelled()
+}
+
 /// One foreground turn. Drop sends `ReleaseTurn` unless [`TurnLease::disarm`] ran.
 ///
 /// The prompt task holds this until the turn's notifications are flushed, the

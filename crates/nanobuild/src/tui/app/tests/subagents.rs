@@ -63,6 +63,7 @@ fn child_ask(name: &str, agent_id: &str) -> (PermissionAsk, oneshot::Receiver<Pe
             summary: format!("allow {name}"),
             display: None,
             source_agent_id: Some(agent_id.to_string()),
+            execution_owner: None,
         }),
         grant: None,
         reply,
@@ -558,6 +559,7 @@ fn subagent_view_parent_permission_still_clears_on_turn_end() {
             summary: "parent bash".into(),
             display: None,
             source_agent_id: None,
+            execution_owner: None,
         },
     );
     v.apply_event(&SessionEvent::TurnEnded {
@@ -585,6 +587,7 @@ fn child_permission_stays_off_the_parent_transcript() {
             summary: "child bash".into(),
             display: None,
             source_agent_id: Some("aa11".into()),
+            execution_owner: None,
         },
     );
     assert_eq!(tool_summary(&v, "call-1").as_deref(), Some("src/lib.rs"));
@@ -607,6 +610,7 @@ fn child_permission_stays_off_the_parent_transcript() {
             summary: "child only".into(),
             display: None,
             source_agent_id: Some("aa11".into()),
+            execution_owner: None,
         },
     );
     v.permission_resolved(true);

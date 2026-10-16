@@ -1,0 +1,482 @@
+//! ACP permission prompts, scoped memory, and late-reply checks.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use agent_client_protocol::schema::{v1, v2};
+use async_trait::async_trait;
+use protocol::ExecutionOwner;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+use tools::permission::{
+    access_range, approval_scope, memory_key, scope_wording, split_source, with_source,
+    ApprovalScope,
+};
+use tools::{PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview};
+
+use crate::gateway::ClientPeer;
+use crate::protocol::ProtocolFlavor;
+use crate::resources::{reply_is_current, turn_key, LiveTurn, TurnKey};
+use crate::session::SessionPermit;
+use crate::transport::{ClientMethod, ConnectionId, ResourceOwner};
+
+pub(crate) struct AcpPermission {
+    permit: Arc<SessionPermit>,
+    peer: ClientPeer,
+    connection: ConnectionId,
+    cwd: PathBuf,
+    namespace: String,
+    flavor: ProtocolFlavor,
+    shutdown: CancellationToken,
+    bypass: AtomicBool,
+    accept_edits: AtomicBool,
+    grants: Mutex<HashSet<PermissionGrant>>,
+    memory: Mutex<HashMap<tools::permission::PermissionMemoryKey, PermissionDecision>>,
+    turns: Mutex<HashMap<TurnKey, LiveTurn>>,
+}
+
+impl AcpPermission {
+    pub(crate) fn new(
+        permit: Arc<SessionPermit>,
+        peer: ClientPeer,
+        connection: ConnectionId,
+        cwd: PathBuf,
+        namespace: String,
+        flavor: ProtocolFlavor,
+        shutdown: CancellationToken,
+    ) -> Self {
+        Self {
+            permit,
+            peer,
+            connection,
+            cwd,
+            namespace,
+            flavor,
+            shutdown,
+            bypass: AtomicBool::new(false),
+            accept_edits: AtomicBool::new(false),
+            grants: Mutex::new(HashSet::new()),
+            memory: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn scope_for(
+        &self,
+        name: &str,
+        preview: &PermissionPreview,
+        grant: &PermissionGrant,
+    ) -> Option<ApprovalScope> {
+        let owner = preview.execution_owner.as_ref()?;
+        if owner.session_id.is_empty() {
+            return None;
+        }
+        let mut scope = approval_scope(
+            &owner.session_id,
+            &self.cwd,
+            owner.executor_id.as_deref(),
+            name,
+            grant.clone(),
+        );
+        if let Some(source) = preview.source_agent_id.as_deref() {
+            scope = with_source(&scope, source);
+        }
+        Some(scope)
+    }
+
+    fn proved(&self, scope: &ApprovalScope) -> bool {
+        let (clean, source) = split_source(scope);
+        memory_key(&self.namespace, source.as_deref(), &clean).is_some()
+    }
+
+    fn wording(&self, name: &str, grant: Option<&PermissionGrant>) -> String {
+        let Some(grant) = grant else {
+            return name.to_string();
+        };
+        let scope = approval_scope("session", &self.cwd, None, name, grant.clone());
+        if access_range(grant).is_none() {
+            return name.to_string();
+        }
+        scope_wording(&scope)
+    }
+
+    fn live(&self, owner: &ExecutionOwner) -> Option<(u64, CancellationToken)> {
+        let key = turn_key(owner)?;
+        let turns = self.turns.lock().expect("permission turns");
+        turns
+            .get(&key)
+            .map(|live| (live.generation, live.cancel.clone()))
+    }
+}
+
+struct CancelOnDrop(Option<CancellationToken>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            token.cancel();
+        }
+    }
+}
+
+fn tool_kind(display: &tools::ToolDisplayData) -> v1::ToolKind {
+    match display {
+        tools::ToolDisplayData::Execute(_) | tools::ToolDisplayData::Task(_) => {
+            v1::ToolKind::Execute
+        }
+        tools::ToolDisplayData::Edit(edit) if matches!(edit.kind, tools::EditKind::Delete) => {
+            v1::ToolKind::Delete
+        }
+        tools::ToolDisplayData::Edit(_) => v1::ToolKind::Edit,
+        tools::ToolDisplayData::Read(_) | tools::ToolDisplayData::List(_) => v1::ToolKind::Read,
+        tools::ToolDisplayData::Search(_) => v1::ToolKind::Search,
+        tools::ToolDisplayData::Mcp(_) => v1::ToolKind::Fetch,
+        tools::ToolDisplayData::Skill(_) => v1::ToolKind::Other,
+    }
+}
+
+fn v2_kind(kind: &str) -> v2::PermissionOptionKind {
+    match kind {
+        "allow_always" => v2::PermissionOptionKind::AllowAlways,
+        "reject_once" => v2::PermissionOptionKind::RejectOnce,
+        "reject_always" => v2::PermissionOptionKind::RejectAlways,
+        _ => v2::PermissionOptionKind::AllowOnce,
+    }
+}
+
+fn option_specs(wording: &str, proved: bool) -> Vec<(&'static str, String, &'static str)> {
+    let mut specs = vec![
+        ("allow-once", format!("Allow once: {wording}"), "allow_once"),
+        (
+            "allow-always",
+            format!("Allow always: {wording}"),
+            "allow_always",
+        ),
+        (
+            "reject-once",
+            format!("Reject once: {wording}"),
+            "reject_once",
+        ),
+        (
+            "reject-always",
+            format!("Reject always: {wording}"),
+            "reject_always",
+        ),
+    ];
+    if !proved {
+        specs.retain(|spec| spec.2 == "allow_once" || spec.2 == "reject_once");
+    }
+    specs
+}
+
+fn wire_call_id(name: &str, preview: &PermissionPreview) -> String {
+    if preview.call_id.is_empty() {
+        name.to_string()
+    } else {
+        preview.call_id.clone()
+    }
+}
+
+fn decision_from_reply(value: &Value, proved: bool) -> PermissionDecision {
+    let outcome = value
+        .get("outcome")
+        .and_then(|item| item.get("outcome"))
+        .and_then(Value::as_str);
+    match outcome {
+        Some("cancelled") => PermissionDecision::Cancelled,
+        Some("selected") => {
+            let option = value
+                .pointer("/outcome/optionId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match option {
+                "allow-once" => PermissionDecision::Allow,
+                "reject-once" => PermissionDecision::Deny,
+                "allow-always" if proved => PermissionDecision::Allow,
+                "reject-always" if proved => PermissionDecision::Deny,
+                _ => PermissionDecision::Deny,
+            }
+        }
+        _ => PermissionDecision::Deny,
+    }
+}
+
+fn remember_option(option: &str) -> Option<PermissionDecision> {
+    match option {
+        "allow-always" => Some(PermissionDecision::Allow),
+        "reject-always" => Some(PermissionDecision::Deny),
+        _ => None,
+    }
+}
+
+#[async_trait]
+impl PermissionHandle for AcpPermission {
+    async fn request(
+        &self,
+        name: &str,
+        summary: &str,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        let preview = PermissionPreview {
+            call_id: String::new(),
+            summary: summary.to_string(),
+            display: None,
+            source_agent_id: None,
+            execution_owner: None,
+        };
+        self.request_preview(name, &preview, grant).await
+    }
+
+    async fn request_preview(
+        &self,
+        name: &str,
+        preview: &PermissionPreview,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        let session_id = self.permit.id();
+        if session_id.is_empty() || self.shutdown.is_cancelled() {
+            return PermissionDecision::Deny;
+        }
+        let scope = grant
+            .as_ref()
+            .and_then(|grant| self.scope_for(name, preview, grant));
+        let proved = scope.as_ref().is_some_and(|scope| self.proved(scope));
+        let wording = self.wording(name, grant.as_ref());
+        let call_id = wire_call_id(name, preview);
+        let params = match self.flavor {
+            ProtocolFlavor::V2 => v2_params(&session_id, &wording, preview, &call_id, proved),
+            ProtocolFlavor::V1 => v1_params(&session_id, &wording, preview, &call_id, proved),
+        };
+        let params = match params {
+            Some(params) => params,
+            None => return PermissionDecision::Deny,
+        };
+        let tracked = preview
+            .execution_owner
+            .as_ref()
+            .and_then(|owner| self.live(owner));
+        if preview
+            .execution_owner
+            .as_ref()
+            .and_then(turn_key)
+            .is_some()
+            && tracked.is_none()
+        {
+            return PermissionDecision::Deny;
+        }
+        let generation = tracked.as_ref().map(|(generation, _)| *generation);
+        let turn_cancel = tracked.as_ref().map(|(_, cancel)| cancel.clone());
+        let rpc_cancel = turn_cancel
+            .clone()
+            .map(|token| token.child_token())
+            .unwrap_or_else(CancellationToken::new);
+        let mut cancel_on_drop = CancelOnDrop(Some(rpc_cancel.clone()));
+        let owner = ResourceOwner::new(self.connection, session_id);
+        let request = self.peer.request(
+            ClientMethod::RequestPermission,
+            params,
+            owner,
+            rpc_cancel.clone(),
+        );
+        tokio::pin!(request);
+        let result = if let Some(turn_cancel) = turn_cancel {
+            tokio::select! {
+                biased;
+                _ = turn_cancel.cancelled() => {
+                    rpc_cancel.cancel();
+                    return PermissionDecision::Cancelled;
+                }
+                _ = self.shutdown.cancelled() => {
+                    rpc_cancel.cancel();
+                    return PermissionDecision::Cancelled;
+                }
+                result = &mut request => result,
+            }
+        } else {
+            request.await
+        };
+        cancel_on_drop.0.take();
+        let Ok(value) = result else {
+            return if rpc_cancel.is_cancelled() || self.shutdown.is_cancelled() {
+                PermissionDecision::Cancelled
+            } else {
+                PermissionDecision::Deny
+            };
+        };
+        if preview
+            .execution_owner
+            .as_ref()
+            .and_then(turn_key)
+            .is_some()
+        {
+            let live = preview.execution_owner.as_ref().and_then(|owner| {
+                let key = turn_key(owner)?;
+                self.turns
+                    .lock()
+                    .expect("permission turns")
+                    .get(&key)
+                    .cloned()
+            });
+            if !reply_is_current(
+                self.connection,
+                self.shutdown.is_cancelled(),
+                preview.execution_owner.as_ref(),
+                generation,
+                live.as_ref(),
+            ) {
+                return PermissionDecision::Deny;
+            }
+        }
+        let decision = decision_from_reply(&value, proved);
+        if proved {
+            if let Some(scope) = scope {
+                let option = value
+                    .pointer("/outcome/optionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(remembered) = remember_option(option) {
+                    if remembered == decision {
+                        self.remember_decision(&scope, remembered);
+                    }
+                }
+            }
+        }
+        decision
+    }
+
+    fn set_bypass(&self, on: bool) {
+        self.bypass.store(on, Ordering::SeqCst);
+    }
+
+    fn bypass(&self) -> bool {
+        self.bypass.load(Ordering::SeqCst)
+    }
+
+    fn set_accept_edits(&self, on: bool) {
+        self.accept_edits.store(on, Ordering::SeqCst);
+    }
+
+    fn accept_edits(&self) -> bool {
+        self.accept_edits.load(Ordering::SeqCst)
+    }
+
+    fn grant(&self, grant: PermissionGrant) {
+        self.grants.lock().expect("permission grants").insert(grant);
+    }
+
+    fn is_granted(&self, grant: &PermissionGrant) -> bool {
+        self.grants
+            .lock()
+            .expect("permission grants")
+            .contains(grant)
+    }
+
+    fn remembered_decision(&self, scope: &ApprovalScope) -> Option<PermissionDecision> {
+        let (clean, source) = split_source(scope);
+        let key = memory_key(&self.namespace, source.as_deref(), &clean)?;
+        self.memory
+            .lock()
+            .expect("permission memory")
+            .get(&key)
+            .copied()
+    }
+
+    fn remember_decision(&self, scope: &ApprovalScope, decision: PermissionDecision) {
+        let (clean, source) = split_source(scope);
+        let Some(key) = memory_key(&self.namespace, source.as_deref(), &clean) else {
+            return;
+        };
+        self.memory
+            .lock()
+            .expect("permission memory")
+            .insert(key, decision);
+    }
+
+    fn bind_turn(&self, owner: &ExecutionOwner, generation: u64, cancel: &CancellationToken) {
+        let Some(key) = turn_key(owner) else {
+            return;
+        };
+        self.turns.lock().expect("permission turns").insert(
+            key,
+            LiveTurn {
+                connection: self.connection,
+                generation,
+                cancel: cancel.clone(),
+            },
+        );
+    }
+
+    fn clear_turn(&self, owner: &ExecutionOwner, generation: u64) {
+        let Some(key) = turn_key(owner) else {
+            return;
+        };
+        let mut turns = self.turns.lock().expect("permission turns");
+        if turns
+            .get(&key)
+            .is_some_and(|live| live.generation == generation)
+        {
+            turns.remove(&key);
+        }
+    }
+}
+
+fn v1_params(
+    session_id: &str,
+    wording: &str,
+    preview: &PermissionPreview,
+    call_id: &str,
+    proved: bool,
+) -> Option<Value> {
+    let mut fields = v1::ToolCallUpdateFields::new().title(subject_title(preview));
+    if let Some(display) = &preview.display {
+        fields = fields.kind(tool_kind(display));
+    }
+    let options = option_specs(wording, proved)
+        .into_iter()
+        .map(|(id, name, kind)| {
+            let kind = match kind {
+                "allow_always" => v1::PermissionOptionKind::AllowAlways,
+                "reject_once" => v1::PermissionOptionKind::RejectOnce,
+                "reject_always" => v1::PermissionOptionKind::RejectAlways,
+                _ => v1::PermissionOptionKind::AllowOnce,
+            };
+            v1::PermissionOption::new(id, name, kind)
+        })
+        .collect();
+    let request = v1::RequestPermissionRequest::new(
+        session_id.to_string(),
+        v1::ToolCallUpdate::new(call_id.to_string(), fields),
+        options,
+    );
+    serde_json::to_value(request).ok()
+}
+
+fn v2_params(
+    session_id: &str,
+    wording: &str,
+    preview: &PermissionPreview,
+    call_id: &str,
+    proved: bool,
+) -> Option<Value> {
+    let title = format!("Permission for {wording}");
+    let description = format!("Choose for this scope only: {wording}");
+    let subject = v2::ToolCallUpdate::new(call_id).title(subject_title(preview));
+    let options = option_specs(wording, proved)
+        .into_iter()
+        .map(|(id, name, kind)| v2::PermissionOption::new(id, name, v2_kind(kind)))
+        .collect();
+    let request = v2::RequestPermissionRequest::new(session_id.to_string(), title, options)
+        .description(description)
+        .subject(v2::RequestPermissionSubject::from(subject));
+    serde_json::to_value(request).ok()
+}
+
+fn subject_title(preview: &PermissionPreview) -> String {
+    if preview.summary.is_empty() {
+        "Tool call".to_string()
+    } else {
+        preview.summary.clone()
+    }
+}

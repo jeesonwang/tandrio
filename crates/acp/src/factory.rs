@@ -17,7 +17,8 @@ use sampler::{
 };
 use serde_json::Value;
 use shell::{
-    AgentHost, EventDeliveryPolicy, RouteSnapshot, SessionHandle, SessionWiring, ToolBackends,
+    AgentHost, ChildConfigResolver, ChildSessionConfig, EventDeliveryPolicy, PersistedChildConfig,
+    ReloadConfigError, RouteSnapshot, SessionHandle, SessionWiring, ToolBackends,
 };
 use tokio_util::sync::CancellationToken;
 use tools::PermissionHandle;
@@ -99,6 +100,7 @@ pub struct SessionBindings {
     pub cancel: CancellationToken,
     pub fs_caps: FsCaps,
     pub workspace_mcp: Option<McpWorkspaceBinding>,
+    pub policy: tools::SessionPolicy,
 }
 
 #[derive(Clone)]
@@ -122,6 +124,8 @@ pub struct ShellSessionFactory {
     sampler_factory: Option<Arc<dyn Fn() -> SamplerHandle + Send + Sync>>,
     max_turns: Option<u32>,
     route: Option<RouteSnapshot>,
+    permission_mode: agent::PermissionMode,
+    subagents: bool,
 }
 
 impl ShellSessionFactory {
@@ -131,6 +135,8 @@ impl ShellSessionFactory {
             sampler_factory: None,
             max_turns: None,
             route: None,
+            permission_mode: agent::PermissionMode::Default,
+            subagents: false,
         }
     }
 
@@ -151,6 +157,30 @@ impl ShellSessionFactory {
     pub fn with_route(mut self, route: RouteSnapshot) -> Self {
         self.route = Some(route);
         self
+    }
+
+    /// Session mode copied onto the root definition at creation.
+    pub fn with_permission_mode(mut self, mode: agent::PermissionMode) -> Self {
+        self.permission_mode = mode;
+        self
+    }
+
+    /// Register subagent tools. Child samplers use the same scripted factory.
+    pub fn with_subagents(mut self) -> Self {
+        self.subagents = true;
+        self
+    }
+}
+
+struct EphemeralChildResolver;
+
+#[async_trait]
+impl ChildConfigResolver for EphemeralChildResolver {
+    async fn resolve(
+        &self,
+        _saved: &PersistedChildConfig,
+    ) -> Result<ChildSessionConfig, ReloadConfigError> {
+        Err(ReloadConfigError::EphemeralConfig)
     }
 }
 
@@ -176,6 +206,7 @@ impl SessionFactory for ShellSessionFactory {
         tool_backends.files = files;
         let mut wiring = SessionWiring::new(scope.provider_scope.clone())
             .with_subagents(false)
+            .with_policy(bindings.policy.clone())
             .with_storage(self.storage.clone())
             .with_delivery_policy(bindings.delivery.clone())
             .with_mcp_servers(start.mcp_servers.clone())
@@ -183,13 +214,24 @@ impl SessionFactory for ShellSessionFactory {
         if let Some(factory) = &self.sampler_factory {
             wiring = wiring.with_sampler_override(factory());
         }
+        if self.subagents {
+            wiring = wiring
+                .with_subagents(true)
+                .with_child_config_resolver(Arc::new(EphemeralChildResolver));
+            if let Some(factory) = &self.sampler_factory {
+                let factory = Arc::clone(factory);
+                wiring = wiring.with_child_sampler_factory(move |_config| factory());
+            }
+        }
         if let Some(route) = self.route.clone() {
             wiring.active_route = Some(route.clone());
             wiring.live_route = Some(Arc::new(Mutex::new(route)));
         }
+        let mut definition = agent::AgentDefinition::builtin();
+        definition.permission_mode = self.permission_mode;
         let handle = AgentHost::new_session_in_workspace(
             bindings.workspace.clone(),
-            agent::AgentDefinition::builtin(),
+            definition,
             scope,
             bindings.permission,
             start.resume_path,

@@ -1845,6 +1845,7 @@ impl PermissionHandle for ScriptedPermission {
                 summary: summary.to_string(),
                 display: None,
                 source_agent_id: None,
+                execution_owner: None,
             },
             grant,
         )

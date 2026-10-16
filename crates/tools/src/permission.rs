@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use protocol::ExecutionOwner;
+use tokio_util::sync::CancellationToken;
 
 use crate::paths::{normalize_path, resolve_path};
 use crate::registry::{RegisteredTool, ToolOrigin};
@@ -162,6 +164,129 @@ pub enum PermissionDecision {
     Cancelled,
 }
 
+/// Session-scoped approval identity. The memory key also includes namespace,
+/// source, and the canonical access range built from `access`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ApprovalScope {
+    pub session: String,
+    pub workspace: String,
+    pub executor: Option<String>,
+    pub tool: String,
+    pub server: Option<String>,
+    pub access: PermissionGrant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PermissionMemoryKey {
+    pub namespace: String,
+    pub source: Option<String>,
+    pub access_range: String,
+    pub scope: ApprovalScope,
+}
+
+pub fn workspace_key(path: &Path) -> String {
+    crate::paths::normalize_lexically(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn access_range(grant: &PermissionGrant) -> Option<String> {
+    match grant {
+        PermissionGrant::Path { tool, path } if !tool.is_empty() && !path.is_empty() => {
+            Some(format!("path:{tool}:{path}"))
+        }
+        PermissionGrant::Command { command } => {
+            let command = command.trim();
+            if command.is_empty() {
+                None
+            } else {
+                Some(format!("command:{command}"))
+            }
+        }
+        PermissionGrant::McpTool {
+            server,
+            tool,
+            config_fingerprint,
+        } if !server.is_empty() && !tool.is_empty() && !config_fingerprint.is_empty() => {
+            Some(format!("mcp:{server}:{tool}:{config_fingerprint}"))
+        }
+        _ => None,
+    }
+}
+
+pub fn approval_scope(
+    session: &str,
+    workspace: &Path,
+    executor: Option<&str>,
+    tool: &str,
+    access: PermissionGrant,
+) -> ApprovalScope {
+    let server = match &access {
+        PermissionGrant::McpTool { server, .. } => Some(server.clone()),
+        _ => None,
+    };
+    ApprovalScope {
+        session: session.to_string(),
+        workspace: workspace_key(workspace),
+        executor: executor
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        tool: tool.to_string(),
+        server,
+        access,
+    }
+}
+
+pub fn scope_wording(scope: &ApprovalScope) -> String {
+    let range = access_range(&scope.access).unwrap_or_else(|| "unspecified".to_string());
+    match scope.server.as_deref().filter(|server| !server.is_empty()) {
+        Some(server) => format!("{server} {} {range}", scope.tool),
+        None => format!("{} {range}", scope.tool),
+    }
+}
+
+/// Attach a child source without dropping the executor or the access range.
+pub fn with_source(scope: &ApprovalScope, source: &str) -> ApprovalScope {
+    let mut keyed = scope.clone();
+    if !source.is_empty() && !scope.session.contains('\u{1e}') {
+        keyed.session = format!("{}\u{1e}{source}", scope.session);
+    }
+    keyed
+}
+
+pub fn split_source(scope: &ApprovalScope) -> (ApprovalScope, Option<String>) {
+    match scope.session.split_once('\u{1e}') {
+        Some((session, source)) if !source.is_empty() => {
+            let mut clean = scope.clone();
+            clean.session = session.to_string();
+            (clean, Some(source.to_string()))
+        }
+        _ => (scope.clone(), None),
+    }
+}
+
+pub fn memory_key(
+    namespace: &str,
+    source: Option<&str>,
+    scope: &ApprovalScope,
+) -> Option<PermissionMemoryKey> {
+    if namespace.is_empty()
+        || scope.session.is_empty()
+        || scope.workspace.is_empty()
+        || scope.tool.is_empty()
+    {
+        return None;
+    }
+    let access_range = access_range(&scope.access)?;
+    let source = source.filter(|value| !value.is_empty()).map(str::to_string);
+    Some(PermissionMemoryKey {
+        namespace: namespace.to_string(),
+        source,
+        access_range,
+        scope: scope.clone(),
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct PermissionPreview {
     pub call_id: String,
@@ -169,6 +294,8 @@ pub struct PermissionPreview {
     pub display: Option<crate::ToolDisplayData>,
     /// Child agent that asked, when the request is delegated.
     pub source_agent_id: Option<String>,
+    /// Executor captured by the real preflight. Not a guessed child turn.
+    pub execution_owner: Option<ExecutionOwner>,
 }
 
 #[async_trait]
@@ -194,6 +321,12 @@ pub trait PermissionHandle: Send + Sync {
     fn accept_edits(&self) -> bool;
     fn grant(&self, grant: PermissionGrant);
     fn is_granted(&self, grant: &PermissionGrant) -> bool;
+    fn remembered_decision(&self, _scope: &ApprovalScope) -> Option<PermissionDecision> {
+        None
+    }
+    fn remember_decision(&self, _scope: &ApprovalScope, _decision: PermissionDecision) {}
+    fn bind_turn(&self, _owner: &ExecutionOwner, _generation: u64, _cancel: &CancellationToken) {}
+    fn clear_turn(&self, _owner: &ExecutionOwner, _generation: u64) {}
 }
 
 #[derive(Clone, Copy)]
@@ -314,6 +447,7 @@ mod preview_compatibility_tests {
         );
         let preview = PermissionPreview {
             source_agent_id: None,
+            execution_owner: None,
             call_id: "bash-1".into(),
             summary: "Run command".into(),
             display: Some(crate::ToolDisplayData::Execute(crate::ExecuteDisplay {
@@ -333,6 +467,7 @@ mod preview_compatibility_tests {
 
         let preview = PermissionPreview {
             source_agent_id: None,
+            execution_owner: None,
             call_id: "edit-1".into(),
             summary: "a.txt".into(),
             display: Some(crate::ToolDisplayData::Edit(crate::EditDisplay {

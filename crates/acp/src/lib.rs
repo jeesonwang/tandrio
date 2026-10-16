@@ -9,6 +9,7 @@ mod factory;
 mod gateway;
 mod limits;
 mod mcp;
+mod permission;
 mod protocol;
 mod resources;
 mod sdk_transport;

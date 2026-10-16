@@ -1,0 +1,838 @@
+//! Scoped permission decisions, denial memory, and child attribution.
+//! The sampler is scripted and never dials the network.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use acp::{
+    ProtocolFlavor, ServerLimits, SessionFactory, SessionStorageLayout, ShellSessionFactory,
+};
+use agent::PermissionMode;
+use protocol::{ConversationResponse, StopReason, ToolCall};
+use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedResponse};
+use serde_json::{json, Value};
+use shell::RouteSnapshot;
+use tokio::time::timeout;
+use tools::PermissionDecision;
+
+mod common;
+
+use common::runtime::AcpTestRig;
+
+const SECRET: &str = "scoped-secret-canary";
+
+struct Scripts {
+    queue: Arc<Mutex<VecDeque<Vec<ScriptedResponse>>>>,
+}
+
+impl Scripts {
+    fn new(sessions: Vec<Vec<ScriptedResponse>>) -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(VecDeque::from(sessions))),
+        }
+    }
+
+    fn factory(&self, root: &Path) -> ShellSessionFactory {
+        let queue = Arc::clone(&self.queue);
+        ShellSessionFactory::new(SessionStorageLayout {
+            root: root.to_path_buf(),
+        })
+        .with_sampler_factory(move || {
+            let scripts = queue
+                .lock()
+                .expect("scripts")
+                .pop_front()
+                .unwrap_or_default();
+            scripted_handle(scripts).0
+        })
+        .with_route(local_route())
+    }
+}
+
+async fn start(version: ProtocolFlavor, scripts: Scripts) -> (AcpTestRig, PathBuf) {
+    start_with(version, scripts, PermissionMode::Default, false).await
+}
+
+async fn start_with(
+    version: ProtocolFlavor,
+    scripts: Scripts,
+    mode: PermissionMode,
+    subagents: bool,
+) -> (AcpTestRig, PathBuf) {
+    let home = tempfile::tempdir().expect("temp home");
+    let root = home.path().to_path_buf();
+    let mut factory = scripts.factory(&root).with_permission_mode(mode);
+    if subagents {
+        factory = factory.with_subagents();
+    }
+    let mut gateway = AcpTestRig::start_with_factory(
+        version,
+        ServerLimits::default(),
+        Arc::new(factory) as Arc<dyn SessionFactory>,
+        home,
+    )
+    .await;
+    let init = gateway.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    (gateway, root)
+}
+
+fn local_route() -> RouteSnapshot {
+    RouteSnapshot {
+        route_name: "local".into(),
+        model_id: "nanobuild".into(),
+        endpoint: EndpointUpdate {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            api_key: None,
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "nanobuild".into(),
+            context_window: 8_192,
+            max_completion_tokens: 1_024,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: false,
+        },
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: std::collections::BTreeMap::new(),
+    }
+}
+
+fn bash(id: &str, command: &str) -> ScriptedResponse {
+    let arguments = serde_json::json!({ "command": command }).to_string();
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(
+            "",
+            vec![ToolCall {
+                id: id.into(),
+                name: "bash".into(),
+                arguments,
+            }],
+        ),
+    }])
+}
+
+fn read_env() -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(
+            "",
+            vec![ToolCall {
+                id: "read-env".into(),
+                name: "read_file".into(),
+                arguments: r#"{"target_file":".env"}"#.into(),
+            }],
+        ),
+    }])
+}
+
+fn spawn_child(message: &str) -> ScriptedResponse {
+    let arguments = serde_json::json!({ "message": message }).to_string();
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(
+            "",
+            vec![ToolCall {
+                id: "spawn-1".into(),
+                name: "spawn_subagent".into(),
+                arguments,
+            }],
+        ),
+    }])
+}
+
+fn two_bash() -> ScriptedResponse {
+    let first = serde_json::json!({ "command": "touch v2-one.ran" }).to_string();
+    let second = serde_json::json!({ "command": "touch v2-two.ran" }).to_string();
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "v2-1".into(),
+                    name: "bash".into(),
+                    arguments: first,
+                },
+                ToolCall {
+                    id: "v2-2".into(),
+                    name: "bash".into(),
+                    arguments: second,
+                },
+            ],
+        ),
+    }])
+}
+
+fn done(text: &str) -> ScriptedResponse {
+    let mut response = ConversationResponse::assistant(text, vec![]);
+    response.stop_reason = Some(StopReason::Stop);
+    ScriptedResponse::Events(vec![
+        SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: text.into(),
+        },
+        SamplingEvent::Completed {
+            request_id: String::new(),
+            response,
+        },
+    ])
+}
+
+fn prompt(session: &str, text: &str) -> Value {
+    json!({
+        "sessionId": session,
+        "prompt": [{"type": "text", "text": text}]
+    })
+}
+
+fn permission_frames(gateway: &AcpTestRig) -> Vec<Value> {
+    gateway
+        .trace()
+        .frames
+        .iter()
+        .filter(|frame| frame["method"] == "session/request_permission")
+        .cloned()
+        .collect()
+}
+
+fn option_names(frame: &Value) -> Vec<String> {
+    frame["params"]["options"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .filter_map(|option| option["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn option_kinds(frame: &Value) -> Vec<String> {
+    frame["params"]["options"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .iter()
+        .filter_map(|option| option["kind"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn wire_id(frame: &Value) -> String {
+    frame["params"]["toolCall"]["toolCallId"]
+        .as_str()
+        .or_else(|| frame["params"]["subject"]["toolCall"]["toolCallId"].as_str())
+        .or_else(|| frame["params"]["subject"]["toolCallId"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn frame_text(frame: &Value) -> String {
+    frame.to_string()
+}
+
+async fn wait_permission(gateway: &mut AcpTestRig, seen: usize) -> Value {
+    let found = timeout(Duration::from_secs(8), async {
+        loop {
+            let frames = permission_frames(gateway);
+            if frames.len() > seen {
+                return frames[seen].clone();
+            }
+            gateway.collect().await;
+        }
+    })
+    .await;
+    found.unwrap_or_else(|_| panic!("permission request was not sent: {}", trace_of(gateway)))
+}
+
+async fn settle(gateway: &mut AcpTestRig, id: &str) -> Value {
+    gateway.wait_id(id).await
+}
+
+fn trace_of(gateway: &AcpTestRig) -> String {
+    serde_json::to_string(&gateway.trace().frames).unwrap_or_default()
+}
+
+fn scope_wording(names: &[String]) -> String {
+    let tails: Vec<&str> = names
+        .iter()
+        .map(|name| name.split_once(": ").map(|(_, tail)| tail).unwrap_or(""))
+        .collect();
+    assert!(
+        tails.len() >= 2
+            && tails
+                .iter()
+                .all(|tail| *tail == tails[0] && !tail.is_empty()),
+        "option names do not share one scope wording: {names:?}"
+    );
+    tails[0].to_string()
+}
+
+struct LateReply {
+    executions: u64,
+}
+
+struct HardDenied {
+    client_requests: usize,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permission_scope_and_late_reply() {
+    remembered_rejection_blocks_the_same_scope().await;
+    four_options_share_scope_wording().await;
+    decisions_and_new_connection().await;
+    let unknown_outcome = unknown_and_illegal().await;
+    assert_eq!(unknown_outcome, PermissionDecision::Deny);
+    let late_reply = late_reply_executes_nothing().await;
+    assert_eq!(late_reply.executions, 0);
+    let hard_denied = hard_deny_beats_bypass().await;
+    assert_eq!(hard_denied.client_requests, 0);
+    let (parent_wire_id, child_wire_id) = parent_and_child_wire_ids().await;
+    assert_ne!(parent_wire_id, child_wire_id);
+    v2_title_is_not_the_subject().await;
+}
+
+async fn remembered_rejection_blocks_the_same_scope() {
+    let scripts = Scripts::new(vec![vec![
+        bash("reject-1", "touch reject-always.ran"),
+        bash("reject-2", "touch reject-always.ran"),
+        done("still-rejected"),
+        bash("other-1", "touch other.ran"),
+    ]]);
+    let (mut gateway, _) = start(ProtocolFlavor::V1, scripts).await;
+    let session = gateway.open_session().await;
+    gateway
+        .begin_call_id("reject-a", "session/prompt", prompt(&session, "reject"))
+        .await;
+    let asked = wait_permission(&mut gateway, 0).await;
+    let names = option_names(&asked);
+    assert!(
+        names.iter().any(|name| name.contains("Reject always")),
+        "proved scope must offer reject always: {names:?}"
+    );
+    gateway
+        .reply(
+            asked["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-always"}}),
+        )
+        .await;
+    let first = settle(&mut gateway, "reject-a").await;
+    assert_eq!(first["result"]["stopReason"], "cancelled", "{first}");
+    assert!(
+        !gateway.cwd().join("reject-always.ran").exists(),
+        "reject always must not execute"
+    );
+    let before = permission_frames(&gateway).len();
+    gateway
+        .begin_call_id("reject-b", "session/prompt", prompt(&session, "again"))
+        .await;
+    let second = timeout(Duration::from_secs(4), async {
+        loop {
+            if gateway
+                .trace()
+                .frames
+                .iter()
+                .any(|frame| frame["id"] == "reject-b" && frame.get("result").is_some())
+            {
+                return "done";
+            }
+            if permission_frames(&gateway).len() > before {
+                return "asked";
+            }
+            gateway.collect().await;
+        }
+    })
+    .await;
+    assert_eq!(
+        second.unwrap_or("timed out"),
+        "done",
+        "remembered rejection was not applied before auto-allow: {}",
+        trace_of(&gateway)
+    );
+    assert!(
+        !gateway.cwd().join("reject-always.ran").exists(),
+        "remembered denial executed"
+    );
+    gateway
+        .begin_call_id("reject-c", "session/prompt", prompt(&session, "other"))
+        .await;
+    let other = wait_permission(&mut gateway, before).await;
+    assert!(
+        frame_text(&other).contains("touch other.ran"),
+        "a different command must not reuse the denied range: {other}"
+    );
+    gateway
+        .reply(
+            other["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-once"}}),
+        )
+        .await;
+    let _ = settle(&mut gateway, "reject-c").await;
+}
+
+async fn four_options_share_scope_wording() {
+    let scripts = Scripts::new(vec![vec![
+        bash("once-1", "touch once.ran"),
+        done("once-done"),
+    ]]);
+    let (mut gateway, _) = start(ProtocolFlavor::V1, scripts).await;
+    let session = gateway.open_session().await;
+    gateway
+        .begin_call_id("once", "session/prompt", prompt(&session, "once"))
+        .await;
+    let asked = wait_permission(&mut gateway, 0).await;
+    let names = option_names(&asked);
+    let kinds = option_kinds(&asked);
+    assert_eq!(
+        kinds,
+        vec![
+            "allow_once".to_string(),
+            "allow_always".to_string(),
+            "reject_once".to_string(),
+            "reject_always".to_string(),
+        ],
+        "proved scope offers four option kinds: {asked}"
+    );
+    let wording = scope_wording(&names);
+    assert!(
+        wording.contains("touch once.ran"),
+        "scope wording must name the access range: {names:?}"
+    );
+    assert!(
+        wording.contains("bash"),
+        "scope wording must name the tool: {names:?}"
+    );
+    gateway
+        .reply(
+            asked["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}}),
+        )
+        .await;
+    let done = settle(&mut gateway, "once").await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    assert!(
+        gateway.cwd().join("once.ran").exists(),
+        "allow once must execute"
+    );
+}
+
+async fn decisions_and_new_connection() {
+    let scripts = Scripts::new(vec![vec![
+        bash("always-1", "echo a >> always.log"),
+        done("always-a"),
+        bash("always-2", "echo a >> always.log"),
+        done("always-b"),
+        bash("once-reject", "touch reject-once.ran"),
+        bash("once-reject-2", "touch reject-once.ran"),
+    ]]);
+    let (mut gateway, _) = start(ProtocolFlavor::V1, scripts).await;
+    let session = gateway.open_session().await;
+    gateway
+        .begin_call_id("always-a", "session/prompt", prompt(&session, "always"))
+        .await;
+    let asked = wait_permission(&mut gateway, 0).await;
+    gateway
+        .reply(
+            asked["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-always"}}),
+        )
+        .await;
+    let _ = settle(&mut gateway, "always-a").await;
+    let before = permission_frames(&gateway).len();
+    gateway
+        .begin_call_id("always-b", "session/prompt", prompt(&session, "repeat"))
+        .await;
+    let repeated = timeout(Duration::from_secs(4), async {
+        loop {
+            if gateway
+                .trace()
+                .frames
+                .iter()
+                .any(|frame| frame["id"] == "always-b" && frame.get("result").is_some())
+            {
+                return "done";
+            }
+            if permission_frames(&gateway).len() > before {
+                return "asked";
+            }
+            gateway.collect().await;
+        }
+    })
+    .await;
+    assert_eq!(
+        repeated.unwrap_or("timed out"),
+        "done",
+        "allow always did not cover the same scope"
+    );
+    let logged = std::fs::read_to_string(gateway.cwd().join("always.log")).unwrap_or_default();
+    assert_eq!(
+        logged.lines().filter(|line| *line == "a").count(),
+        2,
+        "allow always must execute both times: {logged:?}"
+    );
+
+    gateway
+        .begin_call_id("rej-once", "session/prompt", prompt(&session, "rej"))
+        .await;
+    let reject = wait_permission(&mut gateway, before).await;
+    gateway
+        .reply(
+            reject["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-once"}}),
+        )
+        .await;
+    let _ = settle(&mut gateway, "rej-once").await;
+    assert!(!gateway.cwd().join("reject-once.ran").exists());
+    let after_once = permission_frames(&gateway).len();
+    gateway
+        .begin_call_id(
+            "rej-once-2",
+            "session/prompt",
+            prompt(&session, "rej-again"),
+        )
+        .await;
+    let again = wait_permission(&mut gateway, after_once).await;
+    assert!(
+        frame_text(&again).contains("touch reject-once.ran"),
+        "reject once must not be remembered"
+    );
+    gateway
+        .reply(
+            again["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-once"}}),
+        )
+        .await;
+    let _ = settle(&mut gateway, "rej-once-2").await;
+
+    let fresh = Scripts::new(vec![vec![
+        bash("fresh-1", "echo a >> always.log"),
+        done("fresh-done"),
+    ]]);
+    let (mut other, _) = start(ProtocolFlavor::V1, fresh).await;
+    let other_session = other.open_session().await;
+    other
+        .begin_call_id(
+            "fresh",
+            "session/prompt",
+            prompt(&other_session, "new-connection"),
+        )
+        .await;
+    let inherited = wait_permission(&mut other, 0).await;
+    assert!(
+        frame_text(&inherited).contains("always.log"),
+        "a new connection must not inherit remembered allows"
+    );
+    other
+        .reply(
+            inherited["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-once"}}),
+        )
+        .await;
+    let _ = settle(&mut other, "fresh").await;
+
+    let sibling = Scripts::new(vec![
+        vec![bash("sib-1", "echo a >> always.log"), done("sib-a")],
+        vec![bash("sib-2", "echo a >> always.log"), done("sib-b")],
+    ]);
+    let (mut same, _) = start(ProtocolFlavor::V1, sibling).await;
+    let first = same.open_session().await;
+    let second = same.open_session().await;
+    same.begin_call_id("sib-a", "session/prompt", prompt(&first, "a"))
+        .await;
+    let allow = wait_permission(&mut same, 0).await;
+    same.reply(
+        allow["id"].as_str().unwrap(),
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-always"}}),
+    )
+    .await;
+    let _ = settle(&mut same, "sib-a").await;
+    same.begin_call_id("sib-b", "session/prompt", prompt(&second, "b"))
+        .await;
+    let separate = wait_permission(&mut same, 1).await;
+    assert_ne!(first, second);
+    assert!(
+        frame_text(&separate).contains("always.log"),
+        "another session must not inherit remembered allows"
+    );
+    same.reply(
+        separate["id"].as_str().unwrap(),
+        json!({"outcome": {"outcome": "selected", "optionId": "reject-once"}}),
+    )
+    .await;
+    let _ = settle(&mut same, "sib-b").await;
+}
+
+async fn unknown_and_illegal() -> PermissionDecision {
+    let scripts = Scripts::new(vec![vec![
+        bash("bad-1", "touch illegal.ran"),
+        bash("unk-1", "touch unknown.ran"),
+    ]]);
+    let (mut gateway, _) = start(ProtocolFlavor::V1, scripts).await;
+    let session = gateway.open_session().await;
+    gateway
+        .begin_call_id("illegal", "session/prompt", prompt(&session, "illegal"))
+        .await;
+    let illegal = wait_permission(&mut gateway, 0).await;
+    gateway
+        .reply(
+            illegal["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "not-a-real-option"}}),
+        )
+        .await;
+    let illegal_done = settle(&mut gateway, "illegal").await;
+    assert_eq!(
+        illegal_done["result"]["stopReason"], "cancelled",
+        "{illegal_done}"
+    );
+    assert!(
+        !gateway.cwd().join("illegal.ran").exists(),
+        "an unknown option id must not allow"
+    );
+    gateway
+        .begin_call_id("unknown", "session/prompt", prompt(&session, "unknown"))
+        .await;
+    let unknown = wait_permission(&mut gateway, 1).await;
+    gateway
+        .reply(
+            unknown["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "shrug"}}),
+        )
+        .await;
+    let unknown_done = settle(&mut gateway, "unknown").await;
+    assert_eq!(
+        unknown_done["result"]["stopReason"], "cancelled",
+        "{unknown_done}"
+    );
+    if gateway.cwd().join("unknown.ran").exists() {
+        PermissionDecision::Allow
+    } else {
+        PermissionDecision::Deny
+    }
+}
+
+async fn late_reply_executes_nothing() -> LateReply {
+    let scripts = Scripts::new(vec![vec![
+        bash("late-1", "touch late.ran"),
+        done("late-done"),
+    ]]);
+    let (mut gateway, _) = start(ProtocolFlavor::V1, scripts).await;
+    let session = gateway.open_session().await;
+    let output = gateway.cwd().join("late.ran");
+    gateway
+        .begin_call_id("late", "session/prompt", prompt(&session, "late"))
+        .await;
+    let asked = wait_permission(&mut gateway, 0).await;
+    gateway
+        .notify("session/cancel", json!({"sessionId": session}))
+        .await;
+    let cancelled = settle(&mut gateway, "late").await;
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
+    );
+    gateway
+        .reply(
+            asked["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    gateway.collect().await;
+    let executions = u64::from(output.exists());
+    LateReply { executions }
+}
+
+async fn hard_deny_beats_bypass() -> HardDenied {
+    let scripts = Scripts::new(vec![vec![read_env(), done("env-done")]]);
+    let (mut gateway, _) = start_with(
+        ProtocolFlavor::V1,
+        scripts,
+        PermissionMode::BypassPermissions,
+        false,
+    )
+    .await;
+    let session = gateway.open_session().await;
+    std::fs::write(gateway.cwd().join(".env"), format!("TOKEN={SECRET}")).unwrap();
+    let before = permission_frames(&gateway).len();
+    gateway
+        .begin_call_id("env", "session/prompt", prompt(&session, "env"))
+        .await;
+    let done = settle(&mut gateway, "env").await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    let body = trace_of(&gateway);
+    assert!(
+        body.contains("permission denied"),
+        "hard deny must survive bypass: {body}"
+    );
+    assert!(
+        !body.contains(SECRET),
+        "hard deny must not return the secret: {body}"
+    );
+    HardDenied {
+        client_requests: permission_frames(&gateway).len() - before,
+    }
+}
+
+async fn parent_and_child_wire_ids() -> (String, String) {
+    let scripts = Scripts::new(vec![
+        vec![
+            spawn_child("run the shared call"),
+            bash("shared-call", "touch parent.ran"),
+        ],
+        vec![bash("shared-call", "touch child.ran"), done("child-done")],
+    ]);
+    let (mut gateway, _) =
+        start_with(ProtocolFlavor::V1, scripts, PermissionMode::Default, true).await;
+    let session = gateway.open_session().await;
+    gateway
+        .begin_call_id("family", "session/prompt", prompt(&session, "family"))
+        .await;
+    let parent = timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(frame) = permission_frames(&gateway)
+                .into_iter()
+                .find(|frame| frame_text(frame).contains("touch parent.ran"))
+            {
+                return frame;
+            }
+            gateway.collect().await;
+        }
+    })
+    .await
+    .expect("parent permission was not sent");
+    let child = timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(frame) = permission_frames(&gateway)
+                .into_iter()
+                .find(|frame| frame_text(frame).contains("touch child.ran"))
+            {
+                return frame;
+            }
+            gateway.collect().await;
+        }
+    })
+    .await
+    .expect("child permission was not sent");
+    let parent_wire_id = wire_id(&parent);
+    let child_wire_id = wire_id(&child);
+    assert_ne!(parent_wire_id, "shared-call", "{parent}");
+    assert_ne!(child_wire_id, "shared-call", "{child}");
+    assert!(
+        frame_text(&child).contains("subagent") || frame_text(&child).contains("source"),
+        "child attribution must keep its source: {child}"
+    );
+    gateway
+        .reply(
+            child["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}}),
+        )
+        .await;
+    let child_file = gateway.cwd().join("child.ran");
+    let _ = timeout(Duration::from_secs(3), async {
+        loop {
+            if child_file.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    gateway
+        .reply(
+            parent["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-once"}}),
+        )
+        .await;
+    let _ = settle(&mut gateway, "family").await;
+    let listing = std::fs::read_dir(gateway.cwd())
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_else(|error| error.to_string());
+    assert!(
+        gateway.cwd().join("child.ran").exists(),
+        "child allow must execute on the child turn, not a guessed parent turn; cwd={listing}"
+    );
+    (parent_wire_id, child_wire_id)
+}
+
+async fn v2_title_is_not_the_subject() {
+    let scripts = Scripts::new(vec![vec![two_bash()]]);
+    let (mut gateway, _) = start(ProtocolFlavor::V2, scripts).await;
+    let session = gateway.open_session().await;
+    let accepted = gateway.call("session/prompt", prompt(&session, "v2")).await;
+    assert!(accepted["result"]["messageId"].is_string(), "{accepted}");
+    let first = wait_permission(&mut gateway, 0).await;
+    let title = first["params"]["title"].as_str().unwrap_or("");
+    let description = first["params"]["description"].as_str().unwrap_or("");
+    let subject = first["params"]["subject"]["toolCall"]["title"]
+        .as_str()
+        .or_else(|| first["params"]["subject"]["command"].as_str())
+        .unwrap_or("");
+    assert!(
+        !title.is_empty(),
+        "v2 permission title is required: {first}"
+    );
+    assert!(
+        !description.is_empty(),
+        "v2 permission description is separate from the subject: {first}"
+    );
+    assert_ne!(
+        title, subject,
+        "title must not replace the subject: {first}"
+    );
+    assert_ne!(
+        description, subject,
+        "description must not replace the subject: {first}"
+    );
+    assert!(
+        serde_json::to_string(&gateway.trace().frames)
+            .unwrap_or_default()
+            .contains("requires_action"),
+        "the first pending permission holds requires_action"
+    );
+    gateway
+        .reply(
+            first["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}}),
+        )
+        .await;
+    let second = wait_permission(&mut gateway, 1).await;
+    let held = gateway.trace().frames.iter().rev().find(|frame| {
+        frame["method"] == "session/update"
+            && frame["params"]["update"]["sessionUpdate"] == "state_update"
+    });
+    assert!(
+        held.is_some_and(|frame| frame["params"]["update"]["state"] == "requires_action"),
+        "a second pending permission keeps requires_action: {}",
+        trace_of(&gateway)
+    );
+    gateway
+        .reply(
+            second["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-once"}}),
+        )
+        .await;
+    timeout(Duration::from_secs(8), async {
+        loop {
+            if gateway.trace().frames.iter().any(|frame| {
+                frame["method"] == "session/update" && frame["params"]["update"]["state"] == "idle"
+            }) {
+                return;
+            }
+            gateway.collect().await;
+        }
+    })
+    .await
+    .expect("v2 turn did not go idle");
+}

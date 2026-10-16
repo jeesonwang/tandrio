@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use agent_client_protocol::schema::v1;
 use agent_client_protocol::{ByteStreams, ConnectTo, Error};
 use async_trait::async_trait;
 use chat::SessionStorageLayout;
@@ -20,10 +19,7 @@ use serde_json::Value;
 use shell::{EventDeliveryPolicy, ToolBackends};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tools::{
-    NativeFileBackend, PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview,
-    SessionPolicy,
-};
+use tools::{NativeFileBackend, SessionPolicy};
 
 use crate::agent::build_router;
 use crate::error::{AcpResult, ProtocolError};
@@ -466,7 +462,11 @@ impl GatewayInner {
             self.workspace.writable_roots.clone(),
         )
         .map_err(|error| ProtocolError::invalid_params(error.to_string()))?;
-        let policy = SessionPolicy::default();
+        let policy = SessionPolicy {
+            policy: tools::PermissionPolicy::compile(&tools::default_sensitive_rules())
+                .map_err(|error| ProtocolError::invalid_params(error.to_string()))?,
+            ..SessionPolicy::default()
+        };
         let authority = "native".to_string();
         let files_lock = tools::workspace_mutations().lock_for(&authority);
         let discovery_lock = tools::workspace_mutations().lock_for(&authority);
@@ -477,7 +477,7 @@ impl GatewayInner {
         ));
         let discovery_files = Arc::new(NativeFileBackend::new(
             workspace.clone(),
-            policy,
+            policy.clone(),
             discovery_lock,
         ));
         let permit = Arc::new(SessionPermit::default());
@@ -486,10 +486,18 @@ impl GatewayInner {
             self.terminal_caps(Arc::clone(&permit), &terminal_cwd),
             self.lifecycle.registry(),
         )?;
-        let permission = Arc::new(AcpPermission::new(
+        let flavor = match *self.phase.lock().expect("phase") {
+            Phase::Ready { flavor } => flavor,
+            _ => crate::protocol::ProtocolFlavor::V1,
+        };
+        let permission = Arc::new(crate::permission::AcpPermission::new(
             Arc::clone(&permit),
             self.peer.clone(),
             self.connection_id,
+            terminal_cwd.clone(),
+            self.workspace.namespace.clone(),
+            flavor,
+            self.shutdown.clone(),
         ));
         Ok(SessionBindings {
             workspace: workspace.clone(),
@@ -507,6 +515,7 @@ impl GatewayInner {
             cancel: self.shutdown.child_token(),
             fs_caps,
             workspace_mcp: None,
+            policy,
         })
     }
 
@@ -683,184 +692,5 @@ impl<R: AsyncRead + Unpin> AsyncRead for LimitedRead<R> {
             }
             other => other,
         }
-    }
-}
-
-struct AcpPermission {
-    permit: Arc<SessionPermit>,
-    peer: ClientPeer,
-    connection: ConnectionId,
-    bypass: std::sync::atomic::AtomicBool,
-    accept_edits: std::sync::atomic::AtomicBool,
-    grants: Mutex<std::collections::HashSet<PermissionGrant>>,
-}
-
-impl AcpPermission {
-    fn new(permit: Arc<SessionPermit>, peer: ClientPeer, connection: ConnectionId) -> Self {
-        Self {
-            permit,
-            peer,
-            connection,
-            bypass: std::sync::atomic::AtomicBool::new(false),
-            accept_edits: std::sync::atomic::AtomicBool::new(false),
-            grants: Mutex::new(std::collections::HashSet::new()),
-        }
-    }
-}
-
-struct CancelOnDrop(Option<CancellationToken>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Some(token) = self.0.take() {
-            token.cancel();
-        }
-    }
-}
-
-#[async_trait]
-impl PermissionHandle for AcpPermission {
-    async fn request(
-        &self,
-        name: &str,
-        summary: &str,
-        grant: Option<PermissionGrant>,
-    ) -> PermissionDecision {
-        let preview = PermissionPreview {
-            call_id: String::new(),
-            summary: summary.to_string(),
-            display: None,
-            source_agent_id: None,
-        };
-        self.request_preview(name, &preview, grant).await
-    }
-
-    async fn request_preview(
-        &self,
-        name: &str,
-        preview: &PermissionPreview,
-        grant: Option<PermissionGrant>,
-    ) -> PermissionDecision {
-        let session_id = self.permit.id();
-        if session_id.is_empty() {
-            return PermissionDecision::Deny;
-        }
-        let mut fields = v1::ToolCallUpdateFields::new().title(preview.summary.clone());
-        if let Some(display) = &preview.display {
-            let kind = match display {
-                tools::ToolDisplayData::Execute(_) | tools::ToolDisplayData::Task(_) => {
-                    v1::ToolKind::Execute
-                }
-                tools::ToolDisplayData::Edit(edit)
-                    if matches!(edit.kind, tools::EditKind::Delete) =>
-                {
-                    v1::ToolKind::Delete
-                }
-                tools::ToolDisplayData::Edit(_) => v1::ToolKind::Edit,
-                tools::ToolDisplayData::Read(_) | tools::ToolDisplayData::List(_) => {
-                    v1::ToolKind::Read
-                }
-                tools::ToolDisplayData::Search(_) => v1::ToolKind::Search,
-                tools::ToolDisplayData::Mcp(_) => v1::ToolKind::Fetch,
-                tools::ToolDisplayData::Skill(_) => v1::ToolKind::Other,
-            };
-            fields = fields.kind(kind);
-        }
-        let call_id = if preview.call_id.is_empty() {
-            name.to_string()
-        } else {
-            preview.call_id.clone()
-        };
-        let request = v1::RequestPermissionRequest::new(
-            session_id.clone(),
-            v1::ToolCallUpdate::new(call_id, fields),
-            vec![
-                v1::PermissionOption::new(
-                    "allow-once",
-                    "Allow once",
-                    v1::PermissionOptionKind::AllowOnce,
-                ),
-                v1::PermissionOption::new(
-                    "allow-always",
-                    "Allow always",
-                    v1::PermissionOptionKind::AllowAlways,
-                ),
-                v1::PermissionOption::new(
-                    "reject-once",
-                    "Reject once",
-                    v1::PermissionOptionKind::RejectOnce,
-                ),
-            ],
-        );
-        let params = match serde_json::to_value(&request) {
-            Ok(params) => params,
-            Err(_) => return PermissionDecision::Deny,
-        };
-        let cancel = CancellationToken::new();
-        let mut cancel_on_drop = CancelOnDrop(Some(cancel.clone()));
-        let owner = ResourceOwner::new(self.connection, session_id);
-        let result = self
-            .peer
-            .request(
-                ClientMethod::RequestPermission,
-                params,
-                owner,
-                cancel.clone(),
-            )
-            .await;
-        cancel_on_drop.0.take();
-        let Ok(value) = result else {
-            return if cancel.is_cancelled() {
-                PermissionDecision::Cancelled
-            } else {
-                PermissionDecision::Deny
-            };
-        };
-        let Ok(response) = serde_json::from_value::<v1::RequestPermissionResponse>(value) else {
-            return PermissionDecision::Deny;
-        };
-        match response.outcome {
-            v1::RequestPermissionOutcome::Cancelled => PermissionDecision::Cancelled,
-            v1::RequestPermissionOutcome::Selected(selected) => {
-                match selected.option_id.0.as_ref() {
-                    "allow-once" => PermissionDecision::Allow,
-                    "allow-always" => {
-                        if let Some(grant) = grant {
-                            self.grant(grant);
-                        }
-                        PermissionDecision::Allow
-                    }
-                    _ => PermissionDecision::Deny,
-                }
-            }
-            _ => PermissionDecision::Deny,
-        }
-    }
-
-    fn set_bypass(&self, on: bool) {
-        self.bypass.store(on, Ordering::SeqCst);
-    }
-
-    fn bypass(&self) -> bool {
-        self.bypass.load(Ordering::SeqCst)
-    }
-
-    fn set_accept_edits(&self, on: bool) {
-        self.accept_edits.store(on, Ordering::SeqCst);
-    }
-
-    fn accept_edits(&self) -> bool {
-        self.accept_edits.load(Ordering::SeqCst)
-    }
-
-    fn grant(&self, grant: PermissionGrant) {
-        self.grants.lock().expect("permission grants").insert(grant);
-    }
-
-    fn is_granted(&self, grant: &PermissionGrant) -> bool {
-        self.grants
-            .lock()
-            .expect("permission grants")
-            .contains(grant)
     }
 }

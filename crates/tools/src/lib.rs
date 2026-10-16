@@ -7,7 +7,7 @@ mod dispatch;
 mod file_op_lock;
 pub mod implementations;
 mod paths;
-mod permission;
+pub mod permission;
 mod presentation;
 mod preview;
 mod registry;

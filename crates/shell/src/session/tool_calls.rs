@@ -10,13 +10,13 @@ use tokio_util::sync::CancellationToken;
 use tools::{
     format_agents_md_discovery_reminder, grant_for_registered, history_summary, is_auto_allow,
     is_edit_tool, mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
-    parse_agents_md_discovery_reminder, permission_preview_for, resolve_path, skill_header_summary,
-    skill_status_label, started_display, started_display_for, truncate_head_tail,
-    within_write_boundary, ApprovedAccessSet, ExecutionOwner, LoadSkillTool, McpResultPreview,
-    PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase,
-    ReadPathGuard, RegisteredTool, SandboxRequirement, TaskRegistry, ToolAccess, ToolContext,
-    ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard, MAX_DISPLAY_BYTES,
-    MCP_STATUS_RUNNING,
+    parse_agents_md_discovery_reminder, permission::approval_scope, permission_preview_for,
+    resolve_path, skill_header_summary, skill_status_label, started_display, started_display_for,
+    truncate_head_tail, within_write_boundary, ApprovedAccessSet, ExecutionOwner, LoadSkillTool,
+    McpResultPreview, PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation,
+    ReadGuardPhase, ReadPathGuard, RegisteredTool, SandboxRequirement, TaskRegistry, ToolAccess,
+    ToolContext, ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard,
+    MAX_DISPLAY_BYTES, MCP_STATUS_RUNNING,
 };
 
 use super::events::SessionSendError;
@@ -801,16 +801,38 @@ async fn preflight_one(
     let preview = permission_preview_for(&tool_ctx, display_id, &registered, &args).await;
     let summary = preview.summary.clone();
     let grant = grant_for_registered(&ctx.cwd, &registered, &args);
+    let remembered = grant.as_ref().map(|grant| {
+        let scope = approval_scope(
+            &ctx.executor_session_id,
+            &ctx.cwd,
+            Some(ctx.executor_session_id.as_str()),
+            &call.name,
+            grant.clone(),
+        );
+        ctx.permission.remembered_decision(&scope)
+    });
+    if matches!(remembered, Some(Some(PermissionDecision::Deny))) {
+        return Preflight::Ready(
+            ExecutedCall::terminal(
+                &call.name,
+                InvocationOutcome::Denied,
+                "permission denied: remembered rejection",
+            )
+            .with_mcp_identity(&registered.origin, &args, false),
+        );
+    }
 
     let forced_ask = matches!(verdict, Some(PolicyVerdict::Ask(_))) && !ctx.permission.bypass();
     let decision = match &verdict {
         Some(PolicyVerdict::Allow) => PermissionDecision::Allow,
         _ => {
-            let auto = !forced_ask
-                && (is_auto_allow(&call.name)
-                    || ctx.permission.bypass()
-                    || (ctx.permission.accept_edits() && is_edit_tool(&call.name))
-                    || grant.as_ref().is_some_and(|g| ctx.permission.is_granted(g)));
+            let remembered_allow = matches!(remembered, Some(Some(PermissionDecision::Allow)));
+            let auto = remembered_allow
+                || (!forced_ask
+                    && (is_auto_allow(&call.name)
+                        || ctx.permission.bypass()
+                        || (ctx.permission.accept_edits() && is_edit_tool(&call.name))
+                        || grant.as_ref().is_some_and(|g| ctx.permission.is_granted(g))));
             if auto {
                 PermissionDecision::Allow
             } else {
@@ -819,8 +841,15 @@ async fn preflight_one(
                     phase: InvocationPhase::AwaitingPermission,
                 });
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => PermissionDecision::Cancelled,
-                    decision = ctx.permission.request_preview(&call.name, &preview, grant) => decision,
+                    decision = ctx.permission.request_preview(&call.name, &preview, grant.clone()) => {
+                        if cancel.is_cancelled() {
+                            PermissionDecision::Cancelled
+                        } else {
+                            decision
+                        }
+                    }
                 }
             }
         }
