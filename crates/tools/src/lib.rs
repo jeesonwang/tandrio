@@ -28,12 +28,16 @@ pub use anchored::{
     rename_nofollow, unlink_nofollow, write_nofollow, write_nofollow_with_mode, SnapshotOpen,
 };
 pub use backends::{
-    command_model_text, BackendAuthorityId, BackendError, BackendErrorKind,
-    BackendOperationContext, BackendResult, ByteSpan, ClientCommandBackend, CommandBackend,
-    CommandExit, CommandHandle, CommandOutput, CommandSpec, DirectoryEntry, DirectoryEntryKind,
-    FileBackend, FileIntent, HelperCommandBackend, IdleCommandHandle, NativeCommandBackend,
-    NativeFileBackend, OutputCursor, OutputView, PathIdentity, SandboxRequirement, TextRevision,
-    TextSnapshot, WriteGuarantee, WritePrecondition, WriteReceipt,
+    command_model_text, ensure_command_sandbox, job_token, BackendAuthorityId, BackendError,
+    BackendErrorKind, BackendOperationContext, BackendResult, ByteSpan, ClientCommandBackend,
+    CommandBackend, CommandExit, CommandHandle, CommandOutput, CommandSpec, DirectoryEntry,
+    DirectoryEntryKind, FileBackend, FileIntent, HeartbeatReport, HelperCommandBackend,
+    HelperJobId, HelperOutput, IdleCommandHandle, JobParams, NativeCommandBackend,
+    NativeFileBackend, OutputCursor, OutputParams, OutputView, OutputWire, PathIdentity,
+    PrepareParams, PreparedShellJob, SandboxRequirement, SandboxWire, StateWire, TextRevision,
+    TextSnapshot, WriteGuarantee, WritePrecondition, WriteReceipt, HEARTBEAT_INTERVAL,
+    HELPER_ROOT_ENV, HELPER_SERVER_NAME, JOB_ARG_PREFIX, LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL,
+    TOOL_OUTPUT, TOOL_PREPARE, TOOL_RELEASE, TOOL_STATE,
 };
 pub use bridge::{BashRegistry, ToolBridge};
 pub use changes::{

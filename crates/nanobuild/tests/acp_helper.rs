@@ -1,0 +1,449 @@
+//! Private shell-state helper. Starts the real `nanobuild-acp-helper` binary.
+//! No public network.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use mcp::{HelperClient, McpRuntime, McpServerConfig, McpServerRole};
+use tools::{
+    CommandSpec, ExecutionOwner, OutputCursor, SandboxRequirement, ShellStateSnapshot,
+    HEARTBEAT_INTERVAL, LEASE_TIMEOUT,
+};
+
+fn owner() -> ExecutionOwner {
+    ExecutionOwner {
+        session_id: "sess-helper".into(),
+        executor_id: Some("exec-helper".into()),
+        turn_id: Some("turn-1".into()),
+    }
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn short_root(label: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("nbh{}-{label}", std::process::id()));
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+fn job_count(root: &Path) -> usize {
+    let jobs = root.join("jobs");
+    if !jobs.is_dir() {
+        return 0;
+    }
+    fs::read_dir(&jobs)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .map(|entry| entry.path().is_dir())
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+fn job_dir(root: &Path, token: &str) -> PathBuf {
+    root.join("jobs").join(token)
+}
+
+fn helper_config(bin: &str, root: &Path, secret_value: &str) -> McpServerConfig {
+    let mut config = McpServerConfig::stdio("helper", bin);
+    config.role = McpServerRole::WorkspaceHelper;
+    config.startup_timeout_sec = 10;
+    config.tool_timeout_sec = 30;
+    config
+        .env
+        .insert("NANOBUILD_HELPER_ROOT".into(), root.display().to_string());
+    config
+        .headers
+        .insert("Authorization".into(), format!("Bearer {secret_value}"));
+    config
+}
+
+fn spec(command: &str, cwd: &Path, sandbox: SandboxRequirement) -> CommandSpec {
+    let mut spec = CommandSpec::new(
+        command.to_string(),
+        cwd.to_path_buf(),
+        Default::default(),
+        Duration::from_secs(20),
+        owner(),
+        sandbox,
+    );
+    spec.acp_confirmed = true;
+    spec.client_terminal = true;
+    spec
+}
+
+async fn connect(config: McpServerConfig, namespace: &str) -> (McpRuntime, HelperClient) {
+    let mut configs = std::collections::BTreeMap::new();
+    configs.insert(config.name.clone(), config);
+    let runtime = McpRuntime::new(configs, std::env::temp_dir());
+    runtime
+        .initialize(tokio_util::sync::CancellationToken::new())
+        .await
+        .expect("helper handshake");
+    let client = runtime
+        .connected_client("helper")
+        .expect("connected helper");
+    let helper = HelperClient::from_connected(client, namespace);
+    (runtime, helper)
+}
+
+#[tokio::test]
+async fn helper_preserves_state_without_visible_secrets() {
+    assert_eq!(HEARTBEAT_INTERVAL, Duration::from_secs(5));
+    assert_eq!(LEASE_TIMEOUT, Duration::from_secs(30));
+
+    let bin = env!("CARGO_BIN_EXE_nanobuild-acp-helper");
+    let secret_value = "nb-secret-9f3c1a7e-PRIVATE";
+    let namespace = "ws-alpha";
+    let work = tempfile::tempdir().unwrap();
+    let start_cwd = work.path().join("start");
+    let expected_dir = work.path().join("expected");
+    fs::create_dir_all(&start_cwd).unwrap();
+    fs::create_dir_all(&expected_dir).unwrap();
+    let start_cwd = fs::canonicalize(&start_cwd).unwrap();
+    let expected_cwd = fs::canonicalize(&expected_dir).unwrap();
+    let proof = expected_cwd.join("export-proof");
+    let command = format!(
+        "cd {} && printf '%s' \"$PRIVATE_DEMO\" > {} && printf 'visible-ok' && printf '\\377'",
+        shell_quote(&expected_cwd),
+        shell_quote(&proof),
+    );
+    let snapshot = ShellStateSnapshot {
+        cwd: start_cwd.clone(),
+        exports: format!("export PRIVATE_DEMO='{secret_value}'\n"),
+    };
+
+    let root = short_root("main");
+    let config = helper_config(bin, &root, secret_value);
+    let jsonl = config.session_jsonl();
+    assert!(
+        !jsonl.contains(secret_value),
+        "jsonl leaked header/secret: {jsonl}"
+    );
+    assert!(
+        !jsonl.contains("Bearer"),
+        "jsonl leaked header value: {jsonl}"
+    );
+
+    let (runtime, helper) = connect(config, namespace).await;
+    let diagnostics = helper.diagnostics().join("\n");
+    assert!(
+        diagnostics.contains("nanobuild_helper_state"),
+        "helper did not advertise the private state tool: {diagnostics}"
+    );
+    let model_names: Vec<String> = runtime
+        .model_tools()
+        .iter()
+        .map(|tool| tool.tool.id().to_string())
+        .collect();
+    let snapshot_names: Vec<String> = runtime
+        .snapshot()
+        .registrations
+        .iter()
+        .map(|tool| tool.tool.id().to_string())
+        .collect();
+    let model_catalog = format!("{}\n{}", model_names.join("\n"), snapshot_names.join("\n"));
+    assert!(
+        !model_catalog.contains("nanobuild_helper_state"),
+        "private tool entered the model catalog: {model_catalog}"
+    );
+    assert!(!diagnostics.contains(secret_value));
+
+    let before = job_count(&root);
+    let denied = helper
+        .prepare(
+            spec(&command, &start_cwd, SandboxRequirement::Required),
+            snapshot.clone(),
+        )
+        .await
+        .expect_err("sandbox required must not prepare a job");
+    assert!(
+        denied.message.contains("sandbox"),
+        "unexpected denial: {}",
+        denied.message
+    );
+    assert!(!denied.message.contains(secret_value));
+    assert_eq!(job_count(&root), before, "unmet sandbox created a job");
+
+    let prepared = helper
+        .prepare(
+            spec(&command, &start_cwd, SandboxRequirement::NotRequired),
+            snapshot.clone(),
+        )
+        .await
+        .expect("prepare");
+    assert_eq!(
+        prepared.args.len(),
+        1,
+        "exec arguments must be only the job id"
+    );
+    assert!(prepared.args[0].starts_with("nbjob1_"));
+    assert!(!prepared.args[0].contains(secret_value));
+    assert!(!prepared.args[0].contains("PRIVATE_DEMO"));
+    assert!(!prepared.args[0].contains("export"));
+    assert_eq!(prepared.cwd, start_cwd);
+    assert_eq!(prepared.job.namespace, namespace);
+    assert_eq!(prepared.job.owner, owner());
+    assert!(!prepared.job.token.is_empty());
+    let dir = job_dir(&root, &prepared.job.token);
+    let manifest = dir.join("manifest.json");
+    let stdout_log = dir.join("stdout.log");
+    let stderr_log = dir.join("stderr.log");
+    let socket = root.join("s");
+    assert_eq!(mode(&dir), 0o700, "job dir mode");
+    assert_eq!(mode(&manifest), 0o600, "manifest mode");
+    assert_eq!(mode(&stdout_log), 0o600, "stdout log mode");
+    assert_eq!(mode(&stderr_log), 0o600, "stderr log mode");
+    assert_eq!(mode(&socket), 0o600, "socket mode");
+    let manifest_bytes = fs::read(&manifest).unwrap();
+    assert!(
+        String::from_utf8_lossy(&manifest_bytes).contains("PRIVATE_DEMO"),
+        "shared path could not read the private manifest"
+    );
+
+    let exec = Command::new(&prepared.program)
+        .args(&prepared.args)
+        .current_dir(&prepared.cwd)
+        .env("NANOBUILD_HELPER_ROOT", &root)
+        .output()
+        .expect("exec job");
+    assert!(
+        exec.status.success(),
+        "exec failed: {}",
+        String::from_utf8_lossy(&exec.stderr)
+    );
+    assert_eq!(fs::read(&proof).unwrap(), secret_value.as_bytes());
+    let streamed = helper
+        .output(
+            &prepared.job,
+            OutputCursor {
+                stdout: 0,
+                stderr: 0,
+            },
+        )
+        .await
+        .expect("output");
+    assert_eq!(streamed.stdout, b"visible-ok\xff");
+
+    let state = helper.state(&prepared.job).await.expect("state");
+    assert_eq!(state.cwd, expected_cwd);
+    assert!(state.exports.contains("PRIVATE_DEMO"));
+
+    let mut wrong_ns = prepared.job.clone();
+    wrong_ns.namespace = "ws-other".into();
+    let wrong = helper
+        .state(&wrong_ns)
+        .await
+        .expect_err("other namespace must not read private state");
+    assert!(!wrong.message.contains(secret_value));
+    assert!(dir.join("manifest.json").is_file());
+    let mut other_job = prepared.job.clone();
+    other_job.token = "ab".repeat(32);
+    let other = helper
+        .state(&other_job)
+        .await
+        .expect_err("other job id must not read private state");
+    assert!(!other.message.contains(secret_value));
+    let wrong_exec = Command::new(&prepared.program)
+        .arg(format!("nbjob1_{}", "cd".repeat(32)))
+        .env("NANOBUILD_HELPER_ROOT", &root)
+        .output()
+        .expect("wrong exec");
+    assert!(!wrong_exec.status.success());
+    assert!(!wrong_exec
+        .stdout
+        .windows(secret_value.len())
+        .any(|w| w == secret_value.as_bytes()));
+    assert!(!wrong_exec
+        .stderr
+        .windows(secret_value.len())
+        .any(|w| w == secret_value.as_bytes()));
+
+    let beat = helper.heartbeat().await.expect("heartbeat");
+    assert_eq!(beat.server, "nanobuild-acp-helper");
+    assert_eq!(beat.lease_id, prepared.job.lease_id);
+    assert_eq!(beat.interval_sec, 5);
+    assert_eq!(beat.lease_timeout_sec, 30);
+
+    let visible_output = format!(
+        "{prepared:?}\n{state:?}\n{}\n{}\n{model_catalog}\n{jsonl}\n{}\n{}",
+        prepared.args.join(" "),
+        String::from_utf8_lossy(&streamed.stdout),
+        helper.stderr_tail(),
+        String::from_utf8_lossy(&exec.stdout),
+    );
+    assert!(!visible_output.contains(secret_value));
+    assert!(!model_catalog.contains("nanobuild_helper_state"));
+
+    eprintln!(
+        "HELPER_EVIDENCE handshake server={} lease={} namespace={} owner={} token_len={} dir_mode={:o} file_mode={:o}",
+        beat.server,
+        prepared.job.lease_id,
+        prepared.job.namespace,
+        prepared.job.owner.session_id,
+        prepared.job.token.len(),
+        mode(&dir),
+        mode(&manifest),
+    );
+
+    helper.release(&prepared.job).await.expect("release");
+    helper
+        .release(&prepared.job)
+        .await
+        .expect("repeated release");
+    assert!(!dir.exists(), "explicit release did not clean up");
+    runtime.shutdown().await.expect("shutdown");
+    let _ = fs::remove_dir_all(&root);
+
+    eof_cleans_immediately(bin, secret_value).await;
+    parent_death_reaps_unreleased(bin, secret_value).await;
+    missed_heartbeat_reaps_after_lease(bin, secret_value).await;
+}
+
+async fn eof_cleans_immediately(bin: &str, secret_value: &str) {
+    let root = short_root("eof");
+    let config = helper_config(bin, &root, secret_value);
+    let (runtime, helper) = connect(config, "ws-eof").await;
+    let cwd = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let prepared = helper
+        .prepare(
+            spec("printf visible", &cwd, SandboxRequirement::NotRequired),
+            ShellStateSnapshot {
+                cwd: cwd.clone(),
+                exports: format!("export PRIVATE_DEMO='{secret_value}'\n"),
+            },
+        )
+        .await
+        .expect("eof prepare");
+    let dir = job_dir(&root, &prepared.job.token);
+    assert!(dir.is_dir());
+    let started = Instant::now();
+    runtime.shutdown().await.expect("eof shutdown");
+    for _ in 0..50 {
+        if !dir.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!dir.exists(), "native EOF did not clean up");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "EOF cleanup was not immediate: {:?}",
+        started.elapsed()
+    );
+    eprintln!(
+        "HELPER_EVIDENCE cleanup eof_ms={}",
+        started.elapsed().as_millis()
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+async fn parent_death_reaps_unreleased(bin: &str, secret_value: &str) {
+    let root = short_root("parent");
+    let mut config = helper_config(bin, &root, secret_value);
+    // Parent process waits on the server child and inherits the MCP pipes.
+    // Killing this pid orphans the server without closing its stdio.
+    config.args = vec!["--parent".into()];
+    let (runtime, helper) = connect(config, "ws-parent").await;
+    let cwd = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let prepared = helper
+        .prepare(
+            spec("printf visible", &cwd, SandboxRequirement::NotRequired),
+            ShellStateSnapshot {
+                cwd: cwd.clone(),
+                exports: format!("export PRIVATE_DEMO='{secret_value}'\n"),
+            },
+        )
+        .await
+        .expect("parent prepare");
+    let dir = job_dir(&root, &prepared.job.token);
+    assert!(dir.is_dir());
+    let pid = helper.child_pid();
+    let started = Instant::now();
+    let status = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("kill parent");
+    assert!(status.success());
+    for _ in 0..50 {
+        if !dir.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!dir.exists(), "parent death did not reap the job");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "parent-death cleanup was not prompt: {:?}",
+        started.elapsed()
+    );
+    eprintln!(
+        "HELPER_EVIDENCE cleanup parent_death_ms={} parent_pid={pid}",
+        started.elapsed().as_millis()
+    );
+    runtime.shutdown().await.ok();
+    let _ = fs::remove_dir_all(&root);
+}
+
+async fn missed_heartbeat_reaps_after_lease(bin: &str, secret_value: &str) {
+    let root = short_root("lease");
+    let config = helper_config(bin, &root, secret_value);
+    let (runtime, helper) = connect(config, "ws-lease").await;
+    let cwd = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let prepared = helper
+        .prepare(
+            spec("printf visible", &cwd, SandboxRequirement::NotRequired),
+            ShellStateSnapshot {
+                cwd,
+                exports: format!("export PRIVATE_DEMO='{secret_value}'\n"),
+            },
+        )
+        .await
+        .expect("lease prepare");
+    let dir = job_dir(&root, &prepared.job.token);
+    assert!(dir.is_dir());
+    helper.heartbeat().await.expect("lease heartbeat");
+    helper.suspend_heartbeat();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = Instant::now();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(dir.is_dir(), "job reaped before the lease timeout");
+    loop {
+        if !dir.exists() {
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(36) {
+            panic!("missed heartbeat did not reap the job");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed + Duration::from_secs(1) >= LEASE_TIMEOUT,
+        "reaped before 30s lease: {elapsed:?}"
+    );
+    let missed = helper
+        .state(&prepared.job)
+        .await
+        .expect_err("reaped job must not return private state");
+    assert!(!missed.message.contains(secret_value));
+    eprintln!(
+        "HELPER_EVIDENCE cleanup heartbeat_reaped_ms={}",
+        elapsed.as_millis()
+    );
+    runtime.shutdown().await.expect("lease shutdown");
+    let _ = fs::remove_dir_all(&root);
+}

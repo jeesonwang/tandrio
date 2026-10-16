@@ -1,3 +1,4 @@
+mod acp_helper;
 mod cli;
 mod config;
 #[cfg(test)]
@@ -26,6 +27,7 @@ use shell::{AgentHost, RouteSnapshot, SessionWiring};
 use tokio_util::sync::CancellationToken;
 use tools::PermissionHandle;
 
+pub use acp_helper::run_acp_helper;
 pub use cli::{
     launch_plan, lookup_resume_path, resolve_resume_path, resolve_session_id, Cli, LaunchPlan,
     ResumeError,

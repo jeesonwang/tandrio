@@ -2,6 +2,7 @@ mod adapter;
 mod catalog;
 mod client;
 mod config;
+mod helper_client;
 mod http;
 mod interaction;
 mod names;
@@ -24,6 +25,7 @@ pub use config::{
     McpServerConfig, McpServerRole, ResolvedHttpConfig, ResolvedSecrets,
     DEFAULT_STARTUP_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC, MAX_TIMEOUT_SEC, MIN_TIMEOUT_SEC,
 };
+pub use helper_client::HelperClient;
 pub use interaction::{
     dispatch_mcp_input, split_mcp_input, McpElicitation, McpElicitationEvent, McpElicitationReply,
     McpInbound, McpInteractionError, McpInteractionHandler, McpSource,

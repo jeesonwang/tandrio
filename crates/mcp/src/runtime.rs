@@ -174,6 +174,14 @@ impl McpRuntime {
         )
     }
 
+    pub fn connected_client(&self, name: &str) -> Option<Arc<McpClient>> {
+        self.inner
+            .lock_state()
+            .servers
+            .get(name)
+            .and_then(|slot| slot.client.clone())
+    }
+
     pub fn model_tools(&self) -> Vec<RegisteredTool> {
         let state = self.inner.lock_state();
         let mut tools = collect_registrations(&state.servers);
