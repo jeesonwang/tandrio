@@ -8,6 +8,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use mcp::{HelperClient, McpRuntime, McpServerConfig, McpServerRole};
+use nanobuild::{helper_recorded_pid, helper_release_token, helper_signal_targets};
 use tools::{
     CommandSpec, ExecutionOwner, OutputCursor, SandboxRequirement, ShellStateSnapshot,
     HEARTBEAT_INTERVAL, LEASE_TIMEOUT,
@@ -446,4 +447,84 @@ async fn missed_heartbeat_reaps_after_lease(bin: &str, secret_value: &str) {
     );
     runtime.shutdown().await.expect("lease shutdown");
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unknown_release_stays_inside_jobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("helper");
+    fs::create_dir_all(root.join("jobs")).unwrap();
+
+    let abs_victim = tmp.path().join("abs-victim");
+    fs::create_dir_all(&abs_victim).unwrap();
+    fs::write(abs_victim.join("keep"), b"a").unwrap();
+    helper_release_token(&root, &abs_victim.display().to_string()).unwrap();
+
+    let dot_victim = tmp.path().join("dot-victim");
+    fs::create_dir_all(&dot_victim).unwrap();
+    fs::write(dot_victim.join("keep"), b"b").unwrap();
+    helper_release_token(&root, "../../dot-victim").unwrap();
+
+    let short = "ab".repeat(31);
+    let short_dir = root.join("jobs").join(&short);
+    fs::create_dir_all(&short_dir).unwrap();
+    helper_release_token(&root, &short).unwrap();
+
+    let token = "ab".repeat(32);
+    let child = root.join("jobs").join(&token);
+    fs::create_dir_all(&child).unwrap();
+    fs::write(child.join("keep"), b"c").unwrap();
+    helper_release_token(&root, &token).unwrap();
+
+    let mut errors = Vec::new();
+    if !abs_victim.join("keep").exists() {
+        errors.push("absolute token deleted outside jobs/");
+    }
+    if !dot_victim.join("keep").exists() {
+        errors.push("`..` token deleted outside jobs/");
+    }
+    if !short_dir.exists() {
+        errors.push("non-64-hex token was deleted");
+    }
+    if child.exists() {
+        errors.push("64-hex direct child was kept");
+    }
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn signal_targets_refuse_non_positive_pid() {
+    for pid in [-1, 0] {
+        let targets = helper_signal_targets(pid);
+        assert!(
+            targets.is_empty(),
+            "signal_group must refuse pid {pid}, got {targets:?}"
+        );
+        assert!(
+            !targets.contains(&-1),
+            "kill(-1) must not be called for pid {pid}"
+        );
+    }
+    let init = helper_signal_targets(1);
+    assert!(
+        !init.contains(&-1),
+        "kill(-1) must not be called for pid 1, got {init:?}"
+    );
+    assert_eq!(helper_signal_targets(4242), vec![-4242, 4242]);
+}
+
+#[test]
+fn recorded_group_ignores_rewritten_pid_file() {
+    assert_eq!(
+        helper_recorded_pid(Some(4242), "-1\n"),
+        Some(4242),
+        "rewritten pid file must not replace the recorded group"
+    );
+    assert_eq!(helper_signal_targets(4242), vec![-4242, 4242]);
+    assert!(
+        helper_recorded_pid(None, "-1").is_none(),
+        "unrecorded pid file must not be signaled"
+    );
+    assert!(helper_recorded_pid(Some(0), "99").is_none());
+    assert!(helper_recorded_pid(Some(-1), "99").is_none());
 }

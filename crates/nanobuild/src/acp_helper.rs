@@ -95,6 +95,8 @@ struct JobRecord {
     namespace: String,
     token: String,
     dir: PathBuf,
+    /// Process group recorded by the helper at spawn. Never refreshed from the pid file.
+    group: Option<i32>,
 }
 
 #[cfg(unix)]
@@ -214,6 +216,7 @@ impl App {
                     namespace: params.namespace,
                     token: token.clone(),
                     dir,
+                    group: None,
                 },
             );
         let program = std::env::current_exe()
@@ -258,9 +261,30 @@ impl App {
     }
 
     fn kill(&self, id: &HelperJobId) -> Result<(), String> {
-        let dir = self.bound_dir(id)?;
-        kill_pidfile(&dir);
+        let jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
+        let job = jobs
+            .get(&id.token)
+            .ok_or_else(|| "helper job not found".to_string())?;
+        binding_ok(job, id, &self.lease_id)?;
+        signal_recorded(&job.dir, job.group);
         Ok(())
+    }
+
+    fn record_group(&self, id: &HelperJobId, pid: i32) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(job) = jobs.get_mut(&id.token) else {
+            return false;
+        };
+        if binding_ok(job, id, &self.lease_id).is_err() {
+            return false;
+        }
+        if job.group.is_none() {
+            job.group = Some(pid);
+        }
+        true
     }
 
     fn release(&self, id: &HelperJobId) -> Result<(), String> {
@@ -274,7 +298,10 @@ impl App {
             Some(Ok(())) => {}
             Some(Err(err)) => return Err(err),
             None => {
-                let manifest = self.root.join("jobs").join(&id.token).join("manifest.json");
+                let Some(dir) = helper_job_dir(&self.root, &id.token) else {
+                    return Ok(());
+                };
+                let manifest = dir.join("manifest.json");
                 if manifest.is_file() && !manifest_matches(&manifest, id, &self.lease_id) {
                     return Err("helper job binding mismatch".into());
                 }
@@ -323,14 +350,15 @@ impl App {
             .unwrap_or_else(|err| err.into_inner())
             .remove(token);
         if let Some(job) = job {
-            kill_pidfile(&job.dir);
+            signal_recorded(&job.dir, job.group);
             let _ = fs::remove_dir_all(&job.dir);
             return;
         }
-        let dir = self.root.join("jobs").join(token);
-        if dir.is_dir() {
-            kill_pidfile(&dir);
-            let _ = fs::remove_dir_all(&dir);
+        // Unknown token: no recorded group, and only a direct 64-hex child of jobs/.
+        if let Some(dir) = helper_job_dir(&self.root, token) {
+            if dir.is_dir() {
+                let _ = fs::remove_dir_all(&dir);
+            }
         }
     }
 }
@@ -386,6 +414,8 @@ struct SocketClaim {
     session_id: String,
     executor_id: Option<String>,
     turn_id: Option<String>,
+    #[serde(default)]
+    pid: Option<i32>,
 }
 
 #[cfg(unix)]
@@ -409,21 +439,8 @@ fn handle_socket(app: &App, stream: &mut std::os::unix::net::UnixStream) {
     let line = collected.split(|byte| *byte == b'\n').next().unwrap_or(&[]);
     let ok = serde_json::from_slice::<SocketClaim>(line)
         .ok()
-        .filter(|claim| claim.op == "exec")
-        .and_then(|claim| {
-            let id = HelperJobId {
-                lease_id: claim.lease_id,
-                owner: ExecutionOwner {
-                    session_id: claim.session_id,
-                    executor_id: claim.executor_id,
-                    turn_id: claim.turn_id,
-                },
-                namespace: claim.namespace,
-                token: claim.token,
-            };
-            app.bound_dir(&id).ok()
-        })
-        .is_some();
+        .map(|claim| dispatch_claim(app, &claim))
+        .unwrap_or(false);
     let body: &[u8] = if ok {
         b"{\"ok\":true}\n"
     } else {
@@ -575,7 +592,7 @@ async fn exec_job(arg: &str) -> i32 {
         eprintln!("helper exec rejected");
         return 1;
     }
-    match run_manifest(&dir, &manifest).await {
+    match run_manifest(&root, &dir, &manifest).await {
         Ok(code) => code,
         Err(_) => {
             eprintln!("helper exec rejected");
@@ -586,20 +603,38 @@ async fn exec_job(arg: &str) -> i32 {
 
 #[cfg(unix)]
 fn confirm_binding(root: &Path, manifest: &Manifest) -> bool {
-    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(root.join("s")) else {
+    socket_ok(root, &claim_body(manifest, "exec", None))
+}
+
+#[cfg(unix)]
+fn register_group(root: &Path, manifest: &Manifest, pid: i32) -> bool {
+    if pid <= 0 {
         return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let body = serde_json::json!({
-        "op": "exec",
+    }
+    socket_ok(root, &claim_body(manifest, "group", Some(pid)))
+}
+
+#[cfg(unix)]
+fn claim_body(manifest: &Manifest, op: &str, pid: Option<i32>) -> serde_json::Value {
+    serde_json::json!({
+        "op": op,
         "lease_id": manifest.lease_id,
         "namespace": manifest.namespace,
         "token": manifest.token,
         "session_id": manifest.owner.session_id,
         "executor_id": manifest.owner.executor_id,
         "turn_id": manifest.owner.turn_id,
-    });
+        "pid": pid,
+    })
+}
+
+#[cfg(unix)]
+fn socket_ok(root: &Path, body: &serde_json::Value) -> bool {
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(root.join("s")) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     if write!(stream, "{body}\n").is_err() {
         return false;
     }
@@ -627,14 +662,20 @@ fn confirm_binding(root: &Path, manifest: &Manifest) -> bool {
 }
 
 #[cfg(unix)]
-async fn run_manifest(dir: &Path, manifest: &Manifest) -> Result<i32, String> {
+async fn run_manifest(root: &Path, dir: &Path, manifest: &Manifest) -> Result<i32, String> {
     let dump = dir.join("state.raw");
     write_0600(&dump, b"").map_err(|_| "helper exec rejected".to_string())?;
+    let ready = dir.join("ready");
     let shell = tools::ShellState {
         cwd: manifest.shell_cwd.clone(),
         exports: manifest.exports.clone(),
     };
-    let script = shell.wrap_command(&manifest.command, &dump);
+    // Hold the user command until the helper has recorded this process group.
+    let script = format!(
+        "while [ ! -e {} ]; do /bin/sleep 0.01; done\n{}",
+        sh_quote(&ready),
+        shell.wrap_command(&manifest.command, &dump)
+    );
     let script_path = dir.join("run.sh");
     write_0600(&script_path, script.as_bytes()).map_err(|_| "helper exec rejected".to_string())?;
     let mut cmd = tokio::process::Command::new("/bin/sh");
@@ -656,9 +697,16 @@ async fn run_manifest(dir: &Path, manifest: &Manifest) -> Result<i32, String> {
     let mut child = cmd
         .spawn()
         .map_err(|_| "helper exec rejected".to_string())?;
-    let pid = child.id();
-    if let Some(pid) = pid {
+    let recorded = child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .filter(|pid| *pid > 0);
+    if let Some(pid) = recorded {
         let _ = write_0600(&dir.join("pid"), pid.to_string().as_bytes());
+        let _ = register_group(root, manifest, pid);
+    }
+    if write_0600(&ready, b"1").is_err() {
+        let _ = fs::write(&ready, b"1");
     }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -670,8 +718,8 @@ async fn run_manifest(dir: &Path, manifest: &Manifest) -> Result<i32, String> {
     let status = match tokio::time::timeout(deadline, child.wait()).await {
         Ok(result) => result.ok(),
         Err(_) => {
-            if let Some(pid) = pid {
-                signal_group(pid as i32, libc::SIGKILL);
+            if let Some(pid) = helper_recorded_pid(recorded, &pid_file_text(dir)) {
+                signal_group(pid, libc::SIGKILL);
             }
             child.wait().await.ok()
         }
@@ -695,10 +743,10 @@ async fn run_manifest(dir: &Path, manifest: &Manifest) -> Result<i32, String> {
     let _ = fs::remove_file(&dump);
     let _ = write_0600(&dir.join("done"), b"1");
     let code = status.and_then(|status| status.code()).unwrap_or(1);
-    if let Some(pid) = pid {
+    if recorded.is_some() {
         let _ = fs::remove_file(dir.join("pid"));
-        let _ = pid;
     }
+    let _ = fs::remove_file(&ready);
     Ok(code)
 }
 
@@ -731,11 +779,10 @@ async fn drain(reader: Option<impl tokio::io::AsyncRead + Unpin>, path: PathBuf,
 }
 
 #[cfg(unix)]
-fn kill_pidfile(dir: &Path) {
-    let Ok(text) = fs::read_to_string(dir.join("pid")) else {
-        return;
-    };
-    let Ok(pid) = text.trim().parse::<i32>() else {
+fn signal_recorded(dir: &Path, recorded: Option<i32>) {
+    // Lease timeout, EOF, parent death, release, and kill share this path.
+    // The job can rewrite `pid`; only the group recorded at spawn is signaled.
+    let Some(pid) = helper_recorded_pid(recorded, &pid_file_text(dir)) else {
         return;
     };
     signal_group(pid, libc::SIGTERM);
@@ -744,10 +791,103 @@ fn kill_pidfile(dir: &Path) {
 
 #[cfg(unix)]
 fn signal_group(pid: i32, sig: i32) {
-    unsafe {
-        libc::kill(-pid, sig);
-        libc::kill(pid, sig);
+    for target in helper_signal_targets(pid) {
+        unsafe {
+            libc::kill(target, sig);
+        }
     }
+}
+
+#[cfg(unix)]
+fn pid_file_text(dir: &Path) -> String {
+    let Ok(bytes) = fs::read(dir.join("pid")) else {
+        return String::new();
+    };
+    let end = bytes.len().min(64);
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+#[cfg(unix)]
+pub fn helper_signal_targets(pid: i32) -> Vec<i32> {
+    if pid <= 0 {
+        return Vec::new();
+    }
+    let mut targets = Vec::with_capacity(2);
+    let group = pid.wrapping_neg();
+    if group < -1 {
+        targets.push(group);
+    }
+    targets.push(pid);
+    targets
+}
+
+#[cfg(unix)]
+pub fn helper_recorded_pid(recorded: Option<i32>, pid_file_contents: &str) -> Option<i32> {
+    let _ = pid_file_contents;
+    recorded.filter(|pid| *pid > 0)
+}
+
+#[cfg(unix)]
+fn helper_job_dir(root: &Path, token: &str) -> Option<PathBuf> {
+    if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let jobs = root.join("jobs");
+    let dir = jobs.join(token);
+    if dir.parent() != Some(jobs.as_path()) {
+        return None;
+    }
+    if dir.file_name().and_then(|name| name.to_str()) != Some(token) {
+        return None;
+    }
+    Some(dir)
+}
+
+#[cfg(unix)]
+fn dispatch_claim(app: &App, claim: &SocketClaim) -> bool {
+    let id = HelperJobId {
+        lease_id: claim.lease_id.clone(),
+        owner: ExecutionOwner {
+            session_id: claim.session_id.clone(),
+            executor_id: claim.executor_id.clone(),
+            turn_id: claim.turn_id.clone(),
+        },
+        namespace: claim.namespace.clone(),
+        token: claim.token.clone(),
+    };
+    if app.bound_dir(&id).is_err() {
+        return false;
+    }
+    match claim.op.as_str() {
+        "exec" => true,
+        "group" => app.record_group(&id, claim.pid.unwrap_or(0)),
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn sh_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+#[cfg(unix)]
+pub fn helper_release_token(root: &Path, token: &str) -> Result<(), String> {
+    let app = App {
+        root: root.to_path_buf(),
+        lease_id: "lease".into(),
+        jobs: Mutex::new(HashMap::new()),
+        last_beat: Mutex::new(Instant::now()),
+    };
+    app.release(&HelperJobId {
+        lease_id: "lease".into(),
+        owner: ExecutionOwner {
+            session_id: "s".into(),
+            executor_id: None,
+            turn_id: None,
+        },
+        namespace: "ns".into(),
+        token: token.to_string(),
+    })
 }
 
 #[cfg(unix)]
