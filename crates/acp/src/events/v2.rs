@@ -207,7 +207,7 @@ impl V2Events {
                     let terminal_id = self
                         .terminals
                         .entry(call_id.clone())
-                        .or_insert_with(|| format!("agent-owned:{call_id}"))
+                        .or_insert_with(|| agent_owned_id(call_id))
                         .clone();
                     let display = self.logs.entry(call_id.clone()).or_insert_with(|| {
                         crate::client_terminal::TerminalDisplay::agent_owned(terminal_id.clone())
@@ -459,7 +459,7 @@ impl V2Events {
         status: v2::ToolCallStatus,
         reason: Option<&str>,
     ) -> v2::SessionUpdate {
-        let (kind, locations, mut content) = display_parts(&self.cwd, name, display);
+        let (kind, locations, mut content) = display_parts(&self.cwd, call_id, name, display);
         if let Some(reason) = reason {
             content.insert(0, text_tool(reason));
         }
@@ -483,13 +483,7 @@ impl V2Events {
         let Some(ToolDisplayData::Execute(execute)) = display else {
             return;
         };
-        let terminal_id = format!(
-            "agent-owned:{}",
-            execute
-                .task_id
-                .clone()
-                .unwrap_or_else(|| call_id.to_string())
-        );
+        let terminal_id = agent_owned_id(call_id);
         self.terminals
             .insert(call_id.to_string(), terminal_id.clone());
         updates.push(v2::SessionUpdate::TerminalUpdate(
@@ -608,8 +602,13 @@ fn text_tool(text: &str) -> v2::ToolCallContent {
     ))))
 }
 
+fn agent_owned_id(call_id: &str) -> String {
+    format!("agent-owned:{call_id}")
+}
+
 fn display_parts(
     cwd: &std::path::Path,
+    call_id: &str,
     name: &str,
     display: Option<&ToolDisplayData>,
 ) -> (
@@ -623,10 +622,9 @@ fn display_parts(
     match display {
         ToolDisplayData::Execute(execute) => {
             let mut content = vec![text_tool(&execute.command)];
-            if let Some(task_id) = &execute.task_id {
-                let display = crate::client_terminal::TerminalDisplay::agent_owned(format!(
-                    "agent-owned:{task_id}"
-                ));
+            if execute.task_id.is_some() {
+                let display =
+                    crate::client_terminal::TerminalDisplay::agent_owned(agent_owned_id(call_id));
                 content.push(v2::ToolCallContent::Terminal(v2::Terminal::new(
                     display.reference_id(),
                 )));

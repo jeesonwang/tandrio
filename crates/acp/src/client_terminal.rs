@@ -17,8 +17,8 @@ use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use tools::{
     ensure_command_sandbox, BackendError, BackendResult, ByteSpan, CommandBackend, CommandExit,
-    CommandHandle, CommandOutput, CommandSpec, NativeCommandBackend, OutputCursor, OutputView,
-    ShellState, ShellStateSnapshot,
+    CommandHandle, CommandOutput, CommandSpec, HelperJobId, HelperOutput, NativeCommandBackend,
+    OutputCursor, OutputView, PreparedShellJob, ShellState, ShellStateSnapshot,
 };
 
 use crate::error::{AcpResult, ProtocolError};
@@ -45,6 +45,7 @@ pub struct TerminalCaps {
     session_slot: Option<Arc<Mutex<String>>>,
     placement: Placement,
     helper_lease: Option<PathBuf>,
+    helper: Option<Arc<dyn TerminalHelper>>,
 }
 
 impl TerminalCaps {
@@ -58,6 +59,7 @@ impl TerminalCaps {
             session_slot: None,
             placement: Placement::Remote,
             helper_lease: None,
+            helper: None,
         }
     }
 
@@ -96,6 +98,13 @@ impl TerminalCaps {
         self
     }
 
+    /// Task 13 helper. The client executes `program`/`args` from prepare, never
+    /// an agent-local script path.
+    pub fn with_helper(mut self, helper: Arc<dyn TerminalHelper>) -> Self {
+        self.helper = Some(helper);
+        self
+    }
+
     pub(crate) fn with_permit(mut self, permit: Arc<SessionPermit>) -> Self {
         self.session_slot = Some(permit.id_slot());
         self
@@ -114,6 +123,16 @@ enum DisplayKind {
     Client,
     Agent { log: Vec<u8>, chunks: Vec<Vec<u8>> },
     Authoritative { snapshot: Vec<u8> },
+}
+
+/// Private shell channel from Task 13. Exports stay in the helper.
+#[async_trait]
+pub trait TerminalHelper: Send + Sync {
+    async fn prepare(&self, spec: CommandSpec) -> BackendResult<PreparedShellJob>;
+    async fn output(&self, job: &HelperJobId, cursor: OutputCursor) -> BackendResult<HelperOutput>;
+    async fn state(&self, job: &HelperJobId) -> BackendResult<ShellStateSnapshot>;
+    async fn kill(&self, job: &HelperJobId) -> BackendResult<()>;
+    async fn release(&self, job: &HelperJobId) -> BackendResult<()>;
 }
 
 pub struct TerminalReplay {
@@ -290,6 +309,8 @@ struct Shared {
     remote: bool,
     capture: bool,
     job: Option<JobPaths>,
+    helper: Option<Arc<dyn TerminalHelper>>,
+    helper_job: Mutex<Option<HelperJobId>>,
     helper_lease: Mutex<Option<PathBuf>>,
     id: Mutex<Option<String>>,
     live_ids: Arc<Mutex<Vec<String>>>,
@@ -316,6 +337,7 @@ struct Inner {
     timeout: Duration,
     placement: Placement,
     helper_lease: Mutex<Option<PathBuf>>,
+    helper: Option<Arc<dyn TerminalHelper>>,
     terminals: TerminalLeaseRegistry,
 }
 
@@ -339,6 +361,7 @@ impl ClientTerminalBackend {
                 timeout: caps.timeout,
                 placement: caps.placement,
                 helper_lease: Mutex::new(caps.helper_lease),
+                helper: caps.helper,
                 terminals: TerminalLeaseRegistry::new(),
             }),
         }
@@ -395,13 +418,12 @@ impl crate::resources::OwnedResource for TerminalResource {
     async fn cleanup(&mut self) -> Result<(), ResourceCleanupError> {
         self.shared.client_cleanups.fetch_add(1, Ordering::SeqCst);
         let rpc = self.shared.finish_remote().await;
+        self.shared.release_helper_job().await;
         self.shared.remove_local_lease();
-        if self.shared.unconfirmed.load(Ordering::SeqCst) || rpc.is_err() {
-            if self.shared.unconfirmed.load(Ordering::SeqCst) {
-                return Err(ResourceCleanupError::unconfirmed(
-                    "terminal cleanup was not confirmed",
-                ));
-            }
+        if self.shared.unconfirmed.load(Ordering::SeqCst) {
+            return Err(ResourceCleanupError::unconfirmed(
+                "terminal cleanup was not confirmed",
+            ));
         }
         match rpc {
             Ok(()) => Ok(()),
@@ -433,15 +455,29 @@ impl CommandBackend for ClientTerminalBackend {
             .caps_peer
             .clone()
             .ok_or_else(|| BackendError::denied("client terminal peer is not bound"))?;
+        let prepared = match &self.inner.helper {
+            Some(helper) => Some(helper.prepare(spec.clone()).await?),
+            None => None,
+        };
+        let job = if prepared.is_some() {
+            None
+        } else {
+            match &self.inner.placement {
+                Placement::Shared(root) => Some(prepare_job(root, &spec)?),
+                Placement::Remote => None,
+            }
+        };
+        let (command, args) = if let Some(prepared) = &prepared {
+            (prepared.program.clone(), prepared.args.clone())
+        } else if let Some(job) = &job {
+            (
+                "/bin/bash".to_string(),
+                vec![job.script.display().to_string()],
+            )
+        } else {
+            (spec.command.clone(), Vec::new())
+        };
         self.inner.creates.fetch_add(1, Ordering::SeqCst);
-        let job = match &self.inner.placement {
-            Placement::Shared(root) => Some(prepare_job(root, &spec)?),
-            Placement::Remote => None,
-        };
-        let command = match &job {
-            Some(job) => job.script.display().to_string(),
-            None => spec.command.clone(),
-        };
         let deadline = if spec.deadline == Duration::MAX {
             None
         } else {
@@ -457,8 +493,12 @@ impl CommandBackend for ClientTerminalBackend {
             resource_owner: resource_owner.clone(),
             deadline,
             remote: matches!(self.inner.placement, Placement::Remote),
-            capture: spec.capture_shell_state && !matches!(self.inner.placement, Placement::Remote),
+            capture: spec.capture_shell_state
+                && (self.inner.helper.is_some()
+                    || !matches!(self.inner.placement, Placement::Remote)),
             job,
+            helper: self.inner.helper.clone(),
+            helper_job: Mutex::new(prepared.as_ref().map(|job| job.job.clone())),
             helper_lease: Mutex::new(helper_lease),
             id: Mutex::new(None),
             live_ids: Arc::clone(&self.inner.live_ids),
@@ -488,7 +528,7 @@ impl CommandBackend for ClientTerminalBackend {
             .lock()
             .expect("sessions")
             .push(spec.owner.session_id.clone());
-        let params = serde_json::to_value(terminal_request(&session_id, &command, &spec))
+        let params = serde_json::to_value(terminal_request(&session_id, &command, &args, &spec))
             .map_err(|error| BackendError::io(error.to_string()))?;
         let rpc_cancel = CancellationToken::new();
         let (tx, mut rx) = oneshot::channel();
@@ -509,7 +549,11 @@ impl CommandBackend for ClientTerminalBackend {
             biased;
             result = &mut rx => self.finish_create(result, pending, Arc::clone(&shared)).await,
             _ = cancel.cancelled() => {
-                self.finish_late(rx, pending, Arc::clone(&shared), true).await
+                let shared = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    let _ = finish_late(rx, pending, shared, true).await;
+                });
+                Err(BackendError::cancelled())
             }
             _ = tokio::time::sleep(self.inner.timeout) => {
                 let shared = Arc::clone(&shared);
@@ -545,16 +589,6 @@ impl ClientTerminalBackend {
     ) -> BackendResult<Arc<dyn CommandHandle>> {
         adopt_create(result, pending, shared).await
     }
-
-    async fn finish_late(
-        &self,
-        rx: oneshot::Receiver<AcpResult<serde_json::Value>>,
-        pending: PendingTerminal,
-        shared: Arc<Shared>,
-        cancelled: bool,
-    ) -> BackendResult<Arc<dyn CommandHandle>> {
-        finish_late(rx, pending, shared, cancelled).await
-    }
 }
 
 async fn finish_late(
@@ -572,7 +606,7 @@ async fn finish_late(
             let _ = shared.send_release().await;
         }
     } else if let Ok(Err(error)) = &result {
-        if not_sent(error) {
+        if missing_receipt(error) {
             shared.unconfirmed.store(true, Ordering::SeqCst);
         }
     }
@@ -590,7 +624,7 @@ async fn adopt_create(
 ) -> BackendResult<Arc<dyn CommandHandle>> {
     let value = match result {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) if not_sent(&error) => {
+        Ok(Err(error)) if missing_receipt(&error) => {
             shared.unconfirmed.store(true, Ordering::SeqCst);
             return Err(BackendError::io(error.to_string()));
         }
@@ -616,6 +650,9 @@ impl CommandHandle for ClientHandle {
     }
 
     async fn output(&self, cursor: Option<OutputCursor>) -> BackendResult<CommandOutput> {
+        if let Some(output) = self.shared.helper_output(cursor).await? {
+            return Ok(output);
+        }
         if let Some(job) = &self.shared.job {
             return Ok(output_from_logs(job, cursor));
         }
@@ -649,7 +686,7 @@ impl CommandHandle for ClientHandle {
                 WaitStop::Rpc(result)
             }
         };
-        let exit = match outcome {
+        let mut exit = match outcome {
             WaitStop::Timeout => {
                 let _ = self.shared.send_kill().await;
                 CommandExit {
@@ -689,6 +726,9 @@ impl CommandHandle for ClientHandle {
             }
             WaitStop::Rpc(result) => exit_from_response(&self.shared, result?)?,
         };
+        if let Some(shell) = self.shared.helper_shell().await? {
+            exit.shell = Some(shell);
+        }
         *self.shared.exit.lock().expect("exit") = Some(exit.clone());
         self.shared.notify.notify_waiters();
         Ok(exit)
@@ -706,6 +746,7 @@ impl CommandHandle for ClientHandle {
 
     async fn release(&self) -> BackendResult<()> {
         self.shared.send_release().await?;
+        self.shared.release_helper_job().await;
         self.shared.remove_local_lease();
         Ok(())
     }
@@ -725,20 +766,65 @@ impl Shared {
     }
 
     async fn finish_remote(&self) -> Result<(), String> {
-        if let Err(error) = self.send_kill().await {
-            if self.unconfirmed.load(Ordering::SeqCst) {
-                return Err(error.to_string());
-            }
+        let kill = self.send_kill().await;
+        let release = self.send_release().await;
+        if self.unconfirmed.load(Ordering::SeqCst) || self.id.lock().expect("id").is_none() {
+            return Err("terminal cleanup was not confirmed".into());
         }
-        match self.send_release().await {
+        if let Err(error) = kill {
+            return Err(error.to_string());
+        }
+        match release {
             Ok(()) => Ok(()),
             Err(error) => Err(error.to_string()),
         }
     }
 
+    async fn helper_output(
+        &self,
+        cursor: Option<OutputCursor>,
+    ) -> BackendResult<Option<CommandOutput>> {
+        let Some(helper) = &self.helper else {
+            return Ok(None);
+        };
+        let Some(job) = self.helper_job.lock().expect("job").clone() else {
+            return Ok(None);
+        };
+        let requested = cursor.unwrap_or(OutputCursor {
+            stdout: 0,
+            stderr: 0,
+        });
+        let got = helper.output(&job, requested).await?;
+        Ok(Some(output_from_helper(got, cursor)))
+    }
+
+    async fn helper_shell(&self) -> BackendResult<Option<ShellStateSnapshot>> {
+        if !self.capture {
+            return Ok(None);
+        }
+        let Some(helper) = &self.helper else {
+            return Ok(None);
+        };
+        let Some(job) = self.helper_job.lock().expect("job").clone() else {
+            return Ok(None);
+        };
+        helper.state(&job).await.map(Some)
+    }
+
+    async fn release_helper_job(&self) {
+        let Some(helper) = &self.helper else {
+            return;
+        };
+        let Some(job) = self.helper_job.lock().expect("job").take() else {
+            return;
+        };
+        let _ = helper.kill(&job).await;
+        let _ = helper.release(&job).await;
+    }
+
     async fn send_kill(&self) -> BackendResult<()> {
         if self.id.lock().expect("id").is_none() {
-            return Ok(());
+            return Err(BackendError::io("terminal kill was not confirmed"));
         }
         if self.kill_sent.swap(true, Ordering::SeqCst) {
             return Ok(());
@@ -750,7 +836,7 @@ impl Shared {
 
     async fn send_release(&self) -> BackendResult<()> {
         if self.id.lock().expect("id").is_none() {
-            return Ok(());
+            return Err(BackendError::io("terminal release was not confirmed"));
         }
         if self.release_sent.swap(true, Ordering::SeqCst) {
             return Ok(());
@@ -783,7 +869,7 @@ impl Shared {
         .await;
         match result {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) if not_sent(&error) => {
+            Ok(Err(error)) if missing_receipt(&error) => {
                 self.unconfirmed.store(true, Ordering::SeqCst);
                 Err(BackendError::io(error.to_string()))
             }
@@ -796,9 +882,11 @@ impl Shared {
 fn terminal_request(
     session_id: &str,
     command: &str,
+    args: &[String],
     spec: &CommandSpec,
 ) -> v1::CreateTerminalRequest {
     v1::CreateTerminalRequest::new(session_id.to_string(), command.to_string())
+        .args(args.to_vec())
         .cwd(spec.cwd.clone())
 }
 
@@ -826,10 +914,16 @@ fn terminal_id_of(value: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn not_sent(error: &ProtocolError) -> bool {
-    error.message.contains("peer loop closed")
-        || error.message.contains("peer loop dropped")
-        || error.message.contains("reply was dropped")
+fn missing_receipt(error: &ProtocolError) -> bool {
+    let detail = match &error.data {
+        Some(data) => format!("{} {data}", error.message),
+        None => error.message.clone(),
+    };
+    detail.contains("never received")
+        || detail.contains("transport closed")
+        || detail.contains("peer loop closed")
+        || detail.contains("peer loop dropped")
+        || detail.contains("reply was dropped")
 }
 
 fn exit_from_response(shared: &Shared, value: serde_json::Value) -> BackendResult<CommandExit> {
@@ -1007,6 +1101,12 @@ fn slice_from(bytes: &[u8], from: u64) -> Vec<u8> {
 }
 
 fn prepare_job(root: &Path, spec: &CommandSpec) -> BackendResult<JobPaths> {
+    let root = if root.starts_with(&spec.cwd) {
+        private_terminal_root(&spec.cwd)
+    } else {
+        root.to_path_buf()
+    };
+    make_private_dir(&root).map_err(|error| BackendError::io(error.to_string()))?;
     let dir = root.join(format!("job-{}", unique_id()));
     make_private_dir(&dir).map_err(|error| BackendError::io(error.to_string()))?;
     let job = JobPaths {
@@ -1021,7 +1121,60 @@ fn prepare_job(root: &Path, spec: &CommandSpec) -> BackendResult<JobPaths> {
         .map_err(|error| BackendError::io(error.to_string()))?;
     write_private(&job.stdout, b"").map_err(|error| BackendError::io(error.to_string()))?;
     write_private(&job.stderr, b"").map_err(|error| BackendError::io(error.to_string()))?;
+    write_private(&job.state, b"").map_err(|error| BackendError::io(error.to_string()))?;
     Ok(job)
+}
+
+pub(crate) fn private_terminal_root(cwd: &Path) -> PathBuf {
+    let base = std::env::temp_dir().join(format!("nanobuild-terminals-{}", std::process::id()));
+    if base.starts_with(cwd) {
+        std::env::temp_dir().join(format!("nanobuild-terminals-out-{}", std::process::id()))
+    } else {
+        base
+    }
+}
+
+fn output_from_helper(got: HelperOutput, cursor: Option<OutputCursor>) -> CommandOutput {
+    if cursor.is_some() {
+        return CommandOutput {
+            stdout: got.stdout,
+            stderr: got.stderr,
+            stdout_tail: Vec::new(),
+            stderr_tail: Vec::new(),
+            stdout_total: got.cursor.stdout as usize,
+            stderr_total: got.cursor.stderr as usize,
+            budget: STREAM_BUDGET,
+            truncated: false,
+            view: OutputView::Chunk,
+            cursor: got.cursor,
+            stdout_head_span: None,
+            stdout_tail_span: None,
+            stderr_head_span: None,
+            stderr_tail_span: None,
+            stdout_gap: None,
+            stderr_gap: None,
+        };
+    }
+    let out = project_stream(&got.stdout, STREAM_BUDGET);
+    let err = project_stream(&got.stderr, STREAM_BUDGET);
+    CommandOutput {
+        stdout: out.head,
+        stderr: err.head,
+        stdout_tail: out.tail,
+        stderr_tail: err.tail,
+        stdout_total: got.stdout.len(),
+        stderr_total: got.stderr.len(),
+        budget: STREAM_BUDGET,
+        truncated: out.truncated || err.truncated,
+        view: OutputView::Snapshot,
+        cursor: got.cursor,
+        stdout_head_span: out.head_span,
+        stdout_tail_span: out.tail_span,
+        stderr_head_span: err.head_span,
+        stderr_tail_span: err.tail_span,
+        stdout_gap: out.gap,
+        stderr_gap: err.gap,
+    }
 }
 
 fn shared_script(spec: &CommandSpec, job: &JobPaths) -> String {

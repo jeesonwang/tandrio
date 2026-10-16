@@ -39,6 +39,7 @@ tokio-util = { workspace = true }
 tools = { path = "../tools" }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 base64 = { workspace = true }
 chat = { path = "../chat" }
 futures = { workspace = true }

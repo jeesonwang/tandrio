@@ -41,6 +41,7 @@ struct Script {
     answered: Mutex<HashSet<String>>,
     exited: Mutex<HashSet<String>>,
     commands: Mutex<Vec<String>>,
+    args: Mutex<Vec<Vec<String>>>,
     frames: Mutex<Vec<String>>,
     output_text: Mutex<String>,
     next_id: AtomicUsize,
@@ -58,6 +59,7 @@ impl Script {
             answered: Mutex::new(HashSet::new()),
             exited: Mutex::new(HashSet::new()),
             commands: Mutex::new(Vec::new()),
+            args: Mutex::new(Vec::new()),
             frames: Mutex::new(Vec::new()),
             output_text: Mutex::new(EXPECTED_BACKGROUND.into()),
             next_id: AtomicUsize::new(1),
@@ -418,18 +420,17 @@ async fn shared_path_keeps_state_remote_does_not_claim_it() {
         tokio::spawn(async move { spawn_terminal.spawn(spec, CancellationToken::new()).await });
     drive_until(&mut rig, &script, || spawn_task.is_finished()).await;
     let handle = spawn_task.await.expect("spawn").expect("shared spawn");
-    let command = script
-        .commands
-        .lock()
-        .expect("commands")
-        .last()
-        .cloned()
-        .unwrap();
+    let (command, args) = last_create_argv(&script);
     assert!(
-        !command.contains(SECRET),
-        "shared terminal rpc leaked exports: {command}"
+        matches!(command.as_str(), "bash" | "/bin/bash"),
+        "shared terminal command must be bash, got {command}"
     );
-    let script_path = PathBuf::from(command.trim());
+    assert_eq!(args.len(), 1, "shared terminal args: {args:?}");
+    assert!(
+        !command.contains(SECRET) && args.iter().all(|arg| !arg.contains(SECRET)),
+        "shared terminal rpc leaked exports: {command} {args:?}"
+    );
+    let script_path = PathBuf::from(&args[0]);
     assert!(
         script_path.is_file(),
         "missing private script {script_path:?}"
@@ -673,14 +674,8 @@ async fn stdout_and_stderr_keep_head_and_tail() {
         tokio::spawn(async move { spawn_terminal.spawn(spec, CancellationToken::new()).await });
     drive_until(&mut rig, &script, || spawn_task.is_finished()).await;
     let handle = spawn_task.await.expect("spawn").expect("handle");
-    let command = script
-        .commands
-        .lock()
-        .expect("commands")
-        .last()
-        .cloned()
-        .unwrap();
-    let script_path = PathBuf::from(command.trim());
+    let (_command, args) = last_create_argv(&script);
+    let script_path = PathBuf::from(args.first().map(String::as_str).unwrap_or(""));
     let job = script_path.parent().expect("job dir");
     let stdout = head_mid_tail(b'H', b'M', b'T');
     let stderr = head_mid_tail(b'h', b'm', b't');
@@ -798,6 +793,634 @@ async fn command_deadline_is_enforced() {
     release_task.await.expect("release");
 }
 
+#[tokio::test]
+async fn create_argv_is_bash_plus_script_path() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    rig.initialize().await;
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let root = tempfile::tempdir().unwrap();
+    let script = Script::new();
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_secs(5))
+        .with_peer(gateway.peer(), "argv-sess")
+        .shared(root.path().to_path_buf());
+    let terminal = Arc::new(ClientTerminalBackend::new(caps, registry));
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "printf argv-check", "argv-sess");
+    let spawn_terminal = Arc::clone(&terminal);
+    let spawn_task =
+        tokio::spawn(async move { spawn_terminal.spawn(spec, CancellationToken::new()).await });
+    drive_until(&mut rig, &script, || spawn_task.is_finished()).await;
+    let handle = spawn_task.await.expect("spawn").expect("shared spawn");
+    let (command, args) = last_create_argv(&script);
+    assert!(
+        matches!(command.as_str(), "bash" | "/bin/bash"),
+        "terminal/create command must be bash, got {command}"
+    );
+    assert_eq!(
+        args.len(),
+        1,
+        "terminal/create args must be the script path, got {args:?}"
+    );
+    let script_path = PathBuf::from(&args[0]);
+    assert!(
+        script_path.is_file(),
+        "client argv does not name the private script: {script_path:?}"
+    );
+    let body = std::fs::read_to_string(&script_path).unwrap();
+    assert!(
+        !body.starts_with("#!"),
+        "the client must exec bash, not a shebang-less script"
+    );
+    assert!(body.contains("printf argv-check"));
+    assert!(body.contains(SECRET));
+    assert_ne!(command, script_path.display().to_string());
+    let _ = handle;
+}
+
+#[tokio::test]
+async fn cancel_during_create_returns_without_a_receipt() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    rig.initialize().await;
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let script = Script::new();
+    script.hold_create.store(true, Ordering::SeqCst);
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_secs(30))
+        .with_peer(gateway.peer(), "cancel-hang")
+        .remote();
+    let terminal = Arc::new(ClientTerminalBackend::new(caps, registry));
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "printf never", "cancel-hang");
+    let cancel = CancellationToken::new();
+    let spawn_terminal = Arc::clone(&terminal);
+    let spawn_cancel = cancel.clone();
+    let spawn_task = tokio::spawn(async move { spawn_terminal.spawn(spec, spawn_cancel).await });
+    drive_until(&mut rig, &script, || terminal.creates() >= 1).await;
+    cancel.cancel();
+    let finished = tokio::time::timeout(Duration::from_secs(2), spawn_task).await;
+    let joined = finished.expect("cancel during create waited for a client that never answers");
+    let result = joined.expect("spawn task");
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("cancel during create returned a live handle"),
+    };
+    assert_eq!(error.kind(), tools::BackendErrorKind::Cancelled);
+}
+
+#[tokio::test]
+async fn published_create_without_receipt_is_unconfirmed() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    rig.initialize().await;
+    let gateway = rig.gateway();
+    let peer = gateway.peer();
+    let registry = gateway.lifecycle().registry();
+    let connection = gateway.connection_id();
+    let script = Script::new();
+    script.hold_create.store(true, Ordering::SeqCst);
+    let helper = tempfile::tempdir().unwrap();
+    let lease = helper.path().join("lease");
+    std::fs::create_dir(&lease).unwrap();
+    std::fs::write(lease.join("state"), b"private").unwrap();
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_secs(5))
+        .with_peer(peer, "published-sess")
+        .remote()
+        .with_helper_lease(lease.clone());
+    let terminal = Arc::new(ClientTerminalBackend::new(caps, Arc::clone(&registry)));
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "printf published", "published-sess");
+    let spawn_terminal = Arc::clone(&terminal);
+    let spawn_task =
+        tokio::spawn(async move { spawn_terminal.spawn(spec, CancellationToken::new()).await });
+    drive_until(&mut rig, &script, || {
+        script
+            .frames
+            .lock()
+            .expect("frames")
+            .iter()
+            .any(|frame| frame.contains("terminal/create"))
+    })
+    .await;
+    rig.close_client().await;
+    let finished = tokio::time::timeout(Duration::from_secs(5), spawn_task).await;
+    let joined = finished.expect("published create never settled after the client went away");
+    let error = match joined.expect("spawn task") {
+        Err(error) => error,
+        Ok(_) => panic!("missing create receipt returned a handle"),
+    };
+    assert_eq!(error.kind(), tools::BackendErrorKind::Io);
+    let report = registry
+        .cleanup(owner_for(connection, "published-sess"))
+        .await;
+    assert!(
+        !report.unconfirmed.is_empty(),
+        "a published terminal/create with no receipt must be unconfirmed, not a confirmed kill/release: {error} {report:?}"
+    );
+    assert!(
+        report.confirmed == 0,
+        "kill/release must not be confirmed without a terminal id: {report:?}"
+    );
+    assert!(!lease.exists(), "helper lease cleanup still runs");
+    assert!(terminal.client_cleanups() >= 1);
+}
+
+#[tokio::test]
+async fn private_script_stays_outside_the_workspace() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    rig.initialize().await;
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let workspace = tempfile::tempdir().unwrap();
+    let inside = workspace.path().join(".nanobuild").join("terminals");
+    let script = Script::new();
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_secs(5))
+        .with_peer(gateway.peer(), "private-sess")
+        .shared(inside.clone());
+    let terminal = Arc::new(ClientTerminalBackend::new(caps, registry));
+    let spec = command_spec(workspace.path(), "printf private", "private-sess");
+    let spawn_terminal = Arc::clone(&terminal);
+    let spawn_task =
+        tokio::spawn(async move { spawn_terminal.spawn(spec, CancellationToken::new()).await });
+    drive_until(&mut rig, &script, || spawn_task.is_finished()).await;
+    let handle = spawn_task.await.expect("spawn").expect("spawn");
+    let (command, args) = last_create_argv(&script);
+    assert!(
+        matches!(command.as_str(), "bash" | "/bin/bash") && args.len() == 1,
+        "terminal/create argv must be bash plus the script, got command={command} args={args:?}"
+    );
+    let script_path = PathBuf::from(&args[0]);
+    assert!(
+        !script_path.starts_with(workspace.path()),
+        "private script is inside the workspace: {}",
+        script_path.display()
+    );
+    assert!(
+        !inside.exists() || dir_is_empty(&inside),
+        "must not write {{cwd}}/.nanobuild/terminals"
+    );
+    let job_dir = script_path.parent().expect("job dir");
+    assert_mode(job_dir, 0o700);
+    assert_mode(&script_path, 0o600);
+    let state_path = script_path.with_file_name("state");
+    assert!(state_path.is_file(), "env state file was not created");
+    assert_mode(&state_path, 0o600);
+    assert!(
+        !workspace_contains(workspace.path(), SECRET),
+        "workspace read can see exports"
+    );
+    let ctx = tools::ToolContext::new(workspace.path().to_path_buf(), CancellationToken::new());
+    let grep = tools::implementations::grep::GrepTool
+        .run(
+            &ctx,
+            tools::implementations::grep::GrepArgs {
+                pattern: SECRET.into(),
+                path: Some(workspace.path().display().to_string()),
+                ..tools::implementations::grep::GrepArgs::default()
+            },
+        )
+        .await;
+    assert!(
+        !grep.prompt_text.contains(SECRET),
+        "workspace grep returned exports: {}",
+        grep.prompt_text
+    );
+    let read = tools::implementations::read_file::ReadFileTool
+        .run(
+            &ctx,
+            tools::implementations::read_file::ReadFileArgs {
+                target_file: ".nanobuild/terminals".into(),
+                offset: None,
+                limit: None,
+            },
+        )
+        .await;
+    assert!(
+        !read.prompt_text.contains(SECRET),
+        "workspace read returned exports: {}",
+        read.prompt_text
+    );
+    for id in terminal.live_terminal_ids() {
+        script.exited.lock().expect("exited").insert(id);
+    }
+    let release_handle = Arc::clone(&handle);
+    let release_task = tokio::spawn(async move {
+        release_handle.release().await.expect("release");
+    });
+    drive_until(&mut rig, &script, || release_task.is_finished()).await;
+    release_task.await.expect("release");
+    assert!(!script_path.exists(), "release left the private script");
+    assert!(!state_path.exists(), "release left the env state file");
+    assert!(!job_dir.exists(), "release left the private directory");
+}
+
+#[tokio::test]
+async fn terminal_capability_without_shared_filesystem_is_remote() {
+    let home = tempfile::tempdir().expect("home");
+    let root = home.path().to_path_buf();
+    let factory = acp::ShellSessionFactory::new(acp::SessionStorageLayout { root: root.clone() })
+        .with_sampler_factory(|| {
+            let (handle, _probe) =
+                sampler::scripted_handle(vec![scripted_bash("printf hi"), scripted_done()]);
+            handle
+        });
+    let mut rig = AcpTestRig::start_with_factory(
+        acp::ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        Arc::new(factory),
+        home,
+    )
+    .await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    let init = rig.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let session = rig.open_session().await;
+    rig.begin_call(
+        "session/prompt",
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": "run"}]}),
+    )
+    .await;
+    let create = wait_for_terminal_create(&mut rig, &session).await;
+    let command = create["params"]["command"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let args = create["params"]["args"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let terminals = rig.cwd().join(".nanobuild").join("terminals");
+    assert!(
+        !terminals.exists(),
+        "terminal capability wrote a workspace terminal dir at {}",
+        terminals.display()
+    );
+    assert!(
+        !command.contains(".nanobuild/terminals"),
+        "client received an agent-local workspace path: {command} args={args:?}"
+    );
+    assert!(
+        args.iter().all(|arg| !arg.contains(".nanobuild/terminals")),
+        "client args point at the agent workspace: {args:?}"
+    );
+    assert_eq!(
+        command, "printf hi",
+        "a terminal-only client without a shared filesystem must run the command itself, got {command} args={args:?}"
+    );
+}
+
+#[tokio::test]
+async fn helper_channel_is_the_client_argv() {
+    let home = tempfile::tempdir().expect("home");
+    let root = home.path().to_path_buf();
+    let factory = acp::ShellSessionFactory::new(acp::SessionStorageLayout { root: root.clone() })
+        .with_sampler_factory(|| {
+            let (handle, _probe) =
+                sampler::scripted_handle(vec![scripted_bash("printf hi"), scripted_done()]);
+            handle
+        });
+    let mut rig = AcpTestRig::start_with_factory(
+        acp::ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        Arc::new(factory),
+        home,
+    )
+    .await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    let init = rig.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let token = "ab".repeat(32);
+    rig.gateway().set_shell_helper(Arc::new(FakeHelper {
+        token: token.clone(),
+    }));
+    let session = rig.open_session().await;
+    rig.begin_call(
+        "session/prompt",
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": "run"}]}),
+    )
+    .await;
+    let create = wait_for_terminal_create(&mut rig, &session).await;
+    let command = create["params"]["command"].as_str().unwrap_or("");
+    let args = create["params"]["args"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    assert_eq!(command, "nanobuild-acp-helper");
+    assert_eq!(args, vec![format!("nbjob1_{token}")]);
+    assert!(
+        !rig.cwd().join(".nanobuild").join("terminals").exists(),
+        "helper channel wrote an agent-local terminal directory"
+    );
+    assert!(
+        !command.contains(SECRET) && args.iter().all(|arg| !arg.contains(SECRET)),
+        "helper argv leaked exports"
+    );
+    assert!(
+        args.iter().all(|arg| !arg.contains("script.sh")),
+        "helper argv handed the client an agent script: {args:?}"
+    );
+}
+
+struct FakeHelper {
+    token: String,
+}
+
+#[async_trait::async_trait]
+impl acp::TerminalHelper for FakeHelper {
+    async fn prepare(
+        &self,
+        spec: tools::CommandSpec,
+    ) -> tools::BackendResult<tools::PreparedShellJob> {
+        Ok(tools::PreparedShellJob {
+            program: "nanobuild-acp-helper".into(),
+            args: vec![format!("nbjob1_{}", self.token)],
+            cwd: spec.cwd.clone(),
+            job: tools::HelperJobId {
+                lease_id: "lease".into(),
+                owner: spec.owner.clone(),
+                namespace: "test".into(),
+                token: self.token.clone(),
+            },
+        })
+    }
+
+    async fn output(
+        &self,
+        _job: &tools::HelperJobId,
+        cursor: tools::OutputCursor,
+    ) -> tools::BackendResult<tools::HelperOutput> {
+        Ok(tools::HelperOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            cursor,
+            eof: true,
+        })
+    }
+
+    async fn state(
+        &self,
+        _job: &tools::HelperJobId,
+    ) -> tools::BackendResult<tools::ShellStateSnapshot> {
+        Ok(tools::ShellStateSnapshot {
+            cwd: PathBuf::from("/tmp"),
+            exports: String::new(),
+        })
+    }
+
+    async fn kill(&self, _job: &tools::HelperJobId) -> tools::BackendResult<()> {
+        Ok(())
+    }
+
+    async fn release(&self, _job: &tools::HelperJobId) -> tools::BackendResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_terminal_ids_stay_on_one_agent_owned_id() {
+    let home = tempfile::tempdir().expect("home");
+    let root = home.path().to_path_buf();
+    let factory = acp::ShellSessionFactory::new(acp::SessionStorageLayout { root })
+        .with_sampler_factory(|| {
+            let (handle, _probe) = sampler::scripted_handle(vec![
+                scripted_bash_background("printf hello-owned"),
+                scripted_done(),
+            ]);
+            handle
+        });
+    let mut rig = AcpTestRig::start_with_factory(
+        acp::ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        Arc::new(factory),
+        home,
+    )
+    .await;
+    let init = rig.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+    let session = rig.open_session().await;
+    rig.begin_call(
+        "session/prompt",
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": "background"}]}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut answered = HashSet::new();
+    loop {
+        allow_permissions(&mut rig, &mut answered).await;
+        let updates = session_updates(&rig);
+        let call_id = updates.iter().find_map(|update| {
+            (update["sessionUpdate"] == "tool_call_update" && update["name"] == "bash")
+                .then(|| update["toolCallId"].as_str().map(str::to_string))
+                .flatten()
+        });
+        let Some(call_id) = call_id else {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bash tool call id was not published"
+            );
+            rig.collect().await;
+            continue;
+        };
+        let expected = format!("agent-owned:{call_id}");
+        let ids = terminal_ids(&updates);
+        let finished = updates.iter().any(|update| {
+            update["toolCallId"] == call_id
+                && update["content"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item["type"] == "terminal"))
+        });
+        let saw_bytes = ids.iter().any(|id| id == &expected);
+        if finished && saw_bytes {
+            assert!(
+                ids.iter().all(|id| id == &expected),
+                "chunk, snapshot, and finished tool reference switched ids: {ids:?}"
+            );
+            assert!(
+                ids.iter()
+                    .all(|id| !id.contains(":b-") && !id.starts_with("agent-owned:b-")),
+                "finished reference used the task id: {ids:?}"
+            );
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "v2 terminal ids were not stable: {ids:?} updates={}",
+            serde_json::to_string(&updates).unwrap_or_default()
+        );
+        rig.collect().await;
+    }
+}
+
+fn last_create_argv(script: &Script) -> (String, Vec<String>) {
+    let commands = script.commands.lock().expect("commands");
+    let args = script.args.lock().expect("args");
+    let command = commands.last().cloned().unwrap_or_default();
+    let args = args.last().cloned().unwrap_or_default();
+    (command, args)
+}
+
+fn assert_mode(path: &Path, expected: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, expected, "mode of {} is {mode:o}", path.display());
+    }
+    let _ = (path, expected);
+}
+
+fn dir_is_empty(path: &Path) -> bool {
+    std::fs::read_dir(path)
+        .map(|entries| entries.flatten().next().is_none())
+        .unwrap_or(true)
+}
+
+fn workspace_contains(root: &Path, needle: &str) -> bool {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if std::fs::read_to_string(&path)
+                .ok()
+                .is_some_and(|text| text.contains(needle))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn scripted_bash(command: &str) -> sampler::ScriptedResponse {
+    let mut response = protocol::ConversationResponse::assistant(
+        "",
+        vec![protocol::ToolCall {
+            id: "bash-1".into(),
+            name: "bash".into(),
+            arguments: format!(r#"{{"command":"{command}"}}"#),
+        }],
+    );
+    response.stop_reason = Some(protocol::StopReason::ToolCalls);
+    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    }])
+}
+
+fn scripted_bash_background(command: &str) -> sampler::ScriptedResponse {
+    let mut response = protocol::ConversationResponse::assistant(
+        "",
+        vec![protocol::ToolCall {
+            id: "bash-owned".into(),
+            name: "bash".into(),
+            arguments: format!(r#"{{"command":"{command}","background":true}}"#),
+        }],
+    );
+    response.stop_reason = Some(protocol::StopReason::ToolCalls);
+    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    }])
+}
+
+fn scripted_done() -> sampler::ScriptedResponse {
+    let mut response = protocol::ConversationResponse::assistant("done", vec![]);
+    response.stop_reason = Some(protocol::StopReason::Stop);
+    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+        request_id: String::new(),
+        response,
+    }])
+}
+
+fn session_updates(rig: &AcpTestRig) -> Vec<Value> {
+    rig.trace()
+        .frames
+        .iter()
+        .filter(|frame| frame["method"] == "session/update")
+        .map(|frame| frame["params"]["update"].clone())
+        .collect()
+}
+
+fn terminal_ids(updates: &[Value]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for update in updates {
+        if let Some(id) = update["terminalId"].as_str() {
+            ids.push(id.to_string());
+        }
+        if let Some(items) = update["content"].as_array() {
+            for item in items {
+                if item["type"] == "terminal" {
+                    if let Some(id) = item["terminalId"].as_str() {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+async fn allow_permissions(rig: &mut AcpTestRig, answered: &mut HashSet<String>) {
+    let frames = rig.trace().frames.clone();
+    for frame in frames {
+        if frame["method"] != "session/request_permission" {
+            continue;
+        }
+        let Some(id) = frame["id"].as_str() else {
+            continue;
+        };
+        if !answered.insert(id.to_string()) {
+            continue;
+        }
+        rig.reply(
+            id,
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}}),
+        )
+        .await;
+    }
+}
+
+async fn wait_for_terminal_create(rig: &mut AcpTestRig, session: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut answered = HashSet::new();
+    loop {
+        allow_permissions(rig, &mut answered).await;
+        if let Some(frame) = rig.trace().frames.iter().find(|frame| {
+            frame["method"] == "terminal/create" && frame["params"]["sessionId"] == session
+        }) {
+            return frame.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "terminal/create was not sent: {}",
+            trace_text(rig)
+        );
+        rig.collect().await;
+    }
+}
+
 fn head_mid_tail(head: u8, mid: u8, tail: u8) -> Vec<u8> {
     let mut bytes = vec![head; 20_000];
     bytes.extend(std::iter::repeat(mid).take(40_000));
@@ -873,6 +1496,16 @@ async fn reply_frame(rig: &mut AcpTestRig, script: &Script, frame: &Value) {
                 .remove(&id.to_string());
             return;
         }
+        let args = frame["params"]["args"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        script.args.lock().expect("args").push(args);
         script.commands.lock().expect("commands").push(command);
         let terminal_id = format!("term-{}", script.next_id.fetch_add(1, Ordering::SeqCst));
         rig.send_value(json!({

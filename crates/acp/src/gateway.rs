@@ -88,6 +88,8 @@ pub(crate) struct GatewayInner {
     pub storage: SessionStorageLayout,
     pub workspace: WorkspaceProfile,
     pub shutdown: CancellationToken,
+    shell_helper: Mutex<Option<Arc<dyn crate::client_terminal::TerminalHelper>>>,
+    shared_helper_root: Mutex<Option<PathBuf>>,
     phase: Mutex<Phase>,
     pub generation: AtomicU64,
     pub pending_reverse: Arc<AtomicUsize>,
@@ -154,6 +156,8 @@ impl Gateway {
             storage: options.storage,
             workspace: options.workspace,
             shutdown: options.shutdown.clone(),
+            shell_helper: Mutex::new(None),
+            shared_helper_root: Mutex::new(None),
             phase: Mutex::new(Phase::New),
             generation: AtomicU64::new(0),
             pending_reverse,
@@ -183,6 +187,17 @@ impl Gateway {
 
     pub fn peer(&self) -> ClientPeer {
         self.inner.peer.clone()
+    }
+
+    /// Use the Task 13 helper for client terminals. The client receives the
+    /// helper program and opaque args, not an agent-local path.
+    pub fn set_shell_helper(&self, helper: Arc<dyn crate::client_terminal::TerminalHelper>) {
+        *self.inner.shell_helper.lock().expect("helper") = Some(helper);
+    }
+
+    /// Explicitly shared helper root. A path inside the workspace is ignored.
+    pub fn set_shared_helper_root(&self, root: PathBuf) {
+        *self.inner.shared_helper_root.lock().expect("root") = Some(root);
     }
 
     pub fn connection_id(&self) -> ConnectionId {
@@ -535,16 +550,28 @@ impl GatewayInner {
             .pointer("/terminal")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        let mut caps = crate::client_terminal::TerminalCaps::new(terminal)
+        let caps = crate::client_terminal::TerminalCaps::new(terminal)
             .with_timeout(self.limits.short_rpc)
             .with_peer(self.peer.clone(), "")
             .with_permit(permit);
         if v2 {
-            caps = caps.v2();
-        } else if terminal {
-            caps = caps.shared(cwd.join(".nanobuild").join("terminals"));
+            return caps.v2();
         }
-        caps
+        if !terminal {
+            return caps;
+        }
+        if let Some(helper) = self.shell_helper.lock().expect("helper").clone() {
+            return caps.with_helper(helper);
+        }
+        if let Some(root) = self.shared_helper_root.lock().expect("root").clone() {
+            if root.is_absolute() && !root.starts_with(cwd) && !cwd.starts_with(&root) {
+                return caps.shared(root);
+            }
+        }
+        if shares_local_filesystem(&self.workspace.namespace) {
+            return caps.shared(crate::client_terminal::private_terminal_root(cwd));
+        }
+        caps.remote()
     }
 
     pub(crate) fn start_for(&self, workspace: WorkspaceIdentity) -> SessionStart {
@@ -581,6 +608,10 @@ impl McpInteractionHandler for DeclineInteraction {
             content: None,
         })
     }
+}
+
+fn shares_local_filesystem(namespace: &str) -> bool {
+    matches!(namespace, "local" | "native")
 }
 
 pub(crate) fn from_sdk(error: Error) -> ProtocolError {

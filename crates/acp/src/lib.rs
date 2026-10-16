@@ -20,7 +20,7 @@ pub use ::protocol::{ContentBudget, CONNECTION_CONTENT_BYTES};
 pub use chat::SessionStorageLayout;
 pub use client_fs::{select_file_backend, ClientFileBackend, FsCaps};
 pub use client_terminal::{
-    select_command_backend, ClientTerminalBackend, TerminalCaps, TerminalDisplay,
+    select_command_backend, ClientTerminalBackend, TerminalCaps, TerminalDisplay, TerminalHelper,
     TerminalLeaseRegistry, TransferredTerminal,
 };
 pub use error::{AcpResult, ProtocolError};
