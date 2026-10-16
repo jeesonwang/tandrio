@@ -30,7 +30,9 @@ use tools::PermissionHandle;
 pub use acp_helper::run_acp_helper;
 #[cfg(unix)]
 #[doc(hidden)]
-pub use acp_helper::{helper_recorded_pid, helper_release_token, helper_signal_targets};
+pub use acp_helper::{
+    helper_reap_recorded_job, helper_recorded_pid, helper_release_token, helper_signal_targets,
+};
 pub use cli::{
     launch_plan, lookup_resume_path, resolve_resume_path, resolve_session_id, Cli, LaunchPlan,
     ResumeError,

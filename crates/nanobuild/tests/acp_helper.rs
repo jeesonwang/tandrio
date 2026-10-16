@@ -1,14 +1,17 @@
 //! Private shell-state helper. Starts the real `nanobuild-acp-helper` binary.
 //! No public network.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use mcp::{HelperClient, McpRuntime, McpServerConfig, McpServerRole};
-use nanobuild::{helper_recorded_pid, helper_release_token, helper_signal_targets};
+use nanobuild::{
+    helper_reap_recorded_job, helper_recorded_pid, helper_release_token, helper_signal_targets,
+};
 use tools::{
     CommandSpec, ExecutionOwner, OutputCursor, SandboxRequirement, ShellStateSnapshot,
     HEARTBEAT_INTERVAL, LEASE_TIMEOUT,
@@ -527,4 +530,66 @@ fn recorded_group_ignores_rewritten_pid_file() {
     );
     assert!(helper_recorded_pid(Some(0), "99").is_none());
     assert!(helper_recorded_pid(Some(-1), "99").is_none());
+}
+
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x4;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
+
+/// Write-only nonblocking open succeeds only when a reader is already blocked in `open`.
+fn pid_reader_waiting(path: &Path) -> bool {
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .is_ok()
+}
+
+#[test]
+fn cleanup_does_not_open_replaced_pid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("helper");
+    let token = "cd".repeat(32);
+    let dir = root.join("jobs").join(&token);
+    fs::create_dir_all(&dir).unwrap();
+    let pid_path = dir.join("pid");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pid_path)
+            .status()
+            .expect("mkfifo")
+            .success(),
+        "mkfifo {} failed",
+        pid_path.display()
+    );
+
+    let root_for_reap = root.clone();
+    let token_for_reap = token.clone();
+    let reap = thread::spawn(move || {
+        // Not a live pid. The signal path must not open `pid` before kill.
+        helper_reap_recorded_job(&root_for_reap, &token_for_reap, i32::MAX);
+    });
+
+    let started = Instant::now();
+    let mut opened = false;
+    while started.elapsed() < Duration::from_millis(400) {
+        if pid_reader_waiting(&pid_path) {
+            opened = true;
+            break;
+        }
+        if reap.is_finished() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    if opened {
+        let _ = reap.join();
+        panic!("cleanup opened the replaced pid file");
+    }
+    reap.join().expect("cleanup");
+    assert!(
+        !dir.exists(),
+        "recorded cleanup should remove the job directory"
+    );
 }

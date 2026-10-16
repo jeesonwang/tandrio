@@ -261,12 +261,15 @@ impl App {
     }
 
     fn kill(&self, id: &HelperJobId) -> Result<(), String> {
-        let jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
-        let job = jobs
-            .get(&id.token)
-            .ok_or_else(|| "helper job not found".to_string())?;
-        binding_ok(job, id, &self.lease_id)?;
-        signal_recorded(&job.dir, job.group);
+        let recorded = {
+            let jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
+            let job = jobs
+                .get(&id.token)
+                .ok_or_else(|| "helper job not found".to_string())?;
+            binding_ok(job, id, &self.lease_id)?;
+            job.group
+        };
+        signal_recorded(recorded);
         Ok(())
     }
 
@@ -350,7 +353,7 @@ impl App {
             .unwrap_or_else(|err| err.into_inner())
             .remove(token);
         if let Some(job) = job {
-            signal_recorded(&job.dir, job.group);
+            signal_recorded(job.group);
             let _ = fs::remove_dir_all(&job.dir);
             return;
         }
@@ -718,7 +721,7 @@ async fn run_manifest(root: &Path, dir: &Path, manifest: &Manifest) -> Result<i3
     let status = match tokio::time::timeout(deadline, child.wait()).await {
         Ok(result) => result.ok(),
         Err(_) => {
-            if let Some(pid) = helper_recorded_pid(recorded, &pid_file_text(dir)) {
+            if let Some(pid) = spawn_group(recorded) {
                 signal_group(pid, libc::SIGKILL);
             }
             child.wait().await.ok()
@@ -779,10 +782,9 @@ async fn drain(reader: Option<impl tokio::io::AsyncRead + Unpin>, path: PathBuf,
 }
 
 #[cfg(unix)]
-fn signal_recorded(dir: &Path, recorded: Option<i32>) {
-    // Lease timeout, EOF, parent death, release, and kill share this path.
-    // The job can rewrite `pid`; only the group recorded at spawn is signaled.
-    let Some(pid) = helper_recorded_pid(recorded, &pid_file_text(dir)) else {
+fn signal_recorded(recorded: Option<i32>) {
+    // Release, EOF, parent death, lost-lease reap, and kill share this path.
+    let Some(pid) = spawn_group(recorded) else {
         return;
     };
     signal_group(pid, libc::SIGTERM);
@@ -798,13 +800,10 @@ fn signal_group(pid: i32, sig: i32) {
     }
 }
 
+/// Pid recorded at spawn. Signal paths must not open the job `pid` file.
 #[cfg(unix)]
-fn pid_file_text(dir: &Path) -> String {
-    let Ok(bytes) = fs::read(dir.join("pid")) else {
-        return String::new();
-    };
-    let end = bytes.len().min(64);
-    String::from_utf8_lossy(&bytes[..end]).into_owned()
+fn spawn_group(recorded: Option<i32>) -> Option<i32> {
+    recorded.filter(|pid| *pid > 0)
 }
 
 #[cfg(unix)]
@@ -824,7 +823,7 @@ pub fn helper_signal_targets(pid: i32) -> Vec<i32> {
 #[cfg(unix)]
 pub fn helper_recorded_pid(recorded: Option<i32>, pid_file_contents: &str) -> Option<i32> {
     let _ = pid_file_contents;
-    recorded.filter(|pid| *pid > 0)
+    spawn_group(recorded)
 }
 
 #[cfg(unix)]
@@ -868,6 +867,35 @@ fn dispatch_claim(app: &App, claim: &SocketClaim) -> bool {
 #[cfg(unix)]
 fn sh_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+/// Reap one in-memory job through release, EOF, parent death, and lost-lease cleanup.
+#[cfg(unix)]
+pub fn helper_reap_recorded_job(root: &Path, token: &str, pid: i32) {
+    let dir = root.join("jobs").join(token);
+    let mut jobs = HashMap::new();
+    jobs.insert(
+        token.to_string(),
+        JobRecord {
+            lease_id: "lease".into(),
+            owner: ExecutionOwner {
+                session_id: "s".into(),
+                executor_id: None,
+                turn_id: None,
+            },
+            namespace: "ns".into(),
+            token: token.to_string(),
+            dir,
+            group: Some(pid),
+        },
+    );
+    let app = App {
+        root: root.to_path_buf(),
+        lease_id: "lease".into(),
+        jobs: Mutex::new(jobs),
+        last_beat: Mutex::new(Instant::now()),
+    };
+    app.cleanup_token(token);
 }
 
 #[cfg(unix)]
