@@ -13,7 +13,6 @@ impl TuiView {
             );
             return false;
         }
-        let original = row.text.clone();
         let draft = ComposerDraft {
             text: row.text.clone(),
             image_spans: row.image_spans.clone(),
@@ -27,11 +26,7 @@ impl TuiView {
             Some(self.input_draft())
         };
         self.set_input_draft(&draft);
-        self.editing_queue = Some(QueueEditSession {
-            prompt_id,
-            original,
-            stash,
-        });
+        self.editing_queue = Some(QueueEditSession { prompt_id, stash });
         true
     }
 

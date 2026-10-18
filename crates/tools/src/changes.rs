@@ -106,9 +106,9 @@ pub fn inject_write_fault(
         .push((path.into(), Box::new(fault)));
 }
 
-pub(crate) fn take_write_fault(
-    path: &Path,
-) -> Option<Box<dyn FnOnce(std::io::Result<()>) -> std::io::Result<()> + Send>> {
+type WriteFault = Box<dyn FnOnce(std::io::Result<()>) -> std::io::Result<()> + Send>;
+
+pub(crate) fn take_write_fault(path: &Path) -> Option<WriteFault> {
     let mut pending = WRITE_FAULTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -118,12 +118,7 @@ pub(crate) fn take_write_fault(
     Some(pending.remove(index).1)
 }
 
-static WRITE_FAULTS: Mutex<
-    Vec<(
-        PathBuf,
-        Box<dyn FnOnce(std::io::Result<()>) -> std::io::Result<()> + Send>,
-    )>,
-> = Mutex::new(Vec::new());
+static WRITE_FAULTS: Mutex<Vec<(PathBuf, WriteFault)>> = Mutex::new(Vec::new());
 
 impl SessionChangesSnapshot {
     pub fn totals(&self) -> Option<(usize, usize)> {

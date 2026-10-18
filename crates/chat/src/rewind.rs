@@ -1628,6 +1628,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transaction_rolls_back_when_points_rename_fails() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, a, b, before, chat, guard, mut txn) =
+            applying_files_two_file_txn().await;
+        crate::rewind_txn::txn_fault::fail_points_rename();
+        let err = txn.apply_points().await.unwrap_err();
+        assert_error_hides_payloads(&err);
+        guard.abort().await.unwrap();
+        txn.rollback_live().await.unwrap();
+        chat.restore_after_rewind_rollback().await.unwrap();
+
+        assert_matches_pre_rewind(&session, &a, &b, &before);
+        assert!(!rewind_txn_path(&session).exists());
+        assert!(has_prompt(&chat.items().await.unwrap(), 2));
+        chat.push_indexed_user_message("after-points-failure".into(), 3)
+            .await
+            .unwrap();
+        assert!(jsonl_has_content(&session, "after-points-failure"));
+        let _keep = dir;
+    }
+
+    #[tokio::test]
+    async fn transaction_rollback_removes_new_points_after_post_rename_failure() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let (dir, session, a, b, plans) = two_file_session().await;
+        let points_path = rewind_points_path(&session);
+        assert!(!points_path.exists());
+        let chat = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
+            .await
+            .unwrap();
+        // Loading repairs missing checkpoints; model an external removal after load.
+        std::fs::remove_file(&points_path).unwrap();
+        assert!(!points_path.exists());
+        let jsonl_before = std::fs::read(&session).unwrap();
+        let meta_path = crate::usage::meta_path_for(&session);
+        let meta_before = std::fs::read(&meta_path).unwrap();
+        let items = chat.items().await.unwrap();
+        let cut = items
+            .iter()
+            .position(|item| matches!(item, protocol::ConversationItem::User(u) if u.prompt_index == Some(2)))
+            .unwrap();
+        let new_items = items[..cut].to_vec();
+        let guard = chat
+            .prepare_rewind(
+                new_items.clone(),
+                crate::usage::TokenLedger::reseeded_for_items(&new_items),
+                "txn-new-points".into(),
+            )
+            .await
+            .unwrap();
+        let mut txn = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-new-points".into(),
+            2,
+            &plans,
+            &[],
+            guard.conversation_tmp().to_path_buf(),
+            guard.meta_tmp().to_path_buf(),
+            guard.history_tmp().to_path_buf(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        txn.set_phase(RewindPhase::Applying).await.unwrap();
+        txn.apply_files().await.unwrap();
+        crate::rewind_txn::txn_fault::fail_after_points_rename();
+        let err = txn.apply_points().await.unwrap_err();
+        assert_error_hides_payloads(&err);
+        guard.abort().await.unwrap();
+        txn.rollback_live().await.unwrap();
+        chat.restore_after_rewind_rollback().await.unwrap();
+
+        assert_eq!(std::fs::read(&session).unwrap(), jsonl_before);
+        assert_eq!(std::fs::read(&meta_path).unwrap(), meta_before);
+        assert_eq!(std::fs::read(&a).unwrap(), b"a-new");
+        assert_eq!(std::fs::read(&b).unwrap(), b"b-new");
+        assert!(
+            !points_path.exists(),
+            "failed rewind must restore the original absence of a points sidecar"
+        );
+        assert!(!rewind_txn_path(&session).exists());
+        assert!(has_prompt(&chat.items().await.unwrap(), 2));
+        let _keep = dir;
+    }
+
+    #[tokio::test]
+    async fn crash_recovery_removes_new_points_after_post_rename_failure() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        let original = b"{\"type\":\"system\",\"content\":\"sys\"}\n";
+        std::fs::write(&session, original).unwrap();
+        let points_path = rewind_points_path(&session);
+        let mut txn = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-new-points-crash".into(),
+            1,
+            &[],
+            &[],
+            dir.path().join("conversation.tmp"),
+            dir.path().join("meta.tmp"),
+            PathBuf::new(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        txn.set_phase(RewindPhase::Applying).await.unwrap();
+        crate::rewind_txn::txn_fault::fail_after_points_rename();
+        assert!(txn.apply_points().await.is_err());
+        drop(txn);
+
+        assert!(recover_incomplete_rewind(&session).await.unwrap().recovered);
+        assert_eq!(std::fs::read(&session).unwrap(), original);
+        assert!(
+            !points_path.exists(),
+            "crash recovery must restore the original absence of a points sidecar"
+        );
+        assert!(!rewind_txn_path(&session).exists());
+    }
+
+    #[tokio::test]
     async fn transaction_rolls_back_points_when_journal_fails_after_points_rename() {
         let _fault = crate::rewind_txn::txn_fault::lock().await;
         let (dir, session, a, b, before, chat, guard, mut txn) =

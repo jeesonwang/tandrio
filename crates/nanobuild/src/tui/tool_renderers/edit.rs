@@ -339,11 +339,9 @@ mod tests {
         render(RenderToolContext {
             name: "search_replace",
             display: Some(&data),
-            members: &[],
             output,
             output_base_offset: 0,
             output_truncated: false,
-            width: 80,
             cwd: None,
         })
     }

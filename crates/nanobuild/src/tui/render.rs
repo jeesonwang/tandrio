@@ -18,7 +18,7 @@ use super::activity::InteractionTarget;
 use super::activity_header::ActivityHeader;
 use super::markdown::parse_markdown_lines;
 use super::text_selection::{SelectableLine, SelectionJoiner};
-use super::tool_display::{render_tool_body, RenderToolContext, RenderToolMember, ToolLogicalLine};
+use super::tool_display::{render_tool_body, RenderToolContext, ToolLogicalLine};
 use super::transcript::sanitize_user_visible;
 use super::wrap::{wrap_spans_with_options, WrapOptions};
 use super::{
@@ -427,24 +427,6 @@ fn clipped_model(model_id: &str, width: usize) -> Line<'static> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn render_footer(
-    model: &str,
-    bypass: bool,
-    accept_edits: bool,
-    queued: usize,
-    steer: bool,
-) -> String {
-    let mut s = format!("{model} · {}", permission_label(bypass, accept_edits));
-    if steer {
-        s.push_str(" · steer");
-    }
-    if queued > 0 {
-        s.push_str(&format!(" · queued {queued}"));
-    }
-    s
-}
-
 #[allow(dead_code)]
 pub fn render_transcript(model: &TranscriptModel, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
@@ -470,21 +452,11 @@ pub(crate) fn render_entry_painted_with_cwd(
     width: usize,
     cwd: Option<&Path>,
 ) -> Vec<PaintedLine> {
-    render_entry_painted_with_members(entry, std::slice::from_ref(entry), width, cwd)
+    render_entry_painted_with_timestamps(entry, width, cwd, true)
 }
 
-pub(crate) fn render_entry_painted_with_members(
+pub(crate) fn render_entry_painted_with_timestamps(
     snapshot: &TranscriptEntry,
-    members: &[TranscriptEntry],
-    width: usize,
-    cwd: Option<&Path>,
-) -> Vec<PaintedLine> {
-    render_entry_painted_members(snapshot, members, width, cwd, true)
-}
-
-pub(crate) fn render_entry_painted_members(
-    snapshot: &TranscriptEntry,
-    members: &[TranscriptEntry],
     width: usize,
     cwd: Option<&Path>,
     show_timestamps: bool,
@@ -526,7 +498,6 @@ pub(crate) fn render_entry_painted_members(
                     *output_truncated,
                     *status,
                     display.as_ref(),
-                    members,
                     RenderContext { width, cwd },
                 )
             }
@@ -741,7 +712,6 @@ fn render_member_body(
             *output_truncated,
             *status,
             display.as_ref(),
-            &[],
             RenderContext { width, cwd },
             ToolOutputOptions {
                 frame: tool_frame(*status, BODY_RAIL_INDENT),
@@ -1946,28 +1916,6 @@ pub(crate) fn prepare_tool_display_output<'a>(
     }
 }
 
-fn render_tool_member(entry: &TranscriptEntry) -> Option<RenderToolMember<'_>> {
-    match entry {
-        TranscriptEntry::Tool {
-            name,
-            summary,
-            display,
-            output,
-            output_base_offset,
-            output_truncated,
-            ..
-        } => Some(RenderToolMember {
-            name,
-            summary,
-            display: display.as_ref(),
-            output,
-            output_base_offset: *output_base_offset,
-            output_truncated: *output_truncated,
-        }),
-        _ => None,
-    }
-}
-
 fn logical_line_has_command_prompt(line: &ToolLogicalLine) -> bool {
     line.spans
         .iter()
@@ -2020,7 +1968,6 @@ fn painted_tool(
     output_truncated: bool,
     status: ToolStatus,
     display: Option<&ToolDisplayData>,
-    members: &[TranscriptEntry],
     context: RenderContext<'_>,
 ) -> Vec<PaintedLine> {
     let RenderContext { width, cwd } = context;
@@ -2052,7 +1999,6 @@ fn painted_tool(
         output_truncated,
         status,
         display,
-        members,
         context,
         ToolOutputOptions {
             frame: body_frame,
@@ -2221,7 +2167,6 @@ fn paint_tool_output(
     output_truncated: bool,
     status: ToolStatus,
     display: Option<&ToolDisplayData>,
-    members: &[TranscriptEntry],
     context: RenderContext<'_>,
     opts: ToolOutputOptions,
 ) -> Vec<PaintedLine> {
@@ -2229,19 +2174,12 @@ fn paint_tool_output(
     let (_, command) = split_tool_header(name, summary, display);
     let body_frame = opts.frame;
     let output_width = width.saturating_sub(body_frame.cols()).max(1);
-    let member_views: Vec<RenderToolMember<'_>> = if name == "read_file" || members.is_empty() {
-        Vec::new()
-    } else {
-        members.iter().filter_map(render_tool_member).collect()
-    };
     let body = render_tool_body(RenderToolContext {
         name,
         display,
-        members: &member_views,
         output,
         output_base_offset,
         output_truncated,
-        width: output_width,
         cwd,
     });
     let logical = &body.lines;
@@ -2364,27 +2302,10 @@ fn paint_tool_output(
             else {
                 continue;
             };
-            let member = body
-                .member_ranges
-                .iter()
-                .enumerate()
-                .find(|(_, range)| range.contains(&source_offset));
-            let base = member.map_or(0, |(_, range)| range.start);
             line.anchor = AnchorPoint::Content {
                 region: ContentRegion::ToolDisplay,
-                source_offset: source_offset - base,
+                source_offset,
             };
-            if let Some((index, _)) = member {
-                if let Some(member) = members.get(index) {
-                    line.anchor_entry_id = Some(member.id());
-                }
-                for span in &mut line.spans {
-                    if let Some(range) = &mut span.source_range {
-                        range.start -= base;
-                        range.end -= base;
-                    }
-                }
-            }
         }
     }
     lines
@@ -2786,7 +2707,7 @@ fn apply_timestamp(lines: &mut Vec<PaintedLine>, stamp: &str, content_w: usize) 
         lines.push(painted_line(Vec::new(), LineStyle::Plain));
     }
     pad_line(&mut lines[0], content_w);
-    lines[0].timestamp = Some(format!("{stamp:>width$}", width = TIMESTAMP_COLS));
+    lines[0].timestamp = Some(format!("{stamp:>TIMESTAMP_COLS$}"));
 }
 
 fn pad_line(line: &mut PaintedLine, cols: usize) {
@@ -3799,39 +3720,7 @@ mod tests {
     }
 
     #[test]
-    fn footer_includes_steer_mode() {
-        assert_eq!(
-            render_footer("grok-4", false, false, 2, true),
-            "grok-4 · default · steer · queued 2"
-        );
-        assert_eq!(
-            render_footer("grok-4", false, false, 2, false),
-            "grok-4 · default · queued 2"
-        );
-        assert_eq!(
-            render_footer("grok-4", false, false, 0, true),
-            "grok-4 · default · steer"
-        );
-        assert_eq!(
-            render_footer("grok-4", false, false, 0, false),
-            "grok-4 · default"
-        );
-    }
-
-    #[test]
-    fn footer_queued_and_modes() {
-        assert_eq!(
-            render_footer("grok-4", false, false, 0, false),
-            "grok-4 · default"
-        );
-        assert_eq!(
-            render_footer("grok-4", false, true, 2, false),
-            "grok-4 · accept-edits · queued 2"
-        );
-        assert_eq!(
-            render_footer("grok-4", true, true, 0, false),
-            "grok-4 · always-approve"
-        );
+    fn permission_mode_notices_and_cycle() {
         assert_eq!(
             permission_toggle_notice(true, true),
             "\u{26A0} Always-approve ON: all tool actions auto-run"

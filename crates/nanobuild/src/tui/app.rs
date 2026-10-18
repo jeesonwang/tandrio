@@ -91,8 +91,6 @@ use super::todo_list::{
     todo_list_rows, visible_todo_count,
 };
 use super::turn_status::TurnStatus;
-#[cfg(test)]
-use super::BG_RESET;
 use super::{
     compose_status_line, shorten_cwd, slash_argument_ghost, slash_ghost, slash_matches_with,
     tool_label, AnchorPoint, BranchCache, BranchSegment, EntryId, Focus, HeaderPresentation,
@@ -100,12 +98,14 @@ use super::{
     SpanStyle, StatusLineInput, SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg,
     ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR, ACCENT_PRIMARY,
     ACCENT_SUCCESS, BACKGROUND, BORDER, BORDER_FOCUS, BORDER_MUTED, DIFF_DELETE, DIFF_DELETE_BG,
-    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, MUTED, OK, RUNNING,
-    SELECT_BG, TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
+    DIFF_HUNK, DIFF_INSERT, DIFF_INSERT_BG, DIFF_META, DIM, FAILED, FG, MUTED, RUNNING, SELECT_BG,
+    TOOL_NUMBER, TOOL_OUTPUT, TOOL_PATH, USER_BG, WRITING,
 };
 use super::{cue_palette, palette, queue_palette, theme_paint, todo_palette};
 #[cfg(test)]
 use super::{turn_status::ActivityKind, turn_status::STATUS_ANIMATION_INTERVAL, RETRYING};
+#[cfg(test)]
+use super::{BG_RESET, OK};
 use crate::config::{FollowUpBehavior, RunEditCards, ShowTimestamps, ThemePreference};
 use crate::extensions_ui::truncate_ellipsis;
 use crate::ui::{
@@ -165,8 +165,6 @@ enum EscPolicy {
 
 pub struct QueueEditSession {
     pub prompt_id: String,
-    #[allow(dead_code)]
-    pub original: String,
     pub stash: Option<ComposerDraft>,
 }
 

@@ -160,15 +160,12 @@ impl ToolContext {
     }
 
     pub(crate) async fn observe_change_before(&self, path: &Path) -> Option<FileChangeToken> {
-        let Some(observer) = self.changes.clone() else {
-            return None;
-        };
+        let observer = self.changes.clone()?;
         let ctx = self.clone();
         let path = path.to_path_buf();
-        match tokio::spawn(async move { observer.before_write(&ctx, &path).await }).await {
-            Ok(token) => token,
-            Err(_) => None,
-        }
+        tokio::spawn(async move { observer.before_write(&ctx, &path).await })
+            .await
+            .unwrap_or_default()
     }
 
     pub(crate) async fn observe_change_after(

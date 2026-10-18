@@ -1283,19 +1283,6 @@ fn tool_auxiliary_maps_to_theme_dim_without_span_dim() {
 }
 
 #[test]
-fn failed_tool_keeps_label_readable_and_red_suffix() {
-    let line = paint_tool_status("◆ Read  secret.rs failed".into(), " failed", rgb(FAILED));
-
-    assert_eq!(line.spans.len(), 3);
-    assert_eq!(line.spans[0].content.as_ref(), "◆ Read");
-    assert_eq!(line.spans[0].style.fg, Some(rgb(FG)));
-    assert_eq!(line.spans[1].content.as_ref(), "  secret.rs");
-    assert_eq!(line.spans[1].style.fg, Some(rgb(FG)));
-    assert_eq!(line.spans[2].content.as_ref(), " failed");
-    assert_eq!(line.spans[2].style.fg, Some(rgb(FAILED)));
-}
-
-#[test]
 fn tool_frame_status_colors() {
     let mut failed = TuiView::headless_for_test(80, 24);
     failed.apply_event(&SessionEvent::ToolStarted {

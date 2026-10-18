@@ -308,14 +308,16 @@ impl ChangesLedger {
         session_path: PathBuf,
     ) -> Arc<Self> {
         if !resume {
-            let mut inner = Inner::default();
-            inner.store = Some(StoreState {
-                session_path,
-                unavailable: false,
-                save_failed: false,
-                durable_ok: false,
-                failed: HashSet::new(),
-            });
+            let inner = Inner {
+                store: Some(StoreState {
+                    session_path,
+                    unavailable: false,
+                    save_failed: false,
+                    durable_ok: false,
+                    failed: HashSet::new(),
+                }),
+                ..Inner::default()
+            };
             let ledger = Self::boot(parent_session_id, cwd, inner);
             ledger.persist_now(PersistOp::EnsureEmpty);
             return ledger;
@@ -344,14 +346,16 @@ impl ChangesLedger {
     }
 
     fn unavailable(parent_session_id: String, cwd: PathBuf, session_path: PathBuf) -> Arc<Self> {
-        let mut inner = Inner::default();
-        inner.store = Some(StoreState {
-            session_path,
-            unavailable: true,
-            save_failed: false,
-            durable_ok: false,
-            failed: HashSet::new(),
-        });
+        let inner = Inner {
+            store: Some(StoreState {
+                session_path,
+                unavailable: true,
+                save_failed: false,
+                durable_ok: false,
+                failed: HashSet::new(),
+            }),
+            ..Inner::default()
+        };
         Self::boot(parent_session_id, cwd, inner)
     }
 
@@ -605,9 +609,7 @@ impl ChangesLedger {
         if inner.persist_closed {
             return None;
         }
-        let Some(store) = inner.store.as_ref() else {
-            return None;
-        };
+        let store = inner.store.as_ref()?;
         if store.unavailable {
             return None;
         }
@@ -1080,7 +1082,7 @@ fn commit_op(
                 return Ok(true);
             }
             let encoded = Inner::default().encode(parent_id, cwd);
-            let bytes = serde_json::to_vec(&encoded).map_err(|err| std::io::Error::other(err))?;
+            let bytes = serde_json::to_vec(&encoded).map_err(std::io::Error::other)?;
             chat::write_changes_bytes_atomic(session_path, &bytes)?;
             return Ok(true);
         }
@@ -1098,7 +1100,7 @@ fn commit_op(
             return Ok(false);
         }
         let encoded = inner.encode(parent_id, cwd);
-        let bytes = serde_json::to_vec(&encoded).map_err(|err| std::io::Error::other(err))?;
+        let bytes = serde_json::to_vec(&encoded).map_err(std::io::Error::other)?;
         chat::write_changes_bytes_atomic(session_path, &bytes)?;
         Ok(applied)
     })
@@ -1340,8 +1342,10 @@ fn decode_bytes(
     if encoded.cwd != path_key(cwd_canon) {
         return Err(ChangesError::Workspace);
     }
-    let mut inner = Inner::default();
-    inner.revision = encoded.revision;
+    let mut inner = Inner {
+        revision: encoded.revision,
+        ..Inner::default()
+    };
     for file in encoded.files {
         if !valid_rel(&file.path) || inner.files.contains_key(&file.path) {
             return Err(ChangesError::Path);
@@ -1437,18 +1441,14 @@ fn collapse_pending(inner: &mut Inner) {
         if let Some(origin) = pending.origin {
             inner.completed.insert(origin);
         }
-        if inner.files.contains_key(&pending.path) {
-            let file = inner
-                .files
-                .get_mut(&pending.path)
-                .expect("pending path was present");
-            mark_unconfirmed(file);
-        } else {
-            // No confirmed baseline or latest version, so the text does not
-            // count toward the 16 MiB session budget. The row stays `?`.
-            inner.files.insert(
-                pending.path,
-                FileRec {
+        match inner.files.entry(pending.path) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                mark_unconfirmed(entry.get_mut());
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                // No confirmed baseline or latest version, so the text does not
+                // count toward the 16 MiB session budget. The row stays `?`.
+                entry.insert(FileRec {
                     baseline: Body::Unreadable,
                     latest: Body::Unreadable,
                     broken: true,
@@ -1458,8 +1458,8 @@ fn collapse_pending(inner: &mut Inner) {
                     visible: true,
                     precise: false,
                     diff_ready: false,
-                },
-            );
+                });
+            }
         }
     }
 }
@@ -3253,9 +3253,10 @@ mod tests {
         let path = cwd.join("pending.txt");
         let ctx = ToolContext::new(cwd.clone(), CancellationToken::new())
             .with_change_call(call("parent", "t1", "c1"));
-        let token = ledger.before_write(&ctx, &path).await.expect("pending");
-        std::fs::write(&path, "disk\ncontents\n").unwrap();
-        drop(token);
+        {
+            let _token = ledger.before_write(&ctx, &path).await.expect("pending");
+            std::fs::write(&path, "disk\ncontents\n").unwrap();
+        }
         handle.shutdown().await.unwrap();
         drop(handle);
         drop(ledger);

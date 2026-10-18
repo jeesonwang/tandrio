@@ -11,9 +11,9 @@ use tokio::sync::{oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    FileOpLock, PermissionHandle, SubagentControl, SubagentDelivery, SubagentError,
-    SubagentInterruptResult, SubagentListResult, SubagentListRow, SubagentSnapshot,
-    SubagentSpawnResult, SubagentStatus, SubagentUpdate, SubagentWaitResult,
+    SubagentControl, SubagentDelivery, SubagentError, SubagentInterruptResult, SubagentListResult,
+    SubagentListRow, SubagentSnapshot, SubagentSpawnResult, SubagentStatus, SubagentUpdate,
+    SubagentWaitResult,
 };
 
 use super::config::{ChildConfigResolver, ChildSessionConfig, ReloadConfigError};
@@ -62,13 +62,7 @@ pub(crate) const SUBAGENT_TAINT_REASON: &str =
 pub struct SubagentParent {
     session_id: String,
     cmd_tx: tokio::sync::mpsc::UnboundedSender<SessionCommand>,
-    #[allow(dead_code)]
-    permission: Arc<dyn PermissionHandle>,
-    #[allow(dead_code)]
-    file_lock: FileOpLock,
     events: WeakSessionEventSender,
-    #[allow(dead_code)]
-    parent_path: PathBuf,
     config_resolver: Arc<dyn ChildConfigResolver>,
     subagents_enabled: bool,
     rewind: Option<Arc<RewindState>>,
@@ -85,7 +79,7 @@ impl SubagentParent {
         handle: &SessionHandle,
         config_resolver: Arc<dyn ChildConfigResolver>,
     ) -> Result<Self, SubagentError> {
-        let file_lock = handle
+        handle
             .file_op_lock()
             .ok_or_else(|| SubagentError::Runtime("session file lock unavailable".into()))?;
         let events = handle
@@ -94,10 +88,7 @@ impl SubagentParent {
         Ok(Self {
             session_id: handle.session_id(),
             cmd_tx: handle.command_sender(),
-            permission: handle.permission(),
-            file_lock,
             events,
-            parent_path: handle.session_path(),
             config_resolver,
             rewind: handle.rewind_state(),
             before_delete: Arc::clone(&handle.hub().before_delete),
@@ -446,6 +437,15 @@ struct Resident {
     view: Arc<ChildView>,
     stop_rx: Option<watch::Receiver<Option<Result<(), String>>>>,
     stop_failed: Option<String>,
+}
+
+struct ResidentFollowup<'a> {
+    id: &'a str,
+    message: &'a str,
+    delivery: SubagentDelivery,
+    captured_submission: Option<&'a str>,
+    captured_live: Option<&'a str>,
+    view: &'a ChildView,
 }
 
 struct ManagerState {
@@ -1002,22 +1002,20 @@ impl SubagentManager {
             drop(done_rx);
             return Err(SubagentError::Runtime("session actor closed".into()));
         }
+        let followup = ResidentFollowup {
+            id,
+            message: &message,
+            delivery,
+            captured_submission: captured_submission.as_deref(),
+            captured_live: captured_live.as_deref(),
+            view: &view,
+        };
         if let Err(err) = self
             .pause_gate(SpawnPause::BeforeAcceptObserve, cancel)
             .await
         {
-            self.keep_landed_followup(
-                id,
-                &message,
-                delivery,
-                &mut accept_rx,
-                kept_id,
-                charged,
-                captured_submission.as_deref(),
-                captured_live.as_deref(),
-                &view,
-            )
-            .await?;
+            self.keep_landed_followup(followup, &mut accept_rx, kept_id, charged)
+                .await?;
             drop(done_rx);
             return Err(err);
         }
@@ -1040,32 +1038,14 @@ impl SubagentManager {
                 return Err(SubagentError::Runtime("session actor closed".into()));
             }
             Err(err) => {
-                self.keep_landed_followup(
-                    id,
-                    &message,
-                    delivery,
-                    &mut accept_rx,
-                    kept_id,
-                    charged,
-                    captured_submission.as_deref(),
-                    captured_live.as_deref(),
-                    &view,
-                )
-                .await?;
+                self.keep_landed_followup(followup, &mut accept_rx, kept_id, charged)
+                    .await?;
                 drop(done_rx);
                 return Err(err);
             }
         };
         drop(done_rx);
-        self.record_resident_segment(
-            id,
-            &message,
-            delivery,
-            &submission,
-            captured_submission.as_deref(),
-            captured_live.as_deref(),
-            &view,
-        )?;
+        self.record_resident_segment(followup, &submission)?;
         Ok(submission)
     }
 
@@ -1073,26 +1053,13 @@ impl SubagentManager {
     /// that text, so the shown segment has to move with it.
     async fn keep_landed_followup(
         &self,
-        id: &str,
-        message: &str,
-        delivery: SubagentDelivery,
+        followup: ResidentFollowup<'_>,
         accept_rx: &mut oneshot::Receiver<Result<String, String>>,
         kept_id: Option<u64>,
         charged: bool,
-        captured_submission: Option<&str>,
-        captured_live: Option<&str>,
-        view: &ChildView,
     ) -> Result<(), SubagentError> {
         if let Some(submission) = note_followup_cancelled(accept_rx, &self.shared).await {
-            self.record_resident_segment(
-                id,
-                message,
-                delivery,
-                &submission,
-                captured_submission,
-                captured_live,
-                view,
-            )?;
+            self.record_resident_segment(followup, &submission)?;
         } else {
             self.release_followup_pin(kept_id, charged).await;
         }
@@ -1101,14 +1068,17 @@ impl SubagentManager {
 
     fn record_resident_segment(
         &self,
-        id: &str,
-        message: &str,
-        delivery: SubagentDelivery,
+        followup: ResidentFollowup<'_>,
         returned_id: &str,
-        captured_submission: Option<&str>,
-        captured_live: Option<&str>,
-        view: &ChildView,
     ) -> Result<(), SubagentError> {
+        let ResidentFollowup {
+            id,
+            message,
+            delivery,
+            captured_submission,
+            captured_live,
+            view,
+        } = followup;
         let _transition = view
             .transition
             .lock()
@@ -2843,9 +2813,9 @@ fn segment_still_current(view: &ChildView, prompt_id: &str) -> bool {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    !published
+    published
         .as_deref()
-        .is_some_and(|current| current != prompt_id)
+        .is_none_or(|current| current == prompt_id)
 }
 
 fn overlay_live(snapshot: &mut SubagentSnapshot, view: &ChildView) {

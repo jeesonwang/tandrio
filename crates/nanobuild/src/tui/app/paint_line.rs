@@ -215,29 +215,6 @@ pub(super) fn render_text_selection(
     }
 }
 
-#[allow(dead_code)]
-pub(super) fn paint_running_tool(text: String, animation_tick: u64) -> Line<'static> {
-    let color = running_wave_color(animation_tick);
-    let (body, suffix) = text
-        .strip_suffix(" running")
-        .map_or((text.as_str(), ""), |body| (body, " running"));
-    let (bullet, body) = body
-        .strip_prefix('◆')
-        .map_or(("", body), |rest| ("◆", rest));
-    let mut spans = Vec::with_capacity(3);
-    if !bullet.is_empty() {
-        spans.push(Span::styled(
-            bullet.to_string(),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ));
-    }
-    spans.push(Span::styled(body.to_string(), Style::default().fg(rgb(FG))));
-    if !suffix.is_empty() {
-        spans.push(Span::styled(suffix.to_string(), Style::default().fg(color)));
-    }
-    Line::from(spans)
-}
-
 pub(super) fn dim_accent(theme: ThemePreference, accent: (u8, u8, u8)) -> Color {
     let base = theme_paint(theme).blend_bg;
     Color::Rgb(
@@ -332,46 +309,6 @@ pub(super) fn paint_user_line(line: PaintedLine, width: usize) -> Line<'static> 
             " ".repeat(width - used),
             Style::default().bg(rgb(USER_BG)),
         ));
-    }
-    Line::from(spans)
-}
-
-#[allow(dead_code)]
-pub(super) fn paint_tool_status(text: String, suffix: &str, color: Color) -> Line<'static> {
-    let (body, status) = text
-        .strip_suffix(suffix)
-        .map_or((text.as_str(), ""), |body| (body, suffix));
-    let (label, summary) = body
-        .split_once("  ")
-        .map_or((body, ""), |(label, summary)| (label, summary));
-    let mut spans = Vec::with_capacity(4);
-    if color == rgb(OK) {
-        let (marker, label) = label
-            .strip_prefix('◆')
-            .map_or(("", label), |label| ("◆", label));
-        if !marker.is_empty() {
-            spans.push(Span::styled(marker, Style::default().fg(rgb(DIM))));
-        }
-        if !label.is_empty() {
-            spans.push(Span::styled(
-                label.to_string(),
-                Style::default().fg(rgb(FG)),
-            ));
-        }
-    } else {
-        spans.push(Span::styled(
-            label.to_string(),
-            Style::default().fg(rgb(FG)),
-        ));
-    }
-    if !summary.is_empty() {
-        spans.push(Span::styled(
-            format!("  {summary}"),
-            Style::default().fg(rgb(FG)),
-        ));
-    }
-    if !status.is_empty() {
-        spans.push(Span::styled(status.to_string(), Style::default().fg(color)));
     }
     Line::from(spans)
 }

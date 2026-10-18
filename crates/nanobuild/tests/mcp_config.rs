@@ -296,8 +296,7 @@ env = {{ TOKEN = "{secret}" }}
     for diagnostic in &cfg.mcp_diagnostics {
         assert!(
             !diagnostic.error.contains(secret),
-            "diagnostic leaked secret: {:?}",
-            diagnostic
+            "diagnostic leaked secret: {diagnostic:?}"
         );
     }
 }

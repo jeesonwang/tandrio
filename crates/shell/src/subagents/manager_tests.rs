@@ -7,7 +7,7 @@ use agent::AgentDefinition;
 use chat::ChatStateHandle;
 use protocol::{ApiBackend, ProviderScope};
 use sampler::scripted_handle;
-use tools::AtomicPermission;
+use tools::{AtomicPermission, FileOpLock};
 
 struct UnusedResolver;
 

@@ -45,7 +45,7 @@ Parent rewind refuses when the target range contains `CheckpointTaint::Subagent`
 
 ## Requirements
 
-- Rust **1.85.0** (`rust-toolchain.toml`)
+- Rust **1.88.0** (`rust-toolchain.toml`)
 - `rg` (ripgrep) on `PATH` for the `grep` tool (`RG_BIN_PATH` overrides the binary)
 - An API key for an OpenAI-compatible or Anthropic Messages endpoint (not needed for unauthenticated local servers; set `auth_scheme = "none"`)
 
@@ -380,7 +380,7 @@ Limits: max depth 8, 10 000 directory entries per root, 256 KiB per `SKILL.m
 nanobuild/
 ├── Cargo.toml                 # workspace: members, shared deps
 ├── Cargo.lock
-├── rust-toolchain.toml        # pin 1.85.0 + rustfmt/clippy
+├── rust-toolchain.toml        # pin 1.88.0 + rustfmt/clippy
 ├── rustfmt.toml
 ├── crates/                    # all library + binary crates
 │   ├── protocol/

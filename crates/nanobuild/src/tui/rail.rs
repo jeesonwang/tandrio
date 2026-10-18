@@ -97,18 +97,43 @@ enum ChangesKind {
     Summary,
 }
 
+struct RailContent<'a> {
+    subagents: &'a Option<Vec<String>>,
+    running: &'a Option<Vec<String>>,
+    changes: &'a SessionChangesSnapshot,
+    changes_body: &'a [String],
+    card_rows: u16,
+}
+
+struct RailLayout {
+    changes_kind: ChangesKind,
+    todo_card: bool,
+    drop_running: bool,
+    blanks: bool,
+}
+
 pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
     let subagents = subagent_lines(input.subagents, input.now);
     let running = running_lines(input.running);
     let changes_body = changes_body(input.changes);
-    let mut changes_kind = initial_changes_kind(input.changes);
+    let changes_kind = initial_changes_kind(input.changes);
     let changes_status_only = input.changes.availability == ChangesAvailability::Unavailable
         && input.changes.files.is_empty();
     let card_rows = todo_list_rows(input.todos);
     let wants_todo = card_rows > 0;
-    let mut todo_card = wants_todo && !input.todo_hidden;
-    let mut drop_running = false;
-    let mut blanks = true;
+    let content = RailContent {
+        subagents: &subagents,
+        running: &running,
+        changes: input.changes,
+        changes_body: &changes_body,
+        card_rows,
+    };
+    let mut layout = RailLayout {
+        changes_kind,
+        todo_card: wants_todo && !input.todo_hidden,
+        drop_running: false,
+        blanks: true,
+    };
     let budget = usize::from(input.height);
 
     loop {
@@ -116,50 +141,39 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
         if changes_status_only
             && !wants_todo
             && subagents.is_none()
-            && (drop_running || running.is_none())
+            && (layout.drop_running || running.is_none())
         {
             return closed_frame(false);
         }
-        let frame = assemble(
-            &subagents,
-            &running,
-            input.changes,
-            &changes_body,
-            changes_kind,
-            wants_todo,
-            todo_card,
-            card_rows,
-            drop_running,
-            blanks,
-        );
+        let frame = assemble(&content, &layout);
         if frame.blocks.is_empty() && frame.todo_rows == 0 {
             return closed_frame(wants_todo);
         }
         if frame.occupied_rows() <= budget {
             return frame;
         }
-        if blanks {
-            blanks = false;
+        if layout.blanks {
+            layout.blanks = false;
             continue;
         }
-        if changes_status_only && changes_kind != ChangesKind::Absent {
-            changes_kind = ChangesKind::Absent;
+        if changes_status_only && layout.changes_kind != ChangesKind::Absent {
+            layout.changes_kind = ChangesKind::Absent;
             continue;
         }
-        if running.is_some() && !drop_running {
-            drop_running = true;
+        if running.is_some() && !layout.drop_running {
+            layout.drop_running = true;
             continue;
         }
-        if changes_kind == ChangesKind::Full {
-            changes_kind = ChangesKind::Summary;
+        if layout.changes_kind == ChangesKind::Full {
+            layout.changes_kind = ChangesKind::Summary;
             continue;
         }
-        if changes_kind != ChangesKind::Absent {
-            changes_kind = ChangesKind::Absent;
+        if layout.changes_kind != ChangesKind::Absent {
+            layout.changes_kind = ChangesKind::Absent;
             continue;
         }
-        if todo_card {
-            todo_card = false;
+        if layout.todo_card {
+            layout.todo_card = false;
             continue;
         }
         return closed_frame(wants_todo);
@@ -180,34 +194,25 @@ fn closed_frame(wants_todo: bool) -> RailFrame {
     }
 }
 
-fn assemble(
-    subagents: &Option<Vec<String>>,
-    running: &Option<Vec<String>>,
-    changes: &SessionChangesSnapshot,
-    changes_body: &[String],
-    changes_kind: ChangesKind,
-    wants_todo: bool,
-    todo_card: bool,
-    card_rows: u16,
-    drop_running: bool,
-    blanks: bool,
-) -> RailFrame {
+fn assemble(content: &RailContent<'_>, layout: &RailLayout) -> RailFrame {
     let mut blocks = Vec::new();
-    if let Some(lines) = subagents {
+    if let Some(lines) = content.subagents {
         blocks.push(RailBlock::Subagents(lines.clone()));
     }
-    let (todo, todo_rows) = if !wants_todo {
+    let (todo, todo_rows) = if content.card_rows == 0 {
         (RailTodoMode::Absent, 0)
-    } else if todo_card {
-        (RailTodoMode::Card, card_rows)
+    } else if layout.todo_card {
+        (RailTodoMode::Card, content.card_rows)
     } else {
         (RailTodoMode::Summary, 1)
     };
-    if let Some(lines) = changes_lines_for(changes, changes_body, changes_kind) {
+    if let Some(lines) =
+        changes_lines_for(content.changes, content.changes_body, layout.changes_kind)
+    {
         blocks.push(RailBlock::Changes(lines));
     }
-    if !drop_running {
-        if let Some(lines) = running {
+    if !layout.drop_running {
+        if let Some(lines) = content.running {
             blocks.push(RailBlock::Running(lines.clone()));
         }
     }
@@ -216,7 +221,7 @@ fn assemble(
         closed: false,
         todo,
         blocks,
-        separate_blocks: blanks && pieces > 1,
+        separate_blocks: layout.blanks && pieces > 1,
         todo_rows,
     }
 }

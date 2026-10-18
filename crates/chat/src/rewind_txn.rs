@@ -477,11 +477,16 @@ impl RewindTransaction {
             self.journal.file_backups[index].phase = FileOpPhase::Prepared;
             self.persist_journal()?;
         }
-        if self.journal.points_applied || self.journal.points_backup.is_some() {
-            restore_session_artifact(
-                rewind_points_path(&self.journal.session_path),
+        let points_path = rewind_points_path(&self.journal.session_path);
+        if self.journal.points_applied
+            || self.journal.points_backup.is_some()
+            || session_artifact_already_replaced(
+                &points_path,
                 self.journal.points_backup.as_deref(),
-            )?;
+                &self.journal.points_tmp,
+            )
+        {
+            restore_session_artifact(points_path, self.journal.points_backup.as_deref())?;
             #[cfg(test)]
             if txn_fault::take_fail_after_points_restore() {
                 return Err(TxnError::Other(
@@ -891,7 +896,7 @@ pub async fn recover_incomplete_rewind(
 }
 
 #[cfg(test)]
-#[allow(clippy::type_complexity, dead_code)]
+#[allow(clippy::type_complexity)]
 pub(crate) mod txn_fault {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -936,7 +941,6 @@ pub(crate) mod txn_fault {
         }
     }
 
-    #[allow(dead_code)]
     pub fn fail_points_rename() {
         *FAIL_POINTS.lock().expect("txn fault") = true;
     }

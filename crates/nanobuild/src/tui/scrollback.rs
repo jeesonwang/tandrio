@@ -9,7 +9,7 @@ use super::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, TextPoint, TextSelection,
 };
 use super::{
-    render_activity_group, render_entry_painted_members, EntryId, LineStyle, PaintedLine,
+    render_activity_group, render_entry_painted_with_timestamps, EntryId, LineStyle, PaintedLine,
     SubagentWaitPhase, ToolFrame, ToolStatus, TranscriptEntry, TranscriptModel,
 };
 
@@ -991,26 +991,7 @@ fn cached_lines(
             cwd,
         )
     } else {
-        let owned_members: Vec<TranscriptEntry> = if entry.members.len() == 1
-            && entry
-                .members
-                .first()
-                .is_some_and(|member| std::ptr::eq(*member, snapshot))
-        {
-            Vec::new()
-        } else {
-            entry
-                .members
-                .iter()
-                .map(|member| (*member).clone())
-                .collect()
-        };
-        let members = if owned_members.is_empty() {
-            std::slice::from_ref(snapshot)
-        } else {
-            owned_members.as_slice()
-        };
-        render_entry_painted_members(snapshot, members, width, cwd, show_timestamps)
+        render_entry_painted_with_timestamps(snapshot, width, cwd, show_timestamps)
     };
     painted
         .into_iter()

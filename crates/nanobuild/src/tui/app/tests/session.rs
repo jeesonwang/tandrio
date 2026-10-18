@@ -609,19 +609,6 @@ fn running_wave_reaches_accent_and_cycles() {
 }
 
 #[test]
-fn successful_read_dims_only_marker_and_keeps_label_and_summary_readable() {
-    let line = paint_tool_status("◆ Read  tool.rs".into(), " ok", rgb(OK));
-
-    assert_eq!(line.spans.len(), 3);
-    assert_eq!(line.spans[0].content.as_ref(), "◆");
-    assert_eq!(line.spans[0].style.fg, Some(rgb(DIM)));
-    assert_eq!(line.spans[1].content.as_ref(), " Read");
-    assert_eq!(line.spans[1].style.fg, Some(rgb(FG)));
-    assert_eq!(line.spans[2].content.as_ref(), "  tool.rs");
-    assert_eq!(line.spans[2].style.fg, Some(rgb(FG)));
-}
-
-#[test]
 fn expanded_thought_lights_the_diamond_and_draws_a_rail() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.begin_turn();

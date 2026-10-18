@@ -145,11 +145,9 @@ mod tests {
         let lines = render(RenderToolContext {
             name: "docs__search",
             display: Some(&data),
-            members: &[],
             output: "",
             output_base_offset: 0,
             output_truncated: false,
-            width: 80,
             cwd: None,
         });
         lines

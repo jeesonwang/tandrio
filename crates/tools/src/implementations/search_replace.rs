@@ -385,6 +385,7 @@ mod tests {
                 },
             )
             .await;
+        assert!(!result.ok);
         assert!(result.prompt_text.starts_with("permission denied"));
         assert_eq!(
             std::fs::read_to_string(dir.path().join(".env")).unwrap(),

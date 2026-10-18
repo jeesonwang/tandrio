@@ -41,25 +41,12 @@ impl ToolProfile {
     }
 }
 
-#[allow(dead_code)]
-pub struct RenderToolMember<'a> {
-    pub name: &'a str,
-    pub summary: &'a str,
-    pub display: Option<&'a ToolDisplayData>,
-    pub output: &'a str,
-    pub output_base_offset: u64,
-    pub output_truncated: bool,
-}
-
-#[allow(dead_code)]
 pub struct RenderToolContext<'a> {
     pub name: &'a str,
     pub display: Option<&'a ToolDisplayData>,
-    pub members: &'a [RenderToolMember<'a>],
     pub output: &'a str,
     pub output_base_offset: u64,
     pub output_truncated: bool,
-    pub width: usize,
     pub cwd: Option<&'a Path>,
 }
 
@@ -73,7 +60,6 @@ pub struct ToolLogicalLine {
 pub struct RenderedToolBody {
     pub lines: Vec<ToolLogicalLine>,
     pub structured: bool,
-    pub member_ranges: Vec<std::ops::Range<u64>>,
 }
 
 pub fn render_tool_body(ctx: RenderToolContext<'_>) -> RenderedToolBody {
@@ -83,11 +69,7 @@ pub fn render_tool_body(ctx: RenderToolContext<'_>) -> RenderedToolBody {
     if structured {
         project_display_sources(&mut lines, &mut 0);
     }
-    RenderedToolBody {
-        lines,
-        structured,
-        member_ranges: Vec::new(),
-    }
+    RenderedToolBody { lines, structured }
 }
 
 // Structured displays have their own text, independent of the prompt preview.
@@ -180,11 +162,9 @@ mod tests {
         let lines = render_tool_body(RenderToolContext {
             name: "future_tool",
             display: None,
-            members: &[],
             output: "hello",
             output_base_offset: 10,
             output_truncated: true,
-            width: 80,
             cwd: None,
         });
         assert!(lines.lines.iter().any(|line| {

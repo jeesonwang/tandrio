@@ -112,10 +112,9 @@ fn decode_raw_base64(payload: &str) -> Option<Vec<u8>> {
     Some(output)
 }
 
-#[allow(clippy::manual_is_multiple_of)] // rustc 1.85 has no `is_multiple_of`
 fn standard_decoded_len(payload: &str) -> Option<usize> {
     let bytes = payload.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     let padding = if bytes.ends_with(b"==") {

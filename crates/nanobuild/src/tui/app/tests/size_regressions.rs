@@ -151,7 +151,7 @@ fn size_rename_cursor_matches_text_in_borderless_cards() {
                         .trim()
                         .is_empty()
                 })
-                .last()
+                .next_back()
                 .unwrap();
             v.test_backend_mut()
                 .assert_cursor_position(Position::new(end + 1, body.y));

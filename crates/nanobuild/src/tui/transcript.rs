@@ -738,11 +738,13 @@ impl TranscriptModel {
             entry_id,
             Some(call_id.to_string()),
             agent_id,
-            submission_id,
-            status,
-            task_line,
-            None,
-            None,
+            SubagentRowState {
+                submission_id,
+                status,
+                task_line,
+                follow_up: None,
+                segment_started_at: None,
+            },
             now,
         );
         if let Some(snapshot) =
@@ -866,7 +868,7 @@ impl TranscriptModel {
                         hist.status = notice_status_to_subagent(&notice.status);
                     }
                 }
-                ConversationItem::User(user) if item.is_environment_context() => {}
+                ConversationItem::User(_) if item.is_environment_context() => {}
                 ConversationItem::User(user) => {
                     push_user_item(&mut entries, || self.alloc_id(), user, now_local);
                 }
@@ -1111,11 +1113,13 @@ impl TranscriptModel {
             self.alloc_id(),
             Some(call_id.to_string()),
             agent_id,
-            submission_id,
-            status,
-            task_line,
-            None,
-            None,
+            SubagentRowState {
+                submission_id,
+                status,
+                task_line,
+                follow_up: None,
+                segment_started_at: None,
+            },
             now,
         ));
     }
@@ -1200,11 +1204,13 @@ impl TranscriptModel {
             self.alloc_id(),
             None,
             agent_id,
-            hist.submission_id.clone(),
-            hist.status,
-            hist.task_line.clone(),
-            hist.follow_up,
-            None,
+            SubagentRowState {
+                submission_id: hist.submission_id.clone(),
+                status: hist.status,
+                task_line: hist.task_line.clone(),
+                follow_up: hist.follow_up,
+                segment_started_at: None,
+            },
             now,
         )
     }
@@ -2054,17 +2060,28 @@ fn subagent_failure_entry(id: EntryId, call_id: &str, message: &str) -> Transcri
     }
 }
 
-fn subagent_row_entry(
-    id: EntryId,
-    call_id: Option<String>,
-    agent_id: String,
+struct SubagentRowState {
     submission_id: Option<String>,
     status: tools::SubagentStatus,
     task_line: Option<String>,
     follow_up: Option<tools::SubagentDelivery>,
     segment_started_at: Option<String>,
+}
+
+fn subagent_row_entry(
+    id: EntryId,
+    call_id: Option<String>,
+    agent_id: String,
+    state: SubagentRowState,
     now: DateTime<Local>,
 ) -> TranscriptEntry {
+    let SubagentRowState {
+        submission_id,
+        status,
+        task_line,
+        follow_up,
+        segment_started_at,
+    } = state;
     let task_line = task_line
         .map(|line| first_task_line(&line))
         .filter(|line| !line.is_empty());

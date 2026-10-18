@@ -12,5 +12,4 @@ tools = { path = "../tools" }
 protocol = { path = "../protocol" }
 
 [dev-dependencies]
-skills = { path = "../skills" }
 tempfile = { workspace = true }

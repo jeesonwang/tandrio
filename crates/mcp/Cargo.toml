@@ -42,12 +42,9 @@ url = "2"
 libc = "0.2"
 
 [dev-dependencies]
-tools = { path = "../tools" }
 rmcp = { version = "=3.2.0", default-features = false, features = ["client"] }
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
-tokio-util = { workspace = true }
 toml = { workspace = true }
 
 [[bin]]

@@ -87,7 +87,6 @@ pub struct SessionHandle {
     session_id: String,
     cwd: PathBuf,
     session_path: PathBuf,
-    #[allow(dead_code)]
     permission: Arc<dyn PermissionHandle>,
     policy: SessionPolicy,
     extensions: ExtensionOps,

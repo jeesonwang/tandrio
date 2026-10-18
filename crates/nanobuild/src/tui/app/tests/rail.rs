@@ -741,7 +741,7 @@ fn resize_view(v: &mut TuiView, width: u16, height: u16) {
 
 fn transcript_row(v: &TuiView, offset: u16) -> String {
     let area = v.geometry.transcript_area;
-    assert!(area.height > offset, "transcript {:?}", area);
+    assert!(area.height > offset, "transcript {area:?}");
     buffer_row(v, area.y.saturating_add(offset))
 }
 

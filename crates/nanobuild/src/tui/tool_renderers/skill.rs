@@ -105,11 +105,9 @@ mod tests {
         let lines = render(RenderToolContext {
             name: "load_skill",
             display: Some(&data),
-            members: &[],
             output: error,
             output_base_offset: 0,
             output_truncated: false,
-            width: 80,
             cwd: None,
         });
         lines

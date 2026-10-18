@@ -233,6 +233,12 @@ struct BuiltTools {
     bridge: Arc<ToolBridge>,
 }
 
+struct SessionHandles {
+    sampler: SamplerHandle,
+    chat: ChatStateHandle,
+    permission: Arc<dyn PermissionHandle>,
+}
+
 fn build_agent_and_bridge(
     cwd: PathBuf,
     definition: AgentDefinition,
@@ -285,9 +291,11 @@ fn open_changes_blocking(resume: bool, cwd: &Path, session_path: &Path) -> Arc<C
 fn finish_session(
     cwd: PathBuf,
     built: BuiltTools,
-    sampler: SamplerHandle,
-    chat: ChatStateHandle,
-    permission: Arc<dyn PermissionHandle>,
+    SessionHandles {
+        sampler,
+        chat,
+        permission,
+    }: SessionHandles,
     wiring: SessionWiring,
     boot: SessionBoot,
     changes: Option<Arc<crate::ChangesLedger>>,
@@ -641,9 +649,11 @@ impl AgentHost {
         let prepared = finish_session(
             cwd,
             built,
-            sampler,
-            chat,
-            permission,
+            SessionHandles {
+                sampler,
+                chat,
+                permission,
+            },
             wiring.clone(),
             boot,
             changes,
@@ -701,9 +711,11 @@ impl AgentHost {
         let prepared = finish_session(
             cwd,
             built,
-            sampler,
-            chat,
-            permission,
+            SessionHandles {
+                sampler,
+                chat,
+                permission,
+            },
             wiring.clone(),
             boot,
             changes,

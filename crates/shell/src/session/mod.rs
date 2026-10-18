@@ -165,8 +165,6 @@ impl ParentInputWatch {
 
 #[derive(Clone, Debug)]
 pub(crate) struct NoticeWake {
-    #[allow(dead_code)]
-    pub seq: u64,
     pub agent_id: String,
 }
 
@@ -216,7 +214,6 @@ impl NoticeBoard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.push_back(NoticeWake {
-            seq,
             agent_id: agent_id.to_string(),
         });
         while queue.len() > Self::MAX_UNOBSERVED {

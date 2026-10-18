@@ -493,7 +493,6 @@ fn esc_aborts_a_queue_edit_before_returning_to_the_bottom() {
     v.follow = false;
     v.editing_queue = Some(QueueEditSession {
         prompt_id: "p".into(),
-        original: "orig".into(),
         stash: None,
     });
     v.set_input("edited");

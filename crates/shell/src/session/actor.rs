@@ -66,14 +66,11 @@ struct InFlightSkillsReload {
     operation_id: String,
     epoch: u64,
     cancel: CancellationToken,
-    #[allow(dead_code)]
-    join: JoinHandle<()>,
     respond_to: oneshot::Sender<Result<(), String>>,
     pending_result: Option<Result<Arc<SkillCatalog>, String>>,
 }
 
 pub(crate) struct SessionActor {
-    #[allow(dead_code)]
     // Agent definition and tool configuration owned by this session.
     agent: Agent,
     // Shared context used to execute conversation turns.
@@ -2324,7 +2321,9 @@ impl SessionActor {
         let ops = self.turn_ctx.extensions.clone();
         let cmd_tx = self.cmd_tx.clone();
         let worker_id = operation_id.clone();
-        let join = tokio::spawn(async move {
+        // Completion is delivered through the mailbox. Dropping the handle detaches
+        // the worker; epoch and cancellation checks reject stale reload results.
+        drop(tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || ops.reload_skills())
                 .await
                 .unwrap_or_else(|err| Err(format!("skills reload failed: {err}")));
@@ -2333,12 +2332,11 @@ impl SessionActor {
                 epoch,
                 result,
             });
-        });
+        }));
         self.skills_reload = Some(InFlightSkillsReload {
             operation_id,
             epoch,
             cancel,
-            join,
             respond_to,
             pending_result: None,
         });

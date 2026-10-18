@@ -222,7 +222,7 @@ pub fn rewind_picks_from_items(items: &[ConversationItem]) -> Vec<RewindPick> {
     items
         .iter()
         .filter_map(|item| match item {
-            ConversationItem::User(user) if item.is_environment_context() => None,
+            ConversationItem::User(_) if item.is_environment_context() => None,
             ConversationItem::User(user) => Some(RewindPick {
                 prompt_index: user.prompt_index?,
                 preview: rewind_preview(&user.content),

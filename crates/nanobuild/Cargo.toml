@@ -58,16 +58,5 @@ arboard = { version = "=3.5.0", features = ["wayland-data-control"] }
 image = { workspace = true }
 
 [dev-dependencies]
-async-trait = { workspace = true }
-clap = { workspace = true }
-agent = { path = "../agent" }
-chat = { path = "../chat" }
-mcp = { path = "../mcp" }
 sampler = { path = "../sampler", features = ["test-util"] }
-shell = { path = "../shell" }
-skills = { path = "../skills" }
-tools = { path = "../tools" }
-protocol = { path = "../protocol" }
 tempfile = { workspace = true }
-tokio = { workspace = true }
-tokio-util = { workspace = true }

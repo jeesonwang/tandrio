@@ -898,7 +898,7 @@ fn function_call_keeps_an_fc_item_id_with_the_call_id() {
 
 #[test]
 fn pipe_call_ids_round_trip_from_terminal_and_incremental_outputs() {
-    for call_id in ["a|fc_one", "a|fc_two"] {
+    for (call_id, messages_wire_id) in [("a|fc_one", "a_fc_one"), ("a|fc_two", "a_fc_two")] {
         for item_id in [Some("fc_actual"), None, Some("msg_1")] {
             for terminal_output in [true, false] {
                 let mut acc = ResponsesAccumulator::new(responses_scope());
@@ -970,8 +970,13 @@ fn pipe_call_ids_round_trip_from_terminal_and_incremental_outputs() {
                             assert_eq!(body["messages"][1]["tool_call_id"], call_id);
                         }
                         ApiBackend::Messages => {
-                            assert_eq!(body["messages"][0]["content"][0]["id"], call_id);
-                            assert_eq!(body["messages"][1]["content"][0]["tool_use_id"], call_id);
+                            // Messages uses a request-local, normalized id for
+                            // both sides; the stored Responses id stays intact.
+                            assert_eq!(body["messages"][0]["content"][0]["id"], messages_wire_id);
+                            assert_eq!(
+                                body["messages"][1]["content"][0]["tool_use_id"],
+                                messages_wire_id
+                            );
                         }
                     }
                 }

@@ -45,7 +45,7 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 
 ## 环境
 
-- Rust **1.85.0**（见 `rust-toolchain.toml`）
+- Rust **1.88.0**（见 `rust-toolchain.toml`）
 - `grep` 需要 PATH 上的 `rg`（ripgrep）；可用 `RG_BIN_PATH` 覆盖
 - OpenAI 兼容端点或 Anthropic Messages 的 API key（无鉴权的本地服务不需要，配置 `auth_scheme = "none"` 即可）
 
@@ -380,7 +380,7 @@ disable-model-invocation: false
 nanobuild/
 ├── Cargo.toml                 # workspace：members 与共享依赖
 ├── Cargo.lock
-├── rust-toolchain.toml        # 钉死 1.85.0，带 rustfmt / clippy
+├── rust-toolchain.toml        # 钉死 1.88.0，带 rustfmt / clippy
 ├── rustfmt.toml
 ├── crates/                    # 全部库 crate 与二进制
 │   ├── protocol/

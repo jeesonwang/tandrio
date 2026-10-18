@@ -2714,7 +2714,9 @@ async fn mark_subagent_taint_precedes_factory() {
     assert_eq!(fixture.factory.create_count(), baseline);
     assert!(!fixture.saw_taint_at_factory.load(Ordering::SeqCst));
     assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
-    hold_release.notify_waiters();
+    // The actor may signal `started` before it registers its release waiter.
+    // Retain a permit for that single waiter instead of losing an early release.
+    hold_release.notify_one();
     timeout(Duration::from_secs(3), factory_gate.entered.notified())
         .await
         .expect("factory entered");

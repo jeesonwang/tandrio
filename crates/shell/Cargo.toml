@@ -26,8 +26,6 @@ uuid = { workspace = true }
 [dev-dependencies]
 libc = "0.2"
 sampler = { path = "../sampler", features = ["test-util"] }
-tokio-util = { workspace = true }
-protocol = { path = "../protocol" }
 schemars = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["net"] }

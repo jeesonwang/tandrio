@@ -169,11 +169,9 @@ diff --git a/card.rs b/card.rs
         render(RenderToolContext {
             name: "bash",
             display: Some(&data),
-            members: &[],
             output,
             output_base_offset: 0,
             output_truncated: false,
-            width: 80,
             cwd: None,
         })
     }
