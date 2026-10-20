@@ -109,6 +109,7 @@ fn scripted_handle_inner(
     }));
     let (windows_tx, _) = tokio::sync::watch::channel((context_window, max_completion_tokens));
     let handle = SamplerHandle {
+        access: None,
         cmd_tx: cmd_tx.clone(),
         event_tx: event_tx.clone(),
         sink: sink.clone(),
@@ -173,6 +174,7 @@ async fn scripted_actor(
                 request_id,
                 request,
                 token_estimate: _,
+                permit: _,
             } => {
                 submits.fetch_add(1, Ordering::SeqCst);
                 active_requests.fetch_add(1, Ordering::SeqCst);
@@ -209,8 +211,8 @@ async fn scripted_actor(
                 tokens.remove(&request_id);
                 pending_cancels.remove(&request_id);
             }
-            SamplerCommand::DiscoveryFinished { .. } => {}
-            SamplerCommand::UpdateEndpoint { update, ack } => {
+            SamplerCommand::DiscoveryFinished { .. } | SamplerCommand::GuardedReady { .. } => {}
+            SamplerCommand::UpdateEndpoint { update, ack, .. } => {
                 if reject_endpoint_updates.load(Ordering::SeqCst) {
                     let _ = ack.send(Err("sampler channel closed".to_string()));
                     continue;

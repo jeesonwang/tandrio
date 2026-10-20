@@ -10,6 +10,7 @@ use protocol::{ApiBackend, ConversationRequest, ConversationResponse, ProviderSc
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::access::{GuardedAccess, PermitSnapshot};
 use crate::budget::{minimum_output_tokens, resolve_output_budget, RequestTokenEstimate};
 use crate::client::{apply_auth, apply_headers, endpoint_url};
 use crate::config::{derive_provider_scope, SamplerConfig};
@@ -35,8 +36,12 @@ pub async fn run(
     runtime: Arc<Mutex<SamplerRuntimeConfig>>,
     windows_tx: tokio::sync::watch::Sender<(u64, u32)>,
     client: reqwest::Client,
+    guarded: Option<(Arc<GuardedAccess>, SamplerConfig)>,
 ) {
-    let mut config = None;
+    let (access, mut config) = match guarded {
+        Some((access, config)) => (Some(access), Some(config)),
+        None => (None, None),
+    };
     let mut pending_requests = VecDeque::new();
     let mut tokens: HashMap<String, CancellationToken> = HashMap::new();
     let mut pending_cancels: HashSet<String> = HashSet::new();
@@ -47,7 +52,33 @@ pub async fn run(
                 request_id,
                 request,
                 token_estimate,
+                permit,
             } => {
+                if access.is_some() {
+                    let Some(permit) = permit else {
+                        let _ = event_tx.send(SamplingEvent::Error {
+                            request_id,
+                            error: SamplingError::Config {
+                                message: "authentication required".into(),
+                            },
+                        });
+                        continue;
+                    };
+                    spawn_guarded_resolution(
+                        access.as_ref().expect("guarded branch").clone(),
+                        permit,
+                        config.as_ref().expect("guarded initial config").generation,
+                        &client,
+                        request_id,
+                        request,
+                        token_estimate,
+                        &mut tokens,
+                        &mut pending_cancels,
+                        &cmd_tx,
+                        &event_tx,
+                    );
+                    continue;
+                }
                 if let Some(config) = config.as_ref() {
                     spawn_request(
                         config,
@@ -64,6 +95,45 @@ pub async fn run(
                     emit_cancelled(&event_tx, request_id);
                 } else {
                     pending_requests.push_back((request_id, request, token_estimate));
+                }
+            }
+            SamplerCommand::GuardedReady {
+                request_id,
+                request,
+                token_estimate,
+                config: resolved,
+                permit,
+                endpoint_generation,
+            } => {
+                let Some(cancel) = tokens.remove(&request_id) else {
+                    continue;
+                };
+                if cancel.is_cancelled() {
+                    emit_cancelled(&event_tx, request_id);
+                    continue;
+                }
+                if let Some(access) = &access {
+                    if access.current_snapshot(&permit) {
+                        if let Some(current) = config.as_mut() {
+                            if current.generation == endpoint_generation
+                                && current.provider_scope == resolved.provider_scope
+                            {
+                                install_guarded_windows(current, &resolved);
+                                sync_runtime(&runtime, &windows_tx, current);
+                            }
+                        }
+                    }
+                    spawn_request(
+                        &resolved,
+                        &client,
+                        request_id,
+                        request,
+                        token_estimate,
+                        &mut tokens,
+                        &mut pending_cancels,
+                        &cmd_tx,
+                        &event_tx,
+                    );
                 }
             }
             SamplerCommand::Cancel { request_id } => {
@@ -83,7 +153,7 @@ pub async fn run(
                 tokens.remove(&request_id);
                 pending_cancels.remove(&request_id);
             }
-            SamplerCommand::UpdateEndpoint { update, ack } => {
+            SamplerCommand::UpdateEndpoint { update, scope, ack } => {
                 let auto_compact = match config.as_ref() {
                     Some(current) => current.auto_compact_threshold_percent,
                     None => lock_runtime(&runtime).auto_compact_threshold_percent,
@@ -92,7 +162,7 @@ pub async fn run(
                     Some(current) => current.generation,
                     None => 0,
                 };
-                let built = match config_from_endpoint_update(
+                let mut built = match config_from_endpoint_update(
                     &update,
                     auto_compact,
                     generation.saturating_add(1),
@@ -103,6 +173,21 @@ pub async fn run(
                         continue;
                     }
                 };
+                let explicit_scope = scope.is_some();
+                if let Some(scope) = scope {
+                    built.provider_scope = scope;
+                }
+                if let Some(access) = &access {
+                    let mut scope = access.scope.lock().unwrap_or_else(|p| p.into_inner());
+                    // Legacy endpoint replacement changes the same configured provider.
+                    if !explicit_scope {
+                        built.provider_scope.provider_id = scope.provider_id.clone();
+                    }
+                    scope.provider_id = built.provider_scope.provider_id.clone();
+                    scope.backend = built.api_backend;
+                    scope.model = built.model.clone();
+                    built.provider_scope = scope.clone();
+                }
                 let installing_first = config.is_none();
                 sync_runtime(&runtime, &windows_tx, &built);
                 if installing_first {
@@ -116,7 +201,7 @@ pub async fn run(
                         &event_tx,
                     );
                 }
-                maybe_spawn_rediscovery(&built, &client, &cmd_tx);
+                maybe_spawn_rediscovery(&built, &client, &cmd_tx, access.clone());
                 config = Some(built);
                 let _ = ack.send(Ok(()));
             }
@@ -126,8 +211,25 @@ pub async fn run(
                 provider_id,
                 model,
                 discovered,
+                permit,
             } => {
+                if let Some(access) = &access {
+                    let Some(permit) = permit.as_ref() else {
+                        continue;
+                    };
+                    if access.validate(permit, &discovered.provider_scope).is_err()
+                        || !access.source.is_current(permit)
+                    {
+                        continue;
+                    }
+                }
                 if let Some(current) = config.as_mut() {
+                    if access.is_some()
+                        && current.generation == generation
+                        && current.provider_scope == discovered.provider_scope
+                    {
+                        install_guarded_windows(current, &discovered);
+                    }
                     if merge_discovered_windows(
                         current,
                         generation,
@@ -162,6 +264,58 @@ pub async fn run(
             }
         }
     }
+}
+
+fn install_guarded_windows(current: &mut SamplerConfig, resolved: &SamplerConfig) {
+    current.context_window = resolved.context_window;
+    current.max_completion_tokens = resolved.max_completion_tokens;
+    current.context_window_overridden = resolved.context_window_overridden;
+    current.max_completion_tokens_overridden = resolved.max_completion_tokens_overridden;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_guarded_resolution(
+    access: Arc<GuardedAccess>,
+    permit: Arc<PermitSnapshot>,
+    endpoint_generation: u64,
+    client: &reqwest::Client,
+    request_id: String,
+    request: ConversationRequest,
+    token_estimate: RequestTokenEstimate,
+    tokens: &mut HashMap<String, CancellationToken>,
+    pending_cancels: &mut HashSet<String>,
+    cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
+    event_tx: &crate::delivery::SamplingSink,
+) {
+    let cancel = CancellationToken::new();
+    if pending_cancels.remove(&request_id) {
+        cancel.cancel();
+    }
+    tokens.insert(request_id.clone(), cancel.clone());
+    let client = client.clone();
+    let cmd_tx = cmd_tx.clone();
+    let event_tx = event_tx.clone();
+    tokio::spawn(async move {
+        let resolved = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            _ = access.stop.cancelled() => None,
+            config = access.resolve_config(permit.clone(), &client) => Some(config),
+        };
+        if let Some(config) = resolved {
+            let _ = cmd_tx.send(SamplerCommand::GuardedReady {
+                request_id,
+                request,
+                token_estimate,
+                config,
+                permit,
+                endpoint_generation,
+            });
+        } else {
+            emit_cancelled(&event_tx, request_id.clone());
+            let _ = cmd_tx.send(SamplerCommand::RequestFinished { request_id });
+        }
+    });
 }
 
 fn config_from_endpoint_update(
@@ -243,6 +397,7 @@ fn maybe_spawn_rediscovery(
     config: &SamplerConfig,
     client: &reqwest::Client,
     cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
+    access: Option<Arc<GuardedAccess>>,
 ) {
     if !config.model_discovery {
         return;
@@ -250,7 +405,7 @@ fn maybe_spawn_rediscovery(
     if config.context_window_overridden && config.max_completion_tokens_overridden {
         return;
     }
-    spawn_model_discovery(config.clone(), client.clone(), cmd_tx.clone());
+    spawn_model_discovery(config.clone(), client.clone(), cmd_tx.clone(), access);
 }
 
 fn flush_pending(

@@ -1,9 +1,12 @@
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use protocol::{ApiBackend, AuthScheme, ConversationRequest};
+use protocol::{ApiBackend, AuthScheme, ConversationRequest, ProviderScope};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::access::{
+    GuardedAccess, PermitSnapshot, SamplingAccess, SamplingAccessError, SamplingPermit,
+};
 use crate::actor;
 use crate::budget::{estimate_request_token_budget, RequestTokenEstimate};
 use crate::client::sampling_client;
@@ -64,6 +67,7 @@ pub(crate) enum SamplerCommand {
         request_id: String,
         request: ConversationRequest,
         token_estimate: RequestTokenEstimate,
+        permit: Option<Arc<PermitSnapshot>>,
     },
     Cancel {
         request_id: String,
@@ -71,15 +75,25 @@ pub(crate) enum SamplerCommand {
     RequestFinished {
         request_id: String,
     },
+    GuardedReady {
+        request_id: String,
+        request: ConversationRequest,
+        token_estimate: RequestTokenEstimate,
+        config: SamplerConfig,
+        permit: Arc<PermitSnapshot>,
+        endpoint_generation: u64,
+    },
     DiscoveryFinished {
         generation: u64,
         backend: ApiBackend,
         provider_id: String,
         model: String,
         discovered: SamplerConfig,
+        permit: Option<SamplingPermit>,
     },
     UpdateEndpoint {
         update: EndpointUpdate,
+        scope: Option<ProviderScope>,
         ack: oneshot::Sender<Result<(), String>>,
     },
     /// Last external handle dropped. Exit even though this actor holds a sender.
@@ -107,6 +121,7 @@ impl SamplerExternal {
 /// canceling in-flight work, and subscribing to event notifications emitted by
 /// the sampler.
 pub struct SamplerHandle {
+    pub(crate) access: Option<Arc<GuardedAccess>>,
     pub(crate) cmd_tx: mpsc::UnboundedSender<SamplerCommand>,
     pub(crate) event_tx: broadcast::Sender<SamplingEvent>,
     pub(crate) sink: SamplingSink,
@@ -123,6 +138,7 @@ impl Clone for SamplerHandle {
     fn clone(&self) -> Self {
         self.external.live.fetch_add(1, Ordering::SeqCst);
         Self {
+            access: self.access.clone(),
             cmd_tx: self.cmd_tx.clone(),
             event_tx: self.event_tx.clone(),
             sink: self.sink.clone(),
@@ -138,6 +154,9 @@ impl Clone for SamplerHandle {
 impl Drop for SamplerHandle {
     fn drop(&mut self) {
         if self.external.live.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if let Some(access) = &self.access {
+                access.stop.cancel();
+            }
             let _ = self.cmd_tx.send(SamplerCommand::Stop);
         }
     }
@@ -179,19 +198,39 @@ pub(crate) fn spawn_model_discovery(
     mut config: SamplerConfig,
     client: reqwest::Client,
     discovery_tx: mpsc::UnboundedSender<SamplerCommand>,
+    access: Option<Arc<GuardedAccess>>,
 ) {
     let generation = config.generation;
     let backend = config.api_backend;
     let provider_id = config.provider_scope.provider_id.clone();
     let model = config.model.clone();
     tokio::spawn(async move {
-        crate::models::apply_discovered_model_capabilities_with_client(&mut config, &client).await;
+        let permit = match access.as_ref() {
+            Some(access) => match access.begin(&config.provider_scope) {
+                Ok(permit) if !access.stop.is_cancelled() && access.source.is_current(&permit) => {
+                    Some(permit)
+                }
+                _ => return,
+            },
+            None => None,
+        };
+        if let Some((access, permit)) = access.as_ref().zip(permit.as_ref()) {
+            let endpoint_generation = config.generation;
+            config = access
+                .resolve_config(permit.snapshot.clone(), &client)
+                .await;
+            config.generation = endpoint_generation;
+        } else {
+            crate::models::apply_discovered_model_capabilities_with_client(&mut config, &client)
+                .await;
+        }
         let _ = discovery_tx.send(SamplerCommand::DiscoveryFinished {
             generation,
             backend,
             provider_id,
             model,
             discovered: config,
+            permit,
         });
     });
 }
@@ -226,6 +265,17 @@ impl SamplerHandle {
     /// Spawns a new sampler actor with the provided configuration and returns a
     /// handle to interact with it.
     pub fn spawn(config: SamplerConfig) -> Self {
+        Self::spawn_inner(config, None)
+    }
+
+    /// Opt-in connection authorization. Legacy submit is denied on this handle.
+    /// Each root/child/queued turn calls `begin_turn` when it actually starts.
+    pub fn spawn_with_access(config: SamplerConfig, access: Arc<dyn SamplingAccess>) -> Self {
+        let access = Arc::new(GuardedAccess::new(access, config.provider_scope.clone()));
+        Self::spawn_inner(config, Some(access))
+    }
+
+    fn spawn_inner(config: SamplerConfig, access: Option<Arc<GuardedAccess>>) -> Self {
         assert!(
             config.validate_provider_scope().is_ok(),
             "provider_scope must match api_backend and model"
@@ -249,9 +299,13 @@ impl SamplerHandle {
             runtime.clone(),
             windows_tx.clone(),
             client.clone(),
+            access
+                .as_ref()
+                .map(|access| (access.clone(), config.clone())),
         ));
-        spawn_model_discovery(config, client, cmd_tx.clone());
+        spawn_model_discovery(config, client, cmd_tx.clone(), access.clone());
         Self {
+            access,
             cmd_tx,
             event_tx,
             sink,
@@ -261,6 +315,48 @@ impl SamplerHandle {
             windows_tx,
             external: SamplerExternal::one(),
         }
+    }
+
+    /// Acquire exactly once at actual turn start. Keep the non-Clone token until
+    /// that turn ends; borrow it for retries and tool follow-up samples.
+    /// This does not block on model discovery: guarded submissions resolve the
+    /// same source generation's windows before starting their HTTP request.
+    pub fn begin_turn(&self) -> Result<SamplingPermit, SamplingAccessError> {
+        let access = self
+            .access
+            .as_ref()
+            .ok_or(SamplingAccessError::Unavailable)?;
+        let scope = access
+            .scope
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        access.begin(&scope)
+    }
+
+    pub fn submit_with_permit(
+        &self,
+        request_id: String,
+        request: ConversationRequest,
+        permit: &SamplingPermit,
+    ) -> Result<(), SamplingAccessError> {
+        let access = self
+            .access
+            .as_ref()
+            .ok_or(SamplingAccessError::OwnerMismatch)?;
+        access.validate_submission(permit, &request.provider_scope)?;
+        if request.model != permit.scope().model {
+            return Err(SamplingAccessError::ScopeMismatch);
+        }
+        let token_estimate = estimate_request_token_budget(&request);
+        self.cmd_tx
+            .send(SamplerCommand::Submit {
+                request_id,
+                request,
+                token_estimate,
+                permit: Some(permit.snapshot.clone()),
+            })
+            .map_err(|_| SamplingAccessError::Unavailable)
     }
 
     /// Queues a new sampling request for the sampler.
@@ -277,10 +373,20 @@ impl SamplerHandle {
         request: ConversationRequest,
         token_estimate: RequestTokenEstimate,
     ) {
+        if self.access.is_some() {
+            let _ = self.sink.send(SamplingEvent::Error {
+                request_id,
+                error: crate::SamplingError::Config {
+                    message: SamplingAccessError::AuthRequired.to_string(),
+                },
+            });
+            return;
+        }
         let _ = self.cmd_tx.send(SamplerCommand::Submit {
             request_id,
             request,
             token_estimate,
+            permit: None,
         });
     }
 
@@ -295,6 +401,29 @@ impl SamplerHandle {
     /// `Err` leaves the previous endpoint current. A current-thread runtime
     /// cannot wait for the ack, so that case fails before the command is sent.
     pub fn update_endpoint(&self, update: EndpointUpdate) -> Result<(), String> {
+        self.update_endpoint_inner(update, None)
+    }
+
+    /// Preserve the configured provider identity rather than deriving it from a URL.
+    pub fn update_endpoint_scoped(
+        &self,
+        update: EndpointUpdate,
+        scope: ProviderScope,
+    ) -> Result<(), String> {
+        if scope.backend != update.api_backend
+            || scope.model != update.model
+            || scope.provider_id.trim().is_empty()
+        {
+            return Err(SamplingAccessError::ScopeMismatch.to_string());
+        }
+        self.update_endpoint_inner(update, Some(scope))
+    }
+
+    fn update_endpoint_inner(
+        &self,
+        update: EndpointUpdate,
+        scope: Option<ProviderScope>,
+    ) -> Result<(), String> {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
                 return Err("endpoint update requires the multi-thread runtime".to_string());
@@ -304,6 +433,7 @@ impl SamplerHandle {
         self.cmd_tx
             .send(SamplerCommand::UpdateEndpoint {
                 update: update.clone(),
+                scope,
                 ack: ack_tx,
             })
             .map_err(|_| "sampler channel closed".to_string())?;
@@ -468,6 +598,7 @@ mod tests {
         let (windows_tx, _) =
             watch::channel((DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS));
         let handle = SamplerHandle {
+            access: None,
             cmd_tx,
             event_tx,
             sink,

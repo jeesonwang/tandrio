@@ -1,3 +1,4 @@
+mod access;
 mod actor;
 mod budget;
 mod client;
@@ -14,6 +15,9 @@ mod stream;
 #[cfg(feature = "test-util")]
 pub mod scripted;
 
+pub use access::{
+    SamplingAccess, SamplingAccessError, SamplingAuthority, SamplingOwner, SamplingPermit,
+};
 pub use budget::{
     estimate_request_token_budget, minimum_output_tokens, resolve_output_budget,
     OutputBudgetShortfall, RequestTokenEstimate,
