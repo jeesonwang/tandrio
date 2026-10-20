@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "nanobuild-acp-helper"
 path = "src/bin/nanobuild-acp-helper.rs"
 
+[[bin]]
+name = "nanobuild-acp-workspace"
+path = "src/bin/nanobuild-acp-workspace.rs"
+
 [dependencies]
 async-trait = { workspace = true }
 base64 = { workspace = true }

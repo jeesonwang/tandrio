@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,10 +9,10 @@ use base64::Engine;
 use rmcp::ServiceExt;
 use serde::{Deserialize, Serialize};
 use tools::{
-    ensure_command_sandbox, job_token, CommandSpec, ExecutionOwner, HeartbeatReport, HelperJobId,
-    PrepareParams, PreparedShellJob, SandboxRequirement, StateWire, HELPER_ROOT_ENV,
-    HELPER_SERVER_NAME, JOB_ARG_PREFIX, LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT,
-    TOOL_PREPARE, TOOL_RELEASE, TOOL_STATE,
+    ensure_command_sandbox, job_token, BackendError, BackendErrorKind, CommandSpec, ExecutionOwner,
+    HeartbeatReport, HelperJobId, PrepareParams, PreparedShellJob, SandboxRequirement, StateWire,
+    HELPER_ROOT_ENV, HELPER_SERVER_NAME, JOB_ARG_PREFIX, LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL,
+    TOOL_OUTPUT, TOOL_PREPARE, TOOL_RELEASE, TOOL_STATE,
 };
 
 #[cfg(unix)]
@@ -84,7 +84,14 @@ async fn serve() -> Result<(), String> {
         .waiting()
         .await
         .map_err(|err| format!("helper connection closed: {err}"))?;
-    app.reap();
+    let cleanup = Arc::clone(&app);
+    let confirmed =
+        tokio::task::spawn_blocking(move || cleanup.reap_until(Duration::from_secs(30)))
+            .await
+            .map_err(|_| "helper cleanup supervisor unavailable".to_string())?;
+    if !confirmed {
+        return Err("helper cleanup unconfirmed".into());
+    }
     Ok(())
 }
 
@@ -97,7 +104,19 @@ struct JobRecord {
     dir: PathBuf,
     /// Process group recorded by the helper at spawn. Never refreshed from the pid file.
     group: Option<i32>,
+    execution: ExecutionState,
+    execution_attempt: Option<String>,
 }
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecutionState {
+    Prepared,
+    Running,
+    Settled,
+}
+
+const MAX_HELPER_JOBS: usize = 16;
 
 #[cfg(unix)]
 struct App {
@@ -105,6 +124,35 @@ struct App {
     lease_id: String,
     jobs: Mutex<HashMap<String, JobRecord>>,
     last_beat: Mutex<Instant>,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+enum HelperFailure {
+    Backend(BackendError),
+    CleanupUnconfirmed,
+}
+#[cfg(unix)]
+impl From<BackendError> for HelperFailure {
+    fn from(error: BackendError) -> Self {
+        Self::Backend(error)
+    }
+}
+
+#[cfg(unix)]
+struct PreparedDir<'a> {
+    app: &'a App,
+    token: Option<String>,
+}
+#[cfg(unix)]
+impl Drop for PreparedDir<'_> {
+    fn drop(&mut self) {
+        if let Some(token) = &self.token {
+            if self.app.cleanup_token(token).is_err() {
+                eprintln!("helper failed preparation cleanup unconfirmed; retaining lease record");
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -146,8 +194,8 @@ impl App {
             std::thread::sleep(Duration::from_millis(200));
             let current = std::os::unix::process::parent_id();
             if current == 1 || current != origin {
-                app.reap();
-                std::process::exit(0);
+                let confirmed = app.reap_until(Duration::from_secs(30));
+                std::process::exit(if confirmed { 0 } else { 1 });
             }
             let stale = app
                 .last_beat
@@ -161,7 +209,16 @@ impl App {
         });
     }
 
-    fn prepare(&self, params: PrepareParams) -> Result<PreparedShellJob, String> {
+    fn prepare(&self, params: PrepareParams) -> Result<PreparedShellJob, BackendError> {
+        self.prepare_with(params, |_| {})
+    }
+
+    // Private fault gate: tests alter a real filesystem boundary, never its result.
+    fn prepare_with(
+        &self,
+        params: PrepareParams,
+        after_manifest: impl FnOnce(&Path),
+    ) -> Result<PreparedShellJob, BackendError> {
         let mut spec = CommandSpec::new(
             params.command.clone(),
             params.cwd.clone(),
@@ -176,11 +233,37 @@ impl App {
         );
         spec.acp_confirmed = params.acp_confirmed;
         spec.client_terminal = params.client_terminal;
-        ensure_command_sandbox(&spec, false).map_err(|err| err.message)?;
+        ensure_command_sandbox(&spec, false)?;
 
-        let token = random_hex(32).map_err(|_| "helper could not prepare a job".to_string())?;
+        let token =
+            random_hex(32).map_err(|_| BackendError::io("helper could not prepare a job"))?;
         let dir = self.root.join("jobs").join(&token);
-        create_dir_0700(&dir).map_err(|_| "helper could not prepare a job".to_string())?;
+        let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
+        if jobs.len() >= MAX_HELPER_JOBS {
+            return Err(BackendError::io("helper job limit reached"));
+        }
+        fs::create_dir(&dir).map_err(|_| BackendError::io("helper could not prepare a job"))?;
+        // Reserve before writing secrets. The RAII guard removes this record only
+        // after actual filesystem cleanup; failures stay owned for lease/EOF retry.
+        jobs.insert(
+            token.clone(),
+            JobRecord {
+                lease_id: self.lease_id.clone(),
+                owner: params.owner.clone(),
+                namespace: params.namespace.clone(),
+                token: token.clone(),
+                dir: dir.clone(),
+                group: None,
+                execution: ExecutionState::Prepared,
+                execution_attempt: None,
+            },
+        );
+        drop(jobs);
+        let mut private_dir = PreparedDir {
+            app: self,
+            token: Some(token.clone()),
+        };
+        set_mode(&dir, 0o700).map_err(|_| BackendError::io("helper could not prepare a job"))?;
         let manifest = Manifest {
             lease_id: self.lease_id.clone(),
             owner: params.owner.clone(),
@@ -192,11 +275,15 @@ impl App {
             env: params.env,
             deadline_ms: params.deadline_ms,
             exports: params.exports.clone(),
+            execution_attempt: String::new(),
         };
         write_json_0600(&dir.join("manifest.json"), &manifest)
-            .map_err(|_| "helper could not prepare a job".to_string())?;
-        write_0600(&dir.join("stdout.log"), b"").map_err(|_| "helper could not prepare a job")?;
-        write_0600(&dir.join("stderr.log"), b"").map_err(|_| "helper could not prepare a job")?;
+            .map_err(|_| BackendError::io("helper could not prepare a job"))?;
+        after_manifest(&dir);
+        write_0600(&dir.join("stdout.log"), b"")
+            .map_err(|_| BackendError::io("helper could not prepare a job"))?;
+        write_0600(&dir.join("stderr.log"), b"")
+            .map_err(|_| BackendError::io("helper could not prepare a job"))?;
         write_json_0600(
             &dir.join("state.json"),
             &StateWire {
@@ -204,25 +291,12 @@ impl App {
                 exports: params.exports,
             },
         )
-        .map_err(|_| "helper could not prepare a job".to_string())?;
-        self.jobs
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .insert(
-                token.clone(),
-                JobRecord {
-                    lease_id: self.lease_id.clone(),
-                    owner: params.owner.clone(),
-                    namespace: params.namespace,
-                    token: token.clone(),
-                    dir,
-                    group: None,
-                },
-            );
+        .map_err(|_| BackendError::io("helper could not prepare a job"))?;
         let program = std::env::current_exe()
-            .map_err(|_| "helper could not prepare a job".to_string())?
+            .map_err(|_| BackendError::io("helper could not prepare a job"))?
             .display()
             .to_string();
+        private_dir.token = None;
         let job = HelperJobId {
             lease_id: self.lease_id.clone(),
             owner: params.owner,
@@ -242,30 +316,39 @@ impl App {
         id: &HelperJobId,
         stdout: u64,
         stderr: u64,
-    ) -> Result<tools::OutputWire, String> {
+    ) -> Result<tools::OutputWire, BackendError> {
         let dir = self.bound_dir(id)?;
-        let (stdout_bytes, stdout_cursor) = slice_log(&dir.join("stdout.log"), stdout)?;
-        let (stderr_bytes, stderr_cursor) = slice_log(&dir.join("stderr.log"), stderr)?;
+        // Observe completion before capturing high-water marks, so a concurrent
+        // final append cannot turn a stale length into a false drained EOF.
+        let completed = dir.join("done").is_file();
+        let snapshot = stdout == 0 && stderr == 0;
+        let out = read_log(&dir.join("stdout.log"), stdout, snapshot)?;
+        let err = read_log(&dir.join("stderr.log"), stderr, snapshot)?;
         Ok(tools::OutputWire {
-            stdout_b64: base64::engine::general_purpose::STANDARD.encode(&stdout_bytes),
-            stderr_b64: base64::engine::general_purpose::STANDARD.encode(&stderr_bytes),
-            stdout_cursor,
-            stderr_cursor,
-            eof: dir.join("done").is_file(),
+            stdout_b64: base64::engine::general_purpose::STANDARD.encode(&out.bytes),
+            stderr_b64: base64::engine::general_purpose::STANDARD.encode(&err.bytes),
+            stdout_cursor: out.next,
+            stderr_cursor: err.next,
+            eof: completed && out.next >= out.length && err.next >= err.length,
+            snapshot_v1: match (out.snapshot, err.snapshot) {
+                (Some(stdout), Some(stderr)) => Some(tools::SnapshotWire { stdout, stderr }),
+                _ => None,
+            },
         })
     }
 
-    fn state(&self, id: &HelperJobId) -> Result<StateWire, String> {
+    fn state(&self, id: &HelperJobId) -> Result<StateWire, BackendError> {
         let dir = self.bound_dir(id)?;
-        read_json(&dir.join("state.json")).ok_or_else(|| "helper state unavailable".into())
+        read_json(&dir.join("state.json"))
+            .ok_or_else(|| BackendError::io("helper state unavailable"))
     }
 
-    fn kill(&self, id: &HelperJobId) -> Result<(), String> {
+    fn kill(&self, id: &HelperJobId) -> Result<(), BackendError> {
         let recorded = {
             let jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
             let job = jobs
                 .get(&id.token)
-                .ok_or_else(|| "helper job not found".to_string())?;
+                .ok_or_else(|| BackendError::not_found("helper job not found"))?;
             binding_ok(job, id, &self.lease_id)?;
             job.group
         };
@@ -273,7 +356,39 @@ impl App {
         Ok(())
     }
 
-    fn record_group(&self, id: &HelperJobId, pid: i32) -> bool {
+    fn begin_exec(&self, id: &HelperJobId, attempt: &str) -> bool {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(job) = jobs.get_mut(&id.token) else {
+            return false;
+        };
+        if attempt.is_empty()
+            || attempt.len() > 64
+            || binding_ok(job, id, &self.lease_id).is_err()
+            || job.execution != ExecutionState::Prepared
+        {
+            return false;
+        }
+        job.execution = ExecutionState::Running;
+        job.execution_attempt = Some(attempt.into());
+        true
+    }
+
+    fn settle_exec(&self, id: &HelperJobId, attempt: &str) -> bool {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(job) = jobs.get_mut(&id.token) else {
+            return false;
+        };
+        if job.execution_attempt.as_deref() != Some(attempt)
+            || binding_ok(job, id, &self.lease_id).is_err()
+            || job.execution == ExecutionState::Prepared
+        {
+            return false;
+        }
+        job.execution = ExecutionState::Settled;
+        true
+    }
+
+    fn record_group(&self, id: &HelperJobId, pid: i32, attempt: &str) -> bool {
         if pid <= 0 {
             return false;
         }
@@ -284,13 +399,21 @@ impl App {
         if binding_ok(job, id, &self.lease_id).is_err() {
             return false;
         }
-        if job.group.is_none() {
-            job.group = Some(pid);
+        if job.execution != ExecutionState::Running
+            || job.execution_attempt.as_deref() != Some(attempt)
+        {
+            return false;
         }
-        true
+        match job.group {
+            None => {
+                job.group = Some(pid);
+                true
+            }
+            Some(known) => known == pid,
+        }
     }
 
-    fn release(&self, id: &HelperJobId) -> Result<(), String> {
+    fn release(&self, id: &HelperJobId) -> Result<(), HelperFailure> {
         let known = self
             .jobs
             .lock()
@@ -299,19 +422,18 @@ impl App {
             .map(|job| binding_ok(job, id, &self.lease_id));
         match known {
             Some(Ok(())) => {}
-            Some(Err(err)) => return Err(err),
+            Some(Err(err)) => return Err(err.into()),
             None => {
                 let Some(dir) = helper_job_dir(&self.root, &id.token) else {
                     return Ok(());
                 };
                 let manifest = dir.join("manifest.json");
                 if manifest.is_file() && !manifest_matches(&manifest, id, &self.lease_id) {
-                    return Err("helper job binding mismatch".into());
+                    return Err(BackendError::denied("helper job binding mismatch").into());
                 }
             }
         }
-        self.cleanup_token(&id.token);
-        Ok(())
+        self.cleanup_token(&id.token)
     }
 
     fn heartbeat(&self) -> HeartbeatReport {
@@ -324,16 +446,34 @@ impl App {
         }
     }
 
-    fn bound_dir(&self, id: &HelperJobId) -> Result<PathBuf, String> {
+    fn bound_dir(&self, id: &HelperJobId) -> Result<PathBuf, BackendError> {
         let jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
         let job = jobs
             .get(&id.token)
-            .ok_or_else(|| "helper job not found".to_string())?;
+            .ok_or_else(|| BackendError::not_found("helper job not found"))?;
         binding_ok(job, id, &self.lease_id)?;
         Ok(job.dir.clone())
     }
 
-    fn reap(&self) {
+    fn reap_until(&self, hard: Duration) -> bool {
+        let began = Instant::now();
+        let mut diagnosed = false;
+        loop {
+            if self.reap() {
+                return true;
+            }
+            if began.elapsed() >= hard {
+                return false;
+            }
+            if !diagnosed && began.elapsed() >= Duration::from_secs(5) {
+                eprintln!("helper cleanup unconfirmed; retaining execution owners");
+                diagnosed = true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn reap(&self) -> bool {
         let tokens: Vec<String> = self
             .jobs
             .lock()
@@ -341,33 +481,54 @@ impl App {
             .keys()
             .cloned()
             .collect();
+        let mut confirmed = true;
         for token in tokens {
-            self.cleanup_token(&token);
-        }
-    }
-
-    fn cleanup_token(&self, token: &str) {
-        let job = self
-            .jobs
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .remove(token);
-        if let Some(job) = job {
-            signal_recorded(job.group);
-            let _ = fs::remove_dir_all(&job.dir);
-            return;
-        }
-        // Unknown token: no recorded group, and only a direct 64-hex child of jobs/.
-        if let Some(dir) = helper_job_dir(&self.root, token) {
-            if dir.is_dir() {
-                let _ = fs::remove_dir_all(&dir);
+            if self.cleanup_token(&token).is_err() {
+                confirmed = false;
             }
         }
+        confirmed
+    }
+
+    fn cleanup_token(&self, token: &str) -> Result<(), HelperFailure> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(job) = jobs.get(token) {
+            if job.execution == ExecutionState::Running {
+                signal_recorded(job.group);
+                return Err(HelperFailure::CleanupUnconfirmed);
+            }
+        }
+        if let Some(job) = jobs.remove(token) {
+            signal_recorded(job.group);
+            // Keep the record if private cleanup cannot actually be confirmed.
+            if remove_job_dir_confirmed(&job.dir).is_err() {
+                jobs.insert(token.into(), job);
+                return Err(HelperFailure::CleanupUnconfirmed);
+            }
+            return Ok(());
+        }
+        if let Some(dir) = helper_job_dir(&self.root, token) {
+            remove_job_dir_confirmed(&dir)?;
+        }
+        Ok(())
     }
 }
 
 #[cfg(unix)]
-fn binding_ok(job: &JobRecord, id: &HelperJobId, lease_id: &str) -> Result<(), String> {
+fn remove_job_dir_confirmed(path: &Path) -> Result<(), HelperFailure> {
+    if fs::remove_dir_all(path).is_ok() {
+        return Ok(());
+    }
+    // NotFound from remove_dir_all may describe a raced child, not this root.
+    // A failed lookup (especially PermissionDenied) cannot prove cleanup.
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(HelperFailure::CleanupUnconfirmed),
+    }
+}
+
+#[cfg(unix)]
+fn binding_ok(job: &JobRecord, id: &HelperJobId, lease_id: &str) -> Result<(), BackendError> {
     if job.lease_id == id.lease_id
         && job.lease_id == lease_id
         && job.namespace == id.namespace
@@ -376,7 +537,7 @@ fn binding_ok(job: &JobRecord, id: &HelperJobId, lease_id: &str) -> Result<(), S
     {
         Ok(())
     } else {
-        Err("helper job binding mismatch".into())
+        Err(BackendError::denied("helper job binding mismatch"))
     }
 }
 
@@ -405,6 +566,8 @@ struct Manifest {
     env: std::collections::BTreeMap<String, String>,
     deadline_ms: u64,
     exports: String,
+    #[serde(skip)]
+    execution_attempt: String,
 }
 
 #[cfg(unix)]
@@ -419,6 +582,8 @@ struct SocketClaim {
     turn_id: Option<String>,
     #[serde(default)]
     pid: Option<i32>,
+    #[serde(default)]
+    attempt: String,
 }
 
 #[cfg(unix)]
@@ -501,51 +666,87 @@ impl rmcp::handler::server::ServerHandler for HelperServer {
                 )])
                 .into()
             }
-            Err(err) => {
-                rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(err)])
-                    .into()
-            }
+            Err(err) => rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+                helper_error_wire(&err).to_string(),
+            )])
+            .into(),
         }))
     }
 }
 
 #[cfg(unix)]
-fn dispatch(app: &App, name: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+fn dispatch(
+    app: &App,
+    name: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, HelperFailure> {
+    if name == TOOL_RELEASE {
+        let params: tools::JobParams = serde_json::from_value(args)
+            .map_err(|_| BackendError::denied("invalid helper arguments"))?;
+        app.release(&params.job)?;
+        return Ok(serde_json::json!({"ok":true}));
+    }
+    dispatch_backend(app, name, args).map_err(HelperFailure::Backend)
+}
+
+#[cfg(unix)]
+fn dispatch_backend(
+    app: &App,
+    name: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, BackendError> {
     match name {
         TOOL_PREPARE => {
-            let params: PrepareParams =
-                serde_json::from_value(args).map_err(|_| "invalid helper arguments".to_string())?;
+            let params: PrepareParams = serde_json::from_value(args)
+                .map_err(|_| BackendError::denied("invalid helper arguments"))?;
             let prepared = app.prepare(params)?;
-            serde_json::to_value(prepared).map_err(|_| "helper could not prepare a job".into())
+            serde_json::to_value(prepared)
+                .map_err(|_| BackendError::io("helper could not prepare a job"))
         }
         TOOL_OUTPUT => {
-            let params: tools::OutputParams =
-                serde_json::from_value(args).map_err(|_| "invalid helper arguments".to_string())?;
+            let params: tools::OutputParams = serde_json::from_value(args)
+                .map_err(|_| BackendError::denied("invalid helper arguments"))?;
             let wire = app.output(&params.job, params.stdout, params.stderr)?;
-            serde_json::to_value(wire).map_err(|_| "helper output unavailable".into())
+            serde_json::to_value(wire).map_err(|_| BackendError::io("helper output unavailable"))
         }
         TOOL_STATE => {
-            let params: tools::JobParams =
-                serde_json::from_value(args).map_err(|_| "invalid helper arguments".to_string())?;
+            let params: tools::JobParams = serde_json::from_value(args)
+                .map_err(|_| BackendError::denied("invalid helper arguments"))?;
             let state = app.state(&params.job)?;
-            serde_json::to_value(state).map_err(|_| "helper state unavailable".into())
+            serde_json::to_value(state).map_err(|_| BackendError::io("helper state unavailable"))
         }
         TOOL_KILL => {
-            let params: tools::JobParams =
-                serde_json::from_value(args).map_err(|_| "invalid helper arguments".to_string())?;
+            let params: tools::JobParams = serde_json::from_value(args)
+                .map_err(|_| BackendError::denied("invalid helper arguments"))?;
             app.kill(&params.job)?;
             Ok(serde_json::json!({"ok": true}))
         }
-        TOOL_RELEASE => {
-            let params: tools::JobParams =
-                serde_json::from_value(args).map_err(|_| "invalid helper arguments".to_string())?;
-            app.release(&params.job)?;
-            Ok(serde_json::json!({"ok": true}))
-        }
         TOOL_HEARTBEAT => Ok(serde_json::to_value(app.heartbeat())
-            .map_err(|_| "helper heartbeat failed".to_string())?),
-        _ => Err("unknown helper tool".into()),
+            .map_err(|_| BackendError::io("helper heartbeat failed"))?),
+        _ => Err(BackendError::unsupported("unknown helper tool")),
     }
+}
+
+// Versioned private tool result only; fixed categories never echo input or OS errors.
+#[cfg(unix)]
+fn helper_error_wire(failure: &HelperFailure) -> serde_json::Value {
+    let err = match failure {
+        HelperFailure::CleanupUnconfirmed => {
+            return serde_json::json!({"helper_error_v1":{"kind":"cleanup_unconfirmed"}})
+        }
+        HelperFailure::Backend(err) => err,
+    };
+    let kind = match err.kind() {
+        BackendErrorKind::NotFound => "not_found",
+        BackendErrorKind::Denied => "denied",
+        BackendErrorKind::Unsupported => "unsupported",
+        BackendErrorKind::Conflict => "conflict",
+        BackendErrorKind::CommitUnknown => "commit_unknown",
+        BackendErrorKind::Cancelled => "cancelled",
+        BackendErrorKind::Io => "io",
+    };
+    serde_json::json!({"helper_error_v1": {"kind":kind,
+        "operation_id":err.operation_id,"owner":err.owner}})
 }
 
 #[cfg(unix)]
@@ -587,15 +788,32 @@ async fn exec_job(arg: &str) -> i32 {
     };
     let root = helper_root();
     let dir = root.join("jobs").join(token);
-    let Some(manifest) = read_json::<Manifest>(&dir.join("manifest.json")) else {
+    let Some(mut manifest) = read_json::<Manifest>(&dir.join("manifest.json")) else {
         eprintln!("helper exec rejected");
         return 1;
     };
-    if manifest.token != token || !confirm_binding(&root, &manifest) {
+    if manifest.token != token {
         eprintln!("helper exec rejected");
         return 1;
     }
-    match run_manifest(&root, &dir, &manifest).await {
+    let Ok(attempt) = random_hex(16) else {
+        eprintln!("helper exec rejected");
+        return 1;
+    };
+    manifest.execution_attempt = attempt;
+    if !confirm_binding(&root, &manifest).await {
+        // A lost exec ack can leave this exact attempt admitted, but no child was
+        // spawned here. A different invocation's nonce cannot settle that owner.
+        let _ = socket_ok(&root, &claim_body(&manifest, "settled", None)).await;
+        eprintln!("helper exec rejected");
+        return 1;
+    }
+    let outcome = run_manifest(&root, &dir, &manifest).await;
+    if !settle_binding(&root, &manifest).await {
+        eprintln!("helper cleanup ownership unconfirmed");
+        return 1;
+    }
+    match outcome {
         Ok(code) => code,
         Err(_) => {
             eprintln!("helper exec rejected");
@@ -605,16 +823,40 @@ async fn exec_job(arg: &str) -> i32 {
 }
 
 #[cfg(unix)]
-fn confirm_binding(root: &Path, manifest: &Manifest) -> bool {
-    socket_ok(root, &claim_body(manifest, "exec", None))
+async fn settle_binding(root: &Path, manifest: &Manifest) -> bool {
+    let until = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match tokio::time::timeout_at(
+            until,
+            socket_ok(root, &claim_body(manifest, "settled", None)),
+        )
+        .await
+        {
+            Ok(true) => return true,
+            Err(_) => return false,
+            Ok(false) => {}
+        }
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep_until(
+            until.min(tokio::time::Instant::now() + Duration::from_millis(200)),
+        )
+        .await;
+    }
 }
 
 #[cfg(unix)]
-fn register_group(root: &Path, manifest: &Manifest, pid: i32) -> bool {
+async fn confirm_binding(root: &Path, manifest: &Manifest) -> bool {
+    socket_ok(root, &claim_body(manifest, "exec", None)).await
+}
+
+#[cfg(unix)]
+async fn register_group(root: &Path, manifest: &Manifest, pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
-    socket_ok(root, &claim_body(manifest, "group", Some(pid)))
+    socket_ok(root, &claim_body(manifest, "group", Some(pid))).await
 }
 
 #[cfg(unix)]
@@ -628,40 +870,50 @@ fn claim_body(manifest: &Manifest, op: &str, pid: Option<i32>) -> serde_json::Va
         "executor_id": manifest.owner.executor_id,
         "turn_id": manifest.owner.turn_id,
         "pid": pid,
+        "attempt": manifest.execution_attempt,
     })
 }
 
 #[cfg(unix)]
-fn socket_ok(root: &Path, body: &serde_json::Value) -> bool {
-    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(root.join("s")) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    if write!(stream, "{body}\n").is_err() {
-        return false;
-    }
-    let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        match stream.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
+async fn socket_ok(root: &Path, body: &serde_json::Value) -> bool {
+    socket_ok_with_timeout(root, body, Duration::from_secs(5)).await
+}
+
+#[cfg(unix)]
+async fn socket_ok_with_timeout(root: &Path, body: &serde_json::Value, deadline: Duration) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(deadline, async {
+        let mut stream = tokio::net::UnixStream::connect(root.join("s")).await.ok()?;
+        stream
+            .write_all(format!("{body}\n").as_bytes())
+            .await
+            .ok()?;
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    line.push(byte[0]);
+                    if line.len() > 1024 {
+                        return None;
+                    }
                 }
-                line.push(byte[0]);
-                if line.len() > 1024 {
-                    return false;
-                }
+                Err(_) => return None,
             }
-            Err(_) => return false,
         }
-    }
-    serde_json::from_slice::<serde_json::Value>(&line)
-        .ok()
-        .and_then(|value| value.get("ok")?.as_bool())
-        .unwrap_or(false)
+        serde_json::from_slice::<serde_json::Value>(&line)
+            .ok()?
+            .get("ok")?
+            .as_bool()
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
 }
 
 #[cfg(unix)]
@@ -704,12 +956,31 @@ async fn run_manifest(root: &Path, dir: &Path, manifest: &Manifest) -> Result<i3
         .id()
         .and_then(|pid| i32::try_from(pid).ok())
         .filter(|pid| *pid > 0);
-    if let Some(pid) = recorded {
-        let _ = write_0600(&dir.join("pid"), pid.to_string().as_bytes());
-        let _ = register_group(root, manifest, pid);
-    }
-    if write_0600(&ready, b"1").is_err() {
-        let _ = fs::write(&ready, b"1");
+    let registered = if let Some(pid) = recorded {
+        write_0600(&dir.join("pid"), pid.to_string().as_bytes()).is_ok()
+            && register_group(root, manifest, pid).await
+    } else {
+        false
+    };
+    if !registered || write_0600(&ready, b"1").is_err() {
+        // The command remains behind the ready barrier. Keep the job/lease and private
+        // files available for a later release; sending a signal is not cleanup proof.
+        signal_recorded(recorded);
+        let _ = child.start_kill();
+        confirm_child_exit(
+            &mut child,
+            recorded,
+            Duration::from_secs(30),
+            std::future::ready(()),
+            || {
+                eprintln!("helper startup cleanup unconfirmed; supervisor retains child");
+            },
+        )
+        .await;
+        let _ = fs::remove_file(&script_path);
+        let _ = fs::remove_file(&dump);
+        let _ = fs::remove_file(dir.join("pid"));
+        return Err("helper group registration failed before command start".into());
     }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -719,12 +990,20 @@ async fn run_manifest(root: &Path, dir: &Path, manifest: &Manifest) -> Result<i3
     let stderr_task = tokio::spawn(async move { drain(stderr, stderr_log, true).await });
     let deadline = Duration::from_millis(manifest.deadline_ms);
     let status = match tokio::time::timeout(deadline, child.wait()).await {
-        Ok(result) => result.ok(),
-        Err(_) => {
-            if let Some(pid) = spawn_group(recorded) {
-                signal_group(pid, libc::SIGKILL);
-            }
-            child.wait().await.ok()
+        Ok(Ok(status)) => status,
+        _ => {
+            signal_recorded(recorded);
+            let _ = child.start_kill();
+            confirm_child_exit(
+                &mut child,
+                recorded,
+                Duration::from_secs(30),
+                std::future::ready(()),
+                || {
+                    eprintln!("helper cleanup unconfirmed; supervisor retains child");
+                },
+            )
+            .await
         }
     };
     let _ = stdout_task.await;
@@ -745,12 +1024,44 @@ async fn run_manifest(root: &Path, dir: &Path, manifest: &Manifest) -> Result<i3
     let _ = fs::remove_file(&script_path);
     let _ = fs::remove_file(&dump);
     let _ = write_0600(&dir.join("done"), b"1");
-    let code = status.and_then(|status| status.code()).unwrap_or(1);
+    let code = status.code().unwrap_or(1);
     if recorded.is_some() {
         let _ = fs::remove_file(dir.join("pid"));
     }
     let _ = fs::remove_file(&ready);
     Ok(code)
+}
+
+// This future is owned by the exec process that owns Child. Timeout reports an
+// unconfirmed state but never drops the actual process owner. At most 16 jobs
+// can own supervisors in one helper lease. No RPC waits on this loop.
+#[cfg(unix)]
+async fn confirm_child_exit(
+    child: &mut tokio::process::Child,
+    recorded: Option<i32>,
+    interval: Duration,
+    before_wait: impl std::future::Future<Output = ()>,
+    mut unconfirmed: impl FnMut(),
+) -> std::process::ExitStatus {
+    let confirmation = async {
+        before_wait.await;
+        loop {
+            match child.wait().await {
+                Ok(status) => return status,
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    };
+    tokio::pin!(confirmation);
+    loop {
+        match tokio::time::timeout(interval, &mut confirmation).await {
+            Ok(status) => return status,
+            Err(_) => {
+                unconfirmed();
+                signal_recorded(recorded);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -858,8 +1169,9 @@ fn dispatch_claim(app: &App, claim: &SocketClaim) -> bool {
         return false;
     }
     match claim.op.as_str() {
-        "exec" => true,
-        "group" => app.record_group(&id, claim.pid.unwrap_or(0)),
+        "exec" => app.begin_exec(&id, &claim.attempt),
+        "group" => app.record_group(&id, claim.pid.unwrap_or(0), &claim.attempt),
+        "settled" => app.settle_exec(&id, &claim.attempt),
         _ => false,
     }
 }
@@ -887,6 +1199,8 @@ pub fn helper_reap_recorded_job(root: &Path, token: &str, pid: i32) {
             token: token.to_string(),
             dir,
             group: Some(pid),
+            execution: ExecutionState::Settled,
+            execution_attempt: None,
         },
     );
     let app = App {
@@ -895,7 +1209,7 @@ pub fn helper_reap_recorded_job(root: &Path, token: &str, pid: i32) {
         jobs: Mutex::new(jobs),
         last_beat: Mutex::new(Instant::now()),
     };
-    app.cleanup_token(token);
+    let _ = app.cleanup_token(token);
 }
 
 #[cfg(unix)]
@@ -915,6 +1229,10 @@ pub fn helper_release_token(root: &Path, token: &str) -> Result<(), String> {
         },
         namespace: "ns".into(),
         token: token.to_string(),
+    })
+    .map_err(|err| match err {
+        HelperFailure::Backend(err) => err.message,
+        HelperFailure::CleanupUnconfirmed => "helper cleanup unconfirmed".into(),
     })
 }
 
@@ -958,15 +1276,79 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_slice(&bytes).ok()
 }
 
+#[cfg(all(test, unix))]
+fn slice_log(path: &Path, cursor: u64) -> Result<(Vec<u8>, u64), BackendError> {
+    let log = read_log(path, cursor, false)?;
+    Ok((log.bytes, log.next))
+}
+
 #[cfg(unix)]
-fn slice_log(path: &Path, cursor: u64) -> Result<(Vec<u8>, u64), String> {
-    let bytes = fs::read(path).unwrap_or_default();
-    let start = usize::try_from(cursor)
-        .unwrap_or(usize::MAX)
-        .min(bytes.len());
-    let slice = bytes[start..].to_vec();
-    let next = u64::try_from(start + slice.len()).unwrap_or(u64::MAX);
-    Ok((slice, next))
+struct LogRead {
+    bytes: Vec<u8>,
+    next: u64,
+    length: u64,
+    snapshot: Option<tools::StreamSnapshotWire>,
+}
+
+#[cfg(unix)]
+fn read_log(path: &Path, cursor: u64, snapshot: bool) -> Result<LogRead, BackendError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| BackendError::io("helper log unavailable"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| BackendError::io("helper log unavailable"))?;
+    if !metadata.is_file() {
+        return Err(BackendError::io("helper log is not a regular file"));
+    }
+    let length = metadata.len();
+    read_log_at(&mut file, length, cursor, snapshot)
+}
+
+#[cfg(unix)]
+fn read_log_at(
+    file: &mut File,
+    length: u64,
+    cursor: u64,
+    snapshot: bool,
+) -> Result<LogRead, BackendError> {
+    const CHUNK: u64 = 64 * 1024;
+    let io = |_| BackendError::io("helper log unavailable");
+    let start = cursor.min(length);
+    let count = (length - start).min(CHUNK) as usize;
+    file.seek(SeekFrom::Start(start)).map_err(io)?;
+    let mut bytes = vec![0; count];
+    file.read_exact(&mut bytes).map_err(io)?;
+    let next = start
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| BackendError::io("helper log cursor overflow"))?;
+    let snapshot = if snapshot {
+        let budget = tools::HELPER_SNAPSHOT_BUDGET as u64;
+        let head_len = if length <= budget { length } else { budget / 2 };
+        let tail_len = if length <= budget { 0 } else { budget / 2 };
+        file.seek(SeekFrom::Start(0)).map_err(io)?;
+        let mut head = vec![0; head_len as usize];
+        file.read_exact(&mut head).map_err(io)?;
+        file.seek(SeekFrom::Start(length - tail_len)).map_err(io)?;
+        let mut tail = vec![0; tail_len as usize];
+        file.read_exact(&mut tail).map_err(io)?;
+        Some(tools::StreamSnapshotWire {
+            head_b64: base64::engine::general_purpose::STANDARD.encode(head),
+            tail_b64: base64::engine::general_purpose::STANDARD.encode(tail),
+            total: length,
+        })
+    } else {
+        None
+    };
+    Ok(LogRead {
+        bytes,
+        next,
+        length,
+        snapshot,
+    })
 }
 
 #[cfg(unix)]
@@ -980,4 +1362,622 @@ fn random_hex(bytes: usize) -> std::io::Result<String> {
     let mut buf = vec![0u8; bytes];
     File::open("/dev/urandom")?.read_exact(&mut buf)?;
     Ok(buf.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(all(test, unix))]
+mod helper_fix_tests {
+    use super::*;
+
+    fn params(root: &Path) -> PrepareParams {
+        PrepareParams {
+            command: "true".into(),
+            cwd: root.into(),
+            shell_cwd: root.into(),
+            env: Default::default(),
+            deadline_ms: 2000,
+            owner: ExecutionOwner {
+                session_id: "s".into(),
+                executor_id: None,
+                turn_id: None,
+            },
+            sandbox: tools::SandboxWire::NotRequired,
+            acp_confirmed: true,
+            client_terminal: false,
+            namespace: "ns".into(),
+            exports: "SECRET_CANARY=value".into(),
+        }
+    }
+    fn app(root: &Path) -> App {
+        fs::create_dir(root.join("jobs")).unwrap();
+        App {
+            root: root.into(),
+            lease_id: "lease".into(),
+            jobs: Mutex::new(HashMap::new()),
+            last_beat: Mutex::new(Instant::now()),
+        }
+    }
+    #[test]
+    fn prepare_write_failure_removes_private_manifest() {
+        for name in ["stdout.log", "stderr.log", "state.json"] {
+            let root = tempfile::tempdir().unwrap();
+            let app = app(root.path());
+            let result = app.prepare_with(params(root.path()), |dir| {
+                assert!(dir.join("manifest.json").is_file());
+                fs::create_dir(dir.join(name)).unwrap();
+            });
+            assert_eq!(result.unwrap_err().kind(), BackendErrorKind::Io);
+            assert_eq!(
+                fs::read_dir(root.path().join("jobs")).unwrap().count(),
+                0,
+                "failed prepare left secret directory"
+            );
+            assert!(app.jobs.lock().unwrap().is_empty());
+        }
+    }
+    #[test]
+    fn fixed_fd_snapshot_does_not_chase_growth_and_rejects_truncate() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("log");
+        fs::write(&path, vec![b'a'; 200_001]).unwrap();
+        let mut fd = File::open(&path).unwrap();
+        let high = fd.metadata().unwrap().len();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&vec![b'b'; 170_000])
+            .unwrap();
+        let got = read_log_at(&mut fd, high, 0, true).unwrap();
+        assert_eq!(got.bytes.len(), 65536);
+        assert_eq!(got.next, 65536);
+        let snapshot = got.snapshot.unwrap();
+        assert_eq!(snapshot.total, high);
+        let tail = base64::engine::general_purpose::STANDARD
+            .decode(snapshot.tail_b64)
+            .unwrap();
+        assert_eq!(tail, vec![b'a'; 8192]);
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(7)
+            .unwrap();
+        assert_eq!(
+            read_log_at(&mut fd, high, 0, true).err().unwrap().kind(),
+            BackendErrorKind::Io
+        );
+    }
+
+    #[test]
+    fn snapshot_has_fixed_total_and_bounded_head_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let job = app.prepare(params(root.path())).unwrap().job;
+        let dir = app.bound_dir(&job).unwrap();
+        fs::write(dir.join("stdout.log"), vec![b'a'; 200_001]).unwrap();
+        let wire = serde_json::to_value(app.output(&job, 0, 0).unwrap()).unwrap();
+        assert_eq!(wire["snapshot_v1"]["stdout"]["total"], 200_001);
+        assert_eq!(
+            wire["snapshot_v1"]["stdout"]["head_b64"]
+                .as_str()
+                .unwrap()
+                .len(),
+            10924
+        );
+        assert_eq!(
+            wire["snapshot_v1"]["stdout"]["tail_b64"]
+                .as_str()
+                .unwrap()
+                .len(),
+            10924
+        );
+    }
+
+    #[test]
+    fn output_chunks_both_streams_until_drained() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let job = app.prepare(params(root.path())).unwrap().job;
+        let dir = app.bound_dir(&job).unwrap();
+        let stdout = (0..170_123).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let stderr = (0..210_321).map(|i| (i % 239) as u8).collect::<Vec<_>>();
+        fs::write(dir.join("stdout.log"), &stdout).unwrap();
+        fs::write(dir.join("stderr.log"), &stderr).unwrap();
+        fs::write(dir.join("done"), b"1").unwrap();
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let (mut x, mut y) = (0, 0);
+        loop {
+            let out = app.output(&job, x, y).unwrap();
+            if x == 0 && y == 0 {
+                let snap = out.snapshot_v1.as_ref().unwrap();
+                let base64 = base64::engine::general_purpose::STANDARD;
+                assert_eq!(
+                    base64.decode(&snap.stdout.head_b64).unwrap(),
+                    stdout[..8192]
+                );
+                assert_eq!(
+                    base64.decode(&snap.stdout.tail_b64).unwrap(),
+                    stdout[stdout.len() - 8192..]
+                );
+                assert_eq!(
+                    base64.decode(&snap.stderr.head_b64).unwrap(),
+                    stderr[..8192]
+                );
+                assert_eq!(
+                    base64.decode(&snap.stderr.tail_b64).unwrap(),
+                    stderr[stderr.len() - 8192..]
+                );
+            }
+            let aa = base64::engine::general_purpose::STANDARD
+                .decode(out.stdout_b64)
+                .unwrap();
+            let bb = base64::engine::general_purpose::STANDARD
+                .decode(out.stderr_b64)
+                .unwrap();
+            assert!(
+                aa.len() <= 65536 && bb.len() <= 65536,
+                "unbounded log snapshot"
+            );
+            assert_eq!(out.stdout_cursor, x + aa.len() as u64);
+            assert_eq!(out.stderr_cursor, y + bb.len() as u64);
+            a.extend(aa);
+            b.extend(bb);
+            x = out.stdout_cursor;
+            y = out.stderr_cursor;
+            if out.eof {
+                break;
+            }
+        }
+        assert_eq!(a, stdout);
+        assert_eq!(b, stderr);
+        fs::write(dir.join("stdout.log"), b"short").unwrap();
+        let (bytes, next) = slice_log(&dir.join("stdout.log"), u64::MAX).unwrap();
+        assert!(bytes.is_empty());
+        assert_eq!(next, 5);
+    }
+    #[tokio::test]
+    async fn rejected_group_never_starts_command() {
+        let root = tempfile::Builder::new()
+            .prefix("hg")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let dir = root.path().join("job");
+        fs::create_dir(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(root.path().join("s")).unwrap();
+        let gate = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(stream.try_clone().unwrap()),
+                &mut line,
+            )
+            .unwrap();
+            let claim: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(claim["op"], "group");
+            stream.write_all(b"{\"ok\":false}\n").unwrap();
+            claim["pid"].as_i64().unwrap() as i32
+        });
+        let marker = root.path().join("executed");
+        let manifest = Manifest {
+            lease_id: "lease".into(),
+            owner: params(root.path()).owner,
+            namespace: "ns".into(),
+            token: "a".repeat(64),
+            command: format!("touch {}", sh_quote(&marker)),
+            cwd: root.path().into(),
+            shell_cwd: root.path().into(),
+            env: Default::default(),
+            deadline_ms: 2000,
+            exports: String::new(),
+            execution_attempt: "test".into(),
+        };
+        let result = run_manifest(root.path(), &dir, &manifest).await;
+        let pid = gate.join().unwrap();
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "spawned child not reaped"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert!(result.is_err(), "rejected group reported success");
+        assert!(!marker.exists(), "user command ran before registration");
+        assert!(!dir.join("ready").exists());
+    }
+    #[test]
+    fn exec_claim_retains_job_until_actual_settlement() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let job = app.prepare(params(root.path())).unwrap().job;
+        let dir = app.bound_dir(&job).unwrap();
+        let mut manifest: Manifest = read_json(&dir.join("manifest.json")).unwrap();
+        manifest.execution_attempt = "test".into();
+        let claim: SocketClaim =
+            serde_json::from_value(claim_body(&manifest, "exec", None)).unwrap();
+        assert!(dispatch_claim(&app, &claim));
+        assert!(
+            app.release(&job).is_err(),
+            "in-flight unregistered owner was retired"
+        );
+        assert!(dir.exists());
+        let failure = dispatch(&app, TOOL_RELEASE, serde_json::json!({"job":job})).unwrap_err();
+        assert_eq!(
+            helper_error_wire(&failure)["helper_error_v1"]["kind"],
+            "cleanup_unconfirmed"
+        );
+        assert_eq!(app.jobs.lock().unwrap().len(), 1);
+        app.reap();
+        assert!(
+            dir.exists(),
+            "reap falsely confirmed unregistered child cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_retains_real_child_owner_and_later_confirms() {
+        let root = tempfile::tempdir().unwrap();
+        let app = Arc::new(app(root.path()));
+        let job = app.prepare(params(root.path())).unwrap().job;
+        let dir = app.bound_dir(&job).unwrap();
+        assert!(app.begin_exec(&job, "test"));
+        let mut child = tokio::process::Command::new("/bin/sleep")
+            .arg("60")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap() as i32;
+        assert!(app.record_group(&job, pid, "test"));
+        signal_recorded(Some(pid));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let observed = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::clone(&release);
+        let notice = Arc::clone(&observed);
+        let owner = tokio::spawn(async move {
+            confirm_child_exit(
+                &mut child,
+                Some(pid),
+                Duration::from_millis(20),
+                async move {
+                    gate.notified().await;
+                },
+                move || {
+                    notice.notify_one();
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), observed.notified())
+            .await
+            .unwrap();
+        assert!(!owner.is_finished());
+        assert!(app.release(&job).is_err());
+        assert!(!app.reap());
+        assert!(dir.exists());
+        assert_eq!(app.jobs.lock().unwrap().len(), 1);
+        release.notify_one();
+        let status = owner.await.unwrap();
+        assert!(!status.success());
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert!(app.settle_exec(&job, "test"));
+        app.release(&job).unwrap();
+        assert!(!dir.exists());
+        app.release(&job).unwrap();
+        assert!(app.jobs.lock().unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn lost_group_and_settled_acks_keep_owner_and_retry_without_execution() {
+        let root = tempfile::Builder::new()
+            .prefix("hack")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let app = Arc::new(app(root.path()));
+        let job = app.prepare(params(root.path())).unwrap().job;
+        let dir = app.bound_dir(&job).unwrap();
+        let mut manifest: Manifest = read_json(&dir.join("manifest.json")).unwrap();
+        manifest.execution_attempt = "test".into();
+        let marker = root.path().join("must-not-run");
+        manifest.command = format!("touch {}", sh_quote(&marker));
+        let listener = std::os::unix::net::UnixListener::bind(root.path().join("s")).unwrap();
+        let server = Arc::clone(&app);
+        let gate = std::thread::spawn(move || {
+            let mut group_pid = 0;
+            for expected in ["exec", "group", "settled"] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufRead::read_line(
+                    &mut std::io::BufReader::new(conn.try_clone().unwrap()),
+                    &mut line,
+                )
+                .unwrap();
+                let claim: SocketClaim = serde_json::from_str(&line).unwrap();
+                assert_eq!(claim.op, expected);
+                assert!(dispatch_claim(&server, &claim));
+                if expected == "group" {
+                    group_pid = claim.pid.unwrap();
+                }
+                if expected == "exec" {
+                    conn.write_all(b"{\"ok\":true}\n").unwrap();
+                }
+            }
+            group_pid
+        });
+        assert!(confirm_binding(root.path(), &manifest).await);
+        assert!(run_manifest(root.path(), &dir, &manifest).await.is_err());
+        assert!(!marker.exists());
+        assert!(app.release(&job).is_err());
+        assert!(dir.exists());
+        // First settlement reaches the server but its acknowledgement is lost.
+        assert!(!socket_ok(root.path(), &claim_body(&manifest, "settled", None)).await);
+        let pid = gate.join().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        // A fresh authenticated listener accepts the retry; no pid file is consulted.
+        let _ = fs::remove_file(root.path().join("s"));
+        let listener = std::os::unix::net::UnixListener::bind(root.path().join("s")).unwrap();
+        let server = Arc::clone(&app);
+        let retry = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            handle_socket(&server, &mut stream);
+        });
+        assert!(settle_binding(root.path(), &manifest).await);
+        retry.join().unwrap();
+        app.release(&job).unwrap();
+        assert!(!dir.exists());
+        assert!(app.jobs.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn admission_is_bounded_and_settled_claim_is_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let mut jobs = Vec::new();
+        for _ in 0..MAX_HELPER_JOBS {
+            jobs.push(app.prepare(params(root.path())).unwrap().job);
+        }
+        assert!(app.prepare(params(root.path())).is_err());
+        assert_eq!(
+            fs::read_dir(root.path().join("jobs")).unwrap().count(),
+            MAX_HELPER_JOBS
+        );
+        let job = &jobs[0];
+        assert!(app.begin_exec(job, "test"));
+        assert!(!app.begin_exec(job, "test"));
+        assert!(!app.settle_exec(job, "different-attempt"));
+        assert!(!app.record_group(job, 42, "different-attempt"));
+        assert!(app.settle_exec(job, "test"));
+        assert!(app.settle_exec(job, "test"));
+        assert!(!app.begin_exec(job, "test"));
+        assert!(app.reap());
+    }
+
+    #[test]
+    fn eof_hard_boundary_retains_unconfirmed_record_and_private_data() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let job = app.prepare(params(root.path())).unwrap().job;
+        assert!(app.begin_exec(&job, "attempt"));
+        assert!(!app.reap_until(Duration::ZERO));
+        assert!(app.bound_dir(&job).unwrap().join("manifest.json").exists());
+        assert!(!app.settle_exec(&job, "other-attempt"));
+        assert!(app.settle_exec(&job, "attempt"));
+        assert!(app.reap_until(Duration::ZERO));
+    }
+
+    #[test]
+    fn bounded_log_rejects_fifo_and_symlink_without_opening_payload() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("log");
+        let raw = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+        assert!(read_log(&path, 0, true).is_err());
+        fs::remove_file(&path).unwrap();
+        let decoy = root.path().join("decoy");
+        fs::write(&decoy, b"PRIVATE_CANARY").unwrap();
+        std::os::unix::fs::symlink(&decoy, &path).unwrap();
+        assert!(read_log(&path, 0, true).is_err());
+        assert_eq!(fs::read(decoy).unwrap(), b"PRIVATE_CANARY");
+    }
+
+    #[test]
+    fn failed_prepare_cleanup_remains_owned_until_real_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let result = app.prepare_with(params(root.path()), |dir| {
+            fs::create_dir(dir.join("stdout.log")).unwrap();
+            set_mode(dir, 0o500).unwrap();
+        });
+        assert!(result.is_err());
+        let retained = app
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .map(|j| j.dir.clone())
+            .collect::<Vec<_>>();
+        // Root may remove read-only content; when deletion actually fails, the
+        // live lease must retain its authority and retry after permissions recover.
+        if retained.is_empty() {
+            assert_eq!(fs::read_dir(root.path().join("jobs")).unwrap().count(), 0);
+        } else {
+            assert_eq!(retained.len(), 1);
+            set_mode(&retained[0], 0o700).unwrap();
+            assert!(app.reap());
+        }
+        assert!(app.jobs.lock().unwrap().is_empty());
+        assert_eq!(fs::read_dir(root.path().join("jobs")).unwrap().count(), 0);
+        eprintln!(
+            "HELPER_FIX_EVIDENCE preparation_cleanup_retained={}",
+            !retained.is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn private_socket_deadline_drops_partial_response_without_losing_owner() {
+        let root = tempfile::Builder::new()
+            .prefix("htime")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let app = app(root.path());
+        let job = app.prepare(params(root.path())).unwrap().job;
+        assert!(app.begin_exec(&job, "test"));
+        let listener = std::os::unix::net::UnixListener::bind(root.path().join("s")).unwrap();
+        let (accepted, entered) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"{\"ok\":").unwrap();
+            accepted.send(()).unwrap();
+            gate.recv().unwrap();
+        });
+        let path = root.path().to_path_buf();
+        let request = tokio::spawn(async move {
+            socket_ok_with_timeout(
+                &path,
+                &serde_json::json!({"op":"settled"}),
+                Duration::from_millis(20),
+            )
+            .await
+        });
+        entered.await.unwrap();
+        assert!(!request.await.unwrap());
+        assert!(app.release(&job).is_err());
+        assert!(!app.reap_until(Duration::ZERO));
+        release.send(()).unwrap();
+        peer.join().unwrap();
+        assert!(app.settle_exec(&job, "test"));
+        app.release(&job).unwrap();
+    }
+
+    struct H1RestoreSearch(PathBuf);
+    impl H1RestoreSearch {
+        fn revoke(path: &Path) -> Self {
+            let restore = Self(path.into());
+            set_mode(path, 0).unwrap();
+            restore
+        }
+    }
+    impl Drop for H1RestoreSearch {
+        fn drop(&mut self) {
+            set_mode(&self.0, 0o700).unwrap();
+        }
+    }
+    fn h1_require_search_denial(path: &Path) {
+        assert_eq!(fs::symlink_metadata(path).unwrap_err().kind(),std::io::ErrorKind::PermissionDenied,
+            "permission gate must actually reject lookup; this regression requires an unprivileged user");
+    }
+    #[test]
+    fn h1_known_release_preserves_unqueryable_record_and_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let handles = (0..MAX_HELPER_JOBS)
+            .map(|_| app.prepare(params(root.path())).unwrap().job)
+            .collect::<Vec<_>>();
+        let job = &handles[0];
+        let path = app.bound_dir(job).unwrap();
+        let permission = H1RestoreSearch::revoke(&root.path().join("jobs"));
+        h1_require_search_denial(&path);
+        let result = app.release(job);
+        let count = app.jobs.lock().unwrap().len();
+        drop(permission);
+        assert!(
+            matches!(result, Err(HelperFailure::CleanupUnconfirmed)),
+            "unqueryable job release falsely confirmed"
+        );
+        assert_eq!(count, MAX_HELPER_JOBS);
+        assert!(path.join("manifest.json").is_file());
+        assert_eq!(
+            app.prepare(params(root.path())).unwrap_err().message,
+            "helper job limit reached"
+        );
+        app.release(job).unwrap();
+        assert!(!path.exists());
+        assert_eq!(app.jobs.lock().unwrap().len(), MAX_HELPER_JOBS - 1);
+        let next = app.prepare(params(root.path())).unwrap();
+        // A genuinely absent known root is also confirmed and returns its slot.
+        fs::remove_dir_all(app.bound_dir(&next.job).unwrap()).unwrap();
+        app.release(&next.job).unwrap();
+        assert!(app.reap());
+    }
+    #[test]
+    fn h1_unknown_release_does_not_swallow_unqueryable_path() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let job = app.prepare(params(root.path())).unwrap().job;
+        let path = app.bound_dir(&job).unwrap();
+        app.jobs.lock().unwrap().remove(&job.token).unwrap();
+        let permission = H1RestoreSearch::revoke(&root.path().join("jobs"));
+        h1_require_search_denial(&path);
+        let result = app.release(&job);
+        drop(permission);
+        assert!(
+            matches!(result, Err(HelperFailure::CleanupUnconfirmed)),
+            "unknown inaccessible directory was treated as absent"
+        );
+        assert!(path.join("manifest.json").is_file());
+        let mut wrong = job.clone();
+        wrong.namespace = "other-namespace".into();
+        assert!(
+            matches!(app.release(&wrong), Err(HelperFailure::Backend(error)) if error.kind() == BackendErrorKind::Denied)
+        );
+        assert!(path.join("manifest.json").is_file());
+        let decoy = root.path().join("decoy");
+        fs::write(&decoy, b"keep").unwrap();
+        wrong.token = "../decoy".into();
+        app.release(&wrong).unwrap();
+        assert_eq!(fs::read(&decoy).unwrap(), b"keep");
+        app.release(&job).unwrap();
+        assert!(!path.exists());
+        app.release(&job).unwrap();
+    }
+    #[test]
+    fn h1_prepare_raii_keeps_unqueryable_secret_directory_owned() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        for _ in 0..MAX_HELPER_JOBS - 1 {
+            app.prepare(params(root.path())).unwrap();
+        }
+        let mut permission = None;
+        let mut failed_path = None;
+        let result = app.prepare_with(params(root.path()), |dir| {
+            assert!(dir.join("manifest.json").is_file());
+            failed_path = Some(dir.to_path_buf());
+            permission = Some(H1RestoreSearch::revoke(&root.path().join("jobs")));
+            h1_require_search_denial(dir);
+        });
+        let count = app.jobs.lock().unwrap().len();
+        drop(permission);
+        assert!(result.is_err());
+        assert_eq!(
+            count, MAX_HELPER_JOBS,
+            "RAII forgot the unconfirmed secret and freed its slot"
+        );
+        let path = failed_path.unwrap();
+        assert!(path.join("manifest.json").is_file());
+        assert_eq!(
+            app.prepare(params(root.path())).unwrap_err().message,
+            "helper job limit reached"
+        );
+        assert!(app.reap());
+        assert!(!path.exists());
+        assert!(app.jobs.lock().unwrap().is_empty());
+        let next = app.prepare(params(root.path())).unwrap();
+        app.release(&next.job).unwrap();
+    }
+
+    #[test]
+    fn tool_failure_wire_is_typed_and_redacted() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let result = dispatch(
+            &app,
+            TOOL_PREPARE,
+            serde_json::json!({"exports":"SECRET_CANARY"}),
+        )
+        .unwrap_err();
+        let wire = helper_error_wire(&result);
+        assert_eq!(wire["helper_error_v1"]["kind"], "denied");
+        assert!(!wire.to_string().contains("SECRET_CANARY"));
+    }
 }

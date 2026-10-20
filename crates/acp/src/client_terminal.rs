@@ -800,7 +800,7 @@ impl Shared {
             stderr: 0,
         });
         let got = helper.output(&job, requested).await?;
-        Ok(Some(output_from_helper(got, cursor)))
+        output_from_helper(got, cursor).map(Some)
     }
 
     async fn helper_shell(&self) -> BackendResult<Option<ShellStateSnapshot>> {
@@ -1139,9 +1139,12 @@ pub(crate) fn private_terminal_root(cwd: &Path) -> PathBuf {
     }
 }
 
-fn output_from_helper(got: HelperOutput, cursor: Option<OutputCursor>) -> CommandOutput {
+fn output_from_helper(
+    got: HelperOutput,
+    cursor: Option<OutputCursor>,
+) -> BackendResult<CommandOutput> {
     if cursor.is_some() {
-        return CommandOutput {
+        return Ok(CommandOutput {
             stdout: got.stdout,
             stderr: got.stderr,
             stdout_tail: Vec::new(),
@@ -1158,28 +1161,72 @@ fn output_from_helper(got: HelperOutput, cursor: Option<OutputCursor>) -> Comman
             stderr_tail_span: None,
             stdout_gap: None,
             stderr_gap: None,
-        };
+        });
     }
-    let out = project_stream(&got.stdout, STREAM_BUDGET);
-    let err = project_stream(&got.stderr, STREAM_BUDGET);
-    CommandOutput {
+    let snapshot = got
+        .snapshot
+        .ok_or_else(|| BackendError::io("helper snapshot unavailable"))?;
+    let (out, stdout_total) = helper_snapshot_projection(snapshot.stdout)?;
+    let (err, stderr_total) = helper_snapshot_projection(snapshot.stderr)?;
+    Ok(CommandOutput {
         stdout: out.head,
         stderr: err.head,
         stdout_tail: out.tail,
         stderr_tail: err.tail,
-        stdout_total: got.stdout.len(),
-        stderr_total: got.stderr.len(),
+        stdout_total,
+        stderr_total,
         budget: STREAM_BUDGET,
         truncated: out.truncated || err.truncated,
         view: OutputView::Snapshot,
-        cursor: got.cursor,
+        cursor: OutputCursor {
+            stdout: stdout_total as u64,
+            stderr: stderr_total as u64,
+        },
         stdout_head_span: out.head_span,
         stdout_tail_span: out.tail_span,
         stderr_head_span: err.head_span,
         stderr_tail_span: err.tail_span,
         stdout_gap: out.gap,
         stderr_gap: err.gap,
+    })
+}
+
+fn helper_snapshot_projection(
+    stream: tools::HelperStreamSnapshot,
+) -> BackendResult<(Projected, usize)> {
+    let total =
+        usize::try_from(stream.total).map_err(|_| BackendError::io("helper snapshot too large"))?;
+    let truncated = total > STREAM_BUDGET;
+    let expected = if truncated {
+        (STREAM_BUDGET / 2, STREAM_BUDGET / 2)
+    } else {
+        (total, 0)
+    };
+    if (stream.head.len(), stream.tail.len()) != expected {
+        return Err(BackendError::io("invalid helper snapshot ranges"));
     }
+    let head_end = stream.head.len() as u64;
+    let tail_start = stream.total - stream.tail.len() as u64;
+    Ok((
+        Projected {
+            head: stream.head,
+            tail: stream.tail,
+            truncated,
+            head_span: (head_end > 0).then_some(ByteSpan {
+                start: 0,
+                end: head_end,
+            }),
+            tail_span: truncated.then_some(ByteSpan {
+                start: tail_start,
+                end: stream.total,
+            }),
+            gap: truncated.then_some(ByteSpan {
+                start: head_end,
+                end: tail_start,
+            }),
+        },
+        total,
+    ))
 }
 
 fn shared_script(spec: &CommandSpec, job: &JobPaths) -> String {
@@ -1240,4 +1287,85 @@ fn bound_session(id: &str) -> Option<String> {
 fn unique_id() -> u64 {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed) as u64
+}
+
+#[cfg(test)]
+mod helper_snapshot_fix_tests {
+    use super::*;
+    fn stream(total: u64, head: u8, tail: u8) -> tools::HelperStreamSnapshot {
+        tools::HelperStreamSnapshot {
+            head: vec![head; 8192],
+            tail: vec![tail; 8192],
+            total,
+        }
+    }
+    #[test]
+    fn single_post_exit_snapshot_preserves_total_tail_and_gap() {
+        let got = HelperOutput {
+            stdout: vec![1; 65536],
+            stderr: vec![2; 65536],
+            cursor: OutputCursor {
+                stdout: 65536,
+                stderr: 65536,
+            },
+            eof: false,
+            snapshot: Some(tools::HelperSnapshot {
+                stdout: stream(170123, 1, 3),
+                stderr: stream(210321, 2, 4),
+            }),
+        };
+        let out = output_from_helper(got, None).unwrap();
+        assert_eq!(out.stdout_total, 170123);
+        assert_eq!(out.stderr_total, 210321);
+        assert_eq!(out.stdout_tail, vec![3; 8192]);
+        assert_eq!(out.stderr_tail, vec![4; 8192]);
+        assert!(out.truncated);
+        assert_eq!(out.view, OutputView::Snapshot);
+        assert_eq!(
+            out.stdout_gap,
+            Some(ByteSpan {
+                start: 8192,
+                end: 170123 - 8192
+            })
+        );
+        assert_eq!(
+            out.stderr_gap,
+            Some(ByteSpan {
+                start: 8192,
+                end: 210321 - 8192
+            })
+        );
+        assert_eq!(
+            out.cursor,
+            OutputCursor {
+                stdout: 170123,
+                stderr: 210321
+            }
+        );
+    }
+    #[test]
+    fn old_snapshot_is_error_but_chunk_cursor_stays_actual() {
+        let got = HelperOutput {
+            stdout: vec![1; 65536],
+            stderr: Vec::new(),
+            cursor: OutputCursor {
+                stdout: 65536,
+                stderr: 0,
+            },
+            eof: false,
+            snapshot: None,
+        };
+        assert!(output_from_helper(got.clone(), None).is_err());
+        let out = output_from_helper(
+            got,
+            Some(OutputCursor {
+                stdout: 0,
+                stderr: 0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(out.stdout.len(), 65536);
+        assert_eq!(out.cursor.stdout, 65536);
+        assert_eq!(out.view, OutputView::Chunk);
+    }
 }

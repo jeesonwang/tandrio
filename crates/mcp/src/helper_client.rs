@@ -113,18 +113,7 @@ impl HelperClient {
         let value = serde_json::to_value(&params)
             .map_err(|_| BackendError::io("helper output could not be encoded"))?;
         let text = self.call(TOOL_OUTPUT, value).await?;
-        let wire: OutputWire = decode(&text)?;
-        let stdout = decode_b64(&wire.stdout_b64)?;
-        let stderr = decode_b64(&wire.stderr_b64)?;
-        Ok(HelperOutput {
-            stdout,
-            stderr,
-            cursor: OutputCursor {
-                stdout: wire.stdout_cursor,
-                stderr: wire.stderr_cursor,
-            },
-            eof: wire.eof,
-        })
+        decode_output(decode(&text)?, cursor)
     }
 
     pub async fn state(&self, job: &HelperJobId) -> BackendResult<ShellStateSnapshot> {
@@ -169,7 +158,7 @@ impl HelperClient {
             }
         }
         if result.is_error.unwrap_or(false) {
-            return Err(BackendError::denied(redacted_tool_error(&text)));
+            return Err(helper_tool_error(&text));
         }
         Ok(text)
     }
@@ -199,10 +188,78 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str) -> BackendResult<T> {
     serde_json::from_str(text).map_err(|_| BackendError::io("invalid helper response"))
 }
 
-fn decode_b64(text: &str) -> BackendResult<Vec<u8>> {
-    base64::engine::general_purpose::STANDARD
+fn decode_output(wire: OutputWire, cursor: OutputCursor) -> BackendResult<HelperOutput> {
+    let stdout = decode_b64_limited(&wire.stdout_b64, 64 * 1024)?;
+    let stderr = decode_b64_limited(&wire.stderr_b64, 64 * 1024)?;
+    let snapshot = match wire.snapshot_v1 {
+        Some(wire) if cursor.stdout == 0 && cursor.stderr == 0 => Some(tools::HelperSnapshot {
+            stdout: decode_snapshot(wire.stdout)?,
+            stderr: decode_snapshot(wire.stderr)?,
+        }),
+        None if cursor.stdout != 0 || cursor.stderr != 0 => None,
+        _ => return Err(BackendError::io("invalid helper snapshot response")),
+    };
+    if (stdout.is_empty() && wire.stdout_cursor > cursor.stdout)
+        || (stderr.is_empty() && wire.stderr_cursor > cursor.stderr)
+        || wire.stdout_cursor
+            != cursor
+                .stdout
+                .checked_add(stdout.len() as u64)
+                .unwrap_or(u64::MAX)
+            && !stdout.is_empty()
+        || wire.stderr_cursor
+            != cursor
+                .stderr
+                .checked_add(stderr.len() as u64)
+                .unwrap_or(u64::MAX)
+            && !stderr.is_empty()
+    {
+        return Err(BackendError::io("invalid helper output cursor"));
+    }
+    Ok(HelperOutput {
+        stdout,
+        stderr,
+        cursor: OutputCursor {
+            stdout: wire.stdout_cursor,
+            stderr: wire.stderr_cursor,
+        },
+        eof: wire.eof,
+        snapshot,
+    })
+}
+
+fn decode_b64_limited(text: &str, limit: usize) -> BackendResult<Vec<u8>> {
+    if text.len() > limit.div_ceil(3) * 4 {
+        return Err(BackendError::io("helper output exceeds limit"));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
         .decode(text)
-        .map_err(|_| BackendError::io("invalid helper output"))
+        .map_err(|_| BackendError::io("invalid helper output"))?;
+    if bytes.len() > limit {
+        return Err(BackendError::io("helper output exceeds limit"));
+    }
+    Ok(bytes)
+}
+
+fn decode_snapshot(wire: tools::StreamSnapshotWire) -> BackendResult<tools::HelperStreamSnapshot> {
+    let budget = tools::HELPER_SNAPSHOT_BUDGET;
+    let total =
+        usize::try_from(wire.total).map_err(|_| BackendError::io("helper snapshot too large"))?;
+    let head = decode_b64_limited(&wire.head_b64, budget)?;
+    let tail = decode_b64_limited(&wire.tail_b64, budget / 2)?;
+    let expected = if total <= budget {
+        (total, 0)
+    } else {
+        (budget / 2, budget / 2)
+    };
+    if (head.len(), tail.len()) != expected {
+        return Err(BackendError::io("invalid helper snapshot ranges"));
+    }
+    Ok(tools::HelperStreamSnapshot {
+        head,
+        tail,
+        total: wire.total,
+    })
 }
 
 fn map_mcp(err: McpError) -> BackendError {
@@ -212,10 +269,133 @@ fn map_mcp(err: McpError) -> BackendError {
     }
 }
 
-fn redacted_tool_error(text: &str) -> String {
-    if text.is_empty() || text.contains('\n') || text.len() > 200 {
-        "helper tool failed".into()
-    } else {
-        text.to_string()
+// This envelope belongs only to the private helper tool protocol, not ACP.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HelperErrorEnvelope {
+    helper_error_v1: HelperErrorBody,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HelperErrorBody {
+    kind: String,
+    operation_id: Option<String>,
+    owner: Option<tools::ExecutionOwner>,
+}
+
+fn helper_tool_error(text: &str) -> BackendError {
+    let Ok(HelperErrorEnvelope {
+        helper_error_v1: body,
+    }) = serde_json::from_str(text)
+    else {
+        return BackendError::io("invalid helper error response");
+    };
+    match body.kind.as_str() {
+        "denied" => BackendError::denied("helper denied operation"),
+        "not_found" => BackendError::not_found("helper job not found"),
+        "unsupported" => BackendError::unsupported("helper operation unsupported"),
+        "conflict" => BackendError::conflict("helper operation conflict"),
+        "cancelled" => BackendError::cancelled(),
+        "io" => BackendError::io("helper operation failed"),
+        "cleanup_unconfirmed" => BackendError::io("helper cleanup unconfirmed"),
+        "commit_unknown" => match (body.operation_id, body.owner) {
+            (Some(id), Some(owner)) if !id.is_empty() => {
+                BackendError::commit_unknown(id, owner, "helper commit unconfirmed")
+            }
+            _ => BackendError::io("invalid helper error response"),
+        },
+        _ => BackendError::io("invalid helper error response"),
+    }
+}
+
+#[cfg(test)]
+mod helper_error_tests {
+    use super::*;
+    #[test]
+    fn malformed_snapshot_and_cursor_are_safe_io_errors() {
+        let mut wire = OutputWire {
+            stdout_b64: String::new(),
+            stderr_b64: String::new(),
+            stdout_cursor: 0,
+            stderr_cursor: 0,
+            eof: true,
+            snapshot_v1: None,
+        };
+        assert_eq!(
+            decode_output(
+                wire.clone(),
+                OutputCursor {
+                    stdout: 0,
+                    stderr: 0
+                }
+            )
+            .unwrap_err()
+            .kind(),
+            tools::BackendErrorKind::Io
+        );
+        wire.stdout_cursor = 5;
+        assert!(decode_output(
+            wire.clone(),
+            OutputCursor {
+                stdout: 1,
+                stderr: 1
+            }
+        )
+        .is_err());
+        let malformed = tools::StreamSnapshotWire {
+            head_b64: String::new(),
+            tail_b64: String::new(),
+            total: 170123,
+        };
+        assert!(decode_snapshot(malformed).is_err());
+        assert!(decode_b64_limited(&"A".repeat(90000), 65536).is_err());
+        wire.stdout_cursor = 1;
+        wire.stderr_cursor = 1;
+        assert!(decode_output(
+            wire,
+            OutputCursor {
+                stdout: 1,
+                stderr: 1
+            }
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn private_wire_preserves_kind_and_rejects_legacy() {
+        use tools::BackendErrorKind as K;
+        for (kind, expected) in [
+            ("denied", K::Denied),
+            ("io", K::Io),
+            ("cleanup_unconfirmed", K::Io),
+            ("cancelled", K::Cancelled),
+            ("not_found", K::NotFound),
+            ("unsupported", K::Unsupported),
+            ("conflict", K::Conflict),
+        ] {
+            let wire = serde_json::json!({"helper_error_v1":{"kind":kind}}).to_string();
+            assert_eq!(helper_tool_error(&wire).kind(), expected, "{kind}");
+        }
+        let owner = tools::ExecutionOwner {
+            session_id: "s".into(),
+            executor_id: None,
+            turn_id: None,
+        };
+        let wire=serde_json::json!({"helper_error_v1":{"kind":"commit_unknown","operation_id":"operation-1","owner":owner}}).to_string();
+        let err = helper_tool_error(&wire);
+        assert_eq!(err.kind(), K::CommitUnknown);
+        assert_eq!(err.operation_id.as_deref(), Some("operation-1"));
+        assert_eq!(err.owner, Some(owner));
+        assert!(!err.proved_unstarted());
+        for wire in [
+            "denied",
+            "secret raw failure",
+            "{}",
+            r#"{"helper_error_v1":{"kind":"future"}}"#,
+        ] {
+            let err = helper_tool_error(wire);
+            assert_eq!(err.kind(), K::Io);
+            assert!(!err.message.contains("secret"));
+        }
     }
 }

@@ -174,11 +174,7 @@ async fn helper_preserves_state_without_visible_secrets() {
         )
         .await
         .expect_err("sandbox required must not prepare a job");
-    assert!(
-        denied.message.contains("sandbox"),
-        "unexpected denial: {}",
-        denied.message
-    );
+    assert_eq!(denied.kind(), tools::BackendErrorKind::Denied);
     assert!(!denied.message.contains(secret_value));
     assert_eq!(job_count(&root), before, "unmet sandbox created a job");
 

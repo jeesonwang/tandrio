@@ -1,3 +1,4 @@
+pub mod acp_workspace_service;
 mod acp_helper;
 mod cli;
 mod config;

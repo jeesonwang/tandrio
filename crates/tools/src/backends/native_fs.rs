@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use protocol::WorkspaceIdentity;
 
 use crate::anchored::{
-    open_nofollow, read_dir_nofollow, write_nofollow_anchored, AnchoredDirKind, AnchoredWrite,
+    open_nofollow, open_regular_nofollow, read_dir_nofollow, read_dir_nofollow_limited,
+    write_nofollow_anchored, AnchoredDirKind, AnchoredWrite, PinnedRoot,
 };
 use crate::file_op_lock::FileOpLock;
 use crate::paths::{canonicalize_nearest_existing, logical_workspace_path};
@@ -29,6 +30,8 @@ pub struct NativeFileBackend {
     write_guard: WritePathGuard,
     lock: FileOpLock,
     disk_edit: bool,
+    read_limits: Option<(usize, usize)>,
+    pinned_roots: Option<std::sync::Arc<Vec<PinnedRoot>>>,
 }
 
 impl NativeFileBackend {
@@ -54,6 +57,59 @@ impl NativeFileBackend {
             write_guard,
             lock,
             disk_edit: false,
+            read_limits: None,
+            pinned_roots: None,
+        }
+    }
+
+    /// Opt-in allocation bounds for private workspace services. Native callers
+    /// keep their existing unlimited contract unless they select these limits.
+    pub fn with_read_limits(mut self, max_bytes: usize, max_entries: usize) -> Self {
+        self.read_limits = Some((max_bytes, max_entries));
+        self
+    }
+
+    /// Pin trusted directory inodes before publishing a private service.
+    /// Initialization follows no symlink components. All subsequent file I/O
+    /// uses these same handles; clone/drop share/close them through RAII.
+    pub fn with_pinned_roots(mut self) -> BackendResult<Self> {
+        let roots = self
+            .workspace
+            .roots()
+            .iter()
+            .map(|root| PinnedRoot::open(root).map_err(map_read_error))
+            .collect::<BackendResult<Vec<_>>>()?;
+        self.pinned_roots = Some(std::sync::Arc::new(roots));
+        Ok(self)
+    }
+
+    /// Derive narrower write roots from the same pinned read authority, so
+    /// startup cannot bind read and write to different root generations.
+    pub fn with_pinned_roots_from(mut self, source: &Self) -> BackendResult<Self> {
+        let roots = self
+            .workspace
+            .roots()
+            .iter()
+            .map(|path| {
+                source
+                    .pinned_root(path)?
+                    .ok_or_else(|| BackendError::unsupported("source roots are not pinned"))?
+                    .descendant(path)
+                    .map_err(map_read_error)
+            })
+            .collect::<BackendResult<Vec<_>>>()?;
+        self.pinned_roots = Some(std::sync::Arc::new(roots));
+        Ok(self)
+    }
+
+    fn pinned_root(&self, path: &Path) -> BackendResult<Option<&PinnedRoot>> {
+        match &self.pinned_roots {
+            Some(roots) => roots
+                .iter()
+                .find(|root| path.starts_with(root.path()))
+                .map(Some)
+                .ok_or_else(|| BackendError::denied("path is outside pinned roots")),
+            None => Ok(None),
         }
     }
 
@@ -129,6 +185,9 @@ impl NativeFileBackend {
     }
 
     fn verified_identity(&self, logical: &Path) -> BackendResult<String> {
+        if let Some(root) = self.pinned_root(logical)? {
+            return root.verify(logical).map_err(map_read_error);
+        }
         let verified = canonicalize_nearest_existing(logical).map_err(map_read_error)?;
         if !path_within_roots(&verified, self.workspace.roots()) {
             return Err(BackendError::denied("path is outside workspace roots"));
@@ -138,9 +197,31 @@ impl NativeFileBackend {
 
     fn read_bytes(&self, logical: &Path) -> BackendResult<Vec<u8>> {
         let root = self.anchor(logical)?;
-        let mut file = open_nofollow(&root, logical).map_err(map_read_error)?;
+        let mut file = if let Some(root) = self.pinned_root(logical)? {
+            root.open_read(logical, self.read_limits.is_some())
+        } else if self.read_limits.is_some() {
+            open_regular_nofollow(&root, logical)
+        } else {
+            open_nofollow(&root, logical)
+        }
+        .map_err(map_read_error)?;
         let mut buf = Vec::new();
-        file.read_to_end(&mut buf).map_err(map_read_error)?;
+        if let Some((max_bytes, _)) = self.read_limits {
+            let probe = max_bytes
+                .checked_add(1)
+                .and_then(|value| u64::try_from(value).ok())
+                .ok_or_else(|| BackendError::unsupported("invalid native read limit"))?;
+            file.take(probe)
+                .read_to_end(&mut buf)
+                .map_err(map_read_error)?;
+            if buf.len() > max_bytes {
+                return Err(BackendError::unsupported(
+                    "native read content limit exceeded",
+                ));
+            }
+        } else {
+            file.read_to_end(&mut buf).map_err(map_read_error)?;
+        }
         Ok(buf)
     }
 
@@ -217,7 +298,20 @@ impl FileBackend for NativeFileBackend {
         self.ensure_identity(path)?;
         self.authorize(&path.logical_path, FileIntent::Read, op)?;
         let root = self.anchor(&path.logical_path)?;
-        let entries = read_dir_nofollow(&root, &path.logical_path).map_err(map_read_error)?;
+        let entries = if let Some(root) = self.pinned_root(&path.logical_path)? {
+            root.list(
+                &path.logical_path,
+                self.read_limits.map(|(_, entries)| entries),
+            )
+        } else {
+            match self.read_limits {
+                Some((_, max_entries)) => {
+                    read_dir_nofollow_limited(&root, &path.logical_path, max_entries)
+                }
+                None => read_dir_nofollow(&root, &path.logical_path),
+            }
+        }
+        .map_err(map_read_error)?;
         let mut listed = Vec::with_capacity(entries.len());
         for entry in entries {
             let kind = match entry.kind {
@@ -265,7 +359,11 @@ impl FileBackend for NativeFileBackend {
             }
         }
         let root = self.anchor(&path.logical_path)?;
-        match write_nofollow_anchored(&root, &path.logical_path, text.as_bytes()) {
+        let written = match self.pinned_root(&path.logical_path)? {
+            Some(pinned) => pinned.write(&path.logical_path, text.as_bytes()),
+            None => write_nofollow_anchored(&root, &path.logical_path, text.as_bytes()),
+        };
+        match written {
             AnchoredWrite::Committed => {}
             AnchoredWrite::Failed(err) => return Err(map_write_error(err)),
             AnchoredWrite::Unconfirmed(err) => {
@@ -348,6 +446,201 @@ mod tests {
         let workspace =
             WorkspaceIdentity::new("shared".into(), cwd.to_path_buf(), vec![extra]).unwrap();
         NativeFileBackend::new(workspace, SessionPolicy::default(), FileOpLock::new())
+    }
+
+    #[tokio::test]
+    async fn bounded_read_rechecks_growth_and_special_file_swap_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grow");
+        fs::write(&path, b"a").unwrap();
+        let backend = backend(dir.path()).with_read_limits(8, 16);
+        let op = operation();
+        let identity = backend.resolve(&path, FileIntent::Read, &op).await.unwrap();
+        crate::anchored::fault::set_before_open_for(path.clone(), {
+            let path = path.clone();
+            move || fs::write(path, vec![b'x'; 9]).unwrap()
+        });
+        assert!(
+            backend.read_text(&identity, &op).await.is_err(),
+            "growth after resolve escaped limit"
+        );
+        crate::anchored::fault::set_before_open_for(path.clone(), {
+            let path = path.clone();
+            move || {
+                fs::remove_file(&path).unwrap();
+                assert!(std::process::Command::new("mkfifo")
+                    .arg(path)
+                    .status()
+                    .unwrap()
+                    .success());
+            }
+        });
+        assert!(
+            backend.read_binary(&identity, &op).await.is_err(),
+            "special file swap must fail without waiting for a writer"
+        );
+    }
+
+    #[tokio::test]
+    async fn service_root_swap_between_validation_and_open_never_reads_decoy() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let root = parent.join("trusted");
+        let outside = parent.join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(root.join("note"), "authorized-original").unwrap();
+        fs::write(outside.join("note"), "outside-decoy").unwrap();
+        let workspace = WorkspaceIdentity::new("service".into(), root.clone(), vec![]).unwrap();
+        let backend =
+            NativeFileBackend::new(workspace, SessionPolicy::default(), FileOpLock::new())
+                .with_read_limits(1024, 16)
+                .with_pinned_roots()
+                .unwrap();
+        let op = operation();
+        let identity = backend
+            .resolve(&root.join("note"), FileIntent::Read, &op)
+            .await
+            .unwrap();
+        crate::anchored::fault::set_before_open_for(root.join("note"), {
+            let root = root.clone();
+            let outside = outside.clone();
+            let old = parent.join("original");
+            move || {
+                fs::rename(&root, old).unwrap();
+                std::os::unix::fs::symlink(outside, root).unwrap();
+            }
+        });
+        let result = backend.read_text(&identity, &op).await;
+        assert!(
+            matches!(result, Ok(TextSnapshot::Present { text, .. }) if text == "authorized-original"),
+            "root substitution crossed the trusted authority"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_write_survives_ancestor_swap_without_touching_outside_decoy() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let ancestor = parent.join("ancestor");
+        let root = ancestor.join("root");
+        let outside = parent.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(outside.join("root")).unwrap();
+        fs::write(root.join("note"), "authorized").unwrap();
+        fs::write(outside.join("root/note"), "outside-decoy").unwrap();
+        let workspace = WorkspaceIdentity::new("service".into(), root.clone(), vec![]).unwrap();
+        let backend =
+            NativeFileBackend::new(workspace, SessionPolicy::default(), FileOpLock::new())
+                .with_read_limits(1024, 16)
+                .with_pinned_roots()
+                .unwrap();
+        let op = operation();
+        let identity = backend
+            .resolve(&root.join("note"), FileIntent::Write, &op)
+            .await
+            .unwrap();
+        let original = parent.join("original");
+        crate::anchored::fault::set_before_open_for(root.join("note"), {
+            let ancestor = ancestor.clone();
+            let original = original.clone();
+            let outside = outside.clone();
+            move || {
+                fs::rename(&ancestor, original).unwrap();
+                std::os::unix::fs::symlink(outside, ancestor).unwrap();
+            }
+        });
+        backend
+            .write_text(&identity, "changed", WritePrecondition::None, &op)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(original.join("root/note")).unwrap(),
+            "changed"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("root/note")).unwrap(),
+            "outside-decoy"
+        );
+    }
+
+    #[tokio::test]
+    async fn pin_startup_rejects_ancestor_symlink_replacement_without_side_effects() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let ancestor = parent.join("ancestor");
+        let root = ancestor.join("root");
+        let outside = parent.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(outside.join("root")).unwrap();
+        fs::write(outside.join("root/keep"), "decoy").unwrap();
+        let workspace = WorkspaceIdentity::new("service".into(), root.clone(), vec![]).unwrap();
+        crate::anchored::fault::set_before_open_for(root.clone(), {
+            let ancestor = ancestor.clone();
+            let outside = outside.clone();
+            let old = parent.join("old");
+            move || {
+                fs::rename(&ancestor, old).unwrap();
+                std::os::unix::fs::symlink(outside, ancestor).unwrap();
+            }
+        });
+        assert!(
+            NativeFileBackend::new(workspace, SessionPolicy::default(), FileOpLock::new())
+                .with_pinned_roots()
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("root/keep")).unwrap(),
+            "decoy"
+        );
+    }
+
+    #[tokio::test]
+    async fn narrowed_clone_keeps_the_original_pinned_read_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let root = parent.join("root");
+        let outside = parent.join("outside");
+        let original = parent.join("original");
+        fs::create_dir_all(root.join("write")).unwrap();
+        fs::create_dir_all(outside.join("write")).unwrap();
+        fs::write(root.join("write/note"), "authorized").unwrap();
+        fs::write(outside.join("write/note"), "decoy").unwrap();
+        let read_workspace =
+            WorkspaceIdentity::new("service".into(), root.clone(), vec![]).unwrap();
+        let reads =
+            NativeFileBackend::new(read_workspace, SessionPolicy::default(), FileOpLock::new())
+                .with_pinned_roots()
+                .unwrap();
+        fs::rename(&root, &original).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+        let write_workspace =
+            WorkspaceIdentity::new("service".into(), root.join("write"), vec![]).unwrap();
+        let writes =
+            NativeFileBackend::new(write_workspace, SessionPolicy::default(), FileOpLock::new())
+                .with_read_limits(1024, 16)
+                .with_pinned_roots_from(&reads)
+                .unwrap();
+        let clone = writes.clone();
+        drop(writes);
+        drop(reads);
+        let op = operation();
+        let identity = clone
+            .resolve(&root.join("write/note"), FileIntent::Write, &op)
+            .await
+            .unwrap();
+        clone
+            .write_text(&identity, "changed", WritePrecondition::None, &op)
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(original.join("write/note")).unwrap(),
+            "changed"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("write/note")).unwrap(),
+            "decoy"
+        );
     }
 
     #[tokio::test]

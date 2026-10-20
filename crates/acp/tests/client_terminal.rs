@@ -1177,6 +1177,10 @@ impl acp::TerminalHelper for FakeHelper {
             stderr: Vec::new(),
             cursor,
             eof: true,
+            snapshot: Some(tools::HelperSnapshot {
+                stdout: tools::HelperStreamSnapshot {head:Vec::new(),tail:Vec::new(),total:0},
+                stderr: tools::HelperStreamSnapshot {head:Vec::new(),tail:Vec::new(),total:0},
+            }),
         })
     }
 
@@ -1596,4 +1600,156 @@ fn trace_text(rig: &AcpTestRig) -> String {
         .filter_map(|frame| serde_json::to_string(frame).ok())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+// This adapter is only a test fixture for the actual helper wire; the full26
+// production CLI/factory adapter remains a separate task.
+struct RealSnapshotHelper(Arc<mcp::HelperClient>);
+#[async_trait::async_trait]
+impl acp::TerminalHelper for RealSnapshotHelper {
+    async fn prepare(&self, spec: CommandSpec) -> tools::BackendResult<tools::PreparedShellJob> {
+        let state = spec.restored_shell.clone().unwrap_or(ShellStateSnapshot {
+            cwd: spec.cwd.clone(),
+            exports: String::new(),
+        });
+        self.0.prepare(spec, state).await
+    }
+    async fn output(
+        &self,
+        job: &tools::HelperJobId,
+        cursor: OutputCursor,
+    ) -> tools::BackendResult<tools::HelperOutput> {
+        self.0.output(job, cursor).await
+    }
+    async fn state(&self, job: &tools::HelperJobId) -> tools::BackendResult<ShellStateSnapshot> {
+        self.0.state(job).await
+    }
+    async fn kill(&self, job: &tools::HelperJobId) -> tools::BackendResult<()> {
+        self.0.kill(job).await
+    }
+    async fn release(&self, job: &tools::HelperJobId) -> tools::BackendResult<()> {
+        self.0.release(job).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires cargo build -p nanobuild --bin nanobuild-acp-helper first"]
+async fn real_helper_wait_then_single_snapshot_and_cursor_chunks() {
+    let bin = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("nanobuild-acp-helper");
+    assert!(
+        bin.is_file(),
+        "build the actual helper binary before this opt-in integration test"
+    );
+    let root = tempfile::Builder::new()
+        .prefix("hacp")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let mut cfg = mcp::McpServerConfig::stdio("helper", bin.display().to_string());
+    cfg.role = mcp::McpServerRole::WorkspaceHelper;
+    cfg.env.insert(
+        "NANOBUILD_HELPER_ROOT".into(),
+        root.path().display().to_string(),
+    );
+    let mut configs = std::collections::BTreeMap::new();
+    configs.insert("helper".into(), cfg);
+    let runtime = mcp::McpRuntime::new(configs, work.path().into());
+    runtime.initialize(CancellationToken::new()).await.unwrap();
+    let helper = Arc::new(mcp::HelperClient::from_connected(
+        runtime.connected_client("helper").unwrap(),
+        "test",
+    ));
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal":true}));
+    rig.initialize().await;
+    let gateway = rig.gateway();
+    let script = Script::new();
+    let caps = TerminalCaps::new(true)
+        .with_peer(gateway.peer(), "snapshot-real")
+        .remote()
+        .with_helper(Arc::new(RealSnapshotHelper(Arc::clone(&helper))));
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        caps,
+        gateway.lifecycle().registry(),
+    ));
+    let spec = command_spec(
+        work.path(),
+        "head -c 170123 /dev/zero; head -c 210321 /dev/zero >&2",
+        "snapshot-real",
+    );
+    let backend = Arc::clone(&terminal);
+    let spawn = tokio::spawn(async move { backend.spawn(spec, CancellationToken::new()).await });
+    drive_until(&mut rig, &script, || spawn.is_finished()).await;
+    let handle = spawn.await.unwrap().unwrap();
+    let (program, args) = last_create_argv(&script);
+    let child = tokio::process::Command::new(program)
+        .args(args)
+        .env("NANOBUILD_HELPER_ROOT", root.path())
+        .output()
+        .await
+        .unwrap();
+    assert!(child.status.success());
+    script
+        .exited
+        .lock()
+        .unwrap()
+        .extend(terminal.live_terminal_ids());
+    let waiting = Arc::clone(&handle);
+    let wait = tokio::spawn(async move { waiting.wait().await });
+    drive_until(&mut rig, &script, || wait.is_finished()).await;
+    assert_eq!(wait.await.unwrap().unwrap().code, Some(0));
+    let snapshot = handle.output(None).await.unwrap();
+    assert_eq!(snapshot.stdout_total, 170123);
+    assert_eq!(snapshot.stderr_total, 210321);
+    assert!(snapshot.truncated);
+    assert_eq!(snapshot.stdout, child.stdout[..8192]);
+    assert_eq!(snapshot.stdout_tail, child.stdout[170123 - 8192..]);
+    assert_eq!(snapshot.stderr, child.stderr[..8192]);
+    assert_eq!(snapshot.stderr_tail, child.stderr[210321 - 8192..]);
+    assert_eq!(
+        snapshot.stdout_gap,
+        Some(tools::ByteSpan {
+            start: 8192,
+            end: 170123 - 8192
+        })
+    );
+    assert_eq!(
+        snapshot.stderr_gap,
+        Some(tools::ByteSpan {
+            start: 8192,
+            end: 210321 - 8192
+        })
+    );
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let mut cursor = OutputCursor {
+        stdout: 0,
+        stderr: 0,
+    };
+    for _ in 0..10 {
+        let out = handle.output(Some(cursor)).await.unwrap();
+        assert_eq!(out.cursor.stdout, cursor.stdout + out.stdout.len() as u64);
+        assert_eq!(out.cursor.stderr, cursor.stderr + out.stderr.len() as u64);
+        if out.stdout.is_empty() && out.stderr.is_empty() {
+            break;
+        }
+        a.extend(out.stdout);
+        b.extend(out.stderr);
+        cursor = out.cursor;
+    }
+    assert_eq!(a, child.stdout);
+    assert_eq!(b, child.stderr);
+    let released = Arc::clone(&handle);
+    let release = tokio::spawn(async move { released.release().await });
+    drive_until(&mut rig, &script, || release.is_finished()).await;
+    release.await.unwrap().unwrap();
+    drop(handle);
+    drop(terminal);
+    drop(helper);
+    runtime.shutdown().await.unwrap();
 }

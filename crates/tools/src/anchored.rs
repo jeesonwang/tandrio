@@ -13,6 +13,23 @@ pub fn open_nofollow(root: &Path, path: &Path) -> io::Result<File> {
     openat_file(&parent, &leaf, OpenMode::Read)
 }
 
+/// Opt-in bounded readers must not block opening a FIFO or device substituted
+/// after path validation. The same anchored walk is used, then the opened fd is
+/// checked as a regular file before any read. Default readers keep their API.
+pub fn open_regular_nofollow(root: &Path, path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    fault::take_before_open(path);
+    let (parent, leaf) = walk_under_root(root, path, Mkdir::No)?;
+    let file = openat_file(&parent, &leaf, OpenMode::ReadRegular)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Open `path` without following a trailing symlink. Intermediate directory
 /// components are resolved as usual (`/var` → `/private/var` on macOS).
 pub fn open_leaf_nofollow(path: &Path) -> io::Result<File> {
@@ -193,7 +210,18 @@ pub struct AnchoredDirEntry {
 /// entry kinds come from symlink metadata.
 pub fn read_dir_nofollow(root: &Path, path: &Path) -> io::Result<Vec<AnchoredDirEntry>> {
     let dir = open_dir_nofollow(root, path)?;
-    read_dir_fd(&dir)
+    read_dir_fd(&dir, None)
+}
+
+/// Same anchored walk, rejecting before retaining more than `max_entries`.
+/// Dot entries are excluded; an over-limit result is never a partial list.
+pub fn read_dir_nofollow_limited(
+    root: &Path,
+    path: &Path,
+    max_entries: usize,
+) -> io::Result<Vec<AnchoredDirEntry>> {
+    let dir = open_dir_nofollow(root, path)?;
+    read_dir_fd(&dir, Some(max_entries))
 }
 
 fn open_dir_nofollow(root: &Path, path: &Path) -> io::Result<File> {
@@ -213,10 +241,10 @@ fn open_dir_nofollow(root: &Path, path: &Path) -> io::Result<File> {
     }
 }
 
-fn read_dir_fd(dir: &File) -> io::Result<Vec<AnchoredDirEntry>> {
+fn read_dir_fd(dir: &File, max_entries: Option<usize>) -> io::Result<Vec<AnchoredDirEntry>> {
     #[cfg(not(unix))]
     {
-        let _ = dir;
+        let _ = (dir, max_entries);
         return Err(unsupported());
     }
     #[cfg(unix)]
@@ -250,6 +278,12 @@ fn read_dir_fd(dir: &File) -> io::Result<Vec<AnchoredDirEntry>> {
             let name = std::ffi::OsStr::from_bytes(name_c.to_bytes());
             if name == "." || name == ".." {
                 continue;
+            }
+            if max_entries.is_some_and(|limit| entries.len() >= limit) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "native directory entry limit exceeded",
+                ));
             }
             let kind = dirent_kind(stat_fd, unsafe { &*ent }, name_c)?;
             entries.push(AnchoredDirEntry {
@@ -355,6 +389,208 @@ fn is_nofollow_err(err: &io::Error) -> bool {
     err.raw_os_error() == Some(libc::ELOOP)
 }
 
+/// Opt-in authority pinned to a directory inode at trusted service startup.
+/// No operation re-opens the root or any ancestor by path after this point.
+#[derive(Clone)]
+pub(crate) struct PinnedRoot {
+    path: PathBuf,
+    dir: std::sync::Arc<File>,
+    identity: String,
+}
+impl PinnedRoot {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(unsupported())
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+            #[cfg(test)]
+            fault::take_before_open(path);
+            if !path.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "pinned root must be absolute",
+                ));
+            }
+            // Start at the filesystem root, then no-follow EVERY component of
+            // the already canonical trusted path. Never open(path) at the end.
+            let mut dir = open_root_dir(Path::new("/"))?;
+            for component in path.components() {
+                match component {
+                    Component::RootDir => {}
+                    Component::Normal(name) => {
+                        let name = std::ffi::CString::new(name.as_bytes()).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidInput, "invalid root component")
+                        })?;
+                        dir = openat_dir(dir.as_raw_fd_unix(), &name)?;
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "pinned root must be normalized",
+                        ))
+                    }
+                }
+            }
+            let metadata = dir.metadata()?;
+            Ok(Self {
+                path: path.to_path_buf(),
+                dir: std::sync::Arc::new(dir),
+                identity: format!("native:{}:{}", metadata.dev(), metadata.ino()),
+            })
+        }
+    }
+    /// Narrow an existing pinned authority without re-opening a root pathname.
+    pub(crate) fn descendant(&self, path: &Path) -> io::Result<Self> {
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(unsupported())
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let relative = self.relative(path)?;
+            if relative.as_os_str().is_empty() {
+                return Ok(self.clone());
+            }
+            let (parent, leaf) = walk_rel_from(self.dir.try_clone()?, &relative, Mkdir::No)?;
+            let dir = openat_dir(parent.as_raw_fd_unix(), &leaf)?;
+            let metadata = dir.metadata()?;
+            Ok(Self {
+                path: path.to_path_buf(),
+                dir: std::sync::Arc::new(dir),
+                identity: format!("native:{}:{}", metadata.dev(), metadata.ino()),
+            })
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+    fn relative(&self, path: &Path) -> io::Result<PathBuf> {
+        normalize_lexically(path)
+            .strip_prefix(&self.path)
+            .map(Path::to_path_buf)
+            .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "outside pinned root"))
+    }
+    pub(crate) fn verify(&self, path: &Path) -> io::Result<String> {
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(unsupported())
+        }
+        #[cfg(unix)]
+        {
+            let rel = self.relative(path)?;
+            if !rel.as_os_str().is_empty() {
+                match walk_rel_from(self.dir.try_clone()?, &rel, Mkdir::No) {
+                    Ok((parent, leaf)) => match kind_from_stat(parent.as_raw_fd_unix(), &leaf) {
+                        Ok(AnchoredDirKind::Symlink) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "symlink is not a verified file identity",
+                            ))
+                        }
+                        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                        _ => {}
+                    },
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(format!("{}:{}", self.identity, rel.to_string_lossy()))
+        }
+    }
+    pub(crate) fn open_read(&self, path: &Path, regular_only: bool) -> io::Result<File> {
+        #[cfg(not(unix))]
+        {
+            let _ = (path, regular_only);
+            Err(unsupported())
+        }
+        #[cfg(unix)]
+        {
+            #[cfg(test)]
+            fault::take_before_open(path);
+            let (parent, leaf) =
+                walk_rel_from(self.dir.try_clone()?, &self.relative(path)?, Mkdir::No)?;
+            let file = openat_file(
+                &parent,
+                &leaf,
+                if regular_only {
+                    OpenMode::ReadRegular
+                } else {
+                    OpenMode::Read
+                },
+            )?;
+            if regular_only && !file.metadata()?.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            Ok(file)
+        }
+    }
+    pub(crate) fn list(
+        &self,
+        path: &Path,
+        max_entries: Option<usize>,
+    ) -> io::Result<Vec<AnchoredDirEntry>> {
+        #[cfg(not(unix))]
+        {
+            let _ = (path, max_entries);
+            Err(unsupported())
+        }
+        #[cfg(unix)]
+        {
+            let rel = self.relative(path)?;
+            let dir = if rel.as_os_str().is_empty() {
+                // dup/try_clone shares a directory offset. openat(".") gets a
+                // new open-file-description while retaining this pinned inode.
+                let dot = std::ffi::CString::new(".").expect("constant component");
+                openat_dir(self.dir.as_raw_fd_unix(), &dot)?
+            } else {
+                let (parent, leaf) = walk_rel_from(self.dir.try_clone()?, &rel, Mkdir::No)?;
+                openat_dir(parent.as_raw_fd_unix(), &leaf)?
+            };
+            read_dir_fd(&dir, max_entries)
+        }
+    }
+    pub(crate) fn write(&self, path: &Path, text: &[u8]) -> AnchoredWrite {
+        #[cfg(not(unix))]
+        {
+            let _ = (path, text);
+            AnchoredWrite::Failed(unsupported())
+        }
+        #[cfg(unix)]
+        {
+            #[cfg(test)]
+            fault::take_before_open(path);
+            let result = (|| {
+                let (parent, leaf) =
+                    walk_rel_from(self.dir.try_clone()?, &self.relative(path)?, Mkdir::Yes)?;
+                write_via_temp(&parent, &leaf, text, None)
+            })();
+            match result {
+                Ok(()) => {
+                    #[cfg(test)]
+                    if fault::take_unconfirmed_write(path) {
+                        return AnchoredWrite::Unconfirmed(io::Error::other(
+                            "commit result unconfirmed",
+                        ));
+                    }
+                    AnchoredWrite::Committed
+                }
+                Err(err) => AnchoredWrite::Failed(err),
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Mkdir {
     No,
@@ -364,6 +600,7 @@ enum Mkdir {
 #[derive(Clone, Copy)]
 enum OpenMode {
     Read,
+    ReadRegular,
     CreateExclusive,
 }
 
@@ -414,6 +651,15 @@ fn walk_under_root(
 
 #[cfg(unix)]
 fn walk_rel(root: &Path, rel: &Path, mkdir: Mkdir) -> io::Result<(File, std::ffi::CString)> {
+    walk_rel_from(open_root_dir(root)?, rel, mkdir)
+}
+
+#[cfg(unix)]
+fn walk_rel_from(
+    mut current: File,
+    rel: &Path,
+    mkdir: Mkdir,
+) -> io::Result<(File, std::ffi::CString)> {
     use std::os::unix::ffi::OsStrExt;
 
     if rel.as_os_str().is_empty() {
@@ -434,7 +680,6 @@ fn walk_rel(root: &Path, rel: &Path, mkdir: Mkdir) -> io::Result<(File, std::ffi
             ));
         }
     };
-    let mut current = open_root_dir(root)?;
     for component in components {
         match component {
             Component::Normal(name) => {
@@ -517,6 +762,9 @@ fn openat_file(parent: &File, leaf: &std::ffi::CStr, mode: OpenMode) -> io::Resu
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
     let flags = match mode {
         OpenMode::Read => libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        OpenMode::ReadRegular => {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK
+        }
         OpenMode::CreateExclusive => {
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC
         }

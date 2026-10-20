@@ -68,12 +68,32 @@ impl std::fmt::Debug for PreparedShellJob {
     }
 }
 
+/// Private helper v1 snapshot budget per stream. Above this size keep equal
+/// head/tail halves; total is the captured FD high-water mark, not bytes returned.
+pub const HELPER_SNAPSHOT_BUDGET: usize = 16 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperStreamSnapshot {
+    pub head: Vec<u8>,
+    pub tail: Vec<u8>,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperSnapshot {
+    pub stdout: HelperStreamSnapshot,
+    pub stderr: HelperStreamSnapshot,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelperOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub cursor: super::OutputCursor,
     pub eof: bool,
+    /// Present for a zero/zero cursor request. Independent of the returned chunk:
+    /// chunk cursor advances only actual bytes, snapshot covers a fixed high water.
+    pub snapshot: Option<HelperSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,12 +183,29 @@ impl std::fmt::Debug for StateWire {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StreamSnapshotWire {
+    pub head_b64: String,
+    pub tail_b64: String,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotWire {
+    pub stdout: StreamSnapshotWire,
+    pub stderr: StreamSnapshotWire,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OutputWire {
     pub stdout_b64: String,
     pub stderr_b64: String,
     pub stdout_cursor: u64,
     pub stderr_cursor: u64,
     pub eof: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_v1: Option<SnapshotWire>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
