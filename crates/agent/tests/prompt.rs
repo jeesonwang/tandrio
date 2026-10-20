@@ -157,7 +157,7 @@ fn system_prompt_does_not_embed_runtime_environment() {
         &AgentDefinition::builtin(),
         NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
     );
-    assert!(s.contains("You are nanobuild, a CLI coding assistant in a git checkout."));
+    assert!(s.contains("You are Tandrio, a CLI coding assistant in a git checkout."));
     assert!(!s.contains("Working directory:"), "{s}");
     assert!(!s.contains(ENVIRONMENT_CONTEXT_OPEN_TAG), "{s}");
     assert!(!s.contains(&format!("OS: {}", std::env::consts::OS)), "{s}");
@@ -196,7 +196,7 @@ fn render_extend_includes_builtin_blurb_full_skips_it() {
     let tmp = tempdir().unwrap();
     let cwd = tmp.path().to_path_buf();
     let date = NaiveDate::from_ymd_opt(2026, 8, 18).unwrap();
-    let blurb = "You are nanobuild, a CLI coding assistant in a git checkout.";
+    let blurb = "You are Tandrio, a CLI coding assistant in a git checkout.";
 
     let extend = render_system_prompt(&cwd, &AgentDefinition::builtin(), date);
     assert!(extend.contains(blurb));
@@ -297,7 +297,7 @@ fn builtin_prompt_includes_git_safety_and_verification() {
         &AgentDefinition::builtin(),
         NaiveDate::from_ymd_opt(2026, 8, 18).unwrap(),
     );
-    assert!(s.contains("You are nanobuild, a CLI coding assistant in a git checkout."));
+    assert!(s.contains("You are Tandrio, a CLI coding assistant in a git checkout."));
     assert!(
         s.contains("git reset --hard"),
         "builtin prompt should forbid destructive git"

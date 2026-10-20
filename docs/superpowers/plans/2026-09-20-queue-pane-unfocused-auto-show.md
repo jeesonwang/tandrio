@@ -6,7 +6,7 @@
 
 **Architecture:** Keep the same bottom-card Queue overlay. Split “visible” from “focused”: `overlays.queue: Option<QueueState>` means the card exists; `QueueState.focused` decides key stealing and `modal_overlay_open`. Auto-show lives only in `TuiView::set_queue` (no new `OverlayCommand`). Slash/@/copy/status/model/rename/fullscreen temporarily yield the card slot and restore Unfocused when they close.
 
-**Tech Stack:** Rust `nanobuild` TUI (`tui/app.rs`, `tui/overlays/{mod,queue}.rs`). Headless `TuiView` tests.
+**Tech Stack:** Rust `tandrio` TUI (`tui/app.rs`, `tui/overlays/{mod,queue}.rs`). Headless `TuiView` tests.
 
 ## Global Constraints
 
@@ -18,7 +18,7 @@
 - Send now is only VisibleFocused. Unfocused empty Enter must not emit `QueueSendNow`.
 - Queue footer hint only when focused. Unfocused footer stays `queued N`.
 - `modal_overlay_open` is true for Queue only when painted **and** focused.
-- One cargo invocation, at most one TESTNAME. Use `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`.
+- One cargo invocation, at most one TESTNAME. Use `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
 - When the painted queue **grows**, select the last row (the item just enqueued) without changing `focused`.
 
@@ -26,19 +26,19 @@
 
 | File | Responsibility |
 | --- | --- |
-| `crates/nanobuild/src/tui/overlays/queue.rs` | `QueueState.focused` |
-| `crates/nanobuild/src/tui/overlays/mod.rs` | paint vs focus vs yield; Open(Queue) focuses without resetting selection; layout skips yielded; Esc/Send now hide + reset edge |
-| `crates/nanobuild/src/tui/app.rs` | `set_queue` auto-show; key dispatch only if focused; slash/@ yield; footer; mouse; existing queue tests |
-| `crates/nanobuild/src/tui/mod.rs` | NullView `/queue` unchanged |
+| `crates/tandrio/src/tui/overlays/queue.rs` | `QueueState.focused` |
+| `crates/tandrio/src/tui/overlays/mod.rs` | paint vs focus vs yield; Open(Queue) focuses without resetting selection; layout skips yielded; Esc/Send now hide + reset edge |
+| `crates/tandrio/src/tui/app.rs` | `set_queue` auto-show; key dispatch only if focused; slash/@ yield; footer; mouse; existing queue tests |
+| `crates/tandrio/src/tui/mod.rs` | NullView `/queue` unchanged |
 
 ---
 
 ### Task 1: Focused vs unfocused key routing
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/overlays/queue.rs`
-- Modify: `crates/nanobuild/src/tui/overlays/mod.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs` (`modal_overlay_open`, `dispatch_key`, `footer_context_hint`, compact footer, `slash_card_open`, `input_focused`, `overlay(Open::Queue)`, Ctrl+C hide)
+- Modify: `crates/tandrio/src/tui/overlays/queue.rs`
+- Modify: `crates/tandrio/src/tui/overlays/mod.rs`
+- Modify: `crates/tandrio/src/tui/app.rs` (`modal_overlay_open`, `dispatch_key`, `footer_context_hint`, compact footer, `slash_card_open`, `input_focused`, `overlay(Open::Queue)`, Ctrl+C hide)
 
 **Interfaces:**
 - Consumes: existing `QueueState { selected }` and `OverlayHost.handle_key`
@@ -125,7 +125,7 @@ Fix the first test so it does **not** consume Enter twice. After typing `x`, cal
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib unfocused_queue_does_not_steal_composer_keys`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib unfocused_queue_does_not_steal_composer_keys`
 
 Expected: FAIL (no `focused` field, or unfocused still modal / still steals `j`/`Enter`).
 
@@ -139,24 +139,24 @@ Existing `queue.rs` unit tests construct `QueueState { selected: 0 }` — add `f
 
 - [ ] **Step 4: Run tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib unfocused_queue_does_not_steal_composer_keys`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib unfocused_queue_does_not_steal_composer_keys`
 
 Expected: PASS.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib focused_queue_still_steals_keys`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib focused_queue_still_steals_keys`
 
 Expected: PASS.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib queue_pane`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib queue_pane`
 
 Expected: PASS (existing focused-pane tests still Open then press keys).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/overlays/queue.rs \
-        crates/nanobuild/src/tui/overlays/mod.rs \
-        crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/overlays/queue.rs \
+        crates/tandrio/src/tui/overlays/mod.rs \
+        crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): split queue pane visibility from focus"
 ```
 
@@ -165,8 +165,8 @@ git commit -m "feat(tui): split queue pane visibility from focus"
 ### Task 2: Auto-show Unfocused on `set_queue`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs` (`set_queue`, `card_slot_occupied`)
-- Modify: `crates/nanobuild/src/tui/overlays/mod.rs` (`queue_prev_len`, layout already skips none)
+- Modify: `crates/tandrio/src/tui/app.rs` (`set_queue`, `card_slot_occupied`)
+- Modify: `crates/tandrio/src/tui/overlays/mod.rs` (`queue_prev_len`, layout already skips none)
 
 **Interfaces:**
 - Consumes: Task 1 `QueueState.focused`, `hide_queue`, `queue_painted`
@@ -263,7 +263,7 @@ assert!(
 
 - [ ] **Step 2: Run tests to verify they fail**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib set_queue_auto_shows_unfocused`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib set_queue_auto_shows_unfocused`
 
 Expected: FAIL (`queue` still `None` after `set_queue`).
 
@@ -271,22 +271,22 @@ Expected: FAIL (`queue` still `None` after `set_queue`).
 
 - [ ] **Step 4: Run tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib set_queue_auto_shows_unfocused`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib set_queue_auto_shows_unfocused`
 
 Expected: PASS.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib queue_pane`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib queue_pane`
 
 Expected: PASS. Any test that assumed `set_queue` leaves `queue == None` must be updated to match auto-show (still `Open(Queue)` before pressing `j`/`d`/`e`).
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib empty_input_up`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib empty_input_up`
 
 Expected: PASS. `empty_input_up_opens_queue_pane_when_queued` should still `!modal_overlay_open()` **before** Up (unfocused), then Up focuses via existing `Open(Queue)`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/overlays/mod.rs
+git add crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/overlays/mod.rs
 git commit -m "feat(tui): auto-show the queue card unfocused on enqueue"
 ```
 
@@ -295,8 +295,8 @@ git commit -m "feat(tui): auto-show the queue card unfocused on enqueue"
 ### Task 3: Focus, Esc, Down-off-last, empty Enter
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/overlays/mod.rs` (Down on last row unfocuses)
-- Modify: `crates/nanobuild/src/tui/app.rs` (`handle_input_key` Up; Esc policy already skipped when focused because `dispatch_key` handles focused queue first)
+- Modify: `crates/tandrio/src/tui/overlays/mod.rs` (Down on last row unfocuses)
+- Modify: `crates/tandrio/src/tui/app.rs` (`handle_input_key` Up; Esc policy already skipped when focused because `dispatch_key` handles focused queue first)
 
 **Interfaces:**
 - Consumes: Task 1–2
@@ -381,7 +381,7 @@ fn focused_down_on_last_row_returns_to_composer() {
 
 - [ ] **Step 2: Run one failing test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib focused_down_on_last_row_returns_to_composer`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib focused_down_on_last_row_returns_to_composer`
 
 Expected: FAIL (Down clamps selection).
 
@@ -389,26 +389,26 @@ Expected: FAIL (Down clamps selection).
 
 - [ ] **Step 4: Run tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib focused_down_on_last_row_returns_to_composer`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib focused_down_on_last_row_returns_to_composer`
 
 Expected: PASS.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib unfocused_empty_enter_is_not_send_now`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib unfocused_empty_enter_is_not_send_now`
 
 Expected: PASS.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib focused_esc_hides_and_next_enqueue_auto_shows`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib focused_esc_hides_and_next_enqueue_auto_shows`
 
 Expected: PASS.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib queue_pane_enter_emits_send_now`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib queue_pane_enter_emits_send_now`
 
 Expected: PASS (focused Enter still Send now and `hide_queue`).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/overlays/mod.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/overlays/mod.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): focus, esc, and down-off-last for the queue card"
 ```
 
@@ -417,8 +417,8 @@ git commit -m "feat(tui): focus, esc, and down-off-last for the queue card"
 ### Task 4: Yield the card slot, click-to-focus, permission
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/overlays/mod.rs` (`yield_queue`, `restore_yielded_queue`, `dismiss_peers`, `layout.queue_rows`)
-- Modify: `crates/nanobuild/src/tui/app.rs` (slash/mention yield+restore; mouse click on a queue row focuses; unfocused outside click does not swallow; permission blocks auto-show — already in `card_slot_occupied`)
+- Modify: `crates/tandrio/src/tui/overlays/mod.rs` (`yield_queue`, `restore_yielded_queue`, `dismiss_peers`, `layout.queue_rows`)
+- Modify: `crates/tandrio/src/tui/app.rs` (slash/mention yield+restore; mouse click on a queue row focuses; unfocused outside click does not swallow; permission blocks auto-show — already in `card_slot_occupied`)
 
 **Interfaces:**
 - Consumes: Task 1–3
@@ -545,7 +545,7 @@ Use the existing `mouse_down` helper (`app.rs` tests) and `sample_status_lines`.
 
 - [ ] **Step 2: Run a failing test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib slash_yields_unfocused_queue_and_restores`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib slash_yields_unfocused_queue_and_restores`
 
 Expected: FAIL (`slash_card_open` still false while queue is Some).
 
@@ -555,26 +555,26 @@ Update `open_queue_closes_copy_status_model_rename`: opening status still hides 
 
 - [ ] **Step 4: Run tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib slash_yields_unfocused_queue_and_restores`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib slash_yields_unfocused_queue_and_restores`
 
 Expected: PASS.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib open_status_yields_queue_and_restore_on_close`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib open_status_yields_queue_and_restore_on_close`
 
 Expected: PASS.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib queue_pane`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib queue_pane`
 
 Expected: PASS.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib null_view_queue_pane_is_not_hosted`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib null_view_queue_pane_is_not_hosted`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/overlays/mod.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/overlays/mod.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): yield the queue card to slash and other overlays"
 ```
 

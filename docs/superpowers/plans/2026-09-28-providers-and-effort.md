@@ -4,7 +4,7 @@
 
 **Goal:** Let `config.toml` register more than one provider, give each model a context window, max output, input modalities, and a thinking map, and let `/model` and `/effort` change the current session.
 
-**Architecture:** `config.rs` parses providers into a catalog and resolves a startup route. The route name (`xai`, `default`) is what the UI and JSONL store. `ProviderScope.provider_id` stays the existing endpoint fingerprint, so a new `base_url` under the same name does not replay old reasoning. Sampler switches are acknowledged. A route row is persisted before the sampler changes. JSONL schema v3 is written only for a file that contains a route; the usage sidecar stays at schema 2. Shell keeps a `RouteSnapshot` list so it can rebind without importing `nanobuild` config. `/new` and `/clear` copy the live snapshot, not the `SamplerConfig` captured at process start. Image omission happens on one request snapshot that budget, compaction, and encoding all share.
+**Architecture:** `config.rs` parses providers into a catalog and resolves a startup route. The route name (`xai`, `default`) is what the UI and JSONL store. `ProviderScope.provider_id` stays the existing endpoint fingerprint, so a new `base_url` under the same name does not replay old reasoning. Sampler switches are acknowledged. A route row is persisted before the sampler changes. JSONL schema v3 is written only for a file that contains a route; the usage sidecar stays at schema 2. Shell keeps a `RouteSnapshot` list so it can rebind without importing `tandrio` config. `/new` and `/clear` copy the live snapshot, not the `SamplerConfig` captured at process start. Image omission happens on one request snapshot that budget, compaction, and encoding all share.
 
 **Tech Stack:** Rust, existing `toml` / `toml_edit`, `serde_json`, ratatui overlays. No new crates. No live provider calls in `cargo test`.
 
@@ -17,13 +17,13 @@
 - Chat Completions writes top-level `reasoning_effort`. Responses writes `reasoning.effort`. Both send the map string as-is, including `none`. Messages with a non-`off` level sends `thinking: {"type":"adaptive","display":"summarized"}` and `output_config.effort` set to the map string. Messages `off` sends only `thinking: {"type":"disabled"}`. `reasoning = false` omits both Messages fields. No token budget. No `block_binding`.
 - Image placeholders, exact: `(image omitted: model does not support images)` and `(tool image omitted: model does not support images)`. Toast once per user turn: `images omitted for this model`, kind Info. A compaction retry of that same turn does not toast again. JSONL `ImageRef`s stay. Omitted images do not count toward the 20-image, 16 MiB, 24 MiB, or 6000-token image budgets, and they do not raise the auto-compact decision.
 - User-facing strings, exact: `unknown model`, `unknown model: {id}`, `ambiguous model: {id} ({provider/id, ...})`, `busy`, `does not support reasoning`, `unknown effort: {raw} ({offered})`, `current model missing`, `route not in config: {provider}/{model}`, `route save failed`, `model switch failed`, `endpoint override applies to provider default`, `missing thinking_level_map`, `thinking_level_map ignored`, `unknown thinking level: {key}`, `unknown input: {token}`, `duplicate provider id: {id}`, `duplicate model id: {provider}/{id}`, `provider id default is reserved`.
-- `--api`, `--base-url`, `NANOBUILD_BASE_URL`, and `NANOBUILD_API_KEY` affect only implicit `default`. They never rewrite a named provider. `--model` and `NANOBUILD_MODEL` select across the whole catalog. Context-window flags and env vars apply only to the model selected at startup.
+- `--api`, `--base-url`, `TANDRIO_BASE_URL`, and `TANDRIO_API_KEY` affect only implicit `default`. They never rewrite a named provider. `--model` and `TANDRIO_MODEL` select across the whole catalog. Context-window flags and env vars apply only to the model selected at startup.
 - Discovery credentials stay as they are today, per provider: same-origin or `models_inherit_request_config = true` inherits auth, headers, and inference query. A cross-origin catalog without that flag does not.
 - A provider id of `default` is reserved. Empty `[[models]]` on the implicit provider still synthesizes one entry for the startup model id. A named provider with no valid models is skipped and does not synthesize `grok-4`.
 - `/model` and `/effort` do not write `config.toml`. Persist the route, then ack the sampler, then update the footer. A failed route write changes nothing. A failed sampler ack means the endpoint did not change. A failed compensating route write sets `sampling_blocked`. `start_turn` returns before any sampling until a later align clears it.
 - JSONL support is 3. A file with no route stays v1 or v2. Writers that do not add a route keep header 2: session spawn, system-prompt refresh, tool-result repair, and compaction of a route-free transcript. The first route write, and any atomic rewrite whose items already contain a route, emits `{"schema_version":3}`. The usage sidecar stays at schema 2 and does not follow the JSONL constant. A header newer than the reader's supported version is `UnsupportedSchema`, not a skipped row. A reader whose support is 2 rejects header 3. A route does not make a session non-empty.
-- One cargo invocation per step, one test filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`. `session_ui` tests are `cargo test -p nanobuild --offline --lib -- <filter>`, not `--test session_ui_tests`.
-- If cargo reports a stale `shell` rlib, touch a shell or nanobuild file already being edited and rerun the same command. Do not commit a whitespace-only touch.
+- One cargo invocation per step, one test filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin tandrio`. `session_ui` tests are `cargo test -p tandrio --offline --lib -- <filter>`, not `--test session_ui_tests`.
+- If cargo reports a stale `shell` rlib, touch a shell or Tandrio file already being edited and rerun the same command. Do not commit a whitespace-only touch.
 - rustc on PATH is 1.98. Do not point `RUSTC` at 1.85. Still name closure types when inference fails (E0282) and name lifetimes on returned spans (E0106). Do not use `let` chains or `is_multiple_of`.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
 - Do not add OAuth, a bundled catalog, `--provider`, Ctrl+S to save effort, per-model `api` / `base_url`, thinking budgets, price, or prompt-cache lifetimes.
@@ -37,8 +37,8 @@
 | `crates/protocol/src/conversation/chat_completions.rs` | top-level `reasoning_effort` |
 | `crates/protocol/src/conversation/responses.rs` | `reasoning.effort` |
 | `crates/protocol/src/conversation/messages.rs` | adaptive / disabled thinking plus `output_config.effort` |
-| `crates/nanobuild/src/config.rs` | providers, implicit `default`, startup resolution, CLI endpoint scope, `0600` for a nested `api_key` |
-| `crates/nanobuild/src/lib.rs` | startup `SamplerConfig` still reads the flat `AppConfig` fields after resolution |
+| `crates/tandrio/src/config.rs` | providers, implicit `default`, startup resolution, CLI endpoint scope, `0600` for a nested `api_key` |
+| `crates/tandrio/src/lib.rs` | startup `SamplerConfig` still reads the flat `AppConfig` fields after resolution |
 | `crates/sampler/src/config.rs` | fingerprint helper; `SamplerConfig` gains generation and image acceptance |
 | `crates/sampler/src/actor.rs` | acknowledged retarget; per-field discovery; stale discovery drop |
 | `crates/sampler/src/handle.rs` | `update_endpoint` round trip |
@@ -53,14 +53,14 @@
 | `crates/shell/src/session/turn.rs` | filter snapshot before estimate and submit |
 | `crates/shell/src/session/compact.rs` | same snapshot; keep the last route |
 | `crates/shell/src/host.rs` | new session writes the first route; resume rebinds from the file |
-| `crates/nanobuild/src/input.rs` | `/model` token and `/effort` |
-| `crates/nanobuild/src/tui/slash.rs` | palette order and ghosts |
-| `crates/nanobuild/src/tui/overlays/model.rs` | qualified labels |
-| `crates/nanobuild/src/tui/overlays/effort.rs` | effort card |
-| `crates/nanobuild/src/session_ui/overlay_build.rs` | status rows, command handlers |
-| `crates/nanobuild/src/session_ui/runtime.rs` | live route slot read by `/new` and `/clear` |
-| `crates/nanobuild/src/session_ui/session_ops.rs` | factory uses the live snapshot, not the process-start sampler |
-| `crates/nanobuild/src/settings_menu.rs` | Startup model writes `provider` and `model`, or removes `provider` |
+| `crates/tandrio/src/input.rs` | `/model` token and `/effort` |
+| `crates/tandrio/src/tui/slash.rs` | palette order and ghosts |
+| `crates/tandrio/src/tui/overlays/model.rs` | qualified labels |
+| `crates/tandrio/src/tui/overlays/effort.rs` | effort card |
+| `crates/tandrio/src/session_ui/overlay_build.rs` | status rows, command handlers |
+| `crates/tandrio/src/session_ui/runtime.rs` | live route slot read by `/new` and `/clear` |
+| `crates/tandrio/src/session_ui/session_ops.rs` | factory uses the live snapshot, not the process-start sampler |
+| `crates/tandrio/src/settings_menu.rs` | Startup model writes `provider` and `model`, or removes `provider` |
 | `README.md`, `README.zh-CN.md` | config example and `/effort` |
 
 ---
@@ -102,7 +102,7 @@ fn parse_rejects_unknown_and_accepts_any_ascii_case() {
 
 - [ ] **Step 2: Run the test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --lib -- clamp_walks_forward_then_backward`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --lib -- clamp_walks_forward_then_backward`
 
 Expected: FAIL to compile, `clamp_thinking_level` is missing.
 
@@ -112,7 +112,7 @@ Keep the module free of provider or UI types. `ORDER` is the only ordering sourc
 
 - [ ] **Step 4: Run both tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --lib -- thinking::`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --lib -- thinking::`
 
 Expected: PASS.
 
@@ -128,9 +128,9 @@ git commit -m "feat(protocol): add thinking levels and clamp"
 ### Task 2: Parse providers and the implicit catalog
 
 **Files:**
-- Modify: `crates/nanobuild/src/config.rs` (`FileConfig`, `AppConfig`, `ModelCatalogEntry`, `load_config_with_dir`, `load_model_catalog`)
-- Modify: `crates/nanobuild/src/lib.rs` (re-export new types used by the TUI)
-- Test: `crates/nanobuild/src/config.rs` `mod tests`
+- Modify: `crates/tandrio/src/config.rs` (`FileConfig`, `AppConfig`, `ModelCatalogEntry`, `load_config_with_dir`, `load_model_catalog`)
+- Modify: `crates/tandrio/src/lib.rs` (re-export new types used by the TUI)
+- Test: `crates/tandrio/src/config.rs` `mod tests`
 
 **Interfaces:**
 - Consumes: `ThinkingLevel` from Task 1; existing `ApiBackend`, `AuthScheme`, `fallback_model_catalog`
@@ -156,7 +156,7 @@ Parsing rules from spec §3 and §3.1:
 - Named-provider models omit `input` → `accepts_images = false`. Implicit models omit `input` → `accepts_images = true`.
 - Implicit provider with missing or empty `[[models]]`: one synthetic entry whose id and name are `implicit_model_id`, no window override, `accepts_images = true`, `reasoning = false`. This is today's `fallback_model_catalog`.
 - A named provider with no valid models is absent from `providers`.
-- `NANOBUILD_API_KEY` fills only `default`. A named provider never reads it.
+- `TANDRIO_API_KEY` fills only `default`. A named provider never reads it.
 - Missing key, bad `api`, bad `base_url`, or a missing `env_http_headers` variable skips that provider and warns. It does not fail the whole file when another provider remains. Invalid TOML still fails the whole file.
 - `load_provider_catalog` may return an empty `providers` list. That is a successful parse. Task 3 turns an empty catalog, or a startup token that names a skipped provider, into `ConfigError`. Do not do that exit in this task.
 - `write_config_atomic`'s `has_key` is true when any `api_key` field is present, including under `[[providers]]`. Do not require a top-level `api_key`. A later settings rewrite of an unrelated key must leave the file mode `0600`.
@@ -171,12 +171,12 @@ Name every new test `provider_catalog_…`. Cover at least:
 - named provider id `default` is skipped
 - `reasoning = true` without a map skips the model and warns `missing thinking_level_map`
 - named model without `input` has `accepts_images == false`
-- `NANOBUILD_API_KEY` is not copied onto a named provider
+- `TANDRIO_API_KEY` is not copied onto a named provider
 - `provider_catalog_nested_api_key_keeps_mode_0600`: a file whose only secret is `[[providers]].api_key` is still mode `0600` after `write_top_level_string` of an unrelated key
 
 - [ ] **Step 2: Run one new test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib -- provider_catalog_without_models_array_synthesizes_startup_model`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib -- provider_catalog_without_models_array_synthesizes_startup_model`
 
 Expected: FAIL, function or assertion missing.
 
@@ -186,14 +186,14 @@ Expected: FAIL, function or assertion missing.
 
 - [ ] **Step 4: Re-run the new tests in this task with one filter prefix**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib -- provider_catalog_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib -- provider_catalog_`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/config.rs crates/nanobuild/src/lib.rs
+git add crates/tandrio/src/config.rs crates/tandrio/src/lib.rs
 git commit -m "feat(config): parse provider catalogs"
 ```
 
@@ -202,8 +202,8 @@ git commit -m "feat(config): parse provider catalogs"
 ### Task 3: Resolve startup route and CLI endpoint scope
 
 **Files:**
-- Modify: `crates/nanobuild/src/config.rs` (`load_config_with_dir`)
-- Test: `crates/nanobuild/src/config.rs` `mod tests` and `crates/nanobuild/tests/cli_config.rs` only if an existing integration test must keep compiling
+- Modify: `crates/tandrio/src/config.rs` (`load_config_with_dir`)
+- Test: `crates/tandrio/src/config.rs` `mod tests` and `crates/tandrio/tests/cli_config.rs` only if an existing integration test must keep compiling
 
 **Interfaces:**
 - Consumes: `ProviderCatalog`, `ModelCapabilities`, `ThinkingLevel::parse`, `clamp_thinking_level`
@@ -219,19 +219,19 @@ Token rules from spec §4:
 2. Otherwise search the whole token as a model id. One match selects it. Zero is `Unknown`. Two or more is `Ambiguous`, choices in catalog order as `route/id`.
 3. `Qwen/Qwen3-32B` with no provider `Qwen` is rule 2.
 4. File keys `provider` and `model` together do not split `model` on `/`. `model` is an id inside that provider.
-5. `--model` and `NANOBUILD_MODEL` use the token rules and override the file keys. An unknown or ambiguous token fails startup. Do not substitute another model.
+5. `--model` and `TANDRIO_MODEL` use the token rules and override the file keys. An unknown or ambiguous token fails startup. Do not substitute another model.
 6. Unspecified startup: valid implicit `default` wins over named providers. Otherwise the first valid named provider's first model.
 7. Non-empty implicit `[[models]]` that does not contain the startup id still starts as that id. Do not insert it into the catalog.
 8. Startup thinking is the model `startup_thinking`, else `default_thinking_level`, else `Medium`, then clamp. `reasoning == false` stores no thinking level.
 9. Window precedence for the startup model is CLI, env, model field, implicit top-level field, discovery later, then `256000` / `8192`. Record whether the model field or the top-level field set the override so discovery will not replace it.
-10. Before returning, copy the resolved provider onto the existing flat `AppConfig` fields: `api`, `base_url`, `api_key`, `auth`, headers, query, discovery fields, `model`, both windows, and both override flags. `crates/nanobuild/src/lib.rs` keeps building `SamplerConfig` and `derive_provider_scope(..., None, ...)` from those fields. Do not add a second sampler builder.
-11. No usable model left, or `--model` / `NANOBUILD_MODEL` / `provider` names a provider this parse skipped: return `ConfigError` and do not fall through to the built-in xAI endpoint. A non-empty implicit `[[models]]` that simply omits the startup id is rule 7, not this failure.
+10. Before returning, copy the resolved provider onto the existing flat `AppConfig` fields: `api`, `base_url`, `api_key`, `auth`, headers, query, discovery fields, `model`, both windows, and both override flags. `crates/tandrio/src/lib.rs` keeps building `SamplerConfig` and `derive_provider_scope(..., None, ...)` from those fields. Do not add a second sampler builder.
+11. No usable model left, or `--model` / `TANDRIO_MODEL` / `provider` names a provider this parse skipped: return `ConfigError` and do not fall through to the built-in xAI endpoint. A non-empty implicit `[[models]]` that simply omits the startup id is rule 7, not this failure.
 
 CLI endpoint scope from spec §4.1:
 
-- With no `[[providers]]`, `--api`, `--base-url`, `NANOBUILD_BASE_URL`, and `NANOBUILD_API_KEY` behave exactly as today.
+- With no `[[providers]]`, `--api`, `--base-url`, `TANDRIO_BASE_URL`, and `TANDRIO_API_KEY` behave exactly as today.
 - With `[[providers]]`, those overrides touch only `default`. They do not edit named providers and they do not write the file.
-- Passing `--api`, `--base-url`, or `NANOBUILD_BASE_URL` when the file would not have synthesized `default` synthesizes one for this process.
+- Passing `--api`, `--base-url`, or `TANDRIO_BASE_URL` when the file would not have synthesized `default` synthesizes one for this process.
 - When that override is active and the startup route is not `default`, `AppConfig` exposes `endpoint_override_notice: Option<&'static str>` equal to `endpoint override applies to provider default`. The session UI toasts it once at startup. Task 10 wires the toast; this task only sets the flag.
 
 - [ ] **Step 1: Write the failing tests**
@@ -240,7 +240,7 @@ Name every new test in this task `resolve_model_token_…`, including the startu
 
 - [ ] **Step 2: Run**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib -- resolve_model_token_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib -- resolve_model_token_`
 
 Expected: FAIL.
 
@@ -250,18 +250,18 @@ Startup failure for a named missing provider, a skipped provider the user named,
 
 - [ ] **Step 4: Run**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib -- resolve_model_token_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib -- resolve_model_token_`
 
 Expected: PASS.
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib -- endpoint_override_does_not_rewrite_named_provider`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib -- endpoint_override_does_not_rewrite_named_provider`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/config.rs crates/nanobuild/src/lib.rs
+git add crates/tandrio/src/config.rs crates/tandrio/src/lib.rs
 git commit -m "feat(config): resolve provider startup routes"
 ```
 
@@ -297,7 +297,7 @@ One test per API file. Chat: `Effort("low")` yields `"reasoning_effort": "low"`,
 
 - [ ] **Step 2: Run**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --test chat_completions -- reasoning_effort`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --test chat_completions -- reasoning_effort`
 
 Expected: FAIL.
 
@@ -309,9 +309,9 @@ Do not invent `budget_tokens` or `block_binding`.
 
 Run each of:
 
-- `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --test chat_completions -- reasoning_effort`
-- `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --test responses -- reasoning_effort`
-- `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --test messages -- reasoning_effort`
+- `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --test chat_completions -- reasoning_effort`
+- `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --test responses -- reasoning_effort`
+- `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --test messages -- reasoning_effort`
 
 Expected: PASS.
 
@@ -357,7 +357,7 @@ A user item with text plus two images and `accepts_images = false` becomes text 
 
 - [ ] **Step 2: Run**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --test image_filter -- filter_images_for_model`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --test image_filter -- filter_images_for_model`
 
 Expected: FAIL, test binary or function missing.
 
@@ -367,11 +367,11 @@ Emit `SessionEvent::ImagesOmitted` from the turn once per user turn, not per ima
 
 - [ ] **Step 4: Run the protocol test, then the shell occupancy test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --test image_filter -- filter_images_for_model`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --test image_filter -- filter_images_for_model`
 
 Expected: PASS.
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --lib -- text_only_route_ignores_image_tokens_for_compact`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --lib -- text_only_route_ignores_image_tokens_for_compact`
 
 Expected: PASS. The test sets an authoritative total that includes image tokens and asserts the text-only route stays under the compact threshold that the unfiltered total would cross.
 
@@ -428,7 +428,7 @@ Name them `route_schema_…`.
 
 - [ ] **Step 2: Run**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p chat --offline --lib -- route_schema_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p chat --offline --lib -- route_schema_`
 
 Expected: FAIL.
 
@@ -438,7 +438,7 @@ Expected: FAIL.
 
 - [ ] **Step 4: Run**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p chat --offline --lib -- route_schema_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p chat --offline --lib -- route_schema_`
 
 Expected: PASS.
 
@@ -487,7 +487,7 @@ Discovery credential rule is unchanged: `fetch_model_capabilities` already gates
 
 - [ ] **Step 2: Run**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p sampler --offline --lib -- discovery_generation_mismatch_drops_windows`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p sampler --offline --lib -- discovery_generation_mismatch_drops_windows`
 
 Expected: FAIL.
 
@@ -497,15 +497,15 @@ Expected: FAIL.
 
 - [ ] **Step 4: Run the new test, then the existing cross-origin test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p sampler --offline --lib -- discovery_generation_mismatch_drops_windows`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p sampler --offline --lib -- discovery_generation_mismatch_drops_windows`
 
 Expected: PASS.
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p sampler --offline --lib -- endpoint_update_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p sampler --offline --lib -- endpoint_update_`
 
 Expected: PASS.
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p sampler --offline --lib -- cross_origin_models_url_does_not_receive_inference_secrets_by_default`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p sampler --offline --lib -- cross_origin_models_url_does_not_receive_inference_secrets_by_default`
 
 Expected: PASS.
 
@@ -531,7 +531,7 @@ git commit -m "feat(sampler): acknowledge endpoint switches and drop stale disco
 **Interfaces:**
 - Consumes: `append_route_item`, `SamplerHandle::update_endpoint`, `ReasoningRequest`, `clamp_thinking_level`, `filter_images_for_model`, `derive_provider_scope`
 - Produces:
-  - `struct RouteSnapshot { route_name, model_id, endpoint: EndpointUpdate, reasoning: bool, startup_thinking: Option<ThinkingLevel>, thinking_map: BTreeMap<ThinkingLevel, String> }` in `shell`. `EndpointUpdate` already carries windows, `accepts_images`, and discovery fields. Nanobuild converts `ProviderCatalog` into this list. Shell does not import `nanobuild`.
+  - `struct RouteSnapshot { route_name, model_id, endpoint: EndpointUpdate, reasoning: bool, startup_thinking: Option<ThinkingLevel>, thinking_map: BTreeMap<ThinkingLevel, String> }` in `shell`. `EndpointUpdate` already carries windows, `accepts_images`, and discovery fields. Tandrio converts `ProviderCatalog` into this list. Shell does not import `tandrio`.
   - `SessionHandle::replace_routes(routes: Vec<RouteSnapshot>, default_thinking_level: ThinkingLevel)` replaces `TurnCtx.routes` and the default level. It does not change the live endpoint.
   - `SessionHandle::set_route(route_name: String, model_id: String) -> Result<(), String>` looks up `TurnCtx.routes`. The actor recomputes thinking. The UI does not pass a pre-clamped level or a hand-built `EndpointUpdate`.
   - `SessionHandle::set_effort(level: ThinkingLevel) -> Result<(), String>`
@@ -572,7 +572,7 @@ Name them `session_route_…`.
 
 - [ ] **Step 2: Run one of them**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --lib -- session_route_write_failure_keeps_endpoint`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --lib -- session_route_write_failure_keeps_endpoint`
 
 Expected: FAIL.
 
@@ -582,7 +582,7 @@ Delete the fire-and-forget `update_model` call from `apply_set_model`. Busy is c
 
 - [ ] **Step 4: Run the `session_route_` tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --lib -- session_route_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --lib -- session_route_`
 
 Expected: PASS.
 
@@ -601,10 +601,10 @@ git commit -m "feat(shell): persist routes before switching endpoints"
 - Modify: `crates/shell/src/host.rs` (write the first route; resume rebind)
 - Modify: `crates/shell/src/session/actor.rs` (rewind truncate and bind)
 - Modify: `crates/shell/src/session/compact.rs` (full-replace assembly)
-- Modify: `crates/nanobuild/src/session_ui/session_ops.rs` (`host_session_factory`)
-- Modify: `crates/nanobuild/src/session_ui/runtime.rs` (live `RouteSnapshot` slot)
+- Modify: `crates/tandrio/src/session_ui/session_ops.rs` (`host_session_factory`)
+- Modify: `crates/tandrio/src/session_ui/runtime.rs` (live `RouteSnapshot` slot)
 - Modify: `crates/chat/src/session_preview.rs` only if resume listing needs no change; route must stay invisible there
-- Test: shell or chat tests next to the existing rewind and compact tests; `crates/nanobuild/src/session_ui_tests.rs` for empty-session exit
+- Test: shell or chat tests next to the existing rewind and compact tests; `crates/tandrio/src/session_ui_tests.rs` for empty-session exit
 
 **Interfaces:**
 - Consumes: `RouteItem`, `RouteSnapshot`, `update_endpoint`, `append_route_item`, `sampling_blocked`
@@ -629,7 +629,7 @@ Behavior from spec §11:
 
 - [ ] **Step 2: Run**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --lib -- compact_keeps_last_route`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --lib -- compact_keeps_last_route`
 
 Expected: FAIL.
 
@@ -639,22 +639,22 @@ Write the new-session route in `host.rs`. Point the factory at the live snapshot
 
 - [ ] **Step 4: Run**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --lib -- compact_keeps_last_route`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --lib -- compact_keeps_last_route`
 
 Expected: PASS.
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p chat --offline --lib -- conversation_has_user_turn`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p chat --offline --lib -- conversation_has_user_turn`
 
 Expected: PASS. Existing user-turn tests must still pass under that filter.
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib -- session_exit_deletes_system_and_route_only`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib -- session_exit_deletes_system_and_route_only`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/shell/src/host.rs crates/shell/src/session/actor.rs crates/shell/src/session/compact.rs crates/chat/src/session_preview.rs crates/nanobuild/src/session_ui/session_ops.rs crates/nanobuild/src/session_ui/runtime.rs crates/nanobuild/src/session_ui_tests.rs
+git add crates/shell/src/host.rs crates/shell/src/session/actor.rs crates/shell/src/session/compact.rs crates/chat/src/session_preview.rs crates/tandrio/src/session_ui/session_ops.rs crates/tandrio/src/session_ui/runtime.rs crates/tandrio/src/session_ui_tests.rs
 git commit -m "feat(shell): restore and rewind session routes"
 ```
 
@@ -663,16 +663,16 @@ git commit -m "feat(shell): restore and rewind session routes"
 ### Task 10: Slash commands, status, settings, and footer
 
 **Files:**
-- Modify: `crates/nanobuild/src/input.rs`
-- Modify: `crates/nanobuild/src/tui/slash.rs`
-- Modify: `crates/nanobuild/src/ui/overlay.rs` (`OverlayKind::Effort`, `OverlayOpen::Effort`)
-- Create: `crates/nanobuild/src/tui/overlays/effort.rs`
-- Modify: `crates/nanobuild/src/tui/overlays/model.rs` and `crates/nanobuild/src/tui/overlays/mod.rs`
-- Modify: `crates/nanobuild/src/session_ui/overlay_build.rs`
-- Modify: `crates/nanobuild/src/session_ui/runtime.rs` (catalog warnings, live snapshot)
-- Modify: `crates/nanobuild/src/settings_menu.rs` and the settings writer in `config.rs`
-- Modify: footer label helper used by `render_footer` (search `set_model` in `crates/nanobuild/src/tui`)
-- Test: `crates/nanobuild/src/input.rs` tests, `crates/nanobuild/src/session_ui_tests.rs`, `crates/nanobuild/src/tui/slash.rs` tests
+- Modify: `crates/tandrio/src/input.rs`
+- Modify: `crates/tandrio/src/tui/slash.rs`
+- Modify: `crates/tandrio/src/ui/overlay.rs` (`OverlayKind::Effort`, `OverlayOpen::Effort`)
+- Create: `crates/tandrio/src/tui/overlays/effort.rs`
+- Modify: `crates/tandrio/src/tui/overlays/model.rs` and `crates/tandrio/src/tui/overlays/mod.rs`
+- Modify: `crates/tandrio/src/session_ui/overlay_build.rs`
+- Modify: `crates/tandrio/src/session_ui/runtime.rs` (catalog warnings, live snapshot)
+- Modify: `crates/tandrio/src/settings_menu.rs` and the settings writer in `config.rs`
+- Modify: footer label helper used by `render_footer` (search `set_model` in `crates/tandrio/src/tui`)
+- Test: `crates/tandrio/src/input.rs` tests, `crates/tandrio/src/session_ui_tests.rs`, `crates/tandrio/src/tui/slash.rs` tests
 
 **Interfaces:**
 - Consumes: `resolve_model_token`, `SessionHandle::set_route`, `SessionHandle::set_effort`, `SessionHandle::replace_routes`, `ProviderCatalog`
@@ -703,7 +703,7 @@ Commands:
 
 - [ ] **Step 2: Run**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib -- parse_effort`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib -- parse_effort`
 
 Expected: FAIL.
 
@@ -713,18 +713,18 @@ Reuse the model card's up/down/page/enter/esc behavior. Do not add search. Wire 
 
 - [ ] **Step 4: Run parse, status, and one session UI test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib -- parse_effort`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib -- parse_effort`
 
 Expected: PASS.
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib -- status_overlay_includes_thinking_input_and_max_output`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib -- status_overlay_includes_thinking_input_and_max_output`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/input.rs crates/nanobuild/src/tui/slash.rs crates/nanobuild/src/ui/overlay.rs crates/nanobuild/src/tui/overlays/effort.rs crates/nanobuild/src/tui/overlays/model.rs crates/nanobuild/src/tui/overlays/mod.rs crates/nanobuild/src/session_ui/overlay_build.rs crates/nanobuild/src/session_ui/runtime.rs crates/nanobuild/src/settings_menu.rs crates/nanobuild/src/config.rs
+git add crates/tandrio/src/input.rs crates/tandrio/src/tui/slash.rs crates/tandrio/src/ui/overlay.rs crates/tandrio/src/tui/overlays/effort.rs crates/tandrio/src/tui/overlays/model.rs crates/tandrio/src/tui/overlays/mod.rs crates/tandrio/src/session_ui/overlay_build.rs crates/tandrio/src/session_ui/runtime.rs crates/tandrio/src/settings_menu.rs crates/tandrio/src/config.rs
 git commit -m "feat(tui): add /effort and qualified /model"
 ```
 

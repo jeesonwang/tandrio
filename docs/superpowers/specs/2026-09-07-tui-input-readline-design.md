@@ -2,7 +2,7 @@
 
 日期：2026-09-07  
 状态：已确认  
-范围：nanobuild TUI 输入框的命令行编辑快捷键、Ctrl-Z undo、Esc 双击清空或打开 rewind。  
+范围：Tandrio TUI 输入框的命令行编辑快捷键、Ctrl-Z undo、Esc 双击清空或打开 rewind。\
 修订：`/rewind` 后面的文字忽略，仍打开 picker。见 `2026-09-24-rewind-picker-only-design.md`。Esc 仍发出无参数的 `Line("/rewind")`。  
 参考：Grok Build `xai-ratatui-textarea` 的 `classify_key_event` / undo 分批，以及 `AgentView::try_handle_esc_policy`。  
 取代：`2026-08-26-tui-interaction-and-rendering-design.md` §5.2 中「Input 下无斜杠卡时 Esc 进入 Scrollback」和「Scrollback 下 Esc 一律返回 Input」两条。Tab 进出滚动区、斜杠卡 Esc 关卡留 buffer 的行为不变。
@@ -11,7 +11,7 @@
 
 `TuiView::handle_crossterm` 把所有带 `CONTROL` 的按键拦在输入框之前：只处理权限卡 Ctrl-F、Ctrl-C、Ctrl-D，其余直接丢掉。因此 Ctrl-A / Ctrl-E / Ctrl-W / Ctrl-U 等 readline 编辑键不会到达 `InputBox`。`InputBox` 目前只有按字符移动、逻辑行首尾（Home/End）、退格删除、历史和斜杠补全。Esc 在输入焦点下除关闭斜杠浮层外无操作，不能清空草稿。
 
-Grok Build 把编辑交给 textarea 的 `EditCommand`，Esc 走独立双击策略：有草稿则 800ms 内再按一次清空，空框且有对话则再按一次打开 rewind。nanobuild 不引入该 textarea crate，在现有 `InputBox` 上复刻同一套语义。
+Grok Build 把编辑交给 textarea 的 `EditCommand`，Esc 走独立双击策略：有草稿则 800ms 内再按一次清空，空框且有对话则再按一次打开 rewind。Tandrio 不引入该 textarea crate，在现有 `InputBox` 上复刻同一套语义。
 
 ## 目标
 
@@ -41,7 +41,7 @@ Grok Build 把编辑交给 textarea 的 `EditCommand`，Esc 走独立双击策�
 | Ctrl-D | 非空向前删一字，空则 `Eof` | readline 惯例；改掉「Ctrl-D 永远 EOF」 |
 | Ctrl-C | 始终 `InputEvent::CtrlC` | 不学 Grok「先清空再取消」 |
 | Ctrl-F | 权限卡打开时展开/折叠；否则前进一格 | 与现有权限卡手势共存 |
-| 找回误清的草稿 | Esc-Esc 清空作为可 undo 的一步 | nanobuild 没有 stash |
+| 找回误清的草稿 | Esc-Esc 清空作为可 undo 的一步 | Tandrio 没有 stash |
 | 滚动区 Esc | 有草稿：回 Input；空框+有 User：参与 rewind 双击 | 用户确认对齐 Grok rewind；Tab 仍进出滚动区 |
 
 ## 用户可见行为
@@ -173,7 +173,7 @@ impl InputBox {
 
 权限 / rewind / session picker 打开时，带 `CONTROL`、`ALT`、`SUPER` 或 `META` 的字符键不得当作 `y` / `a` / `n` 或数字选项。今天这些浮层按 `KeyCode::Char` 匹配、不看修饰键；放开顶层 CONTROL 拦截后，若不加这道过滤，Ctrl-A / Ctrl-N 会误触 Accept / No。白名单仍只有权限卡 Ctrl-F 与全局 Ctrl-C。
 
-输入焦点下，映射表以外的 CONTROL / ALT / SUPER / META 字符键吞掉，不得插入对应字母。Grok textarea 对未分类和弦返回 `None`；nanobuild 去掉顶层 CONTROL 拦截后，若仍走现有 `Char(c) if !c.is_control()`，Ctrl-L / Ctrl-R 会把 `l`/`r` 打进缓冲。
+输入焦点下，映射表以外的 CONTROL / ALT / SUPER / META 字符键吞掉，不得插入对应字母。Grok textarea 对未分类和弦返回 `None`；Tandrio 去掉顶层 CONTROL 拦截后，若仍走现有 `Char(c) if !c.is_control()`，Ctrl-L / Ctrl-R 会把 `l`/`r` 打进缓冲。
 
 ## Undo / Redo
 
@@ -263,7 +263,7 @@ struct PendingEsc {
 
 ## 测试
 
-全部走现有 `cargo test -p nanobuild --lib`。不强制 PTY。
+全部走现有 `cargo test -p tandrio --lib`。不强制 PTY。
 
 **`input_box.rs`**
 
@@ -303,15 +303,15 @@ struct PendingEsc {
 
 | 文件 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/tui/input_box.rs` | 词/行编辑、undo 栈、`WordStyle` |
-| `crates/nanobuild/src/tui/app.rs` | CONTROL 白名单、Esc 状态机、按键到 `InputBox` 的映射 |
-| `crates/nanobuild/src/tui/transcript.rs` | 如需，提供 `has_user_entry()`；也可在 app 侧直接扫描 `entries()` |
+| `crates/tandrio/src/tui/input_box.rs` | 词/行编辑、undo 栈、`WordStyle` |
+| `crates/tandrio/src/tui/app.rs` | CONTROL 白名单、Esc 状态机、按键到 `InputBox` 的映射 |
+| `crates/tandrio/src/tui/transcript.rs` | 如需，提供 `has_user_entry()`；也可在 app 侧直接扫描 `entries()` |
 | 本 spec | 行为契约 |
 
 不新增 `InputEvent` 变体。不改 `session_ui` 的 `/rewind` 处理，除非现有 busy/空列表路径在 TUI 双击下缺少覆盖测试。
 
 ## 实现约束
 
-- 编辑语义以 Grok Build `classify_key_event` 与 textarea undo 分批为准，但代码留在 nanobuild 树内。
+- 编辑语义以 Grok Build `classify_key_event` 与 textarea undo 分批为准，但代码留在 Tandrio 树内。
 - 不解析 `summary` / `prompt_text` 做展示（本功能不触及工具卡）。
-- 提交前 `cargo fmt`、`cargo test -p nanobuild --lib tui::`、`cargo clippy -p nanobuild --all-targets -- -D warnings`。
+- 提交前 `cargo fmt`、`cargo test -p tandrio --lib tui::`、`cargo clippy -p tandrio --all-targets -- -D warnings`。

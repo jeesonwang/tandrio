@@ -19,7 +19,7 @@
 - Cursor: no extra `PaintedLine`; do not wrap live text at `width-1`. Padding cell = bg wash only (`fg = FG`). Full line = last grapheme fg only. 15-tick cosine, tick 0 = trough. Peak 55% `BACKGROUND→RUNNING`, trough 15%.
 - Visible status must be `Responding…` (`TurnStatus::streaming_reply_active`) to pulse. Thought / tools / composer / history assistants stay unchanged.
 - Do not change footer permission-word colors, Shift+Tab order, `permission_label`, status-line sweep, queue list, or actor.
-- One cargo invocation per step, at most one TESTNAME (shared prefix allowed). `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. `cargo test -p nanobuild --lib -- <filter>` (never `--bin nanobuild`, never `--workspace`).
+- One cargo invocation per step, at most one TESTNAME (shared prefix allowed). `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. `cargo test -p tandrio --lib -- <filter>` (never `--bin tandrio`, never `--workspace`).
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer. Do not stage leftover compaction or unrelated queue spec/plan files.
 - rustc 1.85: type closures that would hit E0282; name lifetimes on returned spans if E0106.
 
@@ -27,20 +27,20 @@
 
 | File | Responsibility |
 | --- | --- |
-| `crates/nanobuild/src/ui/snapshots.rs` | `ToastKind` next to `SystemKind` |
-| `crates/nanobuild/src/ui/session_view.rs` | `toast(..., kind: ToastKind)` |
-| `crates/nanobuild/src/tui/mod.rs` | Re-export `ToastKind`; `NullView::toast` |
-| `crates/nanobuild/src/tui/app.rs` | `Toast.kind`, `paint_toast`, `draw_at`, `paint_entry_line` pulse, call sites, tests |
-| `crates/nanobuild/src/tui/render.rs` | Notice copy, `permission_*_kind`, `painted_assistant` caret |
-| `crates/nanobuild/src/tui/markdown.rs` | `SpanRole::StreamingCursor` / `StreamingTail` |
-| `crates/nanobuild/src/tui/transcript.rs` | `Assistant.live`, `finish_assistant` |
-| `crates/nanobuild/src/tui/turn_status.rs` | `animation_tick()`, `streaming_reply_active()` |
-| `crates/nanobuild/src/session_ui/overlay_build.rs` | `ephemeral_info` kind; `model_notice` Danger; `notify_user` map |
-| `crates/nanobuild/src/session_ui/commands.rs` | Permission + `/steer` kinds |
-| `crates/nanobuild/src/session_ui/input.rs` | Cycle kind + busy/rewind Danger |
-| `crates/nanobuild/src/session_ui/mod.rs` | `ModelProbe::toast`; notice tests |
-| `crates/nanobuild/src/session_ui_tests.rs` | `RecordingView::toast`; slash/Shift+Tab copy |
-| `crates/nanobuild/src/extensions_e2e_tests.rs` | `CaptureView::toast` |
+| `crates/tandrio/src/ui/snapshots.rs` | `ToastKind` next to `SystemKind` |
+| `crates/tandrio/src/ui/session_view.rs` | `toast(..., kind: ToastKind)` |
+| `crates/tandrio/src/tui/mod.rs` | Re-export `ToastKind`; `NullView::toast` |
+| `crates/tandrio/src/tui/app.rs` | `Toast.kind`, `paint_toast`, `draw_at`, `paint_entry_line` pulse, call sites, tests |
+| `crates/tandrio/src/tui/render.rs` | Notice copy, `permission_*_kind`, `painted_assistant` caret |
+| `crates/tandrio/src/tui/markdown.rs` | `SpanRole::StreamingCursor` / `StreamingTail` |
+| `crates/tandrio/src/tui/transcript.rs` | `Assistant.live`, `finish_assistant` |
+| `crates/tandrio/src/tui/turn_status.rs` | `animation_tick()`, `streaming_reply_active()` |
+| `crates/tandrio/src/session_ui/overlay_build.rs` | `ephemeral_info` kind; `model_notice` Danger; `notify_user` map |
+| `crates/tandrio/src/session_ui/commands.rs` | Permission + `/steer` kinds |
+| `crates/tandrio/src/session_ui/input.rs` | Cycle kind + busy/rewind Danger |
+| `crates/tandrio/src/session_ui/mod.rs` | `ModelProbe::toast`; notice tests |
+| `crates/tandrio/src/session_ui_tests.rs` | `RecordingView::toast`; slash/Shift+Tab copy |
+| `crates/tandrio/src/extensions_e2e_tests.rs` | `CaptureView::toast` |
 
 Task order: 1 → 2 → 3 → 4 → 5 → 6. Do not start a task until the previous is committed.
 
@@ -49,9 +49,9 @@ Task order: 1 → 2 → 3 → 4 → 5 → 6. Do not start a task until the previ
 ### Task 1: `ToastKind` + `paint_toast`
 
 **Files:**
-- Modify: `crates/nanobuild/src/ui/snapshots.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs` (re-export only)
-- Modify: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/ui/snapshots.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs` (re-export only)
+- Modify: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - Consumes: `rgb`, `BRANCH`, `FAILED`, `WRITING`
@@ -76,7 +76,7 @@ pub enum ToastKind {
 }
 ```
 
-In `crates/nanobuild/src/tui/mod.rs` change `pub use crate::ui::{SessionView, SystemKind};` to also export `ToastKind`. Add `ToastKind` to `app.rs` `use super::{ ... SystemKind, ...}` (same list as `SystemKind`).
+In `crates/tandrio/src/tui/mod.rs` change `pub use crate::ui::{SessionView, SystemKind};` to also export `ToastKind`. Add `ToastKind` to `app.rs` `use super::{ ... SystemKind, ...}` (same list as `SystemKind`).
 
 - [ ] **Step 2: Write the failing tests** in `app.rs` `mod tests`, immediately before `paint_footer_always_approve_uses_failed`. Reuse `assert_fg_only` / `span_containing`.
 
@@ -135,7 +135,7 @@ In `crates/nanobuild/src/tui/mod.rs` change `pub use crate::ui::{SessionView, Sy
 - [ ] **Step 3: Run one test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline paint_toast_info_uses_branch
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline paint_toast_info_uses_branch
 ```
 
 Expected: compile error `cannot find function paint_toast`. Do not stub a DIM paint.
@@ -159,7 +159,7 @@ fn paint_toast(text: &str, kind: ToastKind) -> Line<'static> {
 - [ ] **Step 5: Run the six new tests** (shared prefix)
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline paint_toast_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline paint_toast_
 ```
 
 Expected: 6 passed.
@@ -167,7 +167,7 @@ Expected: 6 passed.
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/nanobuild/src/ui/snapshots.rs crates/nanobuild/src/tui/mod.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/ui/snapshots.rs crates/tandrio/src/tui/mod.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat: add paint_toast by ToastKind"
 ```
 
@@ -176,16 +176,16 @@ git commit -m "feat: add paint_toast by ToastKind"
 ### Task 2: Wire toast kind through `SessionView` and `draw_at`
 
 **Files:**
-- Modify: `crates/nanobuild/src/ui/session_view.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`
-- Modify: `crates/nanobuild/src/tui/render.rs` (kind helpers only; **do not** change notice strings yet)
-- Modify: `crates/nanobuild/src/session_ui/overlay_build.rs`
-- Modify: `crates/nanobuild/src/session_ui/commands.rs`
-- Modify: `crates/nanobuild/src/session_ui/input.rs`
-- Modify: `crates/nanobuild/src/session_ui/mod.rs`
-- Modify: `crates/nanobuild/src/session_ui_tests.rs`
-- Modify: `crates/nanobuild/src/extensions_e2e_tests.rs`
+- Modify: `crates/tandrio/src/ui/session_view.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`
+- Modify: `crates/tandrio/src/tui/render.rs` (kind helpers only; **do not** change notice strings yet)
+- Modify: `crates/tandrio/src/session_ui/overlay_build.rs`
+- Modify: `crates/tandrio/src/session_ui/commands.rs`
+- Modify: `crates/tandrio/src/session_ui/input.rs`
+- Modify: `crates/tandrio/src/session_ui/mod.rs`
+- Modify: `crates/tandrio/src/session_ui_tests.rs`
+- Modify: `crates/tandrio/src/extensions_e2e_tests.rs`
 
 **Interfaces:**
 - Consumes: `paint_toast`, `ToastKind`
@@ -258,7 +258,7 @@ pub(crate) fn ephemeral_info(view: &mut dyn SessionView, text: &str, kind: Toast
 - [ ] **Step 2: Run the test and confirm it fails to compile**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline toast_paints_kind_colors
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline toast_paints_kind_colors
 ```
 
 Expected: E0061 extra/missing argument on `toast` (still `(text, duration)`).
@@ -358,7 +358,7 @@ Do **not** change `permission_toggle_notice` / `permission_cycle_notice` strings
 - [ ] **Step 6: Run the draw test**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline toast_paints_kind_colors
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline toast_paints_kind_colors
 ```
 
 Expected: PASS
@@ -366,7 +366,7 @@ Expected: PASS
 - [ ] **Step 7: Run idle toast TTL**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline toast_renders_when_idle_and_expires_on_tick
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline toast_renders_when_idle_and_expires_on_tick
 ```
 
 Expected: PASS
@@ -374,7 +374,7 @@ Expected: PASS
 - [ ] **Step 8: Commit**
 
 ```bash
-git add crates/nanobuild/src/ui/session_view.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/mod.rs crates/nanobuild/src/tui/render.rs crates/nanobuild/src/session_ui/overlay_build.rs crates/nanobuild/src/session_ui/commands.rs crates/nanobuild/src/session_ui/input.rs crates/nanobuild/src/session_ui/mod.rs crates/nanobuild/src/session_ui_tests.rs crates/nanobuild/src/extensions_e2e_tests.rs
+git add crates/tandrio/src/ui/session_view.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/mod.rs crates/tandrio/src/tui/render.rs crates/tandrio/src/session_ui/overlay_build.rs crates/tandrio/src/session_ui/commands.rs crates/tandrio/src/session_ui/input.rs crates/tandrio/src/session_ui/mod.rs crates/tandrio/src/session_ui_tests.rs crates/tandrio/src/extensions_e2e_tests.rs
 git commit -m "feat: color TUI toasts by ToastKind"
 ```
 
@@ -383,9 +383,9 @@ git commit -m "feat: color TUI toasts by ToastKind"
 ### Task 3: Permission toast copy
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/render.rs`
-- Modify: `crates/nanobuild/src/session_ui/mod.rs`
-- Modify: `crates/nanobuild/src/session_ui_tests.rs`
+- Modify: `crates/tandrio/src/tui/render.rs`
+- Modify: `crates/tandrio/src/session_ui/mod.rs`
+- Modify: `crates/tandrio/src/session_ui_tests.rs`
 
 **Interfaces:**
 - Consumes: `permission_toggle_kind` / `permission_cycle_kind` from Task 2
@@ -457,7 +457,7 @@ Keep the `cycle_permission_mode` asserts in that test unchanged.
 - [ ] **Step 2: Run one test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline footer_queued_and_modes
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline footer_queued_and_modes
 ```
 
 Expected: FAIL on `permission_toggle_notice(true, true)` string mismatch.
@@ -488,7 +488,7 @@ Do not change `permission_label` or Shift+Tab order.
 - [ ] **Step 4: Run the render notice test**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline footer_queued_and_modes
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline footer_queued_and_modes
 ```
 
 Expected: PASS
@@ -496,7 +496,7 @@ Expected: PASS
 - [ ] **Step 5: Run the hosted/dump notice test**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline permission_toggle_toasts_in_tui_and_dumps_without_auto_approve
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline permission_toggle_toasts_in_tui_and_dumps_without_auto_approve
 ```
 
 Expected: PASS
@@ -504,7 +504,7 @@ Expected: PASS
 - [ ] **Step 6: Run slash toggle copy**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline slash_permission_modes_notice_uses_always_approve_not_auto_approve
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline slash_permission_modes_notice_uses_always_approve_not_auto_approve
 ```
 
 Expected: PASS
@@ -512,7 +512,7 @@ Expected: PASS
 - [ ] **Step 7: Run Shift+Tab cycle copy**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline shift_tab_cycle_notices_land_on_each_mode
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline shift_tab_cycle_notices_land_on_each_mode
 ```
 
 Expected: PASS
@@ -520,7 +520,7 @@ Expected: PASS
 - [ ] **Step 8: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/render.rs crates/nanobuild/src/session_ui/mod.rs crates/nanobuild/src/session_ui_tests.rs
+git add crates/tandrio/src/tui/render.rs crates/tandrio/src/session_ui/mod.rs crates/tandrio/src/session_ui_tests.rs
 git commit -m "feat: refresh permission-mode toast copy"
 ```
 
@@ -529,7 +529,7 @@ git commit -m "feat: refresh permission-mode toast copy"
 ### Task 4: `Assistant.live` + `finish_assistant`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/transcript.rs`
+- Modify: `crates/tandrio/src/tui/transcript.rs`
 
 **Interfaces:**
 - Consumes: existing `finish_thought` call sites
@@ -600,7 +600,7 @@ Also extend `text_deltas_merge_then_tool_opens_new_assistant`: first assistant `
 - [ ] **Step 2: Run one test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline assistant_live_after_text_delta
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline assistant_live_after_text_delta
 ```
 
 Expected: compile error on `live:` (field does not exist). Do not add `live` without wiring `finish_assistant`.
@@ -649,7 +649,7 @@ Any other `Assistant { ... }` struct literal in this file gets `live: false`.
 - [ ] **Step 4: Run the three new tests** (shared prefix)
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline assistant_live_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline assistant_live_
 ```
 
 Expected: 3 passed.
@@ -657,7 +657,7 @@ Expected: 3 passed.
 - [ ] **Step 5: Run the merge/tool test**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline text_deltas_merge_then_tool_opens_new_assistant
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline text_deltas_merge_then_tool_opens_new_assistant
 ```
 
 Expected: PASS
@@ -665,7 +665,7 @@ Expected: PASS
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/transcript.rs
+git add crates/tandrio/src/tui/transcript.rs
 git commit -m "feat: track live streaming Assistant entries"
 ```
 
@@ -674,9 +674,9 @@ git commit -m "feat: track live streaming Assistant entries"
 ### Task 5: Insert `StreamingCursor` / `StreamingTail` (no extra line)
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/markdown.rs`
-- Modify: `crates/nanobuild/src/tui/render.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs` (`compose_body_style` catch-all only)
+- Modify: `crates/tandrio/src/tui/markdown.rs`
+- Modify: `crates/tandrio/src/tui/render.rs`
+- Modify: `crates/tandrio/src/tui/app.rs` (`compose_body_style` catch-all only)
 
 **Interfaces:**
 - Consumes: `Assistant.live` from Task 4
@@ -799,7 +799,7 @@ If width 20 + `time: Some` still shows a timestamp (`width >= 40` is the gate; 2
 - [ ] **Step 3: Run one test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline live_assistant_appends_streaming_cursor_span
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline live_assistant_appends_streaming_cursor_span
 ```
 
 Expected: FAIL — last span is not `StreamingCursor`.
@@ -921,7 +921,7 @@ Attach **before** `apply_timestamp` so timestamp padding is not “content”. N
 - [ ] **Step 5: Run the four insert tests** (shared prefix)
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline live_assistant_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline live_assistant_
 ```
 
 Expected: 3 passed (`live_assistant_appends_*`, `live_assistant_full_width_*`, `live_assistant_cursor_*`).
@@ -929,7 +929,7 @@ Expected: 3 passed (`live_assistant_appends_*`, `live_assistant_full_width_*`, `
 - [ ] **Step 6: Run the finished-entry test**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline finished_assistant_has_no_streaming_cursor
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline finished_assistant_has_no_streaming_cursor
 ```
 
 Expected: PASS
@@ -937,7 +937,7 @@ Expected: PASS
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/markdown.rs crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/markdown.rs crates/tandrio/src/tui/render.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat: reserve streaming caret on live assistant lines"
 ```
 
@@ -946,8 +946,8 @@ git commit -m "feat: reserve streaming caret on live assistant lines"
 ### Task 6: Pulse the caret from `TurnStatus`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/turn_status.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/turn_status.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - Consumes: `SpanRole::StreamingCursor` / `StreamingTail`, existing `blend_channel` in `app.rs`
@@ -1084,7 +1084,7 @@ If `cursor_cell_after` cannot find a column whose `assembled` offset equals `nee
 - [ ] **Step 2: Run one test and confirm it fails**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline streaming_cursor_pulse_peaks_at_half_period
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline streaming_cursor_pulse_peaks_at_half_period
 ```
 
 Expected: compile error `cannot find function cursor_pulse_bg`.
@@ -1195,7 +1195,7 @@ When `streaming_reply` is false, leave compose_style output (cursor space is `FG
 - [ ] **Step 4: Run the pulse unit test**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline streaming_cursor_pulse_peaks_at_half_period
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline streaming_cursor_pulse_peaks_at_half_period
 ```
 
 Expected: PASS
@@ -1203,7 +1203,7 @@ Expected: PASS
 - [ ] **Step 5: Run the responding draw test**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline streaming_cursor_paints_while_responding
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline streaming_cursor_paints_while_responding
 ```
 
 Expected: PASS
@@ -1211,7 +1211,7 @@ Expected: PASS
 - [ ] **Step 6: Run the thought test**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline thought_does_not_paint_streaming_cursor
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline thought_does_not_paint_streaming_cursor
 ```
 
 Expected: PASS
@@ -1219,7 +1219,7 @@ Expected: PASS
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/turn_status.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/turn_status.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat: pulse streaming caret on Responding assistant text"
 ```
 

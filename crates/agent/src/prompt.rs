@@ -14,15 +14,15 @@ const ADDITIONAL_AGENTS_HINT: &str =
 /// Built-in system prompt body (`templates/prompt.md`).
 pub const BUILTIN_SYSTEM_PROMPT: &str = include_str!("../templates/prompt.md");
 
-pub fn nanobuild_user_dir() -> Option<PathBuf> {
-    match std::env::var_os("NANOBUILD_HOME") {
+pub fn tandrio_user_dir() -> Option<PathBuf> {
+    match std::env::var_os("TANDRIO_HOME") {
         Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
-        _ => dirs::home_dir().map(|h| h.join(".nanobuild")),
+        _ => dirs::home_dir().map(|h| h.join(".tandrio")),
     }
 }
 
 pub fn collect_agents_md(cwd: &Path) -> String {
-    collect_agents_md_with_user_dir(cwd, nanobuild_user_dir().as_deref())
+    collect_agents_md_with_user_dir(cwd, tandrio_user_dir().as_deref())
 }
 
 pub fn collect_agents_md_with_user_dir(cwd: &Path, user_dir: Option<&Path>) -> String {

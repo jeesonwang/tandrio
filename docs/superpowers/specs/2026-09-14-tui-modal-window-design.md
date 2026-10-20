@@ -48,7 +48,7 @@
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
 | 形态 | 共享 chrome + 共享分组列表，四份内容 | Grok 也是一份 `ModalWindow`、多份内容；四套边框会漂 |
-| Tab | 无 | 用户明确不要多 Tab；nanobuild 没有 Hooks/Plugins |
+| Tab | 无 | 用户明确不要多 Tab；Tandrio 没有 Hooks/Plugins |
 | 范围 | 只改 Skills / MCP / Resume / Help | 目录型长列表才需要搜索+分组 |
 | 尺寸 | Skills/MCP/Help = Grok `large()`；Resume = 近全屏（屏减 2） | `large()` 比 `medium()` 矮，对话更塞；全屏才能一次放下详情。见 fullscreen spec |
 | 关闭 `[X]` | ASCII `[X]`，点它关窗 | 用户截图是 `[X]`；不引入 Grok `✗` 在部分终端变 tofu |
@@ -107,7 +107,7 @@ extensions_ui         纯函数：分组枚举、分类、组头文案、skill �
 | 位置 | 水平居中、垂直居中 | `(1, 1)` |
 | 内边距 | `h_pad=2`，内容上方 `v_pad=2`，底栏至少 2 行 | `v_pad=1`，其余同左 |
 
-先 `Clear` 整个窗矩形，再画 `BorderType::Rounded` 边框（nanobuild 卡片同款圆角，不是 Grok 直角）。边框色用现有 `DIM`；标题加粗，夹在顶边 `─` 里，形如 `─ Skills ─`。Resume 近全屏细则见 fullscreen spec。
+先 `Clear` 整个窗矩形，再画 `BorderType::Rounded` 边框（Tandrio 卡片同款圆角，不是 Grok 直角）。边框色用现有 `DIM`；标题加粗，夹在顶边 `─` 里，形如 `─ Skills ─`。Resume 近全屏细则见 fullscreen spec。
 
 右上顶边画 5 格 ` [X] `（含两侧空格）。点击该矩形关窗。
 
@@ -257,16 +257,16 @@ MCP 展开后的工具行仍不可选：符号槽留空，标题列再缩进 2 �
 
 组顺序：`Project` → `User` → `Config` → `Diagnostics`。名词：`skill` / `skills`（`n==1` 用单数）；Diagnostics 用 `Diagnostics (n)`，不加 skill。
 
-分类发生在 **session_ui 组快照时**，写入每条 Skill 的组枚举。视图只读快照，不调用 `classify_skill_source`，不读 `NANOBUILD_HOME`。`open_skills_overlay` / `build_skills_overlay` 使用 `SessionWiring.skill_user_dir` 与 `skill_home`（与发现层同一份，不是 `dirs::home_dir()` 再猜一遍）。按 `Path` 比较，不要对 `display()` 字符串做后缀：
+分类发生在 **session_ui 组快照时**，写入每条 Skill 的组枚举。视图只读快照，不调用 `classify_skill_source`，不读 `TANDRIO_HOME`。`open_skills_overlay` / `build_skills_overlay` 使用 `SessionWiring.skill_user_dir` 与 `skill_home`（与发现层同一份，不是 `dirs::home_dir()` 再猜一遍）。按 `Path` 比较，不要对 `display()` 字符串做后缀：
 
 | 组 | 规则（先匹配先生效） |
 | --- | --- |
-| User | 扫描根 **等于** `{user_dir}/skills`（默认 `~/.nanobuild/skills` 或 `$NANOBUILD_HOME/skills`）或 `{home}/.agents/skills` |
-| Project | 其余扫描根的末两段组件是 `.nanobuild`+`skills` 或 `.agents`+`skills`（cwd 与 git 祖先层） |
+| User | 扫描根 **等于** `{user_dir}/skills`（默认 `~/.tandrio/skills` 或 `$TANDRIO_HOME/skills`）或 `{home}/.agents/skills` |
+| Project | 其余扫描根的末两段组件是 `.tandrio`+`skills` 或 `.agents`+`skills`（cwd 与 git 祖先层） |
 | Config | `config.paths` 展开后的其余根 |
 | Diagnostics | `SkillDiagnostic` 行，永远最后 |
 
-`~/.nanobuild/skills` 是 User，不是 Project：必须先比 `user_dir`，不能只看末两段。
+`~/.tandrio/skills` 是 User，不是 Project：必须先比 `user_dir`，不能只看末两段。
 
 叶子行折叠时：`name`（关掉则后面跟徽章）+ 短来源（扫描根 `SkillInfo.source`）+ 截断 description，当作预览。`←`/`→` 展开后，标题行只留 `name`（和徽章，若有）+ 短来源；完整 description 只画在标题下面的详情里，标题上不再留截断预览。再折叠后预览回到标题行。`inner_width < 40`：只画 name（和徽章，若有）。否则折叠时来源与描述争剩余宽度，描述截到 `min(60, 剩余)`，超出加 `…`。路径（以及折叠时的描述）跟在标题块后空 2 格，**不要**走共用 painter 的贴右逻辑。诊断行同样 FollowTitle。折叠时标题是父目录名（取得到才写）+ kind + 截断 message（与 kind 相同则不写 message），右侧是短路径。展开后标题去掉 message，完整 message 只出现在详情里；message 为空或与 kind 相同时没有详情。再折叠后 message 回到标题。
 
@@ -328,7 +328,7 @@ Enter：叶子恢复并关窗（展开着也 resume）。`d` 再 `y` 删除其�
   │ Session:    {title} ({id})
   │ Created:    17 minutes ago · 2026-05-02 14:31:08
   │ Updated:    now · 2026-05-02 14:48:19
-  │ Directory:  ~/work/ossp/nanobuild
+  │ Directory:  ~/work/ossp/tandrio
   │ Branch:     main
   │
   │ Conversation:
@@ -412,7 +412,7 @@ busy、toast、写盘、`saved to config; press r to apply`：overlay spec §5 �
 **空态（画在 content，不是底卡标题）：**
 
 - Skills 无条目且无诊断：`No skills found` + 现有放置路径说明
-- MCP 无服务器：`No MCP servers configured` + `Add [mcp_servers.<name>] in ~/.nanobuild/config.toml`
+- MCP 无服务器：`No MCP servers configured` + `Add [mcp_servers.<name>] in ~/.tandrio/config.toml`
 - 搜索无命中：`No matches`
 - Help 不会空（至少两组）
 - Resume 无条目：不打开窗
@@ -491,7 +491,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 **分组（纯函数）**
 
 - `{user_dir}/skills` 与 `{home}/.agents/skills` → User
-- `{cwd}/.nanobuild/skills`、`{cwd}/.agents/skills`、git 祖先同名 → Project
+- `{cwd}/.tandrio/skills`、`{cwd}/.agents/skills`、git 祖先同名 → Project
 - `config.paths` 的其它根 → Config
 - 诊断 → Diagnostics；空组不出现
 - MCP：Ready+Connecting / Failed+AuthRequired / Disabled+Stopped
@@ -558,7 +558,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 | W1 | `/skills` `/mcps` `/help` 打开居中圆角浮窗；`/resume` 近全屏（四周 1 格）；transcript 从缝里露出来；无底卡 |
 | W2 | 无 Tab；四窗互斥 |
 | W3 | 搜索栏空态 ` / to search`；其下一行 `─`；按 `/`（或 ↑ / 点击）进入搜索 |
-| W4 | Skills 按 Project/User/Config/Diagnostics；`~/.nanobuild/skills` 在 User |
+| W4 | Skills 按 Project/User/Config/Diagnostics；`~/.tandrio/skills` 在 User |
 | W5 | MCP 按 Ready / Needs attention / Disabled |
 | W6 | Resume 无 Today / This week / Older；按 mtime 平铺 |
 | W7 | Help 按 Keyboard / Commands；session id 在字幕 |
@@ -604,7 +604,7 @@ Skills 快照：`SkillsOverlayItem::Skill { skill, group: SkillModalGroup }`（�
 2. Skills `[disabled]` + 右栏 FollowTitle
 3. Resume 去时间分组 + `←`/`→` 展开详情
 
-验收：W3、W6、W19、W20；`cargo test -p nanobuild --lib --offline`。
+验收：W3、W6、W19、W20；`cargo test -p tandrio --lib --offline`。
 
 ## 14. Open Questions
 

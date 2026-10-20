@@ -34,7 +34,7 @@ impl ClientHandler for ListChangedHandler {
     fn get_info(&self) -> ClientInfo {
         ClientInfo::new(
             Default::default(),
-            Implementation::new("nanobuild", env!("CARGO_PKG_VERSION")),
+            Implementation::new("tandrio", env!("CARGO_PKG_VERSION")),
         )
     }
 

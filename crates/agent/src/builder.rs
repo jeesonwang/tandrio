@@ -6,7 +6,7 @@ use tools::{build_gitignore, startup_dir_chain, ToolBridge, AGENTS_MD_FILENAME};
 use crate::agent::Agent;
 use crate::config::AgentDefinition;
 use crate::prompt::{
-    nanobuild_user_dir, render_delegation_prompt, render_environment_context, DelegationPromptMode,
+    render_delegation_prompt, render_environment_context, tandrio_user_dir, DelegationPromptMode,
 };
 
 pub struct AgentBuilder {
@@ -57,7 +57,7 @@ impl AgentBuilder {
 fn seed_agents_md_tracker(tools: &ToolBridge, cwd: &std::path::Path) {
     let (git_root, chain) = startup_dir_chain(cwd);
     let mut initial_paths = Vec::new();
-    if let Some(dir) = nanobuild_user_dir() {
+    if let Some(dir) = tandrio_user_dir() {
         let path = dir.join(AGENTS_MD_FILENAME);
         if path.is_file() {
             initial_paths.push(path);

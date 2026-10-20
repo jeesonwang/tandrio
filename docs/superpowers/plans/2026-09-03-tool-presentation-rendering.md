@@ -1,10 +1,10 @@
-# nanobuild TUI Tool Presentation Rendering Implementation Plan
+# Tandrio TUI Tool Presentation Rendering Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 为 nanobuild 当前 8 个工具建立结构化、可扩展的 TUI 展示层，并为 Bash/后台任务保留真实 ANSI 与终端进度行为。
+**Goal:** 为 Tandrio 当前 8 个工具建立结构化、可扩展的 TUI 展示层，并为 Bash/后台任务保留真实 ANSI 与终端进度行为。
 
-**Architecture:** `nanobuild-tools` 产生独立于模型文本的 `ToolDisplayData`，`nanobuild-shell` 通过 `SessionEvent` 传递，`TranscriptModel` 保存并由分类 renderer 消费。公共卡片层统一边框、间距、换行、截断、选择与缓存；Execute、Edit、Read、Search、List、Task 和 Generic renderer 仅实现各自内容语义。Generic 是 renderer profile，不是 `ToolDisplayData` 变体。分组 Read/List 不把成员压成一条丢失 display 的合成记录，renderer 按成员展示数据绘制。
+**Architecture:** `tandrio-tools` 产生独立于模型文本的 `ToolDisplayData`，`tandrio-shell` 通过 `SessionEvent` 传递，`TranscriptModel` 保存并由分类 renderer 消费。公共卡片层统一边框、间距、换行、截断、选择与缓存；Execute、Edit、Read、Search、List、Task 和 Generic renderer 仅实现各自内容语义。Generic 是 renderer profile，不是 `ToolDisplayData` 变体。分组 Read/List 不把成员压成一条丢失 display 的合成记录，renderer 按成员展示数据绘制。
 
 **Tech Stack:** Rust 2021、ratatui 0.29、crossterm 0.28、syntect 5.3.0、vte 0.15.0、unicode-segmentation、unicode-width、similar 2、regex 1。
 
@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - 覆盖 `bash`、`read_file`、`list_dir`、`grep`、`write_file`、`search_replace`、`get_task_output`、`kill_task`；未知工具必须回退 Generic。
-- 不实现 nanobuild 尚不存在的 Web、Memory、Hook 工具。
+- 不实现 Tandrio 尚不存在的 Web、Memory、Hook 工具。
 - 不改变工具给模型返回的 `prompt_text`，展示数据只供 session/TUI 使用。
 - 普通 Bash `git diff` 不由 TUI 二次着色；只有命令自身输出 ANSI 时才显示颜色。
 - Edit renderer 的结构化 diff 主动显示语义色、双侧行号和代码高亮。
@@ -29,29 +29,29 @@
 
 ## File Structure
 
-- Create `crates/nanobuild-tools/src/presentation.rs`: 工具展示数据、状态、diff/search/list/task 结构、UTF-8 容量上限和 `started_display`。
-- Modify `crates/nanobuild-tools/src/tool.rs`: `ToolRunResult` 增加可选展示数据和构造方法。
-- Modify `crates/nanobuild-tools/src/implementations/*.rs`: Task 1 只把 struct 字面量换成 builder；Bash 成功/后台路径在 Task 1 挂上 `ExecuteDisplay`；其余工具的 finished display 在对应后续任务产生。
-- Modify `crates/nanobuild-shell/src/session/events.rs`: started/finished 事件携带可选展示数据。
-- Modify `crates/nanobuild-shell/src/session/tool_calls.rs`: 从调用参数建立 started 展示数据，转发 finished 展示数据，并用 `ExecuteDisplay.task_id` 挂后台 pump。
-- Modify `crates/nanobuild/src/tui/transcript.rs`: `TranscriptEntry::Tool` 保存、合并和恢复展示数据；Execute/Task 保留 VTE 所需控制字节。
-- Create `crates/nanobuild/src/tui/tool_display.rs`: renderer profile 分派、公共逻辑行类型和 Generic 回退。
-- Create `crates/nanobuild/src/tui/tool_renderers/{execute,edit,read,search,list,task}.rs`: 各工具的逻辑行生成器。
-- Create `crates/nanobuild/src/tui/syntax_highlight.rs`: Bash 与文件语法高亮、缓存和纯文本回退。
-- Create `crates/nanobuild/src/tui/terminal_output.rs`: 有界 VTE 终端模型、styled/plain 双输出。
-- Modify `crates/nanobuild/src/tui/markdown.rs`: span 支持显式前景、背景和终端修饰；语义辅助色与 ANSI dim 分开。
-- Modify `crates/nanobuild/src/tui/render.rs`: 接入公共框架与 renderer，删除 Bash 文本 diff 推断；正文使用主前景色。
-- Modify `crates/nanobuild/src/tui/app.rs`: 把扩展 span 样式映射到 ratatui；`LineStyle::ToolOutput` 使用 `FG`。
-- Modify `crates/nanobuild/src/tui/scrollback.rs`: 分组卡片保留成员条目；缓存 renderer 输出，并保证高度、选择和绘制同源。
-- Modify `crates/nanobuild/src/tui/wrap.rs`: 增加 hanging indent / gutter 续行 API，不回退 `9cf0150` 的路径换行修复。
-- Modify root `Cargo.toml` and `crates/nanobuild/Cargo.toml`: 加入 syntect 5.3.0 与 vte 0.15.0。
+- Create `crates/tandrio-tools/src/presentation.rs`: 工具展示数据、状态、diff/search/list/task 结构、UTF-8 容量上限和 `started_display`。
+- Modify `crates/tandrio-tools/src/tool.rs`: `ToolRunResult` 增加可选展示数据和构造方法。
+- Modify `crates/tandrio-tools/src/implementations/*.rs`: Task 1 只把 struct 字面量换成 builder；Bash 成功/后台路径在 Task 1 挂上 `ExecuteDisplay`；其余工具的 finished display 在对应后续任务产生。
+- Modify `crates/tandrio-shell/src/session/events.rs`: started/finished 事件携带可选展示数据。
+- Modify `crates/tandrio-shell/src/session/tool_calls.rs`: 从调用参数建立 started 展示数据，转发 finished 展示数据，并用 `ExecuteDisplay.task_id` 挂后台 pump。
+- Modify `crates/tandrio/src/tui/transcript.rs`: `TranscriptEntry::Tool` 保存、合并和恢复展示数据；Execute/Task 保留 VTE 所需控制字节。
+- Create `crates/tandrio/src/tui/tool_display.rs`: renderer profile 分派、公共逻辑行类型和 Generic 回退。
+- Create `crates/tandrio/src/tui/tool_renderers/{execute,edit,read,search,list,task}.rs`: 各工具的逻辑行生成器。
+- Create `crates/tandrio/src/tui/syntax_highlight.rs`: Bash 与文件语法高亮、缓存和纯文本回退。
+- Create `crates/tandrio/src/tui/terminal_output.rs`: 有界 VTE 终端模型、styled/plain 双输出。
+- Modify `crates/tandrio/src/tui/markdown.rs`: span 支持显式前景、背景和终端修饰；语义辅助色与 ANSI dim 分开。
+- Modify `crates/tandrio/src/tui/render.rs`: 接入公共框架与 renderer，删除 Bash 文本 diff 推断；正文使用主前景色。
+- Modify `crates/tandrio/src/tui/app.rs`: 把扩展 span 样式映射到 ratatui；`LineStyle::ToolOutput` 使用 `FG`。
+- Modify `crates/tandrio/src/tui/scrollback.rs`: 分组卡片保留成员条目；缓存 renderer 输出，并保证高度、选择和绘制同源。
+- Modify `crates/tandrio/src/tui/wrap.rs`: 增加 hanging indent / gutter 续行 API，不回退 `9cf0150` 的路径换行修复。
+- Modify root `Cargo.toml` and `crates/tandrio/Cargo.toml`: 加入 syntect 5.3.0 与 vte 0.15.0。
 
 ### Task 0: Confirm Existing TUI Baseline
 
 **Files:**
-- Verify only: `crates/nanobuild/src/tui/app.rs`
-- Verify only: `crates/nanobuild/src/tui/render.rs`
-- Verify only: `crates/nanobuild/src/tui/wrap.rs`
+- Verify only: `crates/tandrio/src/tui/app.rs`
+- Verify only: `crates/tandrio/src/tui/render.rs`
+- Verify only: `crates/tandrio/src/tui/wrap.rs`
 
 **Interfaces:**
 - Consumes: commit `9cf0150` 已包含的卡片间距、diff 边界、搜索行号和路径换行修复。
@@ -63,7 +63,7 @@
 git rev-parse --verify 9cf0150
 git merge-base --is-ancestor 9cf0150 HEAD
 git status --short
-git diff --stat -- crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/wrap.rs
+git diff --stat -- crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/render.rs crates/tandrio/src/tui/wrap.rs
 git diff --check
 ```
 
@@ -73,7 +73,7 @@ Expected: `9cf0150` exists and is an ancestor of `HEAD`. The three TUI files hav
 
 ```bash
 cargo fmt --all -- --check
-cargo test -p nanobuild --lib tui::
+cargo test -p tandrio --lib tui::
 ```
 
 Expected: both commands exit 0. If either fails, stop and report the exact failure as a pre-existing baseline issue. Do not commit.
@@ -81,15 +81,15 @@ Expected: both commands exit 0. If either fails, stop and report the exact failu
 ### Task 1: Tool Display Contract
 
 **Files:**
-- Create: `crates/nanobuild-tools/src/presentation.rs`
-- Modify: `crates/nanobuild-tools/src/lib.rs`
-- Modify: `crates/nanobuild-tools/src/tool.rs`
-- Modify: `crates/nanobuild-tools/src/dispatch.rs`
-- Modify: `crates/nanobuild-tools/src/bridge.rs`
-- Modify: `crates/nanobuild-tools/src/implementations/{bash,read_file,list_dir,grep,write_file,search_replace,task_output,kill_task}.rs`
-- Modify: `crates/nanobuild-tools/tests/bash.rs`
-- Modify: `crates/nanobuild-tools/tests/bridge.rs`
-- Test: inline unit tests in `crates/nanobuild-tools/src/presentation.rs`
+- Create: `crates/tandrio-tools/src/presentation.rs`
+- Modify: `crates/tandrio-tools/src/lib.rs`
+- Modify: `crates/tandrio-tools/src/tool.rs`
+- Modify: `crates/tandrio-tools/src/dispatch.rs`
+- Modify: `crates/tandrio-tools/src/bridge.rs`
+- Modify: `crates/tandrio-tools/src/implementations/{bash,read_file,list_dir,grep,write_file,search_replace,task_output,kill_task}.rs`
+- Modify: `crates/tandrio-tools/tests/bash.rs`
+- Modify: `crates/tandrio-tools/tests/bridge.rs`
+- Test: inline unit tests in `crates/tandrio-tools/src/presentation.rs`
 
 **Interfaces:**
 - Consumes: existing `ToolRunResult { ok, prompt_text, summary }` and JSON tool arguments.
@@ -102,7 +102,7 @@ Expected: both commands exit 0. If either fails, stop and report the exact failu
 Run:
 
 ```bash
-git diff --stat -- crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/wrap.rs
+git diff --stat -- crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/render.rs crates/tandrio/src/tui/wrap.rs
 git diff --check
 ```
 
@@ -142,7 +142,7 @@ fn malformed_started_args_return_none() {
 }
 ```
 
-In `crates/nanobuild-tools/tests/bash.rs` add:
+In `crates/tandrio-tools/tests/bash.rs` add:
 
 ```rust
 #[tokio::test]
@@ -178,8 +178,8 @@ Adapt `test_bridge` / `test_ctx` to the helpers already used by `background_retu
 Run:
 
 ```bash
-cargo test -p nanobuild-tools presentation::tests -- --nocapture
-cargo test -p nanobuild-tools --test bash background_bash_finished_display_includes_task_id -- --nocapture
+cargo test -p tandrio-tools presentation::tests -- --nocapture
+cargo test -p tandrio-tools --test bash background_bash_finished_display_includes_task_id -- --nocapture
 ```
 
 Expected: FAIL because `presentation`, `started_display`, and `ToolRunResult.display` do not exist.
@@ -337,7 +337,7 @@ Map `KillOutcome` later as `Killed` / `AlreadyExited` / `NotFound`.
 
 Add `ToolRunResult.display: Option<ToolDisplayData>`. Implement `ToolRunResult::new(ok, prompt_text, summary)` with `display: None`, and `with_display(self, display) -> Self`. Replace every existing struct literal, including `permission_denied`, `dispatch.rs` invalid-args, `bridge.rs` missing-tool, and scripted tools in `tests/bash.rs` / `tests/bridge.rs`. Error paths stay display-free. `prompt_text` and `summary` remain byte-for-byte unchanged.
 
-Export `presentation` items from `crates/nanobuild-tools/src/lib.rs`.
+Export `presentation` items from `crates/tandrio-tools/src/lib.rs`.
 
 - [ ] **Step 5: Implement started metadata extraction and bash finished display**
 
@@ -378,8 +378,8 @@ Foreground success may attach `ExecuteDisplay { command, task_id: None }` or lea
 Run:
 
 ```bash
-cargo test -p nanobuild-tools presentation::tests
-cargo test -p nanobuild-tools
+cargo test -p tandrio-tools presentation::tests
+cargo test -p tandrio-tools
 ```
 
 Expected: PASS, including `tests/bash.rs` and `tests/bridge.rs`. Existing tool-result assertions remain unchanged because `prompt_text` and `summary` are unchanged.
@@ -387,7 +387,7 @@ Expected: PASS, including `tests/bash.rs` and `tests/bridge.rs`. Existing tool-r
 - [ ] **Step 7: Commit the contract**
 
 ```bash
-git add crates/nanobuild-tools/src/presentation.rs crates/nanobuild-tools/src/lib.rs crates/nanobuild-tools/src/tool.rs crates/nanobuild-tools/src/dispatch.rs crates/nanobuild-tools/src/bridge.rs crates/nanobuild-tools/src/implementations crates/nanobuild-tools/tests/bash.rs crates/nanobuild-tools/tests/bridge.rs
+git add crates/tandrio-tools/src/presentation.rs crates/tandrio-tools/src/lib.rs crates/tandrio-tools/src/tool.rs crates/tandrio-tools/src/dispatch.rs crates/tandrio-tools/src/bridge.rs crates/tandrio-tools/src/implementations crates/tandrio-tools/tests/bash.rs crates/tandrio-tools/tests/bridge.rs
 git diff --cached --check
 git commit -m "feat(tools): add structured display contract"
 ```
@@ -395,17 +395,17 @@ git commit -m "feat(tools): add structured display contract"
 ### Task 2: Session Transport and Transcript Storage
 
 **Files:**
-- Modify: `crates/nanobuild-shell/src/session/events.rs`
-- Modify: `crates/nanobuild-shell/src/session/tool_calls.rs`
-- Modify: `crates/nanobuild-shell/tests/turn_loop.rs`
-- Modify: `crates/nanobuild-shell/tests/agents_md_discovery.rs`
-- Modify: `crates/nanobuild-shell/tests/cancel.rs`
-- Modify: `crates/nanobuild/src/headless.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/render.rs`
-- Modify: `crates/nanobuild/src/tui/scrollback.rs`
-- Modify: `crates/nanobuild/src/tui/transcript.rs`
-- Modify: `crates/nanobuild/src/tui/turn_status.rs`
+- Modify: `crates/tandrio-shell/src/session/events.rs`
+- Modify: `crates/tandrio-shell/src/session/tool_calls.rs`
+- Modify: `crates/tandrio-shell/tests/turn_loop.rs`
+- Modify: `crates/tandrio-shell/tests/agents_md_discovery.rs`
+- Modify: `crates/tandrio-shell/tests/cancel.rs`
+- Modify: `crates/tandrio/src/headless.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/render.rs`
+- Modify: `crates/tandrio/src/tui/scrollback.rs`
+- Modify: `crates/tandrio/src/tui/transcript.rs`
+- Modify: `crates/tandrio/src/tui/turn_status.rs`
 
 **Interfaces:**
 - Consumes: `started_display(&str, &Value) -> Option<ToolDisplayData>` and `ToolRunResult.display`.
@@ -437,8 +437,8 @@ In transcript tests, apply started and finished events and assert the final `Tra
 Run:
 
 ```bash
-cargo test -p nanobuild-shell --test turn_loop structured_display
-cargo test -p nanobuild --lib tui::transcript::tests::tool_display
+cargo test -p tandrio-shell --test turn_loop structured_display
+cargo test -p tandrio --lib tui::transcript::tests::tool_display
 ```
 
 Expected: FAIL because events and transcript entries have no display field.
@@ -466,7 +466,7 @@ ToolFinished {
 In `execute_prepared`, compute started display **before** moving `prepared.args` into `bridge.call`:
 
 ```rust
-let started = nanobuild_tools::started_display(&name, &prepared.args);
+let started = tandrio_tools::started_display(&name, &prepared.args);
 let _ = ctx.events.send(SessionEvent::ToolStarted {
     call_id: call_id.clone(),
     name: name.clone(),
@@ -506,9 +506,9 @@ In `scrollback.rs`, `grouped_display_entry` must compile after the new field: th
 Run:
 
 ```bash
-cargo test -p nanobuild-shell --test turn_loop
-cargo test -p nanobuild --lib tui::transcript::tests
-cargo test -p nanobuild --lib tui::
+cargo test -p tandrio-shell --test turn_loop
+cargo test -p tandrio --lib tui::transcript::tests
+cargo test -p tandrio --lib tui::
 ```
 
 Expected: PASS, including bounded streaming, old conversation reconstruction, and existing TUI tests after every `SessionEvent` constructor gained `display: None`.
@@ -516,7 +516,7 @@ Expected: PASS, including bounded streaming, old conversation reconstruction, an
 - [ ] **Step 6: Commit transport**
 
 ```bash
-git add crates/nanobuild-shell/src/session/events.rs crates/nanobuild-shell/src/session/tool_calls.rs crates/nanobuild-shell/tests/turn_loop.rs crates/nanobuild-shell/tests/agents_md_discovery.rs crates/nanobuild-shell/tests/cancel.rs crates/nanobuild/src/headless.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/scrollback.rs crates/nanobuild/src/tui/transcript.rs crates/nanobuild/src/tui/turn_status.rs
+git add crates/tandrio-shell/src/session/events.rs crates/tandrio-shell/src/session/tool_calls.rs crates/tandrio-shell/tests/turn_loop.rs crates/tandrio-shell/tests/agents_md_discovery.rs crates/tandrio-shell/tests/cancel.rs crates/tandrio/src/headless.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/render.rs crates/tandrio/src/tui/scrollback.rs crates/tandrio/src/tui/transcript.rs crates/tandrio/src/tui/turn_status.rs
 git diff --cached --check
 git commit -m "feat(tui): carry structured tool display data"
 ```
@@ -524,13 +524,13 @@ git commit -m "feat(tui): carry structured tool display data"
 ### Task 3: Shared Renderer Boundary, Wrap API, and Generic Fallback
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/tool_display.rs`
-- Create: `crates/nanobuild/src/tui/tool_renderers/mod.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`
-- Modify: `crates/nanobuild/src/tui/render.rs`
-- Modify: `crates/nanobuild/src/tui/scrollback.rs`
-- Modify: `crates/nanobuild/src/tui/wrap.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
+- Create: `crates/tandrio/src/tui/tool_display.rs`
+- Create: `crates/tandrio/src/tui/tool_renderers/mod.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`
+- Modify: `crates/tandrio/src/tui/render.rs`
+- Modify: `crates/tandrio/src/tui/scrollback.rs`
+- Modify: `crates/tandrio/src/tui/wrap.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
 - Test: inline tests in `tool_display.rs`, `render.rs`, `wrap.rs`, and `scrollback.rs`
 
 **Interfaces:**
@@ -626,10 +626,10 @@ Also add a render test that a bash body `Plain` span uses primary `FG` after map
 Run:
 
 ```bash
-cargo test -p nanobuild --lib tui::tool_display::tests
-cargo test -p nanobuild --lib tui::wrap::tests::hanging_indent
-cargo test -p nanobuild --lib generic_tool
-cargo test -p nanobuild --lib grouped_read_display_entry
+cargo test -p tandrio --lib tui::tool_display::tests
+cargo test -p tandrio --lib tui::wrap::tests::hanging_indent
+cargo test -p tandrio --lib generic_tool
+cargo test -p tandrio --lib grouped_read_display_entry
 ```
 
 Expected: FAIL because the module, wrap options, and member-preserving group entry do not exist.
@@ -706,11 +706,11 @@ Add a test that renders the same entry at two widths and after replacing its dis
 Run:
 
 ```bash
-cargo test -p nanobuild --lib tui::tool_display::tests
-cargo test -p nanobuild --lib tui::wrap::tests
-cargo test -p nanobuild --lib tui::render::tests
-cargo test -p nanobuild --lib tui::scrollback::tests
-cargo test -p nanobuild --lib tui::app::tests
+cargo test -p tandrio --lib tui::tool_display::tests
+cargo test -p tandrio --lib tui::wrap::tests
+cargo test -p tandrio --lib tui::render::tests
+cargo test -p tandrio --lib tui::scrollback::tests
+cargo test -p tandrio --lib tui::app::tests
 ```
 
 Expected: PASS; existing card spacing, path wrapping, collapse cleanup, no-orphan-extension and source anchors remain intact. Bash/generic body text uses primary FG.
@@ -718,7 +718,7 @@ Expected: PASS; existing card spacing, path wrapping, collapse cleanup, no-orpha
 - [ ] **Step 7: Commit the shared boundary**
 
 ```bash
-git add crates/nanobuild/src/tui/tool_display.rs crates/nanobuild/src/tui/tool_renderers/mod.rs crates/nanobuild/src/tui/mod.rs crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/scrollback.rs crates/nanobuild/src/tui/wrap.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/tool_display.rs crates/tandrio/src/tui/tool_renderers/mod.rs crates/tandrio/src/tui/mod.rs crates/tandrio/src/tui/render.rs crates/tandrio/src/tui/scrollback.rs crates/tandrio/src/tui/wrap.rs crates/tandrio/src/tui/app.rs
 git diff --cached --check
 git commit -m "refactor(tui): add tool renderer dispatch"
 ```
@@ -727,12 +727,12 @@ git commit -m "refactor(tui): add tool renderer dispatch"
 
 **Files:**
 - Modify: root `Cargo.toml`
-- Modify: `crates/nanobuild/Cargo.toml`
-- Create: `crates/nanobuild/src/tui/syntax_highlight.rs`
-- Modify: `crates/nanobuild/src/tui/markdown.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/render.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`
+- Modify: `crates/tandrio/Cargo.toml`
+- Create: `crates/tandrio/src/tui/syntax_highlight.rs`
+- Modify: `crates/tandrio/src/tui/markdown.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/render.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`
 
 **Interfaces:**
 - Produces: `TerminalColor`, expanded `SpanStyle` / `SpanRole`, `highlight_bash(&str)`, and `highlight_file_line(path, text)` returning spans whose concatenated text equals input.
@@ -770,9 +770,9 @@ Put `ansi_dim_does_not_repaint_foreground_as_theme_gray` in `app.rs` tests, wher
 Run:
 
 ```bash
-cargo test -p nanobuild --lib tui::syntax_highlight::tests
-cargo test -p nanobuild --lib span_style
-cargo test -p nanobuild --lib ansi_dim_does_not_repaint
+cargo test -p tandrio --lib tui::syntax_highlight::tests
+cargo test -p tandrio --lib span_style
+cargo test -p tandrio --lib ansi_dim_does_not_repaint
 ```
 
 Expected: FAIL because explicit colors, `ToolAuxiliary`, and highlighter functions are absent.
@@ -786,7 +786,7 @@ syntect = { version = "5.3.0", default-features = false, features = ["default-sy
 vte = "0.15.0"
 ```
 
-Add both as workspace dependencies in `crates/nanobuild/Cargo.toml`.
+Add both as workspace dependencies in `crates/tandrio/Cargo.toml`.
 
 Expand `SpanRole` with `ToolCommand`, `ToolArgument`, `ToolString`, `ToolVariable`, `ToolOperator`, `ToolMatch`, and `ToolAuxiliary`. Expand `SpanStyle` with optional foreground/background `TerminalColor`, `underline`, and `reverse`, preserving `Copy + Eq`.
 
@@ -820,9 +820,9 @@ Use `OnceLock<SyntaxSet>` and `OnceLock<ThemeSet>` for bundled assets. Select Ba
 Run:
 
 ```bash
-cargo test -p nanobuild --lib tui::syntax_highlight::tests
-cargo test -p nanobuild --lib tui::app::tests
-cargo test -p nanobuild --lib tui::render::tests
+cargo test -p tandrio --lib tui::syntax_highlight::tests
+cargo test -p tandrio --lib tui::app::tests
+cargo test -p tandrio --lib tui::render::tests
 ```
 
 Expected: PASS; concatenated highlighted text exactly matches source; truncation markers stay theme gray; ANSI dim keeps its color.
@@ -830,7 +830,7 @@ Expected: PASS; concatenated highlighted text exactly matches source; truncation
 - [ ] **Step 6: Commit syntax support**
 
 ```bash
-git add Cargo.toml Cargo.lock crates/nanobuild/Cargo.toml crates/nanobuild/src/tui/syntax_highlight.rs crates/nanobuild/src/tui/markdown.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/mod.rs
+git add Cargo.toml Cargo.lock crates/tandrio/Cargo.toml crates/tandrio/src/tui/syntax_highlight.rs crates/tandrio/src/tui/markdown.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/render.rs crates/tandrio/src/tui/mod.rs
 git diff --cached --check
 git commit -m "feat(tui): add syntax and span color support"
 ```
@@ -838,10 +838,10 @@ git commit -m "feat(tui): add syntax and span color support"
 ### Task 5: Bounded VTE Terminal Model
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/terminal_output.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`
-- Modify: `crates/nanobuild/src/tui/transcript.rs`
-- Modify: `crates/nanobuild/src/tui/text_selection.rs`
+- Create: `crates/tandrio/src/tui/terminal_output.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`
+- Modify: `crates/tandrio/src/tui/transcript.rs`
+- Modify: `crates/tandrio/src/tui/text_selection.rs`
 - Test: inline tests in `terminal_output.rs`, `transcript.rs`, and `text_selection.rs`
 
 **Interfaces:**
@@ -909,7 +909,7 @@ Also add tests for backspace, 256-color (`\x1b[38;5;196m`), RGB (`\x1b[38;2;1;2;
 
 - [ ] **Step 2: Verify tests fail**
 
-Run: `cargo test -p nanobuild --lib tui::terminal_output::tests`
+Run: `cargo test -p tandrio --lib tui::terminal_output::tests`
 
 Expected: FAIL because `TerminalOutput` does not exist.
 
@@ -943,9 +943,9 @@ fn copying_ansi_progress_uses_visible_text() {
 Run:
 
 ```bash
-cargo test -p nanobuild --lib tui::terminal_output::tests
-cargo test -p nanobuild --lib tui::transcript::tests
-cargo test -p nanobuild --lib tui::text_selection::tests
+cargo test -p tandrio --lib tui::terminal_output::tests
+cargo test -p tandrio --lib tui::transcript::tests
+cargo test -p tandrio --lib tui::text_selection::tests
 ```
 
 Expected: PASS with no panic on malformed or oversized cursor sequences.
@@ -953,7 +953,7 @@ Expected: PASS with no panic on malformed or oversized cursor sequences.
 - [ ] **Step 7: Commit the terminal model**
 
 ```bash
-git add crates/nanobuild/src/tui/terminal_output.rs crates/nanobuild/src/tui/mod.rs crates/nanobuild/src/tui/transcript.rs crates/nanobuild/src/tui/text_selection.rs
+git add crates/tandrio/src/tui/terminal_output.rs crates/tandrio/src/tui/mod.rs crates/tandrio/src/tui/transcript.rs crates/tandrio/src/tui/text_selection.rs
 git diff --cached --check
 git commit -m "feat(tui): preserve and render terminal output"
 ```
@@ -961,9 +961,9 @@ git commit -m "feat(tui): preserve and render terminal output"
 ### Task 6: Execute Renderer
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/tool_renderers/execute.rs`
-- Modify: `crates/nanobuild/src/tui/tool_renderers/mod.rs`
-- Modify: `crates/nanobuild/src/tui/render.rs`
+- Create: `crates/tandrio/src/tui/tool_renderers/execute.rs`
+- Modify: `crates/tandrio/src/tui/tool_renderers/mod.rs`
+- Modify: `crates/tandrio/src/tui/render.rs`
 - Test: inline tests in `execute.rs` and `render.rs`
 
 **Interfaces:**
@@ -1021,7 +1021,7 @@ fn background_task_id_comes_from_display_not_summary() {
 
 - [ ] **Step 2: Verify tests fail**
 
-Run: `cargo test -p nanobuild --lib tui::tool_renderers::execute::tests`
+Run: `cargo test -p tandrio --lib tui::tool_renderers::execute::tests`
 
 Expected: FAIL while the dispatch still uses Generic/current diff classification.
 
@@ -1034,9 +1034,9 @@ Render `$ ` separately with `ToolPrompt`, highlight only command text, set `hang
 Run:
 
 ```bash
-cargo test -p nanobuild --lib tui::tool_renderers::execute::tests
-cargo test -p nanobuild --lib tui::render::tests
-cargo test -p nanobuild --lib tui::scrollback::tests
+cargo test -p tandrio --lib tui::tool_renderers::execute::tests
+cargo test -p tandrio --lib tui::render::tests
+cargo test -p tandrio --lib tui::scrollback::tests
 ```
 
 Expected: PASS; ordinary diff remains primary/plain and explicit ANSI diff retains command colors. Existing tests that expected Bash `ToolDiff*` roles must be updated to expect Plain/VTE styles.
@@ -1044,7 +1044,7 @@ Expected: PASS; ordinary diff remains primary/plain and explicit ANSI diff retai
 - [ ] **Step 5: Commit Execute rendering**
 
 ```bash
-git add crates/nanobuild/src/tui/tool_renderers/execute.rs crates/nanobuild/src/tui/tool_renderers/mod.rs crates/nanobuild/src/tui/render.rs
+git add crates/tandrio/src/tui/tool_renderers/execute.rs crates/tandrio/src/tui/tool_renderers/mod.rs crates/tandrio/src/tui/render.rs
 git diff --cached --check
 git commit -m "feat(tui): add execute tool renderer"
 ```
@@ -1052,12 +1052,12 @@ git commit -m "feat(tui): add execute tool renderer"
 ### Task 7: Edit Renderer and Edit Tool Data
 
 **Files:**
-- Modify: `crates/nanobuild-tools/src/implementations/search_replace.rs`
-- Modify: `crates/nanobuild-tools/src/implementations/write_file.rs`
-- Create: `crates/nanobuild/src/tui/tool_renderers/edit.rs`
-- Modify: `crates/nanobuild/src/tui/tool_renderers/mod.rs`
-- Modify: `crates/nanobuild/src/tui/theme.rs`
-- Test: `crates/nanobuild-tools/tests/edit_tools.rs` and inline renderer tests
+- Modify: `crates/tandrio-tools/src/implementations/search_replace.rs`
+- Modify: `crates/tandrio-tools/src/implementations/write_file.rs`
+- Create: `crates/tandrio/src/tui/tool_renderers/edit.rs`
+- Modify: `crates/tandrio/src/tui/tool_renderers/mod.rs`
+- Modify: `crates/tandrio/src/tui/theme.rs`
+- Test: `crates/tandrio-tools/tests/edit_tools.rs` and inline renderer tests
 
 **Interfaces:**
 - Consumes: `EditDisplay` containing typed hunks, counts, and optional preview.
@@ -1103,7 +1103,7 @@ Reuse helpers already in `edit_tools.rs`. `write_file` model text must remain `w
 
 - [ ] **Step 2: Verify tool tests fail**
 
-Run: `cargo test -p nanobuild-tools --test edit_tools display`
+Run: `cargo test -p tandrio-tools --test edit_tools display`
 
 Expected: FAIL because successful results have no Edit display.
 
@@ -1215,8 +1215,8 @@ Render `+N/-M` in the header, hunk markers in `ToolAuxiliary`, context with prim
 Run:
 
 ```bash
-cargo test -p nanobuild-tools --test edit_tools
-cargo test -p nanobuild --lib tui::tool_renderers::edit::tests
+cargo test -p tandrio-tools --test edit_tools
+cargo test -p tandrio --lib tui::tool_renderers::edit::tests
 ```
 
 Expected: PASS; write_file without before data shows summary/preview only and never a fake diff.
@@ -1224,7 +1224,7 @@ Expected: PASS; write_file without before data shows summary/preview only and ne
 - [ ] **Step 7: Commit Edit rendering**
 
 ```bash
-git add crates/nanobuild-tools/src/implementations/search_replace.rs crates/nanobuild-tools/src/implementations/write_file.rs crates/nanobuild-tools/tests/edit_tools.rs crates/nanobuild/src/tui/tool_renderers/edit.rs crates/nanobuild/src/tui/tool_renderers/mod.rs crates/nanobuild/src/tui/theme.rs
+git add crates/tandrio-tools/src/implementations/search_replace.rs crates/tandrio-tools/src/implementations/write_file.rs crates/tandrio-tools/tests/edit_tools.rs crates/tandrio/src/tui/tool_renderers/edit.rs crates/tandrio/src/tui/tool_renderers/mod.rs crates/tandrio/src/tui/theme.rs
 git diff --cached --check
 git commit -m "feat(tui): add structured edit renderer"
 ```
@@ -1232,11 +1232,11 @@ git commit -m "feat(tui): add structured edit renderer"
 ### Task 8: Read Renderer and Read Tool Data
 
 **Files:**
-- Modify: `crates/nanobuild-tools/src/implementations/read_file.rs`
-- Create: `crates/nanobuild/src/tui/tool_renderers/read.rs`
-- Modify: `crates/nanobuild/src/tui/tool_renderers/mod.rs`
-- Modify: `crates/nanobuild/src/tui/scrollback.rs`
-- Modify: `crates/nanobuild/src/tui/wrap.rs`
+- Modify: `crates/tandrio-tools/src/implementations/read_file.rs`
+- Create: `crates/tandrio/src/tui/tool_renderers/read.rs`
+- Modify: `crates/tandrio/src/tui/tool_renderers/mod.rs`
+- Modify: `crates/tandrio/src/tui/scrollback.rs`
+- Modify: `crates/tandrio/src/tui/wrap.rs`
 - Test: inline tests in `read_file.rs`, `read.rs`, `scrollback.rs`, and `wrap.rs`
 
 **Interfaces:**
@@ -1282,9 +1282,9 @@ fn grouped_read_renders_each_member_display_with_separator() {
 Run:
 
 ```bash
-cargo test -p nanobuild-tools --lib read_file_display
-cargo test -p nanobuild --lib tui::tool_renderers::read::tests
-cargo test -p nanobuild --lib grouped_read_renders
+cargo test -p tandrio-tools --lib read_file_display
+cargo test -p tandrio --lib tui::tool_renderers::read::tests
+cargo test -p tandrio --lib grouped_read_renders
 ```
 
 Expected: FAIL because Read display and member-aware renderer are absent.
@@ -1302,10 +1302,10 @@ Use typed content, generate absolute gutter numbers, highlight code by path, and
 Run:
 
 ```bash
-cargo test -p nanobuild-tools --lib read_file
-cargo test -p nanobuild --lib tui::tool_renderers::read::tests
-cargo test -p nanobuild --lib tui::wrap::tests
-cargo test -p nanobuild --lib tui::scrollback::tests
+cargo test -p tandrio-tools --lib read_file
+cargo test -p tandrio --lib tui::tool_renderers::read::tests
+cargo test -p tandrio --lib tui::wrap::tests
+cargo test -p tandrio --lib tui::scrollback::tests
 ```
 
 Expected: PASS, including the pre-existing no-orphan-extension tests and grouped read selection/height.
@@ -1313,7 +1313,7 @@ Expected: PASS, including the pre-existing no-orphan-extension tests and grouped
 - [ ] **Step 6: Commit Read rendering**
 
 ```bash
-git add crates/nanobuild-tools/src/implementations/read_file.rs crates/nanobuild/src/tui/tool_renderers/read.rs crates/nanobuild/src/tui/tool_renderers/mod.rs crates/nanobuild/src/tui/scrollback.rs crates/nanobuild/src/tui/wrap.rs
+git add crates/tandrio-tools/src/implementations/read_file.rs crates/tandrio/src/tui/tool_renderers/read.rs crates/tandrio/src/tui/tool_renderers/mod.rs crates/tandrio/src/tui/scrollback.rs crates/tandrio/src/tui/wrap.rs
 git diff --cached --check
 git commit -m "feat(tui): add structured read renderer"
 ```
@@ -1321,13 +1321,13 @@ git commit -m "feat(tui): add structured read renderer"
 ### Task 9: Search and List Renderers
 
 **Files:**
-- Modify: `crates/nanobuild-tools/src/implementations/grep.rs`
-- Modify: `crates/nanobuild-tools/src/implementations/list_dir.rs`
-- Create: `crates/nanobuild/src/tui/tool_renderers/search.rs`
-- Create: `crates/nanobuild/src/tui/tool_renderers/list.rs`
-- Modify: `crates/nanobuild/src/tui/tool_renderers/mod.rs`
-- Modify: `crates/nanobuild/src/tui/scrollback.rs`
-- Test: `crates/nanobuild-tools/tests/readonly_tools.rs` and inline renderer tests
+- Modify: `crates/tandrio-tools/src/implementations/grep.rs`
+- Modify: `crates/tandrio-tools/src/implementations/list_dir.rs`
+- Create: `crates/tandrio/src/tui/tool_renderers/search.rs`
+- Create: `crates/tandrio/src/tui/tool_renderers/list.rs`
+- Modify: `crates/tandrio/src/tui/tool_renderers/mod.rs`
+- Modify: `crates/tandrio/src/tui/scrollback.rs`
+- Test: `crates/tandrio-tools/tests/readonly_tools.rs` and inline renderer tests
 
 **Interfaces:**
 - Consumes: structured Search groups/lines and `ListDisplay.rows` that mirror `budget_expand` visible rows.
@@ -1369,7 +1369,7 @@ For the large-dir case, assert that a `Summary` or `Notice` row exists when `bud
 
 - [ ] **Step 2: Verify tests fail**
 
-Run: `cargo test -p nanobuild-tools --test readonly_tools structured_display`
+Run: `cargo test -p tandrio-tools --test readonly_tools structured_display`
 
 Expected: FAIL because successful results do not expose Search/List data.
 
@@ -1449,10 +1449,10 @@ Search renders one heading per file followed by numbered match/context rows. Lis
 Run:
 
 ```bash
-cargo test -p nanobuild-tools --test readonly_tools
-cargo test -p nanobuild --lib tui::tool_renderers::search::tests
-cargo test -p nanobuild --lib tui::tool_renderers::list::tests
-cargo test -p nanobuild --lib tui::scrollback::tests
+cargo test -p tandrio-tools --test readonly_tools
+cargo test -p tandrio --lib tui::tool_renderers::search::tests
+cargo test -p tandrio --lib tui::tool_renderers::list::tests
+cargo test -p tandrio --lib tui::scrollback::tests
 ```
 
 Expected: PASS, including guarded-path and hidden-file behavior.
@@ -1460,7 +1460,7 @@ Expected: PASS, including guarded-path and hidden-file behavior.
 - [ ] **Step 7: Commit Search/List rendering**
 
 ```bash
-git add crates/nanobuild-tools/src/implementations/grep.rs crates/nanobuild-tools/src/implementations/list_dir.rs crates/nanobuild-tools/tests/readonly_tools.rs crates/nanobuild/src/tui/tool_renderers/search.rs crates/nanobuild/src/tui/tool_renderers/list.rs crates/nanobuild/src/tui/tool_renderers/mod.rs crates/nanobuild/src/tui/scrollback.rs
+git add crates/tandrio-tools/src/implementations/grep.rs crates/tandrio-tools/src/implementations/list_dir.rs crates/tandrio-tools/tests/readonly_tools.rs crates/tandrio/src/tui/tool_renderers/search.rs crates/tandrio/src/tui/tool_renderers/list.rs crates/tandrio/src/tui/tool_renderers/mod.rs crates/tandrio/src/tui/scrollback.rs
 git diff --cached --check
 git commit -m "feat(tui): add search and list renderers"
 ```
@@ -1468,14 +1468,14 @@ git commit -m "feat(tui): add search and list renderers"
 ### Task 10: Task Renderer and Final Integration
 
 **Files:**
-- Modify: `crates/nanobuild-tools/src/implementations/task_output.rs`
-- Modify: `crates/nanobuild-tools/src/implementations/kill_task.rs`
-- Modify: `crates/nanobuild-tools/src/tasks.rs`
-- Create: `crates/nanobuild/src/tui/tool_renderers/task.rs`
-- Modify: `crates/nanobuild/src/tui/tool_renderers/mod.rs`
-- Modify: `crates/nanobuild/src/tui/render.rs`
-- Modify: `crates/nanobuild/src/tui/scrollback.rs`
-- Test: `crates/nanobuild-tools/tests/bash.rs` and TUI inline integration tests
+- Modify: `crates/tandrio-tools/src/implementations/task_output.rs`
+- Modify: `crates/tandrio-tools/src/implementations/kill_task.rs`
+- Modify: `crates/tandrio-tools/src/tasks.rs`
+- Create: `crates/tandrio/src/tui/tool_renderers/task.rs`
+- Modify: `crates/tandrio/src/tui/tool_renderers/mod.rs`
+- Modify: `crates/tandrio/src/tui/render.rs`
+- Modify: `crates/tandrio/src/tui/scrollback.rs`
+- Test: `crates/tandrio-tools/tests/bash.rs` and TUI inline integration tests
 
 **Interfaces:**
 - Consumes: `TaskDisplay`, `ToolDisplayStatus` mapping from `TaskStatus`/`KillOutcome`, shared VTE parser and common card framework.
@@ -1511,7 +1511,7 @@ async fn kill_task_display_maps_outcomes() {
 
 - [ ] **Step 2: Verify tests fail**
 
-Run: `cargo test -p nanobuild-tools --test bash task_display`
+Run: `cargo test -p tandrio-tools --test bash task_display`
 
 Expected: FAIL because task results have no typed display.
 
@@ -1562,9 +1562,9 @@ Dispatch Task data to `task.rs`; use Generic only when old history has no typed 
 Run:
 
 ```bash
-cargo test -p nanobuild-tools --test bash
-cargo test -p nanobuild --lib tui::
-cargo test -p nanobuild-shell --test turn_loop
+cargo test -p tandrio-tools --test bash
+cargo test -p tandrio --lib tui::
+cargo test -p tandrio-shell --test turn_loop
 ```
 
 Expected: PASS for all 8 tool mappings, Generic fallback, collapse/expand, selection, copied text, cache height, grouped read/list members, and truncation.
@@ -1578,7 +1578,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 git diff --check
-git diff 9cf0150 --stat -- crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/wrap.rs
+git diff 9cf0150 --stat -- crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/render.rs crates/tandrio/src/tui/wrap.rs
 ```
 
 Expected: all commands exit 0. The three TUI files may have grown in later tasks, but wrap/path/no-orphan-extension and card-spacing regressions from `9cf0150` still pass. Unrelated dirty files remain unstaged.
@@ -1586,7 +1586,7 @@ Expected: all commands exit 0. The three TUI files may have grown in later tasks
 - [ ] **Step 8: Commit final integration**
 
 ```bash
-git add crates/nanobuild-tools/src/implementations/task_output.rs crates/nanobuild-tools/src/implementations/kill_task.rs crates/nanobuild-tools/src/tasks.rs crates/nanobuild-tools/tests/bash.rs crates/nanobuild/src/tui/tool_renderers/task.rs crates/nanobuild/src/tui/tool_renderers/mod.rs crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/scrollback.rs
+git add crates/tandrio-tools/src/implementations/task_output.rs crates/tandrio-tools/src/implementations/kill_task.rs crates/tandrio-tools/src/tasks.rs crates/tandrio-tools/tests/bash.rs crates/tandrio/src/tui/tool_renderers/task.rs crates/tandrio/src/tui/tool_renderers/mod.rs crates/tandrio/src/tui/render.rs crates/tandrio/src/tui/scrollback.rs
 git diff --cached --check
 git commit -m "feat(tui): complete structured tool rendering"
 ```

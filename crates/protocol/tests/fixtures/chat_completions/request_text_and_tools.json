@@ -2,7 +2,7 @@
   "model": "grok-4",
   "stream": true,
   "messages": [
-    { "role": "system", "content": "you are nanobuild" },
+    { "role": "system", "content": "you are tandrio" },
     { "role": "user", "content": "read a.rs" },
     {
       "role": "assistant",

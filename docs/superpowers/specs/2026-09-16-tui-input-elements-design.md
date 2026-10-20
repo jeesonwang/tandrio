@@ -44,7 +44,7 @@
 
 ## 3. Element 模型
 
-新建 `crates/nanobuild/src/tui/text_element.rs`：
+新建 `crates/tandrio/src/tui/text_element.rs`：
 
 ```rust
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,10 +138,10 @@ Delete：若 `start ≤ cursor < end`，同样整颗删。
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/tui/text_element.rs` | `InputElementKind`、`InputElement`、平移 / 吸附 / 删除并集。无 UI。 |
-| `crates/nanobuild/src/tui/input_box.rs` | 持有 `elements`；complete / 插入增长 / 原子删 / 光标跳过 / undo。删掉 `mention_chip_completed`。 |
-| `crates/nanobuild/src/tui/app.rs` | `layout_input` 只画 FileRef 区间。 |
-| `crates/nanobuild/src/tui/file_mentions.rs` | `mention_chip_parts` 不动。 |
+| `crates/tandrio/src/tui/text_element.rs` | `InputElementKind`、`InputElement`、平移 / 吸附 / 删除并集。无 UI。 |
+| `crates/tandrio/src/tui/input_box.rs` | 持有 `elements`；complete / 插入增长 / 原子删 / 光标跳过 / undo。删掉 `mention_chip_completed`。 |
+| `crates/tandrio/src/tui/app.rs` | `layout_input` 只画 FileRef 区间。 |
+| `crates/tandrio/src/tui/file_mentions.rs` | `mention_chip_parts` 不动。 |
 
 `mention_chip_ranges` 可留着，绘制不再调用。
 
@@ -172,7 +172,7 @@ Delete：若 `start ≤ cursor < end`，同样整颗删。
 
 芯片删除 / Tab 插入回归：`mention_backspace_deletes_whole_chip`、`mention_enter_inserts_at_rel_path`。
 
-crate `nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filter>`。
+crate `tandrio`。测试：`cargo test -p tandrio --lib --offline <filter>`。
 
 ## 10. 与旧 spec
 

@@ -24,9 +24,9 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/tui/transcript.rs` | `TranscriptEntry::is_interactive()`；`interactive_ids()` 用它 |
-| `crates/nanobuild/src/tui/scrollback.rs` | `line_hit.interactive`、`interactive_targets` 用 `is_interactive()` |
-| `crates/nanobuild/src/tui/app.rs` | 画整段选中框；`jump_user` 写入 selection；改被序列变化打到的测试 |
+| `crates/tandrio/src/tui/transcript.rs` | `TranscriptEntry::is_interactive()`；`interactive_ids()` 用它 |
+| `crates/tandrio/src/tui/scrollback.rs` | `line_hit.interactive`、`interactive_targets` 用 `is_interactive()` |
+| `crates/tandrio/src/tui/app.rs` | 画整段选中框；`jump_user` 写入 selection；改被序列变化打到的测试 |
 
 不新增文件。`render.rs` 不改。
 
@@ -35,9 +35,9 @@
 ### Task 1: User / Assistant 进入选中序列
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/transcript.rs` (`TranscriptEntry::id` 旁、`interactive_ids`)
-- Modify: `crates/nanobuild/src/tui/scrollback.rs` (`line_hit`、`interactive_targets`、`sample_model`)
-- Modify: `crates/nanobuild/src/tui/app.rs` (`scrollback_keys_navigate_fold_and_users` 以及所有被 `interactive_ids` 下标打到的测试)
+- Modify: `crates/tandrio/src/tui/transcript.rs` (`TranscriptEntry::id` 旁、`interactive_ids`)
+- Modify: `crates/tandrio/src/tui/scrollback.rs` (`line_hit`、`interactive_targets`、`sample_model`)
+- Modify: `crates/tandrio/src/tui/app.rs` (`scrollback_keys_navigate_fold_and_users` 以及所有被 `interactive_ids` 下标打到的测试)
 - Test: 同上三个文件的 `#[cfg(test)]`
 
 **Interfaces:**
@@ -308,7 +308,7 @@ fn enter_toggles_skill_user_not_plain_user() {
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-cargo test -p nanobuild --lib -- user_and_assistant_are_interactive_system_and_worked_are_not scrollback_keys_navigate_fold_and_users tab_into_scrollback_selects_bottom_assistant enter_toggles_skill_user_not_plain_user --nocapture
+cargo test -p tandrio --lib -- user_and_assistant_are_interactive_system_and_worked_are_not scrollback_keys_navigate_fold_and_users tab_into_scrollback_selects_bottom_assistant enter_toggles_skill_user_not_plain_user --nocapture
 ```
 
 Expected: FAIL。membership 测试拿不到 user/assistant；导航测试 Tab 仍落在 tool 而不是 `user-two`。
@@ -373,7 +373,7 @@ None => {
 然后：
 
 ```bash
-cargo test -p nanobuild --lib -- tui::
+cargo test -p tandrio --lib -- tui::
 ```
 
 Expected: PASS。失败的 `interactive_ids()[0]` 一律改成 `tool_id` / `thought_id` / `entry_id_of`。
@@ -381,7 +381,7 @@ Expected: PASS。失败的 `interactive_ids()[0]` 一律改成 `tool_id` / `thou
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/transcript.rs crates/nanobuild/src/tui/scrollback.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/transcript.rs crates/tandrio/src/tui/scrollback.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): select user and assistant messages in scrollback"
 ```
 
@@ -390,8 +390,8 @@ git commit -m "feat(tui): select user and assistant messages in scrollback"
 ### Task 2: 左右 inset 画整段选中框
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`（替换 `message_selection_bracket_row` 和 `draw_at` 里画 `'['` 的那段；改现有 `'['` 测试）
-- Test: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`（替换 `message_selection_bracket_row` 和 `draw_at` 里画 `'['` 的那段；改现有 `'['` 测试）
+- Test: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - Consumes: Task 1 的 `is_interactive`、`Focus::Scrollback`、`InteractionTarget`、`outer_hpad`、`line_hit`（空隙行 `line_hit` 为 `None`）
@@ -767,7 +767,7 @@ assert_eq!(cell_symbol(&v, box_right_x(&v), y), "│");
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-cargo test -p nanobuild --lib -- selected_user_draws_box_in_insets input_focus_hides_message_box narrow_selected_user_box_sits_in_one_col_gutter zero_pad_omits_message_box wrapped_user_box_covers_every_visible_body_line selected_assistant_draws_box_with_gap_corners selected_user_box_uses_dashed_when_head_scrolled_off selected_tool_has_no_message_box skill_user_box_covers_header_and_prompt jump_user_selects_the_landed_user --nocapture
+cargo test -p tandrio --lib -- selected_user_draws_box_in_insets input_focus_hides_message_box narrow_selected_user_box_sits_in_one_col_gutter zero_pad_omits_message_box wrapped_user_box_covers_every_visible_body_line selected_assistant_draws_box_with_gap_corners selected_user_box_uses_dashed_when_head_scrolled_off selected_tool_has_no_message_box skill_user_box_covers_header_and_prompt jump_user_selects_the_landed_user --nocapture
 ```
 
 Expected: FAIL（现有实现仍在第 0 列画 `'['`，没有右边、没有角、折行续行空白）。
@@ -779,7 +779,7 @@ Expected: FAIL（现有实现仍在第 0 列画 `'['`，没有右边、没有角
 - [ ] **Step 4: Run tests to verify they pass**
 
 ```bash
-cargo test -p nanobuild --lib -- selected_user_draws_box_in_insets input_focus_hides_message_box narrow_selected_user_box_sits_in_one_col_gutter zero_pad_omits_message_box wrapped_user_box_covers_every_visible_body_line selected_assistant_draws_box_with_gap_corners selected_user_box_uses_dashed_when_head_scrolled_off selected_tool_has_no_message_box skill_user_box_covers_header_and_prompt jump_user_selects_the_landed_user wide_layout_leaves_gutter_and_rounded_input tui::
+cargo test -p tandrio --lib -- selected_user_draws_box_in_insets input_focus_hides_message_box narrow_selected_user_box_sits_in_one_col_gutter zero_pad_omits_message_box wrapped_user_box_covers_every_visible_body_line selected_assistant_draws_box_with_gap_corners selected_user_box_uses_dashed_when_head_scrolled_off selected_tool_has_no_message_box skill_user_box_covers_header_and_prompt jump_user_selects_the_landed_user wide_layout_leaves_gutter_and_rounded_input tui::
 ```
 
 Expected: PASS。默认 Input 焦点的 gutter 测试仍要求第 0 列空格。
@@ -787,7 +787,7 @@ Expected: PASS。默认 Input 焦点的 gutter 测试仍要求第 0 列空格。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): draw grok-style selection box around messages"
 ```
 
@@ -796,8 +796,8 @@ git commit -m "feat(tui): draw grok-style selection box around messages"
 ### Task 3: `[` / `]` 跳回合后选中该 User
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs` (`jump_user`)
-- Test: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/app.rs` (`jump_user`)
+- Test: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - Consumes: `user_line_starts() -> Vec<(EntryId, usize)>`、现有 `leave_bottom_at` / `return_to_bottom` / `reveal`
@@ -879,7 +879,7 @@ fn jump_user_selects_the_landed_user() {
 - [ ] **Step 2: Run test to verify it fails**
 
 ```bash
-cargo test -p nanobuild --lib -- jump_user_selects_the_landed_user --nocapture
+cargo test -p tandrio --lib -- jump_user_selects_the_landed_user --nocapture
 ```
 
 Expected: FAIL（`[` 只滚 viewport，`selection` 仍停在 Tab 选中的那条，或 Home 之后不是 `user-one`）。
@@ -889,7 +889,7 @@ Expected: FAIL（`[` 只滚 viewport，`selection` 仍停在 Tab 选中的那条
 - [ ] **Step 4: Run tests to verify they pass**
 
 ```bash
-cargo test -p nanobuild --lib -- jump_user_selects_the_landed_user scrollback_keys_navigate_fold_and_users tui::
+cargo test -p tandrio --lib -- jump_user_selects_the_landed_user scrollback_keys_navigate_fold_and_users tui::
 ```
 
 Expected: PASS。
@@ -897,7 +897,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): select the user entry after turn jump"
 ```
 

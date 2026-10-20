@@ -75,7 +75,7 @@ fn write_skill(dir: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 fn write_skill_meta(dir: &Path, name: &str, frontmatter: &str, body: &str) -> PathBuf {
-    let skill_dir = dir.join(".nanobuild").join("skills").join(name);
+    let skill_dir = dir.join(".tandrio").join("skills").join(name);
     fs::create_dir_all(&skill_dir).unwrap();
     let path = skill_dir.join("SKILL.md");
     fs::write(&path, format!("---\n{frontmatter}\n---\n{body}")).unwrap();
@@ -302,7 +302,7 @@ async fn args_and_expansion_limits_fail() {
         .await;
     assert!(!over_args.ok);
 
-    let huge = tmp.path().join(".nanobuild").join("skills").join("huge");
+    let huge = tmp.path().join(".tandrio").join("skills").join("huge");
     fs::create_dir_all(&huge).unwrap();
     let body = "x".repeat(skills::MAX_SKILL_FILE_BYTES - 128);
     fs::write(

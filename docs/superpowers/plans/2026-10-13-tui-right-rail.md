@@ -10,7 +10,7 @@
 
 **Spec（设计依据）：**工作区里的 `docs/superpowers/specs/2026-10-13-tui-right-rail-design.md`。以包含 2026-10-14 显示与交互修订的工作区文本为准。
 
-**初始日期：**2026-10-13。**修复日期：**2026-10-14。原右栏实现已合并；本次在 `/Users/wjs/work/ossp/nanobuild` 当前 main 工作区修复并本地提交，不推送。
+**初始日期：**2026-10-13。**修复日期：**2026-10-14。原右栏实现已合并；本次在 `/Users/wjs/work/ossp/tandrio` 当前 main 工作区修复并本地提交，不推送。
 
 ## 全局约束
 
@@ -19,7 +19,7 @@
 - 不新增模型可调用的工具。headless 的 stdout 和 stderr 不变。
 - `Ctrl+C`、对话行上的 Enter、`Ctrl+T` 的偏好含义保持现状。`Ctrl+T` 仍只切换 Todo 的卡片和摘要。
 - rustc 1.98。不写 let-chain，不用 `is_multiple_of`。
-- 验证每次只运行一个包和一条测试过滤，带 `--offline` 与 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`。不使用 `cargo test --workspace`、`cargo test --bin nanobuild` 或 `cargo clippy --workspace`。告警检查使用 `cargo rustc -p <crate> --lib --offline -- -D warnings`。
+- 验证每次只运行一个包和一条测试过滤，带 `--offline` 与 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`。不使用 `cargo test --workspace`、`cargo test --bin tandrio` 或 `cargo clippy --workspace`。告警检查使用 `cargo rustc -p <crate> --lib --offline -- -D warnings`。
 - 本文中的测试命令是后续验证要求，不能据此宣称已经测试通过。
 - 保留现有工作区修改。本次整合已有弹层背景布局、补全和权限卡修补，只暂存与当前修复阶段相关且已验证的代码、测试、spec 和 plan。
 - Changes 统计身份是父会话 id，不是一次 TUI 绑定。新会话开始新账本，同 id 的恢复加载原账本；头两行显示文件总数和全体文件增删，不只统计可见三行。最多保留单文件每版 1 MiB、整个会话基线及最新版本共 16 MiB。
@@ -34,7 +34,7 @@
 
 ## 1. 分栏矩形
 
-**文件：**`crates/nanobuild/src/tui/card.rs`。
+**文件：**`crates/tandrio/src/tui/card.rs`。
 
 **产出：**`LayoutRequest` 增加 `rail_cols: u16`。现有调用点传 `0`。`0` 时矩形和今天一致，`rail` 的宽和高都是 0。
 
@@ -50,13 +50,13 @@
 这一节不决定栏里有什么，也不做两趟分配。
 
 - [ ] 在 `card.rs` 的布局测试里增加 `allocate_screen_opens_a_30_col_rail_at_80`、`allocate_screen_keeps_the_footer_on_the_full_inner_width`、`allocate_screen_hides_the_rail_when_the_left_stack_would_be_under_44` 和 `allocate_screen_rail_is_outside_heights_sum`。80×24 且 `rail_cols = 30` 时，左栈宽 46，页脚宽 76，栏顶在一行留白之下，栏底在页脚之上。77 列及更窄时栏的宽和高为 0。78 列、内宽 74 时左栈可以是 44。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- allocate_screen_opens_a_30_col_rail`，确认失败。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- allocate_screen_opens_a_30_col_rail`，确认失败。
 - [ ] 实现矩形。现有 `LayoutRequest` 字面量补上 `rail_cols: 0`。
-- [ ] 再运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- allocate_screen_`。然后运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo rustc -p nanobuild --lib --offline -- -D warnings`。
+- [ ] 再运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- allocate_screen_`。然后运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo rustc -p tandrio --lib --offline -- -D warnings`。
 
 ## 2. 栏内文字和高度让步
 
-**文件：**新建 `crates/nanobuild/src/tui/rail.rs`，在 `tui/mod.rs` 声明模块。Changes 的显示数据类型先放在新建的 `crates/tools/src/changes.rs`，从 `crates/tools/src/lib.rs` 导出，供本节 fixtures 和第 7、8 节共用。
+**文件：**新建 `crates/tandrio/src/tui/rail.rs`，在 `tui/mod.rs` 声明模块。Changes 的显示数据类型先放在新建的 `crates/tools/src/changes.rs`，从 `crates/tools/src/lib.rs` 导出，供本节 fixtures 和第 7、8 节共用。
 
 **产出：**不接触终端的纯函数。输入是四份已经准备好的快照、Todo 的用户偏好、一个固定的「现在」，以及候选栏高。输出是本帧要画的行，以及「整栏关闭」。
 
@@ -76,13 +76,13 @@ Running 按 spec 3.4：`Run ` 加命令第一行。命令空则只有 `Run`。�
 
 - [ ] 在 `rail.rs` 的单元测试里增加 `rail_subagent_paints_task_status_and_activity`、`rail_elapsed_formats_whole_seconds`、`rail_changes_keeps_three_files_and_the_rest_as_more`、`rail_changes_shortens_a_long_path_from_the_middle`、`rail_fit_drops_running_before_the_todo_card` 和 `rail_fit_closes_when_only_running_does_not_fit`。用时测试传入固定的现在，覆盖 spec 第 7 节列出的 `0s`、`59s`、`1m00s`、`59m59s`、`1h00m` 和未来开始时间。长路径测试要留住状态和精确数字，同名文件留住相对目录，中文和 emoji 不越出 27 列。
 - [ ] 增加 `rail_changes_totals_include_hidden_files`、`rail_changes_unknown_totals_are_not_zero` 和 `rail_changes_loading_is_not_an_empty_list`。14 文件 fixture 的前三条分别是 `+127 -0`、`+171 -0`、`+95 -0`，后面包含 `+1,404 -5` 和十个已知空文件新增；断言标题 `Changes 14 files`、总量 `+1,797 -5`、`+11 more`，完整块高六行。把一个条目的行数改为 None 后总量必须是 `+? -?`。单文件标题不用复数，loading/unavailable 不宣称零文件。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_`，确认失败。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- rail_`，确认失败。
 - [ ] 实现纯函数。
 - [ ] 再运行同一条命令。
 
 ## 3. 候选分配与最终排版，并绘制 Todo 和 Subagents
 
-**文件：**`crates/nanobuild/src/tui/app/frame.rs`，`frame_commit.rs`，`crates/nanobuild/src/tui/app.rs` 里 Todo 滚动所用的矩形，`crates/nanobuild/src/tui/mod.rs`。测试放在 `crates/nanobuild/src/tui/app/tests/` 里新的 `rail.rs`，避免加进已经有本地修改的 `rendering.rs`。
+**文件：**`crates/tandrio/src/tui/app/frame.rs`，`frame_commit.rs`，`crates/tandrio/src/tui/app.rs` 里 Todo 滚动所用的矩形，`crates/tandrio/src/tui/mod.rs`。测试放在 `crates/tandrio/src/tui/app/tests/` 里新的 `rail.rs`，避免加进已经有本地修改的 `rendering.rs`。
 
 **产出：**一帧里的分配顺序按 spec 2.1。
 
@@ -101,26 +101,26 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 这一节的 Changes 和 Running 可以先用测试直接塞进视图的列表。真实来源在第 6、7、8 节。
 
 - [ ] 增加 `rail_layout_puts_the_todo_card_in_the_column`、`rail_layout_recomputes_after_a_tiny_candidate`、`rail_layout_uses_the_left_width_for_the_composer` 和 `rail_ctrl_t_collapses_inside_the_column`。80×24 有一条 Todo 时，栏宽 30，左栈宽 46，页脚宽 76，左栈 Todo 高度为 0，卡片文字出现在栏内。77 列时卡片回到左栈。候选分栏变成 Tiny 时，最终矩形是全内宽，不留下候选栏。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_layout_`，确认失败。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- rail_layout_`，确认失败。
 - [ ] 实现候选分配、最终提示行分配和绘制。
-- [ ] 再运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_`。
+- [ ] 再运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- rail_`。
 
 ## 4. 宽度变化、阅读位置和选区
 
-**文件：**`crates/nanobuild/src/tui/scrollback.rs`，`crates/nanobuild/src/tui/app/frame_commit.rs`，`navigation.rs`，`viewport_render.rs`，`text_selection.rs`。测试仍放在 `app/tests/rail.rs`。当前修复保留既有置顶问题行为和工作区修改，按第 10 节在当前工作区验证。
+**文件：**`crates/tandrio/src/tui/scrollback.rs`，`crates/tandrio/src/tui/app/frame_commit.rs`，`navigation.rs`，`viewport_render.rs`，`text_selection.rs`。测试仍放在 `app/tests/rail.rs`。当前修复保留既有置顶问题行为和工作区修改，按第 10 节在当前工作区验证。
 
 **产出：**右栏出现、消失和 77/78 列之间的缩放都走现有的宽度变化路径。`follow` 开着时仍贴在末尾。正在阅读历史时，用现有 `ScrollAnchor` 恢复消息和文本位置，不保留旧宽度下的视觉行偏移。选中的工具行或 subagent 行仍指向同一个目标。重新换行不能因此打开另一条子记录。
 
 文本选区的缓存世代因宽度变化失效时，清掉该选区。这次拖动剩下的移动和抬起只做结束清理：不按旧坐标复制，不打开 subagent。下一次新手势使用新矩形。
 
 - [ ] 增加 `rail_resize_keeps_the_reading_anchor` 和 `rail_resize_drops_a_stale_text_selection_without_copying`。跟随开启时，栏开关后仍在底部。跟随关闭时，缩放前后锚住的是同一条消息，而不是同一个视觉行号。拖动中的选区在宽度变化后的抬起不产生复制，也不打开 subagent。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_resize_`，确认失败。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- rail_resize_`，确认失败。
 - [ ] 接上现有源码锚点和选区世代。宽度变化前保存置顶区下第一条可见正文的锚点，用最终页高恢复；提示行只在最终宽度缓存同步后分配，不依赖下一帧修正。
 - [ ] 再运行同一条命令。
 
 ## 5. 鼠标手势和弹层
 
-**文件：**`crates/nanobuild/src/tui/app/mouse.rs`，`mouse_selection.rs`，`terminal_event.rs`，`frame.rs`。测试放在 `app/tests/rail.rs`。
+**文件：**`crates/tandrio/src/tui/app/mouse.rs`，`mouse_selection.rs`，`terminal_event.rs`，`frame.rs`。测试放在 `app/tests/rail.rs`。
 
 **产出：**没有弹层接管时，按 spec 第 5 节处理右栏。
 
@@ -130,13 +130,13 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 - 权限卡、斜杠和文件补全留在左栈。所有模态弹层以 `[0, rail.x)` 为可用宽度，居中卡片在其中居中；右栏关闭时恢复全屏宽度。尺寸、详情分页、输入与鼠标上下文共用该范围，右栏不被覆盖。模态捕获阻止滚轮穿透到 Todo、队列与对话，整个按下到抬起手势由弹层拥有，关闭后不重放。
 
 - [ ] 增加 `rail_wheel_over_subagents_scrolls_the_transcript`、`rail_press_never_selects_even_if_the_rail_closes`、`rail_drag_from_the_transcript_clamps_at_the_rail` 和 `rail_modal_keeps_hits_in_the_left_column`。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_wheel_`，确认失败。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- rail_wheel_`，确认失败。
 - [ ] 实现手势状态和绘制顺序。
-- [ ] 再运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_`。
+- [ ] 再运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- rail_`。
 
 ## 6. 后台命令的轻量快照和采样
 
-**文件：**`crates/tools/src/tasks.rs`，`crates/tools/src/lib.rs`，`crates/shell/src/session/handle.rs`，`crates/nanobuild/src/ui/session_view.rs`，`crates/nanobuild/src/tui/app/session_view.rs`，`crates/nanobuild/src/session_ui/event_loop.rs`，`session_ops.rs`。工具测试放在 `crates/tools` 里紧挨任务登记的现有测试。会话采样测试放在 `crates/nanobuild/src/session_ui_tests.rs` 或现有事件循环测试旁。画面测试仍用 `app/tests/rail.rs`。
+**文件：**`crates/tools/src/tasks.rs`，`crates/tools/src/lib.rs`，`crates/shell/src/session/handle.rs`，`crates/tandrio/src/ui/session_view.rs`，`crates/tandrio/src/tui/app/session_view.rs`，`crates/tandrio/src/session_ui/event_loop.rs`，`session_ops.rs`。工具测试放在 `crates/tools` 里紧挨任务登记的现有测试。会话采样测试放在 `crates/tandrio/src/session_ui_tests.rs` 或现有事件循环测试旁。画面测试仍用 `app/tests/rail.rs`。
 
 **产出：**
 
@@ -158,11 +158,11 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 会话替换成功时先清视图里的旧后台列表，再发布新句柄的列表，然后才允许画新会话。替换失败继续用原句柄。恢复历史不从工具结果里的 task id 造出 Running。rewind 不改写 registry。打开子记录时右栏仍用父会话的 registry，不合并子代理自己的后台命令。
 
 - [ ] 在 tools 测试增加 `running_snapshots_skip_output_and_finished_tasks`。一条 Running 和一条 Exited 同时在登记里时，结果只有 Running 的 id 和命令。把该任务的输出扩到很大，快照的大小不跟着长。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p tools --lib --offline -- running_snapshots_skip_output`，确认失败。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tools --lib --offline -- running_snapshots_skip_output`，确认失败。
 - [ ] 实现查询、句柄方法和视图方法。
 - [ ] 再运行同一条命令。然后增加 `rail_running_line_uses_the_registry` 和 `rail_running_task_clears_after_the_parent_turn`。父回合已经结束、没有输入时，任务变为 Exited 后的下一帧不再显示；它是唯一内容时，同一帧关闭右栏。相同列表重复投递不增加绘制次数。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_running_`。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo rustc -p tools --lib --offline -- -D warnings` 和 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo rustc -p shell --lib --offline -- -D warnings`。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- rail_running_`。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo rustc -p tools --lib --offline -- -D warnings` 和 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo rustc -p shell --lib --offline -- -D warnings`。
 
 ## 7. 整会话改动账本与写入观察
 
@@ -183,16 +183,16 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 - 使用独立的父展示事件发布完整元数据快照；不发文件正文、基线或完整 diff，不唤醒模型，不开始回合。
 
 - [ ] 增加 `session_changes_net_diff_uses_the_first_baseline`、`session_changes_zero_net_keeps_the_baseline`、`session_changes_marks_a_broken_chain_unknown`、`session_changes_marks_over_budget_unknown`、`session_changes_ignores_stale_diff_results` 和 `session_changes_same_call_id_in_another_turn_is_distinct`。断言已有十行未提交内容时只计本次新增两行；A → B → C 算 A → C；归零后仍存 A；末尾换行替换为 `+1 -1`；新建空文件是 `A` 且已知 `+0 -0`；未知文件与总量都不伪装成零。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --lib --offline -- session_changes_`，确认失败。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --lib --offline -- session_changes_`，确认失败。
 - [ ] 实现记录、编码/校验及两个写工具的可选观察接口。
 - [ ] 再运行同一条命令。
 - [ ] 在 `edit_tools.rs` 增加 `changes_observer_records_only_confirmed_writes`、`changes_observer_records_verified_partial_write`、`changes_observer_failure_preserves_tool_result`。用可控写入失败及已有字节变化验证部分写入；没有观察器时结果不变，不额外读取文件，路径 guard 不被绕过。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p tools --test edit_tools --offline -- changes_observer_`，确认失败，完成观察接入后再运行。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tools --test edit_tools --offline -- changes_observer_`，确认失败，完成观察接入后再运行。
 - [ ] 分别运行 shell 和 tools 的 `cargo rustc -p <crate> --lib --offline -- -D warnings`。
 
 ## 8. 持久化、恢复与会话绑定
 
-**文件：**新建 `crates/chat/src/changes.rs`，在 `crates/chat/src/lib.rs` 导出；修改 `crates/chat/src/persist.rs` 的 `session_artifact_paths` 和清理。接入 `crates/shell/src/session/changes.rs`、`spawn.rs`、`handle.rs`、`tool_calls.rs`、`events.rs`、`rewind_cmd.rs` 和 `crates/shell/src/subagents/manager.rs`。视图侧修改 `crates/nanobuild/src/ui/session_view.rs`、`tui/app/session_view.rs`、`session_ui/event_loop.rs`、`session_ui/session_ops.rs`。测试放在上述模块现有测试旁，以及 `app/tests/rail.rs`。
+**文件：**新建 `crates/chat/src/changes.rs`，在 `crates/chat/src/lib.rs` 导出；修改 `crates/chat/src/persist.rs` 的 `session_artifact_paths` 和清理。接入 `crates/shell/src/session/changes.rs`、`spawn.rs`、`handle.rs`、`tool_calls.rs`、`events.rs`、`rewind_cmd.rs` 和 `crates/shell/src/subagents/manager.rs`。视图侧修改 `crates/tandrio/src/ui/session_view.rs`、`tui/app/session_view.rs`、`session_ui/event_loop.rs`、`session_ui/session_ops.rs`。测试放在上述模块现有测试旁，以及 `app/tests/rail.rs`。
 
 **接口：**chat 提供 `changes_path_for(session_path: &Path) -> PathBuf`、`read_changes_bytes(session_path: &Path) -> io::Result<Option<Vec<u8>>>`、`write_changes_bytes_atomic(session_path: &Path, bytes: &[u8]) -> io::Result<()>`。路径只在文件名后追加 `.changes.json`，不要替换 `.jsonl` 扩展名。原子保存复用 `persist::write_private_bytes_atomic`；读取有大小限制、拒绝符号链接，状态校验交给第 7 节的 restore。会话级写锁覆盖读取、合并和原子提交，不新增依赖，也不能用多个进程的最后一次写入覆盖前一次。
 
@@ -211,14 +211,14 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 - UI 第一份可靠快照就有恢复后的文件数、总增删和明细；不能先闪一个零统计。完整块用第 2 节的六行预算，可靠空列表关闭块；无记录 unavailable 不独立开栏，内部状态仍为未知。不在帧里读附属文件。
 
 - [ ] 在 chat 模块增加 `session_changes_store_roundtrips_private_bytes`、`session_changes_store_atomic_failure_preserves_previous_file`、`session_changes_store_rejects_symlink` 和 `session_changes_store_delete_cleans_sidecar`。断言 `<id>.jsonl.changes.json` 路径、原文件在替换失败后不变、Unix 权限为 0600、删除清理附属文件且幂等。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p chat --lib --offline -- session_changes_store_`，确认失败，实现存取及删除接入后再运行。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p chat --lib --offline -- session_changes_store_`，确认失败，实现存取及删除接入后再运行。
 - [ ] 在 shell 增加 `session_changes_resume_keeps_original_baseline`、`session_changes_resume_keeps_zero_net_baseline`、`session_changes_resume_recomputes_pending_diff`、`session_changes_resume_pending_write_is_unknown`、`session_changes_invalid_store_is_unavailable`。先保存、销毁整个运行时，再以同一 id 恢复；初始统计不能归零，继续修改仍算首次基线。版本不完整不能从当前磁盘补出精确结果。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --lib --offline -- session_changes_resume_`，确认失败，接上初始化、恢复、保存和 writer 排他后再运行。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --lib --offline -- session_changes_resume_`，确认失败，接上初始化、恢复、保存和 writer 排他后再运行。
 - [ ] 增加 `session_changes_parent_and_children_share_durable_ledger`、`session_changes_old_parent_cannot_overwrite_current_view`、`session_changes_rewind_follows_restored_bytes`、`session_changes_headless_continues_same_ledger` 和 `session_changes_concurrent_writers_do_not_lose_revision`。覆盖父子同路径去重、跨进程写锁、切换失败保留记录、恢复跳过、原会话有效结果只写原账本。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --lib --offline -- session_changes_`，确认新增测试失败，完成父子/事件/rewind 接入后再运行。
-- [ ] 在 nanobuild 增加 `rail_changes_resume_first_snapshot_has_saved_totals`、`rail_changes_switch_and_return_keeps_the_session`、`rail_changes_loading_and_save_failure_are_explicit`。恢复第一份 Ready 快照包含总数及总量，切换到新会话为空，返回旧会话读回原值；缺失历史账本保留 unavailable，无记录时不独立开栏；保存失败显示 not saved。只清视图的世代，不清持久统计。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_changes_`，确认失败，接入视图方法和纯函数后再运行。
-- [ ] 分别运行 chat、shell、tools 和 nanobuild 的 `cargo rustc -p <crate> --lib --offline -- -D warnings`。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --lib --offline -- session_changes_`，确认新增测试失败，完成父子/事件/rewind 接入后再运行。
+- [ ] 在 Tandrio 增加 `rail_changes_resume_first_snapshot_has_saved_totals`、`rail_changes_switch_and_return_keeps_the_session`、`rail_changes_loading_and_save_failure_are_explicit`。恢复第一份 Ready 快照包含总数及总量，切换到新会话为空，返回旧会话读回原值；缺失历史账本保留 unavailable，无记录时不独立开栏；保存失败显示 not saved。只清视图的世代，不清持久统计。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- rail_changes_`，确认失败，接入视图方法和纯函数后再运行。
+- [ ] 分别运行 chat、shell、tools 和 Tandrio 的 `cargo rustc -p <crate> --lib --offline -- -D warnings`。
 
 ## 9. 收口
 
@@ -234,11 +234,11 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 - 14 文件展示与用户截图同样包含总数、全体文件总增删、前三条明细和剩余 11 文件计数；回合结束保留，关闭后恢复继续累计。保存与统计恢复是实际代码行为，不能只在测试里塞一份假快照。
 
 - [ ] 增加 `rail_closes_when_nothing_is_live`、`rail_restores_sections_when_height_returns` 和 `rail_child_view_keeps_the_parent_column`。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- rail_`。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --lib --offline -- session_changes_`。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p chat --lib --offline -- session_changes_store_`。
-- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p tools --lib --offline -- running_snapshots_skip_output`。
-- [ ] 运行四个包的 `cargo rustc -p <crate> --lib --offline -- -D warnings`，包是 `nanobuild`、`shell`、`tools` 和 `chat`。四次分开运行。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- rail_`。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --lib --offline -- session_changes_`。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p chat --lib --offline -- session_changes_store_`。
+- [ ] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tools --lib --offline -- running_snapshots_skip_output`。
+- [ ] 运行四个包的 `cargo rustc -p <crate> --lib --offline -- -D warnings`，包是 `tandrio`、`shell`、`tools` 和 `chat`。四次分开运行。
 
 原实施阶段已经合并；本次按第 10 节完成修复并验证后，本地提交，不推送。
 
@@ -257,7 +257,7 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 - [x] 9. Unknown 文件名中类似 +12 -34 的后缀保持路径样式，不误画为统计。
 - [x] 10. Help、Settings、Resume、Skills、MCP、Agents、Status、Model、Effort、Copy、Rename、Delete、Rewind 等弹层均以左侧主区域布局；关闭右栏后恢复全屏可用宽度。绘制、最小尺寸、分页和鼠标命中统一使用同一矩形。打开、过滤和关闭弹层不得改变背景阅读位置与布局；极矮窗口也保留弹层预留的通知行，其绘制与背景计高分离。
 
-**验证：**使用共享 target，串行运行 nanobuild 的 display_、rail_、overlay_layout 回归及 tui:: 全量测试；shell 的 session_changes_ 测试；按失败影响扩展包级验证。逐包执行 cargo rustc --lib --offline -- -D warnings，最后 cargo fmt --all -- --check 和 git diff --check。提交前记录实际结果，不以预期替代运行。
+**验证：**使用共享 target，串行运行 Tandrio 的 display_、rail_、overlay_layout 回归及 tui:: 全量测试；shell 的 session_changes_ 测试；按失败影响扩展包级验证。逐包执行 cargo rustc --lib --offline -- -D warnings，最后 cargo fmt --all -- --check 和 git diff --check。提交前记录实际结果，不以预期替代运行。
 
 **交付：**同步 spec 的左栏弹层、首帧一致性、可见锚点、手势捕获、Todo 清理/滚动及 Changes 保存恢复规则；审核最终 diff，暂存本次相关文件并本地提交，报告提交号与验证结果。
 
@@ -265,20 +265,20 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 
 新增 `app/tests/display_regressions.rs`、`app/tests/overlay_layout.rs` 和 Changes 保存恢复用例。正式定向测试先复现 9 项 TUI 失败及 1 项保存恢复失败，再修复到通过；更新原先要求弹层盖住右栏、挤压背景以及旧正文宽度的失效断言。独立复核补出的「左栈同宽但正文宽度变化」「补全关闭后的鼠标抬起穿透」「极矮模态通知丢失」均另行验证先失败后通过，复核已无未解决问题。
 
-以下 Cargo 命令均串行执行，使用 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`：
+以下 Cargo 命令均串行执行，使用 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`：
 
 | 验证 | 实际结果 |
 | --- | --- |
-| `cargo test -p nanobuild --lib --offline -- --quiet` | 1,627 通过，包含全部 TUI 和新增回归 |
+| `cargo test -p tandrio --lib --offline -- --quiet` | 1,627 通过，包含全部 TUI 和新增回归 |
 | `cargo test -p shell --lib --offline -- --quiet` | 157 通过，包含全部 32 项 session_changes 测试 |
-| `cargo rustc -p nanobuild --lib --offline -- -D warnings` | 通过 |
+| `cargo rustc -p tandrio --lib --offline -- -D warnings` | 通过 |
 | `cargo rustc -p shell --lib --offline -- -D warnings` | 通过 |
 | `cargo rustc -p tools --lib --offline -- -D warnings` | 通过 |
 | `cargo rustc -p chat --lib --offline -- -D warnings` | 通过 |
 | `cargo fmt --all -- --check` | 通过 |
 | `git diff --check` | 通过 |
 
-首次完整 nanobuild 验证有 5 项测试因沙箱禁止写入 `~/.nanobuild/sessions` 而失败；允许测试所需目录访问后完整重跑通过。没有跳过或禁用这些测试；未运行 workspace 全量测试、bin 测试或 clippy。
+首次完整 Tandrio 验证有 5 项测试因沙箱禁止写入 `~/.tandrio/sessions` 而失败；允许测试所需目录访问后完整重跑通过。没有跳过或禁用这些测试；未运行 workspace 全量测试、bin 测试或 clippy。
 
 ## 11. 尺寸边界复核修复（2026-10-14，基线 de94ed2）
 
@@ -288,7 +288,7 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 - [x] Model 三行卡片优先保留可选项；选中行可见并具有鼠标命中区。
 - [x] Rename 的文字窗口和光标共用实际 body 宽度，覆盖无边框短卡片及中文/emoji。
 - [x] 仅改变高度、置顶问题显示/隐藏时保留实际可见正文；短到零行后放大恢复阅读位置，首帧与重绘稳定。
-- [x] 正式回归先失败后通过；nanobuild 库完整测试、单包告警检查、格式与 diff 检查均通过，核对本次九个文件的提交范围。
+- [x] 正式回归先失败后通过；Tandrio 库完整测试、单包告警检查、格式与 diff 检查均通过，核对本次九个文件的提交范围。
 
 测试集中在 `app/tests/size_regressions.rs`，补齐原尺寸用例未覆盖的组合；本节记录随本次代码一起本地提交。
 
@@ -296,22 +296,22 @@ Todo 卡片和 `render_todo_summary` 仍用现有函数，画进栏的内容矩�
 
 新增 6 项正式回归，首次运行均在预期缺陷处失败（权限键盘、权限鼠标、尺寸矩阵、Model、Rename、阅读锚点），修复后 6 项全部通过。测试不跳过取消/恢复流程，也覆盖 Resize 后尚未绘制时的确认事件。原有测试无需删除或放宽断言。
 
-- `cargo test -p nanobuild --lib --offline -- --quiet`：1,633 项通过，0 失败。
-- `cargo rustc -p nanobuild --lib --offline -- -D warnings`：通过。首次检查暴露只剩测试调用的 `TurnStatus::line` 包装方法 dead_code，将该默认主题包装方法限定为测试使用后复验通过；生产代码继续使用 `line_for_theme`。
+- `cargo test -p tandrio --lib --offline -- --quiet`：1,633 项通过，0 失败。
+- `cargo rustc -p tandrio --lib --offline -- -D warnings`：通过。首次检查暴露只剩测试调用的 `TurnStatus::line` 包装方法 dead_code，将该默认主题包装方法限定为测试使用后复验通过；生产代码继续使用 `line_for_theme`。
 - `cargo fmt --all -- --check` 与 `git diff --check`：通过。
 
-Cargo 命令串行执行，使用本计划约定的共享 target。完整库测试使用获准的沙箱外文件权限，以运行会在 `~/.nanobuild/sessions` 创建临时文件的既有会话测试。未修改其他 crate，未运行 workspace 测试或推送。独立收尾复核未发现新的 P1/P2/P3 问题；已核查权限布局、紧凑弹层、阅读锚点及普通重绘的交互路径。
+Cargo 命令串行执行，使用本计划约定的共享 target。完整库测试使用获准的沙箱外文件权限，以运行会在 `~/.tandrio/sessions` 创建临时文件的既有会话测试。未修改其他 crate，未运行 workspace 测试或推送。独立收尾复核未发现新的 P1/P2/P3 问题；已核查权限布局、紧凑弹层、阅读锚点及普通重绘的交互路径。
 
 ## 12. Changes 空状态与右栏留白修复（2026-10-14，基线 b16f6ed）
 
 用户已授权两项修复、文档同步、回归验证及本地提交。在当前 main 执行，不推送。前 1–11 节的验证记录保留，通用宽度和状态规则同步到当前 spec。
 
-**文件与接口：**`crates/nanobuild/src/tui/rail.rs` 调整 `plan_rail` 的无记录 Unavailable 候选及高度让步规则，`RAIL_CONTENT_COLS` 改为 27；`app/frame.rs` 增加统一内容矩形 `rail_content_rect(rail: Rect) -> Rect`，用于绘制、Todo 命中及内容宽度。`app/tests/rail.rs` 与 `rail.rs` 的测试覆盖显示及交互；同步既有依赖旧边距的断言。
+**文件与接口：**`crates/tandrio/src/tui/rail.rs` 调整 `plan_rail` 的无记录 Unavailable 候选及高度让步规则，`RAIL_CONTENT_COLS` 改为 27；`app/frame.rs` 增加统一内容矩形 `rail_content_rect(rail: Rect) -> Rect`，用于绘制、Todo 命中及内容宽度。`app/tests/rail.rs` 与 `rail.rs` 的测试覆盖显示及交互；同步既有依赖旧边距的断言。
 
 - [x] 新增 `rail_presentation_` 回归：无记录 Unavailable 不开栏，有 Todo/Running 时显示提示，清空内容后关闭且不伪造零统计；高度不足时提示先让位，不能留下提示独占。
 - [x] 新增同前缀回归：78/80/120 列、多种高度、完整/折叠 Todo 及 Changes 各状态，两侧空白、长中文/emoji/路径、数字保留、缩放恢复。滚轮在留白无效、在 Todo 内正常生效。
-- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline rail_presentation_`，确认预期失败后实现修复，再运行到通过。
-- [x] 串行运行 nanobuild 库完整测试和 `cargo rustc -p nanobuild --lib --offline -- -D warnings`，完成格式/diff 检查及独立复核，记录实际结果。
+- [x] 运行 `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline rail_presentation_`，确认预期失败后实现修复，再运行到通过。
+- [x] 串行运行 Tandrio 库完整测试和 `cargo rustc -p tandrio --lib --offline -- -D warnings`，完成格式/diff 检查及独立复核，记录实际结果。
 - [x] 核对本轮五个文件的提交范围；代码、测试、spec 和 plan 随本轮修复一起本地提交。
 
 不改变账本内容、不新建详情功能，不修改右栏总宽、左栏开栏阈值或持久化语义。无记录 Unavailable 仅依附其他内容，空间不足时在删减实际内容前让位；已有记录的不可用状态、加载和保存失败提示保持原有语义。
@@ -320,9 +320,9 @@ Cargo 命令串行执行，使用本计划约定的共享 target。完整库测�
 ### 本轮验证记录
 
 - 新增 5 项 `rail_presentation_` 回归首次均失败，修复后全部通过；同时更新 27 列宽度、Todo 坐标及无记录 Unavailable 的旧断言。测试坐标辅助函数改用 Unicode 显示列，清空 Todo 的事件使用递增 generation，以真实输入约定验证交互。
-- `cargo test -p nanobuild --lib --offline rail_`：51 项通过。
-- `cargo test -p nanobuild --lib --offline -- --quiet`：1,638 项通过，0 失败。
-- `cargo rustc -p nanobuild --lib --offline -- -D warnings`：通过。
+- `cargo test -p tandrio --lib --offline rail_`：51 项通过。
+- `cargo test -p tandrio --lib --offline -- --quiet`：1,638 项通过，0 失败。
+- `cargo rustc -p tandrio --lib --offline -- -D warnings`：通过。
 - `cargo fmt --all -- --check`、`git diff --check`：通过。
 
-Cargo 使用共享 target 串行执行；完整库测试获准访问既有测试使用的会话目录。独立只读复核未发现新的 P1/P2/P3 问题。仅修改 nanobuild 的显示代码、相关测试及本 spec/plan。
+Cargo 使用共享 target 串行执行；完整库测试获准访问既有测试使用的会话目录。独立只读复核未发现新的 P1/P2/P3 问题。仅修改 Tandrio 的显示代码、相关测试及本 spec/plan。

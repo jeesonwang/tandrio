@@ -1,0 +1,62 @@
+[package]
+name = "tandrio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tandrio"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+crossterm = { workspace = true }
+dirs = { workspace = true }
+futures = { workspace = true }
+serde_json = { workspace = true }
+agent = { path = "../agent" }
+chat = { path = "../chat" }
+mcp = { path = "../mcp" }
+sampler = { path = "../sampler" }
+shell = { path = "../shell" }
+skills = { path = "../skills" }
+tools = { path = "../tools" }
+protocol = { path = "../protocol" }
+ratatui = { workspace = true }
+serde = { workspace = true }
+syntect = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+toml_edit = { workspace = true }
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }
+url = "2"
+uuid = { workspace = true }
+vte = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+arboard = "=3.5.0"
+image = { workspace = true }
+objc2 = "0.6.3"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSPasteboard",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSString",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "=3.5.0", features = ["wayland-data-control"] }
+image = { workspace = true }
+
+[dev-dependencies]
+sampler = { path = "../sampler", features = ["test-util"] }
+tempfile = { workspace = true }

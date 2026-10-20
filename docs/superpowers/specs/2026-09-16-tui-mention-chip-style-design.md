@@ -115,13 +115,13 @@ pub(crate) fn mention_chip_parts(token: &str) -> Vec<(&str, MentionChipPart)>
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/tui/file_mentions.rs` | 新增 `MentionChipPart`、`mention_chip_parts`。内部继续用现有私有 `parse_range_suffix` / `strip_trailing_range`，只通过 `mention_filter_needle` 暴露合法 path。不要 `pub` `parse_range_suffix`。 |
-| `crates/nanobuild/src/tui/app.rs` `layout_input` | 只给 FileRef element 区间走 `mention_chip_parts`。`› ` / 续行缩进 part=`None`。芯片 span 不得带 `INPUT_FOCUS`。 |
-| `crates/nanobuild/src/tui/input_box.rs` | FileRef 区间由 element 提供，见 input-elements spec。`mention_chip_ranges` 不再用于绘制。 |
+| `crates/tandrio/src/tui/file_mentions.rs` | 新增 `MentionChipPart`、`mention_chip_parts`。内部继续用现有私有 `parse_range_suffix` / `strip_trailing_range`，只通过 `mention_filter_needle` 暴露合法 path。不要 `pub` `parse_range_suffix`。 |
+| `crates/tandrio/src/tui/app.rs` `layout_input` | 只给 FileRef element 区间走 `mention_chip_parts`。`› ` / 续行缩进 part=`None`。芯片 span 不得带 `INPUT_FOCUS`。 |
+| `crates/tandrio/src/tui/input_box.rs` | FileRef 区间由 element 提供，见 input-elements spec。`mention_chip_ranges` 不再用于绘制。 |
 
 `layout_input(..., file_refs)` 的 `inner_width` 含前缀列。折行测试必须把 `max_rows` 设到够显示续行。无 FileRef 时 `@token` 不上色。
 
-crate 名 `nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filter>`。
+crate 名 `tandrio`。测试：`cargo test -p tandrio --lib --offline <filter>`。
 
 ## 6. 测试
 

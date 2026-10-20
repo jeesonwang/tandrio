@@ -17,9 +17,9 @@
 - `/model` `/copy` `/rewind` `/status` `/rename` `/queue`、权限卡、`/delete`、slash / `@` 仍是底卡或下拉。
 - `InputEvent` 不新增变体。Esc / `[X]` 关窗不发事件。Ctrl+C 关窗仍发 `CtrlC`。
 - `extensions_ui` **禁止** `use crate::tui::…`（模块循环）。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。测试：`cargo test -p nanobuild --lib <filter>`（一次一个 filter）。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/tandrio`。测试：`cargo test -p tandrio --lib <filter>`（一次一个 filter）。
 - 每个任务单独提交；不要 `git add .`；不要把无关 spec/plan 塞进本功能提交。
-- crate 名是 `nanobuild`，不是 `nanobuild-tui`。
+- crate 名是 `tandrio`，不是 `tandrio-tui`。
 
 ---
 
@@ -27,13 +27,13 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/extensions_ui.rs` | 分组枚举、分类、组头文案 |
-| `crates/nanobuild/src/tui/modal_window.rs` | chrome：尺寸、Clear、圆角框、标题、`[X]`、底栏（过窄折行） |
-| `crates/nanobuild/src/tui/modal_list.rs` | 查询、折叠、可见行、滚动偏移、选中钳位 |
-| `crates/nanobuild/src/tui/mod.rs` | `mod modal_window; mod modal_list;` |
-| `crates/nanobuild/src/tui/slash.rs` | Help 行拆成 Keyboard / Commands，session 行当字幕 |
-| `crates/nanobuild/src/session_ui.rs` | `SessionPickerEntry.modified`；`SkillsOverlayItem` 带组；`build_skills_overlay` 分类 |
-| `crates/nanobuild/src/tui/app.rs` | 绘制、键鼠、四窗互斥、`slash_rows` 不计这四张 |
+| `crates/tandrio/src/extensions_ui.rs` | 分组枚举、分类、组头文案 |
+| `crates/tandrio/src/tui/modal_window.rs` | chrome：尺寸、Clear、圆角框、标题、`[X]`、底栏（过窄折行） |
+| `crates/tandrio/src/tui/modal_list.rs` | 查询、折叠、可见行、滚动偏移、选中钳位 |
+| `crates/tandrio/src/tui/mod.rs` | `mod modal_window; mod modal_list;` |
+| `crates/tandrio/src/tui/slash.rs` | Help 行拆成 Keyboard / Commands，session 行当字幕 |
+| `crates/tandrio/src/session_ui.rs` | `SessionPickerEntry.modified`；`SkillsOverlayItem` 带组；`build_skills_overlay` 分类 |
+| `crates/tandrio/src/tui/app.rs` | 绘制、键鼠、四窗互斥、`slash_rows` 不计这四张 |
 | `README.md` / `README.zh-CN.md` | 浮窗一句 |
 
 执行顺序：**T1 → T2 → T3 → T4 → T5 → T6 → T7 → T8 → T9**。
@@ -44,12 +44,12 @@
 2. **`TuiView` 只持有一份 `modal_list` / `modal_chrome`。** 四窗互斥。`set_*` 从 `None → Some` 时 `ModalListState::default()`（fresh=true，query 空，折叠空）。`Some → Some` 刷新时保留 query/折叠，按 identity 保住选中。
 3. **现有 help / resume 的 8 行卡断言会红。** `help_overlay_scrollbar_when_more_than_eight_rows`、`resume_picker_has_no_gutter_with_seven_rows`、`help_overlay_swallows_clicks_outside_the_card` 的 `card_layout` 必须在对应任务里改成浮窗矩形，不要为了保绿继续画底卡。
 4. **`SessionPickerEntry` 加 `modified` 会编译失败。** T4 必须改 `app.rs` 里所有结构体字面量（约 16 处）和 `resume_picker_entries`。测试用 `UNIX_EPOCH` 即可。
-5. **Skills 分组用 `Path` 组件，不要 `source.ends_with("/.nanobuild/skills")` 字符串。** `{user_dir}/skills` 等于 `~/.nanobuild/skills` 时是 User，必须先比 `user_dir`。
+5. **Skills 分组用 `Path` 组件，不要 `source.ends_with("/.tandrio/skills")` 字符串。** `{user_dir}/skills` 等于 `~/.tandrio/skills` 时是 User，必须先比 `user_dir`。
 6. **`skills_invoke_selected` / `skills_toggle_selected` / MCP `r` 必须看可见行身份，不要再 `overlay.selected` 当叶子下标。** 组头上 Space/`r`（MCP）/Resume `d` 为空操作。
 7. **Resume 的 `SessionPickerState.query` 迁到 `modal_list.query`。** T8 之前 Resume 仍可走旧字段；T8 删掉 picker 自己的 query，避免两套过滤。
 8. **权限卡开着不画浮窗，但状态可仍开着。** 输入仍进权限卡。`/new` 必须把四张都清掉（今日已清 mcps/skills，补 help/picker 若有漏）。
-9. **`cargo test -p nanobuild` 不能一次传多个测试名。** 每个 Step 一个 filter。
-10. **Skills 分组在快照写入，禁止 TuiView 猜 `NANOBUILD_HOME`。** `run_session_loop_with_factory` 的 `_wiring` 今日未使用；T6 把它传进 loop，`build_skills_overlay(..., user_dir, home)` 调 `classify_skill_source`。`SkillsOverlayItem::Skill { skill, group }`。测试夹具显式写 `group: User`，不要设 `v.skill_user_dir`。
+9. **`cargo test -p tandrio` 不能一次传多个测试名。** 每个 Step 一个 filter。
+10. **Skills 分组在快照写入，禁止 TuiView 猜 `TANDRIO_HOME`。** `run_session_loop_with_factory` 的 `_wiring` 今日未使用；T6 把它传进 loop，`build_skills_overlay(..., user_dir, home)` 调 `classify_skill_source`。`SkillsOverlayItem::Skill { skill, group }`。测试夹具显式写 `group: User`，不要设 `v.skill_user_dir`。
 11. **`ModalListState` 必须有 `scroll`。** 选中行始终夹在 content 列表高度内。Page 步长用该高度，停用 `overlay_page_step()` 的 `MAX_BODY_ROWS`（8）。停用 `move_skills_selection` / `move_mcps_selection` 对 `overlay.selected` 的修改。
 12. **`set_session_picker(Some)` 不得一律 reset。** `None → Some` 才 reset；删除刷新是 `Some → Some`，按 path 保住选中与 query。
 13. **四个 setter 共用 `dismiss_peer_modals()`。** 今日 `set_mcps`/`set_skills` 不清 picker，`set_session_picker` 不清 mcps/skills。T5 引入该函数，T6–T8 必须调用。
@@ -61,7 +61,7 @@
 ### Task 1: 分组纯函数
 
 **Files:**
-- Modify: `crates/nanobuild/src/extensions_ui.rs`
+- Modify: `crates/tandrio/src/extensions_ui.rs`
 - Test: 同文件 `#[cfg(test)]`
 
 **Interfaces:**
@@ -90,12 +90,12 @@ use std::time::{Duration, SystemTime};
 
 ```rust
     #[test]
-    fn classify_skill_source_user_before_nanobuild_suffix() {
+    fn classify_skill_source_user_before_tandrio_suffix() {
         let home = Path::new("/Users/me");
-        let user_dir = Path::new("/Users/me/.nanobuild");
+        let user_dir = Path::new("/Users/me/.tandrio");
         assert_eq!(
             classify_skill_source(
-                Path::new("/Users/me/.nanobuild/skills"),
+                Path::new("/Users/me/.tandrio/skills"),
                 Some(user_dir),
                 Some(home)
             ),
@@ -111,7 +111,7 @@ use std::time::{Duration, SystemTime};
         );
         assert_eq!(
             classify_skill_source(
-                Path::new("/repo/.nanobuild/skills"),
+                Path::new("/repo/.tandrio/skills"),
                 Some(user_dir),
                 Some(home)
             ),
@@ -197,7 +197,7 @@ use std::time::{Duration, SystemTime};
 Run:
 
 ```bash
-cargo test -p nanobuild --lib classify_skill_source_user_before_nanobuild_suffix
+cargo test -p tandrio --lib classify_skill_source_user_before_tandrio_suffix
 ```
 
 Expected: FAIL，`cannot find function classify_skill_source`（或同类 unresolved）。
@@ -254,7 +254,7 @@ pub fn classify_skill_source(
     {
         return SkillModalGroup::User;
     }
-    if ends_with_components(source, &[".nanobuild", "skills"])
+    if ends_with_components(source, &[".tandrio", "skills"])
         || ends_with_components(source, &[".agents", "skills"])
     {
         SkillModalGroup::Project
@@ -331,7 +331,7 @@ pub fn resume_group_header(group: ResumeAgeGroup, n: usize) -> String {
 Run:
 
 ```bash
-cargo test -p nanobuild --lib extensions_ui
+cargo test -p tandrio --lib extensions_ui
 ```
 
 Expected: PASS。
@@ -339,7 +339,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/extensions_ui.rs
+git add crates/tandrio/src/extensions_ui.rs
 git commit -m "feat(tui): add modal grouping helpers for skills, mcp, resume"
 ```
 
@@ -348,8 +348,8 @@ git commit -m "feat(tui): add modal grouping helpers for skills, mcp, resume"
 ### Task 2: 浮窗 chrome
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/modal_window.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`（`mod modal_window;`，放在 `mod markdown;` 附近）
+- Create: `crates/tandrio/src/tui/modal_window.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`（`mod modal_window;`，放在 `mod markdown;` 附近）
 
 **Interfaces:**
 - Consumes: `super::{DIM, FG}`，ratatui `Buffer`/`Rect`/`Clear`/`Block`
@@ -364,7 +364,7 @@ git commit -m "feat(tui): add modal grouping helpers for skills, mcp, resume"
 
 - [ ] **Step 1: 写失败测试**
 
-创建 `crates/nanobuild/src/tui/modal_window.rs`，先只放测试会编译失败的空壳不够——按 TDD：先在该文件写 `#[cfg(test)]` 引用将要实现的函数。完整文件见 Step 3；本步先把测试模块写上，实现用 `todo!()` 或先不定义使编译失败。
+创建 `crates/tandrio/src/tui/modal_window.rs`，先只放测试会编译失败的空壳不够——按 TDD：先在该文件写 `#[cfg(test)]` 引用将要实现的函数。完整文件见 Step 3；本步先把测试模块写上，实现用 `todo!()` 或先不定义使编译失败。
 
 推荐：直接写 Step 3 的完整文件（含 tests），但先把 `render_modal_window` 写成 `todo!()`，跑测试确认 panic/fail。更干净的做法：先提交测试所在文件时函数未定义。本仓库模块测试与实现同文件，所以 **Step 3 一次写完，Step 2 用一个最小测试文件确认模块未注册会失败。**
 
@@ -377,20 +377,20 @@ git commit -m "feat(tui): add modal grouping helpers for skills, mcp, resume"
 Run:
 
 ```bash
-cargo test -p nanobuild --lib modal_window
+cargo test -p tandrio --lib modal_window
 ```
 
 Expected: FAIL 编译，`cannot find struct ModalSizing` 或 `mod modal_window` 尚未加入。
 
 - [ ] **Step 3: 实现 chrome + 测试**
 
-`crates/nanobuild/src/tui/mod.rs` 在 `mod markdown;` 后只加（不要提前 `mod modal_list`，文件还不存在）：
+`crates/tandrio/src/tui/mod.rs` 在 `mod markdown;` 后只加（不要提前 `mod modal_list`，文件还不存在）：
 
 ```rust
 mod modal_window;
 ```
 
-`crates/nanobuild/src/tui/modal_window.rs` 全文：
+`crates/tandrio/src/tui/modal_window.rs` 全文：
 
 ```rust
 use ratatui::buffer::Buffer;
@@ -747,7 +747,7 @@ mod tests {
 Run:
 
 ```bash
-cargo test -p nanobuild --lib modal_window
+cargo test -p tandrio --lib modal_window
 ```
 
 Expected: PASS。
@@ -755,7 +755,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/modal_window.rs crates/nanobuild/src/tui/mod.rs
+git add crates/tandrio/src/tui/modal_window.rs crates/tandrio/src/tui/mod.rs
 git commit -m "feat(tui): add shared modal window chrome"
 ```
 
@@ -764,8 +764,8 @@ git commit -m "feat(tui): add shared modal window chrome"
 ### Task 3: 分组列表状态
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/modal_list.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`（`mod modal_list;`）
+- Create: `crates/tandrio/src/tui/modal_list.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`（`mod modal_list;`）
 
 **Interfaces:**
 - Consumes: 无 ratatui、无 extensions_ui
@@ -1173,7 +1173,7 @@ mod tests {
 Run:
 
 ```bash
-cargo test -p nanobuild --lib modal_list
+cargo test -p tandrio --lib modal_list
 ```
 
 Expected: PASS。
@@ -1181,7 +1181,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/modal_list.rs crates/nanobuild/src/tui/mod.rs
+git add crates/tandrio/src/tui/modal_list.rs crates/tandrio/src/tui/mod.rs
 git commit -m "feat(tui): add modal list filter and fold state"
 ```
 
@@ -1190,8 +1190,8 @@ git commit -m "feat(tui): add modal list filter and fold state"
 ### Task 4: Resume `modified` 字段
 
 **Files:**
-- Modify: `crates/nanobuild/src/session_ui.rs`（`SessionPickerEntry`、`resume_picker_entries`）
-- Modify: `crates/nanobuild/src/tui/app.rs` 所有 `SessionPickerEntry {` 字面量
+- Modify: `crates/tandrio/src/session_ui.rs`（`SessionPickerEntry`、`resume_picker_entries`）
+- Modify: `crates/tandrio/src/tui/app.rs` 所有 `SessionPickerEntry {` 字面量
 
 **Interfaces:**
 - Produces: `SessionPickerEntry { path, title, detail, modified: SystemTime }`
@@ -1240,13 +1240,13 @@ modified: std::time::SystemTime::UNIX_EPOCH,
 Run:
 
 ```bash
-cargo test -p nanobuild --lib resume_picker
+cargo test -p tandrio --lib resume_picker
 ```
 
 Expected: PASS（旧 resume 卡测试仍绿）。再跑：
 
 ```bash
-cargo test -p nanobuild --lib
+cargo test -p tandrio --lib
 ```
 
 Expected: PASS。若只有缺字段编译错误，补全字面量。
@@ -1254,7 +1254,7 @@ Expected: PASS。若只有缺字段编译错误，补全字面量。
 - [ ] **Step 3: Commit**
 
 ```bash
-git add crates/nanobuild/src/session_ui.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/session_ui.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): store resume picker mtime for age groups"
 ```
 
@@ -1263,8 +1263,8 @@ git commit -m "feat(tui): store resume picker mtime for age groups"
 ### Task 5: Help 浮窗（第一条端到端路径）
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/slash.rs`（拆组）
-- Modify: `crates/nanobuild/src/tui/app.rs`（状态、slash_rows、绘制、键）
+- Modify: `crates/tandrio/src/tui/slash.rs`（拆组）
+- Modify: `crates/tandrio/src/tui/app.rs`（状态、slash_rows、绘制、键）
 
 **Interfaces:**
 - Consumes: T1–T3 的类型；`ModalSizing::large()`；Help 底栏 `["↑/↓ nav", "←/→ fold", "Esc close"]`
@@ -1329,7 +1329,7 @@ pub fn help_modal_sections(session_id: &str) -> (String, Vec<HelpRow>, Vec<HelpR
 Run:
 
 ```bash
-cargo test -p nanobuild --lib help_modal_is_centered_and_not_a_bottom_card
+cargo test -p tandrio --lib help_modal_is_centered_and_not_a_bottom_card
 ```
 
 Expected: FAIL，`no field modal_chrome` 或 `card_layout is Some`。
@@ -1444,15 +1444,15 @@ fn render_search_bar(buf: &mut Buffer, area: Rect, query: &str) {
 Run:
 
 ```bash
-cargo test -p nanobuild --lib help_modal
+cargo test -p tandrio --lib help_modal
 ```
 
 ```bash
-cargo test -p nanobuild --lib help_overlay
+cargo test -p tandrio --lib help_overlay
 ```
 
 ```bash
-cargo test -p nanobuild --lib help_modal_sections
+cargo test -p tandrio --lib help_modal_sections
 ```
 
 Expected: PASS。`help_overlay_unfocuses_input_box` 仍绿（输入框非 INPUT_FOCUS）。
@@ -1460,7 +1460,7 @@ Expected: PASS。`help_overlay_unfocuses_input_box` 仍绿（输入框非 INPUT_
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/slash.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/modal_window.rs crates/nanobuild/src/tui/modal_list.rs
+git add crates/tandrio/src/tui/slash.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/modal_window.rs crates/tandrio/src/tui/modal_list.rs
 git commit -m "feat(tui): render /help as a centered modal window"
 ```
 
@@ -1469,8 +1469,8 @@ git commit -m "feat(tui): render /help as a centered modal window"
 ### Task 6: Skills 浮窗
 
 **Files:**
-- Modify: `crates/nanobuild/src/session_ui.rs`（`SkillsOverlayItem`、`build_skills_overlay`、`open_skills_overlay`、loop 传入 wiring 根）
-- Modify: `crates/nanobuild/src/tui/app.rs`（绘制、键、测试夹具）
+- Modify: `crates/tandrio/src/session_ui.rs`（`SkillsOverlayItem`、`build_skills_overlay`、`open_skills_overlay`、loop 传入 wiring 根）
+- Modify: `crates/tandrio/src/tui/app.rs`（绘制、键、测试夹具）
 
 **Interfaces:**
 - Consumes: `classify_skill_source`、`skill_group_header`
@@ -1533,12 +1533,12 @@ git commit -m "feat(tui): render /help as a centered modal window"
     #[test]
     fn build_skills_overlay_tags_user_dir_as_user_group() {
         let mut skill = sample_skill();
-        skill.source = "/Users/me/.nanobuild/skills".into();
+        skill.source = "/Users/me/.tandrio/skills".into();
         let overlay = build_skills_overlay(
             &[skill],
             &[],
             None,
-            Some(Path::new("/Users/me/.nanobuild")),
+            Some(Path::new("/Users/me/.tandrio")),
             Some(Path::new("/Users/me")),
         );
         match &overlay.items[0] {
@@ -1557,7 +1557,7 @@ git commit -m "feat(tui): render /help as a centered modal window"
 Run:
 
 ```bash
-cargo test -p nanobuild --lib skills_modal_groups_search_and_space_not_in_query
+cargo test -p tandrio --lib skills_modal_groups_search_and_space_not_in_query
 ```
 
 Expected: FAIL。
@@ -1604,21 +1604,21 @@ pub enum SkillsOverlayItem {
 Run:
 
 ```bash
-cargo test -p nanobuild --lib skills_overlay
+cargo test -p tandrio --lib skills_overlay
 ```
 
 ```bash
-cargo test -p nanobuild --lib skills_modal
+cargo test -p tandrio --lib skills_modal
 ```
 
 Expected: PASS。再跑 session_ui 里 overlay 刷新：
 
 ```bash
-cargo test -p nanobuild --lib refresh_skills_overlay
+cargo test -p tandrio --lib refresh_skills_overlay
 ```
 
 ```bash
-cargo test -p nanobuild --lib build_skills_overlay_tags_user_dir_as_user_group
+cargo test -p tandrio --lib build_skills_overlay_tags_user_dir_as_user_group
 ```
 
 Expected: PASS。
@@ -1626,7 +1626,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs crates/nanobuild/src/session_ui.rs
+git add crates/tandrio/src/tui/app.rs crates/tandrio/src/session_ui.rs
 git commit -m "feat(tui): render /skills as a grouped modal window"
 ```
 
@@ -1635,7 +1635,7 @@ git commit -m "feat(tui): render /skills as a grouped modal window"
 ### Task 7: MCP 浮窗
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - 底栏：`["↑/↓ nav", "Enter tools", "r reconnect", "←/→ fold", "Esc close"]`
@@ -1667,7 +1667,7 @@ git commit -m "feat(tui): render /skills as a grouped modal window"
 Run:
 
 ```bash
-cargo test -p nanobuild --lib mcps_overlay_lists_servers_and_reconnects_selected
+cargo test -p tandrio --lib mcps_overlay_lists_servers_and_reconnects_selected
 ```
 
 Expected: FAIL（仍是底卡或 `r` 打在组头上变成 no-op）。
@@ -1687,7 +1687,7 @@ Enter：组头折叠；叶子切换 `expanded`。工具行画在该服务器下�
 Run:
 
 ```bash
-cargo test -p nanobuild --lib mcps_overlay
+cargo test -p tandrio --lib mcps_overlay
 ```
 
 Expected: PASS。
@@ -1695,7 +1695,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): render /mcps as a grouped modal window"
 ```
 
@@ -1704,7 +1704,7 @@ git commit -m "feat(tui): render /mcps as a grouped modal window"
 ### Task 8: Resume 浮窗
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`（`SessionPickerState`、绘制、键）
+- Modify: `crates/tandrio/src/tui/app.rs`（`SessionPickerState`、绘制、键）
 
 **Interfaces:**
 - `ModalSizing::medium()`
@@ -1735,7 +1735,7 @@ git commit -m "feat(tui): render /mcps as a grouped modal window"
 Run:
 
 ```bash
-cargo test -p nanobuild --lib resume_picker_overlays_history
+cargo test -p tandrio --lib resume_picker_overlays_history
 ```
 
 Expected: FAIL。
@@ -1769,7 +1769,7 @@ Enter 组头：toggle fold，不 resume。
 Run:
 
 ```bash
-cargo test -p nanobuild --lib resume_picker
+cargo test -p tandrio --lib resume_picker
 ```
 
 Expected: PASS。
@@ -1777,7 +1777,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): render /resume as a grouped modal window"
 ```
 
@@ -1786,7 +1786,7 @@ git commit -m "feat(tui): render /resume as a grouped modal window"
 ### Task 9: 鼠标、互斥、权限、README
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`（鼠标、`/new` 清窗、权限不画）
+- Modify: `crates/tandrio/src/tui/app.rs`（鼠标、`/new` 清窗、权限不画）
 - Modify: `README.md`、`README.zh-CN.md`
 
 **Interfaces:**
@@ -1854,7 +1854,7 @@ README 英文 Features 里 skills/mcps 行和交互段 `/help` `/resume` 各加�
 Run:
 
 ```bash
-cargo test -p nanobuild --lib modal_close_button_closes_help
+cargo test -p tandrio --lib modal_close_button_closes_help
 ```
 
 Expected: FAIL。
@@ -1890,19 +1890,19 @@ Ctrl+C 不走 `dispatch_key`：它在 `handle_crossterm` 的 `ctrl_char('c')` �
 Run:
 
 ```bash
-cargo test -p nanobuild --lib modal_close_button_closes_help
+cargo test -p tandrio --lib modal_close_button_closes_help
 ```
 
 ```bash
-cargo test -p nanobuild --lib permission_hides_skills_modal
+cargo test -p tandrio --lib permission_hides_skills_modal
 ```
 
 ```bash
-cargo test -p nanobuild --lib help_overlay_swallows_clicks
+cargo test -p tandrio --lib help_overlay_swallows_clicks
 ```
 
 ```bash
-cargo test -p nanobuild --lib
+cargo test -p tandrio --lib
 ```
 
 Expected: 全部 PASS。
@@ -1910,7 +1910,7 @@ Expected: 全部 PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs README.md README.zh-CN.md
+git add crates/tandrio/src/tui/app.rs README.md README.zh-CN.md
 git commit -m "feat(tui): close modal on [X] and document floating windows"
 ```
 

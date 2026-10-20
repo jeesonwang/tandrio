@@ -3,9 +3,9 @@
 日期：2026-09-12
 状态：待审核
 
-范围：把刚去掉 `nanobuild-` 前缀的库 crate `types` 再改名为 `protocol`（目录、package 名、Rust `use` 路径）；`README.md` / `README.zh-CN.md`；尚未落地且之后还要执行的 spec / plan 中对该 crate 的引用。不取代任何既有功能规格。其它 7 个库 crate 与二进制 `nanobuild` 不动。
+范围：把刚去掉 `tandrio-` 前缀的库 crate `types` 再改名为 `protocol`（目录、package 名、Rust `use` 路径）；`README.md` / `README.zh-CN.md`；尚未落地且之后还要执行的 spec / plan 中对该 crate 的引用。不取代任何既有功能规格。其它 7 个库 crate 与二进制 `tandrio` 不动。
 
-姊妹 spec：`2026-09-12-crate-rename-drop-nanobuild-prefix-design.md`（那次改名的快照，本文不回写）。
+姊妹 spec：`2026-09-12-crate-rename-drop-tandrio-prefix-design.md`（那次改名的快照，本文不回写）。
 
 ## 背景
 
@@ -23,12 +23,12 @@ OpenAI Codex 没有叫 `types` 的 crate。职责最接近的是目录 `protocol
 ## 非目标
 
 - 不改另外 7 个库 crate 的名字
-- 不改二进制 crate `nanobuild`、`use nanobuild::`、CLI、用户环境变量、`~/.nanobuild`
+- 不改二进制 crate `tandrio`、`use tandrio::`、CLI、用户环境变量、`~/.tandrio`
 - 不把该 crate 的内部模块 `pub mod types` 改名，不改文件 `src/types.rs`
 - 不改 `TypesError` 以及 `crates/skills` 的内部模块 `mod types`
 - 不把内部 crate 收进 `[workspace.dependencies]`
 - 不调整 crate 边界
-- 不改已实现 / 已落地的历史 spec 和 plan（含 `2026-09-12-crate-rename-drop-nanobuild-prefix` 的 spec/plan：那是当时快照）
+- 不改已实现 / 已落地的历史 spec 和 plan（含 `2026-09-12-crate-rename-drop-tandrio-prefix` 的 spec/plan：那是当时快照）
 
 ## 关键决策
 
@@ -58,7 +58,7 @@ OpenAI Codex 没有叫 `types` 的 crate。职责最接近的是目录 `protocol
 - `git mv crates/types crates/protocol`
 - 根 `Cargo.toml`：`"crates/types"` → `"crates/protocol"`
 - `crates/protocol/Cargo.toml`：`name = "types"` → `name = "protocol"`
-- 各依赖方（`sampler` / `tools` / `agent` / `chat` / `shell` / `mcp` / `nanobuild`）的 `types = { path = "../types" }` → `protocol = { path = "../protocol" }`（含 `[dev-dependencies]` 里同样写法）
+- 各依赖方（`sampler` / `tools` / `agent` / `chat` / `shell` / `mcp` / `tandrio`）的 `types = { path = "../types" }` → `protocol = { path = "../protocol" }`（含 `[dev-dependencies]` 里同样写法）
 - 其它 crate 里指向该 workspace crate 的路径：
   - `use types::` / `use types::{` → `use protocol::` / `use protocol::{`
   - 限定路径 `types::Foo` / `types::conversation::…` → `protocol::…`
@@ -75,7 +75,7 @@ OpenAI Codex 没有叫 `types` 的 crate。职责最接近的是目录 `protocol
 | `crates/skills/src/types.rs`、`mod types`、`use crate::types::`、`pub use types::{SkillError, …}` | skills 自己的模块，该 crate **不依赖** `protocol` |
 | `TypesError`、`TypesError::…` | 错误类型名，不是 crate 名 |
 | 注释、README 职责说明里的英文单词 types（如 “Internal conversation types”） | 散文 |
-| 历史 spec/plan 正文里作为「当时」出现的 `types` / `nanobuild-types` | 快照 |
+| 历史 spec/plan 正文里作为「当时」出现的 `types` / `tandrio-types` | 快照 |
 
 判定规则：只改 **workspace crate 标识**（Cargo `name` / `path` / `members`，以及其它 crate 里的 extern crate 路径）。`use crate::types` 和 `pub mod types` 一律不动。
 
@@ -89,11 +89,11 @@ OpenAI Codex 没有叫 `types` 的 crate。职责最接近的是目录 `protocol
 
 - 目录树 `types/` → `protocol/`
 - 依赖列表末尾的 `types` → `protocol`（`shell → … types`、`mcp → tools, types` 等）
-- mermaid：节点 `types[types]` → `protocol[protocol]`；所有 `--> types` 与 `types` 作为节点的边改到 `protocol`；不要增删边，不要动 `bin[nanobuild]`
+- mermaid：节点 `types[types]` → `protocol[protocol]`；所有 `--> types` 与 `types` 作为节点的边改到 `protocol`；不要增删边，不要动 `bin[tandrio]`
 - 职责表 crate 列 `` `types` `` → `` `protocol` ``
 - 小节标题 `### crates/types` → `### crates/protocol`；文内 `src/types.rs` **保留**（那是内部模块文件）
 
-产品向的 `NANOBUILD_*`、`~/.nanobuild`、命令 `nanobuild`、`cargo test -p nanobuild`、`### crates/nanobuild` 不变。
+产品向的 `TANDRIO_*`、`~/.tandrio`、命令 `tandrio`、`cargo test -p tandrio`、`### crates/tandrio` 不变。
 
 ### 未落地 spec / plan
 
@@ -106,15 +106,15 @@ OpenAI Codex 没有叫 `types` 的 crate。职责最接近的是目录 `protocol
 
 | 文件 | 例子 |
 | --- | --- |
-| `plans/2026-09-10-tui-run-status-diamond.md` | `use types::InvocationOutcome;` → `use protocol::InvocationOutcome;`（`` `nanobuild` library crate `` 不改） |
+| `plans/2026-09-10-tui-run-status-diamond.md` | `use types::InvocationOutcome;` → `use protocol::InvocationOutcome;`（`` `Tandrio` library crate `` 不改） |
 | `plans/2026-09-11-tui-transcript-chrome.md` | `crates/types/src/conversation.rs` → `crates/protocol/src/conversation.rs`；`git add crates/types` → `git add crates/protocol` |
 | `plans/2026-09-11-tui-session-rename.md` | `crates/types/src/…` → `crates/protocol/src/…` |
 
-`crates/nanobuild/src/...` 与 `cargo test -p nanobuild` 不改。
+`crates/tandrio/src/...` 与 `cargo test -p tandrio` 不改。
 
 ### 不改
 
-- `2026-09-12-crate-rename-drop-nanobuild-prefix` 的 spec 与 plan（对照表里的「改后 = types」是那次的终态快照）
+- `2026-09-12-crate-rename-drop-tandrio-prefix` 的 spec 与 plan（对照表里的「改后 = types」是那次的终态快照）
 - MVP、mcp-skills、compaction-full-replace、empty-session-discard、overlay、`2026-08-26` TUI、resume-picker-polish
 - 本 spec 正文里作为「现在」出现的旧名 `types` 不要在实施时回写
 
@@ -126,9 +126,9 @@ OpenAI Codex 没有叫 `types` 的 crate。职责最接近的是目录 `protocol
 
 1. `cargo test --workspace --offline` 通过（现有测试，不新增行为用例）。
 2. `cargo test -p protocol --test chat_completions --offline`、`--test messages`、`--test responses`、`--test extension_display` 通过；测试里是 `use protocol::`，不是 `use ::types::`。
-3. `cargo metadata --offline --format-version 1 --no-deps` 的 workspace package 名为：`agent` `chat` `mcp` `nanobuild` `protocol` `sampler` `shell` `skills` `tools`。**没有** package `types`。二进制仍是 `nanobuild`。
+3. `cargo metadata --offline --format-version 1 --no-deps` 的 workspace package 名为：`agent` `chat` `mcp` `tandrio` `protocol` `sampler` `shell` `skills` `tools`。**没有** package `types`。二进制仍是 `tandrio`。
 4. `crates/` 内不得再有 workspace crate 路径 `"crates/types"`、`path = "../types"`、`name = "types"`（package）、以及其它 crate 里的 extern `use types::` / `use ::types::`。
-5. 必须仍在：`crates/protocol/src/lib.rs` 的 `pub mod types`；`crates/skills` 的 `mod types` / `pub use types::{`（SkillError 那组）；`TypesError`；`use nanobuild::`；`NANOBUILD_API_KEY` / `NANOBUILD_HOME` / `nanobuild_user_dir`。
+5. 必须仍在：`crates/protocol/src/lib.rs` 的 `pub mod types`；`crates/skills` 的 `mod types` / `pub use types::{`（SkillError 那组）；`TypesError`；`use tandrio::`；`TANDRIO_API_KEY` / `TANDRIO_HOME` / `tandrio_user_dir`。
 
 ## 实施顺序
 

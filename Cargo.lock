@@ -1549,46 +1549,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nanobuild"
-version = "0.1.0"
-dependencies = [
- "agent",
- "arboard",
- "async-trait",
- "chat",
- "chrono",
- "clap",
- "crossterm",
- "dirs",
- "futures",
- "image",
- "mcp",
- "objc2",
- "objc2-app-kit",
- "objc2-foundation",
- "protocol",
- "ratatui",
- "sampler",
- "serde",
- "serde_json",
- "shell",
- "skills",
- "syntect",
- "tempfile",
- "thiserror 2.0.20",
- "tokio",
- "tokio-util",
- "toml",
- "toml_edit",
- "tools",
- "unicode-segmentation",
- "unicode-width 0.2.0",
- "url",
- "uuid",
- "vte",
-]
-
-[[package]]
 name = "nix"
 version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2728,6 +2688,46 @@ dependencies = [
  "serde_derive",
  "thiserror 2.0.20",
  "walkdir",
+]
+
+[[package]]
+name = "tandrio"
+version = "0.1.0"
+dependencies = [
+ "agent",
+ "arboard",
+ "async-trait",
+ "chat",
+ "chrono",
+ "clap",
+ "crossterm",
+ "dirs",
+ "futures",
+ "image",
+ "mcp",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "protocol",
+ "ratatui",
+ "sampler",
+ "serde",
+ "serde_json",
+ "shell",
+ "skills",
+ "syntect",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "toml_edit",
+ "tools",
+ "unicode-segmentation",
+ "unicode-width 0.2.0",
+ "url",
+ "uuid",
+ "vte",
 ]
 
 [[package]]

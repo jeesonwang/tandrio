@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`
+- `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`
 - 一次 cargo 至多一个 TESTNAME；`--offline`；不要 `cargo test --workspace`
 - 集成测试 `cargo test -p shell --offline --test turn_loop <filter>` 链的是非 `cfg(test)` lib，`compact_retry_delay` 为 3s；禁止退化摘要重试路径
 - 成功 summarizer 响应清洗后 ≥ 500 字，用现有 `completed_compact_summary`
@@ -81,7 +81,7 @@ crates/tools/src/implementations/read_file.rs  # 若 clamp 下沉到工具层（
 - [ ] **Step 2: 跑 allow 表确认失败**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --lib compact_turn_state_allow_table
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --lib compact_turn_state_allow_table
 ```
 
 Expected: FAIL，`progressed.allow(Auto, …, 200)` 仍是 false。
@@ -120,9 +120,9 @@ lib 单测 `compact_occupancy_takes_max_of_ledger_and_conservative`：ledger 10�
 - [ ] **Step 4: 跑 allow 表 + occupancy + 旧闸门测试**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --lib compact_turn_state_allow_table
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop auto_compact_does_not_reenter
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop auto_then_tool_overflow
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --lib compact_turn_state_allow_table
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop auto_compact_does_not_reenter
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop auto_then_tool_overflow
 ```
 
 Expected: PASS（无增长不重入仍成立；超窗 Hard 第二次仍成立）。
@@ -199,7 +199,7 @@ async fn auto_then_tool_refill_past_threshold_compacts_second_time() {
 - [ ] **Step 2: 跑测试确认失败**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop auto_then_tool_refill_past_threshold -- --nocapture
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop auto_then_tool_refill_past_threshold -- --nocapture
 ```
 
 Expected: FAIL，只有 1 次 `CompactionCompleted`（旧 Auto 终身一次）。
@@ -211,8 +211,8 @@ Expected: FAIL，只有 1 次 `CompactionCompleted`（旧 Auto 终身一次）�
 - [ ] **Step 4: 再跑 H1 + 无增长不重入**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop auto_then_tool_refill_past_threshold
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop auto_compact_does_not_reenter
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop auto_then_tool_refill_past_threshold
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop auto_compact_does_not_reenter
 ```
 
 Expected: 都 PASS。
@@ -268,7 +268,7 @@ async fn max_tokens_truncation_hard_compacts_and_resamples() {
 - [ ] **Step 2: 跑测试确认失败**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop max_tokens_truncation_hard -- --nocapture
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop max_tokens_truncation_hard -- --nocapture
 ```
 
 Expected: FAIL，`TurnOutcome::Error`（`MaxTokensTruncation` 不是 `is_context_overflow_hint`）。
@@ -288,8 +288,8 @@ if (error.is_context_overflow_hint()
 - [ ] **Step 4: 跑测试**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop max_tokens_truncation_hard
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop context_overflow_compacts_once
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop max_tokens_truncation_hard
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop context_overflow_compacts_once
 ```
 
 Expected: PASS。
@@ -362,7 +362,7 @@ async fn complete_over_window_without_tools_hard_compacts_and_resamples() {
 - [ ] **Step 2: 跑测试确认失败**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop complete_over_window_without_tools -- --nocapture
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop complete_over_window_without_tools -- --nocapture
 ```
 
 Expected: FAIL，outcome 为 `Completed { final_text: "<tool_call>" }`。
@@ -405,8 +405,8 @@ occupancy > 窗口才 resample。≥85% 且 ≤ 窗的干净完成走现有 Comp
 - [ ] **Step 4: 跑 H4 + 普通完成**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop complete_over_window_without_tools
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop empty_chat_completions_is_turn_empty
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop complete_over_window_without_tools
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop empty_chat_completions_is_turn_empty
 ```
 
 Expected: PASS。
@@ -444,7 +444,7 @@ display 仍可有独立 clamp，不要求与 content 字节完全相等。
 - [ ] **Step 2: 跑测试确认失败**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --lib tool_result_prompt_text_clamped
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --lib tool_result_prompt_text_clamped
 ```
 
 Expected: FAIL，content 仍是 20KiB。
@@ -470,8 +470,8 @@ let content = if result.prompt_text.len() > MAX_DISPLAY_BYTES {
 - [ ] **Step 4: 跑测试**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --lib tool_result_prompt_text_clamped
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p tools --offline --lib read_file
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --lib tool_result_prompt_text_clamped
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tools --offline --lib read_file
 ```
 
 Expected: PASS。
@@ -494,6 +494,6 @@ git commit -m "fix(shell): cap tool-result history bytes at display limit"
 验证全部闸门相关（执行阶段，本 plan 不跑）：
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --lib compact
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop compact
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --lib compact
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop compact
 ```

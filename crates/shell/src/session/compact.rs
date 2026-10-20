@@ -657,7 +657,7 @@ fn agents_md_compaction_reminder(
 
 fn startup_agents_md_paths(cwd: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(dir) = agent::nanobuild_user_dir() {
+    if let Some(dir) = agent::tandrio_user_dir() {
         let path = dir.join(AGENTS_MD_FILENAME);
         if path.is_file() {
             paths.push(path);

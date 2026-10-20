@@ -23,11 +23,11 @@
 ### Task 1: `[[models]]` catalog load
 
 **Files:**
-- Modify: `crates/nanobuild/src/config.rs`
-- Test: `crates/nanobuild/tests/cli_config.rs` (or `config` unit tests in `config.rs`)
+- Modify: `crates/tandrio/src/config.rs`
+- Test: `crates/tandrio/tests/cli_config.rs` (or `config` unit tests in `config.rs`)
 
 **Interfaces:**
-- Consumes: `~/.nanobuild/config.toml`
+- Consumes: `~/.tandrio/config.toml`
 - Produces:
 
 ```rust
@@ -57,7 +57,7 @@ pub struct ModelCatalogLoad {
 
 - [ ] **Step 1: Write failing tests** with a temp toml containing two `[[models]]` and a duplicate id; missing file; invalid toml.
 
-- [ ] **Step 2: Run `cargo test -p nanobuild --test cli_config` (or lib) to see FAIL**
+- [ ] **Step 2: Run `cargo test -p tandrio --test cli_config` (or lib) to see FAIL**
 
 - [ ] **Step 3: Implement `FileConfig.models: Vec<ModelFileEntry>`** (`id`, optional `name`, optional windows). Do not change startup `AppConfig.model` resolution.
 
@@ -70,9 +70,9 @@ pub struct ModelCatalogLoad {
 ### Task 2: Slash parse + menu + help
 
 **Files:**
-- Modify: `crates/nanobuild/src/input.rs` (`SlashCommand`, `parse_input`, `BUILTIN_SLASH_NAMES`)
-- Modify: `crates/nanobuild/src/tui/slash.rs` (`COMMANDS`)
-- Test: `crates/nanobuild/src/input.rs`, `slash.rs`, `session_ui_tests.rs`
+- Modify: `crates/tandrio/src/input.rs` (`SlashCommand`, `parse_input`, `BUILTIN_SLASH_NAMES`)
+- Modify: `crates/tandrio/src/tui/slash.rs` (`COMMANDS`)
+- Test: `crates/tandrio/src/input.rs`, `slash.rs`, `session_ui_tests.rs`
 
 **Interfaces:**
 - Produces:
@@ -135,11 +135,11 @@ Sampler `config` is `None` until `DiscoveryFinished`. `UpdateModel` must queue i
 ### Task 4: Copy overlay + clipboard
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/mod.rs` (`SessionView::set_copy_overlay(&mut self, overlay: Option<CopyOverlay>) -> bool` default false)
-- Modify: `crates/nanobuild/src/session_ui.rs` (`CopyOverlay { selected: usize, items: Vec<String> }` — full assistant contents, newest first, skip empty)
-- Modify: `crates/nanobuild/src/tui/app.rs` (state, `modal_overlay_open`, dispatch after skills, draw card title `Copy`, Enter copies `items[selected]` via existing clipboard worker, toast `Copied assistant reply` / clipboard errors, Esc closes)
-- Modify: `crates/nanobuild/src/session_ui.rs` handle `SlashCommand::Copy` — if TUI returns true, don't dump; else clipboard last assistant or system `no assistant reply to copy`
-- Test: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs` (`SessionView::set_copy_overlay(&mut self, overlay: Option<CopyOverlay>) -> bool` default false)
+- Modify: `crates/tandrio/src/session_ui.rs` (`CopyOverlay { selected: usize, items: Vec<String> }` — full assistant contents, newest first, skip empty)
+- Modify: `crates/tandrio/src/tui/app.rs` (state, `modal_overlay_open`, dispatch after skills, draw card title `Copy`, Enter copies `items[selected]` via existing clipboard worker, toast `Copied assistant reply` / clipboard errors, Esc closes)
+- Modify: `crates/tandrio/src/session_ui.rs` handle `SlashCommand::Copy` — if TUI returns true, don't dump; else clipboard last assistant or system `no assistant reply to copy`
+- Test: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - Consumes: transcript ConversationItems
@@ -164,9 +164,9 @@ Sampler `config` is `None` until `DiscoveryFinished`. `UpdateModel` must queue i
 ### Task 5: Status overlay
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/mod.rs` `set_status_overlay`
-- Modify: `crates/nanobuild/src/session_ui.rs` build six rows from live session (model, permission label via existing helper, tokens, jsonl stem, shortened cwd, `Url::parse(base_url).host_str()`)
-- Modify: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs` `set_status_overlay`
+- Modify: `crates/tandrio/src/session_ui.rs` build six rows from live session (model, permission label via existing helper, tokens, jsonl stem, shortened cwd, `Url::parse(base_url).host_str()`)
+- Modify: `crates/tandrio/src/tui/app.rs`
 - Test: `app.rs` — rows contain host, do not contain api key even if `base_url` has userinfo; extra `/status x` is InvalidUsage
 
 **Interfaces:**
@@ -187,12 +187,12 @@ Sampler `config` is `None` until `DiscoveryFinished`. `UpdateModel` must queue i
 ### Task 6: Model overlay + reload + `/model <id>`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/mod.rs` `set_model_overlay`
-- Modify: `crates/nanobuild/src/session_ui.rs` — keep `ModelCatalogLoad` in UI state; on `/model` reload from `config_path`; on `/model id` call `SetModel` if id in catalog or equals current
-- Modify: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs` `set_model_overlay`
+- Modify: `crates/tandrio/src/session_ui.rs` — keep `ModelCatalogLoad` in UI state; on `/model` reload from `config_path`; on `/model id` call `SetModel` if id in catalog or equals current
+- Modify: `crates/tandrio/src/tui/app.rs`
 - Test: reload sees a newly written `[[models]]` without restarting the process; unknown id toasts `unknown model`; busy toasts `busy`; switching current id only closes the card
 
-- [ ] **Step 1: Failing tests** with temp HOME / `NANOBUILD_HOME`
+- [ ] **Step 1: Failing tests** with temp HOME / `TANDRIO_HOME`
 
 - [ ] **Step 2: FAIL**
 

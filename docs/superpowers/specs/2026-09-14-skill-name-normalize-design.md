@@ -26,7 +26,7 @@
 
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
-| 策略 | 加载时 slugify，不原样收 Title Case | nanobuild 对齐 Grok 源码边界；规范名保持现有 slash / disabled / 去重键 |
+| 策略 | 加载时 slugify，不原样收 Title Case | Tandrio 对齐 Grok 源码边界；规范名保持现有 slash / disabled / 去重键 |
 | 算法 | 逐字复制 Grok `normalize_skill_name` | 避免「看起来像 Grok」却在 Unicode / 连续连字符上分叉 |
 | 非法 name | 视为该候选失败，试父目录名 | Grok：坏 `name:` 不丢掉还能用的目录；`Presentations`+目录 `presentations` 即此路径的特例 |
 | 查找 | `SkillCatalog::get` / `resolve` / `user_invocable` / `with_skill_enabled` 先规范化查询串 | 单一入口；slash 与 `load_skill` 不必各写一套 |
@@ -136,7 +136,7 @@ README 与 README.zh-CN 的 `name` 行改为：先按本节算法规范化，再
 - `disabled = ["Presentations"]` 关掉规范名为 `presentations` 的条目。
 - `resolve("Presentations")` 命中 `presentations`；`resolve("!!!")` 为 `NotFound` 且 message 带 `!!!`。
 
-nanobuild 层必须有一条：输入 `/Presentations`（缓存里只有规范名 `presentations`）走 Skill 调用，而不是 `unknown command`。
+Tandrio 层必须有一条：输入 `/Presentations`（缓存里只有规范名 `presentations`）走 Skill 调用，而不是 `unknown command`。
 
 ## 8. 行为变化摘要
 

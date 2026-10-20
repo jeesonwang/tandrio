@@ -150,9 +150,9 @@ PageUp / PageDown / Home / End 仍只滚 viewport，不改 selection。
 
 | 文件 | 改什么 |
 | --- | --- |
-| `crates/nanobuild/src/tui/scrollback.rs` | `interactive_targets` / `line_hit.interactive`（已落地） |
-| `crates/nanobuild/src/tui/transcript.rs` | `interactive_ids()` 同一过滤（已落地） |
-| `crates/nanobuild/src/tui/app.rs` | 用整框替换单行 `[`；`jump_user` 写 `selection`，`follow == false` 时 `reveal`（跳转已落地） |
+| `crates/tandrio/src/tui/scrollback.rs` | `interactive_targets` / `line_hit.interactive`（已落地） |
+| `crates/tandrio/src/tui/transcript.rs` | `interactive_ids()` 同一过滤（已落地） |
+| `crates/tandrio/src/tui/app.rs` | 用整框替换单行 `[`；`jump_user` 写 `selection`，`follow == false` 时 `reveal`（跳转已落地） |
 
 hits 随 `interactive == true` 自动进 `body_hits`，不必新 hit 类型。Enter / ←→ 对普通 message 已是空操作。
 

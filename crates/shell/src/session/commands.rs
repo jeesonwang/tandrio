@@ -124,8 +124,8 @@ pub fn merge_pending_transition(
     }
 }
 
-/// One configured model the session can switch to. Nanobuild fills this from
-/// the provider catalog. Shell does not import `nanobuild`.
+/// One configured model the session can switch to. Tandrio fills this from
+/// the provider catalog. Shell does not import `tandrio`.
 #[derive(Clone, Debug)]
 pub struct RouteSnapshot {
     pub route_name: String,

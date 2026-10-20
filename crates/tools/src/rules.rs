@@ -1056,7 +1056,7 @@ mod tests {
         std::os::unix::fs::symlink("/etc", &link).unwrap();
         assert!(!within_write_boundary(&link.join("passwd"), cwd, &[]));
         let dangling = cwd.join("dangling");
-        std::os::unix::fs::symlink("/tmp/nanobuild-missing-root", &dangling).unwrap();
+        std::os::unix::fs::symlink("/tmp/tandrio-missing-root", &dangling).unwrap();
         assert!(!within_write_boundary(&dangling.join("file.txt"), cwd, &[]));
     }
 

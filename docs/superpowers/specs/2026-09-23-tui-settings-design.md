@@ -2,7 +2,7 @@
 
 日期：2026-09-23  
 状态：待审核  
-范围：交互 TUI 的 `/settings` 浮窗，以及下面六项偏好。写盘沿用 `~/.nanobuild/config.toml` 的局部更新。  
+范围：交互 TUI 的 `/settings` 浮窗，以及下面六项偏好。写盘沿用 `~/.tandrio/config.toml` 的局部更新。\
 参考：浮窗 chrome 用 `2026-09-14-tui-modal-window-design.md` 的 Help 那一档（居中 `large()`、搜索、可折叠分组）。Grok 的设置目录有大约四十项；本文只收已经有运行时效果的这几行，不搬那份目录。  
 姊妹 spec：`2026-08-23-session-tui-design.md`（斜杠集合）、`2026-09-14-tui-modal-window-design.md`（浮窗）、`2026-09-11-tui-copy-status-model-design.md`（`/model` 仍不写文件）、`2026-09-19-follow-up-queue-steer-design.md`（queue / steer）、`2026-09-08-tui-activity-group-design.md`（Run / Edit 内建默认展开）、`2026-09-09-compaction-full-replace-design.md` 与 `2026-09-18-compaction-strategy-design.md`（自动压缩闸门；百分比默认仍是 85）、`2026-09-21-tui-footer-permission-color-design.md`（权限词颜色，两个主题都不变）。  
 修订：非字符串 `theme` 也落入默认值。`/new` 与 `/resume` 继承本进程当前压缩百分比。`StreamingTail` 前景在两个主题里保持现有混色。色板收到 `Palette`。`terminal` 仍只改清屏底、助手正文、扫光和菱形的混合底，以及流式光标底，不另备一套色值。见 `2026-09-26-tui-theme-palette.md`。  
@@ -42,7 +42,7 @@
 | Run / Edit | `expanded` / `collapsed`，写 `run_edit_cards`；只作用于之后新建和恢复出来的 `bash`、`search_replace` | 开合状态不进会话文件，已有卡片分不出默认值和手动操作 |
 | 运行中的 Run | 选 `collapsed` 时创建即为折叠，结束后不自动打开 | 完成时再折叠会改视口，也盖过「手动开合保持」 |
 | 主题 | `oscura` / `terminal`，写 `theme`，下一帧重绘 | 今天只有一套界面色；第二项只把底色和正文交给终端 |
-| 加载优先级 | 启动时仍是 CLI > `NANOBUILD_*` > 文件 > 内建默认 | 浮窗写入文件，并把本进程里该项的生效值改成刚选的值。下次启动时命令行仍优先于文件 |
+| 加载优先级 | 启动时仍是 CLI > `TANDRIO_*` > 文件 > 内建默认 | 浮窗写入文件，并把本进程里该项的生效值改成刚选的值。下次启动时命令行仍优先于文件 |
 | 坏值 | 未知或非字符串的 `theme` / `run_edit_cards` 落入内建默认，不让整份配置加载失败 | 与 `follow_up_behavior` 的非字符串回落同一档。`theme = true` 不能在 TOML 反序列化阶段报错 |
 
 ## 3. 命令
@@ -106,7 +106,7 @@ NullView 不托管这张窗。命令不改配置、不送给模型，留下一�
 
 候选项与 `/model` 同一份 `[[models]]` 重读规则：缺名单时名单等于当前这一行显示的 id；重复 id 后者覆盖并 toast 一次；TOML 坏掉时 toast，沿用上次成功读到的名单。文件里的 id 不在名单中时，把它插在名单最前，避免一循环就把它写丢。
 
-Enter / Space 沿名单循环，把选中的 id 写入顶层 `model`。不调用会话换模型，不改 `context_window` / `max_completion_tokens`。下次启动仍是 CLI `--model` > `NANOBUILD_MODEL` > 这个文件键 > `grok-4`。
+Enter / Space 沿名单循环，把选中的 id 写入顶层 `model`。不调用会话换模型，不改 `context_window` / `max_completion_tokens`。下次启动仍是 CLI `--model` > `TANDRIO_MODEL` > 这个文件键 > `grok-4`。
 
 ### 5.4 Auto-compact threshold
 
@@ -114,7 +114,7 @@ Enter / Space 沿名单循环，把选中的 id 写入顶层 `model`。不调用
 
 当前生效值不在这五档里时（命令行、环境变量或手写的其他 1–100），右侧照实显示那个数，例如 `73%`。再按 Enter 时，选五档里严格大于它的最小档；没有则回到 `70`，并写盘、更新本会话。
 
-启动优先级不变：`--auto-compact-threshold` > `NANOBUILD_AUTO_COMPACT_THRESHOLD` > 文件 > `85`。闸门、每轮次数、Hard 和 suppress 仍以压缩策略 spec 为准，只是 Auto 比较的百分比改为本会话当前值，默认仍是 85。
+启动优先级不变：`--auto-compact-threshold` > `TANDRIO_AUTO_COMPACT_THRESHOLD` > 文件 > `85`。闸门、每轮次数、Hard 和 suppress 仍以压缩策略 spec 为准，只是 Auto 比较的百分比改为本会话当前值，默认仍是 85。
 
 同一进程里的 `/new` 和 `/resume` 换上新会话时，新采样器沿用本进程当前百分比，不回到启动时那份 `SamplerConfig`。顶栏和自动压缩用的是同一个数。
 
@@ -184,7 +184,7 @@ README 的斜杠列表加入 `/settings`。配置示例加入 `theme` 和 `run_e
 
 ## 7. 测试
 
-库内测试，共享前缀 `settings_`，一次 `cargo test -p nanobuild --lib --offline -- settings_`。至少覆盖：
+库内测试，共享前缀 `settings_`，一次 `cargo test -p tandrio --lib --offline -- settings_`。至少覆盖：
 
 1. `settings_parses_bare_command_and_rejects_args`：`/settings` 进入命令；多一个参数是 `InvalidUsage`，usage 为 `/settings`。
 2. `settings_slash_entry_help_and_tab`：斜杠表有该命令，帮助文案和 Tab 补全如上。

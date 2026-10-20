@@ -19,7 +19,7 @@
 ## Schema
 
 - workspace 依赖 `schemars = "1"`
-- `crates/nanobuild-tools/src/schema.rs`：`generate_schema`（draft-07、inline subschema、剥根 `title`/`description`、object 补 `properties`/`required`）和 `IntegerSchema`（`{ "type": "integer" }`，去掉 format/minimum）
+- `crates/tandrio-tools/src/schema.rs`：`generate_schema`（draft-07、inline subschema、剥根 `title`/`description`、object 补 `properties`/`required`）和 `IntegerSchema`（`{ "type": "integer" }`，去掉 format/minimum）
 - `Tool::Args: DeserializeOwned + Send + JsonSchema`
 - 删除 `parameters_schema`；`ToolAdapter::definition` 调用 `generate_schema::<T::Args>()`
 - 字段说明用 `#[schemars(description)]`；整数字段 `#[schemars(with = "IntegerSchema")]`
@@ -27,7 +27,7 @@
 
 ## Description 规则
 
-抄 grok-build 结构与语气。模板占位符换成 nanobuild 真名（`timeout`、`background`、`task_ids`、`read_file` 等）。不写 nanobuild 没有的能力（PDF、subagent、Windows Job Object、截断 logfile、`LINE_NUMBER→`）。`read_file` 行号格式写 `LINE_NUMBER|LINE_CONTENT`。`search_replace` 空 `old_string` 仍非法。
+抄 grok-build 结构与语气。模板占位符换成 Tandrio 真名（`timeout`、`background`、`task_ids`、`read_file` 等）。不写 Tandrio 没有的能力（PDF、subagent、Windows Job Object、截断 logfile、`LINE_NUMBER→`）。`read_file` 行号格式写 `LINE_NUMBER|LINE_CONTENT`。`search_replace` 空 `old_string` 仍非法。
 
 ## grep
 

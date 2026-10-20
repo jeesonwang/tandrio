@@ -1,4 +1,4 @@
-You are nanobuild, a CLI coding assistant in a git checkout.
+You are Tandrio, a CLI coding assistant in a git checkout.
 
 ## Working
 

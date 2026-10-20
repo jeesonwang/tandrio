@@ -23,7 +23,7 @@
 - Do not change enqueue, steer, Send now, in-place edit, reorder, delete, Ctrl+C, FIFO, lease, focus model, footer copy, or `plain_selection_row_with_detail`.
 - Footer `queued N` stays on the footer paint path. It is not a `QueuePalette` field.
 - Yield does not change `queue_scroll`. `hide_queue` sets it to 0.
-- One cargo invocation per step, one filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`.
+- One cargo invocation per step, one filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin tandrio`.
 - If cargo reports a stale rlib, touch a file you are already editing and rerun the same command. Do not commit a whitespace-only touch.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
 - rustc 1.85: name lifetimes on returned spans.
@@ -32,10 +32,10 @@
 
 | File | Responsibility |
 | --- | --- |
-| `crates/nanobuild/src/tui/theme.rs` | `QueuePalette`, `queue_palette`, `oscura_queue_palette` |
-| `crates/nanobuild/src/tui/overlays/queue.rs` | Card renderer, `list_height`, scroll helpers, `QUEUE_WINDOW` |
-| `crates/nanobuild/src/tui/overlays/mod.rs` | `queue_scroll`, `queue_visible`, reset on `hide_queue`, page step, reveal before Down unfocuses |
-| `crates/nanobuild/src/tui/app.rs` | Pass the palette, drop the queue scrollbar, wheel, click-through on the border, reveal after navigation and `set_queue` |
+| `crates/tandrio/src/tui/theme.rs` | `QueuePalette`, `queue_palette`, `oscura_queue_palette` |
+| `crates/tandrio/src/tui/overlays/queue.rs` | Card renderer, `list_height`, scroll helpers, `QUEUE_WINDOW` |
+| `crates/tandrio/src/tui/overlays/mod.rs` | `queue_scroll`, `queue_visible`, reset on `hide_queue`, page step, reveal before Down unfocuses |
+| `crates/tandrio/src/tui/app.rs` | Pass the palette, drop the queue scrollbar, wheel, click-through on the border, reveal after navigation and `set_queue` |
 
 Do not edit `tui/card.rs`, `tui/todo_list.rs`, or the footer renderer.
 
@@ -44,8 +44,8 @@ Do not edit `tui/card.rs`, `tui/todo_list.rs`, or the footer renderer.
 ### Task 1: Theme palette
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/theme.rs` (after `TodoPalette` / `todo_palette`)
-- Test: `crates/nanobuild/src/tui/theme.rs` `mod tests`
+- Modify: `crates/tandrio/src/tui/theme.rs` (after `TodoPalette` / `todo_palette`)
+- Test: `crates/tandrio/src/tui/theme.rs` `mod tests`
 
 **Interfaces:**
 - Consumes: `INPUT_FOCUS`, `BRANCH`, `DIM`, `FG`, `WRITING`, `SLASH_SEL`, `ThemePreference`
@@ -78,7 +78,7 @@ fn current_themes_share_the_oscura_queue_palette() {
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- current_themes_share_the_oscura_queue_palette`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- current_themes_share_the_oscura_queue_palette`
 
 Expected: FAIL compiling, `queue_palette` not found.
 
@@ -134,7 +134,7 @@ Expected: PASS, 1 test.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/theme.rs
+git add crates/tandrio/src/tui/theme.rs
 git commit -m "feat(tui): add the queue card palette"
 ```
 
@@ -143,9 +143,9 @@ git commit -m "feat(tui): add the queue card palette"
 ### Task 2: Paint the card
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/overlays/queue.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs` (the `queue_painted` draw block around the `render_list` call, and the four `buffer_has("Queued follow-up inputs")` tests)
-- Test: `crates/nanobuild/src/tui/overlays/queue.rs` `mod tests`
+- Modify: `crates/tandrio/src/tui/overlays/queue.rs`
+- Modify: `crates/tandrio/src/tui/app.rs` (the `queue_painted` draw block around the `render_list` call, and the four `buffer_has("Queued follow-up inputs")` tests)
+- Test: `crates/tandrio/src/tui/overlays/queue.rs` `mod tests`
 
 **Interfaces:**
 - Consumes: `QueuePalette`, `queue_palette`, `plain_selection_row_with_detail`, `row_detail`
@@ -263,7 +263,7 @@ fn render_list_tiny_widths_have_no_selection() {
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- render_list`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- render_list`
 
 Expected: FAIL compiling, because `render_list` still takes `item_rows` and no palette.
 
@@ -332,14 +332,14 @@ Update these app tests. The new title contains the substring `" Queue "`, so the
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- queue`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- queue`
 
 Expected: PASS. This filter covers `render_list`, `list_height`, and the app queue tests renamed above.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/overlays/queue.rs crates/nanobuild/src/tui/overlays/mod.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/overlays/queue.rs crates/tandrio/src/tui/overlays/mod.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): paint the follow-up queue as a card"
 ```
 
@@ -350,9 +350,9 @@ git commit -m "feat(tui): paint the follow-up queue as a card"
 ### Task 3: Scroll, wheel, page step, and clicks
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/overlays/queue.rs` (pure scroll helpers)
-- Modify: `crates/nanobuild/src/tui/overlays/mod.rs` (`queue_visible`, `hide_queue`, Down-at-end, page step)
-- Modify: `crates/nanobuild/src/tui/app.rs` (draw clamp/reveal, mouse, key dispatch, `set_queue`)
+- Modify: `crates/tandrio/src/tui/overlays/queue.rs` (pure scroll helpers)
+- Modify: `crates/tandrio/src/tui/overlays/mod.rs` (`queue_visible`, `hide_queue`, Down-at-end, page step)
+- Modify: `crates/tandrio/src/tui/app.rs` (draw clamp/reveal, mouse, key dispatch, `set_queue`)
 - Test: `queue.rs` unit tests and `app.rs` tests named `queue_card_`
 
 **Interfaces:**
@@ -406,7 +406,7 @@ App tests, each using `TuiView::headless_for_test`:
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- queue_card_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- queue_card_`
 
 Expected: FAIL compiling, helpers and tests missing.
 
@@ -508,20 +508,20 @@ Clicks: after the modal and permission early-returns, and after the existing "fo
 
 - [ ] **Step 4: Run the new tests to verify they pass**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- queue_card_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- queue_card_`
 
 Expected: PASS.
 
 - [ ] **Step 5: Run the existing queue tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- queue`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- queue`
 
 Expected: PASS. `set_queue_auto_shows_unfocused`, `empty_input_up_opens_queue_pane_when_queued`, `focused_esc_unfocuses_and_keeps_list`, and `ctrl_c_keeps_queue_list_unfocused` are in this set.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/overlays/queue.rs crates/nanobuild/src/tui/overlays/mod.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/overlays/queue.rs crates/tandrio/src/tui/overlays/mod.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): scroll the queue card from the wheel"
 ```
 

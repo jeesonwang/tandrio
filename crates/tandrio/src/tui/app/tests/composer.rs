@@ -1,0 +1,2631 @@
+use super::*;
+
+#[test]
+fn files_completion_overlays_history_with_todos_and_queue() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items: (0..3)
+            .map(|i| tools::TodoItem {
+                id: i.to_string(),
+                content: format!("task-{i}"),
+                status: tools::TodoStatus::Pending,
+            })
+            .collect(),
+        prompt_text: String::new(),
+        generation: 1,
+    });
+    v.set_queue(&PromptQueueView {
+        unconfirmed: Vec::new(),
+        running_prompt_id: Some("running".into()),
+        queued: vec![QueuedPromptView {
+            prompt_id: "queued".into(),
+            text: "queued-follow-up".into(),
+            preview: "queued-follow-up".into(),
+            kind: QueuedKind::Prompt,
+            inject: false,
+            leased: false,
+            image_spans: Vec::new(),
+        }],
+    });
+    v.stub_mention_listing(vec!["src/layout.rs".into()], false);
+    type_chars(&mut v, "@src");
+    v.draw().unwrap();
+    let card = v.geometry.card_layout.as_ref().expect("Files completion");
+    assert_eq!(card.outer.bottom(), v.geometry.transcript_area.bottom());
+    assert!(card.outer.y >= v.geometry.transcript_area.y);
+    assert!(buffer_has(&v, "queued-follow-up"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "src/layout.rs"));
+    v.handle_crossterm(key_enter());
+    assert!(v.input.buffer().contains("src/layout.rs"));
+}
+use crate::tui::SCROLLBAR_THUMB;
+
+#[test]
+fn edit_header_preserves_count_colors_in_terminal_paint() {
+    let mut model = TranscriptModel::default();
+    model.echo_user("edit", chrono::Local::now());
+    let entry = TranscriptEntry::Tool {
+        id: model.entries()[0].id(),
+        call_id: Some("edit".into()),
+        name: "search_replace".into(),
+        summary: "/workspace/progress.md\n--- old\n+++ new".into(),
+        output: String::new(),
+        output_base_offset: 0,
+        output_truncated: false,
+        collapsed: true,
+        status: ToolStatus::Ok,
+        display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+            path: "/workspace/progress.md".into(),
+            kind: tools::EditKind::Update,
+            hunks: vec![],
+            additions: 6,
+            deletions: 1,
+            line_count: None,
+            preview: None,
+        })),
+    };
+    let rows = crate::tui::render::render_entry_painted(&entry, 80);
+    assert_eq!(rows.len(), 1);
+    let line = paint_entry_line(
+        rows.into_iter().next().unwrap(),
+        80,
+        0,
+        0,
+        false,
+        true,
+        ThemePreference::Oscura,
+    );
+    for (text, color) in [("+6", DIFF_INSERT), ("-1", DIFF_DELETE)] {
+        let span = line
+            .spans
+            .iter()
+            .find(|s| s.content == text)
+            .expect("separate count span");
+        assert_eq!(span.style.fg, Some(rgb(color)));
+        assert!(span.style.bg.is_none());
+    }
+}
+
+#[test]
+fn cancelled_edit_auto_collapses_and_toggle_hides_structured_diff() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.set_header(None, Path::new("/workspace"));
+    v.set_permission_preview(
+        "search_replace",
+        &edit_permission_preview("docs/CHANGELOG.md"),
+    );
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "new_value"),
+        "permission preview shows hunks"
+    );
+
+    v.permission_resolved(false);
+    v.draw().unwrap();
+    let cancelled = buffer_text(&v);
+    assert!(
+        cancelled.contains("CHANGELOG.md") && cancelled.contains("failed"),
+        "cancelled edit keeps the filename + failed:\n{cancelled}"
+    );
+    assert!(
+        cancelled.contains("new_value") && cancelled.contains("old_value"),
+        "denied Edit must keep the unused preview:\n{cancelled}"
+    );
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.handle_crossterm(key_enter());
+    v.draw().unwrap();
+    let collapsed = buffer_text(&v);
+    assert!(
+        !collapsed.contains("new_value") && collapsed.contains("failed"),
+        "keyboard collapse must hide the body:\n{collapsed}"
+    );
+
+    v.handle_crossterm(key_enter());
+    v.draw().unwrap();
+    let expanded = buffer_text(&v);
+    assert!(
+        expanded.contains("docs/CHANGELOG.md"),
+        "keyboard expand shows the relative path:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("cancelled") && expanded.contains("new_value"),
+        "keyboard expand shows the cancel reason and structured diff:\n{expanded}"
+    );
+    assert!(
+        !expanded.contains("+++ "),
+        "expanded body must stay structured:\n{expanded}"
+    );
+
+    v.handle_crossterm(key_enter());
+    v.draw().unwrap();
+    let folded = buffer_text(&v);
+    assert!(
+        !folded.contains("new_value") && folded.contains("failed"),
+        "keyboard collapse must hide the body again:\n{folded}"
+    );
+
+    let y = find_row(&v, "Edit").expect("collapsed header");
+    v.handle_crossterm(mouse_down(2, y));
+    v.handle_crossterm(mouse_up(2, y));
+    v.draw().unwrap();
+    let mouse_expanded = buffer_text(&v);
+    assert!(
+        mouse_expanded.contains("new_value"),
+        "clicking the header must expand:\n{mouse_expanded}"
+    );
+    let y = find_row(&v, "Edit").expect("expanded header");
+    v.handle_crossterm(mouse_down(2, y));
+    v.handle_crossterm(mouse_up(2, y));
+    v.draw().unwrap();
+    let mouse_folded = buffer_text(&v);
+    assert!(
+        !mouse_folded.contains("new_value"),
+        "clicking the header again must collapse:\n{mouse_folded}"
+    );
+}
+
+#[test]
+fn idle_ctrl_c_clears_draft() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(key('h'));
+    v.handle_crossterm(key('i'));
+    assert!(!v.input_is_empty());
+    v.clear_input();
+    assert!(v.input_is_empty());
+}
+
+#[test]
+fn set_input_restores_full_prompt_at_cursor_end() {
+    let mut v = TuiView::headless_for_test(80, 24);
+
+    v.set_input("line one\nline two");
+
+    assert_eq!(v.input.buffer(), "line one\nline two");
+    assert_eq!(v.input.cursor(), "line one\nline two".len());
+    assert!(!v.input_is_empty());
+}
+
+#[test]
+fn ctrl_c_always_becomes_ctrl_c() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(key('x'));
+    assert!(matches!(
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(InputEvent::CtrlC { .. })
+    ));
+    assert_eq!(v.input.buffer(), "x");
+    v.set_permission_ask(Some(("bash", "echo")));
+    assert!(matches!(
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(InputEvent::CtrlC { .. })
+    ));
+}
+
+#[test]
+fn ctrl_d_is_eof_only_when_input_is_empty() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    assert!(matches!(
+        v.handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL)),
+        Some(InputEvent::Eof)
+    ));
+    v.handle_crossterm(key('x'));
+    v.handle_crossterm(key_code(KeyCode::Home));
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('d'), KeyModifiers::CONTROL))
+        .is_none());
+    assert_eq!(v.input.buffer(), "");
+}
+
+#[test]
+fn empty_input_question_mark_and_ctrl_dot_open_help() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    assert!(matches!(
+        v.handle_crossterm(key('?')),
+        Some(InputEvent::Line(s)) if s == "/help"
+    ));
+    v.handle_crossterm(key('x'));
+    assert!(v.handle_crossterm(key('?')).is_none());
+    assert_eq!(v.input.buffer(), "x?");
+    v.clear_input();
+    assert!(matches!(
+        v.handle_crossterm(key_mod(KeyCode::Char('.'), KeyModifiers::CONTROL)),
+        Some(InputEvent::Line(s)) if s == "/help"
+    ));
+}
+
+#[test]
+fn ctrl_a_e_w_edit_the_input_box() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    for ch in "git hello-world".chars() {
+        v.handle_crossterm(key(ch));
+    }
+    v.handle_crossterm(key_mod(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.cursor(), 0);
+    v.handle_crossterm(key_mod(KeyCode::Char('e'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.cursor(), "git hello-world".len());
+    v.handle_crossterm(key_mod(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), "git ");
+}
+
+#[test]
+fn ctrl_z_undoes_typed_text() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(key('a'));
+    v.handle_crossterm(key('b'));
+    v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), "");
+    v.handle_crossterm(key_mod(
+        KeyCode::Char('Z'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    assert_eq!(v.input.buffer(), "ab");
+    v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), "");
+    v.handle_crossterm(key_mod(
+        KeyCode::Char('z'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    assert_eq!(v.input.buffer(), "ab");
+    v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::SUPER));
+    assert_eq!(v.input.buffer(), "");
+}
+
+#[test]
+fn unmapped_ctrl_char_is_not_inserted() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(key('x'));
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('l'), KeyModifiers::CONTROL))
+        .is_none());
+    assert_eq!(v.input.buffer(), "x");
+}
+
+#[test]
+fn at_src_opens_mention_file_list() {
+    let (_dir, mut v) =
+        mention_temp_view(&[("src/main.rs", "fn main() {}\n"), ("README.md", "hi\n")]);
+    type_chars(&mut v, "@src");
+    let _ = v.draw();
+    assert!(v.input.mention_open());
+    assert!(!v.input.overlay_open());
+    assert!(!v.slash_card_open());
+    assert!(
+        buffer_has(&v, "src/main.rs"),
+        "typing @src must open the file list\n{}",
+        v.test_backend()
+    );
+    assert!(
+        !buffer_has(&v, "README.md"),
+        "filter must hide files that do not match src\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn mention_tab_inserts_at_rel_path() {
+    let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+    type_chars(&mut v, "@src");
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.input.buffer(), "@src/main.rs ");
+    assert!(!v.input.mention_open());
+}
+
+#[test]
+fn mention_tab_accepts_fuzzy_subsequence() {
+    let (_dir, mut v) = mention_temp_view(&[("src/Main.rs", "fn main() {}\n")]);
+    type_chars(&mut v, "@mn");
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.input.buffer(), "@src/Main.rs ");
+    assert!(!v.input.mention_open());
+}
+
+#[test]
+fn mention_right_inserts_at_rel_path() {
+    let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+    type_chars(&mut v, "@src");
+    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert_eq!(v.input.buffer(), "@src/main.rs ");
+    assert!(!v.input.mention_open());
+}
+
+#[test]
+fn mention_right_accepts_highlighted_row() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.stub_mention_listing(vec!["src/a.rs".into(), "src/b.rs".into()], false);
+    type_chars(&mut v, "@");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert_eq!(v.input.buffer(), "@src/b.rs ");
+    assert!(!v.input.mention_open());
+}
+
+#[test]
+fn mention_esc_leaves_typed_text() {
+    let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+    type_chars(&mut v, "@src");
+    let _ = v.draw();
+    assert!(buffer_has(&v, "src/main.rs"));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    assert_eq!(v.input.buffer(), "@src");
+    assert!(!v.input.mention_open());
+    let _ = v.draw();
+    assert!(
+        !buffer_has(&v, "src/main.rs"),
+        "Esc must close the mention list and leave typed text\n{}",
+        v.test_backend()
+    );
+    v.handle_crossterm(key_code(KeyCode::Backspace));
+    assert_eq!(v.input.buffer(), "@sr");
+}
+
+#[test]
+fn empty_input_up_stays_input_history() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.input.remember("previous prompt".into());
+    assert!(v.input.is_empty());
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.input.buffer(), "previous prompt");
+    assert!(!v.input.mention_open());
+}
+
+#[test]
+fn mention_dropdown_highlights_fuzzy_matches() {
+    let paths = ["src/Main.rs", "src/Minor.rs"];
+    let (_dir, mut v) =
+        mention_temp_view(&[(paths[0], "fn main() {}\n"), (paths[1], "fn minor() {}\n")]);
+    type_chars(&mut v, "@mn");
+    for selected in 0..paths.len() {
+        let _ = v.draw();
+        let buf = v.test_backend().buffer();
+        for (i, path) in paths.iter().enumerate() {
+            let y = find_row(&v, path).expect("fuzzy match row");
+            let mut matched = 0;
+            for x in 0..buf.area().width {
+                let cell = &buf[(x, y)];
+                let ch = cell.symbol();
+                if ch == " " || !path.contains(ch) {
+                    continue;
+                }
+                let is_match = matches!(ch, "M" | "n");
+                assert_eq!(
+                    cell.fg,
+                    rgb(if is_match { ACCENT_PRIMARY } else { FG }),
+                    "file candidate {ch:?}\n{}",
+                    v.test_backend()
+                );
+                assert_eq!(
+                    cell.modifier.contains(Modifier::BOLD),
+                    is_match,
+                    "only matching characters should be bold: {ch:?}\n{}",
+                    v.test_backend()
+                );
+                assert_eq!(
+                    cell.bg,
+                    rgb(if i == selected {
+                        super::super::super::SLASH_SEL
+                    } else {
+                        BACKGROUND
+                    }),
+                    "selection background for {path}\n{}",
+                    v.test_backend()
+                );
+                matched += usize::from(is_match);
+            }
+            assert_eq!(matched, 2, "expected bold M and n for {path}");
+        }
+        if selected + 1 < paths.len() {
+            v.handle_crossterm(key_code(KeyCode::Down));
+        }
+    }
+}
+
+#[test]
+fn mention_no_files_shows_dim_row() {
+    let (_dir, mut v) = mention_temp_view(&[]);
+    type_chars(&mut v, "@");
+    let _ = v.draw();
+    assert!(
+        buffer_has(&v, "no files"),
+        "empty workspace must show a no files row\n{}",
+        v.test_backend()
+    );
+    let y = find_row(&v, "no files").expect("no files row");
+    let buf = v.test_backend().buffer();
+    let mut saw_dim = false;
+    for x in 0..buf.area().width {
+        let cell = &buf[(x, y)];
+        if cell.symbol() != " " && cell.fg == rgb(DIM) {
+            saw_dim = true;
+            break;
+        }
+    }
+    assert!(saw_dim, "no files row must be DIM\n{}", v.test_backend());
+}
+
+#[test]
+fn slash_scrollbar_leaves_gutter_instead_of_overwriting_text() {
+    let entries: Vec<SkillSlashEntry> = (0..9)
+        .map(|i| SkillSlashEntry {
+            command: format!("/zzzz{i:02}"),
+            help: "x".into(),
+            tab: format!("/zzzz{i:02}"),
+        })
+        .collect();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_skill_slash_entries(&entries);
+    type_chars(&mut v, "/zzzz");
+    v.draw().unwrap();
+    let body = v.geometry.card_layout.as_ref().expect("slash card").body;
+    assert!(
+        (body.height as usize) < entries.len(),
+        "need n > vis so the thumb has a gutter\n{}",
+        v.test_backend()
+    );
+    let marker_cmd = format!("› {}", entries[0].command);
+    let used = UnicodeWidthStr::width(marker_cmd.as_str());
+    let budget = (body.width as usize).saturating_sub(used.saturating_add(1));
+    let help = format!("{}中", "A".repeat(budget.saturating_sub(2)));
+    let entries: Vec<SkillSlashEntry> = (0..9)
+        .map(|i| SkillSlashEntry {
+            command: format!("/zzzz{i:02}"),
+            help: help.clone(),
+            tab: format!("/zzzz{i:02}"),
+        })
+        .collect();
+    v.set_skill_slash_entries(&entries);
+    v.draw().unwrap();
+    let gutter = card_body_gutter_cells(&v);
+    assert!(
+        gutter
+            .iter()
+            .any(|(sym, fg)| sym == "█" && *fg == rgb(SCROLLBAR_THUMB)),
+        "slash card thumb must be the muted block\n{}",
+        v.test_backend()
+    );
+    assert!(
+        gutter.iter().all(|(sym, fg)| match sym.as_str() {
+            "█" => *fg == rgb(SCROLLBAR_THUMB),
+            " " => true,
+            _ => false,
+        }),
+        "slash card scrollbar is a muted thumb on a blank track\n{}",
+        v.test_backend()
+    );
+    let body = v.geometry.card_layout.as_ref().expect("slash card").body;
+    let buf = v.test_backend().buffer();
+    let thumb_row = gutter
+        .iter()
+        .position(|(sym, _)| sym == "█")
+        .expect("thumb row");
+    let thumb_cell = &buf[(body.right() - 1, body.y.saturating_add(thumb_row as u16))];
+    assert_eq!(thumb_cell.bg, rgb(SCROLLBAR_THUMB));
+    let track_row = gutter
+        .iter()
+        .position(|(sym, _)| sym == " ")
+        .expect("track row");
+    let track_cell = &buf[(body.right() - 1, body.y.saturating_add(track_row as u16))];
+    assert_eq!(track_cell.bg, rgb(BACKGROUND));
+    let y = find_row(&v, "/zzzz00").expect("slash row");
+    let buf = v.test_backend().buffer();
+    assert_ne!(
+        buf[(body.right() - 2, y)].symbol(),
+        "中",
+        "scrollbar must not overwrite the last content column\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn mention_scrollbar_when_more_than_eight_files() {
+    let files: Vec<(String, String)> = (0..9).map(|i| (format!("f{i}.rs"), "x\n".into())).collect();
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, c)| (n.as_str(), c.as_str()))
+        .collect();
+    let (_dir, mut v) = mention_temp_view(&files);
+    type_chars(&mut v, "@");
+    let _ = v.draw();
+    let gutter = card_body_gutter_cells(&v);
+    assert_eq!(gutter.len(), MAX_BODY_ROWS);
+    assert!(
+        gutter
+            .iter()
+            .any(|(sym, fg)| sym == "█" && *fg == rgb(SCROLLBAR_THUMB)),
+        "mention card must paint a muted scrollbar when n > 8\n{}",
+        v.test_backend()
+    );
+    assert_eq!(
+        gutter[0].1,
+        rgb(SCROLLBAR_THUMB),
+        "thumb starts at the top when selected=0\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn mention_list_rebuilds_on_open_not_keystroke() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(None, dir.path());
+    type_chars(&mut v, "@src");
+    let _ = v.draw();
+    assert!(buffer_has(&v, "src/main.rs"));
+    std::fs::write(dir.path().join("src/other.rs"), "other\n").unwrap();
+    type_chars(&mut v, "/m");
+    let _ = v.draw();
+    assert!(
+        !buffer_has(&v, "src/other.rs"),
+        "filtering must not rescan the workspace\n{}",
+        v.test_backend()
+    );
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.clear_input();
+    type_chars(&mut v, "@src");
+    let _ = v.draw();
+    assert!(
+        buffer_has(&v, "src/other.rs"),
+        "reopening the overlay must rescan\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn input_layout_does_not_paint_unselected_at_tokens() {
+    for buf in ["@对吧", "@src/main.rs", "see @src"] {
+        let layout = layout_with_refs(buf, 40, 1, &[]);
+        assert!(
+            layout
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .all(|span| span.style.fg != Some(rgb(TOOL_PATH))),
+            "{buf} {layout:?}"
+        );
+        assert_no_input_focus_bg(&layout);
+    }
+}
+
+#[test]
+fn input_layout_paints_mention_tokens() {
+    let buf = "@src/main.rs";
+    let layout = layout_with_refs(buf, 40, 1, &[(0, buf.len())]);
+    let line = &layout.lines[0];
+    assert_fg_only(span_containing(line, "@"), DIM);
+    assert_fg_only(span_containing(line, "src/main.rs"), TOOL_PATH);
+    assert_no_input_focus_bg(&layout);
+    let prefix = line
+        .spans
+        .iter()
+        .find(|span| span.content.contains('›'))
+        .expect("prefix");
+    assert_ne!(prefix.style.fg, Some(rgb(TOOL_PATH)), "{prefix:?}");
+}
+
+#[test]
+fn input_layout_paints_mention_surrounded_by_plain_text() {
+    let buf = "see @src/a.rs x";
+    let refs = [(4, 4 + "@src/a.rs".len())];
+    let layout = layout_with_refs(buf, 40, 1, &refs);
+    let line = &layout.lines[0];
+    let see = span_containing(line, "see");
+    assert_ne!(see.style.fg, Some(rgb(TOOL_PATH)), "{see:?}");
+    assert_ne!(see.style.fg, Some(rgb(DIM)), "{see:?}");
+    assert_fg_only(span_containing(line, "@"), DIM);
+    assert_fg_only(span_containing(line, "src/a.rs"), TOOL_PATH);
+    let tail = span_containing(line, " x");
+    assert_ne!(tail.style.fg, Some(rgb(TOOL_PATH)), "{tail:?}");
+    assert_no_input_focus_bg(&layout);
+}
+
+#[test]
+fn input_layout_paints_two_mention_chips() {
+    let buf = "@a.rs @b.rs";
+    let layout = layout_with_refs(buf, 40, 1, &[(0, 5), (6, 11)]);
+    let line = &layout.lines[0];
+    assert_fg_only(span_containing(line, "a.rs"), TOOL_PATH);
+    assert_fg_only(span_containing(line, "b.rs"), TOOL_PATH);
+    let gap = line
+        .spans
+        .iter()
+        .find(|span| span.content == " ")
+        .expect("space between chips");
+    assert_ne!(gap.style.fg, Some(rgb(TOOL_PATH)), "{gap:?}");
+    assert_no_input_focus_bg(&layout);
+}
+
+#[test]
+fn input_layout_paints_mention_line_range() {
+    let buf = "@src/main.rs:2-3";
+    let layout = layout_with_refs(buf, 40, 1, &[(0, buf.len())]);
+    let line = &layout.lines[0];
+    assert_fg_only(span_containing(line, "@"), DIM);
+    assert_fg_only(span_containing(line, "src/main.rs"), TOOL_PATH);
+    assert_fg_only(span_containing(line, ":"), DIM);
+    assert_fg_only(span_containing(line, "2-3"), TOOL_NUMBER);
+    assert_no_input_focus_bg(&layout);
+}
+
+#[test]
+fn input_layout_keeps_partial_range_as_path() {
+    let buf = "@src/main.rs:10-";
+    let layout = layout_with_refs(buf, 40, 1, &[(0, buf.len())]);
+    let line = &layout.lines[0];
+    assert_fg_only(span_containing(line, "src/main.rs:10-"), TOOL_PATH);
+    assert!(
+        line.spans
+            .iter()
+            .all(|span| span.style.fg != Some(rgb(TOOL_NUMBER))),
+        "{line:?}"
+    );
+    assert_no_input_focus_bg(&layout);
+}
+
+#[test]
+fn input_layout_keeps_mention_path_color_when_wrapped() {
+    let buf = "@src/main.rs";
+    // Grapheme wrap reserves a caret row when the last content row is full,
+    // so max_rows must be 3 to keep both wrapped lines in the viewport.
+    let layout = layout_with_refs(buf, 8, 3, &[(0, buf.len())]);
+    assert_eq!(line_text(&layout.lines[0]), "› @src/m");
+    assert_eq!(line_text(&layout.lines[1]), "  ain.rs");
+    assert_fg_only(span_containing(&layout.lines[0], "@"), DIM);
+    assert_fg_only(span_containing(&layout.lines[0], "src/m"), TOOL_PATH);
+    assert_fg_only(span_containing(&layout.lines[1], "ain.rs"), TOOL_PATH);
+    assert_no_input_focus_bg(&layout);
+}
+
+#[test]
+fn input_layout_does_not_paint_embedded_at() {
+    let buf = "foo@bar";
+    let layout = layout_with_refs(buf, 40, 1, &[]);
+    let line = &layout.lines[0];
+    assert!(
+        line.spans
+            .iter()
+            .all(|span| span.style.fg != Some(rgb(TOOL_PATH))),
+        "{line:?}"
+    );
+    assert_no_input_focus_bg(&layout);
+}
+
+#[test]
+fn input_layout_paints_completed_slash_command() {
+    let mut box_ = InputBox::default();
+    for c in "/res".chars() {
+        box_.insert(c);
+    }
+    box_.tab_complete();
+    let buf = box_.buffer().to_string();
+    let layout = layout_input(
+        &buf,
+        box_.cursor(),
+        40,
+        1,
+        "",
+        &[],
+        box_.slash_paint_range(),
+        &[],
+    );
+    let line = &layout.lines[0];
+    assert_fg_only(span_containing(line, "/resume"), ACCENT_PRIMARY);
+    let space = line
+        .spans
+        .iter()
+        .find(|span| span.content == " ")
+        .expect("trailing space after command");
+    assert_ne!(space.style.fg, Some(rgb(ACCENT_PRIMARY)), "{space:?}");
+    assert_no_input_focus_bg(&layout);
+}
+
+#[test]
+fn input_layout_paints_completed_file_ref_from_input_box() {
+    let mut box_ = InputBox::default();
+    box_.insert_str("@src");
+    box_.complete_mention("src/main.rs");
+    let buf = box_.buffer().to_string();
+    let refs = box_.file_ref_ranges();
+    let layout = layout_input(&buf, buf.len(), 40, 1, "", &refs, None, &[]);
+    assert_fg_only(span_containing(&layout.lines[0], "src/main.rs"), TOOL_PATH);
+    box_.clear();
+    box_.insert_str("@对吧");
+    let buf = box_.buffer().to_string();
+    let layout = layout_input(
+        &buf,
+        buf.len(),
+        40,
+        1,
+        "",
+        &box_.file_ref_ranges(),
+        None,
+        &[],
+    );
+    assert!(
+        layout
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .all(|span| span.style.fg != Some(rgb(TOOL_PATH))),
+        "{layout:?}"
+    );
+}
+
+#[test]
+fn mention_enter_inserts_at_rel_path() {
+    let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+    type_chars(&mut v, "@src");
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert_eq!(v.input.buffer(), "@src/main.rs ");
+}
+
+#[test]
+fn mention_truncation_toasts_once_per_open() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.stub_mention_listing(vec!["src/main.rs".into()], true);
+    type_chars(&mut v, "@");
+    let _ = v.draw();
+    assert!(
+        buffer_has(&v, "file list truncated"),
+        "truncated listing must toast once per open\n{}",
+        v.test_backend()
+    );
+    type_chars(&mut v, "src");
+    let _ = v.draw();
+    let toast_rows = (0..v.test_backend().buffer().area().height)
+        .filter(|&y| buffer_row(&v, y).contains("file list truncated"))
+        .count();
+    assert_eq!(toast_rows, 1, "must not re-toast on each keystroke");
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.clear_input();
+    v.toast = None;
+    type_chars(&mut v, "@");
+    let _ = v.draw();
+    assert!(
+        buffer_has(&v, "file list truncated"),
+        "reopening must toast truncation again\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn mention_outside_click_is_not_swallowed() {
+    let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+    seed_clickable_bash(&mut v);
+    type_chars(&mut v, "@src");
+    let _ = v.draw();
+    assert!(v.input.mention_open());
+    assert!(!v.modal_overlay_open());
+    let card = v.geometry.card_layout.as_ref().expect("mention card").outer;
+    let (col, row) = v
+        .geometry
+        .header_hits
+        .first()
+        .map(|(_, rect)| (rect.x, rect.y))
+        .expect("tool header hit");
+    assert!(
+        row < card.y,
+        "click target must be above the mention card ({row} < {})",
+        card.y
+    );
+    let y = find_row(&v, "help-click-target").expect("transcript target");
+    let text = buffer_row(&v, y);
+    let x = UnicodeWidthStr::width(&text[..text.find("help-click-target").unwrap()]) as u16;
+    v.begin_text_selection(x, y);
+    assert!(
+        v.text_selection.is_some(),
+        "transcript drag must work while mention is open\n{}",
+        v.test_backend()
+    );
+
+    let id = v.transcript.entries()[0].id();
+    assert!(matches!(
+        v.transcript.entry(id),
+        Some(TranscriptEntry::Tool {
+            collapsed: false,
+            ..
+        })
+    ));
+    assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert!(v.selection.is_some());
+    assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
+    assert!(
+        matches!(
+            v.transcript.entry(id),
+            Some(TranscriptEntry::Tool {
+                collapsed: false,
+                ..
+            })
+        ),
+        "unselected header click must not collapse while mention is open"
+    );
+    assert!(v.handle_crossterm(mouse_down(col, row)).is_none());
+    assert!(v.handle_crossterm(mouse_up(col, row)).is_none());
+    assert!(
+        matches!(
+            v.transcript.entry(id),
+            Some(TranscriptEntry::Tool {
+                collapsed: true,
+                ..
+            })
+        ),
+        "second click on the selected header still toggles while mention is open"
+    );
+
+    let input = v.geometry.input_area;
+    assert!(v.handle_crossterm(mouse_down(input.x, input.y)).is_none());
+    assert_eq!(v.focus, Focus::Input);
+    assert!(v.input.mention_open());
+}
+
+#[test]
+fn mention_in_card_click_accepts() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.stub_mention_listing(vec!["src/a.rs".into(), "src/b.rs".into()], false);
+    type_chars(&mut v, "@");
+    let _ = v.draw();
+    assert!(v.input.mention_open());
+    assert_eq!(v.input.mention_index(2), 0);
+    let rect = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("mention card")
+        .row_hits
+        .get(1)
+        .map(|(_, rect)| *rect)
+        .expect("second mention row");
+    assert!(v.handle_crossterm(mouse_down(rect.x, rect.y)).is_none());
+    assert_eq!(v.input.buffer(), "@src/b.rs ");
+    assert!(!v.input.mention_open());
+}
+
+#[test]
+fn mention_history_recall_does_not_steal_arrows() {
+    let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+    v.input.remember("first @src".into());
+    v.input.remember("second".into());
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.input.buffer(), "second");
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.input.buffer(), "first @src");
+    assert!(!v.input.mention_open());
+    let _ = v.draw();
+    assert!(
+        !buffer_has(&v, "src/main.rs"),
+        "recalling history must not reopen the mention list\n{}",
+        v.test_backend()
+    );
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_eq!(v.input.buffer(), "second");
+}
+
+#[test]
+fn mention_enter_with_no_matches_submits() {
+    let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+    type_chars(&mut v, "@someone");
+    let _ = v.draw();
+    assert!(v.input.mention_open());
+    assert!(
+        buffer_has(&v, "no files"),
+        "unmatched filter must show no files\n{}",
+        v.test_backend()
+    );
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(ref line)) if line == "@someone"
+    ));
+}
+
+#[test]
+fn mention_right_with_no_matches_does_not_complete() {
+    let (_dir, mut v) = mention_temp_view(&[("src/main.rs", "fn main() {}\n")]);
+    type_chars(&mut v, "@someone");
+    let _ = v.draw();
+    assert!(v.input.mention_open());
+    assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
+    assert_eq!(v.input.buffer(), "@someone");
+    assert!(v.input.mention_open());
+}
+
+#[test]
+fn completed_slash_command_paints_primary_accent_in_composer() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    for ch in "/res".chars() {
+        v.handle_crossterm(key(ch));
+    }
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.input.buffer(), "/resume ");
+    let _ = v.draw();
+    assert!(
+        !buffer_has(&v, "Commands"),
+        "completed command must close the slash card\n{}",
+        v.test_backend()
+    );
+    let row = find_row(&v, "/resume").expect("completed /resume in composer");
+    let text = buffer_row(&v, row);
+    let command_x = text.find("/resume").expect("command column") as u16;
+    let buffer = v.test_backend().buffer();
+    assert_eq!(buffer[(command_x, row)].fg, rgb(ACCENT_PRIMARY));
+    assert_eq!(buffer[(command_x + 1, row)].fg, rgb(ACCENT_PRIMARY));
+    let space_x = command_x + "/resume".len() as u16;
+    assert_ne!(
+        buffer[(space_x, row)].fg,
+        rgb(ACCENT_PRIMARY),
+        "trailing space must stay default: {:?}",
+        buffer[(space_x, row)].fg
+    );
+}
+
+#[test]
+fn slash_fuzzy_accept_edits_and_argument_ghost() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    for ch in "/ae".chars() {
+        v.handle_crossterm(key(ch));
+    }
+    let _ = v.draw();
+    assert!(
+        buffer_has(&v, "/always-approve") && buffer_has(&v, "/accept-edits"),
+        "{}",
+        v.test_backend()
+    );
+    v.clear_input();
+    for ch in "/comp".chars() {
+        v.handle_crossterm(key(ch));
+    }
+    let _ = v.draw();
+    assert_eq!(v.input.buffer(), "/comp");
+    assert!(
+        (0..v.test_backend().buffer().area().height).any(|y| {
+            let row = buffer_row(&v, y);
+            row.contains("/compact compaction instructions") && !row.contains("conversation")
+        }),
+        "ghost missing\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn focused_esc_unfocuses_and_keeps_list() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    let pane = v.overlays.queue.as_ref().expect("list stays");
+    assert!(!pane.focused);
+    assert!(!v.modal_overlay_open());
+    let _ = v.draw();
+    assert!(buffer_has(&v, "≡ Queued 2"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "↑ to review"), "{}", v.test_backend());
+    assert!(v.handle_crossterm(key('x')).is_none());
+    assert_eq!(v.input.buffer(), "x");
+}
+
+#[test]
+fn empty_ctrl_enter_keeps_parked_image_continuation() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    assert!(v
+        .input
+        .insert_image(protocol::ImageRef::path("/tmp/shot.png")));
+    v.handle_crossterm(key('\\'));
+    assert!(
+        v.handle_crossterm(key_enter()).is_none(),
+        "backslash Enter parks the continuation"
+    );
+    assert_eq!(v.input.buffer(), "");
+    let event = v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL));
+    assert!(
+        event.is_none(),
+        "empty Ctrl+Enter must keep the parked continuation, not send the queue head: {event:?}"
+    );
+    let submitted = v.handle_crossterm(key_enter());
+    match submitted {
+        Some(InputEvent::ComposerSubmit(submission)) => {
+            assert!(
+                submission.text.contains("[Image #1]"),
+                "{}",
+                submission.text
+            );
+            assert_eq!(submission.image_spans.len(), 1);
+            assert_eq!(
+                submission.image_spans[0].image,
+                protocol::ImageRef::path("/tmp/shot.png")
+            );
+        }
+        other => panic!("plain Enter should submit the parked image continuation: {other:?}"),
+    }
+}
+
+#[test]
+fn focused_down_on_last_row_returns_to_composer() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    v.overlays.queue.as_mut().expect("pane").selected = 1;
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(
+        v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused),
+        "Down off the last row must unfocus, not hide"
+    );
+    assert!(v.handle_crossterm(key('z')).is_none());
+    assert_eq!(v.input.buffer(), "z");
+}
+
+#[test]
+fn edit_enter_saves_in_place_and_restores_stash() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    v.overlays.queue.as_mut().expect("pane").selected = 0;
+    v.set_input("old draft");
+    let _ = v.handle_crossterm(key('e'));
+    v.set_input("edited-a");
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::QueueEdit { prompt_id, text, image_spans, then: QueueEditThen::None })
+            if prompt_id == "a" && text == "edited-a" && image_spans.is_empty()
+    ));
+    assert_eq!(v.input.buffer(), "old draft");
+    assert!(v.editing_queue.is_none());
+}
+
+#[test]
+fn edit_empty_enter_is_noop() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    v.overlays.queue.as_mut().expect("pane").selected = 0;
+    let _ = v.handle_crossterm(key('e'));
+    v.set_input("   ");
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert!(v.editing_queue.is_some());
+}
+
+#[test]
+fn focused_click_composer_unfocuses() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    seed_two_queued(&mut v);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Queue));
+    let _ = v.draw();
+    let input = v.geometry.input_area;
+    assert!(v
+        .handle_crossterm(mouse_down(input.x + 2, input.y + 1))
+        .is_none());
+    assert!(v.overlays.queue.as_ref().is_some_and(|pane| !pane.focused));
+    assert_eq!(v.focus, Focus::Input);
+    assert!(v.input.is_empty(), "click must not insert");
+}
+
+#[test]
+fn slash_completion_has_no_action_hints() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_model("grok-4");
+    v.handle_crossterm(key('/'));
+    let _ = v.draw();
+    assert!(v.slash_card_open());
+    assert!(buffer_row(&v, footer_row(&v)).trim().is_empty());
+    assert!(matches!(
+        v.handle_crossterm(key_code(KeyCode::Enter)),
+        Some(InputEvent::Line(line)) if line == "/help"
+    ));
+}
+
+#[test]
+fn mention_footer_says_enter_inserts() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_model("grok-4");
+    v.stub_mention_listing(vec!["src/a.rs".into()], false);
+    type_chars(&mut v, "@a");
+    let _ = v.draw();
+    assert!(v.mention_card_open(), "fixture must open the mention card");
+    assert!(
+        buffer_has(&v, "Enter insert"),
+        "mention footer explains Enter insertion\n{}",
+        v.test_backend()
+    );
+    assert!(
+        !buffer_row(&v, footer_row(&v)).contains("→")
+            && !buffer_row(&v, footer_row(&v)).contains("Tab"),
+        "mention footer must not repeat equivalent insertion keys\n{}",
+        v.test_backend()
+    );
+    assert!(
+        !buffer_has(&v, "Enter submit"),
+        "mention Enter must not look like submit\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn replace_pending_enter_toasts_and_keeps_draft() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_session_replace_pending(true);
+    assert!(v.handle_crossterm(key('h')).is_none());
+    assert!(v.handle_crossterm(key('i')).is_none());
+    assert!(
+        v.handle_crossterm(key_enter()).is_none(),
+        "Enter during replace_pending must not submit"
+    );
+    assert!(!v.input_is_empty(), "draft must remain editable");
+    v.tick(Instant::now());
+    assert!(
+        (0..v.test_backend().buffer().area().height)
+            .any(|y| buffer_row(&v, y).contains("session operation in progress")),
+        "Enter must toast while replacement is pending\n{}",
+        v.test_backend()
+    );
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::SHIFT))
+        .is_none());
+    assert!(!v.input_is_empty());
+}
+
+#[test]
+fn shift_enter_inserts_newline_and_plain_enter_submits() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    assert!(v.handle_crossterm(Event::Paste("hello".into())).is_none());
+    assert!(!v.input_is_empty());
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::SHIFT))
+        .is_none());
+    assert!(v.handle_crossterm(Event::Paste("world".into())).is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(s)) if s == "hello\nworld"
+    ));
+}
+
+#[test]
+fn paste_preserves_newlines() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    assert!(v
+        .handle_crossterm(Event::Paste("hello\nworld".into()))
+        .is_none());
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(s)) if s == "hello\nworld"
+    ));
+}
+
+#[test]
+fn input_layout_wraps_multiline_text_and_keeps_cursor_visible() {
+    let layout = layout_input(
+        "abcd\n你efgh",
+        "abcd\n你efgh".len(),
+        6,
+        2,
+        "",
+        &[],
+        None,
+        &[],
+    );
+    let lines: Vec<String> = layout
+        .lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<Vec<_>>()
+                .concat()
+        })
+        .collect();
+    assert_eq!(lines, vec!["  你ef", "  gh"]);
+    assert_eq!((layout.cursor_row, layout.cursor_col), (1, 4));
+}
+
+#[test]
+fn unchanged_terminal_events_do_not_redraw_but_input_does() {
+    let mut v = TuiView::headless_for_test(40, 10);
+    v.draw().expect("initial draw");
+    let baseline = v.draw_count;
+
+    let release = Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Char('x'),
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    ));
+    assert!(crate::session_ui::TerminalEvents::handle_terminal(&mut v, release).is_none());
+    assert!(crate::session_ui::TerminalEvents::handle_terminal(&mut v, mouse_move(2, 2)).is_none());
+    assert_eq!(v.draw_count, baseline);
+
+    assert!(crate::session_ui::TerminalEvents::handle_terminal(&mut v, key('x')).is_none());
+    assert_eq!(v.draw_count, baseline + 1);
+    assert_eq!(v.input.buffer(), "x");
+}
+
+#[test]
+fn active_turn_shows_status_above_input_and_idle_hides_it() {
+    let mut v = TuiView::headless_for_test(80, 12);
+    let started = Instant::now();
+    v.tick(started);
+
+    v.begin_turn();
+    v.tick(started);
+    let (_, status) = row_above_input(&v);
+    assert!(
+        status.contains("Waiting for response…"),
+        "missing active status above input: {status:?}\n{}",
+        v.test_backend()
+    );
+
+    v.apply_event(&SessionEvent::TurnEnded {
+        prompt_id: "p1".into(),
+        outcome: shell::TurnOutcome::Completed {
+            final_text: String::new(),
+        },
+    });
+    v.tick(started);
+    assert!(
+        !(0..v.test_backend().buffer().area().height)
+            .any(|y| buffer_row(&v, y).contains("Waiting for response…")),
+        "idle view must hide the status row\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn edit_headers_keep_running_and_failed_suffixes() {
+    let mut running = TuiView::headless_for_test(80, 24);
+    running.apply_event(&SessionEvent::ToolStarted {
+        call_id: "e1".into(),
+        name: "search_replace".into(),
+        summary: "progress.md".into(),
+        display: None,
+    });
+    running.draw().expect("draw running edit");
+    let header = buffer_row(&running, find_row(&running, "Edit").expect("edit"));
+    assert!(
+        header.contains("running"),
+        "non-bash tools keep the running suffix\n{}",
+        running.test_backend()
+    );
+
+    let mut failed = TuiView::headless_for_test(80, 24);
+    failed.apply_event(&SessionEvent::ToolStarted {
+        call_id: "e1".into(),
+        name: "search_replace".into(),
+        summary: "secret.rs".into(),
+        display: None,
+    });
+    failed.apply_event(&SessionEvent::ToolFinished {
+        call_id: "e1".into(),
+        name: "search_replace".into(),
+        ok: false,
+        outcome: InvocationOutcome::Failed,
+        summary: "secret.rs".into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: None,
+    });
+    failed.draw().expect("draw failed edit");
+    let header = buffer_row(&failed, find_row(&failed, "Edit").expect("edit"));
+    assert!(
+        header.contains("failed"),
+        "non-bash tools keep the failed suffix\n{}",
+        failed.test_backend()
+    );
+}
+
+#[test]
+fn expanded_edit_header_stays_bright_until_collapsed() {
+    let mut edit = TuiView::headless_for_test(100, 24);
+    edit.apply_event(&SessionEvent::ToolStarted {
+        call_id: "e1".into(),
+        name: "search_replace".into(),
+        summary: "crates/tandrio/src/tui/transcript.rs".into(),
+        display: None,
+    });
+    edit.apply_event(&SessionEvent::ToolFinished {
+        call_id: "e1".into(),
+        name: "search_replace".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: "crates/tandrio/src/tui/transcript.rs".into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+            path: "crates/tandrio/src/tui/transcript.rs".into(),
+            kind: tools::EditKind::Update,
+            hunks: Vec::new(),
+            additions: 1,
+            deletions: 0,
+            line_count: None,
+            preview: None,
+        })),
+    });
+    edit.draw().expect("draw expanded edit");
+    let y = find_row(&edit, "transcript.rs").expect("expanded path");
+    assert_eq!(fg_of_text(&edit, y, "Edit"), rgb(FG));
+    assert_eq!(fg_of_text(&edit, y, "transcript.rs"), rgb(TOOL_PATH));
+
+    let id = edit.transcript.interactive_ids()[0];
+    edit.transcript.set_collapsed(id, true);
+    edit.draw().expect("draw collapsed edit");
+    let y = find_row(&edit, "transcript.rs").expect("collapsed path");
+    assert_eq!(fg_of_text(&edit, y, "Edit"), rgb(MUTED));
+    assert_eq!(fg_of_text(&edit, y, "transcript.rs"), rgb(MUTED));
+}
+
+#[test]
+fn slash_commands_overlay_history_and_keep_todo_and_queue_in_place() {
+    for width in [80, 40] {
+        let mut v = TuiView::headless_for_test(width, 24);
+        fill_users(&mut v, 40);
+        seed_two_queued(&mut v);
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: vec![tools::TodoItem {
+                id: "layout".into(),
+                content: "inspect layout".into(),
+                status: tools::TodoStatus::Pending,
+            }],
+            prompt_text: String::new(),
+            generation: 1,
+        });
+        v.draw().unwrap();
+        let input_area = v.geometry.input_area;
+        let footer_area = v.geometry.footer_area;
+        let transcript_area = v.geometry.transcript_area;
+        let todo_area = v.geometry.todo_list_area;
+        let queue_area = v.geometry.queue_list_area;
+
+        v.handle_crossterm(key('/'));
+        v.draw().unwrap();
+        let card = v
+            .geometry
+            .card_layout
+            .as_ref()
+            .expect("command suggestions");
+        assert!(
+            card.outer.y >= transcript_area.y && card.outer.bottom() == transcript_area.bottom(),
+            "command suggestions must overlay history\n{}",
+            v.test_backend()
+        );
+        assert_eq!(v.geometry.transcript_area, transcript_area);
+        assert_eq!(v.geometry.todo_list_area, todo_area);
+        assert_eq!(v.geometry.queue_list_area, queue_area);
+        assert_eq!(v.geometry.input_area, input_area);
+        assert_eq!(v.geometry.footer_area, footer_area);
+        assert!(buffer_has(&v, "inspect layout"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "alpha"), "{}", v.test_backend());
+        assert!(buffer_has(&v, "beta"), "{}", v.test_backend());
+
+        let delete_y = find_row(&v, "/delete").expect("delete command");
+        assert!(v.handle_crossterm(mouse_down(4, delete_y)).is_none());
+        assert_eq!(
+            v.input
+                .selected_slash()
+                .as_ref()
+                .map(|entry| entry.command()),
+            Some("/delete")
+        );
+        assert_eq!(v.input.buffer(), "/");
+        assert!(
+            v.selection.is_none(),
+            "command clicks must not select history"
+        );
+        assert_eq!(
+            v.queued.len(),
+            2,
+            "clicking a command must not edit the queue"
+        );
+
+        let queued_y = find_row(&v, "alpha").expect("queued message");
+        assert!(v.handle_crossterm(mouse_down(4, queued_y)).is_none());
+        assert!(v.overlays.queue_focused());
+        assert_eq!(v.overlays.queue.as_ref().unwrap().selected, 0);
+        v.draw().unwrap();
+        assert!(!buffer_has(&v, "Commands"));
+        assert_eq!(v.input.buffer(), "/");
+    }
+}
+
+#[test]
+fn slash_commands_keep_the_input_usable_on_short_screens() {
+    for (width, height) in [(40, 12), (20, 6)] {
+        let mut v = TuiView::headless_for_test(width, height);
+        seed_two_queued(&mut v);
+        v.apply_event(&SessionEvent::TodosUpdated {
+            items: vec![tools::TodoItem {
+                id: "layout".into(),
+                content: "inspect layout".into(),
+                status: tools::TodoStatus::Pending,
+            }],
+            prompt_text: String::new(),
+            generation: 1,
+        });
+        v.handle_crossterm(key('/'));
+        v.draw().unwrap();
+        let card = v
+            .geometry
+            .card_layout
+            .as_ref()
+            .expect("command suggestions");
+        assert!(card.outer.bottom() <= v.geometry.input_area.y);
+        assert!(card.body.height > 0, "a command must remain selectable");
+        assert!(v.geometry.input_area.height >= 3, "{}", v.test_backend());
+        assert!(v.geometry.input_area.bottom() <= height);
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+        v.draw().unwrap();
+        assert!(matches!(
+            v.handle_crossterm(key_enter()),
+            Some(InputEvent::Line(line)) if line == "/always-approve"
+        ));
+    }
+}
+
+#[test]
+fn slash_card_click_selects_without_executing() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(key('/'));
+    let _ = v.draw();
+    assert_eq!(
+        v.input.selected_slash().as_ref().map(|e| e.command()),
+        Some("/help")
+    );
+    let delete_y = find_row(&v, "/delete").expect("slash row");
+    assert!(v.handle_crossterm(mouse_down(4, delete_y)).is_none());
+    assert_eq!(
+        v.input.selected_slash().as_ref().map(|e| e.command()),
+        Some("/delete")
+    );
+    assert_eq!(v.input.buffer(), "/");
+    let _ = v.draw();
+    assert!(buffer_has(&v, "Commands"));
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(s)) if s == "/delete"
+    ));
+}
+
+#[test]
+fn slash_card_highlights_matching_characters_and_dims_help() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    for c in "/res".chars() {
+        assert!(v.handle_crossterm(key(c)).is_none());
+    }
+    let _ = v.draw();
+
+    let row = find_row(&v, "/resume").expect("resume slash row");
+    let text = buffer_row(&v, row);
+    let command_byte = text.find("/resume").expect("command column");
+    let help_byte = text.find("Resume a previous session").expect("help column");
+    let command_x = unicode_width::UnicodeWidthStr::width(&text[..command_byte]) as u16;
+    let help_x = unicode_width::UnicodeWidthStr::width(&text[..help_byte]) as u16;
+    let buffer = v.test_backend().buffer();
+
+    for (index, _) in "/resume".chars().enumerate() {
+        let cell = &buffer[(command_x + index as u16, row)];
+        let matched = (1..4).contains(&index);
+        assert_eq!(cell.fg, rgb(if matched { ACCENT_PRIMARY } else { FG }));
+        assert_eq!(cell.modifier.contains(Modifier::BOLD), matched);
+    }
+    assert_eq!(buffer[(help_x, row)].fg, rgb(DIM));
+    assert_eq!(
+        buffer[(command_x, row)].bg,
+        rgb(super::super::super::SLASH_SEL)
+    );
+    assert_eq!(
+        buffer[(help_x, row)].bg,
+        rgb(super::super::super::SLASH_SEL)
+    );
+}
+
+#[test]
+fn slash_card_includes_skill_rows_after_builtins() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_skill_slash_entries(&[SkillSlashEntry {
+        command: "/review".into(),
+        help: "Review the diff.".into(),
+        tab: "/review ".into(),
+    }]);
+    for c in "/re".chars() {
+        assert!(v.handle_crossterm(key(c)).is_none());
+    }
+    assert!(v.input.overlay_open());
+    let _ = v.draw();
+    assert!(buffer_has(&v, "/resume"), "{}", buffer_text(&v));
+    assert!(buffer_has(&v, "/rewind"), "{}", buffer_text(&v));
+    assert!(buffer_has(&v, "/rename"), "{}", buffer_text(&v));
+    assert!(buffer_has(&v, "/review"), "{}", buffer_text(&v));
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert_eq!(
+        v.input.selected_slash().as_ref().map(|e| e.command()),
+        Some("/review")
+    );
+    assert!(v.handle_crossterm(key_code(KeyCode::Tab)).is_none());
+    assert_eq!(v.input.buffer(), "/review ");
+}
+
+#[test]
+fn wide_layout_leaves_gutter_and_rounded_input() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_header(Some("tandrio-mvp"), Path::new("/tmp"));
+    v.set_branch_segment(Some(BranchSegment {
+        name: "tandrio-mvp".into(),
+        glyphs: String::new(),
+    }));
+    v.echo_user("hello-gutter");
+    let _ = v.draw();
+
+    assert_eq!(v.geometry.input_area.x, 2);
+    assert_eq!(v.geometry.input_area.width, 76);
+    assert_eq!(v.geometry.transcript_area.x, 2);
+    assert_eq!(cell_symbol(&v, 0, 0), " ");
+    assert_eq!(cell_symbol(&v, 1, 0), " ");
+    assert!(!buffer_row(&v, header_y(&v)).contains("tandrio-mvp"));
+    assert!(buffer_row(&v, status_footer_row(&v)).contains("⎇ tandrio-mvp"));
+
+    let user_y = find_row(&v, "hello-gutter").expect("user row");
+    assert_eq!(cell_symbol(&v, 0, user_y), " ");
+    assert_eq!(cell_symbol(&v, 1, user_y), " ");
+    assert_eq!(cell_symbol(&v, 2, user_y), "›");
+    assert_eq!(cell_symbol(&v, 4, user_y), "h");
+
+    let input = v.geometry.input_area;
+    assert_eq!(cell_symbol(&v, 0, input.y), " ");
+    assert_eq!(cell_symbol(&v, 1, input.y), " ");
+    assert_eq!(cell_symbol(&v, input.x, input.y), "╭");
+    assert_eq!(cell_symbol(&v, input.right() - 1, input.y), "╮");
+    assert_eq!(cell_symbol(&v, input.x, input.bottom() - 1), "╰");
+    assert_eq!(cell_symbol(&v, input.right() - 1, input.bottom() - 1), "╯");
+}
+
+#[test]
+fn input_focus_hides_message_box() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("hello-gutter");
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    let user = entry_id_of(&v, |e| matches!(e, TranscriptEntry::User { .. }));
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.focus, Focus::Input);
+    assert_eq!(v.selection, Some(InteractionTarget::Member(user)));
+    v.draw().expect("input focus");
+    let user_y = find_row(&v, "hello-gutter").expect("user");
+    let right = box_right_x(&v);
+    assert_eq!(cell_symbol(&v, 0, user_y), " ");
+    assert_eq!(cell_symbol(&v, right, user_y), " ");
+    assert_eq!(cell_symbol(&v, 2, user_y), "›");
+}
+
+#[test]
+fn tab_keeps_last_assistant_visible_when_cue_appears() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    for i in 0..20 {
+        v.echo_user(&format!("pad-user-{i}"));
+    }
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "unique-bottom-assistant".into(),
+    });
+    v.draw().expect("layout");
+    let asst = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Assistant { .. }));
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().expect("draw");
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
+    let y = find_row(&v, "unique-bottom-assistant")
+        .expect("Tab must keep the last assistant in view after the cue appears");
+    let ch = cell_symbol(&v, 0, y);
+    assert!(
+        ch == "│" || ch == "╭" || ch == "╰",
+        "last assistant must be boxed, got {ch:?}\n{}",
+        v.test_backend()
+    );
+    assert!(
+        !buffer_has(&v, JUMP_TO_BOTTOM_CUE),
+        "Tab onto the last visible block must not offer jump to bottom\n{}",
+        v.test_backend()
+    );
+    assert_no_dashed_box(&v);
+}
+
+#[test]
+fn narrow_layout_uses_one_column_gutter_and_rounded_input() {
+    let mut v = TuiView::headless_for_test(20, 6);
+    v.echo_user("hello-gutter");
+    let _ = v.draw();
+    assert_eq!(v.geometry.input_area.x, 1);
+    assert_eq!(v.geometry.input_area.width, 18);
+    assert_eq!(cell_symbol(&v, 0, 0), " ");
+    assert_eq!(
+        cell_symbol(&v, v.geometry.input_area.x, v.geometry.input_area.y),
+        "╭"
+    );
+}
+
+#[test]
+fn input_home_end_do_not_scroll_transcript() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    let _ = v.draw();
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    let scroll = v.scroll;
+    v.handle_crossterm(Event::Paste("hello".into()));
+    v.handle_crossterm(key_code(KeyCode::Home));
+    assert_eq!(v.input.cursor(), 0);
+    assert_eq!(v.scroll, scroll);
+    assert!(!v.follow);
+    v.handle_crossterm(key_code(KeyCode::End));
+    assert_eq!(v.input.cursor(), 5);
+    assert_eq!(v.scroll, scroll);
+    assert_eq!(v.focus, Focus::Input);
+}
+
+#[test]
+fn tab_into_already_selected_last_item_leaves_follow() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    fill_users(&mut v, 40);
+    finish_view_tool(&mut v, "t1", "bash", "last-cmd");
+    let _ = v.draw();
+    assert!(v.follow);
+    let last = InteractionTarget::Member(
+        *v.transcript
+            .interactive_ids()
+            .last()
+            .expect("last interactive"),
+    );
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(v.selection, Some(last));
+    v.handle_crossterm(key_code(KeyCode::End));
+    assert!(v.follow, "End must restore follow");
+    assert_eq!(v.selection, Some(last));
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.focus, Focus::Input);
+    assert!(v.follow, "Tab into the input box must keep follow");
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(v.selection, Some(last));
+    assert!(
+        !v.follow,
+        "Tab into the already-selected last item must leave follow"
+    );
+
+    let scroll_before = v.scroll;
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "streamed-output\n".repeat(40),
+    });
+    let _ = v.draw();
+    assert!(
+        !v.follow,
+        "streaming must not resume follow after same-target Tab"
+    );
+    assert_eq!(
+        v.scroll, scroll_before,
+        "streaming must not yank the viewport back to the bottom"
+    );
+    assert!(
+        buffer_has(&v, "last-cmd"),
+        "selected title must remain visible after streaming\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn enter_scrollback_after_echo_user_uses_follow_viewport() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "top".into(),
+        name: "bash".into(),
+        summary: "top".into(),
+        display: None,
+    });
+    fill_users(&mut v, 40);
+    v.apply_event(&SessionEvent::ReasoningDelta {
+        text: "bottom thought".into(),
+    });
+    let _ = v.draw();
+    let top_tool = tool_id(&v, "top");
+    let bottom_thought = thought_id(&v);
+
+    v.handle_crossterm(key_code(KeyCode::PageUp));
+    assert!(!v.follow);
+    let stale = v.scroll;
+    let page = v.page.max(1) as usize;
+    let stale_ids = v.scrollback.interactive_in_view(stale, page);
+    assert!(
+        !stale_ids.contains(&InteractionTarget::Member(bottom_thought)),
+        "page-up viewport must not include the bottom thought"
+    );
+
+    v.echo_user("next prompt");
+    assert!(v.follow);
+    assert_eq!(v.scroll, stale, "echo_user must leave scroll unsynced");
+    let next_prompt = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::User { text, .. } if text == "next prompt"),
+    );
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(
+        v.selection,
+        Some(InteractionTarget::Member(next_prompt)),
+        "follow viewport should select the bottom user, not the stale window"
+    );
+    assert_ne!(v.selection, Some(InteractionTarget::Member(top_tool)));
+    assert_ne!(v.selection, Some(InteractionTarget::Member(bottom_thought)));
+}
+
+#[test]
+fn tab_from_scrollback_returns_input_preserving_draft() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(Event::Paste("hello".into()));
+    v.handle_crossterm(key_code(KeyCode::Left));
+    let cursor = v.input.cursor();
+    v.enter_scrollback();
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+
+    assert_eq!(v.focus, Focus::Input);
+    assert_eq!(v.input.buffer(), "hello");
+    assert_eq!(v.input.cursor(), cursor);
+}
+
+#[test]
+fn clicking_input_box_restores_input_focus() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(Event::Paste("draft".into()));
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.focus, Focus::Scrollback);
+    v.draw().expect("scrollback draw");
+
+    let input = v.geometry.input_area;
+    assert!(input.height >= 2, "input box missing\n{}", v.test_backend());
+    assert!(v
+        .handle_crossterm(mouse_down(input.x.saturating_add(1), input.y))
+        .is_none());
+
+    assert_eq!(v.focus, Focus::Input);
+}
+
+#[test]
+fn scrollback_focus_dims_input_and_shows_key_hints() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.draw().expect("initial draw");
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    v.draw().expect("scrollback draw");
+
+    let input = v.geometry.input_area;
+    assert_eq!(
+        v.test_backend().buffer()[(input.x, input.y)].fg,
+        Color::Rgb(BORDER.0, BORDER.1, BORDER.2)
+    );
+    assert!(!buffer_has(&v, "↑/↓ select"));
+    assert!(!buffer_has(&v, "← collapse"));
+    assert!(!buffer_has(&v, "→ expand"));
+    assert!(buffer_has(&v, "Tab to input"));
+    assert!(
+        !buffer_has(&v, "Tab/Esc input"),
+        "Esc no longer returns to input from scrollback when a conversation exists"
+    );
+    assert!(
+        !buffer_has(&v, "Esc input"),
+        "footer must not advertise Esc as returning to input"
+    );
+}
+
+#[test]
+fn paste_from_scrollback_returns_to_input_and_submits_text() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.enter_scrollback();
+
+    v.handle_crossterm(Event::Paste("pasted text".into()));
+
+    assert_eq!(v.focus, Focus::Input);
+    assert_eq!(v.input.buffer(), "pasted text");
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::Line(text)) if text == "pasted text"
+    ));
+}
+
+#[test]
+fn scrollback_text_keys_return_to_input_and_preserve_keypress() {
+    for character in ['j', 'k', 'g', 'G', 'y', 'a', 'Z', '/'] {
+        let mut v = TuiView::headless_for_test(80, 24);
+        v.enter_scrollback();
+
+        v.handle_crossterm(key(character));
+
+        assert_eq!(v.focus, Focus::Input, "character {character:?}");
+        assert_eq!(
+            v.input.buffer(),
+            character.to_string(),
+            "character {character:?}"
+        );
+        if character == '/' {
+            assert!(v.input.overlay_open());
+        }
+    }
+
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.enter_scrollback();
+    v.handle_crossterm(key_mod(KeyCode::Char('G'), KeyModifiers::SHIFT));
+    assert_eq!(v.focus, Focus::Input);
+    assert_eq!(v.input.buffer(), "G");
+}
+
+#[test]
+fn tab_enters_scrollback_and_esc_restores_input() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(key('/'));
+    assert!(v.input.overlay_open());
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    assert!(!v.input.overlay_open());
+    assert_eq!(v.focus, Focus::Input);
+    v.clear_input();
+
+    v.apply_event(&SessionEvent::ReasoningDelta {
+        text: "think".into(),
+    });
+    v.apply_event(&SessionEvent::ToolStarted {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        summary: "ls".into(),
+        display: None,
+    });
+    let _ = v.draw();
+    let ids = v.transcript.interactive_ids();
+    assert_eq!(ids.len(), 2);
+    v.handle_crossterm(Event::Paste("hello".into()));
+    v.handle_crossterm(key_code(KeyCode::Left));
+    let cursor = v.input.cursor();
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(
+        v.selection,
+        Some(InteractionTarget::Member(ids[1])),
+        "lowest interactive in viewport"
+    );
+    assert_eq!(v.input.buffer(), "hello");
+    assert_eq!(v.input.cursor(), cursor);
+
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    assert_eq!(v.focus, Focus::Input);
+    assert_eq!(v.input.buffer(), "hello");
+    assert_eq!(v.input.cursor(), cursor);
+}
+
+#[test]
+fn tab_into_scrollback_selects_bottom_assistant() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("prompt-one");
+    finish_view_tool(&mut v, "c1", "bash", "mid-cmd");
+    v.apply_event(&SessionEvent::TextDelta {
+        text: "unique-assistant-reply".into(),
+    });
+    let _ = v.draw();
+    let asst = entry_id_of(&v, |e| matches!(e, TranscriptEntry::Assistant { .. }));
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert_eq!(v.selection, Some(InteractionTarget::Member(asst)));
+}
+
+#[test]
+fn enter_toggles_skill_user_not_plain_user() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("plain-user");
+    v.echo_skill_user("p1", "demo-skill", "unique-skill-prompt");
+    let _ = v.draw();
+    let plain = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::User { text, .. } if text == "plain-user"),
+    );
+    let skill_user = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::User { text, .. } if text == "unique-skill-prompt"),
+    );
+    let skill = entry_id_of(
+        &v,
+        |e| matches!(e, TranscriptEntry::Tool { name, .. } if name == "load_skill"),
+    );
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(skill)));
+    assert!(matches!(
+        v.transcript.entry(skill),
+        Some(TranscriptEntry::Tool {
+            collapsed: true,
+            ..
+        })
+    ));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    assert!(matches!(
+        v.transcript.entry(skill),
+        Some(TranscriptEntry::Tool {
+            collapsed: false,
+            ..
+        })
+    ));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(skill_user)));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    assert!(matches!(
+        v.transcript.entry(skill_user),
+        Some(TranscriptEntry::User { .. })
+    ));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.selection, Some(InteractionTarget::Member(plain)));
+    v.handle_crossterm(key_code(KeyCode::Enter));
+    assert!(matches!(
+        v.transcript.entry(plain),
+        Some(TranscriptEntry::User { .. })
+    ));
+}
+
+#[test]
+fn esc_esc_clears_draft_after_hint() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(key('h'));
+    v.handle_crossterm(key('i'));
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert_eq!(v.input.buffer(), "hi");
+    let _ = v.draw();
+    assert!(buffer_has(&v, "press again to clear"));
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(v.input_is_empty());
+    assert!(v.pending_esc.is_none());
+}
+
+#[test]
+fn ctrl_c_cancels_clear_arm_so_next_esc_rearms() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(key('h'));
+    v.handle_crossterm(key('i'));
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(matches!(
+        v.pending_esc.as_ref().map(|pending| pending.arm),
+        Some(EscArm::Clear)
+    ));
+    assert!(matches!(
+        v.handle_crossterm(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(InputEvent::CtrlC { .. })
+    ));
+    assert!(v.pending_esc.is_none());
+    assert_eq!(v.input.buffer(), "hi");
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert_eq!(v.input.buffer(), "hi");
+    assert!(matches!(
+        v.pending_esc.as_ref().map(|pending| pending.arm),
+        Some(EscArm::Clear)
+    ));
+}
+
+#[test]
+fn scrollback_esc_with_draft_returns_to_input() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.echo_user("hello");
+    let _ = v.draw();
+    v.handle_crossterm(key('x'));
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert_eq!(v.focus, Focus::Scrollback);
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    assert_eq!(v.focus, Focus::Input);
+    assert_eq!(v.input.buffer(), "x");
+    assert!(v.pending_esc.is_none());
+}
+
+#[test]
+fn ctrl_z_restores_draft_cleared_by_esc_esc() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.handle_crossterm(key('h'));
+    v.handle_crossterm(key('i'));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    v.handle_crossterm(key_code(KeyCode::Esc));
+    assert!(v.input_is_empty());
+    v.handle_crossterm(key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(v.input.buffer(), "hi");
+}
+
+#[test]
+fn search_focus_owns_letters_and_enter_only_selects_results() {
+    for kind in 0..3 {
+        let mut v = TuiView::headless_for_test(100, 40);
+        match kind {
+            0 => {
+                v.overlay(OverlayCommand::Open(OverlayOpen::Help {
+                    session_id: "audit".into(),
+                }));
+            }
+            1 => {
+                v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+                    items: vec![overlay_item(
+                        overlay_skill(true, true),
+                        SkillModalGroup::Project,
+                    )],
+                }));
+            }
+            _ => {
+                v.overlay(OverlayCommand::Open(OverlayOpen::Mcps { servers: vec![] }));
+            }
+        }
+        v.draw().unwrap();
+        v.handle_crossterm(key_code(KeyCode::Up));
+        if !v.overlays.modal_list.search_active {
+            v.handle_crossterm(key('/'));
+        }
+        for ch in "hljr ".chars() {
+            v.handle_crossterm(key(ch));
+        }
+        assert_eq!(v.overlays.modal_list.query, "hljr ");
+        assert!(v.overlays.modal_list.collapsed.is_empty());
+        assert!(v.handle_crossterm(key_enter()).is_none());
+        assert!(!v.overlays.modal_list.search_active);
+    }
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Resume {
+        entries: (resume_entries()).to_vec(),
+    }));
+    v.handle_crossterm(key('/'));
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert!(v.overlays.resume.is_some());
+    assert!(!v.overlays.modal_list.search_active);
+    assert!(matches!(
+        v.handle_crossterm(key_enter()),
+        Some(InputEvent::ResumeSession(_))
+    ));
+    v.overlay(OverlayCommand::Open(OverlayOpen::Skills {
+        items: vec![overlay_item(
+            overlay_skill(true, true),
+            SkillModalGroup::Project,
+        )],
+    }));
+    v.handle_crossterm(key('/'));
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert!(v.overlays.skills.is_some());
+    assert!(!v.overlays.modal_list.search_active);
+    assert!(v.handle_crossterm(key_enter()).is_none());
+    assert!(v.overlays.skills.is_some());
+}
+
+#[test]
+fn wrapped_input_arrows_move_cursor_before_history() {
+    let mut v = TuiView::headless_for_test(40, 24);
+    v.set_input("old prompt");
+    v.handle_crossterm(key_enter());
+    let draft = "中文 👩‍💻 text ".repeat(10);
+    v.set_input(&draft);
+    v.draw().unwrap();
+    let end = v.input.cursor();
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.input.buffer(), draft);
+    assert!(v.input.cursor() < end);
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_eq!(v.input.cursor(), end);
+    v.handle_crossterm(key_code(KeyCode::Home));
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.input.buffer(), "old prompt");
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_eq!(v.input.buffer(), draft);
+}
+
+#[test]
+fn wrapped_input_down_from_last_row_loads_next_history() {
+    let mut v = TuiView::headless_for_test(40, 24);
+    let wrapped = "中文 👩‍💻 text ".repeat(10);
+    v.set_input(&wrapped);
+    v.handle_crossterm(key_enter());
+    v.set_input("live draft");
+    v.draw().unwrap();
+    v.handle_crossterm(key_code(KeyCode::Up));
+    assert_eq!(v.input.buffer(), wrapped);
+    v.handle_crossterm(key_code(KeyCode::Down));
+    assert_eq!(
+        v.input.buffer(),
+        "live draft",
+        "Down on the last visual row must leave the buffer for newer history\n{}",
+        v.test_backend()
+    );
+}
+
+#[test]
+fn emoji_cursor_and_wrap_share_grapheme_widths() {
+    for value in ["👩‍💻", "e\u{301}", "🇨🇳", "👍🏽", "中👩‍💻文"] {
+        let layout = layout_input(value, value.len(), 40, 6, "", &[], None, &[]);
+        assert_eq!(
+            layout.cursor_col as usize,
+            layout.lines[0].width(),
+            "{value}"
+        );
+        let mut input = InputBox::default();
+        input.set_text(value);
+        input.move_left();
+        assert!(value
+            .grapheme_indices(true)
+            .any(|(i, _)| i == input.cursor()));
+        input.move_right();
+        assert_eq!(input.cursor(), value.len());
+    }
+    let value = "👩‍💻👩‍💻";
+    let layout = layout_input(value, value.len(), 6, 6, "", &[], None, &[]);
+    assert_eq!(layout.lines.len(), 2, "full row reserves next-row caret");
+    assert_eq!(layout.cursor_col, 2);
+    assert_eq!(layout.cursor_row, 1);
+}
+
+#[test]
+fn streaming_cursor_pulse_peaks_at_half_period() {
+    let trough = (
+        blend_channel(BACKGROUND.0, RUNNING.0, 15, 100),
+        blend_channel(BACKGROUND.1, RUNNING.1, 15, 100),
+        blend_channel(BACKGROUND.2, RUNNING.2, 15, 100),
+    );
+    assert_eq!(cursor_pulse_bg(ThemePreference::Oscura, 0), rgb(trough));
+    let peak = (
+        blend_channel(BACKGROUND.0, RUNNING.0, 55, 100),
+        blend_channel(BACKGROUND.1, RUNNING.1, 55, 100),
+        blend_channel(BACKGROUND.2, RUNNING.2, 55, 100),
+    );
+    let at_eight = cursor_pulse_bg(ThemePreference::Oscura, 8);
+    let dist_peak = {
+        let Color::Rgb(r, g, b) = at_eight else {
+            panic!("{at_eight:?}")
+        };
+        (r as i32 - peak.0 as i32).abs()
+            + (g as i32 - peak.1 as i32).abs()
+            + (b as i32 - peak.2 as i32).abs()
+    };
+    let dist_trough = {
+        let Color::Rgb(r, g, b) = at_eight else {
+            panic!("{at_eight:?}")
+        };
+        (r as i32 - trough.0 as i32).abs()
+            + (g as i32 - trough.1 as i32).abs()
+            + (b as i32 - trough.2 as i32).abs()
+    };
+    assert!(
+        dist_peak < dist_trough,
+        "tick 8 should sit near the peak: {at_eight:?}"
+    );
+}
+
+#[test]
+fn streaming_cursor_paints_while_responding() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::TextDelta { text: "Hi".into() });
+    v.draw().unwrap();
+    let (fg, bg) = cursor_cell_after(&v, "Hi");
+    assert_eq!(fg, rgb(FG));
+    assert_ne!(bg, Color::Reset);
+    assert_ne!(bg, rgb(BG_RESET.unwrap_or(BACKGROUND)));
+
+    v.apply_event(&SessionEvent::TurnEnded {
+        prompt_id: "1".into(),
+        outcome: shell::TurnOutcome::Completed {
+            final_text: "Hi".into(),
+        },
+    });
+    v.draw().unwrap();
+    let (fg, bg) = cursor_cell_after(&v, "Hi");
+    assert_eq!(fg, rgb(FG));
+    assert!(
+        bg == Color::Reset || bg == rgb(BG_RESET.unwrap_or(BACKGROUND)),
+        "caret bg must clear after TurnEnded: {bg:?}"
+    );
+}
+
+#[test]
+fn streaming_cursor_terminal_background_resets() {
+    assert_eq!(cursor_pulse_bg(ThemePreference::Terminal, 0), Color::Reset);
+    assert_eq!(cursor_pulse_bg(ThemePreference::Terminal, 8), Color::Reset);
+}
+
+#[test]
+fn terminal_dim_accent_blends_toward_black() {
+    let accent = ACCENT_SUCCESS;
+    let oscura = dim_accent(ThemePreference::Oscura, accent);
+    let terminal = dim_accent(ThemePreference::Terminal, accent);
+    let Color::Rgb(tr, tg, tb) = terminal else {
+        panic!("terminal dim accent must be rgb: {terminal:?}");
+    };
+    let Color::Rgb(or, og, ob) = oscura else {
+        panic!("oscura dim accent must be rgb: {oscura:?}");
+    };
+    assert!(tr <= or && tg <= og && tb <= ob);
+    assert_ne!(terminal, oscura);
+}
+
+#[test]
+fn shift_tab_does_not_cycle_while_slash_mention_or_help_owns_keys() {
+    let mut slash = TuiView::headless_for_test(80, 16);
+    slash.handle_crossterm(key('/'));
+    assert!(slash.slash_card_open());
+    assert!(
+        slash.handle_crossterm(key_code(KeyCode::BackTab)).is_none(),
+        "Shift+Tab must not cycle while the slash card is open"
+    );
+    assert_eq!(slash.input.buffer(), "/");
+
+    let mut mention = TuiView::headless_for_test(80, 16);
+    mention.handle_crossterm(key('@'));
+    assert!(mention.mention_card_open());
+    assert!(
+        mention
+            .handle_crossterm(key_mod(KeyCode::Tab, KeyModifiers::SHIFT))
+            .is_none(),
+        "Shift+Tab must not cycle while @ mentions are open"
+    );
+
+    let mut help = TuiView::headless_for_test(80, 16);
+    assert_eq!(
+        help.overlay(OverlayCommand::Open(OverlayOpen::Help {
+            session_id: "sess-1".into(),
+        })),
+        OverlayAck::Hosted
+    );
+    assert!(
+        help.handle_crossterm(key_code(KeyCode::BackTab)).is_none(),
+        "Shift+Tab must not cycle while Help is open"
+    );
+}
+#[test]
+fn todo_list_paints_above_the_composer_and_ignores_clicks() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items: vec![tools::TodoItem {
+            id: "a".into(),
+            content: "read registry".into(),
+            status: tools::TodoStatus::Pending,
+        }],
+        prompt_text: "- [pending] a: read registry\n".into(),
+        generation: 1,
+    });
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "read registry"));
+    let y = (0..v.height)
+        .find(|y| buffer_row(&v, *y).contains("read registry"))
+        .unwrap();
+    v.handle_crossterm(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 4,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(matches!(v.focus, Focus::Input));
+    assert!(v.selection.is_none());
+    assert!(v.text_selection.is_none());
+    v.replace_items(&[]);
+    assert_eq!(v.todos.len(), 1);
+    v.clear_todos();
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "read registry"));
+}
+
+#[test]
+fn todo_list_ctrl_t_hides_and_shows_the_card() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_input("draft");
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items: (0..7)
+            .map(|idx| tools::TodoItem {
+                id: idx.to_string(),
+                content: format!("task {idx}"),
+                status: tools::TodoStatus::Pending,
+            })
+            .collect(),
+        prompt_text: String::new(),
+        generation: 1,
+    });
+    v.draw().unwrap();
+    let area = v.geometry.todo_list_area;
+    let y = find_row_in(&v, area, "task 0").unwrap();
+    v.handle_crossterm(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: area.x + 2,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "task 5"));
+    let scrolled = v.todo_scroll;
+    assert!(scrolled > 0);
+
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL))
+        .is_none());
+    assert_eq!(v.input.buffer(), "draft");
+    assert!(matches!(v.focus, Focus::Input));
+    v.draw().unwrap();
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    assert_eq!(v.todos.len(), 7);
+    assert!(v.todo_hidden);
+    assert_eq!(v.todo_scroll, scrolled);
+    assert!(buffer_has(&v, "0/7 done"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "task 0"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "task 5"), "{}", v.test_backend());
+    let summary_area = v.geometry.todo_list_area;
+    let summary_y = find_row_in(&v, summary_area, "0/7 done").unwrap();
+    v.handle_crossterm(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: summary_area.x + 2,
+        row: summary_y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert_eq!(v.todo_scroll, scrolled);
+    assert!(v.follow, "wheel on the summary must not scroll the list");
+    v.handle_crossterm(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: summary_area.x + 2,
+        row: summary_y,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(matches!(v.focus, Focus::Input));
+    assert!(v.selection.is_none());
+    assert!(v.text_selection.is_none());
+
+    v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "task 5"));
+    assert!(!buffer_has(&v, "task 0"));
+    assert!(!v.todo_hidden);
+    assert_eq!(v.todo_scroll, scrolled);
+    assert_eq!(v.input.buffer(), "draft");
+
+    v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items: vec![tools::TodoItem {
+            id: "later".into(),
+            content: "arrived hidden".into(),
+            status: tools::TodoStatus::Pending,
+        }],
+        prompt_text: String::new(),
+        generation: 2,
+    });
+    v.draw().unwrap();
+    assert!(v.todo_hidden);
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    assert!(buffer_has(&v, "0/1 done"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "0/7 done"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "arrived hidden"), "{}", v.test_backend());
+
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items: vec![
+            tools::TodoItem {
+                id: "p".into(),
+                content: "still waiting".into(),
+                status: tools::TodoStatus::Pending,
+            },
+            tools::TodoItem {
+                id: "n".into(),
+                content: "ship".into(),
+                status: tools::TodoStatus::InProgress,
+            },
+            tools::TodoItem {
+                id: "c".into(),
+                content: "already shipped".into(),
+                status: tools::TodoStatus::Completed,
+            },
+        ],
+        prompt_text: String::new(),
+        generation: 3,
+    });
+    v.draw().unwrap();
+    assert!(v.todo_hidden);
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    assert!(buffer_has(&v, "1/3 done"), "{}", v.test_backend());
+    assert!(buffer_has(&v, "▶ ship"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "still waiting"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "already shipped"), "{}", v.test_backend());
+
+    v.clear_todos();
+    v.apply_event(&SessionEvent::TodosUpdated {
+        items: vec![tools::TodoItem {
+            id: "fresh".into(),
+            content: "after clear".into(),
+            status: tools::TodoStatus::Pending,
+        }],
+        prompt_text: String::new(),
+        generation: 1,
+    });
+    v.draw().unwrap();
+    assert!(v.todo_hidden);
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+    assert!(buffer_has(&v, "0/1 done"), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "after clear"), "{}", v.test_backend());
+
+    v.handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "after clear"));
+
+    v.handle_crossterm(key_code(KeyCode::Tab));
+    assert!(matches!(v.focus, Focus::Scrollback));
+    assert!(v
+        .handle_crossterm(key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL))
+        .is_none());
+    assert!(matches!(v.focus, Focus::Scrollback));
+    assert_eq!(v.input.buffer(), "draft");
+    v.draw().unwrap();
+    assert!(!buffer_has(&v, "after clear"));
+    assert!(buffer_has(&v, "0/1 done"), "{}", v.test_backend());
+    assert_eq!(v.geometry.todo_list_area.height, 1);
+
+    let help = crate::tui::slash::help_overlay_rows("s");
+    let ctrl_t = help
+        .iter()
+        .find(|row| row.label == "Ctrl+T")
+        .expect("Ctrl+T help row");
+    assert_eq!(ctrl_t.detail, "collapse or expand the todo list");
+}
+
+#[tokio::test]
+async fn ctrl_v_inserts_clipboard_image_chip() {
+    let (mut v, _dir) = view_with_image_store().await;
+    let clipboard = FakeImageClipboard::png(tiny_png());
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    v.input.insert('/');
+    assert!(v.input.overlay_open());
+
+    assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+    tick_until_paste_settled(&mut v).await;
+
+    assert_eq!(v.input.buffer(), "/[Image #1]");
+    assert_eq!(v.input.image_spans().len(), 1);
+    assert!(!v.input.overlay_open());
+    assert!(v.toast.is_none());
+    match &v.input.image_spans()[0].image {
+        protocol::ImageRef::Path { path } => {
+            let stored = std::fs::read(path).expect("stored clipboard image");
+            assert!(stored.starts_with(&[0x89, b'P', b'N', b'G']));
+        }
+        protocol::ImageRef::Url { url } => panic!("clipboard chip must be a path, got {url}"),
+    }
+}
+
+#[tokio::test]
+async fn ctrl_v_no_image_keeps_text_and_toasts() {
+    let (mut v, _dir) = view_with_image_store().await;
+    v.set_input("stay");
+    v.set_clipboard(FakeImageClipboard::none());
+    assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+    tick_until_paste_settled(&mut v).await;
+
+    assert_eq!(v.input.buffer(), "stay");
+    assert!(v.input.image_spans().is_empty());
+    assert!(
+        buffer_has(&v, "clipboard has no image"),
+        "missing toast\n{}",
+        v.test_backend()
+    );
+}
+
+#[tokio::test]
+async fn stale_generation_discards_clipboard_paste() {
+    let (mut v, _dir) = view_with_image_store().await;
+    let clipboard = GatedImageClipboard::png(tiny_png());
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+    wait_until_clipboard_started(&clipboard).await;
+    v.set_input("next target");
+    clipboard.release();
+    tick_until_paste_settled(&mut v).await;
+    assert_eq!(v.input.buffer(), "next target");
+    assert!(v.input.image_spans().is_empty());
+    assert!(v.toast.is_none());
+
+    let clipboard = GatedImageClipboard::png(tiny_png());
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    v.set_input("session target");
+    assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+    wait_until_clipboard_started(&clipboard).await;
+    let store = v.image_store.clone();
+    v.install_session_image_store("other-session", store);
+    clipboard.release();
+    tick_until_paste_settled(&mut v).await;
+    assert_eq!(v.input.buffer(), "session target");
+    assert!(v.input.image_spans().is_empty());
+    assert!(v.toast.is_none());
+}
+
+#[tokio::test]
+async fn ctrl_enter_continuation_discards_late_clipboard_paste() {
+    use crate::ui::SessionView;
+
+    let (mut v, _dir) = view_with_image_store().await;
+    let clipboard = GatedImageClipboard::png(tiny_png());
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+    wait_until_clipboard_started(&clipboard).await;
+    for ch in "note\\".chars() {
+        v.handle_crossterm(key(ch));
+    }
+    assert!(matches!(
+        v.handle_crossterm(key_mod(KeyCode::Enter, KeyModifiers::CONTROL)),
+        Some(InputEvent::SteerSubmit)
+    ));
+    assert!(v.take_input_submission().is_none());
+    clipboard.release();
+    tick_until_paste_settled(&mut v).await;
+    assert_eq!(v.input.buffer(), "");
+    assert!(
+        v.input.image_spans().is_empty(),
+        "a paste started before Ctrl+Enter must not land in the continuation draft"
+    );
+    assert!(v.toast.is_none());
+    match v.handle_crossterm(key_enter()) {
+        Some(InputEvent::Line(text)) => {
+            assert!(text.contains("note"), "{text}");
+            assert!(!text.contains("[Image #"), "{text}");
+        }
+        other => panic!("parked continuation should submit on plain Enter: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn replaced_composer_discards_inflight_clipboard_paste() {
+    let (mut v, _dir) = view_with_image_store().await;
+    v.input.insert_str("draft");
+    let clipboard = GatedImageClipboard::png(tiny_png());
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+    wait_until_clipboard_started(&clipboard).await;
+    assert!(v
+        .handle_crossterm(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE
+        )))
+        .is_some());
+    clipboard.release();
+    tick_until_paste_settled(&mut v).await;
+    assert_eq!(v.input.buffer(), "");
+    assert!(v.input.image_spans().is_empty());
+    assert!(v.toast.is_none());
+
+    v.input.remember("older".into());
+    let clipboard = GatedImageClipboard::png(tiny_png());
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+    wait_until_clipboard_started(&clipboard).await;
+    assert!(v
+        .handle_crossterm(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)))
+        .is_none());
+    clipboard.release();
+    tick_until_paste_settled(&mut v).await;
+    assert_eq!(v.input.buffer(), "older");
+    assert!(v.input.image_spans().is_empty());
+    assert!(v.toast.is_none());
+}
+
+#[tokio::test]
+async fn clipboard_read_timeout_does_not_store() {
+    let (mut v, dir) = view_with_image_store().await;
+    let clipboard = GatedImageClipboard::png(tiny_png());
+    v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
+    struct ReleaseGate<'a>(&'a GatedImageClipboard);
+    impl Drop for ReleaseGate<'_> {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let _guard = ReleaseGate(clipboard.as_ref());
+
+    assert!(v.handle_crossterm(ctrl_v_key()).is_none());
+    tick_until_paste_settled(&mut v).await;
+
+    assert!(v.input.image_spans().is_empty());
+    assert!(
+        buffer_has(&v, "clipboard timeout"),
+        "timed-out read must toast\n{}",
+        v.test_backend()
+    );
+    assert!(
+        image_dir_entries(dir.path()).is_empty(),
+        "timeout must not store"
+    );
+    clipboard.release();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    v.tick(Instant::now());
+    assert!(v.input.image_spans().is_empty());
+    assert!(
+        image_dir_entries(dir.path()).is_empty(),
+        "a late read must not store after timeout"
+    );
+}

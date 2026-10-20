@@ -6,7 +6,7 @@
 
 **Architecture:** 只改 TUI 绘制。`tool_label("bash")` 返回 `Run`；bash 标题不再拼状态后缀；`HeaderPresentation.status_diamond` 让 bash 的 `ToolIndicator` 按 `ToolStatus` 上色并在运行中走现有蓝色波纹；`apply_tool_frame` 给 `│` 固定 `DIM`。不改 transcript、工具执行或 session 协议。
 
-**Tech Stack:** Rust、ratatui / crossterm、`nanobuild` library crate（`src/lib.rs`）单元测试；不新增依赖。
+**Tech Stack:** Rust、ratatui / crossterm、`tandrio` library crate（`src/lib.rs`）单元测试；不新增依赖。
 
 **Spec:** [2026-09-10-tui-run-status-diamond-design.md](../specs/2026-09-10-tui-run-status-diamond-design.md)。执行前完整阅读。
 
@@ -21,24 +21,24 @@
 - 运行动画用现有 `running_wave_color`，不是终端闪烁，也不是品红。
 - 不改 `TranscriptEntry`、工具协议、输出预算、默认开合。
 - 下列路径均相对仓库根目录。每任务提交前确认暂存 diff 只含该任务；不要 `git add .`。
-- TUI 测试在 **library**（`src/lib.rs` 的 `mod tui`），命令一律 `cargo test -p nanobuild --lib -- <filter>`。不要用 `--bin nanobuild`：那个 target 是 0 条测试，过滤会空过并显示通过。
+- TUI 测试在 **library**（`src/lib.rs` 的 `mod tui`），命令一律 `cargo test -p tandrio --lib -- <filter>`。不要用 `--bin tandrio`：那个 target 是 0 条测试，过滤会空过并显示通过。
 
 ## 文件分工
 
 | 文件 | 责任 |
 | --- | --- |
-| `crates/nanobuild/src/tui/render.rs` | `tool_label`、bash 标题后缀、`HeaderPresentation.status_diamond`、组/成员 header 标注 |
-| `crates/nanobuild/src/tui/app.rs` | `compose_header_style`、`paint_entry_line` 波纹、`apply_tool_frame`、headless 颜色/文案测试 |
-| `crates/nanobuild/src/tui/scrollback.rs` | 复制文本断言（`Bash` → `Run`） |
-| `crates/nanobuild/src/tui/theme.rs` | 沿用 `OK` / `RUNNING` / `FAILED` / `DIM`，不改 token |
+| `crates/tandrio/src/tui/render.rs` | `tool_label`、bash 标题后缀、`HeaderPresentation.status_diamond`、组/成员 header 标注 |
+| `crates/tandrio/src/tui/app.rs` | `compose_header_style`、`paint_entry_line` 波纹、`apply_tool_frame`、headless 颜色/文案测试 |
+| `crates/tandrio/src/tui/scrollback.rs` | 复制文本断言（`Bash` → `Run`） |
+| `crates/tandrio/src/tui/theme.rs` | 沿用 `OK` / `RUNNING` / `FAILED` / `DIM`，不改 token |
 
 任务顺序：1 → 2 → 3 → 4。不要并行改同一个 `app.rs` / `render.rs`。
 
 ## Task 1：展示动词 `Bash` → `Run`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/render.rs`（`tool_label`）
-- Modify/Test: `crates/nanobuild/src/tui/render.rs`、`crates/nanobuild/src/tui/app.rs`、`crates/nanobuild/src/tui/scrollback.rs` 中所有**展示文案** `"Bash"` 断言
+- Modify: `crates/tandrio/src/tui/render.rs`（`tool_label`）
+- Modify/Test: `crates/tandrio/src/tui/render.rs`、`crates/tandrio/src/tui/app.rs`、`crates/tandrio/src/tui/scrollback.rs` 中所有**展示文案** `"Bash"` 断言
 
 **Interfaces:**
 - Consumes: 现有 `pub(crate) fn tool_label(name: &str) -> &str`
@@ -48,7 +48,7 @@
 
 - [ ] **Step 1: 写失败测试**
 
-在 `crates/nanobuild/src/tui/render.rs` 底部 `#[cfg(test)] mod tests`（约 2177 行，已有 `use super::*;`）加入：
+在 `crates/tandrio/src/tui/render.rs` 底部 `#[cfg(test)] mod tests`（约 2177 行，已有 `use super::*;`）加入：
 
 ```rust
 #[test]
@@ -62,14 +62,14 @@ fn tool_label_bash_is_run() {
 - [ ] **Step 2: 运行确认失败**
 
 ```bash
-cargo test -p nanobuild --lib -- tool_label_bash_is_run --nocapture
+cargo test -p tandrio --lib -- tool_label_bash_is_run --nocapture
 ```
 
 Expected: FAIL，实际值 `"Bash"`，期望 `"Run"`。
 
 - [ ] **Step 3: 改 `tool_label`**
 
-`crates/nanobuild/src/tui/render.rs`：
+`crates/tandrio/src/tui/render.rs`：
 
 ```rust
 pub(crate) fn tool_label(name: &str) -> &str {
@@ -91,7 +91,7 @@ pub(crate) fn tool_label(name: &str) -> &str {
 
 只改用户可见字符串，不要改工具名 `"bash"`、事件 `name: "bash"`、权限规则。当前至少这些点：
 
-`crates/nanobuild/src/tui/render.rs`
+`crates/tandrio/src/tui/render.rs`
 
 - `cancelled_bash_without_description_collapse_hides_script`：`contains("Bash")` → `contains("Run")`，`contains("failed")` 先保留
 - `long_command_output_keeps_head_and_tail_with_hidden_line_count`：`contains("Bash")` → `contains("Run")`，`ends_with(" running")` 先保留
@@ -99,7 +99,7 @@ pub(crate) fn tool_label(name: &str) -> &str {
 - `expanded_bash_with_only_exit_zero_has_no_output_body`：`contains("Bash")` → `contains("Run")`
 - `expanded_bash_keeps_nonzero_exit_line`：`contains("Bash")` → `contains("Run")`，`ends_with(" failed")` 先保留
 
-`crates/nanobuild/src/tui/app.rs`
+`crates/tandrio/src/tui/app.rs`
 
 - `activity_unselected_tool_output_is_not_dimmed`：`find_row(..., "Bash")` 与 `fg_of_text(..., "Bash")` → `"Run"`
 - `successful_bash_dims_only_marker_and_omits_ok_suffix`：`"◆ Bash  cargo test"` → `"◆ Run  cargo test"`，`" Bash"` → `" Run"`（本任务仍断言菱形 `DIM`）
@@ -110,7 +110,7 @@ pub(crate) fn tool_label(name: &str) -> &str {
 - `permission_card_keeps_footer_while_body_scrolls`：`buffer_has(&v, "Bash")` → `"Run"`
 - 其它 `find_row(..., "Bash")` / `buffer_has(..., "Bash")`（约 8233、8360、8419、8843、9126、9999 行）：全部改 `"Run"`
 
-`crates/nanobuild/src/tui/scrollback.rs`
+`crates/tandrio/src/tui/scrollback.rs`
 
 - 标题复制 `Some("Bash")` → `Some("Run")`
 - `copied.contains("Bash")` → `copied.contains("Run")`
@@ -118,7 +118,7 @@ pub(crate) fn tool_label(name: &str) -> &str {
 跑一次全量搜索，确认测试里不再有展示用 `"Bash"`：
 
 ```bash
-rg '"Bash"' crates/nanobuild/src/tui --glob '*.rs'
+rg '"Bash"' crates/tandrio/src/tui --glob '*.rs'
 ```
 
 Expected: 只剩工具名上下文（若还有展示断言，一并改掉）。
@@ -126,7 +126,7 @@ Expected: 只剩工具名上下文（若还有展示断言，一并改掉）。
 - [ ] **Step 5: 跑相关测试**
 
 ```bash
-cargo test -p nanobuild --lib -- tool_label_bash_is_run activity_unselected_tool_output_is_not_dimmed collapsed_tool_renders_header_only permission_card_keeps_footer
+cargo test -p tandrio --lib -- tool_label_bash_is_run activity_unselected_tool_output_is_not_dimmed collapsed_tool_renders_header_only permission_card_keeps_footer
 ```
 
 Expected: PASS。
@@ -134,7 +134,7 @@ Expected: PASS。
 再跑 TUI 模块，避免漏改：
 
 ```bash
-cargo test -p nanobuild --lib -- tui::
+cargo test -p tandrio --lib -- tui::
 ```
 
 Expected: PASS。若失败，看断言里的 `"Bash"` 并改成 `"Run"`，不要改生产逻辑去迁就旧文案。
@@ -142,7 +142,7 @@ Expected: PASS。若失败，看断言里的 `"Bash"` 并改成 `"Run"`，不要
 - [ ] **Step 6: 提交**
 
 ```bash
-git add crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/scrollback.rs
+git add crates/tandrio/src/tui/render.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/scrollback.rs
 git commit -m "$(cat <<'EOF'
 feat(tui): rename bash tool verb to Run
 
@@ -153,8 +153,8 @@ EOF
 ## Task 2：去掉 bash 的 `running` / `failed` 后缀
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/render.rs` 中 `painted_tool_status_header`（该函数只服务 `name == "bash"` 的三条调用路径）
-- Test: 同文件 bash 标题测试；`crates/nanobuild/src/tui/app.rs` 里 Edit 后缀对照
+- Modify: `crates/tandrio/src/tui/render.rs` 中 `painted_tool_status_header`（该函数只服务 `name == "bash"` 的三条调用路径）
+- Test: 同文件 bash 标题测试；`crates/tandrio/src/tui/app.rs` 里 Edit 后缀对照
 
 **Interfaces:**
 - Consumes: Task 1 的 `tool_label("bash") == "Run"`；`status_suffix_span` 仍给 Edit / Search 等用
@@ -162,7 +162,7 @@ EOF
 
 - [ ] **Step 1: 写失败测试**
 
-在 `crates/nanobuild/src/tui/render.rs` 的 `tests` 加入：
+在 `crates/tandrio/src/tui/render.rs` 的 `tests` 加入：
 
 ```rust
 #[test]
@@ -212,7 +212,7 @@ fn bash_headers_omit_running_and_failed_suffixes() {
 - `cancelled_bash_without_description_expand_shows_command_in_body`：`header[0].contains("failed")` 改为 `header[0].contains("Run") && !header[0].contains("failed")`。这条计划初版漏了，不改会在本任务实现后失败。
 - `running_tool_returns_to_waiting_animation_until_turn_ends`（`app.rs`）：`buffer_row(...).contains("running")` 目前依赖 bash 标题后缀。改成 `contains("cargo test")`，不要改成 `contains("Run")`（状态行 `Running …` 会误匹配）。
 
-在 `crates/nanobuild/src/tui/app.rs` 增加对照，证明其它工具后缀还在（实现前这条应已通过，实现后也必须通过）：
+在 `crates/tandrio/src/tui/app.rs` 增加对照，证明其它工具后缀还在（实现前这条应已通过，实现后也必须通过）：
 
 ```rust
 #[test]
@@ -288,7 +288,7 @@ fn search_headers_keep_running_suffix() {
 - [ ] **Step 2: 运行确认失败**
 
 ```bash
-cargo test -p nanobuild --lib -- bash_headers_omit_running_and_failed_suffixes cancelled_bash_without_description --nocapture
+cargo test -p tandrio --lib -- bash_headers_omit_running_and_failed_suffixes cancelled_bash_without_description --nocapture
 ```
 
 Expected: FAIL，标题仍含 `running` 或 `failed`。
@@ -334,13 +334,13 @@ fn painted_tool_status_header(
 - [ ] **Step 4: 跑测试**
 
 ```bash
-cargo test -p nanobuild --lib -- bash_headers_omit_running_and_failed_suffixes collapsed_tool_renders_header_only expanded_bash_keeps_nonzero_exit_line cancelled_bash_without_description edit_headers_keep_running_and_failed_suffixes search_headers_keep_running_suffix running_tool_returns_to_waiting_animation
+cargo test -p tandrio --lib -- bash_headers_omit_running_and_failed_suffixes collapsed_tool_renders_header_only expanded_bash_keeps_nonzero_exit_line cancelled_bash_without_description edit_headers_keep_running_and_failed_suffixes search_headers_keep_running_suffix running_tool_returns_to_waiting_animation
 ```
 
 Expected: PASS。
 
 ```bash
-cargo test -p nanobuild --lib -- tui::
+cargo test -p tandrio --lib -- tui::
 ```
 
 Expected: PASS。
@@ -348,7 +348,7 @@ Expected: PASS。
 - [ ] **Step 5: 提交**
 
 ```bash
-git add crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/render.rs crates/tandrio/src/tui/app.rs
 git commit -m "$(cat <<'EOF'
 feat(tui): drop bash running and failed suffixes
 
@@ -359,9 +359,9 @@ EOF
 ## Task 3：bash 菱形按状态上色（含未选中波纹）
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/render.rs`（`HeaderPresentation`、`annotate_card_lines`、活动组 header）
-- Modify: `crates/nanobuild/src/tui/app.rs`（`compose_header_style`、`paint_entry_line`）
-- Test: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/render.rs`（`HeaderPresentation`、`annotate_card_lines`、活动组 header）
+- Modify: `crates/tandrio/src/tui/app.rs`（`compose_header_style`、`paint_entry_line`）
+- Test: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - Consumes: Task 1/2 的 `Run` 标题、无后缀
@@ -387,7 +387,7 @@ pub(crate) struct HeaderPresentation {
 
 本步骤 bash 的 `annotate_card_lines` 也先写 `false`（上色在 Step 3）。漏一处会编不过。
 
-在 `crates/nanobuild/src/tui/app.rs` 的 `tests` 加入（与现有 `compose_style` 测试放一起）：
+在 `crates/tandrio/src/tui/app.rs` 的 `tests` 加入（与现有 `compose_style` 测试放一起）：
 
 ```rust
 fn bash_status_header() -> HeaderPresentation {
@@ -527,7 +527,7 @@ fn unselected_finished_bash_diamond_is_green() {
 - [ ] **Step 2: 运行确认失败**
 
 ```bash
-cargo test -p nanobuild --lib -- bash_diamond_uses_status_color_when_unselected bash_diamond_keeps_status_color_when_selected unselected_finished_bash_diamond_is_green --nocapture
+cargo test -p tandrio --lib -- bash_diamond_uses_status_color_when_unselected bash_diamond_keeps_status_color_when_selected unselected_finished_bash_diamond_is_green --nocapture
 ```
 
 Expected: FAIL。未实现时未选中菱形是 `DIM`，选中是 `FG`。
@@ -536,7 +536,7 @@ Expected: FAIL。未实现时未选中菱形是 `DIM`，选中是 `FG`。
 
 `annotate_card_lines` 的 bash 分支改为 `status_diamond: name == "bash"`。其它构造保持 `false`。
 
-`crates/nanobuild/src/tui/app.rs` 的 `compose_header_style`，在 `ToolFailed` / `ToolRunning` 分支之后、未选中整行 `DIM` 之前插入：
+`crates/tandrio/src/tui/app.rs` 的 `compose_header_style`，在 `ToolFailed` / `ToolRunning` 分支之后、未选中整行 `DIM` 之前插入：
 
 ```rust
 if header.status_diamond && span.role == SpanRole::ToolIndicator {
@@ -571,13 +571,13 @@ let running_wave = matches!(line_style, LineStyle::ToolHeader(ToolStatus::Runnin
 - [ ] **Step 4: 跑测试**
 
 ```bash
-cargo test -p nanobuild --lib -- bash_diamond_ readonly_diamond_stays_dim_when_unselected unselected_finished_bash_diamond_is_green activity_unselected_tool_output_is_not_dimmed
+cargo test -p tandrio --lib -- bash_diamond_ readonly_diamond_stays_dim_when_unselected unselected_finished_bash_diamond_is_green activity_unselected_tool_output_is_not_dimmed
 ```
 
 Expected: PASS。`activity_unselected_tool_output_is_not_dimmed` 仍断言 `Run` 动词为 `DIM`。
 
 ```bash
-cargo test -p nanobuild --lib -- tui::
+cargo test -p tandrio --lib -- tui::
 ```
 
 Expected: PASS。
@@ -585,7 +585,7 @@ Expected: PASS。
 - [ ] **Step 5: 提交**
 
 ```bash
-git add crates/nanobuild/src/tui/render.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/render.rs crates/tandrio/src/tui/app.rs
 git commit -m "$(cat <<'EOF'
 feat(tui): color bash status diamond
 
@@ -596,7 +596,7 @@ EOF
 ## Task 4：展开左轨改为静态 `DIM`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs` 中 `apply_tool_frame`
+- Modify: `crates/tandrio/src/tui/app.rs` 中 `apply_tool_frame`
 - Test: 同文件 `tool_frame_status_colors` 及新增 Edit 轨色对照
 
 **Interfaces:**
@@ -764,7 +764,7 @@ fn expanded_edit_rail_is_dim_and_collapsed_bash_has_none() {
 - [ ] **Step 2: 运行确认失败**
 
 ```bash
-cargo test -p nanobuild --lib -- tool_frame_status_colors expanded_edit_rail_is_dim_and_collapsed_bash_has_none --nocapture
+cargo test -p tandrio --lib -- tool_frame_status_colors expanded_edit_rail_is_dim_and_collapsed_bash_has_none --nocapture
 ```
 
 Expected: FAIL。失败轨仍是红，成功轨仍是 `BRANCH`，运行轨仍波动。
@@ -800,13 +800,13 @@ fn apply_tool_frame(
 - [ ] **Step 4: 跑测试**
 
 ```bash
-cargo test -p nanobuild --lib -- tool_frame_status_colors expanded_edit_rail_is_dim_and_collapsed_bash_has_none unselected_finished_bash_diamond_is_green bash_diamond_
+cargo test -p tandrio --lib -- tool_frame_status_colors expanded_edit_rail_is_dim_and_collapsed_bash_has_none unselected_finished_bash_diamond_is_green bash_diamond_
 ```
 
 Expected: PASS。菱形颜色测试不得因改轨而失败。
 
 ```bash
-cargo test -p nanobuild --lib -- tui::
+cargo test -p tandrio --lib -- tui::
 ```
 
 Expected: PASS。
@@ -814,7 +814,7 @@ Expected: PASS。
 - [ ] **Step 5: 提交**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "$(cat <<'EOF'
 feat(tui): paint tool rails in dim
 

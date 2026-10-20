@@ -3,7 +3,7 @@
 日期：2026-09-11  
 状态：已实现；展示形态被后续规格取代  
 范围：交互 TUI 中 `/mcps`、`/skills` 的展示与操作；斜杠命令命名；Skill 启用状态从叠层写回个人配置。  
-参考：Grok Build `/mcps` / `/skills` 扩展弹层（查看、刷新、Space 开关）；Codex `/mcp` 色标清单与 `/skills` 开关菜单。实现落在 nanobuild 已有的 `/resume` / `/rewind` 卡片叠层上，不移植 Grok pager 扩展 modal。  
+参考：Grok Build `/mcps` / `/skills` 扩展弹层（查看、刷新、Space 开关）；Codex `/mcp` 色标清单与 `/skills` 开关菜单。实现落在 Tandrio 已有的 `/resume` / `/rewind` 卡片叠层上，不移植 Grok pager 扩展 modal。\
 取代：`2026-09-08-mcp-skills-design.md` 中 M4 的 `/mcp` 列表展示、S4 的 `/skills` / `/skill` 斜杠表面，以及 README 里对应命令表。MCP 连接、Skill 发现/加载、busy、权限语义不改。  
 修订：2026-09-14，`/mcps` `/skills` 的**展示形态**改为居中浮窗（搜索栏 + 分组折叠），见 `2026-09-14-tui-modal-window-design.md`。本文 §3 斜杠解析、§3.4 调用预检、§5 Space 写盘、busy、回退表格、InputEvent 仍然有效；§4 底卡布局、标题里塞快捷键、字母键全部吞掉，以新规格为准。2026-09-15：浮窗 Skills 行不再画 `user/model` 资格徽章；开着无徽章，关掉画 `[disabled]`。本文 §4.2 徽章表只描述旧底卡，TUI 以 modal-window spec §5.3 为准。2026-09-30：展开的 Skill 标题行不再留截断 description，诊断标题不再留 message，见 modal-window spec §5.3。Help 展开同样去掉标题上的说明。同日：Skills 浮窗选中叶子按 Enter 不再调用，组头 Enter 仍折叠；本文 §4.2 的叠层 Enter 以 modal-window spec 为准。`/skills <name>` 与 `/<name>` 仍可调用。
 
@@ -31,7 +31,7 @@
 
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
-| 形态 | `/resume` 同款卡片叠层，不写 transcript | nanobuild 已有 picker；Grok 全量 modal 超出本仓库范围 |
+| 形态 | `/resume` 同款卡片叠层，不写 transcript | Tandrio 已有 picker；Grok 全量 modal 超出本仓库范围 |
 | MCP 命令 | `/mcps` 正名；`/mcp` 隐藏别名，不进 `/` 菜单与 `/help` | 用户明确要求 `/mcps`；旧输入不断 |
 | Skills 命令 | 只留 `/skills`；删除 `/skill` | 浏览/调用/开关一条入口；Grok/Codex 都没有 `/skill` |
 | 调用 | `/skills <name> [args]` 与 `/<name> [args]` | 撞名走前者；光名给内置 |
@@ -122,7 +122,7 @@ TUI 叠层用 toast；回退视图用 `system` Error。打字 `/skills nosuch` �
 
 打开叠层不发起 MCP 连接、不重扫 Skill。数据来自当前缓存快照。缓存因扩展事件变化、reconnect/reload 完成、toggle 完成时，若叠层开着：按 **name** 保住选中项与 MCP 展开集，就地刷新行；name 已消失则选中钳到最近合法行。
 
-路径展示：先相对会话 cwd（例 `.nanobuild/skills`），否则用与顶栏相同的 `shorten_cwd`（`$HOME` → `~`）。home 取 `dirs::home_dir()`，与 `set_header` 一致。
+路径展示：先相对会话 cwd（例 `.tandrio/skills`），否则用与顶栏相同的 `shorten_cwd`（`$HOME` → `~`）。home 取 `dirs::home_dir()`，与 `set_header` 一致。
 
 ### 4.1 `/mcps`
 
@@ -133,7 +133,7 @@ TUI 叠层用 toast；回退视图用 `system` Error。打字 `/skills nosuch` �
 ```text
  MCP servers · ↑/↓ · Enter tools · r reconnect · Esc
   No MCP servers configured
-  Add [mcp_servers.<name>] in ~/.nanobuild/config.toml
+  Add [mcp_servers.<name>] in ~/.tandrio/config.toml
 ```
 
 占位行不可重连、不可展开。Enter / `r` 为 no-op。
@@ -147,7 +147,7 @@ TUI 叠层用 toast；回退视图用 `system` Error。打字 `/skills nosuch` �
    broken        failed          0 tools   must set command or url
 ```
 
-列：name（左、`BRANCH`）、status、`{n} tools`、剩余宽度给脱敏 `last_error`（不够就截断加 `…`）。status 文案与 `crates/nanobuild/src/tui/theme.rs` 色：
+列：name（左、`BRANCH`）、status、`{n} tools`、剩余宽度给脱敏 `last_error`（不够就截断加 `…`）。status 文案与 `crates/tandrio/src/tui/theme.rs` 色：
 
 | 状态 | 文案 | 色 |
 | --- | --- | --- |
@@ -178,7 +178,7 @@ TUI 叠层用 toast；回退视图用 `system` Error。打字 `/skills nosuch` �
 ```text
  Skills · 1 ready · 1 diagnostic · ↑/↓ · Enter run · Space toggle · r reload · Esc
  › codebase-memory  user/model  ~/.agents/skills  Use the codebase knowledge graph…
-   review           disabled    .nanobuild/skills  Review the current diff.
+   review           disabled    .tandrio/skills  Review the current diff.
    presentations    invalid name  invalid skill name 'Presentations'
 ```
 
@@ -210,7 +210,7 @@ TUI 叠层用 toast；回退视图用 `system` Error。打字 `/skills nosuch` �
 ```text
  Skills · ↑/↓ · Enter run · Space toggle · r reload · Esc
   No skills found
-  Place SKILL.md under .nanobuild/skills, .agents/skills, or ~/.nanobuild/skills
+  Place SKILL.md under .tandrio/skills, .agents/skills, or ~/.tandrio/skills
 ```
 
 `Enter`：选中 Skill 则走 3.4 预检；通过则关闭叠层并 `Line("/skills <name>")`（无 args）。失败 toast，叠层保持。诊断行 / 空列表 Enter 为 no-op。
@@ -255,7 +255,7 @@ MCP `in_flight`（initialize / reconnect）**不**挡住 toggle：只改 `Skills
 
 ### 5.3 写盘
 
-只改 **个人** 配置。路径必须是启动 `run()` 时读过的那一份：`config_path(home)` → `{home}/.nanobuild/config.toml`（通常即 `~/.nanobuild/config.toml`）。把该 `PathBuf` 经 `SessionUiOptions`（或等价参数）传入 `session_ui`，测试传入临时文件。禁止在 toggle 时再猜 `dirs::home_dir()`。`NANOBUILD_HOME` 只影响 Skill 扫描根，不改配置文件路径。不改仓库内文件。无 `home`、因而启动时就没读过配置文件的进程：Space toast `no user config path`，不写盘。
+只改 **个人** 配置。路径必须是启动 `run()` 时读过的那一份：`config_path(home)` → `{home}/.tandrio/config.toml`（通常即 `~/.tandrio/config.toml`）。把该 `PathBuf` 经 `SessionUiOptions`（或等价参数）传入 `session_ui`，测试传入临时文件。禁止在 toggle 时再猜 `dirs::home_dir()`。`TANDRIO_HOME` 只影响 Skill 扫描根，不改配置文件路径。不改仓库内文件。无 `home`、因而启动时就没读过配置文件的进程：Space toast `no user config path`，不写盘。
 
 用 `toml_edit` 保留注释与无关键：
 
@@ -300,7 +300,7 @@ slash.rs             静态内置 + 动态 Skill 行
 session_ui           打开/刷新叠层；写 config；提交 reconnect/reload/toggle/invoke
 TuiView              画卡片、键盘、把 r/Space/Enter 变成 InputEvent
 extensions_ui        纯函数：行布局、截断、诊断文案、回退表格
-nanobuild-shell      SetSkillEnabled + 现有 reconnect/reload/publish_skills
+tandrio-shell      SetSkillEnabled + 现有 reconnect/reload/publish_skills
 config.rs            toml_edit 只改 skills.disabled；原子写回
 ```
 
@@ -325,7 +325,7 @@ fn set_skill_slash_entries(&mut self, entries: &[SkillSlashEntry]);
 
 Esc 关叠层只发生在 `TuiView`，不发 `InputEvent`。
 
-`toml_edit` 加到 workspace 依赖，仅 `nanobuild` crate 用来改个人配置。
+`toml_edit` 加到 workspace 依赖，仅 `tandrio` crate 用来改个人配置。
 
 ## 7. 错误与空态
 

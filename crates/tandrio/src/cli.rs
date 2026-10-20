@@ -1,0 +1,141 @@
+use std::path::{Path, PathBuf};
+
+use clap::Parser;
+
+#[derive(Debug, Clone, Parser)]
+#[command(name = "tandrio")]
+pub struct Cli {
+    /// First session prompt, or the prompt used with -p.
+    pub prompt: Option<String>,
+    #[arg(long, short = 'p')]
+    pub print: bool,
+    /// Skip write / replace / bash confirmation.
+    #[arg(long, visible_aliases = ["yolo", "always-approve"])]
+    pub bypass: bool,
+    /// Auto-approve write_file and search_replace; bash still asks.
+    #[arg(long = "accept-edits")]
+    pub accept_edits: bool,
+    /// Maximum tool-follow-up model samples in one Prompt. Default: unlimited.
+    #[arg(long = "max-turns", value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_turns: Option<u32>,
+    /// Resume a session. Omit the id to pick the latest for this cwd.
+    #[arg(long, value_name = "ID", num_args = 0..=1)]
+    pub resume: Option<Option<String>>,
+    /// chat_completions | responses | messages
+    #[arg(long)]
+    pub api: Option<String>,
+    #[arg(long = "base-url")]
+    pub base_url: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Total model context window used for local budgeting and auto-compaction.
+    #[arg(long = "context-window", value_name = "TOKENS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub context_window: Option<u64>,
+    /// Maximum tokens requested for one model response.
+    #[arg(long = "max-completion-tokens", value_name = "TOKENS", value_parser = clap::value_parser!(u32).range(1..))]
+    pub max_completion_tokens: Option<u32>,
+    /// Auto-compact when estimated input reaches this percentage of the context window.
+    #[arg(long = "auto-compact-threshold", value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(1..=100))]
+    pub auto_compact_threshold_percent: Option<u8>,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ResumeError {
+    #[error("no session to resume in this directory")]
+    NotFound,
+    #[error("{0}")]
+    Lookup(String),
+}
+
+/// `want == false` → `Ok(None)`。`want == true` 且 `latest` 为空 → `Err(NotFound)`。
+pub fn resolve_resume_path(
+    want: bool,
+    latest: Option<PathBuf>,
+) -> Result<Option<PathBuf>, ResumeError> {
+    match (want, latest) {
+        (false, _) => Ok(None),
+        (true, Some(path)) => Ok(Some(path)),
+        (true, None) => Err(ResumeError::NotFound),
+    }
+}
+
+/// Match a session file in `dir` by exact stem, then unique prefix.
+pub fn resolve_session_id(dir: &Path, id: &str) -> Result<PathBuf, String> {
+    let id = id.strip_suffix(".jsonl").unwrap_or(id);
+    if id.is_empty() {
+        return Err("missing session id".into());
+    }
+    let paths = chat::list_session_paths(dir).map_err(|err| err.to_string())?;
+    let stem_of = |path: &Path| -> String {
+        path.file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    if let Some(exact) = paths.iter().find(|path| stem_of(path) == id) {
+        return Ok(exact.clone());
+    }
+    let matches: Vec<_> = paths
+        .into_iter()
+        .filter(|path| stem_of(path).starts_with(id))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(format!("no session to resume: {id}")),
+        [one] => Ok(one.clone()),
+        many => {
+            let ids = many
+                .iter()
+                .map(|path| stem_of(path))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!("ambiguous session id {id}: {ids}"))
+        }
+    }
+}
+
+/// Resolve `--resume` / `--resume <id>` against this cwd's session directory.
+pub fn lookup_resume_path(
+    home: Option<&Path>,
+    cwd: &Path,
+    resume: &Option<Option<String>>,
+) -> Result<Option<PathBuf>, ResumeError> {
+    match resume {
+        None => Ok(None),
+        Some(None) => {
+            let latest = match home {
+                Some(home) => {
+                    let dir = chat::sessions_dir(home, cwd)
+                        .map_err(|err| ResumeError::Lookup(err.to_string()))?;
+                    chat::latest_session_path(&dir)
+                        .map_err(|err| ResumeError::Lookup(err.to_string()))?
+                }
+                None => None,
+            };
+            resolve_resume_path(true, latest)
+        }
+        Some(Some(id)) => {
+            let Some(home) = home else {
+                return Err(ResumeError::NotFound);
+            };
+            let dir = chat::sessions_dir(home, cwd)
+                .map_err(|err| ResumeError::Lookup(err.to_string()))?;
+            resolve_session_id(&dir, id)
+                .map(Some)
+                .map_err(ResumeError::Lookup)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPlan {
+    pub print: bool,
+    pub resume_path: Option<PathBuf>,
+}
+
+/// Shared by `-p` and the session UI: resolve resume once, then branch on print.
+pub fn launch_plan(cli: &Cli, latest: Option<PathBuf>) -> Result<LaunchPlan, ResumeError> {
+    Ok(LaunchPlan {
+        print: cli.print,
+        resume_path: resolve_resume_path(cli.resume.is_some(), latest)?,
+    })
+}

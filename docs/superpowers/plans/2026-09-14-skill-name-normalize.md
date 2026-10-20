@@ -6,7 +6,7 @@
 
 **Architecture:** `normalize_skill_name` 放在 `crates/skills/src/parse.rs` 并导出。解析按 frontmatter 原文 → 父目录名 两个候选，先规范化再校验。`SkillCatalog::{get,resolve,user_invocable,with_skill_enabled}` 规范化查询串。发现阶段的 `disabled` 集合、`session_ui` 缓存按名查找、`write_skills_disabled` 的读写比较都走同一函数。
 
-**Tech Stack:** 现有 `skills` / `nanobuild` crate；不新增依赖。算法逐字复制 Grok `normalize_skill_name`。
+**Tech Stack:** 现有 `skills` / `tandrio` crate；不新增依赖。算法逐字复制 Grok `normalize_skill_name`。
 
 **Spec:** [2026-09-14-skill-name-normalize-design.md](../specs/2026-09-14-skill-name-normalize-design.md)
 
@@ -17,9 +17,9 @@
 - 不改 MCP 工具名规则、发现根、YAML 失败语义、description 规则。
 - `invalid skill name '{raw}'` 的 `raw` 是规范化前的原文，禁止 `invalid skill name ''`。
 - 查询串规范化后为空：`get` 返回 `None`；`resolve` 返回 `NotFound(原文)`。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。测试用 `cargo test -p <crate> …`。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/tandrio`。测试用 `cargo test -p <crate> …`。
 - 每个任务单独提交；不要 `git add .`；不要把无关的 tui-activity-group / overlay / crate-rename 文档塞进本功能提交。
-- crate 名是 `skills`（`cargo test -p skills`），不是 `nanobuild-skills`。
+- crate 名是 `skills`（`cargo test -p skills`），不是 `tandrio-skills`。
 
 ---
 
@@ -33,9 +33,9 @@
 | `crates/skills/src/discovery.rs` | `disabled` 配置条目规范化后再比 |
 | `crates/skills/tests/parse.rs` | 规范化与解析选名 |
 | `crates/skills/tests/discovery.rs` | `Presentations` 发现、disabled、Illegal 夹具 |
-| `crates/nanobuild/src/session_ui.rs` | 缓存按名查找走规范化 |
-| `crates/nanobuild/src/config.rs` | `write_skills_disabled` 写规范名、比较时规范化 |
-| `crates/nanobuild/src/extensions_ui.rs` | InvalidName 夹具不再用 Presentations |
+| `crates/tandrio/src/session_ui.rs` | 缓存按名查找走规范化 |
+| `crates/tandrio/src/config.rs` | `write_skills_disabled` 写规范名、比较时规范化 |
+| `crates/tandrio/src/extensions_ui.rs` | InvalidName 夹具不再用 Presentations |
 | `README.md` / `README.zh-CN.md` | `name` 行 |
 | `docs/superpowers/specs/2026-09-11-tui-mcps-skills-overlay-design.md` | §4.2 示例 |
 
@@ -433,7 +433,7 @@ fn title_case_name_is_cataloged_as_slug() {
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git")).unwrap();
     write_named_skill(
-        &repo.join(".nanobuild").join("skills"),
+        &repo.join(".tandrio").join("skills"),
         "presentations",
         "Presentations",
         "slides",
@@ -560,10 +560,10 @@ EOF
 ### Task 4: slash 缓存查找与 disabled 写盘
 
 **Files:**
-- Modify: `crates/nanobuild/src/session_ui.rs`
-- Modify: `crates/nanobuild/src/config.rs`
-- Test: `crates/nanobuild/src/session_ui.rs` 的 `#[cfg(test)]`
-- Test: `crates/nanobuild/tests/cli_config.rs`
+- Modify: `crates/tandrio/src/session_ui.rs`
+- Modify: `crates/tandrio/src/config.rs`
+- Test: `crates/tandrio/src/session_ui.rs` 的 `#[cfg(test)]`
+- Test: `crates/tandrio/tests/cli_config.rs`
 
 **Interfaces:**
 - Consumes: `skills::normalize_skill_name`
@@ -591,7 +591,7 @@ EOF
     }
 ```
 
-在 `crates/nanobuild/tests/cli_config.rs` 追加：
+在 `crates/tandrio/tests/cli_config.rs` 追加：
 
 ```rust
 #[test]
@@ -614,8 +614,8 @@ fn write_skills_disabled_normalizes_and_matches_title_case() {
 Run:
 
 ```bash
-cargo test -p nanobuild preview_and_unknown_slash_normalize_skill_query
-cargo test -p nanobuild --test cli_config write_skills_disabled_normalizes_and_matches_title_case
+cargo test -p tandrio preview_and_unknown_slash_normalize_skill_query
+cargo test -p tandrio --test cli_config write_skills_disabled_normalizes_and_matches_title_case
 ```
 
 Expected: 前者 FAIL（`cached_skill` 未定义，或 `preview_skill_invoke` 对 `Presentations` 返回 `unknown skill`）；后者 FAIL（`Presentations` 仍留在 disabled 数组里）。
@@ -730,16 +730,16 @@ fn preview_skill_invoke(skills: &[SkillInfo], name: &str) -> Result<(), &'static
 
 禁用分支：若已有条目规范化后等于 `key` 则不 push；否则 `arr.push(key.as_str())`。
 
-`config.rs` 已能用 `skills` 依赖（nanobuild Cargo.toml 已有 `skills = { path = "../skills" }`）。若文件顶部没有 `use skills::normalize_skill_name;`，可直接写 `skills::normalize_skill_name`，与 `session_ui` 一致。
+`config.rs` 已能用 `skills` 依赖（Tandrio Cargo.toml 已有 `skills = { path = "../skills" }`）。若文件顶部没有 `use skills::normalize_skill_name;`，可直接写 `skills::normalize_skill_name`，与 `session_ui` 一致。
 
 - [ ] **Step 4: 跑测试确认通过**
 
 Run:
 
 ```bash
-cargo test -p nanobuild preview_and_unknown_slash_normalize_skill_query
-cargo test -p nanobuild --test cli_config write_skills_disabled
-cargo test -p nanobuild skills_overlay
+cargo test -p tandrio preview_and_unknown_slash_normalize_skill_query
+cargo test -p tandrio --test cli_config write_skills_disabled
+cargo test -p tandrio skills_overlay
 ```
 
 Expected: PASS。`skills_overlay` 过滤现有叠层测试，防止 toggle 回归。
@@ -747,7 +747,7 @@ Expected: PASS。`skills_overlay` 过滤现有叠层测试，防止 toggle 回�
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/session_ui.rs crates/nanobuild/src/config.rs crates/nanobuild/tests/cli_config.rs
+git add crates/tandrio/src/session_ui.rs crates/tandrio/src/config.rs crates/tandrio/tests/cli_config.rs
 git commit -m "$(cat <<'EOF'
 fix(tui): match Title Case skill slashes to catalog slugs
 
@@ -762,7 +762,7 @@ EOF
 ### Task 5: 夹具与文档
 
 **Files:**
-- Modify: `crates/nanobuild/src/extensions_ui.rs`（`skills_fallback_truncates_description_and_labels_diagnostics`）
+- Modify: `crates/tandrio/src/extensions_ui.rs`（`skills_fallback_truncates_description_and_labels_diagnostics`）
 - Modify: `docs/superpowers/specs/2026-09-11-tui-mcps-skills-overlay-design.md` §4.2 示例
 - Modify: `docs/superpowers/specs/2026-09-14-skill-name-normalize-design.md` 状态行
 - Modify: `README.md`、`README.zh-CN.md` 的 `name` 行
@@ -817,7 +817,7 @@ README.zh-CN.md：
 Run:
 
 ```bash
-cargo test -p nanobuild skills_fallback_truncates_description_and_labels_diagnostics
+cargo test -p tandrio skills_fallback_truncates_description_and_labels_diagnostics
 ```
 
 Expected: PASS。
@@ -828,10 +828,10 @@ Run:
 
 ```bash
 cargo test -p skills
-cargo test -p nanobuild --test cli_config
-cargo test -p nanobuild preview_and_unknown_slash_normalize_skill_query
-cargo test -p nanobuild skills_overlay
-cargo test -p nanobuild skills_fallback
+cargo test -p tandrio --test cli_config
+cargo test -p tandrio preview_and_unknown_slash_normalize_skill_query
+cargo test -p tandrio skills_overlay
+cargo test -p tandrio skills_fallback
 ```
 
 Expected: PASS。
@@ -839,7 +839,7 @@ Expected: PASS。
 - [ ] **Step 3: Commit**
 
 ```bash
-git add crates/nanobuild/src/extensions_ui.rs \
+git add crates/tandrio/src/extensions_ui.rs \
   docs/superpowers/specs/2026-09-11-tui-mcps-skills-overlay-design.md \
   docs/superpowers/specs/2026-09-14-skill-name-normalize-design.md \
   README.md README.zh-CN.md

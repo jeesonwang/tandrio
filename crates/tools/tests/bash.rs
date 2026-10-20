@@ -246,16 +246,16 @@ async fn second_call_sees_cd_and_exported_var() {
 }
 
 #[test]
-fn apply_dump_drops_internal_nanobuild_vars() {
+fn apply_dump_drops_internal_tandrio_vars() {
     let mut state = tools::ShellState::new(std::env::temp_dir());
     let dump = format!(
-        "{}\0FOO=ok\nnext\0NANOBUILD_SHELL_STATE=line1\nline2\0SHLVL=2\0",
+        "{}\0FOO=ok\nnext\0TANDRIO_SHELL_STATE=line1\nline2\0SHLVL=2\0",
         std::env::temp_dir().display()
     );
     assert!(state.apply_dump(dump.as_bytes()));
     assert!(state.exports.contains("FOO="));
     assert!(state.exports.contains("ok\nnext"));
-    assert!(!state.exports.contains("NANOBUILD_SHELL_STATE"));
+    assert!(!state.exports.contains("TANDRIO_SHELL_STATE"));
     assert!(!state.exports.contains("line2"));
     assert!(!state.exports.contains("SHLVL="));
 }
@@ -269,7 +269,7 @@ async fn multiline_internal_export_does_not_corrupt_next_call() {
             ctx(dir.path()),
             "bash",
             serde_json::json!({
-                "command": "export NANOBUILD_MULTILINE='line1\nline2'; export KEEP='ok\nnext'"
+                "command": "export TANDRIO_MULTILINE='line1\nline2'; export KEEP='ok\nnext'"
             }),
             "c-multiline-env",
         )

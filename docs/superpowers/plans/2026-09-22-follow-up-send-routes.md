@@ -6,7 +6,7 @@
 
 **Architecture:** `enqueue_prompt` inserts a `SteerCurrent` prompt by index. Empty-composer send-now is `QueueSendNow` of the head id the UI already has; the actor's send-now path stays as it is, including Skill rows and lease gating. Focused-list Ctrl+Enter / Ctrl+O return before bare Enter. In-place edit Ctrl+Enter still saves and `QueueSteer`s that same row in place.
 
-**Tech Stack:** Rust `shell` session actor + `nanobuild` TUI / session_ui. No new crates.
+**Tech Stack:** Rust `shell` session actor + `tandrio` TUI / session_ui. No new crates.
 
 **Spec:** [2026-09-19-follow-up-queue-steer-design.md](../specs/2026-09-19-follow-up-queue-steer-design.md) revision dated 2026-09-22 (§2.1–§2.4, §4.3–§4.4, §7). Do not re-implement the already-landed queue/steer system in [2026-09-19-follow-up-queue-steer.md](2026-09-19-follow-up-queue-steer.md).
 
@@ -19,7 +19,7 @@
 - Edit session: empty Enter stays a noop. Non-empty Enter still `QueueEdit { drain: true }`. Ctrl+Enter / Ctrl+O while `running_prompt_id` is `Some` still `QueueEdit` then `QueueSteer` of that same id, and the row does not move.
 - New `SteerCurrent` insert index is the later of: the first row with `lease_id == None && inject_target == None`, or one past the last leased row. No plain row means the end. `inject_target == None` (including a rejected steer and every `SkillPrompt`) stays `push_back`.
 - Do not change `QueueSendNow`, lease settlement, safe-point injection, or `/steer` persistence.
-- One cargo invocation per step, at most one test filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`. Never `cargo test -p nanobuild --test session_ui_tests`.
+- One cargo invocation per step, at most one test filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin tandrio`. Never `cargo test -p tandrio --test session_ui_tests`.
 - If cargo reports a stale `shell` rlib, touch `crates/shell/src/session/actor.rs` and rerun the same command with `CARGO_INCREMENTAL=0`. Do not commit that touch.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer. Do not stage this plan in an implementation commit.
 
@@ -29,12 +29,12 @@
 | --- | --- |
 | `crates/shell/src/session/actor.rs` | `SteerCurrent` insert index inside `enqueue_prompt` |
 | `crates/shell/tests/turn_loop.rs` | deque order for the three insert cases, plus skill still at the tail |
-| `crates/nanobuild/src/tui/app.rs` | empty Enter emits `QueueSendNow` of the head; gates |
-| `crates/nanobuild/src/tui/overlays/queue.rs` | focused Ctrl+Enter / Ctrl+O return `None` |
-| `crates/nanobuild/src/tui/overlays/mod.rs` | `QUEUE_FOOTER_HINT` / `QUEUE_FOOTER_COMPACT` |
-| `crates/nanobuild/src/session_ui/input.rs` | empty `SteerSubmit` calls `queue_send_now` on the head |
-| `crates/nanobuild/src/tui/slash.rs` | Help keyboard lines |
-| `crates/nanobuild/src/session_ui_tests.rs` | empty `SteerSubmit` command |
+| `crates/tandrio/src/tui/app.rs` | empty Enter emits `QueueSendNow` of the head; gates |
+| `crates/tandrio/src/tui/overlays/queue.rs` | focused Ctrl+Enter / Ctrl+O return `None` |
+| `crates/tandrio/src/tui/overlays/mod.rs` | `QUEUE_FOOTER_HINT` / `QUEUE_FOOTER_COMPACT` |
+| `crates/tandrio/src/session_ui/input.rs` | empty `SteerSubmit` calls `queue_send_now` on the head |
+| `crates/tandrio/src/tui/slash.rs` | Help keyboard lines |
+| `crates/tandrio/src/session_ui_tests.rs` | empty `SteerSubmit` command |
 | `README.md`, `README.zh-CN.md` | mid-turn Enter / Ctrl+Enter / queue-list sentence |
 
 ---
@@ -56,7 +56,7 @@
 - [ ] **Step 2: Run**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop steer_insert_ -- --test-threads=1
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop steer_insert_ -- --test-threads=1
 ```
 
 Expected: fail because every prompt is `push_back`.
@@ -71,7 +71,7 @@ Expected: fail because every prompt is `push_back`.
 
 ### Task 2: Empty composer send-now, list Ctrl+Enter noop, footer
 
-**Files:** `crates/nanobuild/src/tui/app.rs`, `crates/nanobuild/src/tui/overlays/queue.rs`, `crates/nanobuild/src/tui/overlays/mod.rs`, `crates/nanobuild/src/session_ui/input.rs`, `crates/nanobuild/src/session_ui_tests.rs`
+**Files:** `crates/tandrio/src/tui/app.rs`, `crates/tandrio/src/tui/overlays/queue.rs`, `crates/tandrio/src/tui/overlays/mod.rs`, `crates/tandrio/src/session_ui/input.rs`, `crates/tandrio/src/session_ui_tests.rs`
 
 **Interfaces:**
 - Composer Enter, trim-empty, `running_prompt_id` set, `queued` non-empty, not editing, slash card and mention card closed: `InputEvent::QueueSendNow(head.prompt_id)`. Otherwise keep today's empty-Enter noop.
@@ -92,7 +92,7 @@ Expected: fail because every prompt is `push_back`.
 - [ ] **Step 4: Run**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib queue_pane_ctrl_ -- --test-threads=1
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib queue_pane_ctrl_ -- --test-threads=1
 ```
 
 Expected: fail on the old `QueueSteer` assertion.
@@ -109,15 +109,15 @@ Update any lib test that still requires the footer to contain `Ctrl+Enter`.
 - [ ] **Step 6: Run**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib queue_pane_ctrl_ -- --test-threads=1
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib queue_pane_ctrl_ -- --test-threads=1
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib empty_enter_send_now -- --test-threads=1
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib empty_enter_send_now -- --test-threads=1
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib steer_submit_ -- --test-threads=1
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib steer_submit_ -- --test-threads=1
 ```
 
 Expected: pass. `edit_ctrl_enter_steers_when_busy` still passes; do not change that test's expectation.
@@ -128,7 +128,7 @@ Expected: pass. `edit_ctrl_enter_steers_when_busy` still passes; do not change t
 
 ### Task 3: Help and README
 
-**Files:** `crates/nanobuild/src/tui/slash.rs`, `README.md`, `README.zh-CN.md`
+**Files:** `crates/tandrio/src/tui/slash.rs`, `README.md`, `README.zh-CN.md`
 
 - [ ] **Step 1: Update** the Help rows and `slash.rs` assertions:
   - Enter: `submit; queue or steer while turn running; empty sends queue head now`
@@ -139,7 +139,7 @@ Expected: pass. `edit_ctrl_enter_steers_when_busy` still passes; do not change t
 - [ ] **Step 3: Run**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib help_modal_sections_split_keyboard_and_commands -- --test-threads=1
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib help_modal_sections_split_keyboard_and_commands -- --test-threads=1
 ```
 
 Expected: pass.

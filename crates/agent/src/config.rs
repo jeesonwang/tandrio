@@ -25,7 +25,7 @@ pub struct AgentDefinition {
 impl AgentDefinition {
     pub fn builtin() -> Self {
         Self {
-            name: "nanobuild".into(),
+            name: "Tandrio".into(),
             description: "CLI coding assistant".into(),
             prompt_mode: PromptMode::Extend,
             permission_mode: PermissionMode::Default,

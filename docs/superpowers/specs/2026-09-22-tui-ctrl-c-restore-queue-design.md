@@ -4,7 +4,7 @@
 状态：已选定  
 范围：用户按 Ctrl+C **打断**时，等待队列里的全文放进 composer，不自动提交。覆盖普通 turn、权限请求、扩展操作，以及已经没有 running、只剩等待队列时的 Ctrl+C。Send now、`e` 的保存 / Esc、`/new` `/exit` 仍丢队且不改 composer。手动 `/compact` 的 Ctrl+C 仍丢队且不拼队列；正在编辑时只把 stash 放回。
 
-参考：Codex `on_interrupted_turn` 把排队按顺序拼进 composer，不自动提交。今日 nanobuild 普通 Ctrl+C 是 `Cancel { drop_queue: false }`：列表留下、不开下一句（`2026-09-21-tui-ctrl-c-keep-queue-design.md`）。`QueuedPromptView.text` 已是全文：Prompt 的正文，或 Skill 的 `original_input`。`SessionView::set_input` 替换 composer 并把光标放到末尾。
+参考：Codex `on_interrupted_turn` 把排队按顺序拼进 composer，不自动提交。今日 Tandrio 普通 Ctrl+C 是 `Cancel { drop_queue: false }`：列表留下、不开下一句（`2026-09-21-tui-ctrl-c-keep-queue-design.md`）。`QueuedPromptView.text` 已是全文：Prompt 的正文，或 Skill 的 `original_input`。`SessionView::set_input` 替换 composer 并把光标放到末尾。
 
 不抄：Codex 的图片、mention binding、paste 占位符重编号。Grok / Claude Code 取消后立刻跑下一条。权限卡上的 `n`（`PermissionDecision::Deny`）不在本文。  
 修订：拼回的各段带上图片芯片，配对规则见 `2026-09-24-image-input-design.md`。何时拼回、不自动提交，仍以本文为准。

@@ -8,7 +8,7 @@
 
 移除屏幕顶部独占一行的 header，把其中的分支、工作目录和 token 用量放到底部。底部改为两行：第一行从左到右显示会话状态，第二行显示当前可用的操作提示。对话区从现有的顶部外边距之后开始。现在 header 占用的那一行改为第二条 footer；header 与对话区之间的空行还给对话。
 
-这是布局调整。模型、推理强度、权限模式、队列和滚动状态仍取自 nanobuild 已有的数据。权限模式仍只出现在输入框底边。不增加额度倒计时。
+这是布局调整。模型、推理强度、权限模式、队列和滚动状态仍取自 Tandrio 已有的数据。权限模式仍只出现在输入框底边。不增加额度倒计时。
 
 ## 2. 效果示意
 
@@ -19,7 +19,7 @@
   …
   ╭ 输入内容                                                   ╮
   ╰────────────────────────────────────────── always-approve ╯
-  (xisoft) instruct_model · high · 12K / 256K · ~/work/ossp/nanobuild · ⎇ main*
+  (xisoft) instruct_model · high · 12K / 256K · ~/work/ossp/tandrio · ⎇ main*
   ? Help
 ```
 
@@ -31,7 +31,7 @@
               ↓ Jump to bottom · esc
   ╭ 输入内容                                                   ╮
   ╰────────────────────────────────────────── always-approve ╯
-  (xisoft) instruct_model · high · 12K / 256K · ~/work/ossp/nanobuild · ⎇ main*
+  (xisoft) instruct_model · high · 12K / 256K · ~/work/ossp/tandrio · ⎇ main*
   ↵ Queue · Ctrl+O Steer
 ```
 
@@ -40,7 +40,7 @@
 窄屏示意：
 
 ```text
-  instruct… · 12K / 256K · …/nanobuild
+  instruct… · 12K / 256K · …/tandrio
   ? Help
 ```
 
@@ -159,12 +159,12 @@ Esc 回到底部的条件保持现有规则。
 
 布局已确认，本文档是实施依据。实施时涉及：
 
-- `crates/nanobuild/src/tui/card.rs`：屏幕行分配。去掉 header 行和 header 下的空行，footer 改为两行，并按第 5 节收缩。队列卡片不再取消药丸那一行的预留。
-- `crates/nanobuild/src/tui/app/chrome.rs`：状态行和操作行的组装。不再组装 header 上的 `↓ Latest` / `↓ New output`，也不再在状态行写 `queued N`。
-- `crates/nanobuild/src/tui/app/style.rs`：按第 3 节给各片段上色。
-- `crates/nanobuild/src/tui/render.rs`：屏幕不再绘制现在的 `[branch]  路径` 加右侧用量。只服务于这条 header 的拼法随调用方一起改掉。
-- `crates/nanobuild/src/tui/app/frame.rs`、`crates/nanobuild/src/tui/app/policy.rs` 与 `crates/nanobuild/src/tui/app/mouse.rs`：药丸与队列可以同时绘制。权限卡、斜杠菜单和其他弹窗占着卡片槽时不画药丸。去掉 header 上的点击区域，不在 footer 上新开点击区域。
-- `crates/nanobuild/src/tui/git_header.rs`：在现有分支查询旁增加第 3 节那组状态的后台查询。
+- `crates/tandrio/src/tui/card.rs`：屏幕行分配。去掉 header 行和 header 下的空行，footer 改为两行，并按第 5 节收缩。队列卡片不再取消药丸那一行的预留。
+- `crates/tandrio/src/tui/app/chrome.rs`：状态行和操作行的组装。不再组装 header 上的 `↓ Latest` / `↓ New output`，也不再在状态行写 `queued N`。
+- `crates/tandrio/src/tui/app/style.rs`：按第 3 节给各片段上色。
+- `crates/tandrio/src/tui/render.rs`：屏幕不再绘制现在的 `[branch]  路径` 加右侧用量。只服务于这条 header 的拼法随调用方一起改掉。
+- `crates/tandrio/src/tui/app/frame.rs`、`crates/tandrio/src/tui/app/policy.rs` 与 `crates/tandrio/src/tui/app/mouse.rs`：药丸与队列可以同时绘制。权限卡、斜杠菜单和其他弹窗占着卡片槽时不画药丸。去掉 header 上的点击区域，不在 footer 上新开点击区域。
+- `crates/tandrio/src/tui/git_header.rs`：在现有分支查询旁增加第 3 节那组状态的后台查询。
 
 现有的用量颜色、`shorten_cwd`、分支名字和操作提示文案可以复用。状态符号是新增数据。
 

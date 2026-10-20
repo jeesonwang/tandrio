@@ -50,7 +50,7 @@
 
 `outer_vpad(height)`：`height >= 16 → 1`，否则 `0`。
 
-Normal 模式可分配高度 = `height - 2 * vpad`。`stack_screen`：`y` 从 `vpad` 起，底留 `vpad`。status 的下一行就是 input，中间不插 spacer。Grok 在 scrollback 和 turn status 之间才空 1 行（nanobuild 已有条目 `gap_after`）。
+Normal 模式可分配高度 = `height - 2 * vpad`。`stack_screen`：`y` 从 `vpad` 起，底留 `vpad`。status 的下一行就是 input，中间不插 spacer。Grok 在 scrollback 和 turn status 之间才空 1 行（Tandrio 已有条目 `gap_after`）。
 
 PermissionTiny / SlashTiny 不加 vpad。overlay 卡放不进 base transcript 时，把已经堆好的 fallback 按 Tiny 再 `stack_screen` 一次（vpad=0，收回的行加给卡），保留 composer，不要只改 `mode` 标签。
 

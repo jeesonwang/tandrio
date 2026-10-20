@@ -3,7 +3,7 @@
 日期：2026-09-21  
 状态：已选定  
 范围：屏幕底栏 **当前权限档那一个词** 的前景色。布局、文案、拼接、窄宽截断、Shift+Tab 循环都不动。  
-参考：今日 `TuiView::draw_at` 把 `render_footer` 的整行字符串画成右对齐 `Paragraph`，整行 `DIM`。`permission_label` / `render_footer` 在 `crates/nanobuild/src/tui/render.rs`。  
+参考：今日 `TuiView::draw_at` 把 `render_footer` 的整行字符串画成右对齐 `Paragraph`，整行 `DIM`。`permission_label` / `render_footer` 在 `crates/tandrio/src/tui/render.rs`。\
 姊妹 spec：`2026-08-23-session-tui-design.md` §3（footer 文案：`default` / `accept-edits` / `always-approve`，以及 queued / steer 拼接）。本文只覆盖 **权限词怎么上色**；文案和拼接仍以姊妹文为准。  
 修订：权限 toast 文案与整行着色见 `2026-09-21-tui-toast-kind-and-streaming-cursor-design.md`。本文仍只管 footer 那个词。
 
@@ -53,7 +53,7 @@ Shift+Tab 切到 `accept-edits` 或 `always-approve` 时，底栏那个词立刻
 fn paint_footer(footer: &str, bypass: bool, accept_edits: bool) -> Line<'static>
 ```
 
-放在 `crates/nanobuild/src/tui/app.rs`，与 `paint_header` 同级。`draw_at` 用 `Paragraph::new(paint_footer(...)).alignment(Alignment::Right)`，**不再**给 Paragraph 套一层整行 `DIM`。
+放在 `crates/tandrio/src/tui/app.rs`，与 `paint_header` 同级。`draw_at` 用 `Paragraph::new(paint_footer(...)).alignment(Alignment::Right)`，**不再**给 Paragraph 套一层整行 `DIM`。
 
 ### 4.1 切 span
 

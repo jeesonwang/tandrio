@@ -13,7 +13,7 @@ fn sample_req(args: &str, assistant_text: &str) -> ConversationRequest {
     ConversationRequest::new(
         scope(ApiBackend::Responses, "test", "grok-4"),
         vec![
-            ConversationItem::system("you are nanobuild"),
+            ConversationItem::system("you are tandrio"),
             ConversationItem::user("read a.rs"),
             ConversationItem::assistant(
                 assistant_text,

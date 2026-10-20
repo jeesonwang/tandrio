@@ -61,7 +61,7 @@ fn collect_scan_roots(
     for layer in project_layers(&roots.cwd, roots.git_root.as_deref()) {
         push_root(
             &mut out,
-            layer.join(".nanobuild").join("skills"),
+            layer.join(".tandrio").join("skills"),
             &mut priority,
         );
         push_root(

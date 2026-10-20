@@ -18,9 +18,9 @@
 - 不改 `@` 下拉、buffer / JSONL、芯片删除、提交附件、`shell::session::mentions`。
 - 不 `pub` `parse_range_suffix`。不合并 shell 那份 range 解析。
 - 不上色 `foo@bar`。输入框聚焦描边仍 `INPUT_FOCUS`。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。测试：`cargo test -p nanobuild --lib --offline <filter>`。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/tandrio`。测试：`cargo test -p tandrio --lib --offline <filter>`。
 - 每个任务单独提交；不要 `git add .`。
-- crate 名是 `nanobuild`。
+- crate 名是 `tandrio`。
 
 ---
 
@@ -28,10 +28,10 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/tui/file_mentions.rs` | `MentionChipPart`、`mention_chip_parts`；复用 `mention_filter_needle` |
-| `crates/nanobuild/src/tui/app.rs` | `layout_input` / `push_input_span` 按 part 上色；绘制单测 |
+| `crates/tandrio/src/tui/file_mentions.rs` | `MentionChipPart`、`mention_chip_parts`；复用 `mention_filter_needle` |
+| `crates/tandrio/src/tui/app.rs` | `layout_input` / `push_input_span` 按 part 上色；绘制单测 |
 
-`crates/nanobuild/src/tui/input_box.rs` 的 `mention_chip_ranges` **不要动**。
+`crates/tandrio/src/tui/input_box.rs` 的 `mention_chip_ranges` **不要动**。
 
 执行顺序：**T1 → T2**。
 
@@ -40,7 +40,7 @@
 ### Task 1: `mention_chip_parts` 拆分
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/file_mentions.rs`（`mention_filter_needle` 之后；同文件 `tests`）
+- Modify: `crates/tandrio/src/tui/file_mentions.rs`（`mention_filter_needle` 之后；同文件 `tests`）
 
 **Interfaces:**
 - Consumes: 现有 `mention_filter_needle`（内部 `strip_trailing_range` / `parse_range_suffix`）
@@ -116,7 +116,7 @@ pub(crate) fn mention_chip_parts(token: &str) -> Vec<(&str, MentionChipPart)>
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline mention_chip_parts_splits_at_path_and_range -- --nocapture
+cargo test -p tandrio --lib --offline mention_chip_parts_splits_at_path_and_range -- --nocapture
 ```
 
 Expected: 编译失败 `cannot find function \`mention_chip_parts\``（或 `MentionChipPart`）。
@@ -165,7 +165,7 @@ pub(crate) fn mention_chip_parts(token: &str) -> Vec<(&str, MentionChipPart)> {
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline mention_chip_parts_splits_at_path_and_range mention_filter_needle -- --nocapture
+cargo test -p tandrio --lib --offline mention_chip_parts_splits_at_path_and_range mention_filter_needle -- --nocapture
 ```
 
 Expected: PASS。`mention_filter_needle` 回归也过。
@@ -173,7 +173,7 @@ Expected: PASS。`mention_filter_needle` 回归也过。
 - [ ] **Step 5: 提交**
 
 ```bash
-git add crates/nanobuild/src/tui/file_mentions.rs
+git add crates/tandrio/src/tui/file_mentions.rs
 git commit -m "feat(tui): split @ mention tokens into chip parts"
 ```
 
@@ -182,7 +182,7 @@ git commit -m "feat(tui): split @ mention tokens into chip parts"
 ### Task 2: `layout_input` 按 part 上色
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`（`use super::file_mentions` 增加 `mention_chip_parts, MentionChipPart`；`layout_input`、`push_input_span`；`input_layout_paints_mention_tokens` 及同组绘制测试）
+- Modify: `crates/tandrio/src/tui/app.rs`（`use super::file_mentions` 增加 `mention_chip_parts, MentionChipPart`；`layout_input`、`push_input_span`；`input_layout_paints_mention_tokens` 及同组绘制测试）
 
 **Interfaces:**
 - Consumes: Task 1 的 `mention_chip_parts` / `MentionChipPart`；现有 `mention_chip_ranges`
@@ -343,7 +343,7 @@ git commit -m "feat(tui): split @ mention tokens into chip parts"
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline input_layout_paints_mention -- --nocapture
+cargo test -p tandrio --lib --offline input_layout_paints_mention -- --nocapture
 ```
 
 Expected: FAIL。旧绘制仍是整段 `FG` + `INPUT_FOCUS` bg，`assert_fg_only(..., DIM)` 或 `bg=None` 对不上。
@@ -471,7 +471,7 @@ fn push_input_span(
 Run:
 
 ```bash
-cargo test -p nanobuild --lib --offline input_layout_paints_mention input_layout_keeps_mention input_layout_keeps_partial input_layout_does_not_paint_embedded mention_chip_parts mention_backspace_deletes_whole_chip mention_enter_inserts_at_rel_path -- --nocapture
+cargo test -p tandrio --lib --offline input_layout_paints_mention input_layout_keeps_mention input_layout_keeps_partial input_layout_does_not_paint_embedded mention_chip_parts mention_backspace_deletes_whole_chip mention_enter_inserts_at_rel_path -- --nocapture
 ```
 
 Expected: PASS。绘制新测 + 芯片删除 / Tab 插入回归都过。
@@ -481,7 +481,7 @@ Expected: PASS。绘制新测 + 芯片删除 / Tab 插入回归都过。
 - [ ] **Step 5: 提交**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): paint mention chips like Grok file refs"
 ```
 

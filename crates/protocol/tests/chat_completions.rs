@@ -15,7 +15,7 @@ fn sample_req(arguments: &str) -> ConversationRequest {
     ConversationRequest::new(
         scope(ApiBackend::ChatCompletions, "test", "grok-4"),
         vec![
-            ConversationItem::system("you are nanobuild"),
+            ConversationItem::system("you are tandrio"),
             ConversationItem::user("read a.rs"),
             ConversationItem::assistant(
                 "",
@@ -380,7 +380,7 @@ fn data_png() -> ImageRef {
 fn chat_tool_images_are_a_following_user_message() {
     let escaped_id = "call]\nid";
     let items = vec![
-        ConversationItem::system("you are nanobuild"),
+        ConversationItem::system("you are tandrio"),
         user_item("look", vec![ImageRef::remote("https://x/i.png").unwrap()]),
         tool_item("call_1", "note", vec![data_png()]),
         tool_item(
@@ -397,7 +397,7 @@ fn chat_tool_images_are_a_following_user_message() {
     let persisted_json = serde_json::to_string(&req.items).unwrap();
     assert!(!persisted_json.contains(UNTRUSTED_TOOL_IMAGE_PREFACE));
     match &req.items[0] {
-        ConversationItem::System(system) => assert_eq!(system.content, "you are nanobuild"),
+        ConversationItem::System(system) => assert_eq!(system.content, "you are tandrio"),
         other => panic!("{other:?}"),
     }
 
@@ -414,7 +414,7 @@ fn chat_tool_images_are_a_following_user_message() {
     assert_eq!(synthetic_at, 4);
     assert_eq!(messages[2]["role"].as_str(), Some("tool"));
     assert_eq!(messages[3]["role"].as_str(), Some("tool"));
-    let system = format!("you are nanobuild\n\n{UNTRUSTED_TOOL_IMAGE_PARAGRAPH}");
+    let system = format!("you are tandrio\n\n{UNTRUSTED_TOOL_IMAGE_PARAGRAPH}");
     assert_eq!(messages[0]["content"].as_str(), Some(system.as_str()));
     assert_eq!(
         messages[0]["content"]

@@ -18,10 +18,10 @@
 - 换条仍按叶子 `ensure_visible`。不要移植 Codex `rendered_height_between`。
 - 不改 `full()` 几何、滚动条按叶子、Conversation 6 行源文本、`←`/`→` 手势、点选、Enter、搜索、删除、详情不内滚。
 - 不要回改或再执行 `docs/superpowers/plans/2026-09-15-tui-resume-fullscreen.md` 里的钉顶任务；那是历史记录。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。
-- 测试：`cargo test -p nanobuild --lib --offline <filter>`（filter 不要有空格；多个测试名不要写在 `--` 前面）。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/tandrio`。
+- 测试：`cargo test -p tandrio --lib --offline <filter>`（filter 不要有空格；多个测试名不要写在 `--` 前面）。
 - 每个任务单独提交；不要 `git add .`。不要加入 `docs/superpowers/plans/2026-09-15-tui-modal-unselected-fg.md`。
-- crate 名是 `nanobuild`。
+- crate 名是 `tandrio`。
 
 ---
 
@@ -29,7 +29,7 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `crates/nanobuild/src/tui/app.rs` | 去掉钉顶；Resume 滚动只 `ensure_visible`；改测试 |
+| `crates/tandrio/src/tui/app.rs` | 去掉钉顶；Resume 滚动只 `ensure_visible`；改测试 |
 
 执行顺序：**T1**（单任务）。
 
@@ -38,7 +38,7 @@
 ### Task 1: 展开不钉顶
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
 - Test: 同文件 `resume_expand_pins_selected_title_to_top`（改名并反转断言）
 
 **Interfaces:**
@@ -97,11 +97,11 @@ fn TuiView::resume_sync_current_scroll(&mut self, rows: &[VisibleRow], view_rows
 
 **不是区分信号（今日已绿，不能单独当红灯）：** `Pin2`、`Session:`。钉顶时标题在窗口顶、详情仍画出，这两条已经成立。只留它们会让 Step 2 假绿。
 
-换测试前可先跑旧名确认前提：`cargo test -p nanobuild --lib --offline resume_expand_pins_selected_title_to_top` → PASS。若已红，夹具前提变了，停下来。
+换测试前可先跑旧名确认前提：`cargo test -p tandrio --lib --offline resume_expand_pins_selected_title_to_top` → PASS。若已红，夹具前提变了，停下来。
 
 - [ ] **Step 2: 跑测确认失败**
 
-Run: `cargo test -p nanobuild --lib --offline resume_expand_keeps_sessions_above_selected -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline resume_expand_keeps_sessions_above_selected -- --nocapture`
 
 Expected: FAIL，且失败点必须是区分信号之一：
 
@@ -151,22 +151,22 @@ fn resume_sync_scroll(list: &mut ModalListState, n_rows: usize, view_rows: usize
 
 - [ ] **Step 4: 跑测确认通过**
 
-Run: `cargo test -p nanobuild --lib --offline resume_expand_keeps_sessions_above_selected -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline resume_expand_keeps_sessions_above_selected -- --nocapture`
 
 Expected: PASS（`scroll == 0`，缓冲含 `Pin0` / `Pin2` / `Session:`）。
 
-再跑：`cargo test -p nanobuild --lib --offline -- resume_`
+再跑：`cargo test -p tandrio --lib --offline -- resume_`
 
 Expected: 既有 Resume 测仍绿（空预览头、`←`/`→`、点选、滚动条按叶子、`resume_expand_shows_last_six_source_lines_not_whole_prompt`、三会话无 gutter）。没有名为 `resume_expand_pins_selected_title_to_top` 的测试。
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "fix(tui): expand resume sessions in place instead of pinning"
 ```
 
-提交前看 `git diff --cached crates/nanobuild/src/tui/app.rs`：应只有删 `resume_pin_selected_title`、去掉 `pin_selected_title` 参数、测试改名反转。工作区若已有搜索焦点或其他未完成 hunk，不要整文件 add 把它们打进这次 commit。不要 `git add .`。
+提交前看 `git diff --cached crates/tandrio/src/tui/app.rs`：应只有删 `resume_pin_selected_title`、去掉 `pin_selected_title` 参数、测试改名反转。工作区若已有搜索焦点或其他未完成 hunk，不要整文件 add 把它们打进这次 commit。不要 `git add .`。
 
 ---
 

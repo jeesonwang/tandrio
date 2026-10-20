@@ -20,8 +20,8 @@
 - `TRANSCRIPT_PREVIEW_SCAN_BYTES` 仍是 `1024 * 1024`。不要改尾扫。
 - 不移植 Codex `render_assistant` markdown。User 斜体 `FG`，Assistant `DIM`。
 - 不改 `full()` 几何、标题 pin、滚动条按叶子、`←`/`→`、点选、Enter、搜索、删除。
-- 工作目录：仓库根 `/Users/wjs/work/ossp/nanobuild`。
-- 测试：`cargo test -p chat --offline <filter>` / `cargo test -p nanobuild --lib --offline <filter>`（filter 不要有空格；多个测试名不要写在 `--` 前面）。
+- 工作目录：仓库根 `/Users/wjs/work/ossp/tandrio`。
+- 测试：`cargo test -p chat --offline <filter>` / `cargo test -p tandrio --lib --offline <filter>`（filter 不要有空格；多个测试名不要写在 `--` 前面）。
 - 每个任务单独提交；不要 `git add .`。不要加入 `docs/superpowers/plans/2026-09-15-tui-modal-unselected-fg.md`。
 
 ---
@@ -32,8 +32,8 @@
 | --- | --- |
 | `crates/chat/src/session_preview.rs` | 抽取：6 行源文本；常量改名 |
 | `crates/chat/src/lib.rs` | 重导出 `TRANSCRIPT_PREVIEW_MAX_LINES` |
-| `crates/nanobuild/src/tui/app.rs` | TUI 回归：长提示展开后邻条仍在 |
-| `crates/nanobuild/src/tui/modal_window.rs` | **不改** painter（已按 `TranscriptPreviewLine` wrap） |
+| `crates/tandrio/src/tui/app.rs` | TUI 回归：长提示展开后邻条仍在 |
+| `crates/tandrio/src/tui/modal_window.rs` | **不改** painter（已按 `TranscriptPreviewLine` wrap） |
 
 执行顺序：**T1 → T2**。T2 的 TUI 测在 T1 落地后应直接绿；不要用绘制侧截断去「修」它。
 
@@ -59,7 +59,7 @@ fn append_transcript_preview_text(
     text: &str,
 );
 ```
-- `TranscriptPreviewLine` 字段不变。`nanobuild` 只通过 `transcript_preview_from_tail` 拿预览，不直接引用该常量。
+- `TranscriptPreviewLine` 字段不变。`tandrio` 只通过 `transcript_preview_from_tail` 拿预览，不直接引用该常量。
 
 - [ ] **Step 1: 写失败单测**
 
@@ -238,7 +238,7 @@ git commit -m "fix(chat): cap resume transcript preview at six source lines"
 ### Task 2: TUI 回归——长提示不能铺满
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`（只加测试）
+- Modify: `crates/tandrio/src/tui/app.rs`（只加测试）
 - Test: 同文件 `mod tests`（`resume_arrow_right_expands_codex_details_and_left_collapses` 附近）
 - 不要改 `resume_expanded_detail_lines`。它已经对每条 `TranscriptPreviewLine` 做 `wrap_card_lines`。加 clamp 算失败。
 
@@ -304,18 +304,18 @@ git commit -m "fix(chat): cap resume transcript preview at six source lines"
 
 - [ ] **Step 2: 跑测**
 
-Run: `cargo test -p nanobuild --lib --offline resume_expand_shows_last_six_source_lines_not_whole_prompt -- --nocapture`
+Run: `cargo test -p tandrio --lib --offline resume_expand_shows_last_six_source_lines_not_whole_prompt -- --nocapture`
 
 Expected: PASS（T1 已改抽取）。若 FAIL 且缓冲里有 `prompt-line-01`，回去查 `load_transcript` 是否仍走旧函数，**不要**在 painter 里 `.take(6)` 或按窗口高度截 Conversation。
 
-再跑：`cargo test -p nanobuild --lib --offline -- resume_`
+再跑：`cargo test -p tandrio --lib --offline -- resume_`
 
 Expected: 既有 Resume 测仍绿（空预览头、`←`/`→`、点选、pin、滚动条）。
 
 - [ ] **Step 3: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "test(tui): keep resume neighbors visible when a prompt is long"
 ```
 

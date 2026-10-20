@@ -1,18 +1,18 @@
-# nanobuild
+# Tandrio
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-轻量命令行编码助手。在 git 仓库里输入 `nanobuild`，即可读代码、改文件、跑命令。默认进入会话界面；`-p` 走无头单次调用。
+轻量命令行编码助手。在 git 仓库里输入 `tandrio`，即可读代码、改文件、跑命令。默认进入会话界面；`-p` 走无头单次调用。
 
-nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头模式都只通过 `SessionHandle` 跟 agent 通信；协议转换关在 sampler 里。
+Tandrio 是一组小 crate 组成的 Cargo workspace。会话界面和无头模式都只通过 `SessionHandle` 跟 agent 通信；协议转换关在 sampler 里。
 
 ## 功能
 
 - 会话界面（全屏 TUI：斜杠 `/` 浮层、Tab 补全、权限单键、顶栏 token；需要 TTY）与无头 `-p`
 - 单一端点配置，三种请求形状：Chat Completions、Responses、Messages
 - 八个内置工具：只读三工具 `read_file`、`list_dir`、`grep`（自动放行）；`write_file`、`search_replace`、`bash`（需确认）；`get_task_output`、`kill_task`（自动放行）。仅当目录里至少有一条模型可调用 Skill 时才加入 `load_skill`
-- 从个人 `~/.nanobuild/config.toml` 启动 MCP stdio / Streamable HTTP 服务器（默认 Ask；`/mcps` 打开居中浮窗列出状态，可搜索、按组折叠；`/mcps reconnect <server>` 在空闲时重连；`/mcp` 是隐藏别名）
-- 本地 Skill：`.nanobuild/skills`、`.agents/skills`、`~/.nanobuild/skills`、`~/.agents/skills`（`/skills` 打开居中浮窗，可搜索、按组折叠；`/skills reload` 空闲时重扫，`/skills <name> [args]` 或 `/<name>` 调用；Space 写入 `[skills].disabled`）
+- 从个人 `~/.tandrio/config.toml` 启动 MCP stdio / Streamable HTTP 服务器（默认 Ask；`/mcps` 打开居中浮窗列出状态，可搜索、按组折叠；`/mcps reconnect <server>` 在空闲时重连；`/mcp` 是隐藏别名）
+- 本地 Skill：`.tandrio/skills`、`.agents/skills`、`~/.tandrio/skills`、`~/.agents/skills`（`/skills` 打开居中浮窗，可搜索、按组折叠；`/skills reload` 空闲时重扫，`/skills <name> [args]` 或 `/<name>` 调用；Space 写入 `[skills].disabled`）
 - `--accept-edits` / `/accept-edits`：写/改自动过，bash 仍确认
 - `--bypass` / `--yolo` / `--always-approve` 以及 `/always-approve` 跳过确认（不能越过 hard Deny / 写边界）
 - 权限提问：`y` 一次 / `a` 本会话这条 / `n` 拒绝
@@ -52,25 +52,40 @@ nanobuild 是一组小 crate 组成的 Cargo workspace。会话界面和无头�
 ## 安装
 
 ```bash
-cargo install --path crates/nanobuild
+cargo install --path crates/tandrio
 ```
 
 在仓库里直接跑：
 
 ```bash
-cargo run -p nanobuild -- [选项] [PROMPT]
+cargo run -p tandrio -- [选项] [PROMPT]
 ```
+
+### 更名后的升级
+
+项目展示名称为 Tandrio，命令和 Cargo 包名为 `tandrio`。
+使用 `cargo install --path crates/tandrio` 重新安装，将环境变量前缀改为
+`TANDRIO_`，包括 `TANDRIO_API_KEY` 和 `TANDRIO_HOME`。
+将原来的用户目录复制到 `~/.tandrio`，以保留 `config.toml`、`sessions/`、
+`skills/` 和 `AGENTS.md`；项目内的 skills 移到 `.tandrio/skills`。
+程序不会自动迁移已有文件。会话查找仍使用工作目录的规范路径，复制会话后
+请保持项目检出目录路径不变，以便继续找到原来的会话。
+
+历史子代理记录仍保存原配置文件的绝对路径和原凭证环境变量名，复制会话
+历史不会更新这些引用。若原配置或变量已不可用，恢复旧子代理可能报
+`source_missing` 或 `credential_missing`。需要继续使用旧子代理时，请保留
+原配置路径及其引用的环境变量；也可以在升级后于 Tandrio 中创建新的子代理。
 
 ## 快速开始
 
 ```bash
-export NANOBUILD_API_KEY=...
-nanobuild
-nanobuild "这个 crate 做什么？"
-nanobuild -p "总结 src/lib.rs"
-nanobuild --bypass -p "列出顶层模块"
-nanobuild --resume
-nanobuild --resume <id>
+export TANDRIO_API_KEY=...
+tandrio
+tandrio "这个 crate 做什么？"
+tandrio -p "总结 src/lib.rs"
+tandrio --bypass -p "列出顶层模块"
+tandrio --resume
+tandrio --resume <id>
 ```
 
 旗标：
@@ -95,14 +110,14 @@ Ctrl+V / Alt+V 粘贴剪贴板中的图片。若一次粘贴的内容只是图�
 
 ## 配置
 
-一般配置优先级：**命令行旗标 > `NANOBUILD_*` 环境变量 > `~/.nanobuild/config.toml` > 内置默认值**。对于 `context_window` 和 `max_completion_tokens`，若用户未在前三层显式配置，nanobuild 会先从 `{base_url}/models` 自动发现，未发现时再使用内置默认值。
+一般配置优先级：**命令行旗标 > `TANDRIO_*` 环境变量 > `~/.tandrio/config.toml` > 内置默认值**。对于 `context_window` 和 `max_completion_tokens`，若用户未在前三层显式配置，Tandrio 会先从 `{base_url}/models` 自动发现，未发现时再使用内置默认值。
 
-`/settings` 会写入 `follow_up_behavior`、`model`、`auto_compact_threshold_percent`、`theme`、`run_edit_cards` 和 `show_timestamps`。下次启动时命令行旗标和 `NANOBUILD_*` 仍然优先。
+`/settings` 会写入 `follow_up_behavior`、`model`、`auto_compact_threshold_percent`、`theme`、`run_edit_cards` 和 `show_timestamps`。下次启动时命令行旗标和 `TANDRIO_*` 仍然优先。
 
-API key 不走命令行，只来自 `NANOBUILD_API_KEY` 或 toml 里的 `api_key`。配置 `auth_scheme = "none"` 时不需要 key，也不会发送任何鉴权头。
+API key 不走命令行，只来自 `TANDRIO_API_KEY` 或 toml 里的 `api_key`。配置 `auth_scheme = "none"` 时不需要 key，也不会发送任何鉴权头。
 
 ```toml
-# ~/.nanobuild/config.toml
+# ~/.tandrio/config.toml
 api = "chat_completions"          # 或 "responses" / "messages"
 base_url = "https://api.x.ai/v1"
 api_key = "..."
@@ -192,27 +207,27 @@ auto_compact_threshold_percent = 85
 
 | 环境变量 | 默认 |
 | --- | --- |
-| `NANOBUILD_API_KEY` | （`auth_scheme = "none"` 时不必填） |
-| `NANOBUILD_BASE_URL` | `https://api.x.ai/v1` |
-| `NANOBUILD_MODEL` | `grok-4` |
-| `NANOBUILD_CONTEXT_WINDOW` | `256000` |
-| `NANOBUILD_MAX_COMPLETION_TOKENS` | `8192` |
-| `NANOBUILD_AUTO_COMPACT_THRESHOLD` | `85` |
-| `NANOBUILD_HOME` | `~/.nanobuild`（用户级 Skill 在 `$NANOBUILD_HOME/skills`） |
+| `TANDRIO_API_KEY` | （`auth_scheme = "none"` 时不必填） |
+| `TANDRIO_BASE_URL` | `https://api.x.ai/v1` |
+| `TANDRIO_MODEL` | `grok-4` |
+| `TANDRIO_CONTEXT_WINDOW` | `256000` |
+| `TANDRIO_MAX_COMPLETION_TOKENS` | `8192` |
+| `TANDRIO_AUTO_COMPACT_THRESHOLD` | `85` |
+| `TANDRIO_HOME` | `~/.tandrio`（用户级 Skill 在 `$TANDRIO_HOME/skills`） |
 
 鉴权默认值：Chat Completions / Responses 用 Bearer；Messages 用 `x-api-key`。`auth_scheme` 可覆盖默认值，因此要求 Bearer 的 Messages 中转站、或非 Anthropic 的 `x-api-key` provider 都能正确接入。provider 专属请求头均需显式配置：直连 Anthropic Messages 时需设置 `extra_headers = { "anthropic-version" = "2023-06-01" }`。配置请求头会按大小写不敏感的名称覆盖自动生成的鉴权头；`env_http_headers` 也会覆盖 `extra_headers` 中同名项。它的值是启动时解析的环境变量名，变量缺失会报配置错误。配置的 query 参数会覆盖 `base_url` 中同名 key。
 
 `context_window` 是客户端本地预算，应设置为服务端模型真实支持的输入与输出总长度。自动发现会按当前 `model` 匹配 OpenAI 兼容模型目录，并识别 grok-build 风格的 `contextWindow` / `context_window`、vLLM 的 `max_model_len`，以及相应的最大输出字段。设置 `model_discovery = false` 可完全跳过目录请求；设置 `models_url` 可让发现请求访问与推理 `base_url` 不同的目录地址。同源目录会继承推理鉴权、请求头和 query 参数；跨域目录默认不会收到这些信息，只有确认目录可信时才应设置 `models_inherit_request_config = true`。直接写在 `models_url` 中的 query 参数始终保留。会话创建不会等待自动发现；sampler 会在处理首个已排队请求前完成目录解析，同时仍会立即处理取消命令。模型目录不可用、没有匹配模型或没有能力字段时会静默回退；显式配置始终优先于自动发现。每次请求还会按估算的剩余上下文限制已配置或已发现的最大输出，并为 provider 的聊天模板保留安全余量。上下文超限错误会触发一次历史压缩，但不会从推理响应头或错误文本反向修改模型能力。输出侧 token 截断会单独报错，不会触发历史压缩。
 
-没有 `[[providers]]` 的文件仍是隐式这一家 provider：顶层连接键和 `[[models]]` 都属于它。`[[providers]]` 用来登记具名 provider；每一家重复那些连接字段，模型写在 `[[providers.models]]` 下。具名 provider 的密钥用自己的 `api_key`；没写 `api_key` 时用 `api_key_env`。`NANOBUILD_API_KEY` 仍只补给隐式 provider。`/model` 的选择器来自该文件，不从 `{base_url}/models` 填充。隐式 provider 缺 `[[models]]` 时名单只有当前会话模型一行。`/model` 只改当前会话，不写回文件。`/effort` 改当前会话，并把选中的档写回该模型的 `thinking_level`，下次启动从这里开始。条目上可选的 `context_window` / `max_completion_tokens` 在切换时作为用户覆盖生效；否则 `model_discovery` 仍可只为**已选中**模型补窗口。
+没有 `[[providers]]` 的文件仍是隐式这一家 provider：顶层连接键和 `[[models]]` 都属于它。`[[providers]]` 用来登记具名 provider；每一家重复那些连接字段，模型写在 `[[providers.models]]` 下。具名 provider 的密钥用自己的 `api_key`；没写 `api_key` 时用 `api_key_env`。`TANDRIO_API_KEY` 仍只补给隐式 provider。`/model` 的选择器来自该文件，不从 `{base_url}/models` 填充。隐式 provider 缺 `[[models]]` 时名单只有当前会话模型一行。`/model` 只改当前会话，不写回文件。`/effort` 改当前会话，并把选中的档写回该模型的 `thinking_level`，下次启动从这里开始。条目上可选的 `context_window` / `max_completion_tokens` 在切换时作为用户覆盖生效；否则 `model_discovery` 仍可只为**已选中**模型补窗口。
 
 会话落盘：
 
 ```text
-~/.nanobuild/sessions/<cwd-sha256 前 16 位十六进制>/<uuidv7>.jsonl
+~/.tandrio/sessions/<cwd-sha256 前 16 位十六进制>/<uuidv7>.jsonl
 ```
 
-`--resume` 按 mtime（同毫秒再按文件名）取该目录最新一份**有 User 回合**的文件；`--resume <id>` 按完整 stem 或唯一前缀选会话，空文件也可以。加载时用**当前**渲染的 system prompt 替换历史第一条 `System`（日期、cwd、`AGENTS.md` 可能已变）。无头续最新会话：`nanobuild --resume -p "..."`。会话里 `/resume` 只列出该 cwd 里有 User 回合的会话（标题来自最后一次 `/rename`，否则第一句用户话，副标题是相对 mtime）。可用 ←/→ 展开会话详情。已经堆着的 Untitled 空文件仍留在磁盘上，但不进列表。叠层里打字按标题过滤；`d` 再 `y` 删除选中的列出会话及其 sidecar。启动后若从未发送 User 就 `/resume` 切走或退出，这份空 JSONL 会被删除；在空会话上 `/new`/`/clear` 会复用当前文件，不会再建一份。rewind sidecar（`*.jsonl.rewind_points`）不是会话。
+`--resume` 按 mtime（同毫秒再按文件名）取该目录最新一份**有 User 回合**的文件；`--resume <id>` 按完整 stem 或唯一前缀选会话，空文件也可以。加载时用**当前**渲染的 system prompt 替换历史第一条 `System`（日期、cwd、`AGENTS.md` 可能已变）。无头续最新会话：`tandrio --resume -p "..."`。会话里 `/resume` 只列出该 cwd 里有 User 回合的会话（标题来自最后一次 `/rename`，否则第一句用户话，副标题是相对 mtime）。可用 ←/→ 展开会话详情。已经堆着的 Untitled 空文件仍留在磁盘上，但不进列表。叠层里打字按标题过滤；`d` 再 `y` 删除选中的列出会话及其 sidecar。启动后若从未发送 User 就 `/resume` 切走或退出，这份空 JSONL 会被删除；在空会话上 `/new`/`/clear` 会复用当前文件，不会再建一份。rewind sidecar（`*.jsonl.rewind_points`）不是会话。
 
 JSONL 会话在第一次写入 route 之前保持 header 1 或 2，然后原子写成 header 3。usage meta sidecar 仍是 schema 2。header 大于 3 会被拒绝，文件保持原样。
 
@@ -224,7 +239,7 @@ Provider opaque state（Messages thinking signature、Responses 原始 output it
 
 ### MCP
 
-MCP 服务器只写在个人 `~/.nanobuild/config.toml`。本版本不读仓库 `.mcp.json` 或项目配置。若要跑项目本地的服务器，在个人配置里给该条设置 `cwd`。
+MCP 服务器只写在个人 `~/.tandrio/config.toml`。本版本不读仓库 `.mcp.json` 或项目配置。若要跑项目本地的服务器，在个人配置里给该条设置 `cwd`。
 
 每个表名是 **server id**：ASCII `[A-Za-z0-9_-]+`，不得含 `__`，与工具名拼成 `<server>__<tool>`（两段、合计最多 64 字符）。模型看到的是这个限定名；发给服务器的仍是原始 tool name。
 
@@ -233,7 +248,7 @@ MCP 服务器只写在个人 `~/.nanobuild/config.toml`。本版本不读仓库 
 每个服务器必须且只能设置 **`command`（stdio）或 `url`（Streamable HTTP）**。未知字段、非法名、空 command/url、超时越界会跳过该条并留下诊断，其他服务器继续启动。TOML 语法错误仍会让整份配置失败。
 
 ```toml
-# ~/.nanobuild/config.toml
+# ~/.tandrio/config.toml
 
 # stdio：拉起本地进程。command 是可执行文件，不是一段 shell。
 [mcp_servers.files]
@@ -295,23 +310,23 @@ action = "allow"
 
 本版本没有：MCP resources/prompts/sampling、MCP Apps、音频原生转发、跨会话连接池，也不能用斜杠命令回写 MCP 配置。
 
-联合自动化验证（2026-09-09）：`cargo test -p shell --test extensions_e2e` 与 `cargo test -p nanobuild extensions_e2e_tests`，仅打 loopback `mcp_fixture_server` / `fixture_fault` 和脚本化的 Chat Completions / Responses / Messages。未连接真实 MCP 登录或付费模型。该次运行**没有**手动驱动交互 TUI 的 `/mcps` reconnect、`/skills review`、Ctrl-C、clear/resume 和窄终端布局。
+联合自动化验证（2026-09-09）：`cargo test -p shell --test extensions_e2e` 与 `cargo test -p tandrio extensions_e2e_tests`，仅打 loopback `mcp_fixture_server` / `fixture_fault` 和脚本化的 Chat Completions / Responses / Messages。未连接真实 MCP 登录或付费模型。该次运行**没有**手动驱动交互 TUI 的 `/mcps` reconnect、`/skills review`、Ctrl-C、clear/resume 和窄终端布局。
 
 ### Skill
 
-Skill 是含 `SKILL.md` 的目录。会话启动和 `/skills reload` 时发现。nanobuild **不会**下载 Skill，需要你自己把目录放到磁盘上。
+Skill 是含 `SKILL.md` 的目录。会话启动和 `/skills reload` 时发现。Tandrio **不会**下载 Skill，需要你自己把目录放到磁盘上。
 
-扫描顺序（较近层覆盖较远层；同层 `.nanobuild/skills` 优先于 `.agents/skills`）：
+扫描顺序（较近层覆盖较远层；同层 `.tandrio/skills` 优先于 `.agents/skills`）：
 
-1. 从会话 cwd 沿祖先到 git root（没有 git root 时只扫 cwd）：每层先 `.nanobuild/skills`，再 `.agents/skills`
-2. `$NANOBUILD_HOME/skills`（未设 `NANOBUILD_HOME` 时为 `~/.nanobuild/skills`）
+1. 从会话 cwd 沿祖先到 git root（没有 git root 时只扫 cwd）：每层先 `.tandrio/skills`，再 `.agents/skills`
+2. `$TANDRIO_HOME/skills`（未设 `TANDRIO_HOME` 时为 `~/.tandrio/skills`）
 3. `~/.agents/skills`
 4. `[skills].paths`，按配置顺序
 
 显式 `paths` 相对 `config.toml` 所在目录，`~/` 展开为用户 home。可以指向技能根目录，也可以指向单个 `SKILL.md`。目录遍历不跟随符号链接；显式根会先 canonicalize。
 
 ```toml
-# ~/.nanobuild/config.toml
+# ~/.tandrio/config.toml
 [skills]
 enabled = true
 paths = ["~/team-skills", "/absolute/path/special/SKILL.md"]
@@ -329,9 +344,9 @@ disabled = ["deploy"]
 新建一个 Skill：
 
 ```text
-~/.nanobuild/skills/review/SKILL.md
+~/.tandrio/skills/review/SKILL.md
 # 或在仓库里：
-.nanobuild/skills/review/SKILL.md
+.tandrio/skills/review/SKILL.md
 ```
 
 ```markdown
@@ -377,7 +392,7 @@ disable-model-invocation: false
 ## 仓库目录
 
 ```text
-nanobuild/
+tandrio/
 ├── Cargo.toml                 # workspace：members 与共享依赖
 ├── Cargo.lock
 ├── rust-toolchain.toml        # 钉死 1.88.0，带 rustfmt / clippy
@@ -391,7 +406,7 @@ nanobuild/
 │   ├── agent/
 │   ├── chat/
 │   ├── shell/
-│   └── nanobuild/             # `nanobuild` 二进制
+│   └── tandrio/             # `tandrio` 二进制
 └── docs/
     └── superpowers/
         ├── specs/             # MVP 设计
@@ -416,7 +431,7 @@ chat    → protocol
 sampler → protocol
 ```
 
-`nanobuild` 二进制是组合根：除了 `shell`，还直接依赖 `agent` / `chat` / `sampler` / `mcp` / `protocol` / `tools`（CLI 配置、续会话路径、`AgentDefinition`、`PermissionHandle` 实现）。库 crate 仍不得反向依赖二进制。
+`tandrio` 二进制是组合根：除了 `shell`，还直接依赖 `agent` / `chat` / `sampler` / `mcp` / `protocol` / `tools`（CLI 配置、续会话路径、`AgentDefinition`、`PermissionHandle` 实现）。库 crate 仍不得反向依赖二进制。
 
 ```mermaid
 flowchart BT
@@ -434,7 +449,7 @@ flowchart BT
   shell --> tools
   shell --> protocol
   shell --> mcp
-  bin[nanobuild] --> shell
+  bin[tandrio] --> shell
   bin --> agent
   bin --> chat
   bin --> sampler
@@ -443,7 +458,7 @@ flowchart BT
   bin --> mcp
 ```
 
-`PermissionHandle` 的 trait 在 `tools`。二进制 crate 把会话界面或无头实现注入 `SessionActor`。因此 `nanobuild` 依赖 `tools` 但不会成环。
+`PermissionHandle` 的 trait 在 `tools`。二进制 crate 把会话界面或无头实现注入 `SessionActor`。因此 `tandrio` 依赖 `tools` 但不会成环。
 
 ## 各 crate 职责
 
@@ -456,7 +471,7 @@ flowchart BT
 | `agent` | `AgentDefinition`、`AgentBuilder`、`Agent`、system prompt 与 `AGENTS.md` |
 | `chat` | `ChatStateHandle` / actor、JSONL 追加、`build_request`、会话路径 |
 | `shell` | `AgentHost`、`SessionActor`、turn loop（stationarity + 可选 `--max-turns`） |
-| `nanobuild` | CLI、配置、会话界面、无头 `-p` |
+| `tandrio` | CLI、配置、会话界面、无头 `-p` |
 
 ### `crates/protocol`
 
@@ -515,7 +530,7 @@ src/
 ├── config.rs      # AgentDefinition、PermissionMode、PromptMode
 ├── builder.rs     # AgentBuilder；ToolBridge 可注入
 ├── agent.rs       # 渲染后的 system prompt + Arc<ToolBridge>
-└── prompt.rs      # 内置 prompt；AGENTS.md 从 ~/.nanobuild 再从 cwd 走到 git 根
+└── prompt.rs      # 内置 prompt；AGENTS.md 从 ~/.tandrio 再从 cwd 走到 git 根
 ```
 
 ### `crates/chat`
@@ -544,7 +559,7 @@ src/
     └── mod.rs      # RunningTurn、TurnCtx
 ```
 
-### `crates/nanobuild`（二进制）
+### `crates/tandrio`（二进制）
 
 ```text
 src/
@@ -578,7 +593,7 @@ CLI  ─┬─ 无 -p → SessionUi
 ## 运行时文件
 
 ```text
-~/.nanobuild/                         # 或 $NANOBUILD_HOME
+~/.tandrio/                         # 或 $TANDRIO_HOME
 ├── config.toml                       # MCP 服务器、[skills]、[[providers]] 和 [[models]] 写在这里
 ├── skills/                           # 用户级 Skill（每个目录一份 SKILL.md）
 └── sessions/
@@ -587,12 +602,12 @@ CLI  ─┬─ 无 -p → SessionUi
             （另有 <uuidv7>.jsonl.rewind_points sidecar，不列入会话列表）
 
 # 若存在也会被发现：
-<仓库>/.nanobuild/skills/
+<仓库>/.tandrio/skills/
 <仓库>/.agents/skills/
 ~/.agents/skills/
 ```
 
-`~/.nanobuild/`（或 `$NANOBUILD_HOME`）以及 git 根到 cwd 路径上的 `AGENTS.md` 会拼进 system prompt（没有 git 根则只看 cwd）。只认文件名 `AGENTS.md`。工具首次访问启动链之外的目录时，若有 git 根且文件未被 gitignore，会注入只含路径的 system reminder，由模型自行决定是否读取。不扫描 `Claude.md` 或其他规则目录。
+`~/.tandrio/`（或 `$TANDRIO_HOME`）以及 git 根到 cwd 路径上的 `AGENTS.md` 会拼进 system prompt（没有 git 根则只看 cwd）。只认文件名 `AGENTS.md`。工具首次访问启动链之外的目录时，若有 git 根且文件未被 gitignore，会注入只含路径的 system reminder，由模型自行决定是否读取。不扫描 `Claude.md` 或其他规则目录。
 
 ## 开发
 

@@ -29,7 +29,7 @@
 
 采用现有架构上的轻量扩展，不复制 Grok Build 的完整 `ScrollbackState`：
 
-- `nanobuild-shell` 只提供 actor 实际掌握的操作事件和现有采样、工具事件。
+- `tandrio-shell` 只提供 actor 实际掌握的操作事件和现有采样、工具事件。
 - `session_ui` 负责把 `/resume`、`/clear` 等 UI 编排操作转换为显式 view 状态，并确保等待过程仍在 `tokio::select!` 内并发推进。
 - `TranscriptModel` 管理稳定条目 ID、内容、完成状态和默认折叠状态，不管理终端坐标。
 - `TuiView` 管理焦点、选择、滚动锚点、卡片、鼠标命中区、短暂提示和实际绘制。
@@ -412,19 +412,19 @@ tiny-terminal 使用显式模式，不再试图同时满足互斥的最小高度
 预计新增或调整：
 
 ```text
-crates/nanobuild-shell/src/session/events.rs    SessionOperation 与 operation events
-crates/nanobuild-shell/src/session/{compact,rewind,...}.rs
+crates/tandrio-shell/src/session/events.rs    SessionOperation 与 operation events
+crates/tandrio-shell/src/session/{compact,rewind,...}.rs
                                                 actor lifecycle emission
-crates/nanobuild/src/session_ui.rs              非阻塞 session replace、UiOperation
-crates/nanobuild/src/tui/app.rs                 焦点、命中区、锚点、动态布局
-crates/nanobuild/src/tui/card.rs                共用 card 几何与渲染
-crates/nanobuild/src/tui/clipboard.rs           可注入剪贴板
-crates/nanobuild/src/tui/transcript.rs          EntryId、折叠、reasoning 正文
-crates/nanobuild/src/tui/turn_status.rs         operation/turn 总状态
-crates/nanobuild/src/tui/markdown.rs            span 解析
-crates/nanobuild/src/tui/wrap.rs                span-aware wrapping
-crates/nanobuild/src/tui/render.rs              rich spans、折叠块、提示
-Cargo.toml / crates/nanobuild/Cargo.toml         `unicode-segmentation` 与剪贴板 worker 所需依赖
+crates/tandrio/src/session_ui.rs              非阻塞 session replace、UiOperation
+crates/tandrio/src/tui/app.rs                 焦点、命中区、锚点、动态布局
+crates/tandrio/src/tui/card.rs                共用 card 几何与渲染
+crates/tandrio/src/tui/clipboard.rs           可注入剪贴板
+crates/tandrio/src/tui/transcript.rs          EntryId、折叠、reasoning 正文
+crates/tandrio/src/tui/turn_status.rs         operation/turn 总状态
+crates/tandrio/src/tui/markdown.rs            span 解析
+crates/tandrio/src/tui/wrap.rs                span-aware wrapping
+crates/tandrio/src/tui/render.rs              rich spans、折叠块、提示
+Cargo.toml / crates/tandrio/Cargo.toml         `unicode-segmentation` 与剪贴板 worker 所需依赖
 ```
 
 若实施时现有 compact/rewind 文件边界不同，operation event 放在真正拥有起止路径的 actor 模块中；不得为了匹配本表做无关拆分。

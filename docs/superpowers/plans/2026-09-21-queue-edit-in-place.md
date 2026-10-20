@@ -6,7 +6,7 @@
 
 **Architecture:** Actor `queue_edit_hold: Option<String>` skips `start_next_queued` while set. `QueueBeginEdit` / `QueueAbortEdit` / `QueueEdit` mutate or release the hold. TUI `editing_queue` stashes the composer draft; `e` no longer emits `QueueTake`. Composer Enter/Esc while editing map to `QueueEdit` / `QueueAbortEdit`, not `Line` / rewind.
 
-**Tech Stack:** Rust `shell` session actor + `nanobuild` TUI (`tui/app.rs`, `tui/overlays/queue.rs`, `session_ui/input.rs`). Headless `TuiView` tests and `crates/shell/tests/turn_loop.rs`.
+**Tech Stack:** Rust `shell` session actor + `tandrio` TUI (`tui/app.rs`, `tui/overlays/queue.rs`, `session_ui/input.rs`). Headless `TuiView` tests and `crates/shell/tests/turn_loop.rs`.
 
 ## Global Constraints
 
@@ -26,7 +26,7 @@
 - Do not copy Grok dirty-lock, EditConfirm, shared-queue hold-edit RPC, dual queue, or in-cell editing.
 - Footer stays Unfocused `queued N`. Do not add `Enter save · Esc discard`.
 - Keep `QueueTake` actor API; TUI `e` must not call it. NullView stays list-less.
-- One cargo invocation, at most one TESTNAME. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`.
+- One cargo invocation, at most one TESTNAME. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
 
 ## File map
@@ -37,13 +37,13 @@
 | `crates/shell/src/session/handle.rs` | send helpers |
 | `crates/shell/src/session/actor.rs` | `queue_edit_hold`, `maybe_start_next`, edit/abort, hold-on-remove |
 | `crates/shell/tests/turn_loop.rs` | actor drip-feed / save / skill / lease tests |
-| `crates/nanobuild/src/ui/input_event.rs` | `QueueBeginEdit` / `QueueAbortEdit` / `QueueEdit { .. then }` |
-| `crates/nanobuild/src/tui/overlays/queue.rs` | `e` → `QueueBeginEdit`; `editing` suffix |
-| `crates/nanobuild/src/tui/overlays/mod.rs` | unfocus on BeginEdit like today's Take |
-| `crates/nanobuild/src/tui/app.rs` | `pub(crate) editing_queue` session, composer intercept, `set_queue` vanish |
-| `crates/nanobuild/src/tui/transcript.rs` | `pub(crate) fn running_prompt_id(&self) -> Option<&str>` |
-| `crates/nanobuild/src/session_ui/input.rs` | dispatch new events |
-| `crates/nanobuild/src/session_ui_tests.rs` | exhaustive `SessionCommand` matches compile |
+| `crates/tandrio/src/ui/input_event.rs` | `QueueBeginEdit` / `QueueAbortEdit` / `QueueEdit { .. then }` |
+| `crates/tandrio/src/tui/overlays/queue.rs` | `e` → `QueueBeginEdit`; `editing` suffix |
+| `crates/tandrio/src/tui/overlays/mod.rs` | unfocus on BeginEdit like today's Take |
+| `crates/tandrio/src/tui/app.rs` | `pub(crate) editing_queue` session, composer intercept, `set_queue` vanish |
+| `crates/tandrio/src/tui/transcript.rs` | `pub(crate) fn running_prompt_id(&self) -> Option<&str>` |
+| `crates/tandrio/src/session_ui/input.rs` | dispatch new events |
+| `crates/tandrio/src/session_ui_tests.rs` | exhaustive `SessionCommand` matches compile |
 
 ---
 
@@ -54,7 +54,7 @@
 - Modify: `crates/shell/src/session/handle.rs`
 - Modify: `crates/shell/src/session/actor.rs`
 - Modify: `crates/shell/tests/turn_loop.rs`
-- Modify: `crates/nanobuild/src/session_ui_tests.rs` (compile: add the three new commands to the existing ignore or-pattern next to `QueueRemove`)
+- Modify: `crates/tandrio/src/session_ui_tests.rs` (compile: add the three new commands to the existing ignore or-pattern next to `QueueRemove`)
 
 **Interfaces:**
 - Consumes: `queued: VecDeque<QueuedPrompt>`, `start_next_queued()`, `take_queued()`, `fail_queue()`, `row_is_leased()`, `queued_text()`, `first_line_truncated()`, `publish_queue_state()`
@@ -676,7 +676,7 @@ async fn queue_edit_send_now_non_head_does_not_start_head_first() {
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop queue_edit_hold_blocks_drip_feed_until_abort
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop queue_edit_hold_blocks_drip_feed_until_abort
 ```
 
 Expected: FAIL compile (`QueueBeginEdit` missing) or FAIL assertion (A starts immediately).
@@ -710,13 +710,13 @@ Then one filter at a time for the other `queue_edit_*` names.
 - [ ] **Step 4: Run tests to verify they pass**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop queue_edit
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop queue_edit
 ```
 
 Expected: PASS (all `queue_edit_*` in that file). Then:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test turn_loop queue_take
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test turn_loop queue_take
 ```
 
 Expected: PASS (Take still works).
@@ -724,7 +724,7 @@ Expected: PASS (Take still works).
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/shell/src/session/commands.rs crates/shell/src/session/handle.rs crates/shell/src/session/actor.rs crates/shell/tests/turn_loop.rs crates/nanobuild/src/session_ui_tests.rs
+git add crates/shell/src/session/commands.rs crates/shell/src/session/handle.rs crates/shell/src/session/actor.rs crates/shell/tests/turn_loop.rs crates/tandrio/src/session_ui_tests.rs
 git commit -m "feat(shell): hold drip-feed while a queued row is edited"
 ```
 
@@ -733,12 +733,12 @@ git commit -m "feat(shell): hold drip-feed while a queued row is edited"
 ### Task 2: TUI `e` session + composer save/Esc + `editing` suffix
 
 **Files:**
-- Modify: `crates/nanobuild/src/ui/input_event.rs`
-- Modify: `crates/nanobuild/src/tui/overlays/queue.rs`
-- Modify: `crates/nanobuild/src/tui/overlays/mod.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/transcript.rs` (`pub(crate) fn running_prompt_id(&self) -> Option<&str>`)
-- Modify: `crates/nanobuild/src/session_ui/input.rs`
+- Modify: `crates/tandrio/src/ui/input_event.rs`
+- Modify: `crates/tandrio/src/tui/overlays/queue.rs`
+- Modify: `crates/tandrio/src/tui/overlays/mod.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/transcript.rs` (`pub(crate) fn running_prompt_id(&self) -> Option<&str>`)
+- Modify: `crates/tandrio/src/session_ui/input.rs`
 
 **Interfaces:**
 - Consumes: Task 1 `queue_begin_edit` / `queue_abort_edit` / `queue_edit`; `TuiView::set_input`; `slash_card_open()` / `mention_card_open()`; `try_handle_esc_policy`
@@ -769,7 +769,7 @@ QueueEdit {
 
 TUI `e` must **not** emit `QueueTake`. Keep the `QueueTake` InputEvent variant for session_ui/tests.
 
-- [ ] **Step 1: Write the failing tests** in `crates/nanobuild/src/tui/overlays/queue.rs` and `crates/nanobuild/src/tui/app.rs`.
+- [ ] **Step 1: Write the failing tests** in `crates/tandrio/src/tui/overlays/queue.rs` and `crates/tandrio/src/tui/app.rs`.
 
 Replace `queue_pane_e_emits_take` and `focused_e_unfocuses_without_hiding` (they expect `QueueTake`).
 
@@ -867,7 +867,7 @@ fn edit_empty_enter_is_noop() {
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib e_emits_begin_edit_not_take
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib e_emits_begin_edit_not_take
 ```
 
 Expected: FAIL (`QueueBeginEdit` missing or `e` still `QueueTake`).
@@ -936,27 +936,27 @@ Keep `QueueTake` arm.
 - [ ] **Step 4: Run tests to verify they pass**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib queue
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib queue
 ```
 
 Expected: PASS, including rewritten `e` tests. Then:
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib edit_enter_saves_in_place
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib edit_enter_saves_in_place
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib edit_esc_aborts
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib edit_esc_aborts
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib edit_empty_enter
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib edit_empty_enter
 ```
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/ui/input_event.rs crates/nanobuild/src/tui/overlays/queue.rs crates/nanobuild/src/tui/overlays/mod.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/transcript.rs crates/nanobuild/src/session_ui/input.rs
+git add crates/tandrio/src/ui/input_event.rs crates/tandrio/src/tui/overlays/queue.rs crates/tandrio/src/tui/overlays/mod.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/transcript.rs crates/tandrio/src/session_ui/input.rs
 git commit -m "feat(tui): edit queued rows in place from the composer"
 ```
 
@@ -965,9 +965,9 @@ git commit -m "feat(tui): edit queued rows in place from the composer"
 ### Task 3: Edges — same-row `e`, slash Enter, vanish, Send now, Ctrl+Enter, `d`
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/overlays/queue.rs` (only if slash test lives with handle_key)
-- Modify: `crates/nanobuild/src/session_ui_tests.rs` only if a new UI-loop test is added; prefer headless `TuiView` tests
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/overlays/queue.rs` (only if slash test lives with handle_key)
+- Modify: `crates/tandrio/src/session_ui_tests.rs` only if a new UI-loop test is added; prefer headless `TuiView` tests
 
 **Interfaces:**
 - Consumes: Task 2 `editing_queue`, `QueueEditThen`, `begin_queue_edit`, `restore_queue_edit_stash`
@@ -1173,7 +1173,7 @@ Slash open path is `handle_crossterm(key('/'))` (see `slash_yields_unfocused_que
 - [ ] **Step 2: Run one failing test**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib e_same_row_twice_is_noop
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib e_same_row_twice_is_noop
 ```
 
 Expected: FAIL (second `e` reloads original / clobbers stash).
@@ -1213,47 +1213,47 @@ Expected: FAIL (second `e` reloads original / clobbers stash).
 - [ ] **Step 4: Run tests**
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib e_same_row_twice_is_noop
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib e_same_row_twice_is_noop
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib e_other_row_keeps_outer_stash
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib e_other_row_keeps_outer_stash
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib edit_slash_enter
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib edit_slash_enter
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib set_queue_drops_editing_row
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib set_queue_drops_editing_row
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib set_queue_running_edited_id
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib set_queue_running_edited_id
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib send_now_editing_row
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib send_now_editing_row
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib edit_ctrl_enter_steers
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib edit_ctrl_enter_steers
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib delete_editing_row_restores_stash
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib delete_editing_row_restores_stash
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib send_now_other_row_keeps_edit_session
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib send_now_other_row_keeps_edit_session
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib delete_other_row_keeps_edit_session
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib delete_other_row_keeps_edit_session
 ```
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib queue
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib queue
 ```
 
 Expected: PASS.
@@ -1261,7 +1261,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/overlays/queue.rs crates/nanobuild/src/tui/overlays/mod.rs
+git add crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/overlays/queue.rs crates/tandrio/src/tui/overlays/mod.rs
 git commit -m "fix(tui): queue-edit slash, vanish, and send-now edges"
 ```
 

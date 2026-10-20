@@ -24,7 +24,7 @@
 - User image labels are `[attached image N]`, 1-based, per user message, immediately before each image. Tool image labels are `[tool image N from call ID {id}]`. In the id, escape `\` as `\\`, `]` as `\]`, CR/LF/tab as literal `\r`/`\n`/`\t`, and other ASCII control bytes as `\u{NN}`. The label stays on one line. `N` restarts at 1 for each encoded container.
 - Placeholder text is display only. Binding uses `ImageSpan.id`. Hand-typed `[Image: …]` is ordinary text.
 - `@` file mentions stay `FileRef`. Headless `-p` sends no images. Do not draw pixels. Do not download `http:` / `https:` URLs. Do not modify the user's source file.
-- Run one package/filter per cargo invocation; steps with several filters run them sequentially. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`. Library TUI tests use `cargo test -p nanobuild --lib --offline -- <filter>`.
+- Run one package/filter per cargo invocation; steps with several filters run them sequentially. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin tandrio`. Library TUI tests use `cargo test -p tandrio --lib --offline -- <filter>`.
 - If cargo reports a stale `shell` rlib, touch a file already being edited and rerun the same command. Do not commit a whitespace-only touch.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
 - rustc 1.85: name closure types when inference fails, and name lifetimes on returned spans.
@@ -52,14 +52,14 @@
 | `crates/mcp/src/output.rs` | Render prepared image refs; still omit audio and blobs |
 | `crates/mcp/src/adapter.rs` | Fit and store MCP images before render |
 | `crates/shell/src/session/commands.rs` | `image_spans` on prompt, skill, steer, queue, restore |
-| `crates/shell/src/session/handle.rs`, `crates/nanobuild/src/session_ui/overlay_build.rs` | Image-aware skill submission and shared image store access while preserving text-only callers |
-| `crates/shell/src/session/rewind_cmd.rs`, `crates/nanobuild/src/session_ui/event_loop.rs` | Mark rewound image turns and show reattachment notice |
-| `crates/nanobuild/src/tui/input_box.rs` | Chips, paste-path, history draft, submit |
-| `crates/nanobuild/src/ui/input_event.rs`, `crates/nanobuild/src/ui/session_view.rs` | Typed composer submission and image-aware drafts |
-| `crates/nanobuild/src/session_ui/input.rs`, `crates/nanobuild/src/session_ui/restore.rs`, `crates/nanobuild/src/session_ui/session_ops.rs` | Preserve spans through dispatch, queue edit, and Ctrl+C |
-| `crates/nanobuild/src/tui/app.rs`, `crates/nanobuild/src/tui/text_element.rs` | Route all composer submit paths and keep chip IDs in elements |
-| `crates/nanobuild/src/tui/clipboard.rs` | Image paste on macOS and Linux |
-| `crates/nanobuild/src/tui/slash.rs` | Help row |
+| `crates/shell/src/session/handle.rs`, `crates/tandrio/src/session_ui/overlay_build.rs` | Image-aware skill submission and shared image store access while preserving text-only callers |
+| `crates/shell/src/session/rewind_cmd.rs`, `crates/tandrio/src/session_ui/event_loop.rs` | Mark rewound image turns and show reattachment notice |
+| `crates/tandrio/src/tui/input_box.rs` | Chips, paste-path, history draft, submit |
+| `crates/tandrio/src/ui/input_event.rs`, `crates/tandrio/src/ui/session_view.rs` | Typed composer submission and image-aware drafts |
+| `crates/tandrio/src/session_ui/input.rs`, `crates/tandrio/src/session_ui/restore.rs`, `crates/tandrio/src/session_ui/session_ops.rs` | Preserve spans through dispatch, queue edit, and Ctrl+C |
+| `crates/tandrio/src/tui/app.rs`, `crates/tandrio/src/tui/text_element.rs` | Route all composer submit paths and keep chip IDs in elements |
+| `crates/tandrio/src/tui/clipboard.rs` | Image paste on macOS and Linux |
+| `crates/tandrio/src/tui/slash.rs` | Help row |
 | `Cargo.lock` | Stage with each dependency update |
 | `README.md`, `README.zh-CN.md` | Audio-only omission line plus a short limit note |
 
@@ -142,7 +142,7 @@ Update `user_item_deserializes_legacy_and_new_jsonl_lines` so the legacy URL ass
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --lib -- legacy_string_and_objects_round_trip`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --lib -- legacy_string_and_objects_round_trip`
 
 Expected: FAIL to compile because `image` or `ImageRef` is missing.
 
@@ -154,9 +154,9 @@ Expected: FAIL to compile because `image` or `ImageRef` is missing.
 
 - [ ] **Step 4: Run the tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --lib -- legacy_string_and_objects_round_trip`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --lib -- legacy_string_and_objects_round_trip`
 
-Expected: PASS. Then run `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --test messages -- user_images_encode_as_content_parts` and expect PASS. The encoder still treats a URL as `source.type = url` until Task 3.
+Expected: PASS. Then run `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --test messages -- user_images_encode_as_content_parts` and expect PASS. The encoder still treats a URL as `source.type = url` until Task 3.
 
 - [ ] **Step 5: Commit**
 
@@ -215,7 +215,7 @@ fn fit_rejects_bad_and_huge_inputs() {
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --lib -- tiny_png_passes_through_and_wide_png_shrinks`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --lib -- tiny_png_passes_through_and_wide_png_shrinks`
 
 Expected: FAIL because `fit_image` does not exist.
 
@@ -232,7 +232,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 - [ ] **Step 4: Run the tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --lib -- tiny_png_passes_through_and_wide_png_shrinks`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --lib -- tiny_png_passes_through_and_wide_png_shrinks`
 
 Expected: PASS. Then run the same command with filter `fit_rejects_bad_and_huge_inputs` and expect PASS.
 
@@ -270,7 +270,7 @@ Chat Completions user `content` is an array: text `look`, text `[attached image 
 
 - [ ] **Step 2: Run a test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --test chat_completions -- chat_tool_images_are_a_following_user_message`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --test chat_completions -- chat_tool_images_are_a_following_user_message`
 
 Expected: FAIL because the synthetic user message is absent.
 
@@ -284,11 +284,11 @@ Group Chat Completions tool messages by walking items in order. Flush a pending 
 
 Run each of these, one invocation at a time, and expect PASS:
 
-`CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --test messages -- messages_tool_image_is_base64_source`
+`CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --test messages -- messages_tool_image_is_base64_source`
 
-`CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --test responses -- responses_tool_image_is_input_image`
+`CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --test responses -- responses_tool_image_is_input_image`
 
-`CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p protocol --offline --test chat_completions -- chat_tool_images_are_a_following_user_message`
+`CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p protocol --offline --test chat_completions -- chat_tool_images_are_a_following_user_message`
 
 - [ ] **Step 5: Commit**
 
@@ -350,7 +350,7 @@ Add a budget test: one user image and one tool-result image increase `estimate_i
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p sampler --offline --lib -- prepare_reads_a_live_path_and_rejects_a_missing_file`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p sampler --offline --lib -- prepare_reads_a_live_path_and_rejects_a_missing_file`
 
 Expected: FAIL because `prepare_images` does not exist.
 
@@ -366,7 +366,7 @@ Set `image_root` in `crates/chat/src/actor.rs::repair_and_build`, where `persist
 
 - [ ] **Step 4: Run the tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p sampler --offline --lib -- prepare_reads_a_live_path_and_rejects_a_missing_file`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p sampler --offline --lib -- prepare_reads_a_live_path_and_rejects_a_missing_file`
 
 Expected: PASS. Then run filter `twenty_first_image_is_rejected_before_partial_send` and the chat usage filter that names the new 6000-token test. Expect PASS.
 
@@ -426,7 +426,7 @@ Add a second test that fills the directory to 256 MiB with a sparse or repeated 
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p chat --offline --lib -- store_is_atomic_and_private_and_delete_removes_it`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p chat --offline --lib -- store_is_atomic_and_private_and_delete_removes_it`
 
 Expected: FAIL because `SessionImageStore` does not exist.
 
@@ -436,7 +436,7 @@ Create the directory only when missing. Refuse a symlink. On Unix open it as a d
 
 - [ ] **Step 4: Run the tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p chat --offline --lib -- store_is_atomic_and_private_and_delete_removes_it`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p chat --offline --lib -- store_is_atomic_and_private_and_delete_removes_it`
 
 Expected: PASS. Run the quota test and the symlink test the same way.
 
@@ -472,7 +472,7 @@ A scripted tool returns `ToolRunResult::new(true, "note", "sum").with_images(vec
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test image_tool_result -- tool_result_keeps_image_ref_apart_from_text`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test image_tool_result -- tool_result_keeps_image_ref_apart_from_text`
 
 Expected: FAIL to compile because `with_images` does not exist.
 
@@ -482,7 +482,7 @@ Expected: FAIL to compile because `with_images` does not exist.
 
 - [ ] **Step 4: Run the test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test image_tool_result -- tool_result_keeps_image_ref_apart_from_text`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test image_tool_result -- tool_result_keeps_image_ref_apart_from_text`
 
 Expected: PASS.
 
@@ -514,7 +514,7 @@ Use a 1×1 PNG named `pic.png`. `prompt_text` is `image/png 1x1\n{display_path}`
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p tools --offline --lib -- read_file_png_returns_snapshot_not_workspace_path`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tools --offline --lib -- read_file_png_returns_snapshot_not_workspace_path`
 
 Expected: FAIL because the tool still reads the PNG as lines.
 
@@ -526,9 +526,9 @@ Add `ChatStateHandle::persistent_path() -> Option<PathBuf>` backed by a separate
 
 - [ ] **Step 4: Run the test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p tools --offline --lib -- read_file_png_returns_snapshot_not_workspace_path`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tools --offline --lib -- read_file_png_returns_snapshot_not_workspace_path`
 
-Expected: PASS. Also run `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p chat --offline --lib -- cloned_handles_share_image_store` and expect PASS.
+Expected: PASS. Also run `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p chat --offline --lib -- cloned_handles_share_image_store` and expect PASS.
 
 - [ ] **Step 5: Commit**
 
@@ -558,7 +558,7 @@ A success result with text `hello`, one PNG image block of the tiny PNG as base6
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p mcp --offline --test output -- image_block_becomes_a_stored_ref`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p mcp --offline --test output -- image_block_becomes_a_stored_ref`
 
 Expected: FAIL because images are still only an omit line.
 
@@ -568,7 +568,7 @@ In `McpToolAdapter::call`, before `render_result`, enumerate `result.content`. F
 
 - [ ] **Step 4: Run the test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p mcp --offline --test output -- image_block_becomes_a_stored_ref`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p mcp --offline --test output -- image_block_becomes_a_stored_ref`
 
 Expected: PASS.
 
@@ -589,8 +589,8 @@ git commit -m "feat(mcp): forward image blocks as session snapshots"
 - Modify: `crates/shell/src/session/actor.rs`
 - Modify: `crates/shell/src/session/turn.rs`
 - Modify: `crates/shell/src/session/steer.rs`
-- Modify: `crates/nanobuild/src/session_ui/commands.rs`
-- Modify: `crates/nanobuild/src/headless.rs`
+- Modify: `crates/tandrio/src/session_ui/commands.rs`
+- Modify: `crates/tandrio/src/headless.rs`
 - Test: `crates/shell/tests/turn_loop.rs` or `crates/shell/tests/image_prompt.rs`
 
 **Interfaces:**
@@ -603,45 +603,45 @@ Submit a prompt whose text is `[Image: a.png] look` and whose one span covers th
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test image_prompt -- prompt_span_becomes_user_image`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test image_prompt -- prompt_span_becomes_user_image`
 
 Expected: FAIL to compile because `image_spans` is not a field.
 
 - [ ] **Step 3: Implement the fields**
 
-Add the field to each struct. Run `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo check -p shell --offline --tests` and `cargo check -p nanobuild --offline --lib`, and at every struct literal the compiler names, set `image_spans: Vec::new()`. Do not give the command enum a `Default`.
+Add the field to each struct. Run `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo check -p shell --offline --tests` and `cargo check -p tandrio --offline --lib`, and at every struct literal the compiler names, set `image_spans: Vec::new()`. Do not give the command enum a `Default`.
 
 `enqueue_prompt` calls `validate_image_spans` on the prompt text or the skill `original_input` before insert. Failure completes the oneshot with `TurnOutcome::Error { message: "image attachment state invalid" }` and does not queue. `process_conversation_turn` copies span images onto the `UserItem` in span order. Skill expansion still supplies `content`. `inject_pending_steers` does the same for the steer text. `QueuedPromptView` and `RestoredQueueItem` clone the spans. Headless `Prompt` passes an empty vector. `send_prompt` grows a sibling `send_prompt_with_images` that the TUI will call in Task 10. `SessionHandle::submit_skill` likewise grows `submit_skill_with_images`; the existing method passes an empty vector for text-only callers.
 
 - [ ] **Step 4: Run the test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test image_prompt -- prompt_span_becomes_user_image`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test image_prompt -- prompt_span_becomes_user_image`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/shell/src/session/commands.rs crates/shell/src/session/handle.rs crates/shell/src/session/actor.rs crates/shell/src/session/turn.rs crates/shell/src/session/steer.rs crates/shell/tests/image_prompt.rs crates/nanobuild/src/session_ui/commands.rs crates/nanobuild/src/headless.rs
+git add crates/shell/src/session/commands.rs crates/shell/src/session/handle.rs crates/shell/src/session/actor.rs crates/shell/src/session/turn.rs crates/shell/src/session/steer.rs crates/shell/tests/image_prompt.rs crates/tandrio/src/session_ui/commands.rs crates/tandrio/src/headless.rs
 git commit -m "feat(shell): attach image spans to prompts, skills, and steers"
 ```
 
-Stage only the shell and nanobuild files this task actually changed.
+Stage only the shell and Tandrio files this task actually changed.
 
 ---
 
 ### Task 10: Composer chips, paste-a-path, and history
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/text_element.rs`
-- Modify: `crates/nanobuild/src/tui/input_box.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs` (every composer submit path)
-- Modify: `crates/nanobuild/src/ui/input_event.rs`
-- Modify: `crates/nanobuild/src/ui/session_view.rs`
-- Modify: `crates/nanobuild/src/session_ui/input.rs`
-- Modify: `crates/nanobuild/src/session_ui/commands.rs`
-- Modify: `crates/nanobuild/src/session_ui/overlay_build.rs` (skill submission)
-- Test: `crates/nanobuild/src/tui/input_box.rs`, `crates/nanobuild/src/session_ui_tests.rs`
+- Modify: `crates/tandrio/src/tui/text_element.rs`
+- Modify: `crates/tandrio/src/tui/input_box.rs`
+- Modify: `crates/tandrio/src/tui/app.rs` (every composer submit path)
+- Modify: `crates/tandrio/src/ui/input_event.rs`
+- Modify: `crates/tandrio/src/ui/session_view.rs`
+- Modify: `crates/tandrio/src/session_ui/input.rs`
+- Modify: `crates/tandrio/src/session_ui/commands.rs`
+- Modify: `crates/tandrio/src/session_ui/overlay_build.rs` (skill submission)
+- Test: `crates/tandrio/src/tui/input_box.rs`, `crates/tandrio/src/session_ui_tests.rs`
 
 **Interfaces:**
 - Consumes: `ImageSpan`, `validate_image_spans`, `try_shift_image_spans`
@@ -659,7 +659,7 @@ Stage only the shell and nanobuild files this task actually changed.
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- insert_image_chip_is_not_a_typed_placeholder`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- insert_image_chip_is_not_a_typed_placeholder`
 
 Expected: FAIL because `insert_image` does not exist.
 
@@ -675,14 +675,14 @@ Keep `InputEvent::Line(String)` for text-only overlays and existing text-only be
 
 - [ ] **Step 4: Run the test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- insert_image_chip_is_not_a_typed_placeholder`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- insert_image_chip_is_not_a_typed_placeholder`
 
 Expected: PASS. Run the paste-path and history filters the same way.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/text_element.rs crates/nanobuild/src/tui/input_box.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/ui/input_event.rs crates/nanobuild/src/ui/session_view.rs crates/nanobuild/src/session_ui/input.rs crates/nanobuild/src/session_ui/commands.rs crates/nanobuild/src/session_ui/overlay_build.rs crates/nanobuild/src/session_ui_tests.rs
+git add crates/tandrio/src/tui/text_element.rs crates/tandrio/src/tui/input_box.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/ui/input_event.rs crates/tandrio/src/ui/session_view.rs crates/tandrio/src/session_ui/input.rs crates/tandrio/src/session_ui/commands.rs crates/tandrio/src/session_ui/overlay_build.rs crates/tandrio/src/session_ui_tests.rs
 git commit -m "feat(tui): add image chips and pasted image paths"
 ```
 
@@ -691,11 +691,11 @@ git commit -m "feat(tui): add image chips and pasted image paths"
 ### Task 11: Clipboard image paste
 
 **Files:**
-- Modify: `crates/nanobuild/Cargo.toml`
+- Modify: `crates/tandrio/Cargo.toml`
 - Modify: `Cargo.lock`
-- Modify: `crates/nanobuild/src/tui/clipboard.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs` (key handling and asynchronous completion)
-- Test: `crates/nanobuild/src/tui/clipboard.rs` and an input-box test with a fake clipboard
+- Modify: `crates/tandrio/src/tui/clipboard.rs`
+- Modify: `crates/tandrio/src/tui/app.rs` (key handling and asynchronous completion)
+- Test: `crates/tandrio/src/tui/clipboard.rs` and an input-box test with a fake clipboard
 
 **Interfaces:**
 - Consumes: `fit_image`, `SessionImageStore`, `InputBox::insert_image`
@@ -707,7 +707,7 @@ A fake clipboard returning PNG bytes makes Ctrl+V insert one `clipboard` chip an
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_v_inserts_clipboard_image_chip`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- ctrl_v_inserts_clipboard_image_chip`
 
 Expected: FAIL because the key still inserts nothing.
 
@@ -717,14 +717,14 @@ Handle `KeyCode::Char('v' | 'V')` when Control or Alt is set, including Shift, o
 
 - [ ] **Step 4: Run the test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_v_inserts_clipboard_image_chip`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- ctrl_v_inserts_clipboard_image_chip`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/Cargo.toml Cargo.lock crates/nanobuild/src/tui/clipboard.rs crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/Cargo.toml Cargo.lock crates/tandrio/src/tui/clipboard.rs crates/tandrio/src/tui/app.rs
 git commit -m "feat(tui): paste clipboard images with ctrl-v"
 ```
 
@@ -736,15 +736,15 @@ git commit -m "feat(tui): paste clipboard images with ctrl-v"
 - Modify: `crates/shell/src/session/actor.rs`
 - Modify: `crates/shell/src/session/commands.rs` (`RewindReport.had_images`)
 - Modify: `crates/shell/src/session/rewind_cmd.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/session_ui/commands.rs`
-- Modify: `crates/nanobuild/src/ui/input_event.rs`
-- Modify: `crates/nanobuild/src/ui/session_view.rs`
-- Modify: `crates/nanobuild/src/session_ui/input.rs`
-- Modify: `crates/nanobuild/src/session_ui/restore.rs`
-- Modify: `crates/nanobuild/src/session_ui/session_ops.rs`
-- Modify: `crates/nanobuild/src/session_ui/event_loop.rs` (rewind notice)
-- Test: `crates/nanobuild/src/session_ui_tests.rs` and `crates/shell/tests/image_prompt.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/session_ui/commands.rs`
+- Modify: `crates/tandrio/src/ui/input_event.rs`
+- Modify: `crates/tandrio/src/ui/session_view.rs`
+- Modify: `crates/tandrio/src/session_ui/input.rs`
+- Modify: `crates/tandrio/src/session_ui/restore.rs`
+- Modify: `crates/tandrio/src/session_ui/session_ops.rs`
+- Modify: `crates/tandrio/src/session_ui/event_loop.rs` (rewind notice)
+- Test: `crates/tandrio/src/session_ui_tests.rs` and `crates/shell/tests/image_prompt.rs`
 
 **Interfaces:**
 - Consumes: `QueuedPromptView.image_spans`, `RestoredQueueItem.image_spans`, `try_shift_image_spans`, `validate_image_spans`
@@ -756,7 +756,7 @@ Queue two prompts, each with one span. Ctrl+C restores `first\nsecond\ndraft`. T
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_c_restore_shifts_image_spans_per_segment`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- ctrl_c_restore_shifts_image_spans_per_segment`
 
 Expected: FAIL because restore still concatenates text only.
 
@@ -766,14 +766,14 @@ Expected: FAIL because restore still concatenates text only.
 
 - [ ] **Step 4: Run the test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- ctrl_c_restore_shifts_image_spans_per_segment`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- ctrl_c_restore_shifts_image_spans_per_segment`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/shell/src/session/actor.rs crates/shell/src/session/commands.rs crates/shell/src/session/rewind_cmd.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/session_ui/commands.rs crates/nanobuild/src/ui/input_event.rs crates/nanobuild/src/ui/session_view.rs crates/nanobuild/src/session_ui/input.rs crates/nanobuild/src/session_ui/restore.rs crates/nanobuild/src/session_ui/session_ops.rs crates/nanobuild/src/session_ui/event_loop.rs crates/nanobuild/src/session_ui_tests.rs crates/shell/tests/image_prompt.rs
+git add crates/shell/src/session/actor.rs crates/shell/src/session/commands.rs crates/shell/src/session/rewind_cmd.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/session_ui/commands.rs crates/tandrio/src/ui/input_event.rs crates/tandrio/src/ui/session_view.rs crates/tandrio/src/session_ui/input.rs crates/tandrio/src/session_ui/restore.rs crates/tandrio/src/session_ui/session_ops.rs crates/tandrio/src/session_ui/event_loop.rs crates/tandrio/src/session_ui_tests.rs crates/shell/tests/image_prompt.rs
 git commit -m "feat(tui): keep image chips through queue edit and ctrl-c"
 ```
 
@@ -782,10 +782,10 @@ git commit -m "feat(tui): keep image chips through queue edit and ctrl-c"
 ### Task 13: Help and README
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/slash.rs`
+- Modify: `crates/tandrio/src/tui/slash.rs`
 - Modify: `README.md`
 - Modify: `README.zh-CN.md`
-- Test: `crates/nanobuild/src/tui/slash.rs`
+- Test: `crates/tandrio/src/tui/slash.rs`
 
 **Interfaces:**
 - Consumes: the behavior from Tasks 1–12
@@ -797,7 +797,7 @@ Extend the help-row test so the Keyboard rows contain label `Ctrl+V / Alt+V` and
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- help_lists_clipboard_image_paste`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- help_lists_clipboard_image_paste`
 
 Expected: FAIL because the row is absent.
 
@@ -811,14 +811,14 @@ In `README.zh-CN.md`, replace `图像/音频原生转发` with `音频原生转�
 
 - [ ] **Step 4: Run the test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- help_lists_clipboard_image_paste`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- help_lists_clipboard_image_paste`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/slash.rs README.md README.zh-CN.md
+git add crates/tandrio/src/tui/slash.rs README.md README.zh-CN.md
 git commit -m "docs: describe image paste limits and the help key"
 ```
 

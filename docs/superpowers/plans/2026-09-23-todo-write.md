@@ -36,7 +36,7 @@ Use for any task with 3+ steps. Skip for trivial single-step work.
 - Visible item rows are `min(len, 6)`. More than 6 items: first 5 rows, then a `DIM` row ` … {len - 5} more`. Card height adds 3 for the top border, header, and bottom border. On a short terminal, shrink this band to 0 before shrinking `queue_list`. If the allocated height is shorter than the desired rows, paint the prefix of those desired rows.
 - Do not insert a transcript entry for `todo_write`. `ToolCallPrepared` and `ToolStarted` still finish the live assistant and the live thought. Replay of a `todo_write` tool result does not create a card and does not fill the pane.
 - `-p` still prints `todo_write: todos` and `todo_write ok` / `todo_write failed`. On `TodosUpdated`, write `prompt_text` to stderr and add a newline when it does not already end with one. On a failed `todo_write`, write the error preview the same way.
-- One cargo invocation per step, one filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`. Library TUI tests use `cargo test -p nanobuild --lib --offline -- <filter>`.
+- One cargo invocation per step, one filter. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. Never `cargo test --workspace`. Never `cargo test --bin tandrio`. Library TUI tests use `cargo test -p tandrio --lib --offline -- <filter>`.
 - If cargo reports a stale `shell` rlib, touch a file already being edited and rerun the same command. Do not commit a whitespace-only touch.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
 - rustc 1.85: name closure types when inference fails, and name lifetimes on returned spans.
@@ -56,19 +56,19 @@ Use for any task with 3+ steps. Skip for trivial single-step work.
 | `crates/shell/src/session/events.rs` | `TodosUpdated` |
 | `crates/shell/src/session/tool_calls.rs` | Emit the event before `ToolFinished` |
 | `crates/shell/tests/todo_write.rs` | Two calls share state; failure emits nothing |
-| `crates/nanobuild/src/headless.rs` | Print `prompt_text` and the failure body |
-| `crates/nanobuild/src/tui/transcript.rs` | Skip cards, close the live caret, skip replay |
-| `crates/nanobuild/src/tui/turn_status.rs` | `Updating todos…` and the new event arm |
-| `crates/nanobuild/src/tui/render.rs` | `tool_label` |
-| `crates/nanobuild/src/tui/todo_list.rs` | Row layout and colors |
-| `crates/nanobuild/src/tui/card.rs` | Band between status and queue |
-| `crates/nanobuild/src/tui/app.rs` | Store items, paint, ignore clicks |
-| `crates/nanobuild/src/tui/mod.rs` | Module |
-| `crates/nanobuild/src/ui/session_view.rs` | `clear_todos` default |
-| `crates/nanobuild/src/session_ui/session_ops.rs` | Clear on session replace |
-| `crates/nanobuild/tests/skills_cli.rs` | Builtin count 9 |
+| `crates/tandrio/src/headless.rs` | Print `prompt_text` and the failure body |
+| `crates/tandrio/src/tui/transcript.rs` | Skip cards, close the live caret, skip replay |
+| `crates/tandrio/src/tui/turn_status.rs` | `Updating todos…` and the new event arm |
+| `crates/tandrio/src/tui/render.rs` | `tool_label` |
+| `crates/tandrio/src/tui/todo_list.rs` | Row layout and colors |
+| `crates/tandrio/src/tui/card.rs` | Band between status and queue |
+| `crates/tandrio/src/tui/app.rs` | Store items, paint, ignore clicks |
+| `crates/tandrio/src/tui/mod.rs` | Module |
+| `crates/tandrio/src/ui/session_view.rs` | `clear_todos` default |
+| `crates/tandrio/src/session_ui/session_ops.rs` | Clear on session replace |
+| `crates/tandrio/tests/skills_cli.rs` | Builtin count 9 |
 | `crates/shell/tests/extensions_e2e.rs` | Builtin count 9 |
-| `crates/nanobuild/src/tui/overlays/permission.rs` | New layout field |
+| `crates/tandrio/src/tui/overlays/permission.rs` | New layout field |
 
 Do not add another display variant, a compaction reminder, or a file on disk. Ctrl+T only toggles the existing card.
 
@@ -264,7 +264,7 @@ mod tests {
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p tools --offline --lib todo_write_replace_orders_then_clears`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tools --offline --lib todo_write_replace_orders_then_clears`
 
 Expected: FAIL to compile because `apply_todos` is missing.
 
@@ -424,7 +424,7 @@ fn new_item(update: &TodoUpdate) -> TodoItem {
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p tools --offline --lib todo_write_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tools --offline --lib todo_write_`
 
 Expected: PASS, 9 tests.
 
@@ -445,7 +445,7 @@ git commit -m "feat: merge and replace the todo list"
 - Modify: `crates/tools/src/preview.rs`
 - Modify: `crates/agent/src/config.rs`
 - Modify: `crates/agent/tests/prompt.rs`
-- Modify: `crates/nanobuild/tests/skills_cli.rs`
+- Modify: `crates/tandrio/tests/skills_cli.rs`
 - Modify: `crates/shell/tests/extensions_e2e.rs`
 - Test: `crates/tools/src/implementations/todo.rs`
 
@@ -558,12 +558,12 @@ Add these imports to the existing test module: `use crate::{is_auto_allow, ToolB
 Update the existing counts:
 
 - `crates/agent/tests/prompt.rs`: append `"todo_write"` after `"kill_task"` and change `tool_definitions().len()` from 8 to 9.
-- `crates/nanobuild/tests/skills_cli.rs`: change the four `assert_eq!(handle.tool_definitions().len(), 8)` sites to 9. Change `len() > 8` in `model_invocable_skill_registers_load_skill` to `len() > 9`.
+- `crates/tandrio/tests/skills_cli.rs`: change the four `assert_eq!(handle.tool_definitions().len(), 8)` sites to 9. Change `len() > 8` in `model_invocable_skill_registers_load_skill` to `len() > 9`.
 - `crates/shell/tests/extensions_e2e.rs`: change `BUILTIN_TOOLS` to `[&str; 9]` and add `"todo_write"`. Change the three `len(), 8` assertions in `a1_no_mcp_no_model_skill_keeps_eight_tools_and_resumes` to 9.
 
 - [ ] **Step 2: Run a registration test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p tools --offline --lib todo_write_tool_shares_bridge_state_and_rejects_bad_args`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tools --offline --lib todo_write_tool_shares_bridge_state_and_rejects_bad_args`
 
 Expected: FAIL because `todo_write` is not registered.
 
@@ -639,21 +639,21 @@ pub use implementations::todo::{TodoItem, TodoStatus};
 Run these one at a time. Expected: PASS.
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p tools --offline --lib todo_write_
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p agent --offline --test prompt builtin_tools_are_the_mvp_names
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p agent --offline --test prompt tool_descriptions_stay_small
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test extensions_e2e a1_no_mcp_no_model_skill_keeps_eight_tools_and_resumes
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test skills_cli no_skill_dir_keeps_eight_builtins_without_load_skill
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test skills_cli enabled_false_registers_neither_entry
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test skills_cli user_only_skill_does_not_register_load_skill
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test skills_cli reload_adds_and_removes_load_skill
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --test skills_cli model_invocable_skill_registers_load_skill
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tools --offline --lib todo_write_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p agent --offline --test prompt builtin_tools_are_the_mvp_names
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p agent --offline --test prompt tool_descriptions_stay_small
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test extensions_e2e a1_no_mcp_no_model_skill_keeps_eight_tools_and_resumes
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --test skills_cli no_skill_dir_keeps_eight_builtins_without_load_skill
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --test skills_cli enabled_false_registers_neither_entry
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --test skills_cli user_only_skill_does_not_register_load_skill
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --test skills_cli reload_adds_and_removes_load_skill
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --test skills_cli model_invocable_skill_registers_load_skill
 ```
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/tools/src/implementations/todo.rs crates/tools/src/lib.rs crates/tools/src/bridge.rs crates/tools/src/permission.rs crates/tools/src/preview.rs crates/agent/src/config.rs crates/agent/tests/prompt.rs crates/nanobuild/tests/skills_cli.rs crates/shell/tests/extensions_e2e.rs
+git add crates/tools/src/implementations/todo.rs crates/tools/src/lib.rs crates/tools/src/bridge.rs crates/tools/src/permission.rs crates/tools/src/preview.rs crates/agent/src/config.rs crates/agent/tests/prompt.rs crates/tandrio/tests/skills_cli.rs crates/shell/tests/extensions_e2e.rs
 git commit -m "feat: register the todo_write tool"
 ```
 
@@ -662,8 +662,8 @@ git commit -m "feat: register the todo_write tool"
 **Files:**
 - Modify: `crates/shell/src/session/events.rs`
 - Modify: `crates/shell/src/session/tool_calls.rs` (`Coordinator::finish_once`)
-- Modify: `crates/nanobuild/src/tui/transcript.rs` (one ignore arm)
-- Modify: `crates/nanobuild/src/tui/turn_status.rs` (one ignore arm)
+- Modify: `crates/tandrio/src/tui/transcript.rs` (one ignore arm)
+- Modify: `crates/tandrio/src/tui/turn_status.rs` (one ignore arm)
 - Create: `crates/shell/tests/todo_write.rs`
 
 **Interfaces:**
@@ -830,7 +830,7 @@ async fn todo_write_duplicate_does_not_emit_or_change_state() {
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test todo_write todo_write_success_emits_snapshot_before_finish`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test todo_write todo_write_success_emits_snapshot_before_finish`
 
 Expected: FAIL because `TodosUpdated` does not exist.
 
@@ -864,26 +864,26 @@ In `turn_status.rs` the second `match event`, add `SessionEvent::TodosUpdated { 
 
 - [ ] **Step 4: Run the shell test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p shell --offline --test todo_write todo_write_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p shell --offline --test todo_write todo_write_`
 
 Expected: PASS, 2 tests.
 
-Also run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib tool_finished_without_started_creates_terminal_card`
+Also run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib tool_finished_without_started_creates_terminal_card`
 
 Expected: PASS. This only checks that the new match arm compiles and an unrelated card test still passes.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/shell/src/session/events.rs crates/shell/src/session/tool_calls.rs crates/shell/tests/todo_write.rs crates/nanobuild/src/tui/transcript.rs crates/nanobuild/src/tui/turn_status.rs
+git add crates/shell/src/session/events.rs crates/shell/src/session/tool_calls.rs crates/shell/tests/todo_write.rs crates/tandrio/src/tui/transcript.rs crates/tandrio/src/tui/turn_status.rs
 git commit -m "feat: emit the current todo list after todo_write"
 ```
 
 ### Task 4: Print the list in `-p`
 
 **Files:**
-- Modify: `crates/nanobuild/src/headless.rs`
-- Test: `crates/nanobuild/src/headless.rs` (`mod tests`)
+- Modify: `crates/tandrio/src/headless.rs`
+- Test: `crates/tandrio/src/headless.rs` (`mod tests`)
 
 **Interfaces:**
 - Consumes: `SessionEvent::TodosUpdated`, `SessionEvent::ToolFinished`
@@ -960,7 +960,7 @@ mod tests {
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib todo_write_headless_prints_prompt_and_failure_body`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib todo_write_headless_prints_prompt_and_failure_body`
 
 Expected: FAIL because `write_headless_event` does not exist.
 
@@ -970,22 +970,22 @@ Move the `match event` body in the headless loop into `write_headless_event`. `T
 
 - [ ] **Step 4: Run the test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib todo_write_headless_prints_prompt_and_failure_body`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib todo_write_headless_prints_prompt_and_failure_body`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/headless.rs
+git add crates/tandrio/src/headless.rs
 git commit -m "feat: print todo_write results in headless mode"
 ```
 
 ### Task 5: Keep `todo_write` out of the transcript
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/transcript.rs`
-- Test: `crates/nanobuild/src/tui/transcript.rs`
+- Modify: `crates/tandrio/src/tui/transcript.rs`
+- Test: `crates/tandrio/src/tui/transcript.rs`
 
 **Interfaces:**
 - Consumes: `SessionEvent` tool variants and `ConversationItem::assistant` / `tool_result`
@@ -1122,7 +1122,7 @@ fn todo_write_replay_skips_the_card() {
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib todo_write_does_not_insert_a_card_and_closes_live_assistant`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib todo_write_does_not_insert_a_card_and_closes_live_assistant`
 
 Expected: FAIL because a tool card is inserted.
 
@@ -1134,23 +1134,23 @@ In `replace_items`, before pushing a tool entry for an assistant tool call, `con
 
 - [ ] **Step 4: Run the tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib todo_write_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib todo_write_`
 
 Expected: PASS for `todo_write_does_not_insert_a_card_and_closes_live_assistant`, `todo_write_between_reads_leaves_them_adjacent`, and `todo_write_replay_skips_the_card`. The headless test from Task 4 also matches this filter and must still pass.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/transcript.rs
+git add crates/tandrio/src/tui/transcript.rs
 git commit -m "feat: omit todo_write cards from the transcript"
 ```
 
 ### Task 6: Status label while arguments stream
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/turn_status.rs`
-- Modify: `crates/nanobuild/src/tui/render.rs` (`tool_label`)
-- Test: `crates/nanobuild/src/tui/turn_status.rs` and `crates/nanobuild/src/tui/render.rs`
+- Modify: `crates/tandrio/src/tui/turn_status.rs`
+- Modify: `crates/tandrio/src/tui/render.rs` (`tool_label`)
+- Test: `crates/tandrio/src/tui/turn_status.rs` and `crates/tandrio/src/tui/render.rs`
 
 **Interfaces:**
 - Consumes: `writing_tool_label`, `tool_label`
@@ -1178,7 +1178,7 @@ fn tool_label_todo_write_is_todos() {
 
 - [ ] **Step 2: Run the test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib todo_write_arguments_say_updating_todos`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib todo_write_arguments_say_updating_todos`
 
 Expected: FAIL with `Preparing todo write…`.
 
@@ -1198,29 +1198,29 @@ In `tool_label`:
 
 - [ ] **Step 4: Run the tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib todo_write_arguments_say_updating_todos`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib todo_write_arguments_say_updating_todos`
 
-Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib tool_label_todo_write_is_todos`
+Then: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib tool_label_todo_write_is_todos`
 
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/turn_status.rs crates/nanobuild/src/tui/render.rs
+git add crates/tandrio/src/tui/turn_status.rs crates/tandrio/src/tui/render.rs
 git commit -m "feat: label todo_write while it is streaming"
 ```
 
 ### Task 7: Paint the list above the queue
 
 **Files:**
-- Create: `crates/nanobuild/src/tui/todo_list.rs`
-- Modify: `crates/nanobuild/src/tui/mod.rs`
-- Modify: `crates/nanobuild/src/tui/card.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/overlays/permission.rs`
-- Modify: `crates/nanobuild/src/ui/session_view.rs`
-- Modify: `crates/nanobuild/src/session_ui/session_ops.rs`
+- Create: `crates/tandrio/src/tui/todo_list.rs`
+- Modify: `crates/tandrio/src/tui/mod.rs`
+- Modify: `crates/tandrio/src/tui/card.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/overlays/permission.rs`
+- Modify: `crates/tandrio/src/ui/session_view.rs`
+- Modify: `crates/tandrio/src/session_ui/session_ops.rs`
 - Test: `todo_list.rs`, `card.rs`, `app.rs`, `session_ui/mod.rs`
 
 **Interfaces:**
@@ -1237,7 +1237,7 @@ git commit -m "feat: label todo_write while it is streaming"
 
 - [ ] **Step 1: Write the failing row tests**
 
-`crates/nanobuild/src/tui/todo_list.rs` does not exist yet. Create it with only the tests, and `pub mod todo_list;` in `tui/mod.rs`, so Step 2 fails on missing functions. The tests call `render_todo_list` and `todo_list_rows`.
+`crates/tandrio/src/tui/todo_list.rs` does not exist yet. Create it with only the tests, and `pub mod todo_list;` in `tui/mod.rs`, so Step 2 fails on missing functions. The tests call `render_todo_list` and `todo_list_rows`.
 
 ```rust
 #[cfg(test)]
@@ -1320,7 +1320,7 @@ Span 0 is the prefix `  {icon} ` and span 1 is the body, except the more-line, w
 
 - [ ] **Step 2: Run the row test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib todo_rows_use_status_icons_and_colors`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib todo_rows_use_status_icons_and_colors`
 
 Expected: FAIL to compile because `render_todo_list` is missing.
 
@@ -1334,7 +1334,7 @@ Each item row replaces `\n` and `\t` in `content` with a space. Prefix is `  {ic
 
 - [ ] **Step 4: Run the row tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib todo_rows_`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib todo_rows_`
 
 Expected: PASS, 3 tests.
 
@@ -1451,7 +1451,7 @@ fn apply_replaced_session_clears_todos_and_rewind_replace_keeps_them() {
 
 - [ ] **Step 6: Run the layout test to verify it fails**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib allocate_screen_places_todo_list_between_status_and_queue`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib allocate_screen_places_todo_list_between_status_and_queue`
 
 Expected: FAIL to compile because `todo_list_rows` is missing.
 
@@ -1492,17 +1492,17 @@ On left mouse-down, if `self.todo_list_area.contains(pos)` and the area height i
 Run these one at a time. Expected: PASS.
 
 ```bash
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib todo_rows_
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib allocate_screen_places_todo_list_between_status_and_queue
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib allocate_screen_shrinks_todo_list_before_queue
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib allocate_screen_places_queue_list_between_status_and_input
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib todo_list_paints_above_the_composer_and_ignores_clicks
-CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --offline --lib apply_replaced_session_clears_todos_and_rewind_replace_keeps_them
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib todo_rows_
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib allocate_screen_places_todo_list_between_status_and_queue
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib allocate_screen_shrinks_todo_list_before_queue
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib allocate_screen_places_queue_list_between_status_and_input
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib todo_list_paints_above_the_composer_and_ignores_clicks
+CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --offline --lib apply_replaced_session_clears_todos_and_rewind_replace_keeps_them
 ```
 
 - [ ] **Step 9: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/todo_list.rs crates/nanobuild/src/tui/mod.rs crates/nanobuild/src/tui/card.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/overlays/permission.rs crates/nanobuild/src/ui/session_view.rs crates/nanobuild/src/session_ui/session_ops.rs crates/nanobuild/src/session_ui/mod.rs
+git add crates/tandrio/src/tui/todo_list.rs crates/tandrio/src/tui/mod.rs crates/tandrio/src/tui/card.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/overlays/permission.rs crates/tandrio/src/ui/session_view.rs crates/tandrio/src/session_ui/session_ops.rs crates/tandrio/src/session_ui/mod.rs
 git commit -m "feat: show the todo list above the composer"
 ```

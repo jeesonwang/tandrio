@@ -183,7 +183,7 @@ fn servers(
 }
 
 fn write_skill(dir: &Path, name: &str, description: &str, body: &str) -> PathBuf {
-    let skill_dir = dir.join(".nanobuild").join("skills").join(name);
+    let skill_dir = dir.join(".tandrio").join("skills").join(name);
     std::fs::create_dir_all(&skill_dir).unwrap();
     let path = skill_dir.join("SKILL.md");
     std::fs::write(

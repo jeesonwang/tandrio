@@ -13,7 +13,7 @@
 
 | 项 | 行为 |
 | --- | --- |
-| 启动 | home `~/.nanobuild/AGENTS.md`（可用 `NANOBUILD_HOME` 覆盖）在前，然后 git 根→cwd 的 `AGENTS.md` 拼进 system prompt |
+| 启动 | home `~/.tandrio/AGENTS.md`（可用 `TANDRIO_HOME` 覆盖）在前，然后 git 根→cwd 的 `AGENTS.md` 拼进 system prompt |
 | 无 git 根 | 启动只读 cwd；**运行时发现关闭** |
 | 运行时 | 从访问路径向上走到 git 根，最多 10 层；目标不在 git 根下则跳过 |
 | 文件名 | 只认 `AGENTS.md`（不扫 `AGENT.md` / `CLAUDE.md` / rules 目录） |

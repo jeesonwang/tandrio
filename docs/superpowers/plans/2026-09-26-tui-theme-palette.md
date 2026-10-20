@@ -18,9 +18,9 @@
 - Same numeric color, different role, stays two fields: `ok` and `diff_insert` are both `#7EE787`; `failed` and `diff_delete` are both `#F85149`; `background` and `accent_blend_bg` are both `#030304`.
 - Do not replace `rgb(FG)` / `rgb(DIM)` / the other role constants at paint sites. Aliases cover them.
 - Do not add a settings row, a `ThemePreference` variant, or a light palette.
-- `pub use theme::*` in `crates/nanobuild/src/tui/mod.rs` already re-exports new public items. Do not add a second export list.
+- `pub use theme::*` in `crates/tandrio/src/tui/mod.rs` already re-exports new public items. Do not add a second export list.
 - rustc on PATH is 1.98. Do not set `RUSTC`. Do not use let-chains or `is_multiple_of`.
-- One cargo invocation per step, one filter, unless the filter is a shared prefix of the tests named in that step. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target`. `--offline`. `cargo test -p nanobuild --lib`. Never `cargo test --workspace`. Never `cargo test --bin nanobuild`.
+- One cargo invocation per step, one filter, unless the filter is a shared prefix of the tests named in that step. `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target`. `--offline`. `cargo test -p tandrio --lib`. Never `cargo test --workspace`. Never `cargo test --bin tandrio`.
 - Format only files the task edits. Do not stage rustfmt-only diffs in other files.
 - Stage explicit paths. Commit `<type>: <description>`. No co-author trailer.
 
@@ -28,13 +28,13 @@
 
 | File | Responsibility |
 | --- | --- |
-| `crates/nanobuild/src/tui/theme.rs` | `Palette`, `OSCURA`, role-constant aliases, `palette`, `todo` / `queue` derivation, `ThemePaint`, `theme_paint` |
-| `crates/nanobuild/src/tui/app.rs` | Import `theme_paint` so the app modules can call it |
-| `crates/nanobuild/src/tui/app/frame.rs` | Screen-clear style reads `theme_paint` |
-| `crates/nanobuild/src/tui/app/style.rs` | `body_text_fg` reads `theme_paint.body_fg` |
-| `crates/nanobuild/src/tui/app/paint_line.rs` | `dim_accent` and `cursor_pulse_bg` read `theme_paint` |
-| `crates/nanobuild/src/tui/turn_status.rs` | Sweep trough reads `theme_paint.blend_bg` |
-| `crates/nanobuild/src/tui/app/tests/composer.rs` | Terminal cursor background is `Color::Reset` |
+| `crates/tandrio/src/tui/theme.rs` | `Palette`, `OSCURA`, role-constant aliases, `palette`, `todo` / `queue` derivation, `ThemePaint`, `theme_paint` |
+| `crates/tandrio/src/tui/app.rs` | Import `theme_paint` so the app modules can call it |
+| `crates/tandrio/src/tui/app/frame.rs` | Screen-clear style reads `theme_paint` |
+| `crates/tandrio/src/tui/app/style.rs` | `body_text_fg` reads `theme_paint.body_fg` |
+| `crates/tandrio/src/tui/app/paint_line.rs` | `dim_accent` and `cursor_pulse_bg` read `theme_paint` |
+| `crates/tandrio/src/tui/turn_status.rs` | Sweep trough reads `theme_paint.blend_bg` |
+| `crates/tandrio/src/tui/app/tests/composer.rs` | Terminal cursor background is `Color::Reset` |
 | `docs/superpowers/specs/2026-09-23-todo-write-design.md` | One 修订 line: new themes extend `palette()` |
 | `docs/superpowers/specs/2026-09-24-tui-queue-card-design.md` | One 修订 line: queue colors derive from `Palette` |
 | `docs/superpowers/specs/2026-09-23-tui-settings-design.md` | One sentence on the existing 修订 line |
@@ -46,8 +46,8 @@ Do not edit painters that only name `FG`, `DIM`, `BRANCH`, and the other aliases
 ### Task 1: Palette, Oscura table, and derived card colors
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/theme.rs`
-- Test: `crates/nanobuild/src/tui/theme.rs` `mod tests`
+- Modify: `crates/tandrio/src/tui/theme.rs`
+- Test: `crates/tandrio/src/tui/theme.rs` `mod tests`
 
 **Interfaces:**
 - Consumes: `crate::config::ThemePreference`, existing `TodoPalette` and `QueuePalette` field layouts
@@ -124,7 +124,7 @@ Add this test inside `mod tests`. Import `palette` and `Palette` from `super`. L
 
 - [ ] **Step 2: Run the new test and confirm it fails to compile**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- oscura_palette_matches_the_role_constants`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- oscura_palette_matches_the_role_constants`
 
 Expected: FAIL compiling, `palette` or `Palette` not found.
 
@@ -280,16 +280,16 @@ Keep a short comment on `todo_palette` and `queue_palette`: both themes use `pal
 
 - [ ] **Step 4: Run the theme tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- theme::tests`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- theme::tests`
 
 Expected: PASS. The filter is the shared prefix of `oscura_palette_matches_the_role_constants`, `current_themes_share_the_oscura_queue_palette`, and `current_themes_share_the_oscura_todo_palette`.
 
 - [ ] **Step 5: Format and commit**
 
-Format `crates/nanobuild/src/tui/theme.rs` only.
+Format `crates/tandrio/src/tui/theme.rs` only.
 
 ```bash
-git add crates/nanobuild/src/tui/theme.rs
+git add crates/tandrio/src/tui/theme.rs
 git commit -m "refactor(tui): gather oscura colors onto Palette"
 ```
 
@@ -298,13 +298,13 @@ git commit -m "refactor(tui): gather oscura colors onto Palette"
 ### Task 2: Terminal exceptions go through ThemePaint
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/theme.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs` (import list around the `todo_palette` import)
-- Modify: `crates/nanobuild/src/tui/app/frame.rs` (clear style, about line 284)
-- Modify: `crates/nanobuild/src/tui/app/style.rs` (`body_text_fg`)
-- Modify: `crates/nanobuild/src/tui/app/paint_line.rs` (`dim_accent`, `cursor_pulse_bg`)
-- Modify: `crates/nanobuild/src/tui/turn_status.rs` (`sweep_spans` trough)
-- Test: `theme.rs` `mod tests`; `crates/nanobuild/src/tui/app/tests/composer.rs` (`cursor_pulse_bg` and `dim_accent` are already in scope there through `use super::*`)
+- Modify: `crates/tandrio/src/tui/theme.rs`
+- Modify: `crates/tandrio/src/tui/app.rs` (import list around the `todo_palette` import)
+- Modify: `crates/tandrio/src/tui/app/frame.rs` (clear style, about line 284)
+- Modify: `crates/tandrio/src/tui/app/style.rs` (`body_text_fg`)
+- Modify: `crates/tandrio/src/tui/app/paint_line.rs` (`dim_accent`, `cursor_pulse_bg`)
+- Modify: `crates/tandrio/src/tui/turn_status.rs` (`sweep_spans` trough)
+- Test: `theme.rs` `mod tests`; `crates/tandrio/src/tui/app/tests/composer.rs` (`cursor_pulse_bg` and `dim_accent` are already in scope there through `use super::*`)
 
 **Interfaces:**
 - Consumes: `palette`, `OSCURA` from Task 1
@@ -354,7 +354,7 @@ The last assert is the reason sweep may read `blend_bg`. Oscura sweep historical
 
 - [ ] **Step 2: Run the test and confirm it fails to compile**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- theme_paint_shares_the_oscura_palette`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- theme_paint_shares_the_oscura_palette`
 
 Expected: FAIL compiling, `theme_paint` not found.
 
@@ -395,13 +395,13 @@ pub fn theme_paint(theme: crate::config::ThemePreference) -> ThemePaint {
 
 - [ ] **Step 4: Run the `theme_paint` test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- theme_paint_shares_the_oscura_palette`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- theme_paint_shares_the_oscura_palette`
 
 Expected: PASS.
 
 - [ ] **Step 5: Wire the four existing theme branches**
 
-In `crates/nanobuild/src/tui/app.rs`, add `theme_paint` to the `use super::{queue_palette, todo_palette};` import.
+In `crates/tandrio/src/tui/app.rs`, add `theme_paint` to the `use super::{queue_palette, todo_palette};` import.
 
 In `frame.rs`, replace the `clear_style` match with:
 
@@ -485,7 +485,7 @@ Leave `TurnStatus::line` passing `ThemePreference::Oscura`.
 
 - [ ] **Step 6: Lock the terminal cursor and the dimmed diamond**
 
-In `crates/nanobuild/src/tui/app/tests/composer.rs`, add:
+In `crates/tandrio/src/tui/app/tests/composer.rs`, add:
 
 ```rust
 #[test]
@@ -522,25 +522,25 @@ fn terminal_dim_accent_blends_toward_black() {
 
 - [ ] **Step 7: Run the cursor tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- streaming_cursor`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- streaming_cursor`
 
 Expected: PASS. The filter covers `streaming_cursor_pulse_peaks_at_half_period`, `streaming_cursor_paints_while_responding`, and `streaming_cursor_terminal_background_resets`.
 
 - [ ] **Step 8: Run the dimmed-diamond test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- terminal_dim_accent_blends_toward_black`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- terminal_dim_accent_blends_toward_black`
 
 Expected: PASS.
 
 - [ ] **Step 9: Run the existing terminal-theme integration test**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- settings_terminal_theme_resets_bg_and_body_fg`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- settings_terminal_theme_resets_bg_and_body_fg`
 
 Expected: PASS. Terminal blank cells are `Color::Reset`, assistant text is `Color::Reset`, user text stays `FG`, the permission word stays `FAILED`, and switching back to Oscura restores `BACKGROUND` and `FG`.
 
 - [ ] **Step 10: Run the sweep tests**
 
-Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/nanobuild/target cargo test -p nanobuild --lib --offline -- sweep_spans`
+Run: `CARGO_TARGET_DIR=/Users/wjs/work/ossp/tandrio/target cargo test -p tandrio --lib --offline -- sweep_spans`
 
 Expected: PASS. The filter is the shared prefix of the existing `sweep_spans_*` tests.
 
@@ -550,13 +550,13 @@ Format only the files this task edited.
 
 ```bash
 git add \
-  crates/nanobuild/src/tui/theme.rs \
-  crates/nanobuild/src/tui/app.rs \
-  crates/nanobuild/src/tui/app/frame.rs \
-  crates/nanobuild/src/tui/app/style.rs \
-  crates/nanobuild/src/tui/app/paint_line.rs \
-  crates/nanobuild/src/tui/turn_status.rs \
-  crates/nanobuild/src/tui/app/tests/composer.rs
+  crates/tandrio/src/tui/theme.rs \
+  crates/tandrio/src/tui/app.rs \
+  crates/tandrio/src/tui/app/frame.rs \
+  crates/tandrio/src/tui/app/style.rs \
+  crates/tandrio/src/tui/app/paint_line.rs \
+  crates/tandrio/src/tui/turn_status.rs \
+  crates/tandrio/src/tui/app/tests/composer.rs
 ```
 
 ```bash

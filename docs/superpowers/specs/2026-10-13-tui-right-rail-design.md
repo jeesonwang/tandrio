@@ -317,7 +317,7 @@ Changes 的运行时记录按 `parent_session_id` 管理，并有独立的持久
 
 ### 6.5 实现边界
 
-绘制放在新的 `crates/nanobuild/src/tui/rail.rs`。分栏矩形留在 `card.rs` 的 `ScreenLayout` 和 `allocate_screen`。`frame.rs` 在右栏打开时把 Todo 画进栏内矩形，左栈 Todo 高度为 0；使用最终宽度同步对话缓存和几何。鼠标命中使用栏内 Todo 的实际矩形，并按第 5 节区分手势起点和弹层捕获。轻量后台查询放在 `tools` 的任务登记和 `shell` 的句柄里，采样与重置接在现有会话事件循环及会话替换路径上。Changes 的可选写入观察接在受支持的内置写工具上，记录及父子归属放在运行时，附属文件存取接在会话持久化模块；视图只接收元数据快照。
+绘制放在新的 `crates/tandrio/src/tui/rail.rs`。分栏矩形留在 `card.rs` 的 `ScreenLayout` 和 `allocate_screen`。`frame.rs` 在右栏打开时把 Todo 画进栏内矩形，左栈 Todo 高度为 0；使用最终宽度同步对话缓存和几何。鼠标命中使用栏内 Todo 的实际矩形，并按第 5 节区分手势起点和弹层捕获。轻量后台查询放在 `tools` 的任务登记和 `shell` 的句柄里，采样与重置接在现有会话事件循环及会话替换路径上。Changes 的可选写入观察接在受支持的内置写工具上，记录及父子归属放在运行时，附属文件存取接在会话持久化模块；视图只接收元数据快照。
 
 ## 7. 验收
 

@@ -3,7 +3,7 @@
 日期：2026-09-11  
 状态：待审核  
 范围：transcript 里 User/Assistant 的本地钟点；header「已用 / 窗口」两档变色；所有 8 行 overlay 的滚动条。  
-参考：Grok / Codex 回放时间与 context 预警；nanobuild 已有 `mtime` 相对时间（resume 列表）和 `MAX_BODY_ROWS = 8`。  
+参考：Grok / Codex 回放时间与 context 预警；Tandrio 已有 `mtime` 相对时间（resume 列表）和 `MAX_BODY_ROWS = 8`。\
 姊妹 spec：`2026-09-11-tui-copy-status-model-design.md`、`2026-09-11-tui-session-rename-design.md`、`2026-09-11-tui-file-mentions-design.md`、`2026-09-11-tui-queue-pane-design.md`。
 
 ## 1. 目标与非目标

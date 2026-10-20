@@ -602,7 +602,7 @@ async fn initialize_lists_pages_and_calls_over_sse() {
 #[tokio::test]
 async fn token_reaches_target_and_host_secret_is_not_sent() {
     let fixture = RunningFixture::spawn(FixtureMode::Json).await;
-    let token_key = format!("NANOBUILD_MCP_HTTP_TOKEN_{}", std::process::id());
+    let token_key = format!("TANDRIO_MCP_HTTP_TOKEN_{}", std::process::id());
     std::env::set_var(&token_key, "fixture-secret");
     std::env::set_var("SAMPLER_SECRET", "sampler-secret-value");
     let mut config = http_config(&fixture.url);
@@ -691,7 +691,7 @@ async fn redirect_is_not_followed_and_does_not_leak_cross_origin() {
     origin_state.location = Some(target.url.clone());
     let origin = spawn_fixture(origin_state).await;
     let mut config = http_config(&origin.url);
-    let token_key = format!("NANOBUILD_MCP_HTTP_REDIRECT_{}", std::process::id());
+    let token_key = format!("TANDRIO_MCP_HTTP_REDIRECT_{}", std::process::id());
     std::env::set_var(&token_key, "redirect-secret");
     config.bearer_token_env_var = Some(token_key.clone());
     let err = connect(config).await.expect_err("302");
@@ -744,7 +744,7 @@ async fn oversized_sse_fails_before_decode() {
 #[tokio::test]
 async fn dying_get_stream_does_not_reconnect_at_two_hertz() {
     let fixture = RunningFixture::spawn(FixtureMode::DyingGet).await;
-    let token_key = format!("NANOBUILD_MCP_HTTP_DYING_{}", std::process::id());
+    let token_key = format!("TANDRIO_MCP_HTTP_DYING_{}", std::process::id());
     std::env::set_var(&token_key, "dying-secret");
     let mut config = http_config(&fixture.url);
     config.bearer_token_env_var = Some(token_key.clone());

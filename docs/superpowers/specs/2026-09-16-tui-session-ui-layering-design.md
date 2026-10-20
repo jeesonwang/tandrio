@@ -2,7 +2,7 @@
 
 日期：2026-09-16  
 状态：已确认  
-范围：`crates/nanobuild` 内把会话循环、overlay 协议、TUI 表面拆开。行为不变。  
+范围：`crates/tandrio` 内把会话循环、overlay 协议、TUI 表面拆开。行为不变。\
 参考：Grok pager 的 `views/` 按面板切；Codex 的 `chatwidget` / `bottom_pane` / `resume_picker`。不移植 Grok Action / Effect / dispatch，不抽独立 TUI crate。  
 不取代任何既有 overlay 功能规格（modal window、resume fullscreen、queue pane、copy/status/model 等）。那些文档仍管**画什么、键做什么**；本文件只管**代码住哪、谁拥有状态**。  
 修订：`OverlayKind` / `OverlayAck` 锁定 `Copy + Debug + PartialEq + Eq`；`OverlayCommand` / `Open` / `Refresh` 锁定 `Clone + Debug + PartialEq + Eq`。`NullView` 留在 `tui`，继续持有 `TranscriptModel`（`ui/` 不能依赖 tui）。`OverlayCtx` 不含 `modal_list` / `modal_chrome`；slash/mention 关闭由 `TuiView` 包装。跨 overlay / 鼠标命中 / 整屏像素测试留在 `app.rs`。  
@@ -17,11 +17,11 @@
 - `session_ui.rs` 的 `select!` 局部变量收进 `SessionRuntime`；斜杠副作用仍在 runtime。
 - 拆掉 `session_ui` ↔ `tui` 的模块环：协议放到 `ui/`。
 - 测试注入 `InputEvent` 的路径不变；`NullView` 仍不托管 overlay。`Open + Unhosted` 时 runtime 调 `view.system(…)`，`NullView` 把这些行写进自己的 `TranscriptModel`（不是静默 sink）。
-- 可分步合入，每步 `cargo test -p nanobuild` 通过。
+- 可分步合入，每步 `cargo test -p tandrio` 通过。
 
 ### 非目标
 
-- 不抽 `nanobuild-tui` crate，不改 workspace 成员。
+- 不抽 `tandrio-tui` crate，不改 workspace 成员。
 - 不上 Grok 的 Action / Effect / dispatch，不引入新的事件总线。
 - 不改 `shell` / `chat` / `tools` / `mcp` / `skills` 的会话协议。
 - 不改 `-p` 无头路径。
@@ -332,7 +332,7 @@ fn dismiss_peer_modals(&mut self, keep: OverlayKind) {
 
 ## 10. 落地顺序
 
-一次 spec，分步合入。每步 `cargo test -p nanobuild`。
+一次 spec，分步合入。每步 `cargo test -p tandrio`。
 
 1. 抽出 `ui/`：把 `InputEvent`、快照类型、`SessionView` trait 挪过去。`NullView` 留在 `tui`。旧 `set_*_overlay` 暂时留在 trait 上。
 2. `session_ui/` 拆文件 + `SessionRuntime`。行为不变，仍走旧 setter。

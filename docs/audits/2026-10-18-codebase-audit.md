@@ -1,4 +1,4 @@
-# Nanobuild 代码库深度审计记录
+# Tandrio 代码库深度审计记录
 
 日期：2026-10-18。审计基线：`d59b822ac367ee61f91ea81bcb7f8fd4eb2bd501`。
 
@@ -47,7 +47,7 @@
 | --- | --- |
 | `crates/agent/Cargo.toml` | skills |
 | `crates/mcp/Cargo.toml` | tools、serde_json、tokio-util |
-| `crates/nanobuild/Cargo.toml` | async-trait、clap、agent、chat、mcp、shell、skills、tools、protocol、tokio、tokio-util |
+| `crates/tandrio/Cargo.toml` | async-trait、clap、agent、chat、mcp、shell、skills、tools、protocol、tokio、tokio-util |
 | `crates/shell/Cargo.toml` | tokio-util、protocol |
 | `crates/skills/Cargo.toml` | sha2 |
 
@@ -119,15 +119,15 @@
 | `shell/src/host.rs` | 285：too_many_arguments |
 | `shell/src/session/changes.rs` | 312、348、1344：field_reassign_with_default；608：question_mark；1083、1101：redundant_closure；1440：map_entry；3258：drop_non_drop |
 | `shell/src/subagents/manager.rs` | 1065、1093：too_many_arguments；2837：nonminimal_bool |
-| `nanobuild/src/tui/app/frame.rs` | 391：if_same_then_else；1216：explicit_counter_loop |
-| `nanobuild/src/tui/app/mouse_selection.rs` | 127：question_mark；151：double_ended_iterator_last |
-| `nanobuild/src/tui/app/viewport_render.rs` | 186、343、344：needless_borrows_for_generic_args |
-| `nanobuild/src/tui/rail.rs` | 183：too_many_arguments |
-| `nanobuild/src/tui/render.rs` | 2710：uninlined_format_args |
-| `nanobuild/src/tui/transcript.rs` | 2057：too_many_arguments |
-| `nanobuild/tests/mcp_config.rs` | 297：uninlined_format_args |
-| `nanobuild/src/tui/app/tests/size_regressions.rs` | 147：double_ended_iterator_last |
-| `nanobuild/src/tui/app/tests/rail.rs` | 744：uninlined_format_args |
+| `tandrio/src/tui/app/frame.rs` | 391：if_same_then_else；1216：explicit_counter_loop |
+| `tandrio/src/tui/app/mouse_selection.rs` | 127：question_mark；151：double_ended_iterator_last |
+| `tandrio/src/tui/app/viewport_render.rs` | 186、343、344：needless_borrows_for_generic_args |
+| `tandrio/src/tui/rail.rs` | 183：too_many_arguments |
+| `tandrio/src/tui/render.rs` | 2710：uninlined_format_args |
+| `tandrio/src/tui/transcript.rs` | 2057：too_many_arguments |
+| `tandrio/tests/mcp_config.rs` | 297：uninlined_format_args |
+| `tandrio/src/tui/app/tests/size_regressions.rs` | 147：double_ended_iterator_last |
+| `tandrio/src/tui/app/tests/rail.rs` | 744：uninlined_format_args |
 
 上表路径均位于 `crates/`，行号是本轮修复前的位置。修复方式如下：
 
@@ -158,17 +158,17 @@
 
 本次本地日志可供复查：
 
-- `/private/tmp/nanobuild-audit-baseline.log`：Rust 1.85 与锁定依赖不兼容。
-- `/private/tmp/nanobuild-audit-baseline-unrestricted.log`：原 Messages 测试期望失败。
-- `/private/tmp/nanobuild-audit-chat-corrected-red.log`：正确 fixture、原生产代码下 live/crash 两项真红。
-- `/private/tmp/nanobuild-audit-chat-final-green.log`：38 项回滚测试通过。
-- `/private/tmp/nanobuild-audit-workspace-final.log`：首次全量 3174 passed、1 failed、2 ignored。
-- `/private/tmp/nanobuild-audit-spawn-fixed.log`：释放信号修复后的聚焦通过。
-- `/private/tmp/nanobuild-audit-workspace-verified.log`：最终完整重跑 3175 passed、0 failed、2 ignored。
-- `/private/tmp/nanobuild-audit-clippy-final.log`、`/private/tmp/nanobuild-audit-clippy-strict-final.log`：上轮清理后、Clippy 修复前的完整告警与严格检查失败。
-- `/private/tmp/nanobuild-clippy-before.jsonl`：本轮重新确认的 31 处初始诊断。
-- `/private/tmp/nanobuild-clippy-after.jsonl`、`/private/tmp/nanobuild-clippy-after-build.log`：本轮严格 Clippy 退出 0，0 告警、0 错误。
-- `/private/tmp/nanobuild-clippy-tests.log`：Clippy 修复后完整回归 3175 passed、0 failed、2 ignored。
-- `/private/tmp/nanobuild-clippy-review.md`：本轮 16 文件增量的独立只读复审。
+- `/private/tmp/tandrio-audit-baseline.log`：Rust 1.85 与锁定依赖不兼容。
+- `/private/tmp/tandrio-audit-baseline-unrestricted.log`：原 Messages 测试期望失败。
+- `/private/tmp/tandrio-audit-chat-corrected-red.log`：正确 fixture、原生产代码下 live/crash 两项真红。
+- `/private/tmp/tandrio-audit-chat-final-green.log`：38 项回滚测试通过。
+- `/private/tmp/tandrio-audit-workspace-final.log`：首次全量 3174 passed、1 failed、2 ignored。
+- `/private/tmp/tandrio-audit-spawn-fixed.log`：释放信号修复后的聚焦通过。
+- `/private/tmp/tandrio-audit-workspace-verified.log`：最终完整重跑 3175 passed、0 failed、2 ignored。
+- `/private/tmp/tandrio-audit-clippy-final.log`、`/private/tmp/tandrio-audit-clippy-strict-final.log`：上轮清理后、Clippy 修复前的完整告警与严格检查失败。
+- `/private/tmp/tandrio-clippy-before.jsonl`：本轮重新确认的 31 处初始诊断。
+- `/private/tmp/tandrio-clippy-after.jsonl`、`/private/tmp/tandrio-clippy-after-build.log`：本轮严格 Clippy 退出 0，0 告警、0 错误。
+- `/private/tmp/tandrio-clippy-tests.log`：Clippy 修复后完整回归 3175 passed、0 failed、2 ignored。
+- `/private/tmp/tandrio-clippy-review.md`：本轮 16 文件增量的独立只读复审。
 
-详细取证过程另保存在 `/private/tmp/nanobuild-audit-{ui,shell-tools,core,lint}-evidence.md`。临时日志不是长期构建产物；删除依据、修复条件、测试名称和命令已完整保留在本记录中。
+详细取证过程另保存在 `/private/tmp/tandrio-audit-{ui,shell-tools,core,lint}-evidence.md`。临时日志不是长期构建产物；删除依据、修复条件、测试名称和命令已完整保留在本记录中。

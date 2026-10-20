@@ -19,7 +19,7 @@ fn make_req(
 
 fn base_items(args: &str) -> Vec<ConversationItem> {
     vec![
-        ConversationItem::system("you are nanobuild"),
+        ConversationItem::system("you are tandrio"),
         ConversationItem::user("read a.rs"),
         ConversationItem::assistant(
             "",

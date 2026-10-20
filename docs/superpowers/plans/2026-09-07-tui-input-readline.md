@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 让 nanobuild TUI 输入框支持 Grok Build 同款 readline 编辑、Ctrl-Z undo，以及 Esc-Esc 清空草稿或打开 rewind。
+**Goal:** 让 Tandrio TUI 输入框支持 Grok Build 同款 readline 编辑、Ctrl-Z undo，以及 Esc-Esc 清空草稿或打开 rewind。
 
 **Architecture:** 在现有 `InputBox` 上增加词/行编辑与快照 undo 栈；`TuiView` 把 CONTROL 拦截改成白名单，并把无修饰 Esc 交给独立双击状态机。打开 rewind 发已有的 `InputEvent::Line("/rewind")`，不新增事件变体，不引入 `xai-ratatui-textarea`。
 
@@ -21,23 +21,23 @@
 - 不把 Ctrl-R 绑成 redo。
 - 未映射的 CONTROL / ALT / SUPER / META 字符键吞掉，不得插入对应字母。
 - 每个任务先写失败测试，再做最小实现；每个任务结束只提交该任务列出的文件。
-- 提交前该任务相关测试必须通过。全量 `cargo fmt`、`cargo test -p nanobuild --lib tui::`、`cargo clippy -p nanobuild --all-targets -- -D warnings` 在最后任务执行。
+- 提交前该任务相关测试必须通过。全量 `cargo fmt`、`cargo test -p tandrio --lib tui::`、`cargo clippy -p tandrio --all-targets -- -D warnings` 在最后任务执行。
 - 不要把无关脏文件（例如未跟踪的 `CHANGELOG.md`）带进提交。
 
 ---
 
 ## File Structure
 
-- Modify `crates/nanobuild/src/tui/input_box.rs`: `WordStyle`、词移动/删除、行内 kill、undo/redo 栈；现有 `insert`/`backspace`/`delete`/`set_text`/`clear`/`history`/`tab_complete`/`submit` 接入突变种类。
-- Modify `crates/nanobuild/src/tui/app.rs`: CONTROL 白名单、浮层修饰键过滤、readline 按键映射、Esc 双击状态机。
-- Modify `crates/nanobuild/src/tui/transcript.rs`: 增加 `has_user_entry()`。
-- `crates/nanobuild/src/tui/mod.rs` 已 `pub use input_box::*`，`WordStyle` 公开即可，不必改 mod。
+- Modify `crates/tandrio/src/tui/input_box.rs`: `WordStyle`、词移动/删除、行内 kill、undo/redo 栈；现有 `insert`/`backspace`/`delete`/`set_text`/`clear`/`history`/`tab_complete`/`submit` 接入突变种类。
+- Modify `crates/tandrio/src/tui/app.rs`: CONTROL 白名单、浮层修饰键过滤、readline 按键映射、Esc 双击状态机。
+- Modify `crates/tandrio/src/tui/transcript.rs`: 增加 `has_user_entry()`。
+- `crates/tandrio/src/tui/mod.rs` 已 `pub use input_box::*`，`WordStyle` 公开即可，不必改 mod。
 
 ### Task 1: Word delete and word movement
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/input_box.rs`
-- Test: `crates/nanobuild/src/tui/input_box.rs` (`mod tests`)
+- Modify: `crates/tandrio/src/tui/input_box.rs`
+- Test: `crates/tandrio/src/tui/input_box.rs` (`mod tests`)
 
 **Interfaces:**
 - Consumes: 现有 `InputBox::{insert, insert_str, cursor, buffer}` 与按 `char` 边界的光标。
@@ -111,7 +111,7 @@
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-cargo test -p nanobuild --lib tui::input_box -- --nocapture
+cargo test -p tandrio --lib tui::input_box -- --nocapture
 ```
 
 Expected: FAIL，`WordStyle` / `delete_word_backward` 未定义。
@@ -237,7 +237,7 @@ fn next_char(text: &str, cursor: usize) -> Option<char> {
 - [ ] **Step 4: Run tests to verify they pass**
 
 ```bash
-cargo test -p nanobuild --lib tui::input_box -- --nocapture
+cargo test -p tandrio --lib tui::input_box -- --nocapture
 ```
 
 Expected: PASS。
@@ -245,7 +245,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/input_box.rs
+git add crates/tandrio/src/tui/input_box.rs
 git commit -m "$(cat <<'EOF'
 feat(tui): add readline word movement and deletion
 
@@ -258,8 +258,8 @@ EOF
 ### Task 2: Kill to logical line start and end
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/input_box.rs`
-- Test: `crates/nanobuild/src/tui/input_box.rs`
+- Modify: `crates/tandrio/src/tui/input_box.rs`
+- Test: `crates/tandrio/src/tui/input_box.rs`
 
 **Interfaces:**
 - Consumes: Task 1 的 `InputBox`；现有 `move_home` / `move_end` 的逻辑行定义（`\n` 分割）。
@@ -318,7 +318,7 @@ EOF
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-cargo test -p nanobuild --lib tui::input_box::tests::kill -- --nocapture
+cargo test -p tandrio --lib tui::input_box::tests::kill -- --nocapture
 ```
 
 Expected: FAIL，`kill_to_line_start` 未定义。
@@ -365,7 +365,7 @@ Expected: FAIL，`kill_to_line_start` 未定义。
 - [ ] **Step 4: Run tests to verify they pass**
 
 ```bash
-cargo test -p nanobuild --lib tui::input_box -- --nocapture
+cargo test -p tandrio --lib tui::input_box -- --nocapture
 ```
 
 Expected: PASS。
@@ -373,7 +373,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/input_box.rs
+git add crates/tandrio/src/tui/input_box.rs
 git commit -m "$(cat <<'EOF'
 feat(tui): kill input text to the current logical line
 
@@ -386,8 +386,8 @@ EOF
 ### Task 3: Undo and redo stack
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/input_box.rs`
-- Test: `crates/nanobuild/src/tui/input_box.rs`
+- Modify: `crates/tandrio/src/tui/input_box.rs`
+- Test: `crates/tandrio/src/tui/input_box.rs`
 
 **Interfaces:**
 - Consumes: Task 1–2 的所有突变方法；现有 `submit` / `clear` / `set_text` / `history` / `tab_complete` / `insert` / `insert_str` / `backspace` / `delete`。
@@ -568,7 +568,7 @@ EOF
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-cargo test -p nanobuild --lib tui::input_box::tests::consecutive_inserts_undo -- --nocapture
+cargo test -p tandrio --lib tui::input_box::tests::consecutive_inserts_undo -- --nocapture
 ```
 
 Expected: FAIL，`undo` 未定义。
@@ -899,7 +899,7 @@ impl Default for UndoState {
 - [ ] **Step 4: Run tests to verify they pass**
 
 ```bash
-cargo test -p nanobuild --lib tui::input_box -- --nocapture
+cargo test -p tandrio --lib tui::input_box -- --nocapture
 ```
 
 Expected: PASS，包括 Task 1–2 旧测试，以及现有 `history_load_dismisses_slash_overlay` / `paste_refreshes_edit_state_once`。若 `clear_is_undoable_and_restores_pending_continuation` 失败，检查 `UndoEntry.pending_cont` 是否在 `clear` 的 `pre_mutate` 里被快照。若 `history_load_dismisses_slash_overlay` 失败，说明 `history` 误走了 `post_mutate`→`after_edit`。
@@ -907,7 +907,7 @@ Expected: PASS，包括 Task 1–2 旧测试，以及现有 `history_load_dismis
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/input_box.rs
+git add crates/tandrio/src/tui/input_box.rs
 git commit -m "$(cat <<'EOF'
 feat(tui): snapshot input edits for undo and redo
 
@@ -920,8 +920,8 @@ EOF
 ### Task 4: Route readline keys in the TUI
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Test: `crates/nanobuild/src/tui/app.rs` (`mod tests`)
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Test: `crates/tandrio/src/tui/app.rs` (`mod tests`)
 
 **Interfaces:**
 - Consumes: Task 1–3 的 `InputBox` 方法、`WordStyle`、`undo`/`redo`。
@@ -1050,9 +1050,9 @@ EOF
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-cargo test -p nanobuild --lib tui::app::tests::ctrl_a_e_w_edit_the_input_box -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::ctrl_d_is_eof_only_when_input_is_empty -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::permission_ctrl_a_does_not_submit_accept -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::ctrl_a_e_w_edit_the_input_box -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::ctrl_d_is_eof_only_when_input_is_empty -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::permission_ctrl_a_does_not_submit_accept -- --nocapture
 ```
 
 Expected:
@@ -1208,15 +1208,15 @@ fn has_edit_modifier(key: &KeyEvent) -> bool {
 - [ ] **Step 4: Run tests to verify they pass**
 
 ```bash
-cargo test -p nanobuild --lib tui::app::tests::ctrl_a_e_w_edit_the_input_box -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::ctrl_d_is_eof_only_when_input_is_empty -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::ctrl_c_always_becomes_ctrl_c -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::permission_ctrl_f_still_toggles_expansion -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::permission_ctrl_a_does_not_submit_accept -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::ctrl_z_undoes_typed_text -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::unmapped_ctrl_char_is_not_inserted -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::rewind_ctrl_n_does_not_confirm_no -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::permission_keys_and_enter_ignored -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::ctrl_a_e_w_edit_the_input_box -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::ctrl_d_is_eof_only_when_input_is_empty -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::ctrl_c_always_becomes_ctrl_c -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::permission_ctrl_f_still_toggles_expansion -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::permission_ctrl_a_does_not_submit_accept -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::ctrl_z_undoes_typed_text -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::unmapped_ctrl_char_is_not_inserted -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::rewind_ctrl_n_does_not_confirm_no -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::permission_keys_and_enter_ignored -- --nocapture
 ```
 
 Expected: PASS。
@@ -1224,7 +1224,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/app.rs
+git add crates/tandrio/src/tui/app.rs
 git commit -m "$(cat <<'EOF'
 feat(tui): route readline chords into the input box
 
@@ -1237,10 +1237,10 @@ EOF
 ### Task 5: Esc double-press clear and rewind
 
 **Files:**
-- Modify: `crates/nanobuild/src/tui/transcript.rs`
-- Modify: `crates/nanobuild/src/tui/app.rs`
-- Modify: `crates/nanobuild/src/tui/input_box.rs`（仅增加 `#[cfg(test)] history_len`）
-- Test: `crates/nanobuild/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/transcript.rs`
+- Modify: `crates/tandrio/src/tui/app.rs`
+- Modify: `crates/tandrio/src/tui/input_box.rs`（仅增加 `#[cfg(test)] history_len`）
+- Test: `crates/tandrio/src/tui/app.rs`
 
 **Interfaces:**
 - Consumes: `InputBox::clear` / `is_empty` / `overlay_open` / `dismiss_slash` / `undo`；`TranscriptEntry::User`；现有 `toast`、`Focus`、`InputEvent::Line`。
@@ -1406,9 +1406,9 @@ EOF
 - [ ] **Step 2: Run tests to verify they fail**
 
 ```bash
-cargo test -p nanobuild --lib tui::app::tests::esc_esc_clears_draft_after_hint -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::empty_prompt_esc_esc_emits_rewind_when_user_exists -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::scrollback_esc_esc_rewinds_when_empty_with_user -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::esc_esc_clears_draft_after_hint -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::empty_prompt_esc_esc_emits_rewind_when_user_exists -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::scrollback_esc_esc_rewinds_when_empty_with_user -- --nocapture
 ```
 
 Expected: FAIL。当前输入焦点 Esc 是空操作；滚动区第一次 Esc 会回到 Input。
@@ -1554,16 +1554,16 @@ struct PendingEsc {
 - [ ] **Step 4: Run tests to verify they pass**
 
 ```bash
-cargo test -p nanobuild --lib tui::app::tests::slash_escape_dismisses_overlay_without_clearing -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::esc_esc_clears_draft_after_hint -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::expired_clear_arm_does_not_clear_on_next_esc -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::typing_cancels_clear_arm_and_toast -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::empty_prompt_esc_esc_emits_rewind_when_user_exists -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::empty_session_esc_esc_does_not_rewind -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::system_only_transcript_does_not_rewind -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::scrollback_esc_with_draft_returns_to_input -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::scrollback_esc_esc_rewinds_when_empty_with_user -- --nocapture
-cargo test -p nanobuild --lib tui::app::tests::ctrl_z_restores_draft_cleared_by_esc_esc -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::slash_escape_dismisses_overlay_without_clearing -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::esc_esc_clears_draft_after_hint -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::expired_clear_arm_does_not_clear_on_next_esc -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::typing_cancels_clear_arm_and_toast -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::empty_prompt_esc_esc_emits_rewind_when_user_exists -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::empty_session_esc_esc_does_not_rewind -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::system_only_transcript_does_not_rewind -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::scrollback_esc_with_draft_returns_to_input -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::scrollback_esc_esc_rewinds_when_empty_with_user -- --nocapture
+cargo test -p tandrio --lib tui::app::tests::ctrl_z_restores_draft_cleared_by_esc_esc -- --nocapture
 ```
 
 Expected: PASS。
@@ -1573,7 +1573,7 @@ Expected: PASS。
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/nanobuild/src/tui/transcript.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/input_box.rs
+git add crates/tandrio/src/tui/transcript.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/input_box.rs
 git commit -m "$(cat <<'EOF'
 feat(tui): clear drafts or rewind with Esc Esc
 
@@ -1587,7 +1587,7 @@ EOF
 
 **Files:**
 - Modify: 仅当 fmt/clippy 需要碰 Task 1–5 已改文件
-- Test: `crates/nanobuild/src/tui/**`
+- Test: `crates/tandrio/src/tui/**`
 
 **Interfaces:**
 - Consumes: Task 1–5 的公开 API。
@@ -1604,7 +1604,7 @@ Expected: 退出码 0。
 - [ ] **Step 2: Run the TUI test suite**
 
 ```bash
-cargo test -p nanobuild --lib tui::
+cargo test -p tandrio --lib tui::
 ```
 
 Expected: 全部 PASS。若失败，只修本计划引入的回归，不要顺手改无关测试。
@@ -1612,7 +1612,7 @@ Expected: 全部 PASS。若失败，只修本计划引入的回归，不要顺�
 - [ ] **Step 3: Clippy**
 
 ```bash
-cargo clippy -p nanobuild --all-targets -- -D warnings
+cargo clippy -p tandrio --all-targets -- -D warnings
 ```
 
 Expected: 退出码 0。Task 5 已使用 `EscPolicy`，不应再出现 `type_complexity`。若还有新警告，只修本计划引入的。
@@ -1630,7 +1630,7 @@ Expected: 干净（允许未跟踪的 `CHANGELOG.md`）。不要提交它。
 若有 diff：
 
 ```bash
-git add crates/nanobuild/src/tui/input_box.rs crates/nanobuild/src/tui/app.rs crates/nanobuild/src/tui/transcript.rs
+git add crates/tandrio/src/tui/input_box.rs crates/tandrio/src/tui/app.rs crates/tandrio/src/tui/transcript.rs
 git commit -m "$(cat <<'EOF'
 chore(tui): format and satisfy clippy for readline input
 EOF

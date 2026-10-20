@@ -373,7 +373,7 @@ fn write_via_temp(
     unix_mode: Option<u32>,
 ) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
-    let tmp_name = format!(".nanobuild-tmp-{}", uuid::Uuid::now_v7());
+    let tmp_name = format!(".tandrio-tmp-{}", uuid::Uuid::now_v7());
     let tmp_c = std::ffi::CString::new(tmp_name.into_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "tmp name contains NUL"))?;
     let mut tmp = openat_file(parent, &tmp_c, OpenMode::CreateExclusive)?;

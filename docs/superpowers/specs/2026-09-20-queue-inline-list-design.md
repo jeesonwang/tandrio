@@ -3,7 +3,7 @@
 日期：2026-09-20  
 状态：已选定 Codex 式轻量列表，待实现  
 范围：排队 follow-up 的 **TUI 绘制与抢键**。入队后在 turn status 和 composer 之间画一份无边框列表，不弹 `Queue` 底卡。  
-参考：Codex `pending_input_preview.rs`（`• Queued follow-up inputs` + `↳` 暗斜体、无框、叠在 composer 之上）；nanobuild `tui/overlays/queue.rs`、`TuiView::set_queue`、`allocate_screen`。  
+参考：Codex `pending_input_preview.rs`（`• Queued follow-up inputs` + `↳` 暗斜体、无框、叠在 composer 之上）；Tandrio `tui/overlays/queue.rs`、`TuiView::set_queue`、`allocate_screen`。\
 姊妹 spec：`2026-09-11-tui-queue-pane-design.md`（`e`/`d`/`j`/`k`/Send now/Ctrl+C）；`2026-09-19-follow-up-queue-steer-design.md`（默认 Queue、延迟 echo）；`2026-09-20-queue-pane-unfocused-auto-show-design.md`（Hidden / Unfocused / Focused 与 auto-show 边沿）。本文覆盖 **画什么、Esc 是否关掉、Queue 是否还占底卡槽**。路由、lease、echo 不变。  
 不抄：Codex 双队列三段标题、`⌥ + ↑` / `⇧ + ←` 取回最后一条、Grok `#1` 紫色行、Grok dock、第一次 Send now toast。不在列表单元格里改字；`e` 用 composer，保存时原位写回（见 `2026-09-21-queue-edit-in-place-design.md`）。  
 修订：条目正文 `FG` 斜体、旁注 `steer` / `steering` / `editing` 用 `WRITING`、不再画 `skill` 旁注，见 `2026-09-21-tui-queue-list-color-design.md`。`•` / `↳` / hint / `SLASH_SEL` 底仍以本文 §3 为准。  

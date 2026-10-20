@@ -17,10 +17,7 @@ pub fn cwd_hash(cwd: &Path) -> io::Result<String> {
 }
 
 pub fn sessions_dir(home: &Path, cwd: &Path) -> io::Result<PathBuf> {
-    Ok(home
-        .join(".nanobuild")
-        .join("sessions")
-        .join(cwd_hash(cwd)?))
+    Ok(home.join(".tandrio").join("sessions").join(cwd_hash(cwd)?))
 }
 
 pub fn create_session_file(dir: &Path) -> io::Result<(String, PathBuf)> {
