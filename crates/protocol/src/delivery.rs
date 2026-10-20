@@ -206,12 +206,15 @@ pub fn take_encode_charges() -> Result<Vec<ContentReservation>, BudgetExceeded> 
 
 /// Reserve `bytes` against the thread encode budget. No budget is a no-op.
 pub fn charge_copy(bytes: usize) -> Result<(), BudgetExceeded> {
+    if let Some(reservation) = reserve_encode_copy(bytes)? { keep_encode_copy(reservation); }
+    Ok(())
+}
+
+pub(crate) fn reserve_encode_copy(bytes: usize) -> Result<Option<ContentReservation>, BudgetExceeded> {
     ENCODE_BUDGET.with(|slot| {
-        let Some(budget) = slot.borrow().clone() else {
-            return Ok(());
-        };
-        let reservation = budget.try_reserve(1, bytes)?;
-        ENCODE_HELD.with(|held| held.borrow_mut().push(reservation));
-        Ok(())
+        slot.borrow().as_ref().map(|budget| budget.try_reserve(1, bytes)).transpose()
     })
+}
+pub(crate) fn keep_encode_copy(reservation: ContentReservation) {
+    ENCODE_HELD.with(|held| held.borrow_mut().push(reservation));
 }

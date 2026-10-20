@@ -132,6 +132,15 @@ pub enum SubagentError {
 
 #[async_trait]
 pub trait SubagentControl: Send + Sync {
+    async fn freeze_for_fork(
+        &self,
+        _budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+    ) -> Result<protocol::ForkTree, SubagentError> {
+        Err(SubagentError::Runtime(
+            "subagent snapshot is unavailable".into(),
+        ))
+    }
+
     async fn spawn(
         &self,
         message: String,

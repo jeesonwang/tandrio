@@ -1602,6 +1602,7 @@ fn sample_record(
     stamp: &str,
 ) -> SubagentRecord {
     SubagentRecord {
+        history_only: false,
         version: 1,
         parent_session_id: parent_id.into(),
         depth: 1,

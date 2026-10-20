@@ -162,6 +162,10 @@ pub struct RouteCatalogOrigins {
 }
 
 pub enum SessionCommand {
+    ForkBarrier {
+        release: oneshot::Receiver<()>,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
     Prompt {
         prompt_id: String,
         text: String,
@@ -258,6 +262,14 @@ pub enum SessionCommand {
         name: String,
         enabled: bool,
         respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    SubmitConfig {
+        change: super::SessionConfigChange,
+        cancel: tokio_util::sync::CancellationToken,
+        respond_to: oneshot::Sender<Result<super::CommittedConfig, String>>,
+    },
+    ReadConfig {
+        respond_to: oneshot::Sender<super::CommittedConfig>,
     },
     SetModel {
         model: String,

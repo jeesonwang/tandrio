@@ -402,10 +402,16 @@ fn decode_within_limits(
         .with_guessed_format()
         .map_err(|_| INVALID_IMAGE_DATA)?;
     reader.limits(limits);
+    let allocation = u64::from(width).saturating_mul(u64::from(height))
+        .saturating_mul(8).saturating_add(32 * 1024 * 1024);
+    let mut reservation = crate::delivery::reserve_encode_copy(
+        usize::try_from(allocation).map_err(|_| IMAGE_TOO_LARGE)?
+    ).map_err(|_| "content budget exceeded")?;
     let image = reader.decode().map_err(image_failure)?;
-    let pixels = image.as_bytes().len();
-    if crate::charge_copy(pixels).is_err() {
-        return Err("content budget exceeded");
+    if let Some(mut peak) = reservation.take() {
+        let retained = peak.split(1, image.as_bytes().len()).map_err(|_| "content budget exceeded")?;
+        crate::delivery::keep_encode_copy(retained);
+        // Return transient decoder capacity, keeping the resulting pixels charged.
     }
     Ok(image)
 }
@@ -718,6 +724,18 @@ mod tests {
                 .len(),
             32 * 1024 * 1024
         );
+    }
+
+    #[test]
+    fn decoder_reserves_budget_before_reading_pixels() {
+        let mut encoded = tiny_png();
+        // Keep IHDR and dimensions valid, but make the compressed pixel payload invalid.
+        encoded[45] ^= 0xff;
+        assert!(accept_encoded_image(&encoded).is_ok());
+        crate::enter_encode_budget(Some(crate::ContentBudget::new(10, 0)));
+        let result = fit_image(&encoded);
+        let _ = crate::take_encode_charges();
+        assert_eq!(result.unwrap_err(), "content budget exceeded");
     }
 
     fn tiny_png() -> Vec<u8> {

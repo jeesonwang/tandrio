@@ -8,6 +8,9 @@ use super::config::{PersistedChildConfig, ReloadConfigError};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentRecord {
+    /// Fork history is never admitted as a reloadable executor.
+    #[serde(default)]
+    pub history_only: bool,
     pub version: u32,
     pub parent_session_id: String,
     pub depth: u32,

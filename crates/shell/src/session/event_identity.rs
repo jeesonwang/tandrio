@@ -33,6 +33,9 @@ pub struct EventIdentity {
     fresh_counts: BTreeMap<(String, String), u64>,
     next_ordinal: BTreeMap<String, u64>,
     active_turn: String,
+    native_assistants: BTreeMap<(u64, String), u64>,
+    native_tools: BTreeMap<(u64, String), u64>,
+    claimed_assistants: std::collections::BTreeSet<String>,
 }
 
 impl EventIdentity {
@@ -49,6 +52,9 @@ impl EventIdentity {
             fresh_counts: BTreeMap::new(),
             next_ordinal: BTreeMap::new(),
             active_turn: String::new(),
+            native_assistants: BTreeMap::new(),
+            native_tools: BTreeMap::new(),
+            claimed_assistants: Default::default(),
         }
     }
 
@@ -156,6 +162,15 @@ impl EventIdentity {
             "display_id": display_id,
         }))?;
         self.reserve_projection(&display_id, DisplayKind::Tool)?;
+        let native_ordinal = self
+            .native_tools
+            .entry((self.history_epoch, self.active_turn.clone()))
+            .or_default();
+        let native_index = *native_ordinal;
+        *native_ordinal += 1;
+        if let Some(path) = &self.path {
+            ProjectionJournal::open(&session_path_from_identity(path)).and_then(|journal|journal.append_public(DisplayKind::Tool,self.source(),serde_json::json!({"nativeProjection":{"kind":"tool","ordinal":native_index,"displayId":display_id}}))).map_err(|error|error.to_string())?;
+        }
         self.tools.insert(
             key,
             StoredTool {
@@ -201,6 +216,34 @@ impl EventIdentity {
         self.reserve_projection(&display_id, kind)?;
         self.displays.insert(key, display_id.clone());
         Ok(display_id)
+    }
+
+    pub fn bind_native_assistant(&mut self, item: &protocol::AssistantItem) -> Result<u64, String> {
+        let key = (self.active_turn.clone(), "assistant".to_string());
+        let seen = self.fresh_counts.get(&key).copied().unwrap_or(0);
+        let latest = if seen > 1 {
+            Some(format!(
+                "assistant:{}:{}:{}:{seen}",
+                self.session_id, self.executor_id, self.active_turn
+            ))
+        } else {
+            self.displays.get(&key).cloned()
+        };
+        let id = match latest {
+            Some(id) if !self.claimed_assistants.contains(&id) => id,
+            _ => self.display_id(DisplayKind::Assistant)?,
+        };
+        self.claimed_assistants.insert(id.clone());
+        let ordinal = self
+            .native_assistants
+            .entry((self.history_epoch, self.active_turn.clone()))
+            .or_default();
+        let index = *ordinal;
+        *ordinal += 1;
+        if let Some(path) = &self.path {
+            ProjectionJournal::open(&session_path_from_identity(path)).and_then(|journal|journal.append_public(DisplayKind::Assistant,self.source(),serde_json::json!({"nativeProjection":{"kind":"assistant","ordinal":index,"displayId":id,"digest":chat::assistant_projection_digest(item)}}))).map_err(|error|error.to_string())?;
+        }
+        Ok(index + 1)
     }
 
     fn persist_line(&self, value: &serde_json::Value) -> Result<(), String> {
@@ -257,4 +300,45 @@ fn session_path_from_identity(path: &Path) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let session_name = name.trim_end_matches(".identity");
     path.with_file_name(session_name)
+}
+
+#[cfg(test)]
+mod native_projection_tests {
+    use super::*;
+    #[tokio::test]
+    async fn native_ordinals_restart_per_epoch_without_reusing_display_ids() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("history.jsonl");
+        let mut identity = EventIdentity::new("session", "session");
+        identity.bind_session(&path, 0);
+        identity.set_turn("reused-turn");
+        let old = identity.alloc_tool_display_id("provider-reused").unwrap();
+        let protocol::ConversationItem::Assistant(assistant) =
+            protocol::ConversationItem::assistant("same", vec![])
+        else {
+            unreachable!()
+        };
+        assert_eq!(identity.bind_native_assistant(&assistant).unwrap(),1);
+        assert_eq!(identity.bind_native_assistant(&assistant).unwrap(),2);
+        identity.set_history_epoch(1);
+        identity.set_turn("reused-turn");
+        let fresh = identity.alloc_tool_display_id("provider-reused").unwrap();
+        assert_eq!(identity.bind_native_assistant(&assistant).unwrap(),1);
+        assert_ne!(old, fresh);
+        let rows = ProjectionJournal::open(&path)
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        let current = rows
+            .iter()
+            .filter(|row| {
+                row.source.history_epoch == 1 && row.payload.get("nativeProjection").is_some()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(current.len(), 2);
+        assert!(current
+            .iter()
+            .all(|row| row.payload["nativeProjection"]["ordinal"] == 0));
+    }
 }

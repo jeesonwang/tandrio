@@ -92,27 +92,65 @@ impl SessionCatalog {
     /// Freeze one connection-owned page of history. `cwd` is a caller-proved
     /// directory; `None` scans stored sessions without inventing a path from a hash.
     pub fn snapshot(&self, cwd: Option<&Path>) -> ChatResult<CatalogSnapshot> {
-        let (verified, dirs) = match cwd {
-            Some(cwd) => {
-                let canonical = cwd.canonicalize()?;
-                let workspace = WorkspaceIdentity::new("local".into(), canonical, Vec::new())
-                    .map_err(|err| ChatError::PersistenceFailed(err.to_string()))?;
-                let dir = self.layout.session_dir(&workspace)?;
-                (Some(workspace), vec![dir])
+        let workspace = cwd
+            .map(|cwd| local_workspace(cwd.canonicalize()?))
+            .transpose()?;
+        self.snapshot_identity(workspace.as_ref(),None)
+    }
+
+    /// Freeze history for this authority and primary root. Additional roots do
+    /// not grant access to another workspace's history.
+    pub fn snapshot_workspace(&self, workspace: &WorkspaceIdentity) -> ChatResult<CatalogSnapshot> {
+        self.snapshot_identity(Some(workspace),Some(workspace.namespace()))
+    }
+
+    pub fn snapshot_namespace(&self,namespace:&str)->ChatResult<CatalogSnapshot>{self.snapshot_identity(None,Some(namespace))}
+
+    fn snapshot_identity(
+        &self,
+        verified: Option<&WorkspaceIdentity>,
+        namespace:Option<&str>,
+    ) -> ChatResult<CatalogSnapshot> {
+        for path in [
+            self.layout.root.join(".nanobuild"),
+            sessions_root(&self.layout),
+        ] {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(ChatError::PersistenceFailed(
+                        "session catalog directory is not trusted".into(),
+                    ))
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
-            None => (None, hash_session_dirs(&sessions_root(&self.layout))?),
+        }
+        let dirs = match verified {
+            Some(workspace) => vec![self.layout.session_dir(workspace)?],
+            None => hash_session_dirs(&sessions_root(&self.layout))?,
         };
         let mut items = Vec::new();
         let mut diagnostics = Vec::new();
         for dir in dirs {
+            if fs::symlink_metadata(&dir)
+                .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_dir())
+            {
+                continue;
+            }
             let dir_name = dir
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("")
                 .to_string();
             for path in session_id::list_session_paths(&dir)? {
-                match describe_session(&path, &dir_name, verified.as_ref()) {
-                    Described::Listed(descriptor) => items.push(descriptor),
+                if !fs::symlink_metadata(&path)
+                    .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+                {
+                    continue;
+                }
+                match describe_session(&path, &dir_name, verified) {
+                    Described::Listed(descriptor) => {let canonical=|namespace:&str|if matches!(namespace,"native"|"local"){"native".to_string()}else{namespace.to_string()};if namespace.is_none_or(|namespace|canonical(namespace)==canonical(descriptor.workspace.namespace())){items.push(descriptor);}},
                     Described::Skip => {}
                     Described::Diagnostic(message) => diagnostics.push(message),
                 }
@@ -230,7 +268,7 @@ fn describe_session(
         Some(session_id) => session_id.to_string(),
         None => return Described::Skip,
     };
-    if path_is_child_history(path) {
+    if crate::session_deletion_pending(path) || path_is_child_history(path) {
         return Described::Skip;
     }
     let manifest = read_manifest(path);
@@ -250,8 +288,15 @@ fn describe_session(
                 manifest.title.clone(),
             ));
         }
-        // Parsed but unproved (stale schema or roots). A hash-matching
-        // environment record or the caller-verified cwd may still list it.
+        // Only obsolete local manifests retain the historical proved-cwd
+        // fallback. A malformed current identity must never become local.
+        if manifest.schema_version == MANIFEST_SCHEMA_VERSION
+            || !matches!(manifest.namespace.as_str(), "local" | "native")
+        {
+            return Described::Diagnostic(unproved(&session_id, directory_name));
+        }
+    } else if manifest.is_some() {
+        return Described::Diagnostic(unproved(&session_id, directory_name));
     }
     if let Some(text) = environment_text(path) {
         if let Some(cwd) =
@@ -264,12 +309,13 @@ fn describe_session(
         // A `<cwd>` that does not prove this directory is not a verdict.
     }
     if let Some(verified) = verified {
-        if verified
-            .roots()
-            .first()
-            .and_then(|root| session_id::cwd_hash(root).ok())
-            .as_deref()
-            == Some(directory_name)
+        if matches!(verified.namespace(), "local" | "native")
+            && verified
+                .roots()
+                .first()
+                .and_then(|root| session_id::cwd_hash(root).ok())
+                .as_deref()
+                == Some(directory_name)
         {
             return Described::Listed(descriptor(path, session_id, verified.clone(), None));
         }
@@ -311,14 +357,19 @@ fn workspace_from_manifest(
         return None;
     }
     let roots: Vec<PathBuf> = manifest.roots.iter().map(PathBuf::from).collect();
-    let cwd = roots.first()?.clone();
-    let hash = session_id::cwd_hash(&cwd).ok()?;
-    if hash != directory_name {
+    let mut extra = roots;
+    if extra.is_empty() {
         return None;
     }
-    let mut extra = roots;
     let cwd = extra.remove(0);
-    WorkspaceIdentity::new(manifest.namespace.clone(), cwd, extra).ok()
+    let workspace = WorkspaceIdentity::new(manifest.namespace.clone(), cwd, extra).ok()?;
+    let hash = session_id::workspace_hash(&workspace).ok()?;
+    if hash != directory_name
+        || (!manifest.directory_hash.is_empty() && manifest.directory_hash != hash)
+    {
+        return None;
+    }
+    Some(workspace)
 }
 
 fn local_workspace(cwd: PathBuf) -> Result<WorkspaceIdentity, ChatError> {
@@ -359,11 +410,7 @@ pub fn write_session_manifest(
         .and_then(|stem| stem.to_str())
         .ok_or_else(|| ChatError::PersistenceFailed("session path has no id".into()))?
         .to_string();
-    let cwd = workspace
-        .roots()
-        .first()
-        .ok_or_else(|| ChatError::PersistenceFailed("workspace has no directory".into()))?;
-    let directory_hash = session_id::cwd_hash(cwd)?;
+    let directory_hash = session_id::workspace_hash(workspace)?;
     let manifest = SessionManifestFile {
         schema_version: MANIFEST_SCHEMA_VERSION,
         session_id,
@@ -433,9 +480,13 @@ pub(crate) fn backfill_manifest_on_open(
     Ok(())
 }
 
+pub(crate) fn manifest_namespace(path: &Path) -> Option<String> {
+    read_manifest(path)?.ok().map(|m| m.namespace)
+}
+
 fn read_manifest(session_path: &Path) -> Option<Result<SessionManifestFile, ()>> {
     let path = session_manifest_path(session_path);
-    let bytes = match fs::read(&path) {
+    let bytes = match read_catalog_file(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => return Some(Err(())),
@@ -444,12 +495,13 @@ fn read_manifest(session_path: &Path) -> Option<Result<SessionManifestFile, ()>>
 }
 
 fn path_is_child_history(path: &Path) -> bool {
-    path.components()
-        .any(|component| component.as_os_str() == "subagents")
+    path.ancestors()
+        .take_while(|ancestor| ancestor.file_name().is_none_or(|name| name != "sessions"))
+        .any(|ancestor| ancestor.file_name().is_some_and(|name| name == "subagents"))
 }
 
 fn environment_text(path: &Path) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
+    let file = open_catalog_file(path).ok()?;
     for (index, line) in BufReader::new(file).lines().enumerate() {
         if index > 32 {
             break;
@@ -468,6 +520,24 @@ fn environment_text(path: &Path) -> Option<String> {
     None
 }
 
+fn open_catalog_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+fn read_catalog_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    open_catalog_file(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn cwd_from_environment(content: &str) -> Option<PathBuf> {
     const OPEN: &str = "<cwd>";
     const CLOSE: &str = "</cwd>";
@@ -478,9 +548,9 @@ fn cwd_from_environment(content: &str) -> Option<PathBuf> {
         return None;
     }
     let unescaped = raw
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
-        .replace("&gt;", ">");
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
     let path = PathBuf::from(unescaped);
     path.is_absolute().then_some(path)
 }

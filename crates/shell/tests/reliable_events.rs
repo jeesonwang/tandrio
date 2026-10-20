@@ -27,6 +27,68 @@ use tokio_util::sync::CancellationToken;
 use tools::{AtomicPermission, FileOpLock};
 
 const REFUSED_PROMPT: &str = "refused-prompt-drop";
+
+#[tokio::test]
+async fn dropping_receiver_reclaims_unread_guards_with_live_sender_clones() {
+    let budget = ContentBudget::new(128, 64 * 1024);
+    let (tx, mut rx) = session_event_channel();
+    let tx = tx.with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
+    let retained = tx.clone();
+    for index in 0..20 {
+        tx.send(SessionEvent::TextDelta {
+            text: format!("unread-{index}"),
+        })
+        .unwrap();
+    }
+    rx.recv().await.unwrap();
+    rx.finish_write();
+    assert!(budget.snapshot().bytes > 0);
+    drop(rx);
+    assert_eq!(
+        budget.snapshot().bytes,
+        0,
+        "unread inflight reservations must not stay alive through sender shared Arc"
+    );
+    assert!(retained
+        .send(SessionEvent::TextDelta {
+            text: "after-close".into()
+        })
+        .is_err());
+    assert_eq!(budget.snapshot().bytes, 0);
+}
+#[test]
+fn concurrent_receiver_drop_and_reliable_send_return_all_reservations() {
+    for _ in 0..128 {
+        let budget = ContentBudget::new(128, 64 * 1024);
+        let (tx, rx) = session_event_channel();
+        let tx = tx.with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
+        tx.send(SessionEvent::TextDelta {
+            text: "already unread".into(),
+        })
+        .unwrap();
+        let retained = tx.clone();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let producer_gate = gate.clone();
+        let producer = std::thread::spawn(move || {
+            producer_gate.wait();
+            for _ in 0..32 {
+                let _ = tx.send(SessionEvent::TextDelta {
+                    text: "racing close".into(),
+                });
+            }
+        });
+        gate.wait();
+        drop(rx);
+        producer.join().unwrap();
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert!(retained
+            .send(SessionEvent::TextDelta {
+                text: "closed".into()
+            })
+            .is_err());
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+}
 const STATIONARITY_PROMPT: &str = "stationarity-prompt-keep";
 
 fn test_wiring(budget: Arc<ContentBudget>) -> SessionWiring {

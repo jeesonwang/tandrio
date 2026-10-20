@@ -1,0 +1,120 @@
+//! Configuration requests are committed by the actor between workers.
+use super::RouteSnapshot;
+use protocol::ThinkingLevel;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+/// Exact post-commit error marker: the visible state changed, durability is uncertain.
+pub const CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED: &str = "configuration committed but directory sync failed";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PermissionMode {
+    Default,
+    AcceptEdits,
+    Bypass,
+}
+#[derive(Clone, Debug)]
+pub enum SessionConfigChange {
+    Route { provider: String, model: String },
+    Effort(ThinkingLevel),
+    PermissionMode(PermissionMode),
+    AutoCompactThreshold(u8),
+}
+#[derive(Clone, Debug)]
+pub struct CommittedConfig {
+    pub revision: u64,
+    pub active_turn: Option<String>,
+    pub route: RouteSnapshot,
+    pub routes: Vec<RouteSnapshot>,
+    pub effort: Option<ThinkingLevel>,
+    pub mode: PermissionMode,
+    pub context_window: u64,
+    pub max_output: u32,
+    pub compact_threshold: u8,
+}
+pub(crate) struct PendingConfig {
+    pub change: SessionConfigChange,
+    pub cancel: CancellationToken,
+    pub reply: oneshot::Sender<Result<CommittedConfig, String>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct StoredConfig {
+    pub mode: PermissionMode,
+    pub compact_threshold: u8,
+}
+pub(crate) fn sidecar(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_extension("config.json")
+}
+#[derive(Clone, Copy)]
+pub(crate) enum SaveOutcome { Durable, CommittedDirectorySyncFailed }
+pub(crate) async fn save(
+    path: Option<std::path::PathBuf>,
+    state: StoredConfig,
+) -> Result<SaveOutcome, String> {
+    let Some(path) = path else {
+        return Ok(SaveOutcome::Durable);
+    };
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let fault = config_save_fault::take(&path);
+        let target = sidecar(&path);
+        let tmp = target.with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
+        let bytes =
+            serde_json::to_vec(&state).map_err(|_| "configuration save failed".to_string())?;
+        let result = (|| {
+            let mut options = std::fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            if let Some(pause) = fault.pause {
+                pause.started.notify_one();
+                let (mutex, cv) = &*pause.gate;
+                let mut released=mutex.lock().unwrap();
+                while !*released { released=cv.wait(released).unwrap(); }
+            }
+            std::fs::rename(&tmp, &target)?;
+            let directory_sync = if fault.fail_dir_sync {
+                Err(std::io::Error::other("injected directory sync failure"))
+            } else if let Some(parent) = target.parent() {
+                std::fs::File::open(parent).and_then(|directory| directory.sync_all())
+            } else { Ok(()) };
+            // Rename is the visibility commit point. A subsequent sync failure
+            // cannot be reported as a rollback: reopening sees the new bytes.
+            Ok::<SaveOutcome, std::io::Error>(if directory_sync.is_ok() { SaveOutcome::Durable } else { SaveOutcome::CommittedDirectorySyncFailed })
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result.map_err(|_| "configuration save failed".to_string())
+    })
+    .await
+    .map_err(|_| "configuration save failed".to_string())?
+}
+
+/// Deterministic configuration persistence faults for lifecycle regression tests.
+#[doc(hidden)]
+pub mod config_save_fault {
+    use std::{collections::HashMap, path::PathBuf, sync::{Arc, Condvar, Mutex, OnceLock}};
+    #[derive(Clone)]
+    pub struct Pause { pub(crate) started: Arc<tokio::sync::Notify>, pub(crate) gate: Arc<(Mutex<bool>,Condvar)> }
+    impl Pause {
+        pub async fn wait_entered(&self) { self.started.notified().await; }
+        pub fn release(&self) { let (mutex,cv)=&*self.gate; *mutex.lock().unwrap()=true; cv.notify_all(); }
+    }
+    #[derive(Default)]
+    pub(crate) struct Fault { pub pause: Option<Pause>, pub fail_dir_sync: bool }
+    fn faults() -> &'static Mutex<HashMap<PathBuf,Fault>> { static FAULTS:OnceLock<Mutex<HashMap<PathBuf,Fault>>>=OnceLock::new(); FAULTS.get_or_init(Default::default) }
+    pub fn pause_before_rename(path: PathBuf) -> Pause {
+        let pause=Pause {started:Arc::new(tokio::sync::Notify::new()),gate:Arc::new((Mutex::new(false),Condvar::new()))};
+        faults().lock().unwrap().entry(path).or_default().pause=Some(pause.clone());pause
+    }
+    pub fn fail_directory_sync(path: PathBuf) { faults().lock().unwrap().entry(path).or_default().fail_dir_sync=true; }
+    pub(crate) fn take(path: &std::path::Path) -> Fault { faults().lock().unwrap().remove(path).unwrap_or_default() }
+}

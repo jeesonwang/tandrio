@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::persist;
-use crate::{ChatError, ChatResult};
+use crate::ChatResult;
 
 /// Trusted storage root. Native callers pass the home directory; an assembler
 /// may pass another root without changing process `HOME`.
@@ -19,11 +19,7 @@ pub struct SessionStorageLayout {
 impl SessionStorageLayout {
     /// Same directory `sessions_dir` would use when `self.root` is the home.
     pub fn session_dir(&self, workspace: &WorkspaceIdentity) -> ChatResult<PathBuf> {
-        let cwd = workspace
-            .roots()
-            .first()
-            .ok_or_else(|| ChatError::PersistenceFailed("workspace has no directory".into()))?;
-        let hash = cwd_hash(cwd)?;
+        let hash = workspace_hash(workspace)?;
         Ok(self.root.join(".nanobuild").join("sessions").join(hash))
     }
 }
@@ -46,6 +42,40 @@ pub fn cwd_hash(cwd: &Path) -> io::Result<String> {
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "cwd is not valid UTF-8"))?;
     let digest = Sha256::digest(utf8.as_bytes());
     Ok(digest.iter().take(8).map(|b| format!("{b:02x}")).collect())
+}
+
+/// Storage authority is the namespace and primary root; additional roots only
+/// describe access. Native/local retain the historical canonical cwd hash.
+pub fn workspace_hash(workspace: &WorkspaceIdentity) -> io::Result<String> {
+    let namespace = workspace.namespace();
+    if namespace.is_empty() || namespace.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid workspace namespace",
+        ));
+    }
+    let cwd = workspace
+        .roots()
+        .first()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "workspace has no directory"))?;
+    if matches!(namespace, "native" | "local") {
+        return cwd_hash(cwd);
+    }
+    let utf8 = cwd
+        .to_str()
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "cwd is not valid UTF-8"))?;
+    let mut digest = Sha256::new();
+    digest.update(b"nanobuild.workspace.v1\0");
+    digest.update((namespace.len() as u64).to_be_bytes());
+    digest.update(namespace.as_bytes());
+    digest.update((utf8.len() as u64).to_be_bytes());
+    digest.update(utf8.as_bytes());
+    Ok(digest
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 pub fn sessions_dir(home: &Path, cwd: &Path) -> io::Result<PathBuf> {
@@ -121,15 +151,26 @@ fn scan_session_entries(dir: &Path) -> io::Result<Vec<(PathBuf, SystemTime)>> {
     };
     let mut entries = Vec::new();
     for ent in read_dir {
-        let ent = ent?;
-        let path = ent.path();
-        if !is_session_jsonl(&path) {
-            continue;
+        if let Some(entry) = read_session_entry(ent?)? {
+            entries.push(entry);
         }
-        let modified = ent.metadata()?.modified()?;
-        entries.push((path, modified));
     }
     Ok(entries)
+}
+
+fn read_session_entry(ent: std::fs::DirEntry) -> io::Result<Option<(PathBuf, SystemTime)>> {
+    let path = ent.path();
+    if !is_session_jsonl(&path) {
+        return Ok(None);
+    }
+    // A transaction may retire a history after read_dir yielded it.
+    // That entry is absent from this snapshot; other I/O failures remain errors.
+    let metadata = match ent.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some((path, metadata.modified()?)))
 }
 
 fn is_session_jsonl(path: &Path) -> bool {
@@ -177,6 +218,18 @@ mod tests {
         select_latest,
     };
 
+
+    #[test]
+    fn catalog_entry_removed_after_enumeration_is_absent_from_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let (_, path) = super::create_session_file(home.path()).unwrap();
+        // Hold the exact directory entry as the deterministic enumeration gate.
+        let entry = std::fs::read_dir(home.path()).unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.path(), path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(super::read_session_entry(entry).unwrap().is_none());
+        assert!(super::list_session_paths(home.path()).unwrap().is_empty());
+    }
     #[test]
     fn format_time_ago_uses_grok_buckets() {
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);

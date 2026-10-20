@@ -3,18 +3,30 @@
 mod agent;
 mod client_fs;
 mod client_terminal;
+mod content;
+mod config;
+pub use config::reject_next_config_update_for;
+pub use config::{ConfigCapabilities, ConfigView, LegacySetModelRequest, LegacySetModelResponse, LegacyModelState, legacy_model_id, legacy_model_change, legacy_model_selection};
 mod error;
 mod events;
 mod factory;
 mod gateway;
 mod limits;
 mod mcp;
+mod mcp_tunnel;
+pub use mcp_tunnel::{AcpMcpPeer, AcpMcpRegistry, AcpMcpTransport, TunnelLease};
 mod permission;
 mod protocol;
 mod resources;
 mod sdk_transport;
 mod session;
 mod session_lifecycle;
+mod session_transactions;
+mod session_catalog;
+mod history;
+pub use history::{HistoryProjector, ReplayStart, ReplayTicket};
+mod projection;
+pub use session_catalog::{SessionCatalogService, SessionPage};
 mod transport;
 
 pub use ::protocol::{ContentBudget, CONNECTION_CONTENT_BYTES};
@@ -36,9 +48,11 @@ pub use resources::{
     CleanupReport, OwnedResource, ResourceCleanupError, ResourceId, ResourceLease, ResourceRegistry,
 };
 pub use sdk_transport::{GatedWrite, SdkTransportControl, TransportBudgetSnapshot, WriteTicket};
-pub use session::RuntimeSession;
+pub use session::{RuntimeSession, SessionCell};
 pub use session_lifecycle::SessionLifecycleService;
 pub use transport::{
     ClientMethod, ConnectionId, InboundBudget, OrderedOutbox, OutboundAction, ResourceOwner,
     RpcToken,
 };
+
+pub use content::{ContentNormalizer, InputCapabilities, PreparedPrompt, WireContent};

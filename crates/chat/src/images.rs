@@ -21,6 +21,27 @@ pub fn image_dir_for(session_path: &Path) -> PathBuf {
     session_path.with_file_name(format!("{}.images", file_name))
 }
 
+/// Newly created images that no durable user row references yet.
+/// The guard follows the content transaction; only a proven rejection removes them.
+pub struct StagedImages {
+    store: std::sync::Arc<SessionImageStore>,
+    paths: Vec<PathBuf>,
+}
+impl StagedImages {
+    pub fn new(store: std::sync::Arc<SessionImageStore>) -> Self { Self { store, paths: Vec::new() } }
+    pub fn store(&mut self, fitted: &FittedImage) -> Result<PathBuf, &'static str> {
+        let path = self.store.store(fitted)?;
+        self.paths.push(path.clone());
+        Ok(path)
+    }
+    pub(crate) fn disarm(&mut self) { self.paths.clear(); }
+}
+impl Drop for StagedImages {
+    fn drop(&mut self) {
+        for path in self.paths.drain(..) { let _ = self.store.remove_staged(&path); }
+    }
+}
+
 /// Fitted images for one session file.
 ///
 /// The directory descriptor is opened `O_NOFOLLOW` and kept. Quota accounting
@@ -48,6 +69,17 @@ impl SessionImageStore {
             path,
             dir: Mutex::new(dir),
         })
+    }
+
+    fn remove_staged(&self, path: &Path) -> Result<(), &'static str> {
+        if path.parent() != Some(self.path.as_path()) { return Err(UNAVAILABLE); }
+        let name = path.file_name().and_then(|name| name.to_str()).ok_or(UNAVAILABLE)?;
+        let dir = self.dir.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        #[cfg(unix)] {
+            let name = std::ffi::CString::new(name).map_err(|_| UNAVAILABLE)?;
+            unlink_at(&dir.0, &name).map_err(|_| UNAVAILABLE)
+        }
+        #[cfg(not(unix))] { let _ = (name, dir); Err(UNAVAILABLE) }
     }
 
     pub fn store(&self, fitted: &FittedImage) -> Result<PathBuf, &'static str> {

@@ -32,7 +32,7 @@ impl ResourceId {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("resource {resource:?} cleanup failed: {message}")]
 pub struct ResourceCleanupError {
     pub resource: ResourceId,
@@ -59,7 +59,7 @@ impl ResourceCleanupError {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CleanupReport {
     pub confirmed: usize,
     pub unconfirmed: Vec<ResourceId>,
@@ -74,7 +74,15 @@ pub trait OwnedResource: Send {
 struct Entry {
     id: ResourceId,
     key: String,
-    resource: Option<Box<dyn OwnedResource>>,
+    state: ResourceState,
+}
+
+enum ResourceState {
+    Ready(Box<dyn OwnedResource>),
+    Cleaning {
+        receipt: tokio::sync::watch::Receiver<Option<CleanupReport>>,
+        waiters: Arc<std::sync::atomic::AtomicUsize>,
+    },
 }
 
 /// Lease is the only handle that can drop the registration. Drop asks the
@@ -145,7 +153,7 @@ impl ResourceRegistry {
         self.inner.entries.lock().expect("resources").push(Entry {
             id,
             key: owner.key(),
-            resource: Some(resource),
+            state: ResourceState::Ready(resource),
         });
         Ok(ResourceLease {
             id,
@@ -156,38 +164,85 @@ impl ResourceRegistry {
     pub async fn cleanup(&self, owner: ResourceOwner) -> CleanupReport {
         cleanup_matching(&self.inner, Some(owner.key())).await
     }
+    /// Largest number of callers sharing one active cleanup receipt for this owner.
+    pub fn cleanup_waiters(&self, owner: &ResourceOwner) -> usize {
+        self.inner
+            .entries
+            .lock()
+            .expect("resources")
+            .iter()
+            .filter(|entry| entry.key == owner.key())
+            .map(|entry| match &entry.state {
+                ResourceState::Cleaning { waiters, .. } => waiters.load(Ordering::SeqCst),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
 }
 
-async fn cleanup_one(inner: &RegistryInner, id: ResourceId) -> CleanupReport {
-    let resource = {
+async fn cleanup_one(inner: &Arc<RegistryInner>, id: ResourceId) -> CleanupReport {
+    let (mut receipt, waiters) = {
         let mut entries = inner.entries.lock().expect("resources");
         let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
             return CleanupReport::default();
         };
-        entry.resource.take()
+        if let ResourceState::Cleaning { receipt, waiters } = &entry.state {
+            waiters.fetch_add(1, Ordering::SeqCst);
+            (receipt.clone(), waiters.clone())
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            let waiters = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+            let ResourceState::Ready(resource) = std::mem::replace(
+                &mut entry.state,
+                ResourceState::Cleaning {
+                    receipt: rx.clone(),
+                    waiters: waiters.clone(),
+                },
+            ) else {
+                unreachable!()
+            };
+            let key = entry.key.clone();
+            let inner = Arc::clone(inner);
+            tokio::spawn(async move {
+                let report = finish_one(&inner, id, key, resource).await;
+                tx.send_replace(Some(report));
+            });
+            (rx, waiters)
+        }
     };
-    finish_one(inner, id, resource).await
+    struct Waiting(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let _waiting = Waiting(waiters);
+    loop {
+        if let Some(report) = receipt.borrow().clone() {
+            return report;
+        }
+        if receipt.changed().await.is_err() {
+            return CleanupReport {
+                unconfirmed: vec![id],
+                ..Default::default()
+            };
+        }
+    }
 }
 
-async fn cleanup_matching(inner: &RegistryInner, key: Option<String>) -> CleanupReport {
+async fn cleanup_matching(inner: &Arc<RegistryInner>, key: Option<String>) -> CleanupReport {
     let taken = {
-        let mut entries = inner.entries.lock().expect("resources");
-        let mut taken = Vec::new();
-        let mut index = 0;
-        while index < entries.len() {
-            let matches = key.as_ref().is_none_or(|key| &entries[index].key == key);
-            if matches {
-                let entry = entries.remove(index);
-                taken.push((entry.id, entry.resource));
-            } else {
-                index += 1;
-            }
-        }
-        taken
+        let entries = inner.entries.lock().expect("resources");
+        entries
+            .iter()
+            .filter(|entry| key.as_ref().is_none_or(|key| &entry.key == key))
+            .map(|entry| entry.id)
+            .collect::<Vec<_>>()
     };
     let mut report = CleanupReport::default();
-    for (id, resource) in taken {
-        merge(&mut report, finish_one(inner, id, resource).await);
+    for id in taken {
+        merge(&mut report, cleanup_one(inner, id).await);
     }
     report
 }
@@ -195,12 +250,10 @@ async fn cleanup_matching(inner: &RegistryInner, key: Option<String>) -> Cleanup
 async fn finish_one(
     inner: &RegistryInner,
     id: ResourceId,
-    resource: Option<Box<dyn OwnedResource>>,
+    key: String,
+    mut resource: Box<dyn OwnedResource>,
 ) -> CleanupReport {
     let mut report = CleanupReport::default();
-    let Some(mut resource) = resource else {
-        return report;
-    };
     match tokio::time::timeout(inner.hard, resource.cleanup()).await {
         Ok(Ok(())) => report.confirmed = 1,
         Ok(Err(mut error)) => {
@@ -212,6 +265,24 @@ async fn finish_one(
             }
         }
         Err(_) => report.unconfirmed.push(id),
+    }
+    if !report.failed.is_empty() || !report.unconfirmed.is_empty() {
+        let mut entries = inner.entries.lock().expect("resources");
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+            entry.state = ResourceState::Ready(resource);
+        } else {
+            entries.push(Entry {
+                id,
+                key,
+                state: ResourceState::Ready(resource),
+            });
+        }
+    } else {
+        inner
+            .entries
+            .lock()
+            .expect("resources")
+            .retain(|entry| entry.id != id);
     }
     report
 }

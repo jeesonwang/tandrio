@@ -405,3 +405,124 @@ async fn read_only_catalog_does_not_take_write_lease() {
     let after = SessionWriteLease::acquire(&path);
     assert!(after.is_ok());
 }
+
+#[tokio::test]
+async fn remote_namespaces_persist_without_local_cwd() {
+    let root = tempfile::tempdir().unwrap();
+    let logical = PathBuf::from(format!("/remote-only-{}/project", Uuid::now_v7()));
+    assert!(!logical.exists());
+    let layout = SessionStorageLayout {
+        root: root.path().to_path_buf(),
+    };
+    let catalog = SessionCatalog::new(layout.clone());
+    let mut paths = Vec::new();
+    for namespace in ["ssh:alpha", "ssh:beta"] {
+        let workspace = WorkspaceIdentity::new(namespace.into(), logical.clone(), vec![]).unwrap();
+        let (id, path) = create_session(&layout, &workspace).unwrap();
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_user_message(namespace.into()).await.unwrap();
+        chat.shutdown_history().await.unwrap();
+        paths.push((id, path, workspace));
+    }
+    assert_ne!(paths[0].1.parent(), paths[1].1.parent());
+    for (id, path, workspace) in &paths {
+        let selected = catalog.snapshot_workspace(workspace).unwrap();
+        assert_eq!(selected.session_ids, vec![id.clone()]);
+        let page = catalog.page(&selected.snapshot_id, 0).unwrap();
+        assert_eq!(&page.items[0].workspace, workspace);
+        assert_eq!(
+            layout
+                .session_dir(&page.items[0].workspace)
+                .unwrap()
+                .join(format!("{id}.jsonl")),
+            *path
+        );
+        let expanded = WorkspaceIdentity::new(
+            workspace.namespace().into(),
+            logical.clone(),
+            vec![PathBuf::from("/another-root")],
+        )
+        .unwrap();
+        assert_eq!(
+            catalog.snapshot_workspace(&expanded).unwrap().session_ids,
+            vec![id.clone()]
+        );
+    }
+    let normalized =
+        WorkspaceIdentity::new("ssh:alpha".into(), logical.join("child/.."), vec![]).unwrap();
+    assert_eq!(
+        chat::workspace_hash(&normalized).unwrap(),
+        chat::workspace_hash(&paths[0].2).unwrap()
+    );
+    let other = WorkspaceIdentity::new("ssh:wrong".into(), logical.clone(), vec![]).unwrap();
+    assert!(catalog
+        .snapshot_workspace(&other)
+        .unwrap()
+        .session_ids
+        .is_empty());
+    let all = catalog.snapshot(None).unwrap();
+    assert_eq!(all.session_ids.len(), 2);
+    fs::remove_file(session_manifest_path(&paths[0].1)).unwrap();
+    assert!(catalog
+        .snapshot_workspace(&paths[0].2)
+        .unwrap()
+        .session_ids
+        .is_empty());
+    assert_eq!(
+        catalog.snapshot(None).unwrap().session_ids,
+        vec![paths[1].0.clone()]
+    );
+}
+
+#[test]
+fn local_native_hash_and_manifest_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let local = workspace_for(cwd.path());
+    let native = WorkspaceIdentity::new("native".into(), cwd.path().into(), vec![]).unwrap();
+    assert_eq!(
+        chat::workspace_hash(&local).unwrap(),
+        cwd_hash(cwd.path()).unwrap()
+    );
+    assert_eq!(
+        chat::workspace_hash(&native).unwrap(),
+        chat::workspace_hash(&local).unwrap()
+    );
+    let layout = SessionStorageLayout {
+        root: root.path().into(),
+    };
+    let (id, path) = create_session(&layout, &native).unwrap();
+    let catalog = SessionCatalog::new(layout);
+    assert_eq!(
+        catalog.snapshot_workspace(&local).unwrap().session_ids,
+        vec![id.clone()]
+    );
+    let manifest_path = session_manifest_path(&path);
+    let original: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    for (key, value) in [
+        ("namespace", ""),
+        ("namespace", "ssh:wrong"),
+        ("directory_hash", "0000000000000000"),
+    ] {
+        let mut corrupted = original.clone();
+        corrupted[key] = value.into();
+        fs::write(&manifest_path, serde_json::to_vec(&corrupted).unwrap()).unwrap();
+        assert!(catalog
+            .snapshot_workspace(&local)
+            .unwrap()
+            .session_ids
+            .is_empty());
+        assert!(catalog.snapshot(None).unwrap().session_ids.is_empty());
+    }
+    // Older v1 local manifests lacked the optional directory_hash.
+    let mut old = original;
+    old.as_object_mut().unwrap().remove("directory_hash");
+    fs::write(&manifest_path, serde_json::to_vec(&old).unwrap()).unwrap();
+    assert_eq!(
+        catalog.snapshot(Some(cwd.path())).unwrap().session_ids,
+        vec![id]
+    );
+}

@@ -79,6 +79,7 @@ pub(crate) struct GatewayInner {
     pub control: SdkTransportControl,
     pub outbox: OrderedOutbox,
     pub lifecycle: SessionLifecycleService,
+    pub mcp_registry: crate::AcpMcpRegistry,
     pub content: Arc<ContentBudget>,
     #[allow(dead_code)]
     pub storage: SessionStorageLayout,
@@ -124,6 +125,7 @@ impl Gateway {
             outbox: outbox.clone(),
             connection: connection_id,
         };
+        let mcp_registry = crate::AcpMcpRegistry::new(connection_id, Arc::new(peer.clone()));
         let notify_peer = peer.clone();
         let transport_stop = CancellationToken::new();
         let close_connection = transport_stop.clone();
@@ -131,6 +133,7 @@ impl Gateway {
             notify: Arc::new(move |method, params| notify_peer.notify(method, params)),
             outbox: outbox.clone(),
             limits: options.limits,
+            content_budget: Arc::clone(&content),
             turns: Arc::new(TurnSlots::new(options.limits.parallel_foreground_turns)),
             connection: connection_id,
             response_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -138,9 +141,11 @@ impl Gateway {
         };
         let lifecycle = SessionLifecycleService::from_factory(
             factory,
+            options.storage.clone(),
             Arc::clone(&resources),
             options.limits,
             links,
+            options.workspace.namespace.clone(),
         );
         let inner = Arc::new(GatewayInner {
             connection_id,
@@ -148,6 +153,7 @@ impl Gateway {
             control,
             outbox,
             lifecycle,
+            mcp_registry,
             content,
             storage: options.storage,
             workspace: options.workspace,
@@ -168,6 +174,7 @@ impl Gateway {
         let shutdown = options.shutdown.clone();
         tokio::spawn(async move {
             shutdown.cancelled().await;
+            watch.mcp_registry.close();
             *watch.phase.lock().expect("phase") = Phase::Closed;
         });
         Self { inner }
@@ -258,12 +265,14 @@ impl Gateway {
         )
         .with_budget_hook(self.inner.outbox.hook());
         let stop = self.inner.transport_stop.clone();
-        tokio::select! {
+        let result = tokio::select! {
             result = build_router(Arc::clone(&self.inner)).connect_to(streams) => {
                 result.map_err(from_sdk)
             }
             _ = stop.cancelled() => Ok(()),
-        }
+        };
+        self.inner.mcp_registry.close();
+        result
     }
 
     pub async fn serve_stdio(&self) -> AcpResult<()> {
@@ -419,7 +428,8 @@ impl GatewayInner {
         }
     }
 
-    pub(crate) fn mark_ready(&self, flavor: ProtocolFlavor) -> Result<(), Error> {
+    pub(crate) async fn mark_ready(&self, flavor: ProtocolFlavor) -> Result<(), Error> {
+        self.lifecycle.recover_once().await.map_err(to_sdk)?;
         let mut phase = self.phase.lock().expect("phase");
         if !matches!(*phase, Phase::New) {
             return Err(Error::invalid_request().data("connection is already initialized"));
@@ -455,11 +465,24 @@ impl GatewayInner {
     }
 
     pub(crate) fn bindings(&self, cwd: PathBuf) -> AcpResult<SessionBindings> {
+        self.bindings_with_roots(cwd, Vec::new())
+    }
+
+    pub(crate) fn bindings_with_roots(&self, cwd: PathBuf, additional: Vec<PathBuf>) -> AcpResult<SessionBindings> {
+        let (cwd, additional) = if shares_local_filesystem(&self.workspace.namespace) {
+            let canonical = |path: PathBuf| -> AcpResult<PathBuf> {
+                if !path.is_absolute() { return Err(ProtocolError::invalid_params("workspace root must be absolute")); }
+                let path = path.canonicalize().map_err(|_| ProtocolError::invalid_params("workspace root is unavailable"))?;
+                if !path.is_dir() { return Err(ProtocolError::invalid_params("workspace root is not a directory")); }
+                Ok(path)
+            };
+            (canonical(cwd)?, additional.into_iter().map(canonical).collect::<AcpResult<Vec<_>>>()?)
+        } else { (cwd, additional) };
         let terminal_cwd = cwd.clone();
         let workspace = WorkspaceIdentity::new(
             self.workspace.namespace.clone(),
             cwd,
-            self.workspace.writable_roots.clone(),
+            additional,
         )
         .map_err(|error| ProtocolError::invalid_params(error.to_string()))?;
         let policy = SessionPolicy {
@@ -500,6 +523,7 @@ impl GatewayInner {
             self.shutdown.clone(),
         ));
         Ok(SessionBindings {
+            flavor,
             workspace: workspace.clone(),
             backends: ToolBackends {
                 files,
@@ -510,6 +534,7 @@ impl GatewayInner {
             permission_slot: Some(permit),
             mcp_interaction: Arc::new(DeclineInteraction),
             mcp_bindings: Vec::new(),
+            mcp_tunnel_leases: Vec::new(),
             delivery: EventDeliveryPolicy::Reliable(Arc::clone(&self.content)),
             content_budget: Arc::clone(&self.content),
             cancel: self.shutdown.child_token(),
@@ -692,5 +717,21 @@ impl<R: AsyncRead + Unpin> AsyncRead for LimitedRead<R> {
             }
             other => other,
         }
+    }
+}
+
+#[async_trait]
+impl crate::AcpMcpPeer for ClientPeer {
+    async fn request(
+        &self,
+        message: Value,
+        owner: ResourceOwner,
+        cancel: CancellationToken,
+    ) -> AcpResult<Value> {
+        self.request(ClientMethod::MessageMcp, message, owner, cancel)
+            .await
+    }
+    fn notify(&self, message: Value) -> AcpResult<()> {
+        self.notify("mcp/message", message).map(|_| ())
     }
 }

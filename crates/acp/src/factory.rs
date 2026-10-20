@@ -89,12 +89,14 @@ pub struct SessionStart {
 }
 
 pub struct SessionBindings {
+    pub flavor:crate::ProtocolFlavor,
     pub workspace: WorkspaceIdentity,
     pub backends: ToolBackends,
     pub permission: Arc<dyn PermissionHandle>,
     pub(crate) permission_slot: Option<Arc<SessionPermit>>,
     pub mcp_interaction: Arc<dyn mcp::McpInteractionHandler>,
     pub mcp_bindings: Vec<mcp::McpRuntimeBinding>,
+    pub mcp_tunnel_leases: Vec<crate::TunnelLease>,
     pub delivery: EventDeliveryPolicy,
     pub content_budget: Arc<ContentBudget>,
     pub cancel: CancellationToken,
@@ -107,10 +109,22 @@ pub struct SessionBindings {
 pub struct SessionSetup {
     pub session: Arc<RuntimeSession>,
     pub new_response: Value,
+    pub(crate) lifecycle_guard: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
 }
 
 #[async_trait]
 pub trait SessionFactory: Send + Sync {
+    /// Validate new bindings without acquiring the source history lease or
+    /// changing the resident actor. Restore calls this before its commit point.
+    async fn prepare(&self, _start: &SessionStart, _bindings: &SessionBindings) -> AcpResult<()> { Ok(()) }
+    fn storage(&self) -> Option<SessionStorageLayout> {
+        None
+    }
+
+    fn input_capabilities(&self) -> crate::InputCapabilities {
+        crate::InputCapabilities::for_route(None)
+    }
+
     async fn create(
         &self,
         start: SessionStart,
@@ -186,6 +200,26 @@ impl ChildConfigResolver for EphemeralChildResolver {
 
 #[async_trait]
 impl SessionFactory for ShellSessionFactory {
+    async fn prepare(&self, start: &SessionStart, bindings: &SessionBindings) -> AcpResult<()> {
+        if start.workspace != bindings.workspace { return Err(ProtocolError::invalid_params("session workspace bindings do not match")); }
+        self.catalog(&start.context).await?;
+        let files=select_file_backend(bindings.fs_caps.clone(),&bindings.workspace,bindings.workspace_mcp.clone())?;
+        if files.authority()=="native" {
+            for root in bindings.workspace.roots() {
+                if !root.is_dir() {return Err(ProtocolError::invalid_params("workspace root is unavailable"));}
+            }
+        }
+        Ok(())
+    }
+
+    fn storage(&self) -> Option<SessionStorageLayout> {
+        Some(self.storage.clone())
+    }
+
+    fn input_capabilities(&self) -> crate::InputCapabilities {
+        crate::InputCapabilities::for_route(self.route.as_ref())
+    }
+
     async fn create(
         &self,
         start: SessionStart,
@@ -196,7 +230,31 @@ impl SessionFactory for ShellSessionFactory {
         if let Some(max_turns) = self.max_turns {
             start.max_turns = Some(max_turns);
         }
-        let scope = sampler_scope(&start);
+        let mut scope = sampler_scope(&start);
+        if let Some(route) = &self.route {
+            let endpoint = &route.endpoint;
+            scope.base_url = endpoint.base_url.clone();
+            scope.api_key = endpoint.api_key.clone();
+            scope.model = endpoint.model.clone();
+            scope.api_backend = endpoint.api_backend;
+            scope.auth_scheme = endpoint.auth_scheme;
+            scope.headers = endpoint.headers.clone();
+            scope.query_params = endpoint.query_params.clone();
+            scope.context_window = endpoint.context_window;
+            scope.context_window_overridden = endpoint.context_window_overridden;
+            scope.max_completion_tokens = endpoint.max_completion_tokens;
+            scope.max_completion_tokens_overridden = endpoint.max_completion_tokens_overridden;
+            scope.model_discovery = endpoint.model_discovery;
+            scope.models_url = endpoint.models_url.clone();
+            scope.models_inherit_request_config = endpoint.models_inherit_request_config;
+            scope.include_stream_options = endpoint.include_stream_options;
+            scope.accepts_images = endpoint.accepts_images;
+            scope.provider_scope = protocol::ProviderScope::new(
+                endpoint.api_backend,
+                route.route_name.clone(),
+                route.model_id.clone(),
+            );
+        }
         let files = select_file_backend(
             bindings.fs_caps.clone(),
             &bindings.workspace,
@@ -210,6 +268,7 @@ impl SessionFactory for ShellSessionFactory {
             .with_storage(self.storage.clone())
             .with_delivery_policy(bindings.delivery.clone())
             .with_mcp_servers(start.mcp_servers.clone())
+            .with_mcp_bindings(bindings.mcp_bindings)
             .with_backends(bindings.workspace.clone(), tool_backends);
         if let Some(factory) = &self.sampler_factory {
             wiring = wiring.with_sampler_override(factory());
@@ -223,7 +282,10 @@ impl SessionFactory for ShellSessionFactory {
                 wiring = wiring.with_child_sampler_factory(move |_config| factory());
             }
         }
+        wiring.routes = self.catalog(&start.context).await?;
         if let Some(route) = self.route.clone() {
+            if !wiring.routes.iter().any(|item| item.route_name == route.route_name && item.model_id == route.model_id) { wiring.routes.push(route.clone()); }
+            wiring.startup_route = Some(route.clone());
             wiring.active_route = Some(route.clone());
             wiring.live_route = Some(Arc::new(Mutex::new(route)));
         }
@@ -240,6 +302,11 @@ impl SessionFactory for ShellSessionFactory {
         )
         .await
         .map_err(|error| ProtocolError::internal(error.to_string()))?;
+        if chat::write_session_manifest(&handle.session_path(), &bindings.workspace, false).is_err() {
+            let _ = handle.shutdown().await;
+            let _ = handle.shutdown_history().await;
+            return Err(ProtocolError::internal("session workspace manifest could not be persisted"));
+        }
         runtime_from_handle(handle, bindings.workspace)
     }
 

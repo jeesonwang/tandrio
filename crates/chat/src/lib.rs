@@ -14,6 +14,7 @@ pub mod rewind;
 mod rewind_txn;
 mod session_id;
 mod session_preview;
+mod session_transactions;
 pub mod usage;
 
 pub use catalog::{
@@ -36,7 +37,7 @@ pub use compact::{
     CompactAssembleError, CompactAssembleOptions, CONTINUATION_PREFIX, WORKING_TAIL_TOKEN_BUDGET,
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
-pub use images::{image_dir_for, SessionImageStore};
+pub use images::{image_dir_for, SessionImageStore, StagedImages};
 pub use lease::{
     arm_writer_pause_for_test, session_write_lock_path, SessionWriteLease, WriterPause,
     WriterPauseGate,
@@ -46,11 +47,11 @@ pub use persist::{
     append_route_item, ensure_private_session_dir, remove_session_artifacts, rewind_history_path,
     session_artifact_paths, validate_jsonl_items,
 };
-pub use projection::{projection_path, ProjectionJournal};
+pub use projection::{projection_path, projection_replay_bound, ProjectionJournal};
 pub use protocol::UsageCompleteness;
 pub use session_id::{
     create_session, create_session_file, cwd_hash, format_time_ago, latest_session_path,
-    list_session_paths, sessions_dir, SessionStorageLayout,
+    list_session_paths, sessions_dir, workspace_hash, SessionStorageLayout,
 };
 pub use session_preview::{
     conversation_has_user_turn, conversation_is_unused, first_user_preview, session_file_id,
@@ -66,6 +67,8 @@ pub use usage::{
 use std::sync::Arc;
 
 use protocol::ConversationItem;
+pub use projection::assistant_projection_digest;
+pub use projection::projection_allocation_bound;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestAnchor {
@@ -92,6 +95,8 @@ pub struct CompactCommitBudget {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ChatError {
+    #[error("content budget exceeded")]
+    ContentBudgetExceeded,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -124,3 +129,8 @@ pub type ChatResult<T> = Result<T, ChatError>;
 
 #[cfg(test)]
 mod subagent_notice_tests;
+
+pub use session_transactions::{
+    session_deletion_pending, DeleteGuard, ForkIdentityKey, ForkIdentityKind, ForkNativeIdentity, ForkedSession,
+    SessionTransactions,
+};

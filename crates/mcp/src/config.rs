@@ -203,7 +203,12 @@ impl McpServerConfig {
         }
     }
 
-    pub fn validate(&self) -> Result<(), McpError> {
+    /// Validate session-injected transports without requiring a process or URL.
+    pub fn validate_injected(&self) -> Result<(), McpError> {
+        self.validate_common()
+    }
+
+    fn validate_common(&self) -> Result<(), McpError> {
         if self.name.is_empty()
             || self.name.contains("__")
             || !crate::names::is_name_segment(&self.name)
@@ -215,6 +220,25 @@ impl McpServerConfig {
         }
         validate_env_names(self)?;
         validate_header_names(self)?;
+        for timeout in [self.startup_timeout_sec, self.tool_timeout_sec] {
+            if !(MIN_TIMEOUT_SEC..=MAX_TIMEOUT_SEC).contains(&timeout) {
+                return Err(McpError::Config(format!(
+                    "server '{}' timeout must be {MIN_TIMEOUT_SEC}..={MAX_TIMEOUT_SEC}",
+                    self.name
+                )));
+            }
+        }
+        if !self.enabled {
+            return Err(McpError::Config(format!(
+                "server '{}' is disabled",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<(), McpError> {
+        self.validate_common()?;
         let has_command = self
             .command
             .as_ref()
@@ -240,20 +264,6 @@ impl McpServerConfig {
                     self.name
                 )));
             }
-        }
-        for timeout in [self.startup_timeout_sec, self.tool_timeout_sec] {
-            if !(MIN_TIMEOUT_SEC..=MAX_TIMEOUT_SEC).contains(&timeout) {
-                return Err(McpError::Config(format!(
-                    "server '{}' timeout must be {MIN_TIMEOUT_SEC}..={MAX_TIMEOUT_SEC}",
-                    self.name
-                )));
-            }
-        }
-        if !self.enabled {
-            return Err(McpError::Config(format!(
-                "server '{}' is disabled",
-                self.name
-            )));
         }
         Ok(())
     }

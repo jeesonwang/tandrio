@@ -79,6 +79,7 @@ pub enum ClientMethod {
     WaitForTerminalExit,
     KillTerminal,
     CreateElicitation,
+    MessageMcp,
 }
 
 impl ClientMethod {
@@ -93,6 +94,7 @@ impl ClientMethod {
             Self::WaitForTerminalExit => "terminal/wait_for_exit",
             Self::KillTerminal => "terminal/kill",
             Self::CreateElicitation => "elicitation/create",
+            Self::MessageMcp => "mcp/message",
         }
     }
 }

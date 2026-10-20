@@ -1,0 +1,2527 @@
+//! Durable deletion intent and prepare/publish boundaries for session copies.
+use crate::{
+    ChatError, ChatResult, SessionCatalog, SessionDescriptor, SessionStorageLayout,
+    SessionWriteLease,
+};
+use protocol::{ConversationItem, ImageRef};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// Owns the actual stable writer locks until cleanup and intent retirement finish.
+pub struct DeleteGuard {
+    path: PathBuf,
+    _root: std::sync::Arc<SessionWriteLease>,
+    children: Option<Vec<SessionWriteLease>>,
+}
+impl std::fmt::Debug for DeleteGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeleteGuard")
+            .field("path", &self.path)
+            .field("descendant_count", &self.children.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+impl DeleteGuard {
+    pub(crate) fn from_writer(root: std::sync::Arc<SessionWriteLease>) -> Self {
+        Self {
+            path: root.session_path().to_path_buf(),
+            _root: root,
+            children: None,
+        }
+    }
+    /// Call after resident descendants have joined; root recovery remains fenced.
+    pub fn lock_descendants(&mut self) -> ChatResult<()> {
+        if self.children.is_none() {
+            self.children = Some(lock_descendant_writers(&self.path)?);
+        }
+        Ok(())
+    }
+    pub async fn finish(&mut self) -> ChatResult<()> {
+        self.lock_descendants()?;
+        crate::persist::remove_session_artifacts(&self.path).await?;
+        sync_parent(&self.path)?;
+        retire_intent(&self.path, "delete")
+    }
+}
+
+pub struct ForkedSession {
+    pub id: String,
+    pub path: PathBuf,
+    pub display_ids: BTreeMap<String, String>,
+    pub child_ids: BTreeMap<String, String>,
+    pub identity_map: BTreeMap<ForkIdentityKey, String>,
+    pub native_sessions: Vec<ForkNativeIdentity>,
+    _content: Option<protocol::ContentReservation>,
+}
+/// Identity strings only have meaning inside their owner and kind domain.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ForkIdentityKey {
+    pub history_path: PathBuf,
+    pub session: String,
+    pub executor: Option<String>,
+    pub epoch: u64,
+    pub turn: Option<String>,
+    pub kind: ForkIdentityKind,
+    pub display_kind: Option<String>,
+    pub id: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ForkIdentityKind {
+    Display,
+    Turn,
+    Child,
+    NativeSession,
+    ManagerAgent,
+    Executor,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForkNativeIdentity {
+    pub source_path: PathBuf,
+    pub target_path: PathBuf,
+    pub source_native: String,
+    pub target_native: String,
+    pub source_parent: Option<String>,
+    pub target_parent: Option<String>,
+    pub source_agent: Option<String>,
+    pub target_agent: Option<String>,
+}
+struct ForkCopyPlan {
+    epochs: BTreeMap<PathBuf, u64>,
+    agents: BTreeMap<(PathBuf, String), (String, BTreeMap<String, String>)>,
+    nodes: BTreeMap<PathBuf, ForkNativeIdentity>,
+    turns: BTreeMap<PathBuf, BTreeMap<String, String>>,
+    budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+}
+impl ForkCopyPlan {
+    fn new(
+        source: &Path,
+        target: &Path,
+        tree: &protocol::ForkTree,
+        budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<Self> {
+        fn add(
+            nodes: &mut BTreeMap<PathBuf, ForkNativeIdentity>,
+            source: &Path,
+            target: &Path,
+            parent: Option<(&str, &str, &str)>,
+            tree: &protocol::ForkTree,
+        ) -> ChatResult<()> {
+            let old = source
+                .file_stem()
+                .and_then(|v| v.to_str())
+                .ok_or_else(|| invalid("invalid source native id"))?
+                .to_string();
+            let new = target
+                .file_stem()
+                .and_then(|v| v.to_str())
+                .ok_or_else(|| invalid("invalid target native id"))?
+                .to_string();
+            if nodes.contains_key(source) {
+                return Err(invalid("duplicate or cyclic child history"));
+            }
+            nodes.insert(
+                source.into(),
+                ForkNativeIdentity {
+                    source_path: source.into(),
+                    target_path: target.into(),
+                    source_native: old.clone(),
+                    target_native: new.clone(),
+                    source_parent: parent.map(|p| p.0.into()),
+                    target_parent: parent.map(|p| p.1.into()),
+                    source_agent: parent.map(|p| p.2.into()),
+                    target_agent: parent.map(|_| Uuid::now_v7().simple().to_string()),
+                },
+            );
+            for child in &tree.children {
+                if child.parent_native_id != old {
+                    return Err(invalid("child direct parent mismatch"));
+                }
+                let child_target = target
+                    .parent()
+                    .ok_or_else(|| invalid("missing target parent"))?
+                    .join("subagents")
+                    .join(&new)
+                    .join(format!("{}.jsonl", new_child_id()));
+                add(
+                    nodes,
+                    &child.history.path,
+                    &child_target,
+                    Some((&old, &new, &child.agent_id)),
+                    &child.descendants,
+                )?;
+            }
+            Ok(())
+        }
+        let mut nodes = BTreeMap::new();
+        add(&mut nodes, source, target, None, tree)?;
+        let mut turns = BTreeMap::<PathBuf, BTreeMap<String, String>>::new();
+        let mut epochs = BTreeMap::new();
+        for path in nodes.keys() {
+            let epoch = crate::usage::read_meta(&crate::usage::meta_path_for(path))?
+                .map_or(0, |meta| meta.history_epoch);
+            epochs.insert(path.clone(), epoch);
+            let own = turns.entry(path.clone()).or_default();
+            for line in crate::ProjectionJournal::open(path)?
+                .transaction_snapshot()?
+                .1
+            {
+                let source = match line {
+                    crate::projection::JournalLine::Reserve { source, .. }
+                    | crate::projection::JournalLine::Record { source, .. } => source,
+                    _ => continue,
+                };
+                if source.history_epoch == epoch {
+                    if let Some(turn) = source.owner.turn_id {
+                        own.entry(turn).or_insert_with(new_display_id);
+                    }
+                }
+            }
+        }
+        fn metadata_turns(
+            tree: &protocol::ForkTree,
+            turns: &mut BTreeMap<PathBuf, BTreeMap<String, String>>,
+        ) {
+            for child in &tree.children {
+                let own = turns.entry(child.history.path.clone()).or_default();
+                if let Some(id) = child.metadata.submission_id() {
+                    own.entry(id.into()).or_insert_with(new_display_id);
+                }
+                for item in &child.history.items {
+                    if let ConversationItem::User(user) = item {
+                        if let Some(meta) = &user.client_message {
+                            own.entry(meta.message_id.clone())
+                                .or_insert_with(new_display_id);
+                        }
+                    }
+                }
+                metadata_turns(&child.descendants, turns);
+            }
+        }
+        metadata_turns(tree, &mut turns);
+        let mut agents = BTreeMap::new();
+        fn agent_entries(
+            parent: &Path,
+            tree: &protocol::ForkTree,
+            nodes: &BTreeMap<PathBuf, ForkNativeIdentity>,
+            turns: &BTreeMap<PathBuf, BTreeMap<String, String>>,
+            agents: &mut BTreeMap<(PathBuf, String), (String, BTreeMap<String, String>)>,
+        ) -> ChatResult<()> {
+            let native = parent
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| invalid("invalid native parent"))?;
+            for child in &tree.children {
+                let mapped = nodes[&child.history.path]
+                    .target_agent
+                    .clone()
+                    .ok_or_else(|| invalid("missing manager id"))?;
+                if agents
+                    .insert(
+                        (parent.into(), child.agent_id.clone()),
+                        (mapped, turns[&child.history.path].clone()),
+                    )
+                    .is_some()
+                {
+                    return Err(invalid("duplicate manager child"));
+                }
+                agent_entries(
+                    &child.history.path,
+                    &child.descendants,
+                    nodes,
+                    turns,
+                    agents,
+                )?;
+            }
+            for child in &tree.interrupted {
+                if child.parent_native_id != native {
+                    return Err(invalid("interrupted child parent mismatch"));
+                }
+                let mut turns = BTreeMap::new();
+                if let Some(id) = child.metadata.submission_id() {
+                    turns.insert(id.into(), new_display_id());
+                }
+                if agents
+                    .insert(
+                        (parent.into(), child.agent_id.clone()),
+                        (Uuid::now_v7().simple().to_string(), turns),
+                    )
+                    .is_some()
+                {
+                    return Err(invalid("duplicate manager child"));
+                }
+            }
+            Ok(())
+        }
+        agent_entries(source, tree, &nodes, &turns, &mut agents)?;
+        Ok(Self {
+            nodes,
+            turns,
+            budget,
+            agents,
+            epochs,
+        })
+    }
+    fn agent(&self, parent: &Path, id: &str) -> Option<String> {
+        self.agents
+            .get(&(parent.into(), id.into()))
+            .map(|(id, _)| id.clone())
+    }
+    fn executor(&self, owner: &Path, id: &str) -> ChatResult<Option<String>> {
+        let root = self
+            .nodes
+            .get(owner)
+            .ok_or_else(|| invalid("missing copy owner"))?;
+        if id == root.source_native {
+            return Ok(Some(root.target_native.clone()));
+        }
+        let matches = self
+            .nodes
+            .values()
+            .filter(|n| {
+                n.source_native == id && n.source_path.starts_with(owner.parent().unwrap_or(owner))
+            })
+            .collect::<Vec<_>>();
+        if matches.len() > 1 {
+            return Err(invalid("ambiguous native executor ownership"));
+        }
+        Ok(matches.first().map(|n| n.target_native.clone()))
+    }
+}
+#[derive(Clone)]
+pub struct SessionTransactions {
+    pub(crate) layout: SessionStorageLayout,
+    namespace: Option<String>,
+    budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+}
+#[derive(Serialize, Deserialize)]
+struct Intent {
+    version: u32,
+    kind: String,
+    session_id: String,
+    #[serde(default)]
+    namespace: Option<String>,
+}
+impl SessionTransactions {
+    /// Charge before parsing. The fixed-buffer bound covers decoded strings,
+    /// journal remapping, native clones and serialization buffers concurrently.
+    pub fn reserve_fork_file(
+        path: &Path,
+        budget: &Option<std::sync::Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<Option<protocol::ContentReservation>> {
+        let Some(budget) = budget else {
+            return Ok(None);
+        };
+        let mut file = open_regular(path)?;
+        let mut counter = crate::projection::AllocationCounter::new(budget.snapshot().max_bytes);
+        let mut buffer = [0u8; 8192];
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            counter
+                .write_all(&buffer[..n])
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        }
+        let bytes = counter
+            .bound()
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(65536))
+            .ok_or(ChatError::ContentBudgetExceeded)?;
+        budget
+            .try_reserve(0, bytes)
+            .map(Some)
+            .map_err(|_| ChatError::ContentBudgetExceeded)
+    }
+    pub fn reserve_fork_history(
+        path: &Path,
+        budget: &Option<std::sync::Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<Vec<protocol::ContentReservation>> {
+        let mut guards = Vec::new();
+        for artifact in [
+            path.to_path_buf(),
+            crate::projection::projection_path(path),
+            identity_path(path),
+            crate::usage::meta_path_for(path),
+            crate::persist::rewind_history_path(path),
+        ] {
+            match Self::reserve_fork_file(&artifact, budget) {
+                Ok(Some(guard)) => guards.push(guard),
+                Ok(None) => {}
+                Err(ChatError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(guards)
+    }
+    pub fn read_owned_file(path: &Path) -> ChatResult<Vec<u8>> {
+        let mut file = open_regular(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+    pub fn target(workspace: protocol::WorkspaceIdentity) -> SessionDescriptor {
+        SessionDescriptor {
+            session_id: Uuid::now_v7().to_string(),
+            workspace,
+            title: None,
+            updated_at: String::new(),
+        }
+    }
+    pub fn new(layout: SessionStorageLayout) -> Self {
+        Self {
+            layout,
+            namespace: None,
+            budget: None,
+        }
+    }
+    pub fn with_budget(mut self, budget: std::sync::Arc<protocol::ContentBudget>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+    pub fn content_budget(&self) -> Option<std::sync::Arc<protocol::ContentBudget>> {
+        self.budget.clone()
+    }
+    pub fn in_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = Some(namespace.into());
+        self
+    }
+    pub fn resolve_path(&self, id: &str) -> ChatResult<PathBuf> {
+        self.resolve(id)
+    }
+    fn resolve(&self, id: &str) -> ChatResult<PathBuf> {
+        valid_id(id)?;
+        let catalog = SessionCatalog::new(self.layout.clone());
+        let snapshot = match &self.namespace {
+            Some(namespace) => catalog.snapshot_namespace(namespace)?,
+            None => catalog.snapshot(None)?,
+        };
+        let mut offset = 0;
+        loop {
+            let page = catalog.page(&snapshot.snapshot_id, offset)?;
+            for item in &page.items {
+                if item.session_id == id {
+                    return Ok(self
+                        .layout
+                        .session_dir(&item.workspace)?
+                        .join(format!("{id}.jsonl")));
+                }
+            }
+            offset += page.items.len();
+            if offset >= page.total {
+                break;
+            }
+        }
+        // A failed deletion may have already removed its manifest/JSONL. Its intent
+        // remains in the bounded state namespace and is the retry authority.
+        for dir in self.session_dirs()? {
+            let path = dir.join(format!("{id}.jsonl"));
+            if read_intent(&intent_path(&path, "delete")).is_ok_and(|intent| {
+                intent.session_id == id
+                    && intent.kind == "delete"
+                    && self
+                        .namespace
+                        .as_ref()
+                        .is_none_or(|ns| intent.namespace.as_ref() == Some(ns))
+            }) {
+                return Ok(path);
+            }
+        }
+        Err(ChatError::PersistenceFailed("unknown session".into()))
+    }
+    /// Prepare deletion of a nonresident session. A foreign or resident writer
+    /// must fail before an intent is written. Resident actor-owned preparation
+    /// needs a separately proven owner API; this method cannot bypass its lease.
+    pub fn prepare_delete(&self, id: &str) -> ChatResult<DeleteGuard> {
+        let (path, lease) = self.lock_source(id, true)?;
+        let children = lock_descendant_writers(&path)?;
+        write_intent(&path, "delete", id)?;
+        Ok(DeleteGuard {
+            path,
+            _root: std::sync::Arc::new(lease),
+            children: Some(children),
+        })
+    }
+    pub async fn delete(&self, id: &str) -> ChatResult<()> {
+        let (path, _lease) = self.lock_source(id, true)?;
+        let _children = lock_descendant_writers(&path)?;
+        write_intent(&path, "delete", id)?;
+        self.finish_delete(&path).await
+    }
+    async fn finish_delete(&self, path: &Path) -> ChatResult<()> {
+        crate::persist::remove_session_artifacts(path).await?;
+        sync_parent(path)?;
+        retire_intent(path, "delete")
+    }
+    pub async fn fork(&self, source: &str, target: SessionDescriptor) -> ChatResult<ForkedSession> {
+        let (path, _lease) = self.lock_source(source, false)?;
+        let _content = Self::reserve_fork_history(&path, &self.budget)?;
+        let transcript = crate::persist::read_jsonl_transcript(&path)?;
+        self.fork_prefix(
+            &path,
+            transcript.items,
+            transcript.skipped_raw_lines,
+            target,
+        )
+        .await
+    }
+    /// Consume the root owner acquired before child enumeration. The lease and
+    /// allocation guards remain owned until the whole transaction finishes.
+    pub async fn fork_frozen(
+        &self,
+        history: protocol::FrozenHistory,
+        target: SessionDescriptor,
+        children: protocol::ForkTree,
+    ) -> ChatResult<ForkedSession> {
+        let protocol::FrozenHistory {
+            path,
+            items,
+            raw_lines,
+            hold,
+        } = history;
+        let _hold = hold;
+        self.fork_prefix_tree(&path, items, raw_lines, target, children)
+            .await
+    }
+    pub fn freeze_disk_history(
+        path: &Path,
+        budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<protocol::FrozenHistory> {
+        let lease = SessionWriteLease::acquire(path)?;
+        check_session_admission(path)?;
+        let content = Self::reserve_fork_history(path, &budget)?;
+        let transcript = crate::persist::read_jsonl_transcript(path)?;
+        Ok(protocol::FrozenHistory {
+            path: path.to_path_buf(),
+            items: transcript.items,
+            raw_lines: transcript.skipped_raw_lines,
+            hold: Box::new((lease, content)),
+        })
+    }
+    fn lock_source(
+        &self,
+        id: &str,
+        deletion_retry: bool,
+    ) -> ChatResult<(PathBuf, SessionWriteLease)> {
+        let path = self.resolve(id)?;
+        #[cfg(test)]
+        fault::source_resolved(&path)?;
+        let lease = SessionWriteLease::acquire(&path)?;
+        self.revalidate_source(id, &path, deletion_retry)?;
+        Ok((path, lease))
+    }
+    // A catalog path resolved before acquiring the lease is only provisional.
+    // Re-read authority under the lease before writes, including retry intents.
+    fn revalidate_source(&self, id: &str, path: &Path, deletion_retry: bool) -> ChatResult<()> {
+        if self.resolve(id)? != path {
+            return Err(invalid("session authority changed"));
+        }
+        if session_deletion_pending(path) {
+            let intent = read_intent(&intent_path(path, "delete"))?;
+            if !deletion_retry
+                || intent.version != 1
+                || intent.kind != "delete"
+                || intent.session_id != id
+            {
+                return Err(invalid("source is being deleted"));
+            }
+            return Ok(());
+        }
+        let _source = open_regular(path)?;
+        Ok(())
+    }
+    /// Called by the source chat actor after flushing its own writer. It already
+    /// owns the source lease, so this path must never try to acquire it twice.
+    pub(crate) async fn fork_prefix(
+        &self,
+        source: &Path,
+        items: Vec<ConversationItem>,
+        raw_lines: Vec<Vec<u8>>,
+        target: SessionDescriptor,
+    ) -> ChatResult<ForkedSession> {
+        self.fork_prefix_tree(
+            source,
+            items,
+            raw_lines,
+            target,
+            protocol::ForkTree::default(),
+        )
+        .await
+    }
+    pub(crate) async fn fork_prefix_tree(
+        &self,
+        source: &Path,
+        mut items: Vec<ConversationItem>,
+        raw_lines: Vec<Vec<u8>>,
+        target: SessionDescriptor,
+        children: protocol::ForkTree,
+    ) -> ChatResult<ForkedSession> {
+        let source_id = source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| invalid("invalid source identity"))?;
+        self.revalidate_source(source_id, source, false)?;
+        valid_id(&target.session_id)?;
+        validate_complete_tree(source, &children)?;
+        let target_dir = self.layout.session_dir(&target.workspace)?;
+        crate::persist::ensure_private_session_dir(&target_dir)?;
+        let path = target_dir.join(format!("{}.jsonl", target.session_id));
+        if path.exists() || intent_path(&path, "fork").exists() {
+            return Err(ChatError::PersistenceFailed(
+                "fork target already exists".into(),
+            ));
+        }
+        let _target_lease = SessionWriteLease::acquire(&path)?;
+        // Recheck while owning the stable target anchor, including incomplete copies.
+        if path.exists() || intent_path(&path, "fork").exists() || stage_path(&path).exists() {
+            return Err(invalid("fork target already exists"));
+        }
+        if source == path || session_deletion_pending(source) {
+            return Err(invalid("source is being deleted"));
+        }
+        let plan = ForkCopyPlan::new(source, &path, &children, self.budget.clone())?;
+        write_intent_scoped(
+            &path,
+            "fork",
+            &target.session_id,
+            Some(target.workspace.namespace().to_string()),
+        )?;
+        let stage = stage_path(&path);
+        crate::persist::ensure_private_session_dir(&stage)?;
+        let staged = stage.join(
+            path.file_name()
+                .ok_or_else(|| invalid("invalid fork destination"))?,
+        );
+        let mut identity_map = BTreeMap::new();
+        let mut display_ids = BTreeMap::new();
+        let mut child_ids = BTreeMap::new();
+        let mut published = false;
+        let mut output_content = None;
+        let prepared = async {
+            (display_ids, child_ids, identity_map)=prepare_history_copy(source,&staged,&path,source_id,&target.session_id,&target.workspace,&mut items,&raw_lines,&plan).await?;
+            prepare_children(&children,&staged,&path,&target.workspace,&mut child_ids,&mut identity_map,&plan).await?;
+            if let Some(budget)=&self.budget {
+                let mut bytes=0usize;
+                for (key,value) in &identity_map {bytes=bytes.saturating_add(crate::projection::allocation_bound(&(key,value),budget.snapshot().max_bytes));}
+                for node in plan.nodes.values(){bytes=bytes.saturating_add(crate::projection::allocation_bound(node,budget.snapshot().max_bytes));}
+                output_content=Some(budget.try_reserve(0,bytes).map_err(|_|ChatError::ContentBudgetExceeded)?);
+            }
+            let native_sessions=plan.nodes.values().cloned().collect::<Vec<_>>();
+            let manifest=serde_json::json!({"version":1,"nativeSessions":native_sessions,"identities":identity_map.iter().collect::<Vec<_>>()});
+            write_private_file(&fork_identity_path(&staged),&serde_json::to_vec(&manifest)?)?;
+            sync_directory(&stage)?;
+            // Sidecars move first; the JSONL is the sole publication marker. A
+            // crash before final JSONL publication is an unpublished copy.
+            let mut entries = std::fs::read_dir(&stage)?.collect::<Result<Vec<_>, _>>()?;
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                if entry.path() == staged {
+                    continue;
+                }
+                if entry.file_name()=="subagents" {
+                    let owned=entry.path().join(&target.session_id);
+                    let parent=target_dir.join("subagents");
+                    if std::fs::symlink_metadata(&parent).is_ok_and(|meta|meta.file_type().is_symlink()||!meta.is_dir()){return Err(invalid("unsafe child publication directory"));}
+                    crate::persist::ensure_private_session_dir(&parent)?;
+                    std::fs::rename(owned,parent.join(&target.session_id))?;
+                    std::fs::remove_dir(entry.path())?;
+                    sync_directory(&parent)?;
+                } else { std::fs::rename(entry.path(), target_dir.join(entry.file_name()))?; }
+            }
+            // Persist sidecar directory entries before exposing the sole JSONL
+            // publication marker. Hard-link creation cannot overwrite a target
+            // that appeared after the initial check.
+            sync_directory(&target_dir)?;
+            #[cfg(test)]
+            fault::before_publication(&path).await?;
+            std::fs::hard_link(&staged, &path)?;
+            published = true;
+            #[cfg(test)]
+            fault::checkpoint(&path, fault::Point::AfterPublication).await?;
+            std::fs::remove_file(&staged)?;
+            #[cfg(test)]
+            fault::hit(&path, fault::Point::PublicationSync)?;
+            sync_directory(&target_dir)?;
+            Ok::<(), ChatError>(())
+        }
+        .await;
+        match prepared {
+            Ok(()) => {
+                let finalized = (|| -> ChatResult<()> {
+                    #[cfg(test)]
+                    fault::hit(&path, fault::Point::StagingCleanup)?;
+                    remove_stage(&stage)?;
+                    sync_directory(&target_dir)?;
+                    retire_intent(&path, "fork")
+                })();
+                finalized.map_err(|error| {
+                    invalid(&format!(
+                        "fork {} committed; finalization needs recovery: {error}",
+                        target.session_id
+                    ))
+                })?;
+                Ok(ForkedSession {
+                    _content: output_content,
+                    id: target.session_id,
+                    path,
+                    display_ids,
+                    child_ids,
+                    identity_map,
+                    native_sessions: plan.nodes.values().cloned().collect(),
+                })
+            }
+            Err(error) if published => {
+                // Publication happened. Keep its intent and bytes for recovery;
+                // callers must not report this as a definitely uncommitted copy.
+                Err(ChatError::PersistenceFailed(format!(
+                    "fork {} committed; durability needs recovery: {error}",
+                    target.session_id
+                )))
+            }
+            Err(error) if path.exists() => {
+                // No publication was performed by this transaction. Never erase
+                // a final file that appeared in spite of our cooperating lease.
+                Err(invalid(&format!("fork target changed without this transaction publishing; recovery required: {error}")))
+            }
+            Err(error) => {
+                // Keep the intent whenever any artifact or stage cleanup is
+                // unconfirmed. A later recovery must be able to find this copy.
+                match cleanup_unpublished(&path).await {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(invalid(&format!(
+                        "fork preparation failed: {error}; cleanup requires recovery: {cleanup}"
+                    ))),
+                }
+            }
+        }
+    }
+    /// Resume intents left by process loss. Live writers retain ownership and
+    /// leave their intent for a later recovery attempt.
+    pub async fn recover(&self) -> ChatResult<usize> {
+        let mut recovered = 0;
+        for dir in self.session_dirs()? {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.ends_with(".delete-intent") && !name.ends_with(".fork-intent") {
+                    continue;
+                }
+                let intent = read_intent(&entry.path())?;
+                if self
+                    .namespace
+                    .as_ref()
+                    .is_some_and(|ns| intent.namespace.as_ref() != Some(ns))
+                {
+                    continue;
+                }
+                if intent.version != 1 {
+                    return Err(invalid("unknown session transaction version"));
+                }
+                valid_id(&intent.session_id)?;
+                let path = dir.join(format!("{}.jsonl", intent.session_id));
+                if entry.path() != intent_path(&path, &intent.kind) {
+                    return Err(invalid("invalid session transaction identity"));
+                }
+                let _lease = match SessionWriteLease::acquire(&path) {
+                    Ok(lease) => lease,
+                    Err(ChatError::WriterActive) => continue,
+                    Err(error) => return Err(error),
+                };
+                match intent.kind.as_str() {
+                    "delete" => {
+                        let _children = lock_descendant_writers(&path)?;
+                        self.finish_delete(&path).await?;
+                    }
+                    "fork" => {
+                        if !path.exists() {
+                            crate::persist::remove_session_artifacts(&path).await?;
+                        }
+                        remove_stage(&stage_path(&path))?;
+                        sync_directory(&dir)?;
+                        retire_intent(&path, "fork")?;
+                    }
+                    _ => return Err(invalid("unknown session transaction")),
+                }
+                recovered += 1;
+            }
+        }
+        Ok(recovered)
+    }
+    fn session_dirs(&self) -> ChatResult<Vec<PathBuf>> {
+        let root = self.layout.root.join(".nanobuild").join("sessions");
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut dirs = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.len() == 16
+                && name.chars().all(|ch| ch.is_ascii_hexdigit())
+                && entry.file_type()?.is_dir()
+            {
+                dirs.push(entry.path());
+            }
+        }
+        Ok(dirs)
+    }
+}
+pub fn session_deletion_pending(path: &Path) -> bool {
+    if intent_path(path, "delete").exists() {
+        return true;
+    }
+    // Resolve directory aliases before following the native child layout. The
+    // root's durable fence covers children while their resident writers join,
+    // before DeleteGuard can take the now-vacant descendant locks.
+    let mut current = path
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .and_then(|parent| path.file_name().map(|name| parent.join(name)))
+        .unwrap_or_else(|| path.to_path_buf());
+    loop {
+        if intent_path(&current, "delete").exists() {
+            return true;
+        }
+        let Some(owner_dir) = current.parent() else {
+            return false;
+        };
+        let Some(container) = owner_dir.parent() else {
+            return false;
+        };
+        if container.file_name().is_none_or(|name| name != "subagents") {
+            return false;
+        }
+        let (Some(parent), Some(owner)) = (container.parent(), owner_dir.file_name()) else {
+            return false;
+        };
+        current = parent.join(owner).with_extension("jsonl");
+    }
+}
+pub(crate) fn check_session_admission(path: &Path) -> ChatResult<()> {
+    if session_deletion_pending(path) {
+        return Err(invalid("session deletion is pending"));
+    }
+    Ok(())
+}
+pub(crate) fn prepare_owned_delete(lease: &SessionWriteLease) -> ChatResult<()> {
+    let path = lease.session_path();
+    let id = path
+        .file_stem()
+        .and_then(|id| id.to_str())
+        .ok_or_else(|| invalid("invalid session identity"))?;
+    valid_id(id)?;
+    write_intent(path, "delete", id)
+}
+pub(crate) fn identity_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!(
+        "{}.identity",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+fn invalid(message: &str) -> ChatError {
+    ChatError::PersistenceFailed(message.into())
+}
+fn valid_id(id: &str) -> ChatResult<()> {
+    if Uuid::parse_str(id).is_err() || id.len() != 36 {
+        Err(invalid("invalid session id"))
+    } else {
+        Ok(())
+    }
+}
+fn intent_path(path: &Path, kind: &str) -> PathBuf {
+    path.with_file_name(format!(
+        "{}.{}-intent",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        kind
+    ))
+}
+fn stage_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!(
+        "{}.fork-stage",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+fn write_intent(path: &Path, kind: &str, id: &str) -> ChatResult<()> {
+    write_intent_scoped(path, kind, id, None)
+}
+fn write_intent_scoped(
+    path: &Path,
+    kind: &str,
+    id: &str,
+    namespace: Option<String>,
+) -> ChatResult<()> {
+    let intent = Intent {
+        version: 1,
+        kind: kind.into(),
+        session_id: id.into(),
+        namespace: namespace.or_else(|| {
+            read_intent(&intent_path(path, kind))
+                .ok()
+                .and_then(|i| i.namespace)
+                .or_else(|| crate::catalog::manifest_namespace(path))
+        }),
+    };
+    let destination = intent_path(path, kind);
+    let temp = destination.with_extension(format!("{}.tmp", Uuid::now_v7()));
+    let bytes = serde_json::to_vec(&intent)?;
+    write_private_file(&temp, &bytes)?;
+    std::fs::rename(&temp, &destination)?;
+    sync_parent(&destination)
+}
+fn read_intent(path: &Path) -> ChatResult<Intent> {
+    let mut file = open_regular(path)?;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(4097)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err(invalid("oversized session transaction"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+fn write_private_file(path: &Path, bytes: &[u8]) -> ChatResult<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+fn open_regular(path: &Path) -> ChatResult<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("transaction source is not a regular file"));
+    }
+    Ok(file)
+}
+fn copy_references(source: &Path, target: &Path, names: &BTreeSet<String>) -> ChatResult<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let meta = match std::fs::symlink_metadata(source) {
+        Ok(meta) => meta,
+        Err(error) => return Err(error.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(invalid("unsafe session attachment directory"));
+    }
+    crate::persist::ensure_private_session_dir(target)?;
+    for name in names {
+        if Path::new(name).components().count() != 1
+            || !matches!(
+                Path::new(name).components().next(),
+                Some(std::path::Component::Normal(_))
+            )
+        {
+            return Err(invalid("invalid attachment reference"));
+        }
+        let mut input = open_regular(&source.join(name))?;
+        let output = target.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(output)?;
+        std::io::copy(&mut input, &mut file)?;
+        file.sync_all()?;
+    }
+    sync_directory(target)
+}
+fn sync_directory(path: &Path) -> ChatResult<()> {
+    std::fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
+fn sync_parent(path: &Path) -> ChatResult<()> {
+    sync_directory(
+        path.parent()
+            .ok_or_else(|| invalid("missing state parent"))?,
+    )
+}
+fn remove_if_present(path: &Path) -> ChatResult<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn new_display_id() -> String {
+    format!("fork-{}", Uuid::now_v7())
+}
+fn new_child_id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+// These are schema positions, never recursive searches by key name. Unknown
+// updates, future private envelopes, content blocks and _meta remain opaque.
+fn update_schema(payload: &serde_json::Value) -> Option<(u64, &str)> {
+    if payload.get("acpPublic").and_then(|v| v.as_u64()) != Some(1) {
+        return None;
+    }
+    let flavor = payload.get("flavor")?.as_u64()?;
+    if !matches!(flavor, 1 | 2) {
+        return None;
+    }
+    let kind = payload.get("update")?.get("sessionUpdate")?.as_str()?;
+    let common = matches!(
+        kind,
+        "tool_call_update"
+            | "session_message"
+            | "session_message_chunk"
+            | "subagent_update"
+            | "compaction_update"
+            | "compaction_summary_chunk"
+    );
+    let versioned = match flavor {
+        1 => matches!(
+            kind,
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "plan"
+                | "plan_update"
+                | "plan_removed"
+        ),
+        2 => matches!(
+            kind,
+            "user_message"
+                | "user_message_chunk"
+                | "agent_message"
+                | "agent_thought"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call_content_chunk"
+                | "plan_update"
+                | "plan_removed"
+                | "terminal_update"
+                | "terminal_output_chunk"
+        ),
+        _ => false,
+    };
+    (common || versioned).then_some((flavor, kind))
+}
+fn display_fields(flavor: u64, kind: &str) -> &'static [&'static str] {
+    match kind {
+        "session_message" | "session_message_chunk" => &["messageId"],
+        "user_message"
+        | "user_message_chunk"
+        | "agent_message"
+        | "agent_thought"
+        | "agent_message_chunk"
+        | "agent_thought_chunk"
+            if flavor == 2 =>
+        {
+            &["messageId"]
+        }
+        "tool_call" | "tool_call_update" | "tool_call_content_chunk" => &["toolCallId"],
+        "plan_removed" => &["planId"],
+        "compaction_update" | "compaction_summary_chunk" => &["compactionId"],
+        "terminal_update" | "terminal_output_chunk" => &["terminalId"],
+        _ => &[],
+    }
+}
+fn child_fields(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "subagent_update" => &["sessionId"],
+        "session_message" | "session_message_chunk" => &["senderSessionId", "recipientSessionId"],
+        _ => &[],
+    }
+}
+fn collect_projection_ids(
+    payload: &serde_json::Value,
+    root: &str,
+    displays: &mut BTreeMap<String, String>,
+    children: &mut BTreeMap<String, String>,
+) {
+    let Some((flavor, kind)) = update_schema(payload) else {
+        return;
+    };
+    if let Some(id) = payload.get("displayId").and_then(|v| v.as_str()) {
+        displays.entry(id.into()).or_insert_with(new_display_id);
+    }
+    let update = &payload["update"];
+    for field in display_fields(flavor, kind) {
+        if let Some(id) = update.get(field).and_then(|v| v.as_str()) {
+            displays.entry(id.into()).or_insert_with(new_display_id);
+        }
+    }
+    for field in child_fields(kind) {
+        if let Some(id) = update.get(field).and_then(|v| v.as_str()) {
+            if id != root {
+                children.entry(id.into()).or_insert_with(new_child_id);
+            }
+        }
+    }
+    if kind == "plan_update"
+        && matches!(
+            update["plan"]["type"].as_str(),
+            Some("items" | "file" | "markdown")
+        )
+    {
+        if let Some(id) = update["plan"]["planId"].as_str() {
+            displays.entry(id.into()).or_insert_with(new_display_id);
+        }
+    }
+    if matches!(kind, "tool_call" | "tool_call_update") {
+        if let Some(contents) = update["content"].as_array() {
+            for content in contents {
+                if content["type"] == "terminal" {
+                    if let Some(id) = content["terminalId"].as_str() {
+                        displays.entry(id.into()).or_insert_with(new_display_id);
+                    }
+                }
+            }
+        }
+    }
+}
+fn rewrite_field(object: &mut serde_json::Value, field: &str, ids: &BTreeMap<String, String>) {
+    if let Some(value) = object.get_mut(field) {
+        if let Some(id) = value.as_str() {
+            if let Some(mapped) = ids.get(id) {
+                *value = serde_json::Value::String(mapped.clone());
+            }
+        }
+    }
+}
+fn rewrite_projection(payload: &mut serde_json::Value, ids: &BTreeMap<String, String>) {
+    let Some((flavor, kind)) = update_schema(payload).map(|(f, k)| (f, k.to_string())) else {
+        return;
+    };
+    rewrite_field(payload, "displayId", ids);
+    let update = &mut payload["update"];
+    for field in display_fields(flavor, &kind)
+        .iter()
+        .chain(child_fields(&kind))
+    {
+        rewrite_field(update, field, ids);
+    }
+    if kind == "plan_update"
+        && matches!(
+            update["plan"]["type"].as_str(),
+            Some("items" | "file" | "markdown")
+        )
+    {
+        rewrite_field(&mut update["plan"], "planId", ids);
+    }
+    if matches!(kind.as_str(), "tool_call" | "tool_call_update") {
+        if let Some(contents) = update["content"].as_array_mut() {
+            for content in contents {
+                if content["type"] == "terminal" {
+                    rewrite_field(content, "terminalId", ids);
+                }
+            }
+        }
+    }
+    if kind == "subagent_update" {
+        // The copied child is historical, never an executable with inherited
+        // mutation rights. Preserve unknown future state objects verbatim.
+        if update.get("capabilities").is_some_and(|v| v.is_object()) {
+            update["capabilities"] = serde_json::json!({});
+        }
+        if matches!(
+            update["state"]["state"].as_str(),
+            Some("running" | "requires_action")
+        ) {
+            // Retain opaque metadata and extension fields on a known state.
+            update["state"]["state"] = serde_json::json!("idle");
+            update["state"]["stopReason"] = serde_json::json!("cancelled");
+        }
+    }
+}
+async fn cleanup_unpublished(path: &Path) -> ChatResult<()> {
+    crate::persist::remove_session_artifacts(path).await?;
+    remove_stage(&stage_path(path))?;
+    sync_parent(path)?;
+    retire_intent(path, "fork")
+}
+// Removing the retry authority is the last durable step. If the confirming
+// directory sync fails, restore the marker rather than leaving an untracked
+// uncertain transaction; restoration errors are reported explicitly.
+fn retire_intent(path: &Path, kind: &str) -> ChatResult<()> {
+    let destination = intent_path(path, kind);
+    let intent = read_intent(&destination)?;
+    remove_if_present(&destination)?;
+    #[cfg(test)]
+    let durable = fault::hit(path, fault::Point::IntentRetireSync).and_then(|_| sync_parent(path));
+    #[cfg(not(test))]
+    let durable = sync_parent(path);
+    if let Err(error) = durable {
+        return match write_intent_scoped(path,kind,&intent.session_id,intent.namespace.clone()) {
+            Ok(())=>Err(error),
+            Err(restore)=>Err(invalid(&format!("transaction intent retirement unconfirmed: {error}; intent restoration failed: {restore}")))
+        };
+    }
+    Ok(())
+}
+
+fn remove_stage(stage: &Path) -> ChatResult<()> {
+    match std::fs::symlink_metadata(stage) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            std::fs::remove_dir_all(stage)?
+        }
+        Ok(_) => return Err(invalid("unsafe fork staging directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod fault {
+    use super::*;
+    use std::sync::{Arc, Mutex, OnceLock};
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Point {
+        BeforePublication,
+        AfterPublication,
+        PublicationSync,
+        StagingCleanup,
+        IntentRetireSync,
+    }
+    struct State {
+        failures: Vec<(PathBuf, Point)>,
+        invalidate: Vec<PathBuf>,
+        pauses: Vec<(PathBuf, Point, Arc<Pause>)>,
+    }
+    fn state() -> &'static Mutex<State> {
+        static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+        STATE.get_or_init(|| {
+            Mutex::new(State {
+                failures: vec![],
+                invalidate: vec![],
+                pauses: vec![],
+            })
+        })
+    }
+    pub(super) struct Pause {
+        pub(super) reached: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+    pub(super) fn fail(path: &Path, point: Point) {
+        state().lock().unwrap().failures.push((path.into(), point));
+    }
+    pub(super) fn invalidate(path: &Path) {
+        state().lock().unwrap().invalidate.push(path.into());
+    }
+    pub(super) fn pause(path: &Path) -> Arc<Pause> {
+        pause_at(path, Point::BeforePublication)
+    }
+    pub(super) fn pause_at(path: &Path, point: Point) -> Arc<Pause> {
+        let pause = Arc::new(Pause {
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        state()
+            .lock()
+            .unwrap()
+            .pauses
+            .push((path.into(), point, pause.clone()));
+        pause
+    }
+    pub(super) fn source_resolved(path: &Path) -> ChatResult<()> {
+        let remove = {
+            let mut state = state().lock().unwrap();
+            state
+                .invalidate
+                .iter()
+                .position(|p| p == path)
+                .map(|i| state.invalidate.remove(i))
+                .is_some()
+        };
+        if remove {
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+    pub(super) fn hit(path: &Path, point: Point) -> ChatResult<()> {
+        let armed = {
+            let mut state = state().lock().unwrap();
+            state
+                .failures
+                .iter()
+                .position(|(p, pt)| p == path && *pt == point)
+                .map(|i| state.failures.remove(i))
+                .is_some()
+        };
+        if armed {
+            return Err(std::io::Error::other(format!(
+                "injected transaction I/O failure: {point:?}"
+            ))
+            .into());
+        }
+        Ok(())
+    }
+    pub(super) async fn before_publication(path: &Path) -> ChatResult<()> {
+        checkpoint(path, Point::BeforePublication).await
+    }
+    pub(super) async fn checkpoint(path: &Path, point: Point) -> ChatResult<()> {
+        let pause = {
+            let mut state = state().lock().unwrap();
+            state
+                .pauses
+                .iter()
+                .position(|(p, pt, _)| p == path && *pt == point)
+                .map(|i| state.pauses.remove(i).2)
+        };
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.release.notified().await;
+        }
+        hit(path, point)
+    }
+}
+#[cfg(test)]
+mod transaction_boundary_tests {
+    use super::*;
+    async fn history() -> (
+        tempfile::TempDir,
+        SessionTransactions,
+        String,
+        PathBuf,
+        SessionDescriptor,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("work");
+        std::fs::create_dir(&cwd).unwrap();
+        let workspace = protocol::WorkspaceIdentity::new("test".into(), cwd, vec![]).unwrap();
+        let layout = SessionStorageLayout {
+            root: root.path().into(),
+        };
+        let (id, path) = crate::create_session(&layout, &workspace).unwrap();
+        let writer = crate::ChatStateHandle::spawn(path.clone(), "system".into())
+            .await
+            .unwrap();
+        writer.push_user_message("committed".into()).await.unwrap();
+        drop(writer);
+        let target = SessionDescriptor {
+            session_id: Uuid::now_v7().to_string(),
+            workspace,
+            title: None,
+            updated_at: "2026-10-20T00:00:00Z".into(),
+        };
+        (root, SessionTransactions::new(layout), id, path, target)
+    }
+    #[tokio::test]
+    async fn stale_source_is_revalidated_after_acquiring_lease_before_any_intent() {
+        for operation in ["prepare", "delete", "fork"] {
+            let (_root, transactions, id, path, target) = history().await;
+            let destination = transactions
+                .layout
+                .session_dir(&target.workspace)
+                .unwrap()
+                .join(format!("{}.jsonl", target.session_id));
+            fault::invalidate(&path);
+            let failed = match operation {
+                "prepare" => transactions.prepare_delete(&id).is_err(),
+                "delete" => transactions.delete(&id).await.is_err(),
+                _ => transactions.fork(&id, target).await.is_err(),
+            };
+            assert!(failed, "stale {operation} source must fail");
+            assert!(!intent_path(&path, "delete").exists());
+            assert!(!intent_path(&destination, "fork").exists());
+            assert!(!destination.exists());
+        }
+    }
+    #[tokio::test]
+    async fn durable_publication_faults_distinguish_rollback_from_committed_recovery() {
+        for point in [
+            fault::Point::BeforePublication,
+            fault::Point::AfterPublication,
+            fault::Point::PublicationSync,
+            fault::Point::StagingCleanup,
+            fault::Point::IntentRetireSync,
+        ] {
+            let (_root, transactions, id, path, target) = history().await;
+            let destination = transactions
+                .layout
+                .session_dir(&target.workspace)
+                .unwrap()
+                .join(format!("{}.jsonl", target.session_id));
+            fault::fail(&destination, point);
+            let error = transactions.fork(&id, target).await.err().unwrap();
+            let published = point != fault::Point::BeforePublication;
+            assert_eq!(destination.exists(), published, "{point:?}: {error}");
+            assert_eq!(
+                intent_path(&destination, "fork").exists(),
+                published,
+                "{point:?}: intent follows confirmed cleanup"
+            );
+            if published {
+                assert!(error.to_string().contains("committed"), "{error}");
+                assert_eq!(transactions.recover().await.unwrap(), 1);
+                let fork = crate::ChatStateHandle::load(destination.clone(), "system".into())
+                    .await
+                    .unwrap();
+                assert!(fork
+                    .items()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|i| matches!(i,ConversationItem::User(u) if u.content=="committed")));
+                drop(fork);
+            } else {
+                assert_eq!(transactions.recover().await.unwrap(), 0);
+            }
+            assert!(!intent_path(&destination, "fork").exists());
+            assert!(!stage_path(&destination).exists());
+            assert!(path.exists());
+        }
+    }
+    #[tokio::test]
+    async fn dropped_prepublication_future_recovers_partial_copy_without_publishing() {
+        let (_root, transactions, id, path, target) = history().await;
+        let destination = transactions
+            .layout
+            .session_dir(&target.workspace)
+            .unwrap()
+            .join(format!("{}.jsonl", target.session_id));
+        let pause = fault::pause(&destination);
+        let worker = transactions.clone();
+        let task = tokio::spawn(async move { worker.fork(&id, target).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), pause.reached.notified())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.err().unwrap().is_cancelled());
+        assert!(!destination.exists());
+        assert!(intent_path(&destination, "fork").exists());
+        assert_eq!(transactions.recover().await.unwrap(), 1);
+        assert!(!stage_path(&destination).exists());
+        assert!(!intent_path(&destination, "fork").exists());
+        assert!(path.exists());
+        let _lease = SessionWriteLease::acquire(&path).unwrap();
+    }
+    /// Actual second process, terminated by its parent at a transaction boundary.
+    #[test]
+    fn crash_process_probe() {
+        let Some(root) = std::env::var_os("CHAT_TXN_CRASH_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let source = std::env::var("CHAT_TXN_CRASH_SOURCE").unwrap();
+        let target_id = std::env::var("CHAT_TXN_CRASH_TARGET").unwrap();
+        let ready = PathBuf::from(std::env::var_os("CHAT_TXN_CRASH_READY").unwrap());
+        let published = std::env::var_os("CHAT_TXN_CRASH_PUBLISHED").is_some();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let workspace =
+                protocol::WorkspaceIdentity::new("test".into(), root.join("work"), vec![]).unwrap();
+            let layout = SessionStorageLayout { root };
+            let destination = layout
+                .session_dir(&workspace)
+                .unwrap()
+                .join(format!("{target_id}.jsonl"));
+            let target = SessionDescriptor {
+                session_id: target_id,
+                workspace,
+                title: None,
+                updated_at: "2026-10-20T00:00:00Z".into(),
+            };
+            let point = if published {
+                fault::Point::AfterPublication
+            } else {
+                fault::Point::BeforePublication
+            };
+            let pause = fault::pause_at(&destination, point);
+            let task = tokio::spawn(async move {
+                SessionTransactions::new(layout).fork(&source, target).await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(5), pause.reached.notified())
+                .await
+                .unwrap();
+            std::fs::write(ready, b"paused").unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            task.abort();
+            panic!("parent did not terminate transaction process");
+        });
+    }
+    #[tokio::test]
+    async fn killed_process_recovers_before_and_after_real_publication_without_double_writer() {
+        for published in [false, true] {
+            let (root, transactions, id, path, target) = history().await;
+            let destination = transactions
+                .layout
+                .session_dir(&target.workspace)
+                .unwrap()
+                .join(format!("{}.jsonl", target.session_id));
+            let ready = root.path().join("crash.ready");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "session_transactions::transaction_boundary_tests::crash_process_probe",
+                    "--test-threads=1",
+                ])
+                .env("CHAT_TXN_CRASH_ROOT", root.path())
+                .env("CHAT_TXN_CRASH_SOURCE", id)
+                .env("CHAT_TXN_CRASH_TARGET", target.session_id)
+                .env("CHAT_TXN_CRASH_READY", &ready)
+                .stdout(std::process::Stdio::null());
+            if published {
+                command.env("CHAT_TXN_CRASH_PUBLISHED", "1");
+            }
+            let mut child = command.spawn().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !ready.exists() {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("crash helper did not reach boundary");
+                }
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "crash helper exited early"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(matches!(
+                SessionWriteLease::acquire(&path),
+                Err(ChatError::WriterActive)
+            ));
+            assert!(matches!(
+                SessionWriteLease::acquire(&destination),
+                Err(ChatError::WriterActive)
+            ));
+            child.kill().unwrap();
+            assert!(!child.wait().unwrap().success());
+            assert_eq!(transactions.recover().await.unwrap(), 1);
+            assert_eq!(destination.exists(), published);
+            assert!(!stage_path(&destination).exists());
+            assert!(!intent_path(&destination, "fork").exists());
+            assert!(path.exists());
+            let _source_lease = SessionWriteLease::acquire(&path).unwrap();
+            if published {
+                let branch = crate::ChatStateHandle::load(destination, "system".into())
+                    .await
+                    .unwrap();
+                assert!(branch
+                    .items()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|i| matches!(i,ConversationItem::User(u) if u.content=="committed")));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_retirement_sync_failure_restores_retry_authority() {
+        let (_root, transactions, id, path, _target) = history().await;
+        fault::fail(&path, fault::Point::IntentRetireSync);
+        assert!(transactions.delete(&id).await.is_err());
+        assert!(!path.exists());
+        assert!(session_deletion_pending(&path));
+        assert_eq!(transactions.recover().await.unwrap(), 1);
+        assert!(!session_deletion_pending(&path));
+    }
+}
+
+fn fork_journal(
+    source: &Path,
+    staged: &Path,
+    source_id: &str,
+    target_id: &str,
+    originals: &[ConversationItem],
+    items: &mut [ConversationItem],
+    archive_len: usize,
+    plan: &ForkCopyPlan,
+) -> ChatResult<(
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+    BTreeMap<ForkIdentityKey, String>,
+)> {
+    let source_path = source;
+    use crate::projection::JournalLine;
+    use protocol::{DisplaySource, ExecutionOwner};
+    let journal = crate::ProjectionJournal::open(source)?;
+    let (header, mut lines) = journal.transaction_snapshot()?;
+    let mut map = BTreeMap::<ForkIdentityKey, String>::new();
+    let mut displays = BTreeMap::new();
+    let mut children = BTreeMap::new();
+    let root_source = DisplaySource {
+        owner: ExecutionOwner {
+            session_id: source_id.into(),
+            executor_id: Some(source_id.into()),
+            turn_id: None,
+        },
+        history_epoch: plan.epochs[source_path],
+    };
+    // Turn ids occur in both native client metadata and source-owner references.
+    // Keep them separate from display ids even when the literal strings match.
+    fn key(
+        path: &Path,
+        source: &DisplaySource,
+        kind: ForkIdentityKind,
+        id: &str,
+        display_kind: &str,
+    ) -> ForkIdentityKey {
+        let is_display = kind == ForkIdentityKind::Display;
+        let is_turn = kind == ForkIdentityKind::Turn;
+        ForkIdentityKey {
+            display_kind: is_display.then(|| display_kind.to_string()),
+            history_path: path.into(),
+            session: source.owner.session_id.clone(),
+            executor: if is_display {
+                if display_kind == "plan" {
+                    Some(
+                        source
+                            .owner
+                            .executor_id
+                            .clone()
+                            .unwrap_or_else(|| source.owner.session_id.clone()),
+                    )
+                } else {
+                    source.owner.executor_id.clone()
+                }
+            } else if is_turn {
+                Some(
+                    source
+                        .owner
+                        .executor_id
+                        .clone()
+                        .unwrap_or_else(|| source.owner.session_id.clone()),
+                )
+            } else {
+                None
+            },
+            epoch: if is_display || is_turn {
+                source.history_epoch
+            } else {
+                0
+            },
+            turn: if is_display && display_kind != "plan" {
+                source.owner.turn_id.clone()
+            } else {
+                None
+            },
+            kind,
+            id: id.into(),
+        }
+    }
+    fn allocate(
+        plan: &ForkCopyPlan,
+        path: &Path,
+        map: &mut BTreeMap<ForkIdentityKey, String>,
+        source: &DisplaySource,
+        kind: ForkIdentityKind,
+        id: &str,
+        display_kind: &str,
+    ) -> String {
+        if kind == ForkIdentityKind::Display
+            && display_kind == "user"
+            && source.owner.turn_id.as_deref() == Some(id)
+        {
+            let value = allocate(plan, path, map, source, ForkIdentityKind::Turn, id, "");
+            return map
+                .entry(key(path, source, kind, id, display_kind))
+                .or_insert(value)
+                .clone();
+        }
+        if kind == ForkIdentityKind::Turn
+            && source.history_epoch == plan.epochs[path]
+            && source
+                .owner
+                .executor_id
+                .as_deref()
+                .is_none_or(|id| id == source.owner.session_id)
+        {
+            if let Some(value) = plan.turns.get(path).and_then(|turns| turns.get(id)) {
+                return map
+                    .entry(key(path, source, kind, id, display_kind))
+                    .or_insert(value.clone())
+                    .clone();
+            }
+        }
+        map.entry(key(path, source, kind.clone(), id, display_kind))
+            .or_insert_with(|| {
+                if kind == ForkIdentityKind::Child {
+                    new_child_id()
+                } else {
+                    new_display_id()
+                }
+            })
+            .clone()
+    }
+    for line in &lines {
+        let (id, source, payload, display_kind) = match line {
+            JournalLine::Unknown(_) => continue,
+            JournalLine::Reserve {
+                id, source, kind, ..
+            } => (id, source, None, kind),
+            JournalLine::Record {
+                id,
+                source,
+                payload,
+                kind,
+                ..
+            } => (id, source, Some(payload), kind),
+        };
+        let display_kind = serde_json::to_value(display_kind)?
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        allocate(
+            plan,
+            source_path,
+            &mut map,
+            source,
+            ForkIdentityKind::Display,
+            id,
+            &display_kind,
+        );
+        if let Some(turn) = &source.owner.turn_id {
+            allocate(
+                plan,
+                source_path,
+                &mut map,
+                source,
+                ForkIdentityKind::Turn,
+                turn,
+                "",
+            );
+        }
+        if let Some(child) = &source.owner.executor_id {
+            if child != source_id {
+                allocate(
+                    plan,
+                    source_path,
+                    &mut map,
+                    &root_source,
+                    ForkIdentityKind::Child,
+                    child,
+                    "",
+                );
+            }
+        }
+        if let Some(payload) = payload {
+            let mut ds = BTreeMap::new();
+            let mut cs = BTreeMap::new();
+            collect_projection_ids(payload, source_id, &mut ds, &mut cs);
+            if let Some(id) = payload["nativeProjection"]["displayId"].as_str() {
+                ds.insert(id.into(), String::new());
+            }
+            for id in ds.keys() {
+                if source.owner.turn_id.as_deref() == Some(id)
+                    && update_schema(payload).is_some_and(|(_, kind)| {
+                        matches!(
+                            kind,
+                            "session_message"
+                                | "session_message_chunk"
+                                | "user_message"
+                                | "user_message_chunk"
+                        )
+                    })
+                {
+                    let turn = allocate(
+                        plan,
+                        source_path,
+                        &mut map,
+                        source,
+                        ForkIdentityKind::Turn,
+                        id,
+                        "",
+                    );
+                    map.insert(
+                        key(
+                            source_path,
+                            source,
+                            ForkIdentityKind::Display,
+                            id,
+                            &display_kind,
+                        ),
+                        turn,
+                    );
+                } else {
+                    allocate(
+                        plan,
+                        source_path,
+                        &mut map,
+                        source,
+                        ForkIdentityKind::Display,
+                        id,
+                        &display_kind,
+                    );
+                }
+            }
+            for id in cs.keys() {
+                allocate(
+                    plan,
+                    source_path,
+                    &mut map,
+                    &root_source,
+                    ForkIdentityKind::Child,
+                    id,
+                    "",
+                );
+            }
+        }
+    }
+    for (key, value) in map.iter_mut() {
+        if key.kind == ForkIdentityKind::Child {
+            if let Some(agent) = plan.agent(source_path, &key.id) {
+                *value = agent;
+            } else if let Some(native) = plan.executor(source_path, &key.id)? {
+                *value = native;
+            }
+        }
+    }
+    for item in items.iter_mut() {
+        match item {
+            ConversationItem::User(user) => {
+                if let Some(meta) = &mut user.client_message {
+                    meta.message_id = allocate(
+                        plan,
+                        source_path,
+                        &mut map,
+                        &root_source,
+                        ForkIdentityKind::Turn,
+                        &meta.message_id,
+                        "",
+                    );
+                }
+            }
+            ConversationItem::SubagentNotice(notice) => {
+                let old = notice.agent_id.clone();
+                if let Some((_, turns)) = plan.agents.get(&(source_path.into(), old.clone())) {
+                    if let Some(turn) = turns.get(&notice.submission_id) {
+                        notice.submission_id = turn.clone();
+                    }
+                }
+                notice.agent_id = plan.agent(source_path, &old).unwrap_or_else(|| {
+                    allocate(
+                        plan,
+                        source_path,
+                        &mut map,
+                        &root_source,
+                        ForkIdentityKind::Child,
+                        &old,
+                        "",
+                    )
+                });
+                map.insert(
+                    key(
+                        source_path,
+                        &root_source,
+                        ForkIdentityKind::ManagerAgent,
+                        &old,
+                        "",
+                    ),
+                    notice.agent_id.clone(),
+                );
+            }
+            _ => {}
+        }
+    }
+    // .identity is an independent producer journal. Preserve unknown lines and
+    // provider call correlations, changing only its documented identity fields.
+    let mut identity_bytes = Vec::new();
+    match open_regular(&identity_path(source)) {
+        Ok(mut file) => {
+            let mut raw = String::new();
+            file.read_to_string(&mut raw)?;
+            for line in raw.split_inclusive('\n') {
+                let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
+                    identity_bytes.extend_from_slice(line.as_bytes());
+                    continue;
+                };
+                if matches!(
+                    value["kind"].as_str(),
+                    Some(
+                        "tool"
+                            | "user"
+                            | "assistant"
+                            | "thought"
+                            | "plan"
+                            | "compaction"
+                            | "child"
+                            | "terminal"
+                    )
+                ) {
+                    if let (Some(turn), Some(id)) =
+                        (value["turn_id"].as_str(), value["display_id"].as_str())
+                    {
+                        let display_kind = match value["kind"].as_str().unwrap_or_default() {
+                            "child" => "child_session",
+                            kind => kind,
+                        }
+                        .to_string();
+                        let mut owner = root_source.clone();
+                        owner.owner.turn_id = Some(turn.into());
+                        // Reuse the exact reserved source including its epoch.
+                        let matching = map
+                            .keys()
+                            .filter(|k| {
+                                k.kind == ForkIdentityKind::Display
+                                    && k.display_kind.as_deref() == Some(display_kind.as_str())
+                                    && k.session == source_id
+                                    && k.executor.as_deref() == Some(source_id)
+                                    && k.turn.as_deref() == Some(turn)
+                                    && k.id == id
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        if matching.len() > 1 {
+                            return Err(invalid("ambiguous producer identity epoch"));
+                        }
+                        if let Some(key) = matching.first() {
+                            owner.history_epoch = key.epoch;
+                        }
+                        let display =
+                            matching.first().map(|k| map[k].clone()).unwrap_or_else(|| {
+                                allocate(
+                                    plan,
+                                    source_path,
+                                    &mut map,
+                                    &owner,
+                                    ForkIdentityKind::Display,
+                                    id,
+                                    &display_kind,
+                                )
+                            });
+                        value["turn_id"] = allocate(
+                            plan,
+                            source_path,
+                            &mut map,
+                            &owner,
+                            ForkIdentityKind::Turn,
+                            turn,
+                            "",
+                        )
+                        .into();
+                        value["display_id"] = display.into();
+                        identity_bytes.extend(serde_json::to_vec(&value)?);
+                        identity_bytes.push(b'\n');
+                        continue;
+                    }
+                }
+                identity_bytes.extend_from_slice(line.as_bytes());
+            }
+            write_private_file(&identity_path(staged), &identity_bytes)?;
+        }
+        Err(ChatError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // A legacy key is over the final native item, including paths and metadata.
+    // Rebuild only hashes that actually match a source item and known role.
+    use sha2::{Digest, Sha256};
+    let mut legacy = BTreeMap::new();
+    let visible_old = crate::compact::overlay_live_envelope(
+        crate::compact::merge_rewind_history(&originals[..archive_len], &originals[archive_len..]),
+        &originals[archive_len..],
+    );
+    let visible_new = crate::compact::overlay_live_envelope(
+        crate::compact::merge_rewind_history(&items[..archive_len], &items[archive_len..]),
+        &items[archive_len..],
+    );
+    let mut native_assistants = BTreeMap::new();
+    let mut native_turn = String::new();
+    let mut ordinal = 0u64;
+    for (old, new) in visible_old.iter().zip(&visible_new) {
+        match old {
+            ConversationItem::User(user) => {
+                native_turn = user
+                    .client_message
+                    .as_ref()
+                    .map(|m| m.message_id.clone())
+                    .unwrap_or_default();
+                ordinal = 0;
+            }
+            ConversationItem::Assistant(before) => {
+                if let ConversationItem::Assistant(after) = new {
+                    native_assistants.insert(
+                        (native_turn.clone(), ordinal),
+                        (
+                            crate::assistant_projection_digest(before),
+                            crate::assistant_projection_digest(after),
+                        ),
+                    );
+                }
+                ordinal += 1;
+            }
+            _ => {}
+        }
+    }
+    for (index, (old, new)) in visible_old.iter().zip(visible_new.iter()).enumerate() {
+        let mut roles = vec!["user".to_string(), "assistant".into(), "orphan-tool".into()];
+        if let ConversationItem::Assistant(assistant) = old {
+            roles.extend((0..assistant.tool_calls.len()).map(|i| format!("tool-{i}")));
+        }
+        for role in roles {
+            let before = format!("{index}:{role}:{}", serde_json::to_string(old)?);
+            let after = format!("{index}:{role}:{}", serde_json::to_string(new)?);
+            legacy.insert(
+                format!("{:x}", Sha256::digest(before.as_bytes())),
+                format!("{:x}", Sha256::digest(after.as_bytes())),
+            );
+        }
+    }
+    for line in &mut lines {
+        let (id, source, payload, display_kind) = match line {
+            JournalLine::Unknown(_) => continue,
+            JournalLine::Reserve {
+                id, source, kind, ..
+            } => (id, source, None, kind),
+            JournalLine::Record {
+                id,
+                source,
+                payload,
+                kind,
+                ..
+            } => (id, source, Some(payload), kind),
+        };
+        let display_kind = serde_json::to_value(display_kind)?
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let old_source = source.clone();
+        *id = map[&key(
+            source_path,
+            &old_source,
+            ForkIdentityKind::Display,
+            id,
+            &display_kind,
+        )]
+            .clone();
+        let mut scoped = BTreeMap::new();
+        for (k, v) in &map {
+            if k.kind == ForkIdentityKind::Display
+                && k.display_kind.as_deref() == Some(display_kind.as_str())
+                && k.session == old_source.owner.session_id
+                && k.executor
+                    == if display_kind == "plan" {
+                        Some(
+                            old_source
+                                .owner
+                                .executor_id
+                                .clone()
+                                .unwrap_or_else(|| old_source.owner.session_id.clone()),
+                        )
+                    } else {
+                        old_source.owner.executor_id.clone()
+                    }
+                && k.epoch == old_source.history_epoch
+                && k.turn
+                    == if display_kind == "plan" {
+                        None
+                    } else {
+                        old_source.owner.turn_id.clone()
+                    }
+            {
+                scoped.insert(k.id.clone(), v.clone());
+            }
+            if k.kind == ForkIdentityKind::Child {
+                scoped.insert(k.id.clone(), v.clone());
+            }
+        }
+        scoped.insert(source_id.into(), target_id.into());
+        if let Some(payload) = payload {
+            rewrite_projection(payload, &scoped);
+            if payload.get("nativeProjection").is_some() {
+                let binding = &mut payload["nativeProjection"];
+                // A binding is written before native commit. Only a matching
+                // committed source item authorizes a new digest; an orphan or
+                // stale digest stays unverifiable under Task19 partial replay.
+                if binding["kind"] == "assistant"
+                    && old_source.history_epoch == plan.epochs[source_path]
+                {
+                    if let Some(ordinal) = binding["ordinal"].as_u64() {
+                        let turn = old_source.owner.turn_id.clone().unwrap_or_default();
+                        if let Some((before, after)) = native_assistants.get(&(turn, ordinal)) {
+                            if binding["digest"].as_str() == Some(before) {
+                                binding["digest"] = after.clone().into();
+                            }
+                        }
+                    }
+                }
+                rewrite_field(binding, "displayId", &scoped);
+            }
+            if let Some(hash) = payload["legacyIdentityKey"].as_str() {
+                if let Some(new) = legacy.get(hash) {
+                    payload["legacyIdentityKey"] = new.clone().into();
+                }
+            }
+        }
+        source.owner.session_id = target_id.into();
+        if let Some(executor) = &mut source.owner.executor_id {
+            *executor = if let Some(native) = plan.executor(source_path, executor)? {
+                native
+            } else {
+                map[&key(
+                    source_path,
+                    &root_source,
+                    ForkIdentityKind::Child,
+                    executor,
+                    "",
+                )]
+                    .clone()
+            };
+        }
+        if let Some(turn) = &mut source.owner.turn_id {
+            *turn = map[&key(source_path, &old_source, ForkIdentityKind::Turn, turn, "")].clone();
+        }
+    }
+    crate::ProjectionJournal::open(staged)?.write_transaction(&header, &lines)?;
+    // Compatibility lookups are only supplied for unambiguous literals. The
+    // typed map above is the authority for callers handling multiple owners.
+    let mut ambiguous = BTreeSet::new();
+    for (key, value) in &map {
+        let table = if key.kind == ForkIdentityKind::Child {
+            &mut children
+        } else {
+            &mut displays
+        };
+        if table.get(&key.id).is_some_and(|old| old != value) {
+            ambiguous.insert((key.kind == ForkIdentityKind::Child, key.id.clone()));
+        } else {
+            table.insert(key.id.clone(), value.clone());
+        }
+    }
+    for (child, id) in ambiguous {
+        if child {
+            children.remove(&id);
+        } else {
+            displays.remove(&id);
+        }
+    }
+    Ok((displays, children, map))
+}
+
+async fn prepare_history_copy(
+    source: &Path,
+    staged: &Path,
+    path: &Path,
+    source_id: &str,
+    target_id: &str,
+    workspace: &protocol::WorkspaceIdentity,
+    items: &mut [ConversationItem],
+    raw_lines: &[Vec<u8>],
+    plan: &ForkCopyPlan,
+) -> ChatResult<(
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+    BTreeMap<ForkIdentityKey, String>,
+)> {
+    let rewind_path = crate::persist::rewind_history_path(source);
+    let archive = match open_regular(&rewind_path) {
+        Ok(_) => Some(crate::persist::read_jsonl_transcript(&rewind_path)?),
+        Err(ChatError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let archive_len = archive.as_ref().map_or(0, |archive| archive.items.len());
+    let mut combined = archive
+        .as_ref()
+        .map(|archive| archive.items.clone())
+        .unwrap_or_default();
+    combined.extend_from_slice(items);
+    let output_items = items;
+    let items = combined.as_mut_slice();
+    let originals = items.to_vec();
+    // Only committed references are copied; orphaned staging files and
+    // unreferenced client material never become branch attachments.
+    let mut image_names = BTreeSet::new();
+    let mut client_names = BTreeSet::new();
+    let client_store = crate::ClientContentStore::open(source)?;
+    for item in items.iter() {
+        if let ConversationItem::User(user) = item {
+            if let Some(meta) = &user.client_message {
+                let reference = &meta.content_ref;
+                // Validate through the bounded no-follow copy path first;
+                // loading then verifies the committed hash and schema.
+                let dir = crate::client_content::client_dir_for(source);
+                let meta = std::fs::symlink_metadata(&dir)?;
+                if !meta.is_dir() || meta.file_type().is_symlink() {
+                    return Err(invalid("unsafe client directory"));
+                }
+                let resolved = client_store.resolve(reference)?;
+                let _ = open_regular(&resolved)?;
+                if let Some(budget) = &plan.budget {
+                    let _validated = client_store.load_budgeted(reference, budget).await?;
+                } else {
+                    client_store.load(reference).await?;
+                }
+                client_names.insert(reference.relative_path.clone());
+            }
+        }
+        let images = match item {
+            ConversationItem::User(user) => Some(&user.images),
+            ConversationItem::ToolResult(tool) => Some(&tool.images),
+            _ => None,
+        };
+        if let Some(images) = images {
+            for image in images {
+                if let ImageRef::Path { path: stored } = image {
+                    let original = crate::images::image_dir_for(source);
+                    let relative = Path::new(stored)
+                        .strip_prefix(&original)
+                        .map_err(|_| invalid("image outside session ownership"))?;
+                    let name = relative
+                        .to_str()
+                        .ok_or_else(|| invalid("invalid image name"))?;
+                    if relative.components().count() != 1 {
+                        return Err(invalid("invalid image reference"));
+                    }
+                    image_names.insert(name.to_string());
+                }
+            }
+        }
+    }
+    copy_references(
+        &crate::images::image_dir_for(source),
+        &crate::images::image_dir_for(&staged),
+        &image_names,
+    )?;
+    copy_references(
+        &crate::client_content::client_dir_for(source),
+        &crate::client_content::client_dir_for(&staged),
+        &client_names,
+    )?;
+    let original_images = crate::images::image_dir_for(source);
+    let final_images = crate::images::image_dir_for(&path);
+    for item in items.iter_mut() {
+        let images = match item {
+            ConversationItem::User(user) => Some(&mut user.images),
+            ConversationItem::ToolResult(tool) => Some(&mut tool.images),
+            _ => None,
+        };
+        if let Some(images) = images {
+            for image in images {
+                if let ImageRef::Path { path: stored } = image {
+                    if let Ok(relative) = Path::new(stored).strip_prefix(&original_images) {
+                        *stored = final_images.join(relative).to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
+    }
+    crate::catalog::write_session_manifest(&staged, workspace, false)?;
+    let mappings = fork_journal(
+        source,
+        staged,
+        source_id,
+        target_id,
+        &originals,
+        items,
+        archive_len,
+        plan,
+    )?;
+    output_items.clone_from_slice(&items[archive_len..]);
+    crate::persist::write_jsonl_file_keeping_raw(&staged, output_items, raw_lines).await?;
+    if let Some(archive) = archive {
+        crate::persist::write_jsonl_file_keeping_raw(
+            &crate::persist::rewind_history_path(staged),
+            &items[..archive_len],
+            &archive.skipped_raw_lines,
+        )
+        .await?;
+    }
+
+    if let Some(mut meta) = crate::usage::read_meta(&crate::usage::meta_path_for(source))? {
+        meta.notice_receipts.clear();
+        crate::usage::write_meta_file(&crate::usage::meta_path_for(staged), &meta)?;
+    }
+    Ok(mappings)
+}
+
+fn prepare_children<'a>(
+    tree: &'a protocol::ForkTree,
+    staged: &'a Path,
+    final_path: &'a Path,
+    workspace: &'a protocol::WorkspaceIdentity,
+    children: &'a mut BTreeMap<String, String>,
+    identities: &'a mut BTreeMap<ForkIdentityKey, String>,
+    plan: &'a ForkCopyPlan,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ChatResult<()>> + Send + 'a>> {
+    Box::pin(async move {
+        let parent = final_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| invalid("invalid native parent"))?;
+        let source_parent = plan
+            .nodes
+            .values()
+            .find(|node| node.target_path == final_path)
+            .ok_or_else(|| invalid("missing parent copy identity"))?
+            .source_path
+            .clone();
+        for child in &tree.interrupted {
+            let (agent, turns) = &plan.agents[&(source_parent.clone(), child.agent_id.clone())];
+            let stage_dir = staged
+                .parent()
+                .ok_or_else(|| invalid("missing stage parent"))?
+                .join("subagents")
+                .join(parent);
+            crate::persist::ensure_private_session_dir(&stage_dir)?;
+            let record = child.metadata.remap(agent, parent, None, turns);
+            write_private_file(
+                &stage_dir.join(format!("{agent}.meta.json")),
+                &serde_json::to_vec(&record)?,
+            )?;
+            identities.insert(
+                ForkIdentityKey {
+                    display_kind: None,
+                    history_path: source_parent.clone(),
+                    session: child.parent_native_id.clone(),
+                    executor: None,
+                    epoch: 0,
+                    turn: None,
+                    kind: ForkIdentityKind::ManagerAgent,
+                    id: child.agent_id.clone(),
+                },
+                agent.clone(),
+            );
+            sync_directory(&stage_dir)?;
+        }
+        for child in &tree.children {
+            let old = child
+                .history
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| invalid("invalid child native id"))?;
+            let node = &plan.nodes[&child.history.path];
+            let native = node.target_native.clone();
+            let agent = node
+                .target_agent
+                .clone()
+                .ok_or_else(|| invalid("missing manager identity"))?;
+            children.insert(child.agent_id.clone(), agent.clone());
+            let stage_dir = staged
+                .parent()
+                .ok_or_else(|| invalid("missing stage parent"))?
+                .join("subagents")
+                .join(parent);
+            let final_dir = final_path
+                .parent()
+                .ok_or_else(|| invalid("missing target parent"))?
+                .join("subagents")
+                .join(parent);
+            crate::persist::ensure_private_session_dir(&stage_dir)?;
+            let child_stage = stage_dir.join(format!("{native}.jsonl"));
+            let child_final = final_dir.join(format!("{native}.jsonl"));
+            let mut items = child.history.items.clone();
+            let (_, mut local_children, local_ids) = prepare_history_copy(
+                &child.history.path,
+                &child_stage,
+                &child_final,
+                old,
+                &native,
+                workspace,
+                &mut items,
+                &child.history.raw_lines,
+                plan,
+            )
+            .await?;
+            identities.extend(local_ids);
+            identities.insert(
+                ForkIdentityKey {
+                    display_kind: None,
+                    history_path: child.history.path.clone(),
+                    session: child.parent_native_id.clone(),
+                    executor: Some(old.into()),
+                    epoch: 0,
+                    turn: None,
+                    kind: ForkIdentityKind::NativeSession,
+                    id: old.into(),
+                },
+                native.clone(),
+            );
+            let record = child.metadata.remap(
+                &agent,
+                parent,
+                Some(&child_final),
+                &plan.turns[&child.history.path],
+            );
+            write_private_file(
+                &stage_dir.join(format!("{agent}.meta.json")),
+                &serde_json::to_vec(&record)?,
+            )?;
+            prepare_children(
+                &child.descendants,
+                &child_stage,
+                &child_final,
+                workspace,
+                &mut local_children,
+                identities,
+                plan,
+            )
+            .await?;
+            sync_directory(&stage_dir)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn fork_identity_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!(
+        "{}.fork-identities.json",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+fn lock_descendant_writers(root: &Path) -> ChatResult<Vec<SessionWriteLease>> {
+    fn scan(dir: &Path, paths: &mut BTreeSet<PathBuf>) -> ChatResult<()> {
+        let meta = match std::fs::symlink_metadata(dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(invalid("unsafe child transaction directory"));
+        }
+        if !meta.is_dir() {
+            return Err(invalid("invalid child transaction directory"));
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.file_type()?;
+            if meta.is_symlink() {
+                return Err(invalid("unsafe child transaction artifact"));
+            }
+            if meta.is_dir() {
+                scan(&entry.path(), paths)?;
+            } else {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.ends_with(".jsonl") {
+                    paths.insert(entry.path());
+                } else if let Some(name) = name
+                    .strip_suffix(".writer.lock")
+                    .filter(|n| n.ends_with(".jsonl"))
+                {
+                    paths.insert(entry.path().with_file_name(name));
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut paths = BTreeSet::new();
+    if let (Some(parent), Some(stem)) = (root.parent(), root.file_stem()) {
+        let container = parent.join("subagents");
+        if std::fs::symlink_metadata(&container).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(invalid("unsafe child transaction container"));
+        }
+        scan(&container.join(stem), &mut paths)?;
+    }
+    paths
+        .into_iter()
+        .map(|path| SessionWriteLease::acquire(&path))
+        .collect()
+}
+
+/// This layer verifies completeness by owned artifact names, without parsing
+/// shell metadata. The shell supplies typed metadata and direct-parent proof.
+fn validate_complete_tree(root: &Path, tree: &protocol::ForkTree) -> ChatResult<()> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| invalid("missing source parent"))?;
+    let native = root
+        .file_stem()
+        .ok_or_else(|| invalid("missing source native id"))?;
+    let container = parent.join("subagents");
+    if std::fs::symlink_metadata(&container)
+        .is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
+    {
+        return Err(invalid("unsafe child history container"));
+    }
+    let dir = container.join(native);
+    let meta = match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if tree.children.is_empty() && tree.interrupted.is_empty() {
+                return Ok(());
+            }
+            return Err(invalid("child snapshot authority disappeared"));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(invalid("unsafe child history directory"));
+    }
+    let paths = tree
+        .children
+        .iter()
+        .map(|c| c.history.path.clone())
+        .collect::<BTreeSet<_>>();
+    let records = tree
+        .children
+        .iter()
+        .map(|c| c.agent_id.as_str())
+        .chain(tree.interrupted.iter().map(|c| c.agent_id.as_str()))
+        .collect::<BTreeSet<_>>();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Err(invalid("unsafe child history artifact"));
+        }
+        if kind.is_dir() && entry.file_name() == "subagents" {
+            for descendants in std::fs::read_dir(entry.path())? {
+                let descendants = descendants?;
+                if descendants.file_type()?.is_symlink() || !descendants.file_type()?.is_dir() {
+                    return Err(invalid("unsafe descendant history directory"));
+                }
+                if !tree.children.iter().any(|child| {
+                    child.history.path.file_stem() == Some(descendants.file_name().as_os_str())
+                }) {
+                    return Err(invalid(
+                        "complete child tree snapshot required: orphan descendant parent",
+                    ));
+                }
+            }
+        }
+        if !kind.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.ends_with(".jsonl") && !paths.contains(&entry.path()) {
+            return Err(invalid(
+                "complete child tree snapshot required: native child has no snapshot",
+            ));
+        }
+        if let Some(id) = name
+            .strip_suffix(".meta.json")
+            .filter(|id| !id.contains('.'))
+        {
+            if !records.contains(id) {
+                return Err(invalid(
+                    "complete child tree snapshot required: child metadata has no snapshot",
+                ));
+            }
+        }
+    }
+    for child in &tree.children {
+        if child.history.path.parent() != Some(dir.as_path()) {
+            return Err(invalid("child snapshot path is outside its direct parent"));
+        }
+        validate_complete_tree(&child.history.path, &child.descendants)?;
+    }
+    Ok(())
+}

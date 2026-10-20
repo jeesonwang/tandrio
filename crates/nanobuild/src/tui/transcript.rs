@@ -334,6 +334,8 @@ impl TranscriptModel {
 
     pub fn apply_event(&mut self, event: &SessionEvent, now: DateTime<Local>, tick: Instant) {
         match event {
+            // Route/permission state belongs to SessionRuntime, not transcript entries.
+            SessionEvent::ConfigCommitted { .. } => {}
             SessionEvent::TextDelta { text } => {
                 self.finish_thought(tick);
                 self.append_assistant(text, now);
@@ -444,6 +446,8 @@ impl TranscriptModel {
             | SessionEvent::TodosUpdated { .. }
             | SessionEvent::ImagesOmitted
             | SessionEvent::ModelWindows { .. }
+            | SessionEvent::ForkBarrier { .. }
+            | SessionEvent::HistoryPosition { .. }
             | SessionEvent::DisplayStarted { .. }
             | SessionEvent::CompactionStarted { .. }
             | SessionEvent::CompactionSummary { .. }

@@ -138,6 +138,7 @@ fn seed_completed_record(
     let child_path = store.directory().join(format!("{agent_id}.jsonl"));
     std::fs::write(&child_path, "").unwrap();
     let record = SubagentRecord {
+        history_only: false,
         version: 1,
         parent_session_id: "parent".into(),
         depth: 1,

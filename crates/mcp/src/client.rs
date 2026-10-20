@@ -215,7 +215,7 @@ impl McpClient {
         lifetime: CancellationToken,
         session_id: &str,
     ) -> Result<Arc<Self>, McpError> {
-        config.validate()?;
+        config.validate_injected()?;
         let fingerprint = config_fingerprint(&config, &ResolvedSecrets::default());
         let session_id = session_id.to_string();
         let injected = InjectedRmcpTransport::new(transport);
@@ -439,6 +439,10 @@ impl McpClient {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub(crate) fn is_transport_closed(&self) -> bool {
+        self.peer.is_transport_closed() || self.lifetime.is_cancelled()
     }
 
     pub fn resource_updates(&self) -> Vec<String> {
@@ -782,66 +786,127 @@ struct InjectedRmcpTransport {
     inner: Arc<dyn McpMessageTransport>,
     tx: tokio::sync::mpsc::UnboundedSender<rmcp::model::ServerJsonRpcMessage>,
     rx: tokio::sync::mpsc::UnboundedReceiver<rmcp::model::ServerJsonRpcMessage>,
+    notifications: futures::stream::Fuse<McpNotificationStream>,
+    active: Arc<std::sync::Mutex<BTreeMap<String, CancellationToken>>>,
 }
-
 impl InjectedRmcpTransport {
     fn new(inner: Arc<dyn McpMessageTransport>) -> Self {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        Self { inner, tx, rx }
+        use futures::StreamExt;
+        let notifications = inner.notification_stream().fuse();
+        Self {
+            inner,
+            tx,
+            rx,
+            notifications,
+            active: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+        }
+    }
+    fn cancel_all(&self) {
+        for cancel in self.active.lock().expect("injected MCP requests").values() {
+            cancel.cancel();
+        }
     }
 }
-
+impl Drop for InjectedRmcpTransport {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
 impl rmcp::transport::Transport<RoleClient> for InjectedRmcpTransport {
     type Error = std::io::Error;
-
     fn send(
         &mut self,
         item: rmcp::service::TxJsonRpcMessage<RoleClient>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let inner = Arc::clone(&self.inner);
+        let inner = self.inner.clone();
         let tx = self.tx.clone();
+        let active = self.active.clone();
         async move {
-            let value = serde_json::to_value(&item).map_err(|err| std::io::Error::other(err))?;
+            let value = serde_json::to_value(&item).map_err(std::io::Error::other)?;
             let method = value
                 .get("method")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
-                .to_string();
+                .to_owned();
             let params = value.get("params").cloned();
-            if value.get("id").is_some() && !method.is_empty() {
-                let id = value.get("id").cloned().unwrap_or(serde_json::Value::Null);
-                let result = inner
-                    .request(&method, params, CancellationToken::new())
-                    .await
-                    .map_err(|err| std::io::Error::other(err.to_string()))?;
-                let message = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": result
+            if let Some(id) = value.get("id").filter(|_| !method.is_empty()).cloned() {
+                let key = id.to_string();
+                let cancel = CancellationToken::new();
+                active
+                    .lock()
+                    .expect("injected MCP requests")
+                    .insert(key.clone(), cancel.clone());
+                // Sending a request must not hold the rmcp writer until its reply.
+                // Its cancellation notification and independent calls share this writer.
+                tokio::spawn(async move {
+                    let outcome = inner.request(&method, params, cancel).await;
+                    active.lock().expect("injected MCP requests").remove(&key);
+                    let message = match outcome {
+                        Ok(result) => serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}),
+                        Err(error) => {
+                            serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":error.code,"message":error.message,"data":error.data}})
+                        }
+                    };
+                    if let Ok(message) = serde_json::from_value(message) {
+                        let _ = tx.send(message);
+                    }
                 });
-                let parsed =
-                    serde_json::from_value(message).map_err(|err| std::io::Error::other(err))?;
-                tx.send(parsed)
-                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                return Ok(());
+            }
+            if method == "notifications/cancelled" {
+                if let Some(id) = params.as_ref().and_then(|p| p.get("requestId")) {
+                    if let Some(cancel) = active
+                        .lock()
+                        .expect("injected MCP requests")
+                        .get(&id.to_string())
+                    {
+                        cancel.cancel();
+                    }
+                }
                 return Ok(());
             }
             if !method.is_empty() {
                 inner
                     .notify(&method, params)
                     .await
-                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
             }
             Ok(())
         }
     }
-
     fn receive(
         &mut self,
     ) -> impl Future<Output = Option<rmcp::service::RxJsonRpcMessage<RoleClient>>> + Send {
-        async move { self.rx.recv().await }
+        use futures::StreamExt;
+        async move {
+            loop {
+                tokio::select! {
+                    response=self.rx.recv()=>return response,
+                    notification=self.notifications.next()=> {
+                        match notification {
+                            Some(notification)=> {
+                                let mut message=serde_json::json!({"jsonrpc":"2.0","method":notification.method});
+                                if let Some(params)=notification.params {message["params"]=params;}
+                                if let Ok(parsed)=serde_json::from_value(message) {return Some(parsed);}
+                            }
+                            None=> {
+                                if self.inner.notification_eof_is_terminal() {
+                                    self.cancel_all();
+                                    return None;
+                                }
+                                // Optional/unsupported notification sources do
+                                // not close an otherwise working RPC connection.
+                                return self.rx.recv().await;
+                            },
+                        }
+                    }
+                }
+            }
+        }
     }
-
     async fn close(&mut self) -> Result<(), Self::Error> {
+        self.cancel_all();
         Ok(())
     }
 }

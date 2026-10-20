@@ -177,6 +177,22 @@ impl Peer {
         self.trace.frames[start..].to_vec()
     }
 
+    pub async fn wait_update(&mut self, kind: &str) -> Value {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(3), self.incoming.recv()).await {
+                Ok(Some(PeerEvent::Frame(frame))) => {
+                    let matched = frame["method"] == "session/update"
+                        && frame["params"]["update"]["sessionUpdate"] == kind;
+                    self.push_frame(frame.clone());
+                    if matched {
+                        return frame;
+                    }
+                }
+                _ => panic!("expected idle {kind} update before any prompt"),
+            }
+        }
+    }
+
     pub fn take_id(&mut self, id: &str) -> Option<Value> {
         let index = self
             .buffer

@@ -223,6 +223,7 @@ async fn install_resident(fixture: &Fixture, id: &str, submission: &str) {
         .reload_spec;
     let now = utc_now();
     let record = SubagentRecord {
+        history_only: false,
         version: 1,
         parent_session_id: fixture.manager.shared.parent.session_id.clone(),
         depth: 1,
@@ -382,6 +383,7 @@ async fn cancelled_reload_retries_a_rejected_notice_before_the_tombstone() {
         .reload_spec;
     let now = utc_now();
     let record = SubagentRecord {
+        history_only: false,
         version: 1,
         parent_session_id: fixture.manager.shared.parent.session_id.clone(),
         depth: 1,
@@ -780,6 +782,7 @@ async fn install_live_resident(
         .reload_spec;
     let now = utc_now();
     let record = SubagentRecord {
+        history_only: false,
         version: 1,
         parent_session_id: fixture.manager.shared.parent.session_id.clone(),
         depth: 1,
@@ -1460,5 +1463,691 @@ async fn child_transcript_is_mirrored_without_parent_text() {
         body.as_bytes()
     );
 
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn fork_freezes_all_disk_children_outside_the_display_limit() {
+    let fixture = Fixture::new().await;
+    let spec = fixture
+        .manager
+        .shared
+        .parent
+        .snapshot()
+        .await
+        .unwrap()
+        .reload_spec;
+    for n in 0..70 {
+        let agent_id = format!("{n:032x}");
+        let (_, path) =
+            chat::create_session_file(fixture.manager.shared.store.directory()).unwrap();
+        let writer = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        writer
+            .push_user_message(format!("child {n}"))
+            .await
+            .unwrap();
+        writer.shutdown_history().await.unwrap();
+        let record = SubagentRecord {
+            history_only: false,
+            version: 1,
+            parent_session_id: fixture.handle.session_id(),
+            depth: 1,
+            created_at: utc_now(),
+            updated_at: utc_now(),
+            resident: false,
+            reloadable: false,
+            creation_config: spec.clone(),
+            reload_failure: None,
+            snapshot: SubagentSnapshot {
+                agent_id,
+                submission_id: Some("same-submission".into()),
+                status: SubagentStatus::Completed,
+                resident: false,
+                reloadable: false,
+                message: None,
+                result_truncated: false,
+                session_path: Some(path.to_string_lossy().into_owned()),
+                reload_failure: None,
+                task_line: None,
+                activity_name: None,
+                activity_summary: None,
+                segment_started_at: None,
+                follow_up: None,
+            },
+        };
+        fixture.manager.shared.store.write_record(&record).unwrap();
+    }
+    assert_eq!(fixture.manager.list().await.unwrap().agents.len(), 64);
+    let small = protocol::ContentBudget::new(1000, 1_000_000);
+    assert!(
+        fixture
+            .manager
+            .freeze_for_fork(Some(small.clone()))
+            .await
+            .is_err(),
+        "aggregate tree must share the connection limit"
+    );
+    assert_eq!(
+        small.snapshot().bytes,
+        0,
+        "failed snapshot drops every acquired owner reservation"
+    );
+    let budget = protocol::ContentBudget::new(1000, 64 * 1024 * 1024);
+    let frozen = fixture
+        .manager
+        .freeze_for_fork(Some(budget.clone()))
+        .await
+        .expect("complete transaction tree");
+    assert!(budget.snapshot().bytes > 0);
+    assert_eq!(frozen.children.len(), 70);
+    assert!(matches!(
+        chat::SessionWriteLease::acquire(&frozen.children[0].history.path),
+        Err(chat::ChatError::WriterActive)
+    ));
+    drop(frozen);
+    assert_eq!(budget.snapshot().bytes, 0);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn manager_stop_confirms_child_writer_even_with_external_history_clone() {
+    let fixture = Fixture::new().await;
+    let (_, path) = chat::create_session_file(fixture.manager.shared.store.directory()).unwrap();
+    let writer = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        fixture._dir.path().into(),
+        AgentDefinition::builtin(),
+        scripted_handle(Vec::new()).0,
+        writer.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "test",
+        ))
+        .with_file_op_lock(FileOpLock::new())
+        .with_subagents(false),
+    );
+    let id = "aa".to_string();
+    let view = Arc::new(ChildView::new(Arc::clone(&handle.hub().admission)));
+    let cmd = handle.command_sender();
+    fixture
+        .manager
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .runtimes
+        .insert(
+            id.clone(),
+            Resident {
+                handle: Some(handle),
+                events: None,
+                events_stop: CancellationToken::new(),
+                cmd,
+                view,
+                stop_rx: None,
+                stop_failed: None,
+            },
+        );
+    let (_, ticket) = begin_stop(&fixture.manager.shared, id).await;
+    wait_ticket(ticket).await.unwrap();
+    assert!(
+        chat::SessionWriteLease::acquire(&path).is_ok(),
+        "confirmed child shutdown must close its writer despite old clones"
+    );
+    assert!(writer.push_user_message("late".into()).await.is_err());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn fork_deep_tree_rekeys_native_manager_and_submission_domains_per_path() {
+    let fixture = Fixture::new().await;
+    let spec = fixture
+        .manager
+        .shared
+        .parent
+        .snapshot()
+        .await
+        .unwrap()
+        .reload_spec;
+    let root = tempfile::tempdir().unwrap();
+    let workspace =
+        protocol::WorkspaceIdentity::new("tree".into(), root.path().into(), vec![]).unwrap();
+    let layout = chat::SessionStorageLayout {
+        root: root.path().into(),
+    };
+    let (id, path) = chat::create_session(&layout, &workspace).unwrap();
+    let agent_id = "abababababababababababababababab";
+    let turn = "same-turn";
+    let mut paths = vec![path.clone()];
+    for _ in 0..2 {
+        let parent = paths.last().unwrap();
+        let dir = parent.parent().unwrap().join("subagents").join(&id);
+        chat::ensure_private_session_dir(&dir).unwrap();
+        paths.push(dir.join(format!("{id}.jsonl")));
+    }
+    for (depth, native_path) in paths.iter().enumerate() {
+        let writer = ChatStateHandle::spawn(native_path.clone(), "sys".into())
+            .await
+            .unwrap();
+        writer
+            .push_user_message(format!("literal {id} {agent_id} {turn}"))
+            .await
+            .unwrap();
+        if depth < 2 {
+            writer
+                .push_item(protocol::ConversationItem::SubagentNotice(
+                    protocol::SubagentNoticeItem {
+                        notice_seq: 1,
+                        agent_id: agent_id.into(),
+                        submission_id: turn.into(),
+                        status: protocol::SubagentNoticeStatus::Completed,
+                        message: format!("literal {id}"),
+                        result_truncated: false,
+                    },
+                ))
+                .await
+                .unwrap();
+        }
+        writer.shutdown_history().await.unwrap();
+        chat::ProjectionJournal::open(native_path)
+            .unwrap()
+            .reserve_exact(
+                "same-display",
+                protocol::DisplayKind::Tool,
+                protocol::DisplaySource {
+                    owner: protocol::ExecutionOwner {
+                        session_id: id.clone(),
+                        executor_id: Some(id.clone()),
+                        turn_id: Some(turn.into()),
+                    },
+                    history_epoch: 3,
+                },
+            )
+            .unwrap();
+        if depth > 0 {
+            let record = SubagentRecord {
+                history_only: false,
+                version: 1,
+                parent_session_id: id.clone(),
+                depth: depth as u32,
+                created_at: utc_now(),
+                updated_at: utc_now(),
+                resident: true,
+                reloadable: true,
+                creation_config: spec.clone(),
+                reload_failure: None,
+                snapshot: SubagentSnapshot {
+                    agent_id: agent_id.into(),
+                    submission_id: Some(turn.into()),
+                    status: SubagentStatus::Running,
+                    resident: true,
+                    reloadable: true,
+                    message: None,
+                    result_truncated: false,
+                    session_path: Some(native_path.to_string_lossy().into_owned()),
+                    reload_failure: None,
+                    task_line: None,
+                    activity_name: None,
+                    activity_summary: None,
+                    segment_started_at: None,
+                    follow_up: None,
+                },
+            };
+            SubagentStore::open(&paths[depth - 1])
+                .unwrap()
+                .write_record(&record)
+                .unwrap();
+        }
+    }
+    let original = paths
+        .iter()
+        .map(|p| std::fs::read(p).unwrap())
+        .collect::<Vec<_>>();
+    let transactions = chat::SessionTransactions::new(layout);
+    let mut branch_ids = BTreeSet::new();
+    for _ in 0..2 {
+        let root_history = chat::SessionTransactions::freeze_disk_history(&path, None).unwrap();
+        assert!(matches!(
+            chat::SessionWriteLease::acquire(&path),
+            Err(chat::ChatError::WriterActive)
+        ));
+        let tree = freeze_disk_tree(&path, None).await.unwrap();
+        assert_eq!(tree.children[0].descendants.children.len(), 1);
+        for source in &paths {
+            assert!(
+                matches!(
+                    chat::SessionWriteLease::acquire(source),
+                    Err(chat::ChatError::WriterActive)
+                ),
+                "entire root-first snapshot remains immutable until publication"
+            );
+            assert!(ChatStateHandle::load(source.clone(), "foreign".into())
+                .await
+                .is_err());
+        }
+        let branch = transactions
+            .fork_frozen(
+                root_history,
+                chat::SessionTransactions::target(workspace.clone()),
+                tree,
+            )
+            .await
+            .unwrap();
+        assert_eq!(branch.native_sessions.len(), 3);
+        let copies = freeze_disk_tree(&branch.path, None).await.unwrap();
+        assert_eq!(copies.children[0].descendants.children.len(), 1);
+        for node in &branch.native_sessions {
+            assert_ne!(node.target_native, id);
+            assert!(branch_ids.insert(node.target_native.clone()));
+        }
+        for (depth, parent_path) in [&branch.path, &copies.children[0].history.path]
+            .iter()
+            .enumerate()
+        {
+            let (records, _) = read_fork_records(parent_path, &None).unwrap();
+            let record = records.values().next().unwrap();
+            assert!(valid_agent_id(&record.snapshot.agent_id));
+            assert_ne!(record.snapshot.agent_id, agent_id);
+            assert!(branch_ids.insert(record.snapshot.agent_id.clone()));
+            assert_eq!(
+                record.parent_session_id,
+                parent_path.file_stem().unwrap().to_str().unwrap()
+            );
+            assert!(
+                !record.resident
+                    && !record.reloadable
+                    && !record.snapshot.resident
+                    && !record.snapshot.reloadable
+            );
+            assert_eq!(record.snapshot.status, SubagentStatus::Interrupted);
+            assert_ne!(record.snapshot.submission_id.as_deref(), Some(turn));
+            let items = if depth == 0 {
+                let h = chat::SessionTransactions::freeze_disk_history(parent_path, None).unwrap();
+                h.items
+            } else {
+                copies.children[0].history.items.clone()
+            };
+            let notice = items
+                .iter()
+                .find_map(|item| {
+                    if let protocol::ConversationItem::SubagentNotice(notice) = item {
+                        Some(notice)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            assert_eq!(notice.agent_id, record.snapshot.agent_id);
+            assert_eq!(
+                Some(&notice.submission_id),
+                record.snapshot.submission_id.as_ref()
+            );
+            assert_eq!(notice.message, format!("literal {id}"));
+        }
+        drop(copies);
+        for (p, bytes) in paths.iter().zip(&original) {
+            assert_eq!(std::fs::read(p).unwrap(), *bytes);
+        }
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn fork_keeps_interrupted_child_metadata_without_inventing_native_history() {
+    let fixture = Fixture::new().await;
+    let spec = fixture
+        .manager
+        .shared
+        .parent
+        .snapshot()
+        .await
+        .unwrap()
+        .reload_spec;
+    let root = tempfile::tempdir().unwrap();
+    let workspace =
+        protocol::WorkspaceIdentity::new("tree".into(), root.path().into(), vec![]).unwrap();
+    let layout = chat::SessionStorageLayout {
+        root: root.path().into(),
+    };
+    let (id, path) = chat::create_session(&layout, &workspace).unwrap();
+    let writer = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    writer.shutdown_history().await.unwrap();
+    let record = SubagentRecord {
+        history_only: false,
+        version: 1,
+        parent_session_id: id.clone(),
+        depth: 1,
+        created_at: utc_now(),
+        updated_at: utc_now(),
+        resident: false,
+        reloadable: false,
+        creation_config: spec,
+        reload_failure: None,
+        snapshot: SubagentSnapshot {
+            agent_id: "abab".into(),
+            submission_id: Some("accepted-before-crash".into()),
+            status: SubagentStatus::Pending,
+            resident: false,
+            reloadable: false,
+            message: None,
+            result_truncated: false,
+            session_path: None,
+            reload_failure: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+            follow_up: None,
+        },
+    };
+    let store = SubagentStore::open(&path).unwrap();
+    store.write_record(&record).unwrap();
+    let metadata = store.directory().join("abab.meta.json");
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
+    raw["futurePrivate"] = serde_json::json!({"sessionId":"literal-do-not-rewrite"});
+    raw["snapshot"]["futureSnapshot"] = serde_json::json!(["accepted-before-crash"]);
+    std::fs::write(&metadata, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let root_history = chat::SessionTransactions::freeze_disk_history(&path, None).unwrap();
+    let tree = freeze_disk_tree(&path, None)
+        .await
+        .expect("offline incomplete child is historical");
+    let branch = chat::SessionTransactions::new(layout)
+        .fork_frozen(
+            root_history,
+            chat::SessionTransactions::target(workspace),
+            tree,
+        )
+        .await
+        .unwrap();
+    let (records, _) = read_fork_records(&branch.path, &None).unwrap();
+    assert_eq!(records.len(), 1);
+    let copied = records.values().next().unwrap();
+    assert_eq!(copied.snapshot.status, SubagentStatus::Interrupted);
+    assert!(copied.snapshot.session_path.is_none());
+    assert!(!copied.reloadable && !copied.resident);
+    assert_ne!(copied.snapshot.agent_id, "abab");
+    assert_ne!(
+        copied.snapshot.submission_id.as_deref(),
+        Some("accepted-before-crash")
+    );
+    assert_eq!(
+        branch.native_sessions.len(),
+        1,
+        "no fabricated native child"
+    );
+    let copied_meta = SubagentStore::open(&branch.path)
+        .unwrap()
+        .directory()
+        .join(format!("{}.meta.json", copied.snapshot.agent_id));
+    let before_boot = std::fs::read(&copied_meta).unwrap();
+    let raw: serde_json::Value = serde_json::from_slice(&before_boot).unwrap();
+    assert_eq!(raw["futurePrivate"]["sessionId"], "literal-do-not-rewrite");
+    assert_eq!(
+        raw["snapshot"]["futureSnapshot"],
+        serde_json::json!(["accepted-before-crash"])
+    );
+    let boot = SubagentBoot::load(branch.path.clone(), &UnusedResolver)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&copied_meta).unwrap(), before_boot);
+    assert_eq!(boot.records.len(), 1);
+    assert!(boot.records[0].history_only);
+    assert!(!boot.records[0].reloadable);
+    let history = ChatStateHandle::load(branch.path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let parent = AgentHost::new_session_with_handles(
+        root.path().into(),
+        AgentDefinition::builtin(),
+        scripted_handle(Vec::new()).0,
+        history.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "test",
+        ))
+        .with_file_op_lock(FileOpLock::new())
+        .with_subagents(false),
+    );
+    let factory = ChildSessionFactory::new(
+        parent.permission(),
+        parent.file_op_lock().unwrap(),
+        boot.sessions_dir(),
+    );
+    let manager = SubagentManager::new(
+        SubagentParent::from_session(&parent, Arc::new(UnusedResolver)).unwrap(),
+        factory,
+        boot,
+    );
+    let listed = manager.list().await.unwrap();
+    assert_eq!(listed.agents.len(), 1);
+    let child_id = &listed.agents[0].agent_id;
+    assert!(manager.read_transcript(child_id).unwrap().is_empty());
+    let waited = tokio::time::timeout(
+        Duration::from_secs(1),
+        manager.wait(60_000, &CancellationToken::new()),
+    )
+    .await
+    .expect("historical child has no future completion to wait for")
+    .unwrap();
+    assert_eq!(waited.updated.len(), 1);
+    assert_eq!(waited.updated[0].status, SubagentStatus::Interrupted);
+    assert!(!waited.timed_out);
+    assert!(matches!(
+        manager
+            .send_message(
+                child_id,
+                "must not execute".into(),
+                SubagentDelivery::Queue,
+                &CancellationToken::new()
+            )
+            .await,
+        Err(SubagentError::NotResumable)
+    ));
+    assert!(matches!(
+        manager.interrupt(child_id).await,
+        Err(SubagentError::NotResumable)
+    ));
+    assert_eq!(manager.live_supervisors(), 0);
+    assert!(!manager.has_open_agents());
+    manager.shutdown().await.unwrap();
+    parent.shutdown().await.unwrap();
+    history.shutdown_history().await.unwrap();
+
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn fork_resident_child_uses_its_writer_and_unique_consumer_until_guard_drop() {
+    let fixture = Fixture::new().await;
+    let id = "aa".to_string();
+    let spec = fixture
+        .manager
+        .shared
+        .parent
+        .snapshot()
+        .await
+        .unwrap()
+        .reload_spec;
+    let (_, path) = chat::create_session_file(fixture.manager.shared.store.directory()).unwrap();
+    let writer = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    writer
+        .push_user_message("before freeze".into())
+        .await
+        .unwrap();
+    let child = AgentHost::new_session_with_handles(
+        fixture._dir.path().into(),
+        AgentDefinition::builtin(),
+        scripted_handle(Vec::new()).0,
+        writer.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "test",
+        ))
+        .with_file_op_lock(FileOpLock::new())
+        .with_subagents(false),
+    );
+    let view = Arc::new(ChildView::new(Arc::clone(&child.hub().admission)));
+    let cmd = child.command_sender();
+    let events = child.subscribe().unwrap();
+    let gate = Arc::new(CommitGate::new());
+    gate.open();
+    let stop = CancellationToken::new();
+    let events_task = tokio::spawn(supervise_child(
+        fixture.manager.shared.clone(),
+        id.clone(),
+        events,
+        gate,
+        view.clone(),
+        stop.clone(),
+    ));
+    let record = SubagentRecord {
+        history_only: false,
+        version: 1,
+        parent_session_id: fixture.handle.session_id(),
+        depth: 1,
+        created_at: utc_now(),
+        updated_at: utc_now(),
+        resident: true,
+        reloadable: true,
+        creation_config: spec,
+        reload_failure: None,
+        snapshot: SubagentSnapshot {
+            agent_id: id.clone(),
+            submission_id: Some("finished".into()),
+            status: SubagentStatus::Completed,
+            resident: true,
+            reloadable: true,
+            message: None,
+            result_truncated: false,
+            session_path: Some(path.to_string_lossy().into_owned()),
+            reload_failure: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+            follow_up: None,
+        },
+    };
+    fixture.manager.shared.store.write_record(&record).unwrap();
+    {
+        let mut state = fixture.manager.shared.state.lock().unwrap();
+        state.records.insert(id.clone(), record);
+        state.resident = 1;
+        state.runtimes.insert(
+            id.clone(),
+            Resident {
+                handle: Some(child),
+                events: Some(events_task),
+                events_stop: stop,
+                cmd,
+                view,
+                stop_rx: None,
+                stop_failed: None,
+            },
+        );
+    }
+    let budget = protocol::ContentBudget::new(100, 8 * 1024 * 1024);
+    let tree = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.manager.freeze_for_fork(Some(budget.clone())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(tree.children.len(), 1);
+    assert!(budget.snapshot().bytes > 0);
+    let later = writer.clone();
+    let pending = tokio::spawn(async move { later.push_user_message("after freeze".into()).await });
+    tokio::task::yield_now().await;
+    assert!(!pending.is_finished());
+    assert!(tree.children[0]
+        .history
+        .items
+        .iter()
+        .all(|i| !matches!(i,protocol::ConversationItem::User(u) if u.content=="after freeze")));
+    drop(tree);
+    pending.await.unwrap().unwrap();
+    assert_eq!(budget.snapshot().bytes, 0);
+    let (_, ticket) = begin_stop(&fixture.manager.shared, id).await;
+    wait_ticket(ticket).await.unwrap();
+    assert!(chat::SessionWriteLease::acquire(&path).is_ok());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn cancelled_fork_barrier_releases_actor_without_waiting_for_consumer_timeout() {
+    let fixture = Fixture::new().await;
+    let mut events = fixture.handle.subscribe().unwrap();
+    let owner = fixture.handle.fork_handle().unwrap();
+    let task = tokio::spawn(async move { owner.freeze_actor().await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(events.recv().await, Some(SessionEvent::ForkBarrier { .. })) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.handle.snapshot_for_subagent(),
+    )
+    .await
+    .expect("cancel must release the actor")
+    .unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn fork_busy_tree_restores_only_its_admission_without_snapshot_side_effects() {
+    let fixture = Fixture::new().await;
+    for kind in ["reserved", "loading", "stopping", "pin"] {
+        {
+            let mut state = fixture.manager.shared.state.lock().unwrap();
+            match kind {
+                "reserved" => state.reserved = 1,
+                "loading" => {
+                    state.loading.insert("aa".into());
+                }
+                "stopping" => {
+                    state.stopping.insert("aa".into());
+                }
+                _ => state.taint.pending = 1,
+            }
+        }
+        assert!(
+            fixture.manager.freeze_for_fork(None).await.is_err(),
+            "{kind}"
+        );
+        assert!(matches!(
+            fixture.manager.shared.admission.lock().unwrap().mode,
+            AdmissionMode::Open
+        ));
+        {
+            let mut state = fixture.manager.shared.state.lock().unwrap();
+            state.reserved = 0;
+            state.loading.clear();
+            state.stopping.clear();
+            state.taint.pending = 0;
+        }
+    }
     fixture.stop().await;
 }

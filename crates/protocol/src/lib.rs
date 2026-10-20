@@ -39,3 +39,6 @@ fn thinking_level_index(level: ThinkingLevel) -> usize {
         .position(|candidate| *candidate == level)
         .unwrap_or(0)
 }
+
+mod fork;
+pub use fork::{ForkChild, ForkInterrupted, ForkMetadata, ForkTree, FrozenHistory};

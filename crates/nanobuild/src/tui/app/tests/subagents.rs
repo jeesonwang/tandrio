@@ -2074,6 +2074,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
     write_parent(&path, Some("resumed parent"));
     let store = shell::SubagentStore::open(&path).expect("store");
     let mut record = shell::SubagentRecord {
+        history_only: false,
         version: 1,
         parent_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
         depth: 1,
@@ -2377,6 +2378,7 @@ async fn subagent_transcript_replays_file() {
         "replay file must live under the subagent store"
     );
     let mut record = shell::SubagentRecord {
+        history_only: false,
         version: 1,
         parent_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
         depth: 1,

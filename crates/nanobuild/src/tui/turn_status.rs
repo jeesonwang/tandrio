@@ -115,6 +115,8 @@ impl TurnStatus {
             return;
         }
         match event {
+            // Configuration does not change the current turn's activity or timer.
+            SessionEvent::ConfigCommitted { .. } => {}
             SessionEvent::StreamStarted => {
                 self.writing_tool_names.clear();
                 self.set_activity(ActivityKind::WaitingForResponse, now);
@@ -185,6 +187,8 @@ impl TurnStatus {
             | SessionEvent::TodosUpdated { .. }
             | SessionEvent::ImagesOmitted
             | SessionEvent::ModelWindows { .. }
+            | SessionEvent::ForkBarrier { .. }
+            | SessionEvent::HistoryPosition { .. }
             | SessionEvent::DisplayStarted { .. }
             | SessionEvent::CompactionStarted { .. }
             | SessionEvent::CompactionSummary { .. }

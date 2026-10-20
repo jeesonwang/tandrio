@@ -117,6 +117,10 @@ impl V1Events {
                         .collect(),
                 ))]
             }
+            SessionEvent::ConfigCommitted { config } => {
+                let view = crate::ConfigView::from_runtime(config, crate::ConfigCapabilities::default());
+                vec![v1::SessionUpdate::ConfigOptionUpdate(v1::ConfigOptionUpdate::new(view.v1_options)), v1::SessionUpdate::CurrentModeUpdate(v1::CurrentModeUpdate::new(view.modes.current_mode_id))]
+            }
             SessionEvent::Usage { used_tokens } => self.usage(Some(*used_tokens), None),
             SessionEvent::ModelWindows { context_window, .. } => {
                 self.usage(None, Some(*context_window))
@@ -223,7 +227,9 @@ impl V1Events {
                 }
                 vec![v1::SessionUpdate::SubagentUpdate(update)]
             }
-            SessionEvent::StreamStarted
+            SessionEvent::ForkBarrier { .. }
+            | SessionEvent::HistoryPosition { .. }
+            | SessionEvent::StreamStarted
             | SessionEvent::ToolCallWriting { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptQueueState { .. }
@@ -378,7 +384,7 @@ fn text_tool(text: &str) -> v1::ToolCallContent {
     )))
 }
 
-fn display_parts(
+pub(crate) fn display_parts(
     name: &str,
     display: Option<&ToolDisplayData>,
 ) -> (

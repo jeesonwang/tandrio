@@ -95,8 +95,10 @@ pub(crate) fn load_rewind_history(session: &Path) -> Vec<ConversationItem> {
 ///
 /// The history writer anchor (`*.writer.lock`) is not included. Deleting a live
 /// anchor and creating another file would let a second process lock a new inode.
-pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 8] {
+pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 11] {
     [
+        crate::session_transactions::identity_path(session_path),
+        crate::session_transactions::fork_identity_path(session_path),
         crate::usage::meta_path_for(session_path),
         crate::rewind::rewind_points_path(session_path),
         crate::rewind_txn::rewind_txn_path(session_path),
@@ -104,6 +106,7 @@ pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 8] {
         crate::changes::changes_path_for(session_path),
         crate::changes::changes_lock_path(session_path),
         crate::catalog::session_manifest_path(session_path),
+        session_path.with_extension("config.json"),
         session_path.to_path_buf(),
     ]
 }
@@ -212,6 +215,14 @@ async fn remove_dir_nofollow(path: &Path) -> io::Result<()> {
     let mut entries = tokio::fs::read_dir(path).await?;
     while let Some(entry) = entries.next_entry().await? {
         let child = entry.path();
+        // Stable history lock anchors survive deletion, including child trees.
+        // Unlinking an anchor while its lease is held permits a second writer.
+        if child
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(".jsonl.writer.lock"))
+        {
+            continue;
+        }
         if fault::take_fail_remove(&child) {
             return Err(io::Error::other("injected remove failure"));
         }
@@ -224,7 +235,10 @@ async fn remove_dir_nofollow(path: &Path) -> io::Result<()> {
             tokio::fs::remove_file(&child).await?;
         }
     }
-    tokio::fs::remove_dir(path).await
+    match tokio::fs::remove_dir(path).await {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        result => result,
+    }
 }
 
 async fn remove_image_dir(path: &Path) -> io::Result<()> {

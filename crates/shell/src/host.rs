@@ -11,7 +11,7 @@ use crate::session::{
 };
 use agent::{Agent, AgentBuilder, AgentDefinition, DelegationPromptMode, PermissionMode};
 use chat::ChatStateHandle;
-use mcp::McpServerConfig;
+use mcp::{McpRuntime, McpRuntimeBinding, McpServerConfig};
 use protocol::{ProviderScope, RouteItem, ThinkingLevel, WorkspaceIdentity};
 use sampler::{SamplerConfig, SamplerHandle};
 use skills::{DiscoveryRoots, DiscoverySource, SkillsConfig};
@@ -58,6 +58,7 @@ pub struct SessionWiring {
     pub provider_scope: ProviderScope,
     pub policy: SessionPolicy,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    mcp_bindings: Vec<McpRuntimeBinding>,
     pub extension_ops: ExtensionOps,
     pub skills: SkillsConfig,
     pub skill_user_dir: Option<PathBuf>,
@@ -97,6 +98,7 @@ impl SessionWiring {
             provider_scope,
             policy: SessionPolicy::default(),
             mcp_servers: BTreeMap::new(),
+            mcp_bindings: Vec::new(),
             extension_ops: ExtensionOps::disabled(),
             skills: SkillsConfig::default(),
             skill_user_dir: None,
@@ -249,6 +251,12 @@ impl SessionWiring {
         self
     }
 
+    /// Session-scoped transports supplied by the host (for example MCP over ACP).
+    pub fn with_mcp_bindings(mut self, bindings: Vec<McpRuntimeBinding>) -> Self {
+        self.mcp_bindings = bindings;
+        self
+    }
+
     pub fn with_mcp_servers(mut self, mcp_servers: BTreeMap<String, McpServerConfig>) -> Self {
         self.mcp_servers = mcp_servers;
         self
@@ -386,7 +394,7 @@ fn finish_session(
     let subagents_enabled = wiring.subagents_enabled;
     let mcp_servers = wiring.mcp_servers.clone();
     let extensions = {
-        let runtime = ExtensionRuntime::new(
+        let mut runtime = ExtensionRuntime::new(
             wiring.mcp_servers,
             cwd.clone(),
             wiring.skills,
@@ -394,6 +402,28 @@ fn finish_session(
             wiring.skill_home,
             wiring.skill_config_dir,
         );
+        if !wiring.mcp_bindings.is_empty() {
+            let injected_names: std::collections::HashSet<_> = wiring
+                .mcp_bindings
+                .iter()
+                .map(|binding| binding.config.name.clone())
+                .collect();
+            let mut bindings: Vec<_> = mcp_servers
+                .values()
+                .filter(|config| !injected_names.contains(&config.name))
+                .map(|config| McpRuntimeBinding {
+                    config: config.clone(),
+                    role: config.role,
+                    transport: None,
+                })
+                .collect();
+            bindings.extend(wiring.mcp_bindings);
+            runtime.mcp = Some(Arc::new(McpRuntime::from_bindings(
+                executor_session_id.clone(),
+                bindings,
+                cwd.clone(),
+            )));
+        }
         let ops = match runtime.mcp {
             Some(mcp) => ExtensionOps::from_runtime(mcp),
             None => wiring.extension_ops,

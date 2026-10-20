@@ -836,3 +836,74 @@ async fn v2_title_is_not_the_subject() {
     .await
     .expect("v2 turn did not go idle");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_permission_contains_edit_preview() {
+    permission_contains_edit_preview(ProtocolFlavor::V1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_permission_contains_edit_preview() {
+    permission_contains_edit_preview(ProtocolFlavor::V2).await;
+}
+
+async fn permission_contains_edit_preview(version: ProtocolFlavor) {
+    let edit = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant("", vec![ToolCall {
+            id: "edit-preview".into(), name: "search_replace".into(),
+            arguments: json!({"file_path": "preview.txt", "old_string": "before approval", "new_string": "after approval"}).to_string(),
+        }]),
+    }]);
+    let (mut gateway, _) = start(version, Scripts::new(vec![vec![edit, done("edited")]])).await;
+    let session = gateway.open_session().await;
+    let path = gateway.cwd().join("preview.txt");
+    std::fs::write(&path, "before approval\n").unwrap();
+    if version == ProtocolFlavor::V1 {
+        gateway
+            .begin_call_id("edit", "session/prompt", prompt(&session, "edit"))
+            .await;
+    } else {
+        let accepted = gateway
+            .call("session/prompt", prompt(&session, "edit"))
+            .await;
+        assert!(accepted["result"]["messageId"].is_string(), "{accepted}");
+    }
+    let asked = wait_permission(&mut gateway, 0).await;
+    let subject = if version == ProtocolFlavor::V1 {
+        &asked["params"]["toolCall"]
+    } else {
+        &asked["params"]["subject"]["toolCall"]
+    };
+    let content = subject["content"]
+        .as_array()
+        .expect("permission must include actual edit content");
+    let diff = content
+        .iter()
+        .find(|block| block["type"] == "diff")
+        .expect("permission must contain a structured diff");
+    let diff_text = serde_json::to_string(diff).unwrap();
+    assert!(diff_text.contains("before approval"), "{diff}");
+    assert!(diff_text.contains("after approval"), "{diff}");
+    let locations = subject["locations"]
+        .as_array()
+        .expect("permission edit locations");
+    assert!(
+        locations.iter().any(|location| location["path"]
+            .as_str()
+            .is_some_and(|value| value.ends_with("preview.txt"))),
+        "{subject}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "before approval\n");
+    gateway
+        .reply(
+            asked["id"].as_str().unwrap(),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-once"}}),
+        )
+        .await;
+    if version == ProtocolFlavor::V1 {
+        let result = settle(&mut gateway, "edit").await;
+        assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "before approval\n");
+}

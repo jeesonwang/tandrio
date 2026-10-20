@@ -108,6 +108,95 @@ pub struct ChatStateHandle {
 }
 
 impl ChatStateHandle {
+    pub async fn replay_allocation_bound(&self,limit:usize)->ChatResult<usize>{
+        let (reply,receipt)=oneshot::channel();self.cmd_tx.send(ChatCommand::ReplayAllocationBound{limit,reply}).map_err(|_|ChatError::ActorClosed)?;receipt.await.map_err(|_|ChatError::ActorClosed)
+    }
+    pub async fn client_message_sequence(&self) -> ChatResult<u64> {
+        let (reply,receipt)=oneshot::channel();
+        self.cmd_tx.send(ChatCommand::ClientSequence{reply}).map_err(|_|ChatError::ActorClosed)?;
+        receipt.await.map_err(|_|ChatError::ActorClosed)
+    }
+    /// The writer serializes the copy with every history mutation and keeps its lease.
+    pub async fn fork_session(
+        &self,
+        transactions: crate::SessionTransactions,
+        target: crate::SessionDescriptor,
+    ) -> ChatResult<crate::ForkedSession> {
+        let (reply, receipt) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ForkSession {
+                children: protocol::ForkTree::default(),
+                transactions,
+                target,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        receipt.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn freeze_for_fork(
+        &self,
+        budget: Option<Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<protocol::FrozenHistory> {
+        let (hold, release) = oneshot::channel();
+        let (reply, receipt) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::FreezeForFork {
+                budget,
+                release,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        let (items, raw_lines, content) = receipt.await.map_err(|_| ChatError::ActorClosed)??;
+        Ok(protocol::FrozenHistory {
+            path: self.path.clone(),
+            items,
+            raw_lines,
+            hold: Box::new((hold, content)),
+        })
+    }
+    pub async fn fork_with_children(
+        &self,
+        transactions: crate::SessionTransactions,
+        target: crate::SessionDescriptor,
+        children: protocol::ForkTree,
+    ) -> ChatResult<crate::ForkedSession> {
+        let (reply, receipt) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ForkSession {
+                transactions,
+                target,
+                children,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        receipt.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn prepare_delete(&self) -> ChatResult<crate::DeleteGuard> {
+        let (reply, receipt) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::PrepareDelete { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        receipt.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Stop the owned writer, join its thread, then release its history lease.
+    /// Existing handle clones become read/write closed rather than keeping an
+    /// invisible writer alive after the shell actor has stopped.
+    pub async fn shutdown_history(&self) -> ChatResult<()> {
+        let _close = match &self.supervisor { Some(supervisor) => Some(supervisor.close_gate.lock().await), None => None };
+        let (reply, receipt) = oneshot::channel();
+        if self.cmd_tx.send(ChatCommand::CloseWriter { reply }).is_ok() {
+            receipt.await.map_err(|_|ChatError::ActorClosed)??;
+        }
+        if let Some(supervisor) = &self.supervisor {
+            let supervisor=Arc::clone(supervisor);
+            tokio::task::spawn_blocking(move || supervisor.join_and_release()).await.map_err(|_|ChatError::PersistenceFailed("history writer join failed".into()))??;
+        }
+        Ok(())
+    }
+
     pub async fn spawn(path: PathBuf, initial_system: String) -> ChatResult<Self> {
         Self::spawn_with_environment(path, initial_system, None).await
     }
@@ -118,6 +207,7 @@ impl ChatStateHandle {
         environment: Option<String>,
     ) -> ChatResult<Self> {
         let lease = SessionWriteLease::acquire(&path)?;
+        crate::session_transactions::check_session_admission(&path)?;
         let mut file = persist::open_private_create(&path).await?;
         persist::write_header(&mut file, persist::ROUTE_FREE_SCHEMA_VERSION).await?;
         let system = ConversationItem::system(initial_system);
@@ -160,6 +250,7 @@ impl ChatStateHandle {
         environment: Option<String>,
     ) -> ChatResult<Self> {
         let lease = SessionWriteLease::acquire(&path)?;
+        crate::session_transactions::check_session_admission(&path)?;
         crate::rewind::recover_incomplete_rewind(&path).await?;
         let transcript = persist::read_jsonl_transcript(&path)?;
         let mut items = transcript.items;

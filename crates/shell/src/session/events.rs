@@ -77,6 +77,14 @@ pub enum SessionOperation {
 // session events, so a diff cannot wake the model or start a turn.
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
+    ForkBarrier {
+        done: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    },
+    /// Producer-ordered neutral replay boundary; never a public wire update.
+    HistoryPosition { before_assistant_ordinal: u64 },
+    ConfigCommitted {
+        config: Box<super::CommittedConfig>,
+    },
     StreamStarted,
     TextDelta {
         text: String,
@@ -273,6 +281,7 @@ struct Inflight {
 }
 
 struct DeliveryShared {
+    closed: Mutex<bool>,
     policy: Mutex<EventDeliveryPolicy>,
     inflight: Mutex<VecDeque<Inflight>>,
     outbox: Mutex<Outbox>,
@@ -317,6 +326,7 @@ fn session_event_channel_with_limit(
     let (tx, rx) = mpsc::unbounded_channel();
     let pending_tool_output_cost = Arc::new(AtomicUsize::new(0));
     let shared = Arc::new(DeliveryShared {
+        closed: Mutex::new(false),
         policy: Mutex::new(EventDeliveryPolicy::Native),
         inflight: Mutex::new(VecDeque::new()),
         outbox: Mutex::new(Outbox { items: 0, bytes: 0 }),
@@ -416,6 +426,22 @@ impl SessionEventSender {
         Ok((id, source))
     }
 
+    pub(crate) fn bind_native_assistant(
+        &self,
+        item: &protocol::AssistantItem,
+    ) -> Result<(), String> {
+        if self.is_reliable() {
+            let next=self.shared
+                .identity
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .bind_native_assistant(item)?;
+            self.send(SessionEvent::HistoryPosition{before_assistant_ordinal:next}).map_err(|_|"history boundary delivery failed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn note_budget_failure(&self) {
         self.shared.budget_failed.store(true, Ordering::Release);
         self.set_stop_cause(StopCause::Error);
@@ -502,6 +528,15 @@ impl SessionEventSender {
         event: SessionEvent,
         carried: Vec<ContentReservation>,
     ) -> Result<(), SessionSendError> {
+        // Sending and charging one event are one operation relative to recv/drop.
+        let closed = self
+            .shared
+            .closed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if *closed {
+            return Err(SessionSendError::Closed(event));
+        }
         let control = event_is_control(&event);
         let bytes = event_payload_bytes(&event);
         let reservations = if !carried.is_empty() {
@@ -601,6 +636,16 @@ impl SessionEventSender {
 }
 
 impl WeakSessionEventSender {
+    pub(crate) fn pending_content_bytes(&self) -> usize {
+        self.shared
+            .inflight
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .flat_map(|entry| entry.reservations.iter())
+            .map(ContentReservation::bytes)
+            .sum()
+    }
     pub(crate) fn note_budget_failure(&self) {
         self.shared.budget_failed.store(true, Ordering::Release);
         *self
@@ -644,6 +689,11 @@ impl SessionEventReceiver {
     }
 
     fn detach_content(&mut self, event: &SessionEvent) {
+        let _delivery = self
+            .shared
+            .closed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         self.release_tool_output(event);
         let Some(inflight) = self
             .shared
@@ -673,12 +723,51 @@ impl SessionEventReceiver {
     }
 }
 
+impl Drop for SessionEventReceiver {
+    fn drop(&mut self) {
+        let mut closed = self
+            .shared
+            .closed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *closed = true;
+        self.rx.close();
+        while let Ok(event) = self.rx.try_recv() {
+            if !matches!(
+                *self
+                    .shared
+                    .policy
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()),
+                EventDeliveryPolicy::Reliable(_)
+            ) {
+                self.release_tool_output(&event);
+            }
+        }
+        self.shared
+            .inflight
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        let mut outbox = self
+            .shared
+            .outbox
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        outbox.items = 0;
+        outbox.bytes = 0;
+        self.pending_content.clear();
+    }
+}
+
 fn event_is_control(event: &SessionEvent) -> bool {
     match event {
         // A transcript is content when the inner event is content. Terminal
         // wrappers keep the reserved quota.
         SessionEvent::SubagentTranscript { event, .. } => event_is_control(event),
-        SessionEvent::Stopped { .. }
+        SessionEvent::ForkBarrier { .. }
+        | SessionEvent::HistoryPosition { .. }
+        | SessionEvent::Stopped { .. }
         | SessionEvent::TurnEnded { .. }
         | SessionEvent::Error { .. }
         | SessionEvent::StreamStarted
@@ -687,6 +776,7 @@ fn event_is_control(event: &SessionEvent) -> bool {
         | SessionEvent::OperationFinished { .. }
         | SessionEvent::PromptQueued { .. }
         | SessionEvent::Usage { .. }
+        | SessionEvent::ConfigCommitted { .. }
         | SessionEvent::ModelWindows { .. }
         | SessionEvent::DisplayStarted { .. }
         | SessionEvent::CompactionStarted { .. }
@@ -774,12 +864,15 @@ fn event_payload_bytes(event: &SessionEvent) -> usize {
         | SessionEvent::ToolPhaseChanged { .. }
         | SessionEvent::TurnEnded { .. }
         | SessionEvent::Usage { .. }
+        | SessionEvent::ConfigCommitted { .. }
         | SessionEvent::ModelWindows { .. }
         | SessionEvent::OperationStarted { .. }
         | SessionEvent::OperationFinished { .. }
         | SessionEvent::CompactionCompleted { .. }
         | SessionEvent::ImagesOmitted
         | SessionEvent::TurnPreparing { .. }
+        | SessionEvent::ForkBarrier { .. }
+        | SessionEvent::HistoryPosition { .. }
         | SessionEvent::Stopped { .. } => 0,
     }
 }

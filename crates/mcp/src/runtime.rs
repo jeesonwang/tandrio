@@ -766,7 +766,37 @@ impl McpRuntime {
 
 impl Inner {
     fn lock_state(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
-        self.state.lock().unwrap_or_else(|err| err.into_inner())
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        // A receive-channel failure is a real transport failure, even if no
+        // subsequent tool call has yet surfaced it. Never publish a stale Ready
+        // catalog after the rmcp service has stopped accepting messages.
+        let failed: Vec<_> = state
+            .servers
+            .iter_mut()
+            .filter_map(|(name, slot)| {
+                if slot.status == McpServerStatus::Ready
+                    && slot
+                        .client
+                        .as_ref()
+                        .is_some_and(|client| client.is_transport_closed())
+                {
+                    slot.status = McpServerStatus::Failed;
+                    slot.registrations.clear();
+                    slot.last_error =
+                        Some("MCP transport closed; explicit reconnect required".into());
+                    Some(name.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !failed.is_empty() {
+            for name in failed {
+                state.dirty.remove(&name);
+            }
+            state.generation = state.generation.saturating_add(1);
+        }
+        state
     }
 
     fn mark_dirty(&self, server: &str) {

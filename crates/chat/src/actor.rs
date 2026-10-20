@@ -29,8 +29,21 @@ use crate::{ChatError, ChatResult, CompactCommitBudget, CompactSnapshot, Request
 /// guard drops the remaining clone only after `join`, so the advisory lock
 /// outlives the writer.
 pub(crate) struct WriterSupervisor {
+    pub(crate) close_gate: tokio::sync::Mutex<()>,
+    close_receipt: Mutex<Option<Result<(),String>>>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     lease: Mutex<Option<Arc<SessionWriteLease>>>,
+}
+
+impl WriterSupervisor {
+    pub(crate) fn join_and_release(&self) -> ChatResult<()> {
+        if let Some(result)=self.close_receipt.lock().unwrap_or_else(|error|error.into_inner()).clone() {return result.map_err(ChatError::PersistenceFailed)}
+        let joined = self.join.lock().unwrap_or_else(|error|error.into_inner()).take().map(|join|join.join());
+        self.lease.lock().unwrap_or_else(|error|error.into_inner()).take();
+        let result=if joined.is_some_and(|result|result.is_err()) {Err("history writer panicked during shutdown".into())}else{Ok(())};
+        *self.close_receipt.lock().unwrap_or_else(|error|error.into_inner())=Some(result.clone());
+        result.map_err(ChatError::PersistenceFailed)
+    }
 }
 
 impl Drop for WriterSupervisor {
@@ -135,6 +148,8 @@ pub(crate) async fn spawn_supervised(
         }
     }
     Ok(Arc::new(WriterSupervisor {
+        close_gate: tokio::sync::Mutex::new(()),
+        close_receipt: Mutex::new(None),
         join: Mutex::new(Some(join)),
         lease: Mutex::new(Some(lease)),
     }))
@@ -266,6 +281,7 @@ pub(crate) async fn run(
     mut notices: NoticeBook,
     mut cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
 ) {
+    let mut deleting = false;
     let mut failed: Option<String> = None;
     let mut meta_dirty = false;
     let mut rewind_pause: Option<RewindPause> = None;
@@ -281,7 +297,112 @@ pub(crate) async fn run(
         .unwrap_or_default();
 
     while let Some(cmd) = cmd_rx.recv().await {
+        // A prepared delete is terminal for admission. Retain the actual writer
+        // lease until the lifecycle owner confirms shutdown, including retries.
+        if deleting
+            && !matches!(
+                &cmd,
+                ChatCommand::PrepareDelete { .. } | ChatCommand::CloseWriter { .. }
+            )
+        {
+            drop(cmd);
+            continue;
+        }
         match cmd {
+            ChatCommand::FreezeForFork {
+                budget,
+                release,
+                reply,
+            } => {
+                let result = async {
+                    if failed.is_some() || rewind_pause.is_some() {
+                        return Err(ChatError::ConcurrentMutation);
+                    }
+                    persistence.flush_sync().await?;
+                    let path = persistence
+                        .session_path()
+                        .ok_or_else(|| ChatError::PersistenceFailed("ephemeral history".into()))?;
+                    crate::session_transactions::check_session_admission(path)?;
+                    let content = crate::SessionTransactions::reserve_fork_history(path, &budget)?;
+                    let transcript = persist::read_jsonl_transcript(path)?;
+                    Ok((transcript.items, transcript.skipped_raw_lines, content))
+                }
+                .await;
+                let frozen = result.is_ok();
+                if reply.send(result).is_ok() && frozen {
+                    let _ = release.await;
+                }
+            }
+            ChatCommand::PrepareDelete { reply } => {
+                let result = async {
+                    if rewind_pause.is_some() {
+                        return Err(ChatError::ConcurrentMutation);
+                    }
+                    let lease = _writer_lease.as_ref().ok_or_else(|| {
+                        ChatError::PersistenceFailed("delete needs a persistent writer".into())
+                    })?;
+                    persistence.flush_sync().await?;
+                    crate::session_transactions::prepare_owned_delete(lease)?;
+                    deleting = true;
+                    Ok(crate::DeleteGuard::from_writer(std::sync::Arc::clone(
+                        lease,
+                    )))
+                }
+                .await;
+                let _ = reply.send(result);
+            }
+            ChatCommand::ReplayAllocationBound{limit,reply}=>{
+                let bound=crate::projection::allocation_bound(&(&items,&rewind_history),limit);
+                let _=reply.send(bound);
+            }
+            ChatCommand::ClientSequence { reply } => {
+                let sequence=items.iter().chain(rewind_history.iter()).filter_map(|item|{
+                    let ConversationItem::User(user)=item else {return None};
+                    let id=&user.client_message.as_ref()?.message_id;
+                    id.strip_prefix("p-").or_else(||id.strip_prefix('u'))?.parse::<u64>().ok()
+                }).max().unwrap_or(0);
+                let _=reply.send(sequence);
+            }
+            ChatCommand::ForkSession {
+                children,
+                transactions,
+                target,
+                reply,
+            } => {
+                let result = async {
+                    if failed.is_some() || rewind_pause.is_some() {
+                        return Err(ChatError::PersistenceFailed(
+                            "history is not at a safe snapshot point".into(),
+                        ));
+                    }
+                    persistence.flush_sync().await?;
+                    let path = persistence.session_path().ok_or_else(|| {
+                        ChatError::PersistenceFailed("ephemeral session cannot be forked".into())
+                    })?;
+                    let _content = crate::SessionTransactions::reserve_fork_history(
+                        path,
+                        &transactions.content_budget(),
+                    )?;
+                    let transcript = persist::read_jsonl_transcript(path)?;
+                    transactions
+                        .fork_prefix_tree(
+                            path,
+                            transcript.items,
+                            transcript.skipped_raw_lines,
+                            target,
+                            children,
+                        )
+                        .await
+                }
+                .await;
+                let _ = reply.send(result);
+            }
+            ChatCommand::CloseWriter { reply } => {
+                let result = persistence.flush_sync().await;
+                let stop = result.is_ok();
+                let _ = reply.send(result);
+                if stop { break; }
+            }
             ChatCommand::Push { item, reply } => {
                 let _ = reply.send(
                     push(

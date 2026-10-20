@@ -376,9 +376,9 @@ async fn same_id_and_batch(gateway: &mut AcpTestRig, session: &str) {
             "session/set_config_option",
             json!({
                 "sessionId": session,
-                "configId": "model",
+                "configId": "mode",
                 "type": "id",
-                "value": "model-1"
+                "value": "default"
             }),
         )
         .await;
@@ -448,9 +448,9 @@ async fn same_id_and_batch(gateway: &mut AcpTestRig, session: &str) {
                 "method": "session/set_config_option",
                 "params": {
                     "sessionId": session,
-                    "configId": "model",
+                    "configId": "mode",
                     "type": "id",
-                    "value": "model-2"
+                    "value": "default"
                 }
             },
             {
@@ -652,9 +652,9 @@ async fn reply_and_request_tickets_follow_the_flush() {
             "session/set_config_option",
             json!({
                 "sessionId": session,
-                "configId": "model",
+                "configId": "mode",
                 "type": "id",
-                "value": "model-ticket"
+                "value": "default"
             }),
         )
         .await;
@@ -978,7 +978,7 @@ async fn placeholder_lookup_does_not_free_resident_slot() {
         closed.get("result").is_none(),
         "closing the resident placeholder must not succeed: {closed}"
     );
-    assert_eq!(closed["error"]["code"], -32602, "{closed}");
+    assert_eq!(closed["error"]["code"], ProtocolError::RESOURCE_NOT_FOUND, "{closed}");
     let direct = lifecycle
         .close("\u{0}resident-4")
         .await
@@ -1125,6 +1125,7 @@ async fn pending_create_cancel_uses_the_same_token() {
     );
     let lifecycle = gateway.lifecycle();
     let (start, bindings) = gateway.open_inputs(cwd).expect("inputs");
+    let create_cancel = bindings.cancel.clone();
     let create = tokio::spawn(async move { lifecycle.create(start, bindings).await });
     timeout(Duration::from_secs(2), async {
         loop {
@@ -1136,11 +1137,7 @@ async fn pending_create_cancel_uses_the_same_token() {
     })
     .await
     .expect("create did not enter the factory");
-    gateway
-        .lifecycle()
-        .registry()
-        .cleanup(ResourceOwner::new(gateway.connection_id(), "pending"))
-        .await;
+    create_cancel.cancel();
     let result = timeout(Duration::from_secs(2), create)
         .await
         .expect("pending create was not cancelled when its resource was dropped")

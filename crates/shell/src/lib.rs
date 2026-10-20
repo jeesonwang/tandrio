@@ -9,6 +9,7 @@ pub use host::{AgentHost, HostError, SessionInheritance, SessionWiring, ToolBack
 pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;
 pub use session::{
+    config_save_fault, CommittedConfig, PermissionMode, SessionConfigChange, CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED,
     clamp_retained_thinking, interjection_reminder, merge_pending_transition,
     route_snapshot_from_sampler, sampler_config_from_route, session_event_channel, ChangesError,
     ChangesLedger, ClientSubmission, CompactPolicy, EventDeliveryPolicy, ExtensionOperationKind,
@@ -30,3 +31,6 @@ pub use subagents::{
     SubagentManager, SubagentOrigins, SubagentParent, SubagentRecord, SubagentStore, WaitTestHooks,
 };
 pub use tools::{SubagentError, SubagentStatus};
+
+mod fork;
+pub use fork::freeze_disk_tree;

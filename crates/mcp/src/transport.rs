@@ -51,4 +51,11 @@ pub trait McpMessageTransport: Send + Sync {
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpRpcError>;
 
     fn notification_stream(&self) -> McpNotificationStream;
+
+    /// A live receive stream ending means the connection is unusable (including
+    /// notification overflow). Optional/unsupported notification sources keep
+    /// the default false, so their empty streams do not prevent RPC replies.
+    fn notification_eof_is_terminal(&self) -> bool {
+        false
+    }
 }

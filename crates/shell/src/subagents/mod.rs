@@ -1,7 +1,7 @@
 mod config;
 mod control_slot;
 mod factory;
-mod manager;
+pub(crate) mod manager;
 mod permission;
 mod store;
 

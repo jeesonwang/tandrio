@@ -68,6 +68,16 @@ impl AcpTestRig {
         factory: Arc<dyn SessionFactory>,
         home: tempfile::TempDir,
     ) -> Self {
+        Self::start_with_namespace(version, limits, factory, home, "test").await
+    }
+
+    pub async fn start_with_namespace(
+        version: ProtocolFlavor,
+        limits: ServerLimits,
+        factory: Arc<dyn SessionFactory>,
+        home: tempfile::TempDir,
+        namespace: &str,
+    ) -> Self {
         let cwd = home.path().join("workspace");
         std::fs::create_dir_all(&cwd).expect("workspace");
         let storage = SessionStorageLayout {
@@ -79,7 +89,7 @@ impl AcpTestRig {
                 limits,
                 storage,
                 workspace: WorkspaceProfile {
-                    namespace: "test".into(),
+                    namespace: namespace.into(),
                     writable_roots: Vec::new(),
                 },
                 shutdown: CancellationToken::new(),
@@ -204,6 +214,9 @@ impl AcpTestRig {
 
     pub async fn collect(&mut self) -> Vec<Value> {
         self.peer.collect().await
+    }
+    pub async fn wait_update(&mut self, kind: &str) -> Value {
+        self.peer.wait_update(kind).await
     }
 
     pub fn trace(&self) -> &Trace {

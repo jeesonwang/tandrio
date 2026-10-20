@@ -14,9 +14,14 @@ use crate::ChatResult;
 /// a new inode while the writer still holds the old one.
 pub struct SessionWriteLease {
     file: std::fs::File,
+    path: PathBuf,
 }
 
 impl SessionWriteLease {
+    pub(crate) fn session_path(&self) -> &Path {
+        &self.path
+    }
+
     /// Lock `path`'s stable anchor. An existing lock file is not contention;
     /// only a live `flock` is. Same-process re-entry on a new descriptor fails.
     pub fn acquire(path: &Path) -> ChatResult<Self> {
@@ -57,7 +62,10 @@ impl SessionWriteLease {
                 return Err(err.into());
             }
         }
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+        })
     }
 }
 

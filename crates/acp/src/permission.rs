@@ -121,22 +121,6 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn tool_kind(display: &tools::ToolDisplayData) -> v1::ToolKind {
-    match display {
-        tools::ToolDisplayData::Execute(_) | tools::ToolDisplayData::Task(_) => {
-            v1::ToolKind::Execute
-        }
-        tools::ToolDisplayData::Edit(edit) if matches!(edit.kind, tools::EditKind::Delete) => {
-            v1::ToolKind::Delete
-        }
-        tools::ToolDisplayData::Edit(_) => v1::ToolKind::Edit,
-        tools::ToolDisplayData::Read(_) | tools::ToolDisplayData::List(_) => v1::ToolKind::Read,
-        tools::ToolDisplayData::Search(_) => v1::ToolKind::Search,
-        tools::ToolDisplayData::Mcp(_) => v1::ToolKind::Fetch,
-        tools::ToolDisplayData::Skill(_) => v1::ToolKind::Other,
-    }
-}
-
 fn v2_kind(kind: &str) -> v2::PermissionOptionKind {
     match kind {
         "allow_always" => v2::PermissionOptionKind::AllowAlways,
@@ -246,8 +230,16 @@ impl PermissionHandle for AcpPermission {
         let wording = self.wording(name, grant.as_ref());
         let call_id = wire_call_id(name, preview);
         let params = match self.flavor {
-            ProtocolFlavor::V2 => v2_params(&session_id, &wording, preview, &call_id, proved),
-            ProtocolFlavor::V1 => v1_params(&session_id, &wording, preview, &call_id, proved),
+            ProtocolFlavor::V2 => v2_params(
+                &self.cwd,
+                name,
+                &session_id,
+                &wording,
+                preview,
+                &call_id,
+                proved,
+            ),
+            ProtocolFlavor::V1 => v1_params(name, &session_id, &wording, preview, &call_id, proved),
         };
         let params = match params {
             Some(params) => params,
@@ -423,16 +415,20 @@ impl PermissionHandle for AcpPermission {
 }
 
 fn v1_params(
+    name: &str,
     session_id: &str,
     wording: &str,
     preview: &PermissionPreview,
     call_id: &str,
     proved: bool,
 ) -> Option<Value> {
-    let mut fields = v1::ToolCallUpdateFields::new().title(subject_title(preview));
-    if let Some(display) = &preview.display {
-        fields = fields.kind(tool_kind(display));
-    }
+    let (kind, locations, content) =
+        crate::events::v1_display_parts(name, preview.display.as_ref());
+    let fields = v1::ToolCallUpdateFields::new()
+        .title(subject_title(preview))
+        .kind(kind)
+        .locations(locations)
+        .content(content);
     let options = option_specs(wording, proved)
         .into_iter()
         .map(|(id, name, kind)| {
@@ -454,6 +450,8 @@ fn v1_params(
 }
 
 fn v2_params(
+    cwd: &std::path::Path,
+    name: &str,
     session_id: &str,
     wording: &str,
     preview: &PermissionPreview,
@@ -462,7 +460,13 @@ fn v2_params(
 ) -> Option<Value> {
     let title = format!("Permission for {wording}");
     let description = format!("Choose for this scope only: {wording}");
-    let subject = v2::ToolCallUpdate::new(call_id).title(subject_title(preview));
+    let (kind, locations, content) =
+        crate::events::v2_display_parts(cwd, call_id, name, preview.display.as_ref());
+    let subject = v2::ToolCallUpdate::new(call_id)
+        .title(subject_title(preview))
+        .kind(kind)
+        .locations(locations)
+        .content(content);
     let options = option_specs(wording, proved)
         .into_iter()
         .map(|(id, name, kind)| v2::PermissionOption::new(id, name, v2_kind(kind)))

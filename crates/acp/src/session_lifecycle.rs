@@ -1,9 +1,9 @@
 //! Real session/new and close. Later tasks extend this service in place.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::error::{AcpResult, ProtocolError};
 use crate::factory::{
@@ -17,7 +17,7 @@ use crate::transport::ResourceOwner;
 
 struct LiveSession {
     owner: ResourceOwner,
-    leases: Vec<ResourceLease>,
+    _leases: Vec<ResourceLease>,
     cell: SessionCell,
 }
 
@@ -32,6 +32,11 @@ struct LifecycleInner {
     limits: ServerLimits,
     links: SessionLinks,
     sessions: Mutex<Sessions>,
+    catalog: Option<crate::SessionCatalogService>,
+    namespace: String,
+    operations: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    deletions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<chat::DeleteGuard>>>>,
+    recovery: tokio::sync::OnceCell<AcpResult<()>>,
 }
 
 /// One in-flight `create`. Drop releases the slot. The success path disarms
@@ -67,14 +72,27 @@ pub struct SessionLifecycleService {
 }
 
 impl SessionLifecycleService {
+    pub(crate) fn input_capabilities(&self) -> crate::InputCapabilities {
+        self.inner.factory.input_capabilities()
+    }
+
     pub(crate) fn from_factory(
         factory: Arc<dyn SessionFactory>,
+        storage: chat::SessionStorageLayout,
         resources: Arc<ResourceRegistry>,
         limits: ServerLimits,
         links: SessionLinks,
+        namespace: String,
     ) -> Self {
         Self {
             inner: Arc::new(LifecycleInner {
+                namespace,
+                catalog: Some(crate::SessionCatalogService::new(
+                    factory.storage().unwrap_or(storage),
+                )),
+                operations: Mutex::new(HashMap::new()),
+                deletions: Mutex::new(HashMap::new()),
+                recovery: tokio::sync::OnceCell::new(),
                 factory,
                 resources,
                 limits,
@@ -92,15 +110,37 @@ impl SessionLifecycleService {
         start: SessionStart,
         bindings: SessionBindings,
     ) -> AcpResult<SessionSetup> {
+        self.recover_once().await?;
+        self.inner.factory.prepare(&start, &bindings).await?;
+        self.create_prepared(start, bindings).await
+    }
+
+    async fn create_prepared(
+        &self,
+        start: SessionStart,
+        bindings: SessionBindings,
+    ) -> AcpResult<SessionSetup> {
         let mut slot = self.reserve_slot()?;
-        let (id, live, setup) = self.create_reserved(start, bindings).await?;
+        let (id, live, setup) = self.create_reserved(start, bindings, false).await?;
         slot.publish(id, live);
         Ok(setup)
     }
 
     fn reserve_slot(&self) -> AcpResult<ResidentSlot> {
         let mut sessions = self.inner.sessions.lock().expect("sessions");
-        if sessions.live.len() + sessions.inflight >= self.inner.limits.resident_sessions {
+        // Failed published forks without a cell still own live cleanup guards.
+        // Count them against the same admission bound until deletion retires.
+        let pending_deletions = self
+            .inner
+            .deletions
+            .lock()
+            .expect("deletion owners")
+            .keys()
+            .filter(|id| !sessions.live.contains_key(*id))
+            .count();
+        if sessions.live.len() + sessions.inflight + pending_deletions
+            >= self.inner.limits.resident_sessions
+        {
             return Err(ProtocolError::internal("resident session limit"));
         }
         sessions.inflight += 1;
@@ -114,40 +154,53 @@ impl SessionLifecycleService {
     async fn create_reserved(
         &self,
         start: SessionStart,
-        bindings: SessionBindings,
+        mut bindings: SessionBindings,
+        fork_cleanup: bool,
     ) -> AcpResult<(String, LiveSession, SessionSetup)> {
+        let expected_id = start
+            .resume_path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .and_then(|id| id.to_str())
+            .map(str::to_owned);
         let connection = start.context.connection;
+        let flavor=bindings.flavor;
         let cancel = bindings.cancel.clone();
-        let attachments = bindings.mcp_bindings.len();
+        let tunnel_leases = std::mem::take(&mut bindings.mcp_tunnel_leases);
+        let attachments = tunnel_leases.len();
         let (resource, gate) = CancelResource::gated(cancel.clone());
-        let pending = self.inner.resources.register(
-            ResourceOwner {
-                connection,
-                execution: execution_owner("pending"),
-            },
-            Box::new(resource),
-        )?;
-        let permission_slot = bindings.permission_slot.clone();
-        let created = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(ProtocolError::new(
-                ProtocolError::REQUEST_CANCELLED,
-                "session create cancelled",
+        let pending_owner = ResourceOwner {
+            connection,
+            execution: execution_owner(format!(
+                "pending-{}",
+                crate::transport::RpcToken::fresh().raw()
             )),
-            result = self.inner.factory.create(start, bindings) => result,
         };
+        let pending = self
+            .inner
+            .resources
+            .register(pending_owner.clone(), Box::new(resource))?;
+        let permission_slot = bindings.permission_slot.clone();
+        // Do not drop a factory future after it may have spawned an actor. Its
+        // cancellation token is already signalled; reclaim its eventual result.
+        let created = self.inner.factory.create(start, bindings).await;
         let runtime = match created {
-            Ok(runtime) if gate.disarm() && !cancel.is_cancelled() => runtime,
-            Ok(_) => {
-                drop(pending);
-                return Err(ProtocolError::new(
-                    ProtocolError::REQUEST_CANCELLED,
-                    "session create cancelled",
-                ));
-            }
+            Ok(runtime) => runtime,
             Err(error) => {
+                let cancelled = cancel.is_cancelled();
+                gate.disarm();
                 drop(pending);
-                if cancel.is_cancelled() {
+                let mut pending_tunnels = Vec::new();
+                for tunnel in tunnel_leases {
+                    pending_tunnels.push(
+                        self.inner
+                            .resources
+                            .register(pending_owner.clone(), Box::new(tunnel))?,
+                    );
+                }
+                let _cleanup = self.inner.resources.cleanup(pending_owner).await;
+                drop(pending_tunnels);
+                if cancelled {
                     return Err(ProtocolError::new(
                         ProtocolError::REQUEST_CANCELLED,
                         "session create cancelled",
@@ -156,9 +209,41 @@ impl SessionLifecycleService {
                 return Err(error);
             }
         };
+        let creation_cancelled = !gate.disarm() || cancel.is_cancelled();
         // Success must not cancel the session token when this lease drops.
         drop(pending);
-        let id = runtime.handle.session_id();
+        let actual_id = runtime.handle.session_id();
+        let mismatched = expected_id
+            .as_ref()
+            .is_some_and(|expected| expected != &actual_id);
+        let existing_owner = self
+            .inner
+            .sessions
+            .lock()
+            .expect("sessions")
+            .live
+            .values()
+            .any(|live| live.cell.owns_handle(&runtime.handle));
+        if existing_owner {
+            // A factory alias is borrowed from an existing owner. Never wrap it
+            // in a new cleanup cell: doing so would stop the source actor.
+            let mut pending_tunnels = Vec::new();
+            for tunnel in tunnel_leases {
+                pending_tunnels.push(
+                    self.inner
+                        .resources
+                        .register(pending_owner.clone(), Box::new(tunnel))?,
+                );
+            }
+            let _cleanup = self.inner.resources.cleanup(pending_owner).await;
+            drop(pending_tunnels);
+            return Err(ProtocolError::internal(
+                "factory returned an existing session owner",
+            ));
+        }
+        // An unexpected factory identity must not collide with another live
+        // registry owner; cleanup remains attached to the requested identity.
+        let id = expected_id.unwrap_or(actual_id);
         if let Some(permit) = permission_slot {
             permit.bind(id.clone());
         }
@@ -171,34 +256,323 @@ impl SessionLifecycleService {
             cancel.child_token(),
             self.inner.links.clone(),
         );
+        cell.bind_lifecycle_gate(self.operation(&id));
         let mut leases = Vec::with_capacity(1 + attachments);
         leases.push(
             self.inner
                 .resources
                 .register(owner.clone(), Box::new(cell.clone()))?,
         );
-        for _ in 0..attachments {
-            leases.push(self.inner.resources.register(
-                owner.clone(),
-                Box::new(CancelResource::new(cancel.child_token())),
-            )?);
+        let mut binding_error = mismatched
+            .then(|| ProtocolError::internal("factory restored an unexpected session identity"));
+        for tunnel in tunnel_leases {
+            if let Err(error) = tunnel.rebind_owner(owner.clone()) {
+                binding_error = Some(error);
+            }
+            leases.push(
+                self.inner
+                    .resources
+                    .register(owner.clone(), Box::new(tunnel))?,
+            );
         }
-        let new_response = session_new_body(&id);
+        let prepared = async {
+            if creation_cancelled {
+                return Err(ProtocolError::new(
+                    ProtocolError::REQUEST_CANCELLED,
+                    "session create cancelled",
+                ));
+            }
+            if let Some(error) = binding_error {
+                return Err(error);
+            }
+            cell.initialize_history().await?;
+            cell.initialize_consumer(flavor).await?;
+            cell.config_view().await
+        }
+        .await;
+        let view = match prepared {
+            Ok(view) => view,
+            Err(error) => {
+                if fork_cleanup {
+                    // Keep the real target writer alive until its persistent
+                    // admission fence and lease owner have been transferred.
+                    self.inner.sessions.lock().expect("sessions").live.insert(
+                        id.clone(),
+                        LiveSession {
+                            owner,
+                            _leases: leases,
+                            cell,
+                        },
+                    );
+                    return Err(error);
+                }
+                let shutdown =
+                    tokio::time::timeout(self.inner.limits.cleanup_hard, cell.close()).await;
+                let cleanup = self.inner.resources.cleanup(owner.clone()).await;
+                if !matches!(shutdown, Ok(Ok(_)))
+                    || !cleanup.failed.is_empty()
+                    || !cleanup.unconfirmed.is_empty()
+                {
+                    self.inner.sessions.lock().expect("sessions").live.insert(
+                        id.clone(),
+                        LiveSession {
+                            owner,
+                            _leases: leases,
+                            cell,
+                        },
+                    );
+                }
+                return Err(error);
+            }
+        };
+        let new_response =
+            json!({"sessionId": id, "configOptions": view.v1_options, "modes": view.modes});
         Ok((
             id,
             LiveSession {
                 owner,
-                leases,
+                _leases: leases,
                 cell,
             },
             SessionSetup {
                 session: Arc::new(runtime),
                 new_response,
+                lifecycle_guard: None,
             },
         ))
     }
 
+    pub async fn delete(&self, id: &str) -> AcpResult<()> {
+        self.recover_once().await?;
+        crate::session_transactions::validate_id(id)?;
+        let operation = self.operation(id);
+        let _operation = operation.try_lock_owned().map_err(|_| {
+            ProtocolError::invalid_request("session lifecycle operation in progress")
+        })?;
+        let transactions = self
+            .catalog()?
+            .transactions()
+            .in_namespace(&self.inner.namespace);
+        transactions
+            .resolve_path(id)
+            .map_err(crate::session_transactions::transaction_error)?;
+        self.cleanup_deleted_target(id, &transactions).await?;
+        Ok(())
+    }
+
+    pub async fn fork(
+        &self,
+        source: &str,
+        mut start: SessionStart,
+        mut bindings: SessionBindings,
+    ) -> AcpResult<SessionSetup> {
+        self.recover_once().await?;
+        crate::session_transactions::validate_id(source)?;
+        let operation = self.operation(source);
+        let operation = operation.try_lock_owned().map_err(|_| {
+            ProtocolError::invalid_request("session lifecycle operation in progress")
+        })?;
+        let transactions = self
+            .catalog()?
+            .transactions()
+            .in_namespace(&self.inner.namespace)
+            .with_budget(self.inner.links.content_budget.clone());
+        transactions
+            .resolve_path(source)
+            .map_err(crate::session_transactions::transaction_error)?;
+        if self.session(source).is_some_and(|cell| cell.is_busy()) {
+            return Err(ProtocolError::invalid_request(
+                "source has an active operation",
+            ));
+        }
+        let mut slot = self.reserve_slot()?;
+        let cancel = bindings.cancel.clone();
+        if cancel.is_cancelled() {
+            return Err(crate::session_transactions::cancelled());
+        }
+        let target = chat::SessionTransactions::target(start.workspace.clone());
+        let id = target.session_id.clone();
+        let fork_result = if let Some(cell) = self.session(source) {
+            cell.fork_history(transactions.clone(), target).await
+        } else {
+            let path = transactions
+                .resolve_path(source)
+                .map_err(crate::session_transactions::transaction_error)?;
+            let history = chat::SessionTransactions::freeze_disk_history(
+                &path,
+                transactions.content_budget(),
+            )
+            .map_err(crate::session_transactions::transaction_error)?;
+            let children = shell::freeze_disk_tree(&path, transactions.content_budget())
+                .await
+                .map_err(ProtocolError::internal)?;
+            transactions
+                .fork_frozen(history, target, children)
+                .await
+                .map_err(crate::session_transactions::transaction_error)
+        };
+        let forked = match fork_result {
+            Ok(forked) => forked,
+            Err(error) => {
+                if transactions.resolve_path(&id).is_ok() {
+                    return Err(ProtocolError::internal(
+                        "fork committed; finalization requires recovery",
+                    )
+                    .with_data(json!({"committedSessionId":id,"cause":error.to_string()})));
+                }
+                return Err(error);
+            }
+        };
+        drop(operation);
+        let target_operation = self.operation(&id).lock_owned().await;
+        start.resume_path = Some(forked.path);
+        let target_owner = ResourceOwner {
+            connection: start.context.connection,
+            execution: execution_owner(id.clone()),
+        };
+        let mut preparation_leases = Vec::new();
+        // Source gate is released before target prepare/create can make reverse
+        // MCP calls. The committed branch keeps its identity on cleanup failure.
+        let result = async {
+            // Once the root is published, preparation resources have the durable
+            // target owner even if prepare/create never returns an actor. The
+            // registry retains failed cleanup receipts for delete/retry.
+            for tunnel in std::mem::take(&mut bindings.mcp_tunnel_leases) {
+                let rebound = tunnel.rebind_owner(target_owner.clone());
+                preparation_leases.push(
+                    self.inner
+                        .resources
+                        .register(target_owner.clone(), Box::new(tunnel))?,
+                );
+                rebound?;
+            }
+            if cancel.is_cancelled() {
+                return Err(crate::session_transactions::cancelled());
+            }
+            self.inner.factory.prepare(&start, &bindings).await?;
+            if cancel.is_cancelled() {
+                return Err(crate::session_transactions::cancelled());
+            }
+            let (created, mut live, mut setup) =
+                self.create_reserved(start, bindings, true).await?;
+            live._leases.append(&mut preparation_leases);
+            if created != id {
+                slot.publish(id.clone(), live);
+                return Err(ProtocolError::internal("fork factory identity mismatch"));
+            }
+            slot.publish(created, live);
+            setup.lifecycle_guard = Some(Arc::new(target_operation));
+            Ok(setup)
+        }
+        .await;
+        match result {
+            Ok(setup) => Ok(setup),
+            Err(error) => {
+                match self.cleanup_deleted_target(&id,&transactions).await {
+                    Ok(())=>Err(error),
+                    Err(cleanup)=>Err(ProtocolError::internal("fork committed; target cleanup unconfirmed").with_data(json!({"committedSessionId":id,"cause":cleanup.to_string()}))),
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn recover_once(&self) -> AcpResult<()> {
+        self.inner
+            .recovery
+            .get_or_init(|| async {
+                self.catalog()?
+                    .transactions()
+                    .in_namespace(&self.inner.namespace)
+                    .recover()
+                    .await
+                    .map(|_| ())
+                    .map_err(crate::session_transactions::transaction_error)
+            })
+            .await
+            .clone()
+    }
+
+    async fn cleanup_deleted_target(
+        &self,
+        id: &str,
+        transactions: &chat::SessionTransactions,
+    ) -> AcpResult<()> {
+        let existing = self
+            .inner
+            .deletions
+            .lock()
+            .expect("deletion owners")
+            .get(id)
+            .cloned();
+        let guard = if let Some(guard) = existing {
+            guard
+        } else {
+            let guard = match self.session(id) {
+                Some(cell) if cell.native_id() == id => cell.prepare_delete().await?,
+                _ => transactions
+                    .prepare_delete(id)
+                    .map_err(crate::session_transactions::transaction_error)?,
+            };
+            let guard = Arc::new(tokio::sync::Mutex::new(guard));
+            self.inner
+                .deletions
+                .lock()
+                .expect("deletion owners")
+                .insert(id.into(), guard.clone());
+            guard
+        };
+        if let Some(cell) = self.session(id) {
+            tokio::time::timeout(self.inner.limits.cleanup_hard, cell.close())
+                .await
+                .map_err(|_| {
+                    ProtocolError::internal("session shutdown unconfirmed; retry delete")
+                })??;
+        }
+        guard
+            .lock()
+            .await
+            .lock_descendants()
+            .map_err(crate::session_transactions::transaction_error)?;
+        let owner = ResourceOwner {
+            connection: self.inner.links.connection,
+            execution: execution_owner(id.to_owned()),
+        };
+        let report = self.inner.resources.cleanup(owner).await;
+        if !report.failed.is_empty() || !report.unconfirmed.is_empty() {
+            return Err(ProtocolError::internal(
+                "session resource cleanup unconfirmed",
+            ));
+        }
+        guard
+            .lock()
+            .await
+            .finish()
+            .await
+            .map_err(crate::session_transactions::transaction_error)?;
+        self.inner
+            .sessions
+            .lock()
+            .expect("sessions")
+            .live
+            .remove(id);
+        self.inner
+            .deletions
+            .lock()
+            .expect("deletion owners")
+            .remove(id);
+        Ok(())
+    }
+
     pub async fn close(&self, id: &str) -> AcpResult<CleanupReport> {
+        let operation = self.operation(id);
+        let _operation = operation.try_lock_owned().map_err(|_| {
+            ProtocolError::invalid_request("session lifecycle operation in progress")
+        })?;
+        self.close_locked(id).await
+    }
+
+    async fn close_locked(&self, id: &str) -> AcpResult<CleanupReport> {
+        let report = self.quiesce_locked(id).await?;
         let live = self
             .inner
             .sessions
@@ -206,20 +580,130 @@ impl SessionLifecycleService {
             .expect("sessions")
             .live
             .remove(id);
-        let Some(live) = live else {
-            return Err(ProtocolError::new(
-                ProtocolError::RESOURCE_NOT_FOUND,
-                "unknown session",
-            ));
-        };
-        let report = self.inner.resources.cleanup(live.owner).await;
-        drop(live.leases);
+        drop(live);
         Ok(report)
+    }
+
+    async fn quiesce_locked(&self, id: &str) -> AcpResult<CleanupReport> {
+        let cell = self.session(id).ok_or_else(|| {
+            ProtocolError::new(ProtocolError::RESOURCE_NOT_FOUND, "unknown session")
+        })?;
+        tokio::time::timeout(self.inner.limits.cleanup_hard, cell.close())
+            .await
+            .map_err(|_| ProtocolError::internal("session shutdown unconfirmed; retry close"))??;
+        let owner = self
+            .inner
+            .sessions
+            .lock()
+            .expect("sessions")
+            .live
+            .get(id)
+            .expect("live session")
+            .owner
+            .clone();
+        let report = self.inner.resources.cleanup(owner).await;
+        if !report.failed.is_empty() || !report.unconfirmed.is_empty() {
+            return Err(ProtocolError::internal(
+                "session resource cleanup unconfirmed",
+            ));
+        }
+        Ok(report)
+    }
+
+    pub(crate) fn operation(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut operations = self.inner.operations.lock().expect("operations");
+        operations.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = operations.get(id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        operations.insert(id.into(), Arc::downgrade(&gate));
+        gate
+    }
+
+    pub fn catalog(&self) -> AcpResult<&crate::SessionCatalogService> {
+        self.inner
+            .catalog
+            .as_ref()
+            .ok_or_else(|| ProtocolError::internal("persistent catalog unavailable"))
+    }
+
+    pub async fn load(
+        &self,
+        id: &str,
+        start: SessionStart,
+        bindings: SessionBindings,
+    ) -> AcpResult<SessionSetup> {
+        let setup = self.restore(id, start, bindings).await?;
+        let cell = self
+            .session(id)
+            .ok_or_else(|| ProtocolError::internal("restored session disappeared"))?;
+        crate::HistoryProjector::new(crate::ProtocolFlavor::V1)
+            .replay(&cell, crate::ReplayStart::Start)
+            .await?
+            .written()
+            .await?;
+        Ok(setup)
+    }
+
+    pub async fn resume(
+        &self,
+        id: &str,
+        start: SessionStart,
+        bindings: SessionBindings,
+    ) -> AcpResult<SessionSetup> {
+        self.restore(id, start, bindings).await
+    }
+
+    async fn restore(
+        &self,
+        id: &str,
+        mut start: SessionStart,
+        bindings: SessionBindings,
+    ) -> AcpResult<SessionSetup> {
+        self.recover_once().await?;
+        let operation = self.operation(id);
+        let operation = operation.try_lock_owned().map_err(|_| {
+            ProtocolError::invalid_request("session lifecycle operation in progress")
+        })?;
+        let (_, path) = self.catalog()?.resolve_workspace(id, &start.workspace)?;
+        self.inner.factory.prepare(&start, &bindings).await?;
+        let mut replacement = None;
+        if let Some(cell) = self.session(id) {
+            if cell.is_busy() {
+                return Err(ProtocolError::invalid_request(
+                    "session has an active prompt",
+                ));
+            }
+            self.quiesce_locked(id).await?;
+            let old = {
+                let mut sessions = self.inner.sessions.lock().expect("sessions");
+                let old = sessions.live.remove(id);
+                sessions.inflight += 1;
+                replacement = Some(ResidentSlot {
+                    inner: Arc::clone(&self.inner),
+                    armed: true,
+                });
+                old
+            };
+            drop(old);
+        }
+        start.resume_path = Some(path);
+        let mut setup = if let Some(mut slot) = replacement {
+            let (id, live, setup) = self.create_reserved(start, bindings, false).await?;
+            slot.publish(id, live);
+            setup
+        } else {
+            self.create_prepared(start, bindings).await?
+        };
+        setup.lifecycle_guard = Some(Arc::new(operation));
+        Ok(setup)
     }
 
     pub fn registry(&self) -> Arc<ResourceRegistry> {
         Arc::clone(&self.inner.resources)
     }
+    pub(crate) fn response_gate(&self)->Arc<tokio::sync::Mutex<()>>{self.inner.links.response_gate.clone()}
 
     pub fn session_count(&self) -> usize {
         let sessions = self.inner.sessions.lock().expect("sessions");
@@ -244,12 +728,4 @@ impl SessionLifecycleService {
             .get(id)
             .map(|live| live.cell.clone())
     }
-}
-
-fn session_new_body(session_id: &str) -> Value {
-    json!({
-        "sessionId": session_id,
-        "configOptions": [],
-        "availableCommands": [],
-    })
 }

@@ -1,0 +1,646 @@
+//! Replay reads persisted display data and client blocks; it never invokes tools.
+use crate::{AcpResult, ProtocolError, ProtocolFlavor};
+use protocol::ConversationItem;
+use serde_json::{json, Value};
+
+pub enum ReplayStart {
+    Start,
+}
+
+fn flush_public(
+    pending: &mut std::collections::VecDeque<(Value, Option<String>)>,
+    updates: &mut Vec<Value>,
+    id: Option<&str>,
+    last: bool,
+) {
+    let matches = |record: &(Value, Option<String>)| {
+        id.is_some_and(|id| {
+            record.1.as_deref() == Some(id) || record.0["toolCallId"].as_str() == Some(id)
+        })
+    };
+    let position = if last {
+        pending.iter().rposition(matches)
+    } else {
+        pending.iter().position(matches)
+    };
+    let count = position.map(|index| index + 1).unwrap_or_else(|| {
+        if id.is_none() && last {
+            pending.len()
+        } else {
+            0
+        }
+    });
+    for _ in 0..count {
+        if let Some((update, _)) = pending.pop_front() {
+            updates.push(update);
+        }
+    }
+}
+
+fn flush_public_native(
+    pending: &mut std::collections::VecDeque<(Value, Option<String>)>,
+    updates: &mut Vec<Value>,
+    id: Option<&str>,
+    last: bool,
+    positions: &std::collections::HashMap<String, usize>,
+    predecessors: &std::collections::HashMap<String, usize>,
+    afters: &std::collections::HashMap<String, usize>,
+    index: usize,
+    repair: bool,
+) -> AcpResult<()> {
+    let exact = id.is_some_and(|id| {
+        pending.iter().any(|record| {
+            record.1.as_deref() == Some(id) || record.0["toolCallId"].as_str() == Some(id)
+        })
+    });
+    if repair {
+        let lower = if exact {
+            pending
+                .iter()
+                .rposition(|record| {
+                    id.is_some_and(|id| {
+                        record.1.as_deref() == Some(id)
+                            || record.0["toolCallId"].as_str() == Some(id)
+                    })
+                })
+                .map(|position| position + 1)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mut uncertain = false;
+        for record in pending.iter().skip(lower) {
+            let key = record.1.as_deref().or(record.0["toolCallId"].as_str());
+            if key.is_some_and(|id| {
+                positions.get(id).is_some_and(|position| *position >= index)
+                    || afters.get(id).is_some_and(|position| *position >= index)
+                    || predecessors
+                        .get(id)
+                        .is_some_and(|position| *position > index)
+            }) {
+                break;
+            }
+            if matches!(
+                record.0["sessionUpdate"].as_str(),
+                Some("agent_thought" | "agent_thought_chunk" | "plan" | "plan_update")
+            ) && !key.is_some_and(|id| predecessors.contains_key(id))
+            {
+                uncertain = true;
+                break;
+            }
+        }
+        if uncertain {
+            return Err(ProtocolError::internal("history public predecessor order is ambiguous; resume without replay remains available"));
+        }
+    }
+    if exact {
+        flush_public(pending, updates, id, last);
+        if !repair {
+            return Ok(());
+        }
+        // A public thought may follow a retained body prefix but precede the
+        // missing native suffix. Keep that verified producer order as well.
+    }
+    let key = |record: &(Value, Option<String>)| {
+        record
+            .1
+            .clone()
+            .or_else(|| record.0["toolCallId"].as_str().map(str::to_string))
+    };
+    // A successor stops the prefix even when it is a future thought whose
+    // corresponding body is missing. No "last native item" inference is used.
+    let boundary = pending.iter().position(|record| {
+        key(record).is_some_and(|id| {
+            positions
+                .get(&id)
+                .is_some_and(|position| *position >= index)
+                || afters.get(&id).is_some_and(|position| *position >= index)
+                || predecessors
+                    .get(&id)
+                    .is_some_and(|position| *position > index)
+        })
+    });
+    let count = boundary.unwrap_or_else(|| {
+        pending
+            .iter()
+            .rposition(|record| {
+                key(record)
+                    .and_then(|id| predecessors.get(&id))
+                    .is_some_and(|position| *position <= index)
+            })
+            .map(|position| position + 1)
+            .unwrap_or(0)
+    });
+    for _ in 0..count {
+        if let Some((update, _)) = pending.pop_front() {
+            updates.push(update);
+        }
+    }
+    Ok(())
+}
+
+/// The final replay batch. Earlier bounded batches have already been written.
+pub struct ReplayTicket {
+    pub update_count: usize,
+    pub(crate) outbox: crate::OrderedOutbox,
+    pub(crate) tickets: Vec<crate::WriteTicket>,
+    pub(crate) content: Option<Vec<protocol::ContentReservation>>,
+}
+impl ReplayTicket {
+    pub async fn written(mut self) -> AcpResult<()> {
+        self.outbox.barrier(&self.tickets).await?;
+        self.content.take();
+        Ok(())
+    }
+}
+impl Drop for ReplayTicket {
+    fn drop(&mut self) {
+        if let Some(content) = self.content.take() {
+            let outbox = self.outbox.clone();
+            let tickets = self.tickets.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = outbox.barrier(&tickets).await;
+                    drop(content);
+                });
+            }
+        }
+    }
+}
+
+pub struct HistoryProjector {
+    flavor: ProtocolFlavor,
+}
+impl HistoryProjector {
+    pub fn new(flavor: ProtocolFlavor) -> Self {
+        Self { flavor }
+    }
+
+    pub async fn replay(
+        &self,
+        session: &crate::session::SessionCell,
+        _cursor: ReplayStart,
+    ) -> AcpResult<ReplayTicket> {
+        session.replay(self.flavor).await
+    }
+
+    pub(crate) async fn reserve_snapshot(
+        handle: &shell::SessionHandle,
+        budget: &std::sync::Arc<protocol::ContentBudget>,
+    ) -> AcpResult<(protocol::ContentReservation, u64)> {
+        let scan = budget.try_reserve(1, 8192).map_err(|_| budget_error())?;
+        let snapshot = budget.snapshot();
+        let remaining = snapshot.max_bytes.saturating_sub(snapshot.bytes);
+        let native = handle
+            .replay_allocation_bound(remaining)
+            .await
+            .map_err(ProtocolError::internal)?;
+        if native > remaining {
+            return Err(budget_error());
+        }
+        let path = handle.session_path();
+        let (projection, cap) = tokio::task::spawn_blocking(move || {
+            chat::projection_replay_bound(&path, remaining - native)
+        })
+        .await
+        .map_err(|_| ProtocolError::internal("history preflight failed"))?
+        .map_err(content_error)?;
+        let reservation = budget
+            .try_reserve(1, native.saturating_add(projection))
+            .map_err(|_| budget_error())?;
+        drop(scan);
+        Ok((reservation, cap))
+    }
+
+    pub(crate) async fn project(
+        handle: &shell::SessionHandle,
+        flavor: ProtocolFlavor,
+        budget: &std::sync::Arc<protocol::ContentBudget>,
+        projection_cap: u64,
+    ) -> AcpResult<(Vec<Value>, Vec<protocol::ContentReservation>)> {
+        let items = handle
+            .rewind_history()
+            .await
+            .map_err(ProtocolError::internal)?;
+        let store = chat::ClientContentStore::open(&handle.session_path())
+            .map_err(|_| ProtocolError::internal("history content unavailable"))?;
+        let epoch = handle
+            .history_epoch()
+            .await
+            .map_err(ProtocolError::internal)?;
+        let (persisted, mut reservations) = crate::projection::snapshot_budgeted(
+            &handle.session_path(),
+            epoch,
+            flavor,
+            projection_cap,
+            &handle.cwd(),
+            Some(budget.clone()),
+        )
+        .await?;
+        let mut turns = std::collections::HashMap::<String, Vec<(Value, Option<String>)>>::new();
+        let mut native_bindings = std::collections::HashMap::<(String, String, u64), Value>::new();
+        let mut predecessor_ordinals = std::collections::HashMap::<(String, String), u64>::new();
+        let mut public_text = std::collections::HashMap::<String, String>::new();
+        let mut unbound = Vec::new();
+        for record in persisted {
+            if let Some(native) = record.native {
+                if let Some(turn) = record.turn_id {
+                    native_bindings.insert(
+                        (
+                            turn,
+                            native["kind"].as_str().unwrap_or_default().to_string(),
+                            native["ordinal"].as_u64().unwrap_or(0),
+                        ),
+                        native,
+                    );
+                }
+                continue;
+            }
+            if matches!(
+                record.update["sessionUpdate"].as_str(),
+                Some("agent_message" | "agent_message_chunk")
+            ) {
+                if let Some(id) = record.display_id.as_ref() {
+                    let text = public_text.entry(id.clone()).or_default();
+                    if let Some(content) = record.update["content"].as_array() {
+                        if record.update["sessionUpdate"] == "agent_message" {
+                            text.clear();
+                        }
+                        for block in content {
+                            if let Some(chunk) = block["text"].as_str() {
+                                text.push_str(chunk);
+                            }
+                        }
+                    } else if let Some(chunk) = record.update["content"]["text"].as_str() {
+                        text.push_str(chunk);
+                    }
+                }
+            }
+            if let Some(turn) = record.turn_id {
+                if matches!(
+                    record.update["sessionUpdate"].as_str(),
+                    Some("agent_thought" | "agent_thought_chunk" | "plan" | "plan_update")
+                ) {
+                    if let (Some(key), Some(ordinal)) =
+                        (record.display_id.as_ref(), record.before_assistant)
+                    {
+                        predecessor_ordinals.insert((turn.clone(), key.clone()), ordinal);
+                    }
+                }
+                if record.covered_items.is_none() {
+                    turns
+                        .entry(turn)
+                        .or_default()
+                        .push((record.update, record.display_id));
+                }
+            } else {
+                unbound.push(record.update);
+            }
+        }
+        let mut native_positions = std::collections::HashMap::new();
+        let mut predecessor_positions = std::collections::HashMap::new();
+        let mut after_positions = std::collections::HashMap::new();
+        let mut verified_assistants = std::collections::HashMap::new();
+        let mut bound_turn = String::new();
+        let mut bound_assistant = 0u64;
+        let mut bound_tool = 0u64;
+        for (index, item) in items.iter().enumerate() {
+            match item {
+                ConversationItem::User(user) => {
+                    bound_turn = user
+                        .client_message
+                        .as_ref()
+                        .map(|meta| meta.message_id.clone())
+                        .unwrap_or_default();
+                    bound_assistant = 0;
+                    bound_tool = 0;
+                }
+                ConversationItem::Assistant(assistant) => {
+                    if let Some(binding) = native_bindings
+                        .get(&(bound_turn.clone(), "assistant".into(), bound_assistant))
+                        .filter(|binding| {
+                            binding["digest"] == chat::assistant_projection_digest(assistant)
+                        })
+                    {
+                        if let Some(id) = binding["displayId"].as_str() {
+                            native_positions.insert(id.to_string(), index);
+                        }
+                        verified_assistants.insert((bound_turn.clone(), bound_assistant), index);
+                    }
+                    bound_assistant += 1;
+                    for _ in &assistant.tool_calls {
+                        if let Some(id) = native_bindings
+                            .get(&(bound_turn.clone(), "tool".into(), bound_tool))
+                            .and_then(|binding| binding["displayId"].as_str())
+                        {
+                            native_positions.insert(id.to_string(), index);
+                        }
+                        bound_tool += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A producer marker after the final bound native item also proves a
+        // public update is later than it, even if the next sample never commits.
+        // This is only a lower bound: it must not become a predecessor of a
+        // different, unverified native item.
+        for ((turn, key), ordinal) in &predecessor_ordinals {
+            if let Some(index) = verified_assistants.get(&(turn.clone(), *ordinal)) {
+                predecessor_positions.insert(key.clone(), *index);
+            } else {
+                if let Some(previous) = ordinal
+                    .checked_sub(1)
+                    .and_then(|ordinal| verified_assistants.get(&(turn.clone(), ordinal)))
+                {
+                    after_positions.insert(key.clone(), *previous);
+                }
+            }
+        }
+        let mut updates = Vec::new();
+        let mut pending_public = std::collections::VecDeque::<(Value, Option<String>)>::new();
+        let mut current_turn = String::new();
+        let mut assistant_ordinal = 0u64;
+        let mut tool_ordinal = 0u64;
+        let mut covered_tools = Vec::<Value>::new();
+        let mut finished_tools = std::collections::HashSet::<String>::new();
+        let journal = chat::ProjectionJournal::open(&handle.session_path())
+            .map_err(|_| ProtocolError::internal("legacy display journal unavailable"))?;
+        let source = protocol::DisplaySource {
+            owner: crate::factory::execution_owner(handle.session_id()),
+            history_epoch: epoch,
+        };
+        let mut tool_ids = std::collections::HashMap::<String, String>::new();
+        let mut tool_names = std::collections::HashMap::<String, String>::new();
+        let mut cross = crate::projection::CrossProjection::with_cwd(handle.cwd());
+        for (index, item) in items.iter().enumerate() {
+            if item.is_environment_context() {
+                continue;
+            }
+            if let ConversationItem::User(user) = item {
+                flush_public(&mut pending_public, &mut updates, None, true);
+                assistant_ordinal = 0;
+                tool_ordinal = 0;
+                current_turn = user
+                    .client_message
+                    .as_ref()
+                    .map(|meta| meta.message_id.clone())
+                    .unwrap_or_default();
+                covered_tools.clear();
+                finished_tools.clear();
+                if let Some(meta) = &user.client_message {
+                    if let Some(records) = turns.remove(&meta.message_id) {
+                        let mut emitted_user = false;
+                        for (update, display) in records {
+                            if matches!(
+                                update["sessionUpdate"].as_str(),
+                                Some("user_message" | "user_message_chunk")
+                            ) {
+                                if !emitted_user {
+                                    let (blocks, guards) = store
+                                        .load_budgeted(&meta.content_ref, budget)
+                                        .await
+                                        .map_err(content_error)?;
+                                    reservations.extend(guards);
+                                    updates.extend(crate::projection::message(
+                                        flavor,
+                                        "user",
+                                        &meta.message_id,
+                                        blocks,
+                                    ));
+                                    emitted_user = true;
+                                }
+                            } else {
+                                if let Some(id) = update["toolCallId"].as_str() {
+                                    if update.get("name").is_some()
+                                        && !covered_tools
+                                            .iter()
+                                            .any(|item| item["toolCallId"] == id)
+                                    {
+                                        covered_tools.push(update.clone());
+                                    }
+                                    if matches!(
+                                        update["status"].as_str(),
+                                        Some("completed" | "failed")
+                                    ) {
+                                        finished_tools.insert(id.to_string());
+                                    }
+                                }
+                                pending_public.push_back((update, display));
+                            }
+                        }
+                        if emitted_user {
+                            continue;
+                        }
+                    }
+                }
+            }
+            match item {
+                ConversationItem::User(user) => {
+                    let (id, blocks) = if let Some(meta) = &user.client_message {
+                        (meta.message_id.clone(), {
+                            let (blocks, guards) = store
+                                .load_budgeted(&meta.content_ref, budget)
+                                .await
+                                .map_err(content_error)?;
+                            reservations.extend(guards);
+                            blocks
+                        })
+                    } else {
+                        (
+                            legacy_id(
+                                &journal,
+                                item,
+                                index,
+                                "user",
+                                protocol::DisplayKind::User,
+                                &source,
+                                budget,
+                                &mut reservations,
+                            )?,
+                            vec![crate::projection::text(&user.content)],
+                        )
+                    };
+                    updates.extend(crate::projection::message(flavor, "user", &id, blocks));
+                }
+                ConversationItem::Assistant(assistant) => {
+                    let binding = native_bindings
+                        .get(&(current_turn.clone(), "assistant".into(), assistant_ordinal))
+                        .filter(|binding| {
+                            binding["digest"] == chat::assistant_projection_digest(assistant)
+                        });
+                    assistant_ordinal += 1;
+                    let display = binding.and_then(|binding| binding["displayId"].as_str());
+                    let prefix = display
+                        .and_then(|id| public_text.get(id))
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if !assistant.content.is_empty() {
+                        flush_public_native(
+                            &mut pending_public,
+                            &mut updates,
+                            display,
+                            true,
+                            &native_positions,
+                            &predecessor_positions,
+                            &after_positions,
+                            index,
+                            prefix != assistant.content,
+                        )?;
+                    }
+                    let missing = assistant
+                        .content
+                        .strip_prefix(prefix)
+                        .unwrap_or(&assistant.content);
+                    if !missing.is_empty() {
+                        if flavor == ProtocolFlavor::V2 && display.is_some() && !prefix.is_empty() {
+                            updates.push(json!({"sessionUpdate":"agent_message_chunk","messageId":display,"content":crate::projection::text(missing)}));
+                        } else {
+                            updates.extend(crate::projection::message(
+                                flavor,
+                                "agent",
+                                &if let Some(id) = display {
+                                    id.to_string()
+                                } else {
+                                    legacy_id(
+                                        &journal,
+                                        item,
+                                        index,
+                                        "assistant",
+                                        protocol::DisplayKind::Assistant,
+                                        &source,
+                                        budget,
+                                        &mut reservations,
+                                    )?
+                                },
+                                vec![crate::projection::text(missing)],
+                            ));
+                        }
+                    }
+                    for (ordinal, call) in assistant.tool_calls.iter().enumerate() {
+                        let bound = native_bindings
+                            .get(&(current_turn.clone(), "tool".into(), tool_ordinal))
+                            .and_then(|binding| binding["displayId"].as_str());
+                        tool_ordinal += 1;
+                        if bound.is_some() {
+                            flush_public(&mut pending_public, &mut updates, bound, false);
+                        }
+                        if let Some(id) = bound {
+                            if covered_tools.iter().any(|item| item["toolCallId"] == id) {
+                                tool_ids.insert(call.id.clone(), id.to_string());
+                                tool_names.insert(call.id.clone(), call.name.clone());
+                                continue;
+                            }
+                        }
+                        let id = if let Some(id) = bound {
+                            id.to_string()
+                        } else {
+                            legacy_id(
+                                &journal,
+                                item,
+                                index,
+                                &format!("tool-{ordinal}"),
+                                protocol::DisplayKind::Tool,
+                                &source,
+                                budget,
+                                &mut reservations,
+                            )?
+                        };
+                        tool_ids.insert(call.id.clone(), id.clone());
+                        tool_names.insert(call.id.clone(), call.name.clone());
+                        let update = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":call.name,"name":call.name,"kind":"other","status":"pending","rawInput":serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::String(call.arguments.clone()))});
+                        if flavor == ProtocolFlavor::V2 {
+                            updates.extend(cross.convert(&update, flavor, &id)?);
+                        } else {
+                            updates.push(update);
+                        }
+                    }
+                }
+                ConversationItem::ToolResult(result) => {
+                    let id = if let Some(id) = tool_ids.get(&result.tool_call_id) {
+                        id.clone()
+                    } else {
+                        legacy_id(
+                            &journal,
+                            item,
+                            index,
+                            "orphan-tool",
+                            protocol::DisplayKind::Tool,
+                            &source,
+                            budget,
+                            &mut reservations,
+                        )?
+                    };
+                    flush_public_native(
+                        &mut pending_public,
+                        &mut updates,
+                        Some(&id),
+                        true,
+                        &native_positions,
+                        &predecessor_positions,
+                        &after_positions,
+                        index,
+                        false,
+                    )?;
+                    if finished_tools.contains(&id) {
+                        continue;
+                    }
+                    let display = result.display.clone().and_then(|value| {
+                        serde_json::from_value::<tools::ToolDisplayData>(value).ok()
+                    });
+                    let (kind, locations, mut contents) = crate::events::v1_display_parts(
+                        tool_names
+                            .get(&result.tool_call_id)
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                        display.as_ref(),
+                    );
+                    contents.push(agent_client_protocol::schema::v1::ToolCallContent::from(
+                        agent_client_protocol::schema::v1::ContentBlock::Text(
+                            agent_client_protocol::schema::v1::TextContent::new(&result.content),
+                        ),
+                    ));
+                    let update = json!({"sessionUpdate":"tool_call_update","toolCallId":id,"kind":kind,"locations":locations,"status":if result.ok==Some(false){"failed"}else{"completed"},"content":contents});
+                    if flavor == ProtocolFlavor::V2 {
+                        updates.extend(cross.convert(&update, flavor, &id)?);
+                    } else {
+                        updates.push(update);
+                    }
+                }
+                // Opaque reasoning/provider items can contain private continuation state.
+                _ => {}
+            }
+        }
+        flush_public(&mut pending_public, &mut updates, None, true);
+        updates.extend(unbound);
+        Ok((updates, reservations))
+    }
+}
+
+fn budget_error() -> ProtocolError {
+    ProtocolError::internal("history replay content budget exceeded")
+}
+fn content_error(error: chat::ChatError) -> ProtocolError {
+    match error {
+        chat::ChatError::ContentBudgetExceeded => budget_error(),
+        _ => ProtocolError::internal("history client content damaged or changed"),
+    }
+}
+
+fn legacy_id(
+    journal: &chat::ProjectionJournal,
+    item: &ConversationItem,
+    index: usize,
+    role: &str,
+    kind: protocol::DisplayKind,
+    source: &protocol::DisplaySource,
+    budget: &std::sync::Arc<protocol::ContentBudget>,
+    reservations: &mut Vec<protocol::ContentReservation>,
+) -> AcpResult<String> {
+    reservations.push(budget.try_reserve(1, 8192).map_err(|_| budget_error())?);
+    let encoded = serde_json::to_string(item)
+        .map_err(|_| ProtocolError::internal("legacy identity encoding failed"))?;
+    journal
+        .legacy_id(&format!("{index}:{role}:{encoded}"), kind, source.clone())
+        .map_err(|_| ProtocolError::internal("legacy identity persistence failed"))
+}

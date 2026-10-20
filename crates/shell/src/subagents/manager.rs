@@ -309,7 +309,22 @@ impl SubagentBoot {
                 && record.snapshot.submission_id.is_none()
                 && record.reload_failure.is_none()
                 && record.snapshot.reload_failure.is_none();
-            if record.snapshot.status != SubagentStatus::Pending
+            if record.history_only
+                && (record.resident
+                    || record.reloadable
+                    || record.snapshot.resident
+                    || record.snapshot.reloadable
+                    || matches!(
+                        record.snapshot.status,
+                        SubagentStatus::Pending | SubagentStatus::Running
+                    ))
+            {
+                return Err(SubagentError::Persistence(
+                    "historical child cannot be executable".into(),
+                ));
+            }
+            if !record.history_only
+                && record.snapshot.status != SubagentStatus::Pending
                 && !uncommitted_tombstone
                 && record.snapshot.session_path.is_none()
             {
@@ -317,13 +332,18 @@ impl SubagentBoot {
                     "subagent metadata is missing its session path".into(),
                 ));
             }
+            if record.history_only && record.snapshot.session_path.is_some() {
+                checked_child_path(&parent_path, &record).map_err(SubagentError::Persistence)?;
+            }
             records.push(record);
         }
         for record in &mut records {
             normalize_recovered(record, resolver).await;
             record.resident = false;
             record.snapshot.resident = false;
-            store.write_record(record)?;
+            if !record.history_only {
+                store.write_record(record)?;
+            }
         }
         Ok(Self { store, records })
     }
@@ -648,6 +668,14 @@ impl SubagentManager {
         self.shared.live.load(Ordering::SeqCst)
     }
 
+    fn history_only(&self, id: &str) -> Result<bool, SubagentError> {
+        let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = state.records.get(id) {
+            return Ok(record.history_only);
+        }
+        drop(state);
+        Ok(self.shared.store.read_record(id)?.history_only)
+    }
     pub fn read_transcript(&self, id: &str) -> Result<Vec<ConversationItem>, SubagentError> {
         if !valid_agent_id(id) {
             return Err(SubagentError::NotFound);
@@ -666,6 +694,9 @@ impl SubagentManager {
             }
         };
         let Some(path) = path else {
+            if self.history_only(id)? {
+                return Ok(Vec::new());
+            }
             return Err(transcript_unavailable());
         };
         read_transcript_file(self.shared.store.directory(), Path::new(&path))
@@ -903,6 +934,9 @@ impl SubagentManager {
             if record.parent_session_id != parent {
                 return Err(SubagentError::NotFound);
             }
+            if record.history_only {
+                return Err(SubagentError::NotResumable);
+            }
             if state.stopping.contains(id) && state.runtimes.contains_key(id) {
                 return Err(SubagentError::Runtime("subagent is stopping".into()));
             }
@@ -919,7 +953,7 @@ impl SubagentManager {
         if record.parent_session_id != parent {
             return Err(SubagentError::NotFound);
         }
-        if !record.reloadable {
+        if record.history_only || !record.reloadable {
             return Err(SubagentError::NotResumable);
         }
         Ok(SendRoute::Reload)
@@ -1217,6 +1251,34 @@ impl SubagentManager {
         if self.shared.lifetime.is_cancelled() {
             return Err(SubagentError::ShuttingDown);
         }
+        // Historical-only children have no producer that could wake a waiter.
+        // Report their terminal state immediately when no live work can progress.
+        {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.reserved == 0
+                && state.loading.is_empty()
+                && state.stopping.is_empty()
+                && state.runtimes.is_empty()
+            {
+                let updated = state
+                    .records
+                    .values()
+                    .filter(|r| r.history_only)
+                    .map(|r| SubagentUpdate {
+                        agent_id: r.snapshot.agent_id.clone(),
+                        status: r.snapshot.status,
+                    })
+                    .collect::<Vec<_>>();
+                if !updated.is_empty() {
+                    return Ok(SubagentWaitResult {
+                        truncated: state.disk_total > updated.len(),
+                        updated,
+                        timed_out: false,
+                        interrupted: false,
+                    });
+                }
+            }
+        }
         let hooks = self
             .shared
             .wait_hooks
@@ -1308,6 +1370,12 @@ impl SubagentManager {
     }
 
     pub async fn interrupt(&self, id: &str) -> Result<SubagentInterruptResult, SubagentError> {
+        if !valid_agent_id(id) {
+            return Err(SubagentError::NotFound);
+        }
+        if self.history_only(id)? {
+            return Err(SubagentError::NotResumable);
+        }
         let record = self.lookup(id)?;
         let previous = record.status;
         if !record.resident {
@@ -1578,6 +1646,121 @@ impl SubagentManager {
 
 #[async_trait]
 impl SubagentControl for SubagentManager {
+    async fn freeze_for_fork(
+        &self,
+        budget: Option<Arc<protocol::ContentBudget>>,
+    ) -> Result<protocol::ForkTree, SubagentError> {
+        let owner = close_admission_for_rewind(&self.shared)
+            .ok_or_else(|| SubagentError::Runtime("subagent tree is busy".into()))?;
+        let hold = ForkAdmission {
+            shared: Arc::clone(&self.shared),
+            owner,
+        };
+        let (memory, owners, memory_content) = {
+            let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.reserved > 0
+                || !state.loading.is_empty()
+                || !state.stopping.is_empty()
+                || state.taint.pending > 0
+            {
+                return Err(SubagentError::Runtime("subagent tree is busy".into()));
+            }
+            let mut owners = BTreeMap::new();
+            for (id, runtime) in &state.runtimes {
+                if runtime.stop_failed.is_some()
+                    || runtime.stop_rx.is_some()
+                    || runtime.view.admission.running_prompt_id().is_some()
+                    || runtime.view.admission.any_queued()
+                    || runtime.view.admission.queued_pending()
+                {
+                    return Err(SubagentError::Runtime("subagent tree is busy".into()));
+                }
+                let handle = runtime.handle.as_ref().ok_or_else(|| {
+                    SubagentError::Runtime("child shutdown is unconfirmed".into())
+                })?;
+                owners.insert(
+                    id.clone(),
+                    handle.fork_handle().map_err(SubagentError::Runtime)?,
+                );
+            }
+            let memory_content = match &budget {
+                Some(budget) => Some(
+                    budget
+                        .try_reserve(
+                            0,
+                            chat::projection_allocation_bound(
+                                &state.records,
+                                budget.snapshot().max_bytes,
+                            ),
+                        )
+                        .map_err(|e| SubagentError::Runtime(e.to_string()))?,
+                ),
+                None => None,
+            };
+            (state.records.clone(), owners, memory_content)
+        };
+        let (mut records, metadata_holds) =
+            read_fork_records(&self.shared.parent.parent_path, &budget)
+                .map_err(SubagentError::Runtime)?;
+        records.extend(memory);
+        let mut tree = protocol::ForkTree::default();
+        tree.holds.push(Box::new(hold));
+        tree.holds.push(Box::new(metadata_holds));
+        tree.holds.push(Box::new(memory_content));
+        // The same lock order as send/reload. Never retain a std state lock over await.
+        for id in records.keys() {
+            let guard = agent_mutex(&self.shared, id)
+                .try_lock_owned()
+                .map_err(|_| SubagentError::Runtime("child operation is busy".into()))?;
+            tree.holds.push(Box::new(guard));
+        }
+        for (id, record) in records {
+            if owners.contains_key(&id)
+                && matches!(
+                    record.snapshot.status,
+                    SubagentStatus::Pending | SubagentStatus::Running
+                )
+            {
+                return Err(SubagentError::Runtime(
+                    "child is not at a safe point".into(),
+                ));
+            }
+            if record.snapshot.session_path.is_none() {
+                tree.interrupted.push(protocol::ForkInterrupted {
+                    agent_id: id,
+                    parent_native_id: record.parent_session_id.clone(),
+                    metadata: fork_metadata(&self.shared.parent.parent_path, record)
+                        .map_err(SubagentError::Runtime)?,
+                });
+                continue;
+            }
+            let path = checked_child_path(&self.shared.parent.parent_path, &record)
+                .map_err(SubagentError::Runtime)?;
+            let (history, descendants) = if let Some(owner) = owners.get(&id) {
+                owner
+                    .freeze(budget.clone())
+                    .await
+                    .map_err(SubagentError::Runtime)?
+            } else {
+                let history = chat::SessionTransactions::freeze_disk_history(&path, budget.clone())
+                    .map_err(|e| SubagentError::Runtime(e.to_string()))?;
+                let descendants = freeze_disk_tree(&path, budget.clone())
+                    .await
+                    .map_err(SubagentError::Runtime)?;
+                (history, descendants)
+            };
+            tree.children.push(protocol::ForkChild {
+                agent_id: id,
+                parent_native_id: record.parent_session_id.clone(),
+                history,
+                descendants,
+                metadata: fork_metadata(&self.shared.parent.parent_path, record)
+                    .map_err(SubagentError::Runtime)?,
+            });
+        }
+        Ok(tree)
+    }
+
     async fn spawn(
         &self,
         message: String,
@@ -1878,7 +2061,7 @@ impl Attempt {
                 if record.parent_session_id != parent {
                     return Err(SubagentError::NotFound);
                 }
-                if !record.reloadable {
+                if record.history_only || !record.reloadable {
                     return Err(SubagentError::NotResumable);
                 }
                 state.loading.insert(id);
@@ -1889,7 +2072,7 @@ impl Attempt {
         if record.parent_session_id != parent {
             return Err(SubagentError::NotFound);
         }
-        if !record.reloadable {
+        if record.history_only || !record.reloadable {
             return Err(SubagentError::NotResumable);
         }
         let mut state = self.lock_state();
@@ -1897,7 +2080,7 @@ impl Attempt {
             if existing.parent_session_id != parent {
                 return Err(SubagentError::NotFound);
             }
-            if !existing.reloadable {
+            if existing.history_only || !existing.reloadable {
                 return Err(SubagentError::NotResumable);
             }
         } else {
@@ -1937,6 +2120,7 @@ impl Attempt {
         let id = uuid::Uuid::now_v7().to_string();
         let now = utc_now();
         let record = SubagentRecord {
+            history_only: false,
             version: 1,
             parent_session_id: self.shared.parent.session_id.clone(),
             depth: 1,
@@ -3050,6 +3234,12 @@ async fn apply_child_event(
     noticed: &mut BTreeSet<String>,
     event: SessionEvent,
 ) {
+    if let SessionEvent::ForkBarrier { done } = &event {
+        if let Some(done) = done.lock().expect("fork barrier").take() {
+            let _ = done.send(());
+        }
+        return;
+    }
     // The snapshot gate below can drop a tool. The mirror is the child stream.
     mirror_child_display(shared, agent_id, &event);
     match event {
@@ -3961,21 +4151,19 @@ async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {
     let Some(resident) = state.runtimes.get_mut(&id) else {
         return (id, StopWait::Ready(Ok(())));
     };
-    // An Ok already in the watch outranks a cached failure. A stored Err, or
-    // a watch that is still empty, keeps the resident. A second Err does not
-    // free the slot.
+    // Only the worker that owns the handle may retry cleanup. An outstanding
+    // receipt remains shared; a failed worker restores ownership before it
+    // publishes the error, allowing the next request to continue cleanup.
     if let Some(rx) = resident.stop_rx.clone() {
         let published = rx.borrow().clone();
-        if let Some(Ok(())) = published {
-            return (id, StopWait::Ready(Ok(())));
+        match published {
+            Some(Ok(())) => return (id, StopWait::Ready(Ok(()))),
+            Some(Err(_)) if resident.handle.is_some() => {
+                resident.stop_rx = None;
+                resident.stop_failed = None;
+            }
+            _ => return (id, StopWait::Watch(rx)),
         }
-        if let Some(message) = resident.stop_failed.clone() {
-            return (id, StopWait::Ready(Err(message)));
-        }
-        return (id, StopWait::Watch(rx));
-    }
-    if let Some(message) = resident.stop_failed.clone() {
-        return (id, StopWait::Ready(Err(message)));
     }
     let Some(handle) = resident.handle.take() else {
         return (
@@ -3996,7 +4184,10 @@ async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {
     let shared_for_task = Arc::clone(shared);
     let id_for_task = id.clone();
     tokio::spawn(async move {
-        let result = handle.shutdown().await;
+        let result = match handle.shutdown_subagents().await {
+            Ok(()) => handle.shutdown().await,
+            Err(error) => Err(error.to_string()),
+        };
         if let Err(message) = result {
             restore_after_stop_failure(
                 &shared_for_task,
@@ -4008,11 +4199,35 @@ async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {
             let _ = tx.send(Some(Err(message)));
             return;
         }
-        drop(handle);
         events_stop.cancel();
         if let Some(task) = events_task {
-            let _ = task.await;
+            if let Err(error) = task.await {
+                let message = format!("child event consumer did not complete: {error}");
+                restore_after_stop_failure(
+                    &shared_for_task,
+                    &id_for_task,
+                    handle,
+                    None,
+                    message.clone(),
+                );
+                let _ = tx.send(Some(Err(message)));
+                return;
+            }
         }
+        // Dropping SessionHandle is insufficient: external chat clones can
+        // retain the real writer lease. Close and join its owner explicitly.
+        if let Err(message) = handle.shutdown_history().await {
+            restore_after_stop_failure(
+                &shared_for_task,
+                &id_for_task,
+                handle,
+                None,
+                message.clone(),
+            );
+            let _ = tx.send(Some(Err(message)));
+            return;
+        }
+        drop(handle);
         let _ = tx.send(Some(Ok(())));
     });
     (id, StopWait::Watch(rx))
@@ -4124,4 +4339,225 @@ fn untrack(shared: &Shared, id: &str) {
     };
     let _ = shared.store.write_record(&record);
     emit_subagent_updated(shared, id);
+}
+
+struct ForkAdmission {
+    shared: Arc<Shared>,
+    owner: u64,
+}
+impl Drop for ForkAdmission {
+    fn drop(&mut self) {
+        restore_owned_admission(&self.shared, self.owner);
+    }
+}
+
+struct ForkRecord {
+    record: SubagentRecord,
+    raw: serde_json::Value,
+}
+fn fork_metadata(
+    parent: &Path,
+    record: SubagentRecord,
+) -> Result<Box<dyn protocol::ForkMetadata>, String> {
+    let path = child_history_dir(parent)?.join(format!("{}.meta.json", record.snapshot.agent_id));
+    let raw = match chat::SessionTransactions::read_owned_file(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+        Err(chat::ChatError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            serde_json::Value::Null
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(Box::new(ForkRecord { record, raw }))
+}
+impl protocol::ForkMetadata for ForkRecord {
+    fn submission_id(&self) -> Option<&str> {
+        self.record.snapshot.submission_id.as_deref()
+    }
+    fn remap(
+        &self,
+        agent: &str,
+        parent: &str,
+        path: Option<&Path>,
+        turns: &BTreeMap<String, String>,
+    ) -> serde_json::Value {
+        fn overlay(raw: &mut serde_json::Value, known: serde_json::Value) {
+            match (raw, known) {
+                (serde_json::Value::Object(raw), serde_json::Value::Object(known)) => {
+                    for (key, value) in known {
+                        overlay(raw.entry(key).or_insert(serde_json::Value::Null), value);
+                    }
+                }
+                (raw, known) => *raw = known,
+            }
+        }
+        let mut raw = self.raw.clone();
+        overlay(
+            &mut raw,
+            protocol::ForkMetadata::remap(&self.record, agent, parent, path, turns),
+        );
+        raw
+    }
+}
+impl protocol::ForkMetadata for SubagentRecord {
+    fn submission_id(&self) -> Option<&str> {
+        self.snapshot.submission_id.as_deref()
+    }
+    fn remap(
+        &self,
+        agent: &str,
+        parent_native: &str,
+        path: Option<&Path>,
+        turns: &BTreeMap<String, String>,
+    ) -> serde_json::Value {
+        let mut record = self.clone();
+        record.history_only = true;
+        if let Some(id) = &mut record.snapshot.submission_id {
+            if let Some(mapped) = turns.get(id) {
+                *id = mapped.clone();
+            }
+        }
+        record.parent_session_id = parent_native.into();
+        record.snapshot.agent_id = agent.into();
+        record.snapshot.session_path = path.map(|path| path.to_string_lossy().into_owned());
+        record.resident = false;
+        record.reloadable = false;
+        record.snapshot.resident = false;
+        record.snapshot.reloadable = false;
+        record.snapshot.follow_up = None;
+        record.snapshot.activity_name = None;
+        record.snapshot.activity_summary = None;
+        if matches!(
+            record.snapshot.status,
+            SubagentStatus::Pending | SubagentStatus::Running
+        ) {
+            record.snapshot.status = SubagentStatus::Interrupted;
+        }
+        serde_json::to_value(record).expect("serializable child history")
+    }
+}
+fn child_history_dir(path: &Path) -> Result<PathBuf, String> {
+    Ok(path
+        .parent()
+        .ok_or_else(|| "missing history parent".to_string())?
+        .join("subagents")
+        .join(
+            path.file_stem()
+                .ok_or_else(|| "missing native id".to_string())?,
+        ))
+}
+fn read_fork_records(
+    path: &Path,
+    budget: &Option<Arc<protocol::ContentBudget>>,
+) -> Result<
+    (
+        BTreeMap<String, SubagentRecord>,
+        Vec<protocol::ContentReservation>,
+    ),
+    String,
+> {
+    let dir = child_history_dir(path)?;
+    if std::fs::symlink_metadata(dir.parent().unwrap())
+        .is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
+    {
+        return Err("unsafe child container".into());
+    }
+    let parent = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "invalid parent identity".to_string())?;
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((BTreeMap::new(), Vec::new()))
+        }
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        _ => return Err("unsafe child history directory".into()),
+    }
+    let mut records = BTreeMap::new();
+    let mut holds = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(id) = name
+            .strip_suffix(".meta.json")
+            .filter(|id| valid_agent_id(id))
+        else {
+            continue;
+        };
+        if let Some(guard) = chat::SessionTransactions::reserve_fork_file(&entry.path(), budget)
+            .map_err(|e| e.to_string())?
+        {
+            holds.push(guard);
+        }
+        let bytes =
+            chat::SessionTransactions::read_owned_file(&entry.path()).map_err(|e| e.to_string())?;
+        let record: SubagentRecord =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid child metadata".to_string())?;
+        if record.version != 1
+            || record.parent_session_id != parent
+            || record.snapshot.agent_id != id
+        {
+            return Err("child ownership mismatch".into());
+        }
+        records.insert(id.into(), record);
+    }
+    Ok((records, holds))
+}
+fn checked_child_path(parent: &Path, record: &SubagentRecord) -> Result<PathBuf, String> {
+    let path = PathBuf::from(
+        record
+            .snapshot
+            .session_path
+            .as_ref()
+            .ok_or_else(|| "child has no committed history".to_string())?,
+    );
+    let directory = child_history_dir(parent)?;
+    if path.parent() != Some(directory.as_path())
+        || path.extension().is_none_or(|s| s != "jsonl")
+        || path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_none_or(|s| uuid::Uuid::parse_str(s).is_err())
+    {
+        return Err("child history ownership mismatch".into());
+    }
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("unsafe child history".into());
+    }
+    Ok(path)
+}
+pub(crate) fn freeze_disk_tree(
+    path: &Path,
+    budget: Option<Arc<protocol::ContentBudget>>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<protocol::ForkTree, String>> + Send + '_>,
+> {
+    Box::pin(async move {
+        let (records, metadata_holds) = read_fork_records(path, &budget)?;
+        let mut tree = protocol::ForkTree::default();
+        tree.holds.push(Box::new(metadata_holds));
+        for (id, record) in records {
+            if record.snapshot.session_path.is_none() {
+                tree.interrupted.push(protocol::ForkInterrupted {
+                    agent_id: id,
+                    parent_native_id: record.parent_session_id.clone(),
+                    metadata: fork_metadata(path, record)?,
+                });
+                continue;
+            }
+            let child = checked_child_path(path, &record)?;
+            let history = chat::SessionTransactions::freeze_disk_history(&child, budget.clone())
+                .map_err(|e| e.to_string())?;
+            let descendants = freeze_disk_tree(&child, budget.clone()).await?;
+            tree.children.push(protocol::ForkChild {
+                agent_id: id,
+                parent_native_id: record.parent_session_id.clone(),
+                history,
+                descendants,
+                metadata: fork_metadata(path, record)?,
+            });
+        }
+        Ok(tree)
+    })
 }

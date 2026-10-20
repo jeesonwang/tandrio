@@ -87,6 +87,10 @@ pub(crate) struct SessionActor {
     running: Option<RunningTurn>,
     // Prompts submitted while a turn is already running.
     queued: VecDeque<QueuedPrompt>,
+    config_queue: VecDeque<super::config_commit::PendingConfig>,
+    config_revision: u64,
+    committing_prompt: Option<String>,
+    config_durability_error: Option<String>,
     // When Some, skip drip-feed until this queued id is saved, aborted, or dropped.
     queue_edit_hold: Option<String>,
     // Open from a drop_queue cancel until its oneshots are sent. Presence is the cutoff.
@@ -156,6 +160,10 @@ impl SessionActor {
             turn_ctx,
             running: None,
             queued: VecDeque::new(),
+            config_queue: VecDeque::new(),
+            config_revision: 0,
+            committing_prompt: None,
+            config_durability_error: None,
             queue_edit_hold: None,
             cancel_episode: None,
             mailbox,
@@ -1501,6 +1509,42 @@ impl SessionActor {
         );
         self.turn_ctx.emit_usage().await;
         await_inject_pause(&self.turn_ctx, |pause| pause.after_usage.clone()).await;
+        self.phase = CoreTurnPhase::CommittingConfig;
+        self.committing_prompt = Some(run.prompt_id.clone());
+        let mut boundary_commands = std::mem::take(&mut self.deferred);
+        let count = self.mailbox.len();
+        for _ in 0..count {
+            if let Ok(command) = self.mailbox.try_recv() {
+                boundary_commands.push_back(command);
+            }
+        }
+        for command in boundary_commands {
+            match command {
+                SessionCommand::SubmitConfig {
+                    change,
+                    cancel,
+                    respond_to,
+                } => self
+                    .config_queue
+                    .push_back(super::config_commit::PendingConfig {
+                        change,
+                        cancel,
+                        reply: respond_to,
+                    }),
+                SessionCommand::ReplaceRoutes {
+                    routes,
+                    default_thinking_level,
+                    origins,
+                    respond_to,
+                } => {
+                    self.replace_route_catalog(routes, default_thinking_level, origins);
+                    let _ = respond_to.send(());
+                }
+                other => self.deferred.push_back(other),
+            }
+        }
+        self.commit_pending_config().await;
+        self.committing_prompt = None;
         self.emit_stopped(&run.prompt_id, &outcome);
         let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
             prompt_id: run.prompt_id.clone(),
@@ -2064,6 +2108,10 @@ impl SessionActor {
     }
 
     fn discard_unprocessed(&mut self) {
+        while let Some(pending) = self.config_queue.pop_front() {
+            let _ = pending.reply.send(Err("session shut down".into()));
+        }
+
         while let Ok(cmd) = self.mailbox.try_recv() {
             self.nack_unprocessed(cmd);
         }
@@ -2074,6 +2122,13 @@ impl SessionActor {
 
     fn nack_unprocessed(&mut self, cmd: SessionCommand) {
         match cmd {
+            SessionCommand::SubmitConfig { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::ReadConfig { respond_to } => {
+                let _ = respond_to.send(self.committed_config());
+            }
+
             SessionCommand::SubmitSubagentPrompt {
                 accept, respond_to, ..
             } => {
@@ -2096,6 +2151,9 @@ impl SessionActor {
             }
             SessionCommand::SkillPrompt { respond_to, .. } => {
                 let _ = respond_to.send(TurnOutcome::Cancelled);
+            }
+            SessionCommand::ForkBarrier { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::SnapshotForSubagent { respond_to } => {
                 let _ = respond_to.send(Err("session shut down".into()));
@@ -2447,8 +2505,251 @@ impl SessionActor {
         let _ = respond_to.send(Err("unknown model".into()));
     }
 
+    fn committed_config(&self) -> super::CommittedConfig {
+        let endpoint =
+            super::in_effect_endpoint(&self.turn_ctx.sampler, self.turn_ctx.accepts_images);
+        let mode = if self.turn_ctx.permission.bypass() {
+            super::PermissionMode::Bypass
+        } else if self.turn_ctx.permission.accept_edits() {
+            super::PermissionMode::AcceptEdits
+        } else {
+            super::PermissionMode::Default
+        };
+        super::CommittedConfig {
+            revision: self.config_revision,
+            active_turn: self
+                .committing_prompt
+                .clone()
+                .or_else(|| self.running.as_ref().map(|run| run.prompt_id.clone())),
+            route: super::RouteSnapshot {
+                route_name: self.turn_ctx.route_name.clone(),
+                model_id: self.turn_ctx.provider_scope.model.clone(),
+                endpoint,
+                reasoning: self.turn_ctx.reasoning,
+                startup_thinking: self.stored_thinking(),
+                thinking_map: self.turn_ctx.thinking_map.clone(),
+            },
+            routes: self.turn_ctx.routes.clone(),
+            effort: self.stored_thinking(),
+            mode,
+            context_window: self.turn_ctx.sampler.context_window(),
+            max_output: self.turn_ctx.sampler.max_completion_tokens(),
+            compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+        }
+    }
+
+    fn collect_safe_config_commands(&mut self) {
+        let mut commands = std::mem::take(&mut self.deferred);
+        let count = self.mailbox.len();
+        for _ in 0..count { if let Ok(command) = self.mailbox.try_recv() { commands.push_back(command); } }
+        for command in commands {
+            match command {
+                SessionCommand::SubmitConfig { change, cancel, respond_to } => self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to }),
+                SessionCommand::ReplaceRoutes { routes, default_thinking_level, origins, respond_to } => { self.replace_route_catalog(routes, default_thinking_level, origins); let _ = respond_to.send(()); }
+                other => self.deferred.push_back(other),
+            }
+        }
+    }
+
+    fn config_io_control(&mut self, command: SessionCommand) {
+        match command {
+            SessionCommand::SubmitConfig { change, cancel, respond_to } => self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to }),
+            SessionCommand::Cancel { drop_queue, quiet_drop, respond_to } => self.handle_cancel(drop_queue, quiet_drop, respond_to),
+            SessionCommand::ReadConfig { respond_to } => { let _ = respond_to.send(self.committed_config()); }
+            SessionCommand::Delete { respond_to } => {
+                // The current worker may already have been taken out of self.running.
+                // shutdown_session reads this durable intent even when its caller
+                // completes before deferred commands are dispatched again.
+                if self.delete_reply.is_none() { self.delete_reply = Some(respond_to); }
+                else { let _ = respond_to.send(Err("session delete already in progress".into())); }
+                self.exit_after_transition = true;
+                self.merge_running_pending(PendingTurnTransition::Delete);
+                if let Some(running) = &self.running { running.cancel.cancel(); }
+                self.deferred.push_front(SessionCommand::Shutdown);
+            }
+            command @ (SessionCommand::Shutdown | SessionCommand::ConfirmShutdown { .. }) => {
+                self.exit_after_transition = true;
+                if let Some(running) = &self.running { running.cancel.cancel(); }
+                self.deferred.push_front(command);
+            }
+            other => self.deferred.push_back(other),
+        }
+    }
+
+    async fn save_config_state(&mut self, stored: super::config_commit::StoredConfig) -> Result<(), String> {
+        let save = super::config_commit::save(self.turn_ctx.chat.persistent_path(), stored);
+        tokio::pin!(save);
+        loop {
+            tokio::select! {
+                result = &mut save => return match result? {
+                    super::config_commit::SaveOutcome::Durable => Ok(()),
+                    super::config_commit::SaveOutcome::CommittedDirectorySyncFailed => {
+                        self.config_durability_error = Some(super::CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED.into());
+                        Ok(())
+                    }
+                },
+                command = self.mailbox.recv() => match command {
+                    Some(command) => self.config_io_control(command),
+                    None => return Err("session closed".into()),
+                }
+            }
+        }
+    }
+
+    async fn commit_permission_config(&mut self, pending: super::config_commit::PendingConfig) {
+        let super::SessionConfigChange::PermissionMode(mode) = pending.change else {
+            unreachable!()
+        };
+        if pending.cancel.is_cancelled() || pending.reply.is_closed() {
+            let _ = pending.reply.send(Err("cancelled".into()));
+            return;
+        }
+        let stored = super::config_commit::StoredConfig {
+            mode,
+            compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+        };
+        let mut result = self.save_config_state(stored)
+            .await
+            .map(|()| {
+                self.turn_ctx
+                    .permission
+                    .set_bypass(mode == super::PermissionMode::Bypass);
+                self.turn_ctx
+                    .permission
+                    .set_accept_edits(mode == super::PermissionMode::AcceptEdits);
+                self.config_revision = self.config_revision.wrapping_add(1);
+                self.committed_config()
+            });
+        if let Ok(config) = &result {
+            if self
+                .turn_ctx
+                .events
+                .send(SessionEvent::ConfigCommitted {
+                    config: Box::new(config.clone()),
+                })
+                .is_err()
+            {
+                self.turn_ctx.sampling_blocked = true;
+                result = Err("configuration notification failed".into());
+            }
+        }
+        if let Some(error) = self.config_durability_error.take() { result = Err(error); }
+        let _ = pending.reply.send(result);
+    }
+
+    /// Route persistence can wait on the writer. Cancellation remains a control
+    /// lane even while the configuration transaction owns the safe point.
+    async fn append_config_route(&mut self, route: protocol::RouteItem) -> Result<(), String> {
+        let chat = self.turn_ctx.chat.clone();
+        let append = chat.append_route(route);
+        tokio::pin!(append);
+        loop {
+            tokio::select! {
+                result = &mut append => return result.map_err(|_| "route save failed".to_string()),
+                command = self.mailbox.recv(), if self.phase == CoreTurnPhase::CommittingConfig => {
+                    match command {
+                        Some(command) => self.config_io_control(command),
+                        None => return Err("session closed".into()),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn commit_pending_config(&mut self) {
+        let previous_phase = self.phase;
+        self.phase = CoreTurnPhase::CommittingConfig;
+        loop {
+            self.collect_safe_config_commands();
+            let Some(pending) = self.config_queue.pop_front() else { break; };
+            if pending.cancel.is_cancelled() || pending.reply.is_closed() {
+                let _ = pending.reply.send(Err("cancelled".into()));
+                continue;
+            }
+            let result = match pending.change {
+                super::SessionConfigChange::Route { provider, model } => {
+                    let (tx, rx) = oneshot::channel();
+                    self.apply_set_route(provider, model, tx).await;
+                    rx.await
+                        .unwrap_or_else(|_| Err("configuration commit failed".into()))
+                }
+                super::SessionConfigChange::Effort(level) => {
+                    let (tx, rx) = oneshot::channel();
+                    self.apply_set_effort(level, tx).await;
+                    rx.await
+                        .unwrap_or_else(|_| Err("configuration commit failed".into()))
+                }
+                super::SessionConfigChange::PermissionMode(mode) => {
+                    let stored = super::config_commit::StoredConfig {
+                        mode,
+                        compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+                    };
+                    match self.save_config_state(stored)
+                        .await
+                    {
+                        Ok(()) => {
+                            self.turn_ctx
+                                .permission
+                                .set_bypass(mode == super::PermissionMode::Bypass);
+                            self.turn_ctx
+                                .permission
+                                .set_accept_edits(mode == super::PermissionMode::AcceptEdits);
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                super::SessionConfigChange::AutoCompactThreshold(percent) => {
+                    if percent != self.turn_ctx.sampler.auto_compact_threshold_percent()
+                        && (!(10..=100).contains(&percent) || percent % 10 != 0)
+                    {
+                        Err("invalid compact threshold".into())
+                    } else {
+                        let stored = super::config_commit::StoredConfig {
+                            mode: self.committed_config().mode,
+                            compact_threshold: percent,
+                        };
+                        match self.save_config_state(stored)
+                        .await
+                        {
+                            Ok(()) => {
+                                self.turn_ctx
+                                    .sampler
+                                    .set_auto_compact_threshold_percent(percent);
+                                Ok(())
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                }
+            };
+            let mut result = result.map(|()| {
+                self.config_revision = self.config_revision.wrapping_add(1);
+                self.committed_config()
+            });
+            if let Ok(config) = &result {
+                if self
+                    .turn_ctx
+                    .events
+                    .send(SessionEvent::ConfigCommitted {
+                        config: Box::new(config.clone()),
+                    })
+                    .is_err()
+                {
+                    self.turn_ctx.sampling_blocked = true;
+                    result = Err("configuration notification failed".into());
+                }
+            }
+            if let Some(error) = self.config_durability_error.take() { result = Err(error); }
+            let _ = pending.reply.send(result);
+        }
+        self.phase = previous_phase;
+    }
+
     fn route_switch_busy(&self) -> bool {
-        self.running.is_some() || !self.queued.is_empty() || self.skills_reload.is_some()
+        self.running.is_some()
+            || (self.phase != CoreTurnPhase::CommittingConfig && !self.queued.is_empty())
+            || self.skills_reload.is_some()
     }
 
     fn stored_thinking(&self) -> Option<protocol::ThinkingLevel> {
@@ -2555,7 +2856,7 @@ impl SessionActor {
             model: snapshot.model_id.clone(),
             thinking,
         };
-        if self.turn_ctx.chat.append_route(saved).await.is_err() {
+        if self.append_config_route(saved).await.is_err() {
             let _ = respond_to.send(Err("route save failed".into()));
             return;
         }
@@ -2631,7 +2932,7 @@ impl SessionActor {
         previous: protocol::RouteItem,
         respond_to: oneshot::Sender<Result<(), String>>,
     ) {
-        if self.turn_ctx.chat.append_route(previous).await.is_err() {
+        if self.append_config_route(previous).await.is_err() {
             self.turn_ctx.sampling_blocked = true;
             let _ = respond_to.send(Err("route save failed".into()));
             return;
@@ -2661,7 +2962,7 @@ impl SessionActor {
             model: self.turn_ctx.provider_scope.model.clone(),
             thinking: Some(level),
         };
-        if self.turn_ctx.chat.append_route(saved).await.is_err() {
+        if self.append_config_route(saved).await.is_err() {
             let _ = respond_to.send(Err("route save failed".into()));
             return;
         }
@@ -2908,6 +3209,11 @@ impl SessionActor {
             tokio::select! {
                 finished = &mut work => break finished,
                 cmd = self.mailbox.recv(), if !shutting_down => match cmd {
+                    Some(SessionCommand::SubmitConfig { change, cancel, respond_to }) => {
+                        self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to });
+                    }
+                    Some(SessionCommand::ReadConfig { respond_to }) => { let _ = respond_to.send(self.committed_config()); }
+
                     None | Some(SessionCommand::Shutdown) => {
                         shutting_down = true;
                         self.fail_queue(TurnOutcome::Cancelled);
@@ -2919,7 +3225,8 @@ impl SessionActor {
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                     }
-                    Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
+                    Some(SessionCommand::ForkBarrier { respond_to, .. }) => {let _=respond_to.send(Err("session is busy".into()));}
+                Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                         self.answer_snapshot(respond_to);
                     }
                     Some(SessionCommand::MarkSubagentTaint {
@@ -3156,6 +3463,7 @@ impl SessionActor {
         if report.message == "rewound" {
             self.refresh_live_epoch().await;
         }
+        self.commit_pending_config().await;
         self.maybe_start_next();
         self.publish_queue_state();
         (false, report)
@@ -3188,6 +3496,11 @@ impl SessionActor {
             tokio::select! {
                 result = &mut work => break result,
                 cmd = self.mailbox.recv(), if !shutting_down => match cmd {
+                    Some(SessionCommand::SubmitConfig { change, cancel, respond_to }) => {
+                        self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to });
+                    }
+                    Some(SessionCommand::ReadConfig { respond_to }) => { let _ = respond_to.send(self.committed_config()); }
+
                     None | Some(SessionCommand::Shutdown) => {
                         shutting_down = true;
                         self.fail_queue(TurnOutcome::Cancelled);
@@ -3201,6 +3514,7 @@ impl SessionActor {
                         self.publish_queue_state();
                         cancel.cancel();
                     }
+                    Some(SessionCommand::ForkBarrier { respond_to, .. }) => {let _=respond_to.send(Err("session is busy".into()));}
                     Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                         self.answer_snapshot(respond_to);
                     }
@@ -3452,12 +3766,39 @@ impl SessionActor {
             self.shutdown_session().await;
             return true;
         }
+        self.commit_pending_config().await;
         self.maybe_start_next();
         self.publish_queue_state();
         false
     }
 
     pub(crate) async fn run(mut self) {
+        if let Some(path) = self.turn_ctx.chat.persistent_path() {
+            match tokio::fs::read(super::config_commit::sidecar(&path)).await {
+                Ok(bytes) => {
+                    match serde_json::from_slice::<super::config_commit::StoredConfig>(&bytes) {
+                        Ok(config) => {
+                            self.turn_ctx
+                                .permission
+                                .set_bypass(config.mode == super::PermissionMode::Bypass);
+                            self.turn_ctx.permission.set_accept_edits(
+                                config.mode == super::PermissionMode::AcceptEdits,
+                            );
+                            self.turn_ctx
+                                .sampler
+                                .set_auto_compact_threshold_percent(config.compact_threshold);
+                        }
+                        Err(_) => {
+                            self.turn_ctx.sampling_blocked = true;
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    self.turn_ctx.sampling_blocked = true;
+                }
+            }
+        }
         self.refresh_live_epoch().await;
         // Resume restores the ledger from sidecar; header/status only paint after Usage.
         self.turn_ctx.emit_usage().await;
@@ -3712,6 +4053,32 @@ impl SessionActor {
                         .publish_skills(&self.turn_ctx.bridge);
                     let _ = respond_to.send(Ok(()));
                 }
+                Some(SessionCommand::SubmitConfig {
+                    change,
+                    cancel,
+                    respond_to,
+                }) => {
+                    let pending = super::config_commit::PendingConfig {
+                        change,
+                        cancel,
+                        reply: respond_to,
+                    };
+                    if matches!(
+                        pending.change,
+                        super::SessionConfigChange::PermissionMode(_)
+                    ) && self.running.is_some()
+                    {
+                        self.commit_permission_config(pending).await;
+                    } else {
+                        self.config_queue.push_back(pending);
+                        if self.running.is_none() {
+                            self.commit_pending_config().await;
+                        }
+                    }
+                }
+                Some(SessionCommand::ReadConfig { respond_to }) => {
+                    let _ = respond_to.send(self.committed_config());
+                }
                 Some(SessionCommand::SetModel {
                     model,
                     context_window,
@@ -3772,6 +4139,42 @@ impl SessionActor {
                         status,
                         next_generation,
                     );
+                }
+                Some(SessionCommand::ForkBarrier {
+                    mut release,
+                    respond_to,
+                }) => {
+                    if self.running.is_some()
+                        || !self.queued.is_empty()
+                        || !self.config_queue.is_empty()
+                        || self.skills_reload.is_some()
+                        || self.extension_op.is_some()
+                        || self.committing_prompt.is_some()
+                        || self.exit_after_transition
+                    {
+                        let _ = respond_to.send(Err("session is busy".into()));
+                    } else {
+                        let (done, received) = oneshot::channel();
+                        let event = SessionEvent::ForkBarrier {
+                            done: Arc::new(Mutex::new(Some(done))),
+                        };
+                        if self.turn_ctx.events.send(event).is_err() {
+                            let _ = respond_to.send(Err("event barrier unavailable".into()));
+                        } else {
+                            let ready = tokio::select! {
+                                biased;
+                                _=&mut release=>{let _=respond_to.send(Err("fork cancelled".into()));continue;},
+                                ready=tokio::time::timeout(std::time::Duration::from_secs(30),received)=>ready,
+                            };
+                            if matches!(ready, Ok(Ok(()))) {
+                                if respond_to.send(Ok(())).is_ok() {
+                                    let _ = release.await;
+                                }
+                            } else {
+                                let _ = respond_to.send(Err("event barrier unconfirmed".into()));
+                            }
+                        }
+                    }
                 }
                 Some(SessionCommand::SnapshotForSubagent { respond_to }) => {
                     self.answer_snapshot(respond_to);

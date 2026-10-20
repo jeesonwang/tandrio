@@ -543,6 +543,9 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
+                }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -608,6 +611,12 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
+                SessionCommand::SubmitConfig { .. } => {
+                    panic!("spawn_idle_handle_at does not support SubmitConfig");
+                }
+                SessionCommand::ReadConfig { .. } => {
+                    panic!("spawn_idle_handle_at does not support ReadConfig");
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
@@ -647,6 +656,9 @@ fn spawn_latched_handle_at(
                         let _ = rx.await;
                     }
                     let _ = respond_to.send(Vec::new());
+                }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
                 }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
@@ -739,6 +751,12 @@ fn spawn_latched_handle_at(
                     let _ = respond_to.send(());
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
+                SessionCommand::SubmitConfig { .. } => {
+                    panic!("spawn_latched_handle_at does not support SubmitConfig");
+                }
+                SessionCommand::ReadConfig { .. } => {
+                    panic!("spawn_latched_handle_at does not support ReadConfig");
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
@@ -2088,6 +2106,9 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
                 }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
+                }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -2238,6 +2259,9 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
                 }
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
+                }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
                 }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
@@ -2416,6 +2440,9 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
                 } => {
                     *late_for_actor.lock().expect("late") = Some((prompt_id, text));
                     let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
                 }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
@@ -4461,6 +4488,9 @@ fn spawn_latched_compact_handle(
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
+                }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -4507,6 +4537,12 @@ fn spawn_latched_compact_handle(
                     let _ = respond_to.send(());
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
+                SessionCommand::SubmitConfig { .. } => {
+                    panic!("spawn_latched_compact_handle does not support SubmitConfig");
+                }
+                SessionCommand::ReadConfig { .. } => {
+                    panic!("spawn_latched_compact_handle does not support ReadConfig");
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
@@ -4781,6 +4817,9 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(Ok(()));
                     break;
                 }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
+                }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -4827,6 +4866,12 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(());
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
+                SessionCommand::SubmitConfig { .. } => {
+                    panic!("spawn_latched_rewind_handle_at does not support SubmitConfig");
+                }
+                SessionCommand::ReadConfig { .. } => {
+                    panic!("spawn_latched_rewind_handle_at does not support ReadConfig");
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
@@ -5575,6 +5620,9 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
+                }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -5637,6 +5685,12 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
+                SessionCommand::SubmitConfig { .. } => {
+                    panic!("spawn_live_handle does not support SubmitConfig");
+                }
+                SessionCommand::ReadConfig { .. } => {
+                    panic!("spawn_live_handle does not support ReadConfig");
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
@@ -5676,6 +5730,9 @@ fn spawn_latched_counted_handle(
                     }
                     let _ = respond_to.send(Vec::new());
                 }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
+                }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -5748,6 +5805,12 @@ fn spawn_latched_counted_handle(
                     let _ = respond_to.send(());
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
+                SessionCommand::SubmitConfig { .. } => {
+                    panic!("spawn_latched_counted_handle does not support SubmitConfig");
+                }
+                SessionCommand::ReadConfig { .. } => {
+                    panic!("spawn_latched_counted_handle does not support ReadConfig");
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
@@ -5780,6 +5843,9 @@ fn spawn_gated_delete_handle(
             match cmd {
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
+                }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
                 }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
@@ -5856,6 +5922,12 @@ fn spawn_gated_delete_handle(
                     let _ = respond_to.send(());
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
+                SessionCommand::SubmitConfig { .. } => {
+                    panic!("spawn_gated_delete_handle does not support SubmitConfig");
+                }
+                SessionCommand::ReadConfig { .. } => {
+                    panic!("spawn_gated_delete_handle does not support ReadConfig");
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
@@ -5883,6 +5955,9 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
             match cmd {
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
                 }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
@@ -5952,6 +6027,12 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
+                SessionCommand::SubmitConfig { .. } => {
+                    panic!("spawn_failed_delete_handle does not support SubmitConfig");
+                }
+                SessionCommand::ReadConfig { .. } => {
+                    panic!("spawn_failed_delete_handle does not support ReadConfig");
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
@@ -5979,6 +6060,9 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
             match cmd {
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
                 }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
@@ -6052,6 +6136,12 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
+                SessionCommand::SubmitConfig { .. } => {
+                    panic!("spawn_shutdown_counting_handle does not support SubmitConfig");
+                }
+                SessionCommand::ReadConfig { .. } => {
+                    panic!("spawn_shutdown_counting_handle does not support ReadConfig");
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
@@ -6398,6 +6488,9 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
+                }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -6460,6 +6553,12 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = respond_to.send(());
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
+                SessionCommand::SubmitConfig { .. } => {
+                    panic!("spawn_injectable_live_handle does not support SubmitConfig");
+                }
+                SessionCommand::ReadConfig { .. } => {
+                    panic!("spawn_injectable_live_handle does not support ReadConfig");
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
@@ -6591,6 +6690,9 @@ fn spawn_hanging_reconnect_handle() -> (
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
+                }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -6654,6 +6756,12 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(());
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
+                SessionCommand::SubmitConfig { .. } => {
+                    panic!("spawn_hanging_reconnect_handle does not support SubmitConfig");
+                }
+                SessionCommand::ReadConfig { .. } => {
+                    panic!("spawn_hanging_reconnect_handle does not support ReadConfig");
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
@@ -6994,6 +7102,9 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
                 }
+                SessionCommand::ForkBarrier { .. } => {
+                    panic!("fork transaction is unsupported by this UI test actor");
+                }
                 SessionCommand::SnapshotForSubagent { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -7053,6 +7164,12 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = respond_to.send(());
                 }
                 SessionCommand::ReadAutoCompactThreshold { .. } => {}
+                SessionCommand::SubmitConfig { .. } => {
+                    panic!("spawn_hanging_skill_handle does not support SubmitConfig");
+                }
+                SessionCommand::ReadConfig { .. } => {
+                    panic!("spawn_hanging_skill_handle does not support ReadConfig");
+                }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {

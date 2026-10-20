@@ -46,6 +46,13 @@ impl SubagentControlSlot {
 
 #[async_trait]
 impl SubagentControl for SubagentControlSlot {
+    async fn freeze_for_fork(
+        &self,
+        budget: Option<Arc<protocol::ContentBudget>>,
+    ) -> Result<protocol::ForkTree, SubagentError> {
+        self.bound()?.freeze_for_fork(budget).await
+    }
+
     async fn spawn(
         &self,
         message: String,

@@ -1669,6 +1669,7 @@ fn seeded(
     config: &PersistedChildConfig,
 ) -> SubagentRecord {
     SubagentRecord {
+        history_only: false,
         version: 1,
         parent_session_id: parent_id.into(),
         depth: 1,

@@ -91,6 +91,7 @@ impl std::fmt::Debug for McpWorkspaceBinding {
     }
 }
 
+#[derive(Clone)]
 pub struct McpRuntimeBinding {
     pub config: McpServerConfig,
     pub role: McpServerRole,

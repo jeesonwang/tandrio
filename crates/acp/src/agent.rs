@@ -27,6 +27,16 @@ fn v1_agent(
         .builder()
         .with_budget_hook(hook)
         .name("nanobuild-v1")
+        .on_receive_notification(
+            {
+                let inner=Arc::clone(&inner);
+                async move |notification: v1::MessageMcpNotification, _connection| {
+                    // Invalid/late notification is discarded; notifications have no response.
+                    let _=inner.mcp_registry.receive_notification(inner.connection_id,serde_json::to_value(notification).expect("MCP notification"));
+                    Ok(())
+                }
+            },agent_client_protocol::on_receive_notification!(),
+        )
         .on_receive_request(
             {
                 let inner = Arc::clone(&inner);
@@ -37,7 +47,7 @@ fn v1_agent(
                         Ok(guard) => guard,
                         Err(error) => return responder.respond_with_error(error),
                     };
-                    if let Err(error) = inner.mark_ready(crate::ProtocolFlavor::V1) {
+                    if let Err(error) = inner.mark_ready(crate::ProtocolFlavor::V1).await {
                         return responder.respond_with_error(error);
                     }
                     inner.store_capabilities(&request.client_capabilities);
@@ -46,7 +56,9 @@ fn v1_agent(
                     }
                     responder.respond(
                         v1::InitializeResponse::new(request.protocol_version)
-                            .agent_capabilities(v1::AgentCapabilities::new())
+                            .agent_capabilities(v1::AgentCapabilities::new().load_session(true).session_capabilities(serde_json::from_value(serde_json::json!({"list":{},"resume":{},"close":{},"delete":{},"fork":{},"additionalDirectories":{}})).expect("session capabilities")).meta(serde_json::from_value::<serde_json::Map<String,Value>>(serde_json::json!({"nanobuild":{"version":1,"legacyModelSelection":{}}})).expect("legacy capability")).mcp_capabilities(serde_json::from_value(crate::mcp::agent_mcp_capabilities(crate::ProtocolFlavor::V1)).expect("MCP capabilities")).prompt_capabilities(
+                                serde_json::from_value(serde_json::json!({"image":inner.lifecycle.input_capabilities().images,"audio":false,"embeddedContext":true})).expect("prompt capabilities")
+                            ))
                             .agent_info(v1::Implementation::new("nanobuild", "0.1.0")),
                     )
                 }
@@ -58,14 +70,24 @@ fn v1_agent(
                 let inner = Arc::clone(&inner);
                 async move |request: v1::NewSessionRequest,
                             responder: Responder<v1::NewSessionResponse>,
-                            _connection| {
-                    open_session(
-                        &inner,
-                        request.cwd.clone(),
-                        message_bytes(&request),
-                        |session_id| responder.respond(v1::NewSessionResponse::new(session_id)),
-                    )
-                    .await
+                            connection| {
+                    let bytes = message_bytes(&request);
+                    let inner = Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let servers = request.mcp_servers.into_iter().map(|server| serde_json::to_value(server).expect("MCP declaration")).collect();
+                        match open_session(&inner,request.cwd,request.additional_directories,None,false,bytes,servers,crate::ProtocolFlavor::V1,responder.cancellation()).await {
+                            Ok(setup) => {
+                                let cell = config_cell(&inner, &setup.session.handle.session_id())?;
+                                let view = cell.config_view().await.map_err(to_sdk)?;
+                                let mut response = v1::NewSessionResponse::new(setup.session.handle.session_id()).config_options(view.v1_options).modes(view.modes);
+                                if crate::legacy_model_selection(&inner.capabilities.lock().expect("capabilities")) {
+                                    response = response.meta(serde_json::from_value::<serde_json::Map<String,Value>>(serde_json::json!({"nanobuild":{"version":1,"models":view.legacy_models}})).expect("legacy model metadata"));
+                                }
+                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(response)).await
+                            },
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -73,7 +95,7 @@ fn v1_agent(
         .on_receive_request(
             {
                 let inner = Arc::clone(&inner);
-                async move |request: v1::PromptRequest,
+                async move |request: crate::content::RawV1PromptRequest,
                             responder: Responder<v1::PromptResponse>,
                             connection| {
                     if let Err(error) = inner.ensure_ready() {
@@ -134,13 +156,18 @@ fn v1_agent(
                 let inner = Arc::clone(&inner);
                 async move |request: v1::SetSessionConfigOptionRequest,
                             responder: Responder<v1::SetSessionConfigOptionResponse>,
-                            _connection| {
-                    config_session(
-                        &inner,
-                        &request.session_id.to_string(),
-                        message_bytes(&request),
-                        || responder.respond(v1::SetSessionConfigOptionResponse::new(Vec::new())),
-                    )
+                            connection| {
+                    let guard = match inner.admit_inbound(message_bytes(&request)) { Ok(guard) => guard, Err(error) => return responder.respond_with_error(error) };
+                    let cell = match config_cell(&inner, &request.session_id.to_string()) { Ok(cell) => cell, Err(error) => return responder.respond_with_error(error) };
+                    let value = match request.value { v1::SessionConfigOptionValue::ValueId { value } => value.to_string(), _ => return responder.respond_with_error(Error::invalid_params().data("configuration requires an advertised select value")) };
+                    let cancellation = responder.cancellation();
+                    connection.spawn(async move {
+                        let _guard = guard;
+                        match cell.set_config(&request.config_id.to_string(), &value, cancellation, crate::ProtocolFlavor::V1).await {
+                            Ok(view) => responder.respond(v1::SetSessionConfigOptionResponse::new(view.v1_options)),
+                            Err(error) => responder.respond_with_error(to_sdk(error)),
+                        }
+                    })
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -148,16 +175,148 @@ fn v1_agent(
         .on_receive_request(
             {
                 let inner = Arc::clone(&inner);
+                async move |request: v1::SetSessionModeRequest, responder: Responder<v1::SetSessionModeResponse>, connection| {
+                    let guard = match inner.admit_inbound(message_bytes(&request)) { Ok(guard) => guard, Err(error) => return responder.respond_with_error(error) };
+                    let cell = match config_cell(&inner, &request.session_id.to_string()) { Ok(cell) => cell, Err(error) => return responder.respond_with_error(error) };
+                    let cancellation = responder.cancellation();
+                    connection.spawn(async move {
+                        let _guard = guard;
+                        match cell.set_config("mode", &request.mode_id.to_string(), cancellation, crate::ProtocolFlavor::V1).await {
+                            Ok(_) => responder.respond(v1::SetSessionModeResponse::new()),
+                            Err(error) => responder.respond_with_error(to_sdk(error)),
+                        }
+                    })
+                }
+            }, agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: crate::LegacySetModelRequest, responder: Responder<crate::LegacySetModelResponse>, connection| {
+                    if !crate::legacy_model_selection(&inner.capabilities.lock().expect("capabilities")) { return responder.respond_with_error(Error::method_not_found()); }
+                    let guard = match inner.admit_inbound(message_bytes(&request)) { Ok(guard) => guard, Err(error) => return responder.respond_with_error(error) };
+                    let cell = match config_cell(&inner, &request.session_id) { Ok(cell) => cell, Err(error) => return responder.respond_with_error(error) };
+                    let cancellation = responder.cancellation();
+                    connection.spawn(async move {
+                        let _guard = guard;
+                        match cell.set_legacy_model(&request.model_id, cancellation).await {
+                            Ok(_) => responder.respond(crate::LegacySetModelResponse {}),
+                            Err(error) => responder.respond_with_error(to_sdk(error)),
+                        }
+                    })
+                }
+            }, agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v1::LoadSessionRequest, responder: Responder<v1::LoadSessionResponse>, connection| {
+                    let bytes = message_bytes(&request);
+                    let inner = Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let servers = request.mcp_servers.into_iter().map(|s|serde_json::to_value(s).expect("MCP declaration")).collect();
+                        match open_session(&inner, request.cwd, request.additional_directories, Some(request.session_id.to_string()), true, bytes, servers, crate::ProtocolFlavor::V1, responder.cancellation()).await {
+                            Ok(setup) => {
+                                let view = config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
+                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(v1::LoadSessionResponse::new().config_options(view.v1_options).modes(view.modes))).await
+                            },
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            }, agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v1::ResumeSessionRequest, responder: Responder<v1::ResumeSessionResponse>, connection| {
+                    let bytes = message_bytes(&request);
+                    let inner = Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let servers = request.mcp_servers.into_iter().map(|s|serde_json::to_value(s).expect("MCP declaration")).collect();
+                        match open_session(&inner, request.cwd, request.additional_directories, Some(request.session_id.to_string()), false, bytes, servers, crate::ProtocolFlavor::V1, responder.cancellation()).await {
+                            Ok(setup) => {
+                                let view = config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
+                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(v1::ResumeSessionResponse::new().config_options(view.v1_options).modes(view.modes))).await
+                            },
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            }, agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner=Arc::clone(&inner);
+                async move |request: v1::DeleteSessionRequest, responder: Responder<v1::DeleteSessionResponse>, connection| {
+                    inner.ensure_ready()?;
+                    let guard=inner.admit_inbound(message_bytes(&request))?;
+                    let inner=Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let _guard=guard;
+                        if responder.cancellation().is_cancelled(){return responder.respond_with_error(to_sdk(crate::session_transactions::cancelled()));}
+                        let cell=inner.lifecycle.session(&request.session_id.to_string());
+                        match inner.lifecycle.delete(&request.session_id.to_string()).await {
+                            Ok(())=>{if responder.cancellation().is_cancelled(){return responder.respond_with_error(to_sdk(crate::session_transactions::cancelled()));}let key=agent_client_protocol::response_admit_key(responder.id());publish_close_response(&inner,cell,key,move||responder.respond(v1::DeleteSessionResponse::new())).await},
+                            Err(error)=>responder.respond_with_error(to_sdk(error)),
+                        }
+                    })
+                }
+            }, agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner=Arc::clone(&inner);
+                async move |request: v1::ForkSessionRequest, responder: Responder<v1::ForkSessionResponse>, connection| {
+                    let bytes=message_bytes(&request);
+                    let inner=Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let servers=request.mcp_servers.into_iter().map(|s|serde_json::to_value(s).expect("MCP declaration")).collect();
+                        match fork_session(&inner,request.session_id.to_string(),request.cwd,request.additional_directories,bytes,servers,crate::ProtocolFlavor::V1,responder.cancellation()).await {
+                            Ok(setup)=>{
+                                let view=config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
+                                let response=v1::ForkSessionResponse::new(setup.session.handle.session_id()).config_options(view.v1_options).modes(view.modes);
+                                let key=agent_client_protocol::response_admit_key(responder.id());
+                                publish_session_response(&inner,setup,key,move||responder.respond(response)).await
+                            },
+                            Err(error)=>responder.respond_with_error(error),
+                        }
+                    })
+                }
+            }, agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v1::ListSessionsRequest, responder: Responder<v1::ListSessionsResponse>, connection| {
+                    inner.ensure_ready()?;
+                    let guard=inner.admit_inbound(message_bytes(&request))?;
+                    let inner=Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let _guard=guard;
+                        let result=tokio::task::spawn_blocking(move ||list_sessions(&inner,request.cwd.as_deref(),request.cursor.as_deref())).await.map_err(|_|Error::internal_error())?;
+                        match result {Ok(value)=>responder.respond(serde_json::from_value(value).map_err(|_|Error::internal_error())?),Err(error)=>responder.respond_with_error(error)}
+                    })
+                }
+            }, agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
                 async move |request: v1::CloseSessionRequest,
                             responder: Responder<v1::CloseSessionResponse>,
                             connection| {
-                    close_session(
-                        &inner,
-                        &request.session_id.to_string(),
-                        message_bytes(&request),
-                        connection,
-                        || responder.respond(v1::CloseSessionResponse::new()),
-                    )
+                    inner.ensure_ready()?;
+                    let guard=inner.admit_inbound(message_bytes(&request))?;
+                    let inner=Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let _guard=guard;
+                        let cell=inner.lifecycle.session(&request.session_id.to_string());
+                        match inner.lifecycle.close(&request.session_id.to_string()).await {
+                            Ok(_)=>{let key=agent_client_protocol::response_admit_key(responder.id());publish_close_response(&inner,cell,key,move||responder.respond(v1::CloseSessionResponse::new())).await},
+                            Err(error)=>responder.respond_with_error(to_sdk(error)),
+                        }
+                    })
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -188,6 +347,16 @@ fn v2_agent(
         .v2()
         .with_budget_hook(hook)
         .name("nanobuild-v2")
+        .on_receive_notification(
+            {
+                let inner=Arc::clone(&inner);
+                async move |notification: v2::MessageMcpNotification, _connection| {
+                    // Invalid/late notification is discarded; notifications have no response.
+                    let _=inner.mcp_registry.receive_notification(inner.connection_id,serde_json::to_value(notification).expect("MCP notification"));
+                    Ok(())
+                }
+            },agent_client_protocol::on_receive_notification!(),
+        )
         .on_receive_request(
             {
                 let inner = Arc::clone(&inner);
@@ -198,7 +367,7 @@ fn v2_agent(
                         Ok(guard) => guard,
                         Err(error) => return responder.respond_with_error(error),
                     };
-                    if let Err(error) = inner.mark_ready(crate::ProtocolFlavor::V2) {
+                    if let Err(error) = inner.mark_ready(crate::ProtocolFlavor::V2).await {
                         return responder.respond_with_error(error);
                     }
                     inner.store_capabilities(&request.capabilities);
@@ -211,7 +380,9 @@ fn v2_agent(
                             v2::Implementation::new("nanobuild", "0.1.0"),
                         )
                         .capabilities(
-                            v2::AgentCapabilities::new().session(v2::SessionCapabilities::new()),
+                            v2::AgentCapabilities::new().session(v2::SessionCapabilities::new().delete(v2::SessionDeleteCapabilities::new()).fork(v2::SessionForkCapabilities::new()).mcp(serde_json::from_value::<v2::McpCapabilities>(crate::mcp::agent_mcp_capabilities(crate::ProtocolFlavor::V2)).expect("MCP capabilities")).prompt(
+                                serde_json::from_value::<v2::PromptCapabilities>(serde_json::json!({"image":if inner.lifecycle.input_capabilities().images {Some(serde_json::json!({}))} else {None},"embeddedContext":{}})).expect("prompt capabilities")
+                            )),
                         ),
                     )
                 }
@@ -223,14 +394,20 @@ fn v2_agent(
                 let inner = Arc::clone(&inner);
                 async move |request: v2::NewSessionRequest,
                             responder: Responder<v2::NewSessionResponse>,
-                            _connection| {
-                    open_session(
-                        &inner,
-                        request.cwd.0.clone(),
-                        message_bytes(&request),
-                        |session_id| responder.respond(v2::NewSessionResponse::new(session_id)),
-                    )
-                    .await
+                            connection| {
+                    let bytes = message_bytes(&request);
+                    let inner = Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let servers=request.mcp_servers.into_iter().map(|server|serde_json::to_value(server).expect("MCP declaration")).collect();
+                        match open_session(&inner,request.cwd.0,request.additional_directories.into_iter().map(|p|p.0).collect(),None,false,bytes,servers,crate::ProtocolFlavor::V2,responder.cancellation()).await {
+                            Ok(setup) => {
+                                let cell = config_cell(&inner, &setup.session.handle.session_id())?;
+                                let view = cell.config_view().await.map_err(to_sdk)?;
+                                let response=v2::NewSessionResponse::new(setup.session.handle.session_id()).config_options(view.v2_options);let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(response)).await
+                            },
+                            Err(error)=>responder.respond_with_error(error),
+                        }
+                    })
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -238,7 +415,7 @@ fn v2_agent(
         .on_receive_request(
             {
                 let inner = Arc::clone(&inner);
-                async move |request: v2::PromptRequest,
+                async move |request: crate::content::RawV2PromptRequest,
                             responder: Responder<v2::PromptResponse>,
                             connection| {
                     if let Err(error) = inner.ensure_ready() {
@@ -290,13 +467,18 @@ fn v2_agent(
                 let inner = Arc::clone(&inner);
                 async move |request: v2::SetSessionConfigOptionRequest,
                             responder: Responder<v2::SetSessionConfigOptionResponse>,
-                            _connection| {
-                    config_session(
-                        &inner,
-                        &request.session_id.to_string(),
-                        message_bytes(&request),
-                        || responder.respond(v2::SetSessionConfigOptionResponse::new(Vec::new())),
-                    )
+                            connection| {
+                    let guard = match inner.admit_inbound(message_bytes(&request)) { Ok(guard) => guard, Err(error) => return responder.respond_with_error(error) };
+                    let cell = match config_cell(&inner, &request.session_id.to_string()) { Ok(cell) => cell, Err(error) => return responder.respond_with_error(error) };
+                    let value = match request.value { v2::SessionConfigOptionValue::Id { value } => value.to_string(), _ => return responder.respond_with_error(Error::invalid_params().data("configuration requires an advertised select value")) };
+                    let cancellation = responder.cancellation();
+                    connection.spawn(async move {
+                        let _guard = guard;
+                        match cell.set_config(&request.config_id.to_string(), &value, cancellation, crate::ProtocolFlavor::V2).await {
+                            Ok(view) => responder.respond(v2::SetSessionConfigOptionResponse::new(view.v2_options)),
+                            Err(error) => responder.respond_with_error(to_sdk(error)),
+                        }
+                    })
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -304,16 +486,95 @@ fn v2_agent(
         .on_receive_request(
             {
                 let inner = Arc::clone(&inner);
+                async move |request: v2::ResumeSessionRequest, responder: Responder<v2::ResumeSessionResponse>, connection| {
+                    let bytes = message_bytes(&request);
+                    let replay=match &request.replay_from {None=>false,Some(v2::ReplayFrom::Start(_))=>true,_=>return responder.respond_with_error(Error::invalid_params().data("unsupported replay cursor"))};
+                    let inner = Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let servers = request.mcp_servers.into_iter().map(|s|serde_json::to_value(s).expect("MCP declaration")).collect();
+                        match open_session(&inner, request.cwd.0, request.additional_directories.into_iter().map(|p|p.0).collect(), Some(request.session_id.to_string()), replay, bytes, servers, crate::ProtocolFlavor::V2, responder.cancellation()).await {
+                            Ok(setup) => {
+                                let view = config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
+                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(v2::ResumeSessionResponse::new().config_options(view.v2_options))).await
+                            },
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            }, agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner=Arc::clone(&inner);
+                async move |request: v2::DeleteSessionRequest, responder: Responder<v2::DeleteSessionResponse>, connection| {
+                    inner.ensure_ready()?;
+                    let guard=inner.admit_inbound(message_bytes(&request))?;
+                    let inner=Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let _guard=guard;
+                        if responder.cancellation().is_cancelled(){return responder.respond_with_error(to_sdk(crate::session_transactions::cancelled()));}
+                        let cell=inner.lifecycle.session(&request.session_id.to_string());
+                        match inner.lifecycle.delete(&request.session_id.to_string()).await {
+                            Ok(())=>{if responder.cancellation().is_cancelled(){return responder.respond_with_error(to_sdk(crate::session_transactions::cancelled()));}let key=agent_client_protocol::response_admit_key(responder.id());publish_close_response(&inner,cell,key,move||responder.respond(v2::DeleteSessionResponse::new())).await},
+                            Err(error)=>responder.respond_with_error(to_sdk(error)),
+                        }
+                    })
+                }
+            }, agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner=Arc::clone(&inner);
+                async move |request: v2::ForkSessionRequest, responder: Responder<v2::ForkSessionResponse>, connection| {
+                    let bytes=message_bytes(&request);
+                    let inner=Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let servers=request.mcp_servers.into_iter().map(|s|serde_json::to_value(s).expect("MCP declaration")).collect();
+                        match fork_session(&inner,request.session_id.to_string(),request.cwd.0,request.additional_directories.into_iter().map(|p|p.0).collect(),bytes,servers,crate::ProtocolFlavor::V2,responder.cancellation()).await {
+                            Ok(setup)=>{
+                                let view=config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
+                                let response=v2::ForkSessionResponse::new(setup.session.handle.session_id()).config_options(view.v2_options);
+                                let key=agent_client_protocol::response_admit_key(responder.id());
+                                publish_session_response(&inner,setup,key,move||responder.respond(response)).await
+                            },
+                            Err(error)=>responder.respond_with_error(error),
+                        }
+                    })
+                }
+            }, agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v2::ListSessionsRequest, responder: Responder<v2::ListSessionsResponse>, connection| {
+                    inner.ensure_ready()?;
+                    let guard=inner.admit_inbound(message_bytes(&request))?;
+                    let inner=Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let _guard=guard;
+                        let result=tokio::task::spawn_blocking(move ||list_sessions(&inner,request.cwd.as_ref().map(|p|p.0.as_path()),request.cursor.as_ref().map(|c|c.0.as_ref()))).await.map_err(|_|Error::internal_error())?;
+                        match result {Ok(value)=>responder.respond(serde_json::from_value(value).map_err(|_|Error::internal_error())?),Err(error)=>responder.respond_with_error(error)}
+                    })
+                }
+            }, agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
                 async move |request: v2::CloseSessionRequest,
                             responder: Responder<v2::CloseSessionResponse>,
                             connection| {
-                    close_session(
-                        &inner,
-                        &request.session_id.to_string(),
-                        message_bytes(&request),
-                        connection,
-                        || responder.respond(v2::CloseSessionResponse::new()),
-                    )
+                    inner.ensure_ready()?;
+                    let guard=inner.admit_inbound(message_bytes(&request))?;
+                    let inner=Arc::clone(&inner);
+                    connection.spawn(async move {
+                        let _guard=guard;
+                        let cell=inner.lifecycle.session(&request.session_id.to_string());
+                        match inner.lifecycle.close(&request.session_id.to_string()).await {
+                            Ok(_)=>{let key=agent_client_protocol::response_admit_key(responder.id());publish_close_response(&inner,cell,key,move||responder.respond(v2::CloseSessionResponse::new())).await},
+                            Err(error)=>responder.respond_with_error(to_sdk(error)),
+                        }
+                    })
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -336,74 +597,71 @@ fn v2_agent(
         )
 }
 
-async fn open_session<F>(
+// Failed consumers keep the writer alive so retained tickets can really flush.
+// Closing that writer must follow the close reply's own physical receipt.
+async fn publish_close_response(inner:&GatewayInner,cell:Option<crate::SessionCell>,key:String,respond:impl FnOnce()->Result<(),Error>)->Result<(),Error>{
+    let Some(cell)=cell.filter(|cell|cell.consumer_connection_cleanup_pending()) else{return respond();};
+    let gate=inner.lifecycle.response_gate();let _gate=gate.lock().await;
+    let ticket=inner.outbox.enqueue_reply(crate::RpcToken::fresh(),&key).map_err(to_sdk)?;
+    respond()?;inner.outbox.written(ticket).await.map_err(to_sdk)?;
+    cell.finish_consumer_connection_cleanup();Ok(())
+}
+
+async fn publish_session_response(inner:&GatewayInner,setup:crate::SessionSetup,key:String,respond:impl FnOnce()->Result<(),Error>)->Result<(),Error>{
+    let cell=config_cell(inner,&setup.session.handle.session_id())?;let gate=inner.lifecycle.response_gate();let _gate=gate.lock().await;
+    let outbox=inner.outbox.clone();let ticket=outbox.enqueue_reply(crate::RpcToken::fresh(),&key).map_err(to_sdk)?;respond()?;
+    tokio::spawn(async move{if outbox.written(ticket).await.is_ok(){drop(setup);cell.activate_live();}});Ok(())
+}
+
+fn list_sessions(inner: &GatewayInner, cwd: Option<&std::path::Path>, cursor: Option<&str>) -> Result<Value, Error> {
+    let workspace=cwd.map(|cwd|protocol::WorkspaceIdentity::new(inner.workspace.namespace.clone(),cwd.to_path_buf(),Vec::new())).transpose().map_err(|_|to_sdk(crate::ProtocolError::invalid_params("invalid catalog workspace")))?;
+    let page=inner.lifecycle.catalog().map_err(to_sdk)?.list_in_namespace(cwd,workspace.as_ref(),&inner.workspace.namespace,cursor,inner.connection_id).map_err(to_sdk)?;
+    let sessions:Vec<_>=page.items.into_iter().map(|item|serde_json::json!({"sessionId":item.session_id,"cwd":item.workspace.roots()[0],"additionalDirectories":&item.workspace.roots()[1..],"title":item.title,"updatedAt":item.updated_at})).collect();
+    Ok(serde_json::json!({"sessions":sessions,"nextCursor":page.next_cursor}))
+}
+
+async fn open_session(
     inner: &GatewayInner,
     cwd: std::path::PathBuf,
+    additional: Vec<std::path::PathBuf>,
+    restore_id: Option<String>,
+    replay: bool,
     bytes: usize,
-    respond: F,
-) -> Result<(), Error>
-where
-    F: FnOnce(String) -> Result<(), Error>,
-{
-    if let Err(error) = inner.ensure_ready() {
-        return Err(error);
-    }
+    servers: Vec<Value>,
+    flavor: crate::ProtocolFlavor,
+    cancellation: agent_client_protocol::RequestCancellation,
+) -> Result<crate::SessionSetup, Error> {
+    inner.ensure_ready()?;
     let _guard = inner.admit_inbound(bytes)?;
-    let bindings = inner.bindings(cwd).map_err(to_sdk)?;
-    let workspace = bindings.workspace.clone();
-    let start = inner.start_for(workspace);
-    let setup = inner
-        .lifecycle
-        .create(start, bindings)
-        .await
+    let mut bindings = inner.bindings_with_roots(cwd, additional).map_err(to_sdk)?;
+    let mut start = inner.start_for(bindings.workspace.clone());
+    crate::mcp::attach_servers(inner, &mut start, &mut bindings, servers, flavor)
         .map_err(to_sdk)?;
-    respond(setup.session.handle.session_id())
+    let cancel = bindings.cancel.clone();
+    if cancellation.is_cancelled() { cancel.cancel(); }
+    let watcher = tokio::spawn(async move { cancellation.cancelled().await; cancel.cancel(); });
+    let result = if let Some(id) = restore_id {
+        if replay && flavor == crate::ProtocolFlavor::V1 {
+            inner.lifecycle.load(&id, start, bindings).await
+        } else {
+            inner.lifecycle.resume(&id, start, bindings).await
+        }
+    } else {
+        inner.lifecycle.create(start, bindings).await
+    }.map_err(to_sdk);
+    watcher.abort();
+    if let Ok(setup) = &result {
+        if replay && flavor == crate::ProtocolFlavor::V2 {
+            let cell=config_cell(inner,&setup.session.handle.session_id())?;
+            crate::HistoryProjector::new(flavor).replay(&cell,crate::ReplayStart::Start).await.map_err(to_sdk)?.written().await.map_err(to_sdk)?;
+        }
+    }
+    result
 }
 
-fn config_session<F>(
-    inner: &GatewayInner,
-    session_id: &str,
-    bytes: usize,
-    respond: F,
-) -> Result<(), Error>
-where
-    F: FnOnce() -> Result<(), Error>,
-{
-    if let Err(error) = inner.ensure_ready() {
-        return Err(error);
-    }
-    let _guard = inner.admit_inbound(bytes)?;
-    if !inner.lifecycle.contains(session_id) {
-        return Err(Error::invalid_params().data("unknown session"));
-    }
-    respond()
-}
-
-fn close_session<C, F>(
-    inner: &GatewayInner,
-    session_id: &str,
-    bytes: usize,
-    connection: C,
-    respond: F,
-) -> Result<(), Error>
-where
-    C: SpawnClose,
-    F: FnOnce() -> Result<(), Error>,
-{
-    if let Err(error) = inner.ensure_ready() {
-        return Err(error);
-    }
-    let _guard = inner.admit_inbound(bytes)?;
-    if !inner.lifecycle.contains(session_id) {
-        return Err(Error::invalid_params().data("unknown session"));
-    }
-    respond()?;
-    let lifecycle = inner.lifecycle.clone();
-    let session_id = session_id.to_string();
-    connection.spawn_close(async move {
-        let _ = lifecycle.close(&session_id).await;
-        Ok(())
-    })
+fn config_cell(inner: &GatewayInner, session_id: &str) -> Result<crate::session::SessionCell, Error> {
+    inner.ensure_ready()?;
+    inner.lifecycle.session(session_id).ok_or_else(|| Error::invalid_params().data("unknown session"))
 }
 
 fn start_v1_peer(
@@ -418,6 +676,13 @@ fn start_v1_peer(
     connection.spawn(async move {
         while let Some(cmd) = rx.recv().await {
             match cmd {
+                PeerCmd::Request(request) if request.method == ClientMethod::MessageMcp => {
+                    send_terminal::<v1::MessageMcpRequest, v1::MessageMcpResponse>(
+                        &task_connection,
+                        request,
+                        "invalid MCP message",
+                    );
+                }
                 PeerCmd::Request(request) if is_client_fs(request.method) => {
                     drive_v1_fs(&task_connection, request);
                 }
@@ -445,6 +710,20 @@ fn start_v2_peer(
     connection.spawn(async move {
         while let Some(cmd) = rx.recv().await {
             match cmd {
+                PeerCmd::Request(request) if request.method == ClientMethod::MessageMcp => {
+                    match serde_json::from_value::<v2::MessageMcpRequest>(request.params) {
+                        Ok(typed) => spawn_fs_reply(
+                            request.cancel,
+                            request.reply,
+                            task_connection.send_request(typed),
+                        ),
+                        Err(_) => {
+                            let _ = request.reply.send(Err(crate::ProtocolError::invalid_params(
+                                "invalid MCP message",
+                            )));
+                        }
+                    }
+                }
                 PeerCmd::Request(request) if is_client_fs(request.method) => {
                     let _ = request.reply.send(Err(crate::ProtocolError::invalid_params(
                         "client fs callbacks are not available on v2",
@@ -680,6 +959,13 @@ fn v1_notify(
     method: &str,
     params: &Value,
 ) -> Result<(), Error> {
+    if method == "session/update" {
+        return connection.send_notification(agent_client_protocol::UntypedMessage::new(method,params)?);
+    }
+    if method == "mcp/message" {
+        return connection.send_notification(serde_json::from_value::<v1::MessageMcpNotification>(params.clone()).map_err(|_| Error::invalid_params())?);
+    }
+
     let notification = v1::AgentNotification::parse_message(method, params)?;
     connection.send_notification(notification)
 }
@@ -689,6 +975,13 @@ fn v2_notify(
     method: &str,
     params: &Value,
 ) -> Result<(), Error> {
+    if method == "session/update" {
+        return connection.send_notification(agent_client_protocol::UntypedMessage::new(method,params)?);
+    }
+    if method == "mcp/message" {
+        return connection.send_notification(serde_json::from_value::<v2::MessageMcpNotification>(params.clone()).map_err(|_| Error::invalid_params())?);
+    }
+
     let notification = v2::AgentNotification::parse_message(method, params)?;
     connection.send_notification(notification)
 }
@@ -752,32 +1045,42 @@ fn v2_permission_options(params: &Value) -> Vec<v2::PermissionOption> {
     })
 }
 
-trait SpawnClose {
-    fn spawn_close<Fut>(&self, task: Fut) -> Result<(), Error>
-    where
-        Fut: std::future::Future<Output = Result<(), Error>> + Send + 'static;
-}
-
-impl SpawnClose for agent_client_protocol::ConnectionTo<agent_client_protocol::Client> {
-    fn spawn_close<Fut>(&self, task: Fut) -> Result<(), Error>
-    where
-        Fut: std::future::Future<Output = Result<(), Error>> + Send + 'static,
-    {
-        self.spawn(task)
-    }
-}
-
-impl SpawnClose for agent_client_protocol::V2ConnectionTo<agent_client_protocol::Client> {
-    fn spawn_close<Fut>(&self, task: Fut) -> Result<(), Error>
-    where
-        Fut: std::future::Future<Output = Result<(), Error>> + Send + 'static,
-    {
-        self.spawn(task)
-    }
-}
-
 fn message_bytes(message: &impl Serialize) -> usize {
     serde_json::to_vec(message)
         .map(|bytes| bytes.len().max(1))
         .unwrap_or(usize::MAX / 4)
+}
+
+async fn fork_session(
+    inner: &GatewayInner,
+    source: String,
+    cwd: std::path::PathBuf,
+    additional: Vec<std::path::PathBuf>,
+    bytes: usize,
+    servers: Vec<Value>,
+    flavor: crate::ProtocolFlavor,
+    cancellation: agent_client_protocol::RequestCancellation,
+) -> Result<crate::SessionSetup, Error> {
+    inner.ensure_ready()?;
+    let _guard = inner.admit_inbound(bytes)?;
+    crate::session_transactions::validate_id(&source).map_err(to_sdk)?;
+    let mut bindings = inner.bindings_with_roots(cwd, additional).map_err(to_sdk)?;
+    let mut start = inner.start_for(bindings.workspace.clone());
+    crate::mcp::attach_servers(inner, &mut start, &mut bindings, servers, flavor)
+        .map_err(to_sdk)?;
+    let cancel = bindings.cancel.clone();
+    if cancellation.is_cancelled() {
+        cancel.cancel();
+    }
+    let watcher = tokio::spawn(async move {
+        cancellation.cancelled().await;
+        cancel.cancel();
+    });
+    let result = inner
+        .lifecycle
+        .fork(&source, start, bindings)
+        .await
+        .map_err(to_sdk);
+    watcher.abort();
+    result
 }

@@ -127,6 +127,11 @@ impl V2Events {
     pub(crate) fn translate(&mut self, event: &SessionEvent) -> AcpResult<Vec<v2::SessionUpdate>> {
         let mut updates = Vec::new();
         match event {
+            SessionEvent::ConfigCommitted { config } => {
+                let view = crate::ConfigView::from_runtime(config, crate::ConfigCapabilities::default());
+                updates.push(v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(view.v2_options)));
+            }
+
             SessionEvent::DisplayStarted { id, kind, .. } => match kind {
                 protocol::DisplayKind::Assistant => {
                     self.thought = None;
@@ -392,6 +397,8 @@ impl V2Events {
             | SessionEvent::ExtensionOperationUpdated { .. }
             | SessionEvent::McpServersUpdated { .. }
             | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::ForkBarrier { .. }
+            | SessionEvent::HistoryPosition { .. }
             | SessionEvent::SubagentTranscript { .. } => {}
         }
         Ok(updates)
@@ -606,7 +613,7 @@ fn agent_owned_id(call_id: &str) -> String {
     format!("agent-owned:{call_id}")
 }
 
-fn display_parts(
+pub(crate) fn display_parts(
     cwd: &std::path::Path,
     call_id: &str,
     name: &str,

@@ -86,6 +86,7 @@ async fn persist_sample_response(
     response: ConversationResponse,
 ) -> Result<(), ChatError> {
     chat::validate_jsonl_items(&response.items)?;
+    for item in &response.items{if let ConversationItem::Assistant(assistant)=item{ctx.events.bind_native_assistant(assistant).map_err(ChatError::PersistenceFailed)?;}}
     let extension = crate::skill_extension_context(&ctx.extensions.skills());
     ctx.chat
         .commit_sample(

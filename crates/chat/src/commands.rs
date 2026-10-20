@@ -26,6 +26,12 @@ pub struct RewindPrepareInfo {
 }
 
 pub(crate) enum ChatCommand {
+    FreezeForFork { budget:Option<std::sync::Arc<protocol::ContentBudget>>, release: oneshot::Receiver<()>, reply: oneshot::Sender<ChatResult<(Vec<ConversationItem>,Vec<Vec<u8>>,Vec<protocol::ContentReservation>)>> },
+    PrepareDelete { reply: oneshot::Sender<ChatResult<crate::DeleteGuard>> },
+    ReplayAllocationBound { limit:usize, reply:oneshot::Sender<usize> },
+    ClientSequence { reply: oneshot::Sender<u64> },
+    ForkSession { children: protocol::ForkTree, transactions: crate::SessionTransactions, target: crate::SessionDescriptor, reply: oneshot::Sender<ChatResult<crate::ForkedSession>> },
+    CloseWriter { reply: oneshot::Sender<ChatResult<()>> },
     Push {
         item: ConversationItem,
         reply: oneshot::Sender<ChatResult<()>>,

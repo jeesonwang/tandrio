@@ -444,6 +444,7 @@ impl SessionHandle {
             cmd_tx: self.cmd_tx.clone(),
         }
     }
+    pub fn pending_event_content_bytes(&self)->usize{self.events.as_ref().map(|events|events.pending_content_bytes()).unwrap_or(0)}
 
     pub fn open_checkpoint_taints(&self) -> Option<Vec<CheckpointTaint>> {
         self.rewind.as_ref().and_then(|rewind| rewind.open_taints())
@@ -491,19 +492,29 @@ impl SessionHandle {
         ),
         String,
     > {
+        self.prompt_client_with_images(prompt_id, text, Vec::new(), submission)
+    }
+
+    pub fn prompt_client_with_images(
+        &self, prompt_id: String, text: String, image_spans: Vec<ImageSpan>, submission: ClientSubmission,
+    ) -> Result<(oneshot::Receiver<Result<chat::PromptAccepted, chat::PromptInsertError>>, oneshot::Receiver<TurnOutcome>), String> {
         let (accepted_tx, accepted) = oneshot::channel();
         let (done_tx, completion) = oneshot::channel();
-        self.cmd_tx
-            .send(SessionCommand::Prompt {
+        if let Err(error) = self.cmd_tx.send(SessionCommand::Prompt {
                 prompt_id,
                 text,
-                image_spans: Vec::new(),
+                image_spans,
                 route: FollowUpRoute::Queue,
                 respond_to: done_tx,
                 accepted_to: Some(accepted_tx),
                 client_submission: Some(submission),
             })
-            .map_err(|_| "session actor closed".to_string())?;
+ {
+            if let SessionCommand::Prompt { client_submission: Some(submission), .. } = error.0 {
+                submission.reclaim();
+            }
+            return Err("session actor closed".to_string());
+        }
         Ok((accepted, completion))
     }
 
@@ -708,6 +719,65 @@ impl SessionHandle {
         self.items().await
     }
 
+    /// The committed history generation used to invalidate display replay after rewind.
+    pub async fn history_epoch(&self) -> Result<u64, String> {
+        match &self.chat {
+            Some(chat) => chat.history_epoch().await.map_err(|error| error.to_string()),
+            None => Ok(0),
+        }
+    }
+
+    pub async fn client_message_sequence(&self) -> Result<u64, String> {
+        match &self.chat { Some(chat)=>chat.client_message_sequence().await.map_err(|error|error.to_string()),None=>Ok(0) }
+    }
+
+    pub async fn replay_allocation_bound(&self,limit:usize)->Result<usize,String>{
+        match &self.chat {Some(chat)=>chat.replay_allocation_bound(limit).await.map_err(|error|error.to_string()),None=>Err("history snapshot unavailable".into())}
+    }
+
+    /// Capture the real actor owner; the snapshot barrier holds its safe point.
+    pub(crate) fn fork_handle(&self) -> Result<crate::fork::ForkHandle, String> {
+        Ok(crate::fork::ForkHandle {
+            path: self.session_path.clone(),
+            cmd: self.cmd_tx.clone(),
+            chat: self
+                .chat
+                .clone()
+                .ok_or_else(|| "persistent history unavailable".to_string())?,
+            children: self.subagent_control(),
+        })
+    }
+    pub async fn fork_history(
+        &self,
+        transactions: chat::SessionTransactions,
+        target: chat::SessionDescriptor,
+    ) -> Result<chat::ForkedSession, String> {
+        let children = self.fork_tree(transactions.content_budget()).await?;
+        let owner = self.fork_handle()?;
+        let _actor = owner.freeze_actor().await?;
+        owner
+            .chat
+            .fork_with_children(transactions, target, children)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn prepare_delete(&self) -> Result<chat::DeleteGuard, String> {
+        self.chat
+            .as_ref()
+            .ok_or_else(|| "persistent history unavailable".to_string())?
+            .prepare_delete()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn shutdown_history(&self) -> Result<(), String> {
+        match &self.chat {
+            Some(chat) => chat.shutdown_history().await.map_err(|error|error.to_string()),
+            None => Ok(()),
+        }
+    }
+
     pub async fn push_item(&self, item: ConversationItem) -> Result<(), String> {
         let chat = self
             .chat
@@ -720,6 +790,21 @@ impl SessionHandle {
         let (tx, rx) = oneshot::channel();
         self.send(SessionCommand::Delete { respond_to: tx });
         rx.await.map_err(|_| "session actor closed".to_string())?
+    }
+
+    pub async fn submit_config(&self, change: super::SessionConfigChange, cancel: tokio_util::sync::CancellationToken) -> Result<super::CommittedConfig, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::SubmitConfig { change, cancel: cancel.clone(), respond_to: tx });
+        tokio::select! {
+            result = rx => result.map_err(|_| "session actor closed".to_string())?,
+            _ = cancel.cancelled() => Err("cancelled".into()),
+        }
+    }
+
+    pub async fn config_snapshot(&self) -> Result<super::CommittedConfig, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::ReadConfig { respond_to: tx });
+        rx.await.map_err(|_| "session actor closed".to_string())
     }
 
     pub async fn set_model(
