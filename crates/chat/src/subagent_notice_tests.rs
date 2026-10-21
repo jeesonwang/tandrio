@@ -518,13 +518,13 @@ async fn subagent_notice_survives_commit_rules() {
         .commit_compact(snapshot.clone(), assembled, budget(10_000, 10))
         .await
         .unwrap();
-    let tail_hits = notices(&committed)
+    let tail_hits = notices(&committed.items)
         .iter()
         .filter(|notice| notice.notice_seq == tail.notice_seq)
         .count();
     assert_eq!(tail_hits, 1);
-    assert!(committed.iter().any(|item| matches!(item, ConversationItem::SessionMeta(meta) if meta.title.as_deref() == Some("kept-title"))));
-    assert!(committed.iter().any(
+    assert!(committed.items.iter().any(|item| matches!(item, ConversationItem::SessionMeta(meta) if meta.title.as_deref() == Some("kept-title"))));
+    assert!(committed.items.iter().any(
         |item| matches!(item, ConversationItem::Route(route) if route.provider == "kept-provider")
     ));
     let ledger = chat.usage_snapshot().await.unwrap();

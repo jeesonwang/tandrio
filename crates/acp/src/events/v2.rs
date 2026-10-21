@@ -11,7 +11,12 @@ use agent_client_protocol::schema::v2;
 use agent_client_protocol_schema::MaybeUndefined;
 use base64::Engine;
 use protocol::{InvocationOutcome, InvocationPhase};
-use shell::{SessionEvent, StopCause, TurnOutcome};
+use shell::{CompactionSummaryOp, CompactionTerminal, SessionEvent, StopCause, TurnOutcome};
+
+use crate::observability::{
+    CompactionEffect, CompactionPhase, CompactionProjection, ErrorPatch, SessionObservability,
+    SummaryPatch, UsagePair,
+};
 use tools::{
     DiffHunk, DiffLineKind, EditKind, ListRow, TodoStatus, ToolDisplayData, ToolDisplayStatus,
 };
@@ -154,8 +159,8 @@ pub(crate) struct V2Events {
     thought: Option<OpenText>,
     local_ids: u64,
     cause: Option<StopCause>,
-    used: Option<u64>,
-    window: Option<u64>,
+    usage: UsagePair,
+    compaction: CompactionProjection,
     terminals: HashMap<String, String>,
     logs: HashMap<String, crate::client_terminal::TerminalDisplay>,
 }
@@ -338,10 +343,10 @@ impl V2Events {
                 )));
             }
             SessionEvent::Usage { used_tokens } => {
-                updates.extend(self.usage(Some(*used_tokens), None));
+                updates.extend(self.usage_update(*used_tokens));
             }
             SessionEvent::ModelWindows { context_window, .. } => {
-                updates.extend(self.usage(None, Some(*context_window)));
+                updates.extend(self.usage_update_window(*context_window));
             }
             SessionEvent::Notice { text } => {
                 updates.extend(notice(v2::NoticeSeverity::Info, text, None))
@@ -428,22 +433,26 @@ impl V2Events {
                 ));
             }
             SessionEvent::CompactionStarted { id, .. } => {
-                updates.push(v2::SessionUpdate::CompactionUpdate(
-                    v2::CompactionUpdate::new(id.clone(), v2::CompactionStatus::InProgress),
+                updates.extend(map_v2(
+                    self.compaction.start(id.clone()).unwrap_or_default(),
                 ));
             }
-            SessionEvent::CompactionFinished { id } => {
-                updates.push(v2::SessionUpdate::CompactionUpdate(
-                    v2::CompactionUpdate::new(id.clone(), v2::CompactionStatus::Completed),
+            SessionEvent::CompactionFinished {
+                id, status, error, ..
+            } => {
+                updates.extend(map_v2(
+                    self.compaction
+                        .finish(id, phase(*status), error.clone())
+                        .unwrap_or_default(),
                 ));
             }
-            SessionEvent::CompactionSummary { id, text } => {
-                updates.push(v2::SessionUpdate::CompactionSummaryChunk(
-                    v2::CompactionSummaryChunk::new(
-                        id.clone(),
-                        v2::ContentBlock::Text(v2::TextContent::new(text.clone())),
-                    ),
-                ));
+            SessionEvent::CompactionSummary { id, text, op, .. } => {
+                let effects = match op {
+                    CompactionSummaryOp::Append => self.compaction.append_summary(id, text),
+                    CompactionSummaryOp::Replace => self.compaction.publish_retained(id, text),
+                    CompactionSummaryOp::Clear => self.compaction.clear_summary(id),
+                };
+                updates.extend(map_v2(effects.unwrap_or_default()));
             }
             SessionEvent::StreamStarted
             | SessionEvent::ToolCallWriting { .. }
@@ -558,22 +567,77 @@ impl V2Events {
         ));
     }
 
-    fn usage(&mut self, used: Option<u64>, window: Option<u64>) -> Vec<v2::SessionUpdate> {
-        if let Some(used) = used {
-            self.used = Some(used);
-        }
-        if let Some(window) = window {
-            self.window = Some(window);
-        }
-        match (self.used, self.window) {
-            (Some(used), Some(size)) => {
-                vec![v2::SessionUpdate::UsageUpdate(v2::UsageUpdate::new(
-                    used, size,
-                ))]
-            }
-            _ => Vec::new(),
-        }
+    fn usage_update(&mut self, used: u64) -> Vec<v2::SessionUpdate> {
+        usage_record(self.usage.observe_used(used))
     }
+
+    fn usage_update_window(&mut self, window: u64) -> Vec<v2::SessionUpdate> {
+        usage_record(self.usage.observe_window(window))
+    }
+}
+
+fn usage_record(pair: Option<(u64, u64)>) -> Vec<v2::SessionUpdate> {
+    let Some((used, size)) = pair else {
+        return Vec::new();
+    };
+    let record = SessionObservability::new().update_usage(used, size, None);
+    let mut update = v2::UsageUpdate::new(record.used, record.size);
+    if let Some(cost) = record.cost {
+        update = update.cost(v2::Cost::new(cost.amount, cost.currency));
+    }
+    vec![v2::SessionUpdate::UsageUpdate(update)]
+}
+
+fn phase(status: CompactionTerminal) -> CompactionPhase {
+    match status {
+        CompactionTerminal::Completed => CompactionPhase::Completed,
+        CompactionTerminal::Failed => CompactionPhase::Failed,
+        CompactionTerminal::Cancelled => CompactionPhase::Cancelled,
+    }
+}
+
+fn v2_status(status: CompactionPhase) -> v2::CompactionStatus {
+    match status {
+        CompactionPhase::InProgress => v2::CompactionStatus::InProgress,
+        CompactionPhase::Completed => v2::CompactionStatus::Completed,
+        CompactionPhase::Failed => v2::CompactionStatus::Failed,
+        CompactionPhase::Cancelled => v2::CompactionStatus::Cancelled,
+    }
+}
+
+fn map_v2(effects: Vec<CompactionEffect>) -> Vec<v2::SessionUpdate> {
+    effects
+        .into_iter()
+        .map(|effect| match effect {
+            CompactionEffect::Chunk { id, text } => {
+                v2::SessionUpdate::CompactionSummaryChunk(v2::CompactionSummaryChunk::new(
+                    id,
+                    v2::ContentBlock::Text(v2::TextContent::new(text)),
+                ))
+            }
+            CompactionEffect::Update {
+                id,
+                status,
+                summary,
+                error,
+            } => {
+                let mut update = v2::CompactionUpdate::new(id, v2_status(status));
+                update = match summary {
+                    SummaryPatch::Unchanged => update,
+                    SummaryPatch::Clear => update.summary(MaybeUndefined::Null),
+                    SummaryPatch::Replace(text) => {
+                        update.summary(vec![v2::ContentBlock::Text(v2::TextContent::new(text))])
+                    }
+                };
+                update = match error {
+                    ErrorPatch::Unchanged => update,
+                    ErrorPatch::Clear => update.error(MaybeUndefined::Null),
+                    ErrorPatch::Set(message) => update.error(message),
+                };
+                v2::SessionUpdate::CompactionUpdate(update)
+            }
+        })
+        .collect()
 }
 
 fn user_message(id: &str, text: &str) -> v2::SessionUpdate {

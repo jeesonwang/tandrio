@@ -733,6 +733,7 @@ impl SessionLifecycleService {
             .await?
             .written()
             .await?;
+        cell.publish_session_info().await?;
         Ok(setup)
     }
 
@@ -742,7 +743,11 @@ impl SessionLifecycleService {
         start: SessionStart,
         bindings: SessionBindings,
     ) -> AcpResult<SessionSetup> {
-        self.restore(id, start, bindings).await
+        let setup = self.restore(id, start, bindings).await?;
+        if let Some(cell) = self.session(id) {
+            cell.publish_session_info().await?;
+        }
+        Ok(setup)
     }
 
     async fn restore(

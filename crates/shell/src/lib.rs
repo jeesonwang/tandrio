@@ -10,19 +10,22 @@ pub use host::{AgentHost, HostError, SessionInheritance, SessionWiring, ToolBack
 pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;
 pub use session::{
-    SubagentWriteReceipt, SubagentWriteStatus,
-    config_save_fault, CommittedConfig, PermissionMode, SessionConfigChange, CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED,
-    clamp_retained_thinking, interjection_reminder, merge_pending_transition,
-    route_snapshot_from_sampler, sampler_config_from_route, session_event_channel, ChangesError,
-    ChangesLedger, ClientSubmission, CompactPolicy, EventDeliveryPolicy, ExtensionOperationKind,
-    ExtensionOps, ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute, InjectTestPause,
-    NoticeAnnounceHold, NoticePublishHold, PendingTurnTransition, QueuedKind, QueuedPromptView,
-    RestoredQueueItem, RewindRecheckHold, RewindReport, RewindState, RewindTestHold, RouteSnapshot,
-    RunningTurn, SessionCommand, SessionEvent, SessionEventReceiver, SessionEventSender, EventWriteToken,
+    clamp_retained_thinking, config_save_fault, fail_next_compaction_identity,
+    interjection_reminder, merge_pending_transition, route_snapshot_from_sampler,
+    sampler_config_from_route, script_compaction_notify_faults, session_event_channel,
+    ChangesError, ChangesLedger, ClientSubmission, CommittedConfig, CompactPolicy,
+    CompactionNotifyFault, CompactionSummaryOp, CompactionTerminal, EventDeliveryPolicy,
+    EventWriteToken, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus,
+    ExtensionSnapshot, FollowUpRoute, InjectTestPause, NoticeAnnounceHold, NoticePublishHold,
+    PendingTurnTransition, PermissionMode, QueuedKind, QueuedPromptView, RestoredQueueItem,
+    RewindRecheckHold, RewindReport, RewindState, RewindTestHold, RouteSnapshot, RunningTurn,
+    SessionCommand, SessionConfigChange, SessionEvent, SessionEventReceiver, SessionEventSender,
     SessionHandle, SessionOperation, SharedSamplerEvents, SteerLease, SteerPayload,
-    SteerResolveReason, StopCause, SubagentAcceptSendHold, SubmittedOperation, SubmittedSkill,
-    SubscribeError, TurnCtx, TurnKey, TurnOutcome, TurnPreparation, TurnRequest, INTERJECTION_NOTE,
-    SUBAGENT_FOLLOWUP_NOTE, SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
+    SteerResolveReason, StopCause, SubagentAcceptSendHold, SubagentWriteReceipt,
+    SubagentWriteStatus, SubmittedOperation, SubmittedSkill, SubscribeError, TurnCtx, TurnKey,
+    TurnOutcome, TurnPreparation, TurnRequest, COMPACTION_TERMINAL_UNDELIVERED,
+    CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
+    SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
 };
 pub use skills::{SkillDiagnostic, SkillInfo, SkillsConfig};
 pub use subagents::{

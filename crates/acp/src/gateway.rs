@@ -89,7 +89,7 @@ pub(crate) struct GatewayInner {
     pub terminal_login_ready: AtomicBool,
     pub pending_reverse: Arc<AtomicUsize>,
     pub cancels: AtomicUsize,
-    pub capabilities: Mutex<Value>,
+    pub capabilities: Arc<Mutex<Value>>,
     pub extensions: Mutex<crate::extensions::NegotiatedExtensions>,
     pub inbound: Arc<Mutex<crate::transport::InboundBudget>>,
     pub peer_rx: Mutex<Option<mpsc::UnboundedReceiver<PeerCmd>>>,
@@ -129,6 +129,7 @@ impl Gateway {
         let notify_peer = peer.clone();
         let transport_stop = CancellationToken::new();
         let close_connection = transport_stop.clone();
+        let capabilities = Arc::new(Mutex::new(Value::Null));
         let links = SessionLinks {
             notify: Arc::new(move |method, params| notify_peer.notify(method, params)),
             outbox: outbox.clone(),
@@ -138,6 +139,7 @@ impl Gateway {
             connection: connection_id,
             response_gate: Arc::new(tokio::sync::Mutex::new(())),
             close_connection: Arc::new(move || close_connection.cancel()),
+            client_capabilities: Arc::clone(&capabilities),
         };
         let lifecycle = SessionLifecycleService::from_factory(
             factory,
@@ -167,7 +169,7 @@ impl Gateway {
             terminal_login_ready: AtomicBool::new(false),
             pending_reverse,
             cancels: AtomicUsize::new(0),
-            capabilities: Mutex::new(Value::Null),
+            capabilities,
             extensions: Mutex::new(crate::extensions::NegotiatedExtensions::default()),
             inbound,
             peer_rx: Mutex::new(Some(peer_rx)),

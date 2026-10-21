@@ -266,9 +266,30 @@ async fn load_replays_raw_blocks_before_response_and_resume_does_not_replay() {
         )
         .await;
     assert!(resumed.get("result").is_some(), "{resumed}");
-    assert!(!rig.trace().frames[before..]
+    let unexpected: Vec<_> = rig.trace().frames[before..]
         .iter()
-        .any(|f| f["method"] == "session/update"));
+        .filter(|frame| frame["method"] == "session/update")
+        .map(|frame| {
+            frame["params"]["update"]["sessionUpdate"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .filter(|kind| {
+            !matches!(
+                kind.as_str(),
+                "session_info_update"
+                    | "usage_update"
+                    | "available_commands_update"
+                    | "config_option_update"
+                    | "current_mode_update"
+            )
+        })
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "resume must not replay history: {unexpected:?}"
+    );
     let next = rig
         .call(
             "session/prompt",
@@ -1020,9 +1041,30 @@ async fn missing_final_body_keeps_public_thought_and_plan_predecessors_in_order(
                 resumed.get("result").is_some(),
                 "non-replay v1 resume remains available: {resumed}"
             );
-            assert!(!rig.trace().frames[before..]
+            let unexpected: Vec<_> = rig.trace().frames[before..]
                 .iter()
-                .any(|frame| frame["method"] == "session/update"));
+                .filter(|frame| frame["method"] == "session/update")
+                .map(|frame| {
+                    frame["params"]["update"]["sessionUpdate"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .filter(|kind| {
+            !matches!(
+                kind.as_str(),
+                "session_info_update"
+                    | "usage_update"
+                    | "available_commands_update"
+                    | "config_option_update"
+                    | "current_mode_update"
+            )
+        })
+                .collect();
+            assert!(
+                unexpected.is_empty(),
+                "resume must not replay history: {unexpected:?}"
+            );
             let closed = rig.call("session/close", json!({"sessionId":id})).await;
             assert!(closed.get("result").is_some());
             // A complete old public history already proves the thought/body order.

@@ -386,6 +386,10 @@ fn prove_cwd(cwd: PathBuf, directory_name: &str) -> Option<PathBuf> {
     (hash == directory_name).then_some(canonical)
 }
 
+pub fn session_activity_timestamp(path: &Path) -> String {
+    updated_at(path)
+}
+
 fn updated_at(path: &Path) -> String {
     let modified = fs::metadata(path)
         .and_then(|meta| meta.modified())

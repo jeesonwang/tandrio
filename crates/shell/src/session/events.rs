@@ -102,6 +102,22 @@ pub enum SessionOperation {
     Rewinding,
 }
 
+/// Terminal compaction states. `in_progress` is not a terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionTerminal {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// How one summary event changes the retained public text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionSummaryOp {
+    Append,
+    Replace,
+    Clear,
+}
+
 // Changes snapshots stay on `ChangesLedger::subscribe_display`. They are not
 // session events, so a diff cannot wake the model or start a turn.
 #[derive(Clone, Debug)]
@@ -260,13 +276,19 @@ pub enum SessionEvent {
     CompactionStarted {
         id: String,
         source: DisplaySource,
+        epoch: u64,
     },
     CompactionSummary {
         id: String,
         text: String,
+        op: CompactionSummaryOp,
+        epoch: u64,
     },
     CompactionFinished {
         id: String,
+        status: CompactionTerminal,
+        error: Option<String>,
+        epoch: u64,
     },
     CommandTerminal {
         id: String,
@@ -467,6 +489,14 @@ impl SessionEventSender {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .set_history_epoch(history_epoch);
+    }
+
+    pub fn history_epoch(&self) -> u64 {
+        self.shared
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .history_epoch()
     }
 
     pub fn set_turn(&self, turn_id: &str) {
@@ -989,9 +1019,12 @@ fn event_payload_bytes(event: &SessionEvent) -> usize {
             })
             .sum(),
         SessionEvent::CommandTerminal { name, .. } => name.len(),
-        SessionEvent::DisplayStarted { id, .. }
-        | SessionEvent::CompactionStarted { id, .. }
-        | SessionEvent::CompactionFinished { id } => id.len(),
+        SessionEvent::DisplayStarted { id, .. } | SessionEvent::CompactionStarted { id, .. } => {
+            id.len()
+        }
+        SessionEvent::CompactionFinished { id, error, .. } => {
+            id.len() + error.as_ref().map(String::len).unwrap_or(0)
+        }
         SessionEvent::SubagentUpdated { snapshot } => subagent_snapshot_bytes(snapshot),
         SessionEvent::SubagentTranscript { event, .. } => event_payload_bytes(event),
         SessionEvent::StreamStarted

@@ -21,7 +21,10 @@ use crate::usage::{
     is_provider_output_item, meta_path_for, notice_key, read_meta, write_meta_atomic, NoticeBook,
     SessionMeta, TokenLedger,
 };
-use crate::{ChatError, ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
+use crate::{
+    retained_compaction_summary, ChatError, ChatResult, CommittedCompaction, CompactCommitBudget,
+    CompactSnapshot, RequestAnchor,
+};
 
 /// Joins the history writer, then drops the last lease clone.
 ///
@@ -2079,6 +2082,15 @@ async fn commit_sample(
     Ok(())
 }
 
+fn compaction_receipt(epoch: u64, items: Vec<ConversationItem>) -> CommittedCompaction {
+    let retained_summary = retained_compaction_summary(&items);
+    CommittedCompaction {
+        epoch,
+        retained_summary,
+        items,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn commit_compact(
     persistence: &mut ChatPersistence,
@@ -2094,7 +2106,7 @@ async fn commit_compact(
     snapshot_value: CompactSnapshot,
     candidate: Vec<ConversationItem>,
     budget: CompactCommitBudget,
-) -> ChatResult<Vec<ConversationItem>> {
+) -> ChatResult<CommittedCompaction> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     if snapshot_value.history_epoch != *history_epoch
@@ -2125,9 +2137,9 @@ async fn commit_compact(
                 *history_epoch,
                 notices,
             );
-            Ok(merged)
+            Ok(compaction_receipt(*history_epoch, merged))
         }
-        Ok(false) => Ok(items.clone()),
+        Ok(false) => Ok(compaction_receipt(*history_epoch, items.clone())),
         Err(err) => Err(err),
     }
 }

@@ -1,6 +1,12 @@
 //! ACP agent adapter.
 
 mod agent;
+mod observability;
+pub use observability::{
+    ClientObservability, CompactionEffect, CompactionPhase, CompactionProjection, CompactionReject,
+    CostReject, InfoPatch, SessionInfoRecord, SessionObservability, UsageRecord, VerifiedCost,
+    BOOLEAN_PRODUCT_SETTING,
+};
 mod commands;
 mod extensions;
 mod interaction;
@@ -34,8 +40,11 @@ mod session_transactions;
 mod subagents;
 pub use history::{HistoryProjector, ReplayStart, ReplayTicket};
 mod projection;
-pub use projection::fail_next_journal_appends;
+pub use projection::{fail_next_fallback_commits, fail_next_journal_appends};
 pub use session_catalog::{SessionCatalogService, SessionPage};
+pub use shell::{
+    fail_next_compaction_identity, script_compaction_notify_faults, CompactionNotifyFault,
+};
 mod transport;
 
 pub use ::protocol::{ContentBudget, CONNECTION_CONTENT_BYTES};

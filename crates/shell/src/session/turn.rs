@@ -23,7 +23,7 @@ use tools::{
     TOOL_DISPLAY_VERSION,
 };
 
-use super::compact::{CompactFailKind, CompactOutcome};
+use super::compact::{format_unconfirmed, CompactFailKind, CompactOutcome};
 use super::compact_policy::{CompactTrigger, CompactTurnState};
 use super::mentions::{attach_mentions, emit_attach_skip_notices};
 use super::stationarity::{
@@ -160,6 +160,7 @@ async fn try_hard_compact(
             before_tokens,
             after_tokens,
             request_tokens,
+            ..
         }) => {
             turn.record_success(before_tokens, after_tokens);
             if request_tokens > window {
@@ -188,6 +189,20 @@ async fn try_hard_compact(
                 HardCompactAction::Return(outcome)
             } else {
                 HardCompactAction::Return(TurnOutcome::Cancelled)
+            }
+        }
+        Ok(CompactOutcome::Unconfirmed {
+            id,
+            committed,
+            message,
+            terminal_undelivered,
+        }) => {
+            let message = format_unconfirmed(id, message, terminal_undelivered);
+            if committed || terminal_undelivered {
+                HardCompactAction::Return(TurnOutcome::Error { message })
+            } else {
+                ctx.compact.suppress_turn();
+                HardCompactAction::FallThrough
             }
         }
         Err(error) => HardCompactAction::Return(persistence_outcome(&ctx.events, error)),
@@ -797,6 +812,7 @@ pub(crate) async fn process_conversation_turn(
                     before_tokens,
                     after_tokens,
                     request_tokens,
+                    ..
                 }) => {
                     turn.record_success(before_tokens, after_tokens);
                     if request_tokens > window {
@@ -823,6 +839,18 @@ pub(crate) async fn process_conversation_turn(
                         return outcome;
                     }
                     return TurnOutcome::Cancelled;
+                }
+                Ok(CompactOutcome::Unconfirmed {
+                    id,
+                    committed,
+                    message,
+                    terminal_undelivered,
+                }) => {
+                    let message = format_unconfirmed(id, message, terminal_undelivered);
+                    if committed || terminal_undelivered {
+                        return TurnOutcome::Error { message };
+                    }
+                    ctx.compact.suppress_turn();
                 }
                 Err(error) => return persistence_outcome(&ctx.events, error),
             }

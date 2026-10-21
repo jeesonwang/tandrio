@@ -167,6 +167,10 @@ pub struct WaitingUserControl {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SystemReminderItem {
     pub content: String,
+    /// Set only on the summary slot this compaction assembly inserted.
+    /// Absent on ordinary reminders, including user text that copies the prefix.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub compaction_summary: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -921,6 +925,7 @@ impl ConversationItem {
     pub fn system_reminder(content: impl Into<String>) -> Self {
         Self::SystemReminder(SystemReminderItem {
             content: content.into(),
+            compaction_summary: false,
         })
     }
 
@@ -1140,6 +1145,7 @@ mod tests {
             }),
             ConversationItem::SystemReminder(SystemReminderItem {
                 content: "stop looping".into(),
+                compaction_summary: false,
             }),
         ];
         let line = serde_json::to_string(&items[2]).unwrap();

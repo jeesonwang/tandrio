@@ -985,6 +985,7 @@ async fn open_session(
                 .written()
                 .await
                 .map_err(to_sdk)?;
+            cell.publish_session_info().await.map_err(to_sdk)?;
         }
     }
     result

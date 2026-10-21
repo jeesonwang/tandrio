@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 
 use crate::client_content::{PreparedContent, PromptAccepted, PromptInsertError};
 use crate::usage::TokenLedger;
-use crate::{ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
+use crate::{ChatResult, CommittedCompaction, CompactCommitBudget, CompactSnapshot, RequestAnchor};
 
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
@@ -122,7 +122,7 @@ pub(crate) enum ChatCommand {
         snapshot: CompactSnapshot,
         candidate: Vec<ConversationItem>,
         budget: CompactCommitBudget,
-        reply: oneshot::Sender<ChatResult<Vec<ConversationItem>>>,
+        reply: oneshot::Sender<ChatResult<CommittedCompaction>>,
     },
     CommitSample {
         anchor: RequestAnchor,

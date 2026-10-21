@@ -62,6 +62,10 @@ impl EventIdentity {
         self.history_epoch = history_epoch;
     }
 
+    pub fn history_epoch(&self) -> u64 {
+        self.history_epoch
+    }
+
     pub fn bind_session(&mut self, session_path: &Path, history_epoch: u64) {
         self.history_epoch = history_epoch;
         let path = identity_path(session_path);
@@ -184,6 +188,23 @@ impl EventIdentity {
     pub fn display_id(&mut self, kind: DisplayKind) -> Result<String, String> {
         let kind_name = kind_name(kind);
         let key = (self.active_turn.clone(), kind_name.to_string());
+        if kind == DisplayKind::Compaction {
+            let seen = self.fresh_counts.entry(key).or_insert(0);
+            *seen = seen.saturating_add(1);
+            let seen = *seen;
+            let display_id = format!(
+                "{kind_name}:{}:{}:{}:{seen}",
+                self.session_id, self.executor_id, self.active_turn
+            );
+            self.persist_line(&serde_json::json!({
+                "kind": kind_name,
+                "turn_id": self.active_turn,
+                "display_id": display_id,
+                "ordinal": seen,
+            }))?;
+            self.reserve_projection(&display_id, kind)?;
+            return Ok(display_id);
+        }
         if matches!(kind, DisplayKind::Assistant | DisplayKind::Thought) {
             let seen = self.fresh_counts.entry(key.clone()).or_insert(0);
             *seen = seen.saturating_add(1);
@@ -318,12 +339,12 @@ mod native_projection_tests {
         else {
             unreachable!()
         };
-        assert_eq!(identity.bind_native_assistant(&assistant).unwrap(),1);
-        assert_eq!(identity.bind_native_assistant(&assistant).unwrap(),2);
+        assert_eq!(identity.bind_native_assistant(&assistant).unwrap(), 1);
+        assert_eq!(identity.bind_native_assistant(&assistant).unwrap(), 2);
         identity.set_history_epoch(1);
         identity.set_turn("reused-turn");
         let fresh = identity.alloc_tool_display_id("provider-reused").unwrap();
-        assert_eq!(identity.bind_native_assistant(&assistant).unwrap(),1);
+        assert_eq!(identity.bind_native_assistant(&assistant).unwrap(), 1);
         assert_ne!(old, fresh);
         let rows = ProjectionJournal::open(&path)
             .unwrap()

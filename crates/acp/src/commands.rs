@@ -575,6 +575,7 @@ impl CommandExecutor {
                 ))
                 .await
                 .map_err(ProtocolError::internal)?;
+            cell.publish_session_info().await?;
             return Ok(done("title reset".into()));
         }
         let Some(title) = title.filter(|title| !title.is_empty()) else {
@@ -593,6 +594,7 @@ impl CommandExecutor {
             ))
             .await
             .map_err(ProtocolError::internal)?;
+        cell.publish_session_info().await?;
         Ok(done(format!("title: {title}")))
     }
 }

@@ -3,8 +3,14 @@
 use std::path::PathBuf;
 
 use agent_client_protocol::schema::v1;
+use agent_client_protocol_schema::MaybeUndefined;
 use protocol::{InvocationOutcome, InvocationPhase};
-use shell::{SessionEvent, TurnPreparation};
+use shell::{CompactionSummaryOp, CompactionTerminal, SessionEvent, TurnPreparation};
+
+use crate::observability::{
+    CompactionEffect, CompactionPhase, CompactionProjection, ErrorPatch, SessionObservability,
+    SummaryPatch, UsagePair,
+};
 use tools::{
     DiffHunk, DiffLineKind, EditKind, ListRow, TodoStatus, ToolDisplayData, ToolDisplayStatus,
 };
@@ -15,8 +21,8 @@ use crate::error::AcpResult;
 /// `{ used, size: window }`. A window event must not publish `used: 0`.
 #[derive(Default)]
 pub(crate) struct V1Events {
-    used: Option<u64>,
-    window: Option<u64>,
+    usage: UsagePair,
+    compaction: CompactionProjection,
 }
 
 impl V1Events {
@@ -129,9 +135,9 @@ impl V1Events {
                     )),
                 ]
             }
-            SessionEvent::Usage { used_tokens } => self.usage(Some(*used_tokens), None),
+            SessionEvent::Usage { used_tokens } => self.usage_update(*used_tokens),
             SessionEvent::ModelWindows { context_window, .. } => {
-                self.usage(None, Some(*context_window))
+                self.usage_update_window(*context_window)
             }
             SessionEvent::Notice { text } => notice(v1::NoticeSeverity::Info, text, None),
             SessionEvent::Error { message } => {
@@ -151,20 +157,22 @@ impl V1Events {
                 Some(prepare_label(*step)),
             ),
             SessionEvent::CompactionStarted { id, .. } => {
-                vec![v1::SessionUpdate::CompactionUpdate(
-                    v1::CompactionUpdate::new(id.clone(), v1::CompactionStatus::InProgress),
-                )]
+                map_v1(self.compaction.start(id.clone()).unwrap_or_default())
             }
-            SessionEvent::CompactionFinished { id } => vec![v1::SessionUpdate::CompactionUpdate(
-                v1::CompactionUpdate::new(id.clone(), v1::CompactionStatus::Completed),
-            )],
-            SessionEvent::CompactionSummary { id, text } => {
-                vec![v1::SessionUpdate::CompactionSummaryChunk(
-                    v1::CompactionSummaryChunk::new(
-                        id.clone(),
-                        v1::ContentBlock::Text(v1::TextContent::new(text.clone())),
-                    ),
-                )]
+            SessionEvent::CompactionFinished {
+                id, status, error, ..
+            } => map_v1(
+                self.compaction
+                    .finish(id, phase(*status), error.clone())
+                    .unwrap_or_default(),
+            ),
+            SessionEvent::CompactionSummary { id, text, op, .. } => {
+                let effects = match op {
+                    CompactionSummaryOp::Append => self.compaction.append_summary(id, text),
+                    CompactionSummaryOp::Replace => self.compaction.publish_retained(id, text),
+                    CompactionSummaryOp::Clear => self.compaction.clear_summary(id),
+                };
+                map_v1(effects.unwrap_or_default())
             }
             SessionEvent::CommandTerminal { id, name, ok } => {
                 vec![v1::SessionUpdate::ToolCallUpdate(v1::ToolCallUpdate::new(
@@ -256,20 +264,75 @@ impl V1Events {
         })
     }
 
-    fn usage(&mut self, used: Option<u64>, window: Option<u64>) -> Vec<v1::SessionUpdate> {
-        if let Some(used) = used {
-            self.used = Some(used);
+    fn usage_update(&mut self, used: u64) -> Vec<v1::SessionUpdate> {
+        let pair = self.usage.observe_used(used);
+        self.usage_record(pair)
+    }
+
+    fn usage_update_window(&mut self, window: u64) -> Vec<v1::SessionUpdate> {
+        let pair = self.usage.observe_window(window);
+        self.usage_record(pair)
+    }
+
+    fn usage_record(&self, pair: Option<(u64, u64)>) -> Vec<v1::SessionUpdate> {
+        let Some((used, size)) = pair else {
+            return Vec::new();
+        };
+        let record = SessionObservability::new().update_usage(used, size, None);
+        let mut update = v1::UsageUpdate::new(record.used, record.size);
+        if let Some(cost) = record.cost {
+            update = update.cost(v1::Cost::new(cost.amount, cost.currency));
         }
-        if let Some(window) = window {
-            self.window = Some(window);
-        }
-        match (self.used, self.window) {
-            (Some(used), Some(size)) => {
-                vec![v1::SessionUpdate::UsageUpdate(v1::UsageUpdate::new(
-                    used, size,
-                ))]
-            }
-            _ => Vec::new(),
+        vec![v1::SessionUpdate::UsageUpdate(update)]
+    }
+}
+
+fn map_v1(effects: Vec<CompactionEffect>) -> Vec<v1::SessionUpdate> {
+    effects.into_iter().map(v1_effect).collect()
+}
+
+fn phase(status: CompactionTerminal) -> CompactionPhase {
+    match status {
+        CompactionTerminal::Completed => CompactionPhase::Completed,
+        CompactionTerminal::Failed => CompactionPhase::Failed,
+        CompactionTerminal::Cancelled => CompactionPhase::Cancelled,
+    }
+}
+
+fn v1_status(status: CompactionPhase) -> v1::CompactionStatus {
+    match status {
+        CompactionPhase::InProgress => v1::CompactionStatus::InProgress,
+        CompactionPhase::Completed => v1::CompactionStatus::Completed,
+        CompactionPhase::Failed => v1::CompactionStatus::Failed,
+        CompactionPhase::Cancelled => v1::CompactionStatus::Cancelled,
+    }
+}
+
+fn v1_effect(effect: CompactionEffect) -> v1::SessionUpdate {
+    match effect {
+        CompactionEffect::Chunk { id, text } => v1::SessionUpdate::CompactionSummaryChunk(
+            v1::CompactionSummaryChunk::new(id, v1::ContentBlock::Text(v1::TextContent::new(text))),
+        ),
+        CompactionEffect::Update {
+            id,
+            status,
+            summary,
+            error,
+        } => {
+            let mut update = v1::CompactionUpdate::new(id, v1_status(status));
+            update = match summary {
+                SummaryPatch::Unchanged => update,
+                SummaryPatch::Clear => update.summary(MaybeUndefined::Null),
+                SummaryPatch::Replace(text) => {
+                    update.summary(vec![v1::ContentBlock::Text(v1::TextContent::new(text))])
+                }
+            };
+            update = match error {
+                ErrorPatch::Unchanged => update,
+                ErrorPatch::Clear => update.error(MaybeUndefined::Null),
+                ErrorPatch::Set(message) => update.error(message),
+            };
+            v1::SessionUpdate::CompactionUpdate(update)
         }
     }
 }
@@ -378,6 +441,47 @@ fn tool_update(
             .locations(locations)
             .content(content),
     )
+}
+
+#[cfg(test)]
+mod child_usage_tests {
+    use super::*;
+
+    #[test]
+    fn child_usage_does_not_change_root_context() {
+        let mut events = V1Events::default();
+        assert!(events
+            .translate(&SessionEvent::Usage { used_tokens: 40 })
+            .unwrap()
+            .is_empty());
+        let paired = events
+            .translate(&SessionEvent::ModelWindows {
+                context_window: 100,
+                max_completion_tokens: 8,
+            })
+            .unwrap();
+        let wire = serde_json::to_value(&paired[0]).unwrap();
+        assert_eq!(wire["used"], 40);
+        assert!(wire.get("cost").is_none());
+        let child = events
+            .translate(&SessionEvent::SubagentTranscript {
+                written: None,
+                source: None,
+                generation: 1,
+                agent_id: "child".into(),
+                event: Box::new(SessionEvent::Usage {
+                    used_tokens: 9_000_000,
+                }),
+            })
+            .unwrap();
+        assert!(child.is_empty(), "{child:?}");
+        let again = events
+            .translate(&SessionEvent::Usage { used_tokens: 41 })
+            .unwrap();
+        let wire = serde_json::to_value(&again[0]).unwrap();
+        assert_eq!(wire["used"], 41);
+        assert_eq!(wire["size"], 100);
+    }
 }
 
 fn summary_or<'a>(summary: &'a str, name: &'a str) -> String {

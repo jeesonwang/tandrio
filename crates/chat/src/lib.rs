@@ -18,8 +18,8 @@ mod session_transactions;
 pub mod usage;
 
 pub use catalog::{
-    session_manifest_path, write_session_manifest, CatalogPage, CatalogSnapshot, SessionCatalog,
-    SessionDescriptor, CATALOG_PAGE_SIZE,
+    session_activity_timestamp, session_manifest_path, write_session_manifest, CatalogPage,
+    CatalogSnapshot, SessionCatalog, SessionDescriptor, CATALOG_PAGE_SIZE,
 };
 pub use changes::{
     changes_lock_path, changes_path_for, read_changes_bytes, with_changes_lock,
@@ -91,6 +91,34 @@ pub type CompactTokenEstimator = Arc<dyn Fn(&[ConversationItem]) -> u64 + Send +
 pub struct CompactCommitBudget {
     pub context_window: u64,
     pub estimate: CompactTokenEstimator,
+}
+
+/// Facts from a confirmed compact commit. The summary is the flagged slot
+/// that survived the commit, not a scan of user or reminder text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedCompaction {
+    pub epoch: u64,
+    pub items: Vec<ConversationItem>,
+    pub retained_summary: Option<String>,
+}
+
+pub fn retained_compaction_summary(items: &[ConversationItem]) -> Option<String> {
+    let reminder = items.iter().rev().find_map(|item| match item {
+        ConversationItem::SystemReminder(reminder) if reminder.compaction_summary => {
+            Some(reminder)
+        }
+        _ => None,
+    })?;
+    let body = reminder
+        .content
+        .strip_prefix(CONTINUATION_PREFIX)
+        .unwrap_or(&reminder.content)
+        .trim();
+    if body.is_empty() {
+        None
+    } else {
+        Some(body.to_string())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

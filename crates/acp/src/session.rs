@@ -120,6 +120,13 @@ pub(crate) struct SessionLinks {
     pub connection: ConnectionId,
     pub response_gate: Arc<tokio::sync::Mutex<()>>,
     pub close_connection: Arc<dyn Fn() + Send + Sync>,
+    pub client_capabilities: Arc<Mutex<serde_json::Value>>,
+}
+
+#[derive(Default)]
+struct PendingNeutral {
+    start: Option<serde_json::Value>,
+    parts: Vec<serde_json::Value>,
 }
 
 struct SessionInner {
@@ -177,6 +184,11 @@ struct SessionInner {
     cancelled_rewinds: Mutex<Vec<u64>>,
     lifecycle_hold: AtomicBool,
     service: Mutex<Option<crate::session_lifecycle::ServiceLink>>,
+    /// Assistant text that must be committed because v1 cannot show a notice or compaction.
+    pending_fallback: Mutex<Vec<String>>,
+    fallback_summary: Mutex<Option<String>>,
+    pending_neutral: Mutex<HashMap<String, PendingNeutral>>,
+    skip_agent_journal: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -554,6 +566,19 @@ impl SessionCell {
         )
         .await?;
         content.push(snapshot_guard);
+        let caps = client_observability(&self.inner);
+        let updates: Vec<_> = updates
+            .into_iter()
+            .filter(|update| {
+                if crate::observability::is_compaction_update(update) && !caps.compaction {
+                    return false;
+                }
+                if crate::observability::is_notice_update(update) && !caps.notices {
+                    return false;
+                }
+                true
+            })
+            .collect();
         let update_count = updates.len();
         let mut replay = crate::ReplayTicket {
             update_count,
@@ -738,6 +763,10 @@ impl SessionCell {
                 cancelled_rewinds: Mutex::new(Vec::new()),
                 lifecycle_hold: AtomicBool::new(false),
                 service: Mutex::new(None),
+                pending_fallback: Mutex::new(Vec::new()),
+                fallback_summary: Mutex::new(None),
+                pending_neutral: Mutex::new(HashMap::new()),
+                skip_agent_journal: AtomicBool::new(false),
             }),
         }
     }
@@ -1310,6 +1339,11 @@ impl SessionCell {
                     inner.history_before_assistant.store(0, Ordering::SeqCst);
                     *inner.history_turn.lock().expect("history turn") = prompt_id.clone();
                 }
+                if let Err(error) = prepare_root_event(&inner, &event) {
+                    consumer_fault(&inner, error);
+                    returned.push_back(DequeuedEvent { event, token });
+                    break;
+                }
                 let mut tickets = Vec::new();
                 let translated = if let SessionEvent::ConfigCommitted { config } = &event {
                     emit_config_once(&inner, config, crate::ProtocolFlavor::V1).map(|writes| {
@@ -1325,7 +1359,8 @@ impl SessionCell {
                         for update in updates {
                             match cell.emit(&v1::SessionId::new(inner.handle.session_id()), update)
                             {
-                                Ok(ticket) => tickets.push(ticket),
+                                Ok(Some(ticket)) => tickets.push(ticket),
+                                Ok(None) => {}
                                 Err(error) => {
                                     failure = Some(error);
                                     break;
@@ -1342,6 +1377,10 @@ impl SessionCell {
                         ));
                         failure = Some(error);
                     }
+                }
+                if let Err(error) = commit_pending_fallbacks(&inner, &mut tickets).await {
+                    consumer_fault(&inner, error.clone());
+                    failure = Some(error);
                 }
                 let emit_failed = failure.is_some();
                 if let Some(error) = failure.as_ref() {
@@ -1564,6 +1603,10 @@ impl SessionCell {
                 };
                 let mut idle_required = false;
                 let mut idle_sent = false;
+                if let Err(error) = prepare_root_event(&inner, &event) {
+                    projection_failed = true;
+                    consumer_fault(&inner, error);
+                }
                 let prior_tickets = tickets.len();
                 let translated = match &event {
                     SessionEvent::ConfigCommitted { config } => {
@@ -1585,12 +1628,13 @@ impl SessionCell {
                                 idle_required = true;
                             }
                             match emit_v2(&inner, &session_id, update) {
-                                Ok(ticket) => {
+                                Ok(Some(ticket)) => {
                                     if idle {
                                         idle_sent = true;
                                     }
                                     tickets.push(ticket);
                                 }
+                                Ok(None) => {}
                                 Err(_) => {
                                     projection_failed = true;
                                 }
@@ -1622,7 +1666,20 @@ impl SessionCell {
                     Err(_) if ended => idle_required = true,
                     Err(_) => {}
                 }
+                if let Err(error) = commit_pending_fallbacks(&inner, &mut tickets).await {
+                    projection_failed = true;
+                    consumer_fault(&inner, error);
+                }
                 if ended {
+                    if let SessionEvent::TurnEnded {
+                        outcome: TurnOutcome::Error { message },
+                        ..
+                    } = &event
+                    {
+                        if message.contains(shell::COMPACTION_TERMINAL_UNDELIVERED) {
+                            (inner.links.close_connection)();
+                        }
+                    }
                     let terminal_ok = (!idle_required || idle_sent) && !projection_failed;
                     if terminal_ok {
                         if let Some(prompt_id) = prompt_id {
@@ -1878,9 +1935,15 @@ impl SessionCell {
                                 .await;
                         }
                     };
+                    if let Err(error) = prepare_root_event(&self.inner, &event) {
+                        return self
+                            .finish(rpc, Err(error), Some(events), tickets, Some(lease))
+                            .await;
+                    }
                     for update in updates {
                         match self.emit(session_id, update) {
-                            Ok(ticket) => tickets.push(ticket),
+                            Ok(Some(ticket)) => tickets.push(ticket),
+                            Ok(None) => {}
                             Err(error) => {
                                 return self
                                     .finish(
@@ -1893,6 +1956,11 @@ impl SessionCell {
                                     .await;
                             }
                         }
+                    }
+                    if let Err(error) = commit_pending_fallbacks(&self.inner, &mut tickets).await {
+                        return self
+                            .finish(rpc, Err(error), Some(events), tickets, Some(lease))
+                            .await;
                     }
                 }
                 _ = sleep_deadline(deadline), if deadline.is_some() => break,
@@ -1912,20 +1980,32 @@ impl SessionCell {
                 )
                 .await;
         };
+        let undelivered_terminal = matches!(
+            &outcome,
+            TurnOutcome::Error { message } if message.contains(shell::COMPACTION_TERMINAL_UNDELIVERED)
+        );
         let response = classify_stop(&outcome, cause.as_ref(), turn_cancel.is_cancelled())
             .map(v1::PromptResponse::new);
-        self.finish(rpc, response, Some(events), tickets, Some(lease))
-            .await
+        let finished = self
+            .finish(rpc, response, Some(events), tickets, Some(lease))
+            .await;
+        if undelivered_terminal {
+            (self.inner.links.close_connection)();
+        }
+        finished
     }
 
     fn emit(
         &self,
         session_id: &v1::SessionId,
         update: v1::SessionUpdate,
-    ) -> AcpResult<WriteTicket> {
+    ) -> AcpResult<Option<WriteTicket>> {
         let note = v1::SessionNotification::new(session_id.clone(), update);
         let params = serde_json::to_value(&note)
             .map_err(|error| ProtocolError::internal(error.to_string()))?;
+        if !forward_update(&self.inner, &params["update"]) {
+            return Ok(None);
+        }
         let display_id = if params["update"]["sessionUpdate"] == "plan" {
             Some(crate::projection::plan_identity(
                 &self.inner.handle.session_path(),
@@ -1952,7 +2032,7 @@ impl SessionCell {
             display_id.as_deref(),
             &params["update"],
         );
-        Ok(ticket)
+        Ok(Some(ticket))
     }
 
     /// Cancel the running turn, if any. Does not wait on [`Self::prompt_lock`].
@@ -2182,17 +2262,81 @@ impl SessionCell {
 
     pub(crate) async fn publish_commands(&self) -> AcpResult<WriteTicket> {
         let commands = crate::commands::catalog_for(self);
-        if self.inner.protocol_v2.load(Ordering::SeqCst) {
+        let ticket = if self.inner.protocol_v2.load(Ordering::SeqCst) {
             let update = v2::SessionUpdate::AvailableCommandsUpdate(
                 v2::AvailableCommandsUpdate::new(crate::commands::v2_commands(&commands)),
             );
-            emit_v2(&self.inner, &self.inner.handle.session_id(), update)
+            emit_v2(&self.inner, &self.inner.handle.session_id(), update)?
         } else {
             let update = v1::SessionUpdate::AvailableCommandsUpdate(
                 v1::AvailableCommandsUpdate::new(crate::commands::v1_commands(&commands)),
             );
-            self.emit(&v1::SessionId::new(self.inner.handle.session_id()), update)
-        }
+            self.emit(&v1::SessionId::new(self.inner.handle.session_id()), update)?
+        };
+        ticket.ok_or_else(|| ProtocolError::internal("command catalog was not written"))
+    }
+
+    pub(crate) async fn publish_session_info(&self) -> AcpResult<()> {
+        let path = self.inner.handle.session_path();
+        let title = chat::session_picker_title(&path);
+        let updated_at = chat::session_activity_timestamp(&path);
+        let record = crate::observability::SessionObservability::new().update_info(
+            match title {
+                Some(title) => crate::observability::InfoPatch::Set(title),
+                None => crate::observability::InfoPatch::Clear,
+            },
+            crate::observability::InfoPatch::Set(updated_at),
+        );
+        let ticket = if self.inner.protocol_v2.load(Ordering::SeqCst) {
+            let mut update = v2::SessionInfoUpdate::new();
+            update = match &record.title {
+                crate::observability::InfoPatch::Omit => update,
+                crate::observability::InfoPatch::Clear => {
+                    update.title(agent_client_protocol_schema::MaybeUndefined::Null)
+                }
+                crate::observability::InfoPatch::Set(title) => update.title(title.clone()),
+            };
+            update = match &record.updated_at {
+                crate::observability::InfoPatch::Omit => update,
+                crate::observability::InfoPatch::Clear => {
+                    update.updated_at(agent_client_protocol_schema::MaybeUndefined::Null)
+                }
+                crate::observability::InfoPatch::Set(updated_at) => {
+                    update.updated_at(updated_at.clone())
+                }
+            };
+            emit_v2(
+                &self.inner,
+                &self.inner.handle.session_id(),
+                v2::SessionUpdate::SessionInfoUpdate(update),
+            )?
+        } else {
+            let mut update = v1::SessionInfoUpdate::new();
+            update = match &record.title {
+                crate::observability::InfoPatch::Omit => update,
+                crate::observability::InfoPatch::Clear => {
+                    update.title(agent_client_protocol_schema::MaybeUndefined::Null)
+                }
+                crate::observability::InfoPatch::Set(title) => update.title(title.clone()),
+            };
+            update = match &record.updated_at {
+                crate::observability::InfoPatch::Omit => update,
+                crate::observability::InfoPatch::Clear => {
+                    update.updated_at(agent_client_protocol_schema::MaybeUndefined::Null)
+                }
+                crate::observability::InfoPatch::Set(updated_at) => {
+                    update.updated_at(updated_at.clone())
+                }
+            };
+            self.emit(
+                &v1::SessionId::new(self.inner.handle.session_id()),
+                v1::SessionUpdate::SessionInfoUpdate(update),
+            )?
+        };
+        let Some(ticket) = ticket else {
+            return Ok(());
+        };
+        self.inner.links.outbox.barrier(&[ticket]).await
     }
 
     pub(crate) async fn enqueue_follow_up(
@@ -2399,7 +2543,7 @@ impl SessionCell {
         }
         let mut events = EventHold::take(&self.inner)?;
         let executed = self.execute_intake(&prompt_id, intake).await;
-        let (text, deferred, failed) = match executed {
+        let (text, deferred, mut failed) = match executed {
             Ok(result) => (result.text(), result.after_flush, None),
             Err(error) => (error.message.clone(), None, Some(error)),
         };
@@ -2415,6 +2559,11 @@ impl SessionCell {
                 break;
             };
             let ended = matches!(event, SessionEvent::TurnEnded { prompt_id: ref id, .. } if id == &prompt_id);
+            if let Err(error) = prepare_root_event(&self.inner, &event) {
+                if failed.is_none() {
+                    failed = Some(error);
+                }
+            }
             if let SessionEvent::DisplayStarted { source, .. } = &event {
                 self.inner
                     .history_epoch
@@ -2428,14 +2577,20 @@ impl SessionCell {
                 .translate(&event)
                 .unwrap_or_default();
             for update in updates {
-                if let Ok(ticket) = self.emit(session_id, update) {
+                if let Ok(Some(ticket)) = self.emit(session_id, update) {
                     tickets.push(ticket);
+                }
+            }
+            if let Err(error) = commit_pending_fallbacks(&self.inner, &mut tickets).await {
+                if failed.is_none() {
+                    failed = Some(error);
                 }
             }
             if ended {
                 break;
             }
         }
+        let undelivered_terminal = failed.as_ref().is_some_and(compaction_terminal_undelivered);
         let response = self
             .finish(
                 rpc,
@@ -2445,6 +2600,9 @@ impl SessionCell {
                 None,
             )
             .await;
+        if undelivered_terminal {
+            (self.inner.links.close_connection)();
+        }
         drop(events);
         if response.is_err() {
             self.compensate_deferred(deferred).await;
@@ -2514,6 +2672,7 @@ impl SessionCell {
             Ok(result) => (result.text(), result.after_flush, false),
             Err(error) => (error.message.clone(), None, true),
         };
+        let undelivered_terminal = failed && text.contains(shell::COMPACTION_TERMINAL_UNDELIVERED);
         if let Ok(finished) = self.inner.handle.finish_local(message_id.clone(), text) {
             let _ = finished.await;
         }
@@ -2534,6 +2693,9 @@ impl SessionCell {
             return Err(error);
         }
         if failed {
+            if undelivered_terminal {
+                (self.inner.links.close_connection)();
+            }
             self.inner.handle.release_local(message_id, false);
             drop(share);
             return Ok(());
@@ -2958,6 +3120,10 @@ async fn admit_held_root(
         inner.history_before_assistant.store(0, Ordering::SeqCst);
         *inner.history_turn.lock().expect("history turn") = prompt_id.clone();
     }
+    if let Err(error) = prepare_root_event(inner, &event) {
+        consumer_fault(inner, error);
+        return held_blocked(Vec::new(), event);
+    }
     let mut tickets = Vec::new();
     let translated = if let SessionEvent::ConfigCommitted { config } = &event {
         emit_config_once(inner, config, crate::ProtocolFlavor::V1).map(|writes| {
@@ -2971,7 +3137,8 @@ async fn admit_held_root(
         Ok(updates) => {
             for update in updates {
                 match cell.emit(&v1::SessionId::new(inner.handle.session_id()), update) {
-                    Ok(ticket) => tickets.push(ticket),
+                    Ok(Some(ticket)) => tickets.push(ticket),
+                    Ok(None) => {}
                     Err(error) => {
                         consumer_fault(inner, error);
                         return held_blocked(tickets, event);
@@ -2989,6 +3156,10 @@ async fn admit_held_root(
             consumer_fault(inner, error);
             return held_blocked(tickets, event);
         }
+    }
+    if let Err(error) = commit_pending_fallbacks(&cell.inner, &mut tickets).await {
+        consumer_fault(inner, error);
+        return held_blocked(tickets, event);
     }
     held_ok(tickets)
 }
@@ -3021,10 +3192,13 @@ fn emit_v2(
     inner: &SessionInner,
     session_id: &str,
     update: v2::SessionUpdate,
-) -> AcpResult<WriteTicket> {
+) -> AcpResult<Option<WriteTicket>> {
     let note = v2::UpdateSessionNotification::new(session_id, update);
     let mut params =
         serde_json::to_value(&note).map_err(|error| ProtocolError::internal(error.to_string()))?;
+    if !forward_update(inner, &params["update"]) {
+        return Ok(None);
+    }
     if params["update"]["sessionUpdate"] == "plan_update" {
         params["update"]["plan"]["planId"] = serde_json::json!(crate::projection::plan_identity(
             &inner.handle.session_path(),
@@ -3039,7 +3213,13 @@ fn emit_v2(
         display_id.as_deref(),
         &params["update"],
     );
-    Ok(ticket)
+    Ok(Some(ticket))
+}
+
+fn compaction_terminal_undelivered(error: &ProtocolError) -> bool {
+    error
+        .message
+        .contains(shell::COMPACTION_TERMINAL_UNDELIVERED)
 }
 
 fn classify_stop(
@@ -3134,6 +3314,16 @@ fn remember_public_journal(
     display_id: Option<&str>,
     update: &serde_json::Value,
 ) {
+    if crate::observability::is_compaction_update(update) {
+        return;
+    }
+    if matches!(
+        update["sessionUpdate"].as_str(),
+        Some("agent_message" | "agent_message_chunk")
+    ) && inner.skip_agent_journal.swap(false, Ordering::SeqCst)
+    {
+        return;
+    }
     let turn_id = inner.history_turn.lock().expect("history turn").clone();
     inner.pending_journal.remember_public(
         &inner.handle.session_path(),
@@ -3144,6 +3334,244 @@ fn remember_public_journal(
         update,
         Some(inner.history_before_assistant.load(Ordering::SeqCst)),
     );
+}
+
+fn forward_update(inner: &SessionInner, update: &serde_json::Value) -> bool {
+    let caps = client_observability(inner);
+    if crate::observability::is_compaction_update(update) && !caps.compaction {
+        return false;
+    }
+    if crate::observability::is_notice_update(update) && !caps.notices {
+        return false;
+    }
+    true
+}
+
+fn client_observability(inner: &SessionInner) -> crate::observability::ClientObservability {
+    let capabilities = inner
+        .links
+        .client_capabilities
+        .lock()
+        .expect("capabilities")
+        .clone();
+    crate::observability::ClientObservability::from_capabilities(
+        inner.protocol_v2.load(Ordering::SeqCst),
+        &capabilities,
+    )
+}
+
+fn prepare_root_event(inner: &SessionInner, event: &SessionEvent) -> AcpResult<()> {
+    let Some((epoch, body)) = neutral_body(event) else {
+        queue_notice_fallback(inner, event);
+        return Ok(());
+    };
+    inner.history_epoch.fetch_max(epoch, Ordering::SeqCst);
+    let op = body.get("op").and_then(|op| op.as_str()).unwrap_or("");
+    let id = body
+        .get("id")
+        .and_then(|id| id.as_str())
+        .unwrap_or_default()
+        .to_string();
+    // Start and summary stay buffered until the terminal so replay sees one epoch.
+    // A pre-commit start must not become the only row on the old epoch.
+    if op != "finish" {
+        if !id.is_empty() {
+            let mut pending = inner.pending_neutral.lock().expect("neutral compaction");
+            let entry = pending.entry(id).or_default();
+            if op == "start" {
+                entry.start = Some(body);
+            } else {
+                entry.parts.push(body);
+            }
+        }
+        queue_compaction_fallback(inner, event);
+        return Ok(());
+    }
+    let buffered = if id.is_empty() {
+        None
+    } else {
+        inner
+            .pending_neutral
+            .lock()
+            .expect("neutral compaction")
+            .remove(&id)
+    };
+    let mut rows = Vec::new();
+    if let Some(buffered) = buffered {
+        if let Some(start) = buffered.start {
+            rows.push(start);
+        }
+        rows.extend(buffered.parts);
+    }
+    rows.push(body);
+    for row in rows {
+        write_neutral(inner, epoch, row)?;
+    }
+    queue_compaction_fallback(inner, event);
+    Ok(())
+}
+
+fn write_neutral(inner: &SessionInner, epoch: u64, body: serde_json::Value) -> AcpResult<()> {
+    let session = inner.handle.session_path();
+    if crate::projection::consume_neutral_journal_fault(&session) {
+        return Err(ProtocolError::internal(
+            "injected history projection failure",
+        ));
+    }
+    let journal = chat::ProjectionJournal::open(&session)
+        .map_err(|_| ProtocolError::internal("history projection unavailable"))?;
+    journal
+        .append_public(
+            protocol::DisplayKind::Compaction,
+            protocol::DisplaySource {
+                owner: crate::factory::execution_owner(&inner.handle.session_id()),
+                history_epoch: epoch,
+            },
+            serde_json::json!({"neutralCompaction": body}),
+        )
+        .map(|_| ())
+        .map_err(|_| ProtocolError::internal("history projection persistence failed"))
+}
+
+fn neutral_body(event: &SessionEvent) -> Option<(u64, serde_json::Value)> {
+    match event {
+        SessionEvent::CompactionStarted { id, epoch, .. } => {
+            Some((*epoch, serde_json::json!({"op":"start","id":id})))
+        }
+        SessionEvent::CompactionSummary {
+            id,
+            text,
+            op,
+            epoch,
+        } => {
+            let op = match op {
+                shell::CompactionSummaryOp::Append => "chunk",
+                shell::CompactionSummaryOp::Replace => "replace",
+                shell::CompactionSummaryOp::Clear => "clear",
+            };
+            Some((*epoch, serde_json::json!({"op":op,"id":id,"text":text})))
+        }
+        SessionEvent::CompactionFinished {
+            id,
+            status,
+            error,
+            epoch,
+        } => {
+            let status = match status {
+                shell::CompactionTerminal::Completed => "completed",
+                shell::CompactionTerminal::Failed => "failed",
+                shell::CompactionTerminal::Cancelled => "cancelled",
+            };
+            Some((
+                *epoch,
+                serde_json::json!({"op":"finish","id":id,"status":status,"error":error}),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn queue_compaction_fallback(inner: &SessionInner, event: &SessionEvent) {
+    if client_observability(inner).compaction {
+        return;
+    }
+    match event {
+        SessionEvent::CompactionSummary {
+            text,
+            op: shell::CompactionSummaryOp::Replace,
+            ..
+        } => {
+            *inner.fallback_summary.lock().expect("fallback summary") = Some(text.clone());
+        }
+        SessionEvent::CompactionFinished { status, error, .. } => {
+            let summary = inner
+                .fallback_summary
+                .lock()
+                .expect("fallback summary")
+                .take();
+            let word = match status {
+                shell::CompactionTerminal::Completed => "completed",
+                shell::CompactionTerminal::Failed => "failed",
+                shell::CompactionTerminal::Cancelled => "cancelled",
+            };
+            let mut text = format!("Compaction {word}.");
+            if let Some(error) = error.as_ref().filter(|error| !error.is_empty()) {
+                text.push(' ');
+                text.push_str(error);
+            }
+            if let Some(summary) = summary.filter(|summary| !summary.is_empty()) {
+                text.push_str("\n\n");
+                text.push_str(&summary);
+            }
+            inner.pending_fallback.lock().expect("fallback").push(text);
+        }
+        _ => {}
+    }
+}
+
+fn queue_notice_fallback(inner: &SessionInner, event: &SessionEvent) {
+    if client_observability(inner).notices {
+        return;
+    }
+    if matches!(event, SessionEvent::ImagesOmitted) {
+        inner
+            .pending_fallback
+            .lock()
+            .expect("fallback")
+            .push("Images omitted for this model.".into());
+    }
+}
+
+async fn commit_pending_fallbacks(
+    inner: &Arc<SessionInner>,
+    tickets: &mut Vec<WriteTicket>,
+) -> AcpResult<()> {
+    let pending = std::mem::take(&mut *inner.pending_fallback.lock().expect("fallback"));
+    for text in pending {
+        let session = inner.handle.session_path();
+        let pushed = if crate::projection::consume_fallback_commit_fault(&session) {
+            Err(())
+        } else {
+            inner
+                .handle
+                .push_item(protocol::ConversationItem::assistant(text.clone(), vec![]))
+                .await
+                .map_err(|_| ())
+        };
+        if pushed.is_err() {
+            return Err(ProtocolError::internal("compaction fallback commit failed"));
+        }
+        let id = format!(
+            "fallback-{}",
+            inner.messages.fetch_add(1, Ordering::SeqCst) + 1
+        );
+        inner.skip_agent_journal.store(true, Ordering::SeqCst);
+        let ticket = if inner.protocol_v2.load(Ordering::SeqCst) {
+            let chunk =
+                v2::ContentChunk::new(v2::ContentBlock::Text(v2::TextContent::new(text)), id);
+            emit_v2(
+                inner,
+                &inner.handle.session_id(),
+                v2::SessionUpdate::AgentMessageChunk(chunk),
+            )
+        } else {
+            let chunk = v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(text)))
+                .message_id(v1::MessageId::new(id));
+            SessionCell {
+                inner: Arc::clone(inner),
+            }
+            .emit(
+                &v1::SessionId::new(inner.handle.session_id()),
+                v1::SessionUpdate::AgentMessageChunk(chunk),
+            )
+        };
+        match ticket {
+            Ok(Some(ticket)) => tickets.push(ticket),
+            Ok(None) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn flush_pending_journal(inner: &SessionInner) -> bool {
@@ -3204,13 +3632,15 @@ fn emit_config_once(
         }
         crate::ProtocolFlavor::V2 => {
             if start == 0 {
-                tickets.push(emit_v2(
+                if let Some(ticket) = emit_v2(
                     inner,
                     &session_id,
                     v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(
                         view.v2_options,
                     )),
-                )?);
+                )? {
+                    tickets.push(ticket);
+                }
             }
         }
     }

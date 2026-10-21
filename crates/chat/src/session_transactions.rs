@@ -1110,12 +1110,22 @@ fn child_fields(kind: &str) -> &'static [&'static str] {
         _ => &[],
     }
 }
+fn neutral_compaction_id(payload: &serde_json::Value) -> Option<&str> {
+    payload
+        .get("neutralCompaction")
+        .and_then(|body| body.get("id"))
+        .and_then(|id| id.as_str())
+}
+
 fn collect_projection_ids(
     payload: &serde_json::Value,
     root: &str,
     displays: &mut BTreeMap<String, String>,
     children: &mut BTreeMap<String, String>,
 ) {
+    if let Some(id) = neutral_compaction_id(payload) {
+        displays.entry(id.into()).or_insert_with(new_display_id);
+    }
     if payload["acpChildAssociation"]==1 {if let Some(id)=payload["wireId"].as_str(){children.entry(id.into()).or_insert_with(new_child_id);}return;}
     if payload["acpChild"]==1 {if let Some(id)=payload["sessionId"].as_str(){if id!=root {children.entry(id.into()).or_insert_with(new_child_id);}}}
     let Some((flavor, kind)) = update_schema(payload) else {
@@ -1169,6 +1179,11 @@ fn rewrite_field(object: &mut serde_json::Value, field: &str, ids: &BTreeMap<Str
     }
 }
 fn rewrite_projection(payload: &mut serde_json::Value, ids: &BTreeMap<String, String>) {
+    if payload.get("neutralCompaction").is_some() {
+        if let Some(body) = payload.get_mut("neutralCompaction") {
+            rewrite_field(body, "id", ids);
+        }
+    }
     if payload["acpChildAssociation"]==1 {rewrite_field(payload,"wireId",ids);return;}
     if payload["acpChild"]==1 {rewrite_field(payload,"sessionId",ids);rewrite_field(payload,"childSessionId",ids);}
     let Some((flavor, kind)) = update_schema(payload).map(|(f, k)| (f, k.to_string())) else {

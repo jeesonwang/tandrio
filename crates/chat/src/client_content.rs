@@ -280,6 +280,17 @@ pub(crate) fn verify_and_sweep(
         store.load_sync(&meta.content_ref)?;
         referenced.push(meta.content_ref.relative_path.clone());
     }
+    // Rewind history still names prompts removed from the live transcript.
+    // Their bytes must survive compaction or a later replay/rewind cannot load them.
+    for item in crate::persist::load_rewind_history(session) {
+        let ConversationItem::User(user) = item else {
+            continue;
+        };
+        let Some(meta) = &user.client_message else {
+            continue;
+        };
+        referenced.push(meta.content_ref.relative_path.clone());
+    }
     // A skipped terminated line may be the only copy of a content reference.
     if skipped_terminated_line || transcript_tail_is_torn(session)? {
         return Ok(());

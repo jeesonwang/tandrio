@@ -15,7 +15,9 @@ use super::commands::{
     merge_pending_transition, FollowUpRoute, PendingTurnTransition, RestoredQueueItem, SteerLease,
     SteerPayload, SteerResolveReason, TurnKey,
 };
-use super::compact::{compact_chat, CompactFailKind, CompactOutcome, SessionOperationGuard};
+use super::compact::{
+    compact_chat, format_unconfirmed, CompactFailKind, CompactOutcome, SessionOperationGuard,
+};
 use super::events::{SessionSendError, StopCause};
 use super::rewind_cmd::run_rewind;
 use super::route_bind::{
@@ -139,6 +141,8 @@ pub(crate) struct SessionActor {
     released_turns: HashSet<String>,
     /// Pauses automatic queue drain until the next real user prompt.
     waiting_user: bool,
+    /// The initial committed window is announced once even when it matches the route.
+    windows_announced: bool,
 }
 
 impl SessionActor {
@@ -207,6 +211,7 @@ impl SessionActor {
             released_turns: HashSet::new(),
             waiting_user,
             local_hold: None,
+            windows_announced: false,
         };
         actor.prime_initialize();
         actor
@@ -3349,7 +3354,7 @@ impl SessionActor {
             self.turn_ctx.provider_scope = scope;
             self.bind_catalog_provider_origin();
             self.turn_ctx.compact.clear_sticky();
-            self.note_runtime_windows();
+            self.note_windows_and_usage().await;
             let _ = respond_to.send(Ok(()));
             return;
         }
@@ -3406,23 +3411,29 @@ impl SessionActor {
         self.turn_ctx.sampling_blocked = false;
         self.bind_catalog_provider_origin();
         self.turn_ctx.compact.clear_sticky();
-        self.note_runtime_windows();
+        self.note_windows_and_usage().await;
         let _ = respond_to.send(Ok(()));
     }
 
-    fn note_runtime_windows(&mut self) {
+    /// Returns true when the committed window changed and usage must be refreshed.
+    fn note_runtime_windows(&mut self) -> bool {
         let context_window = self.turn_ctx.sampler.context_window();
         let max_completion_tokens = self.turn_ctx.sampler.max_completion_tokens();
         let sampler_model = self.turn_ctx.sampler.model();
         let Some(slot) = self.turn_ctx.live_route.clone() else {
-            return;
+            return false;
         };
         let changed = {
             let mut live = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if live.endpoint.model != sampler_model || live.model_id != sampler_model {
-                return;
-            }
-            if live.endpoint.context_window == context_window
+            let aligned = live.endpoint.model == sampler_model && live.model_id == sampler_model;
+            if !aligned {
+                // A later window belongs to the route only after that route is committed.
+                // The first announce is the sampler the session is already executing on.
+                if self.windows_announced {
+                    return false;
+                }
+                false
+            } else if live.endpoint.context_window == context_window
                 && live.endpoint.max_completion_tokens == max_completion_tokens
             {
                 false
@@ -3432,12 +3443,24 @@ impl SessionActor {
                 true
             }
         };
+        let first = !self.windows_announced;
+        if !(changed || first) {
+            return false;
+        }
         if changed {
             self.publish_live_config();
-            let _ = self.turn_ctx.events.send(SessionEvent::ModelWindows {
-                context_window,
-                max_completion_tokens,
-            });
+        }
+        self.windows_announced = true;
+        let _ = self.turn_ctx.events.send(SessionEvent::ModelWindows {
+            context_window,
+            max_completion_tokens,
+        });
+        changed
+    }
+
+    async fn note_windows_and_usage(&mut self) {
+        if self.note_runtime_windows() {
+            self.turn_ctx.emit_usage().await;
         }
     }
 
@@ -4298,6 +4321,12 @@ impl SessionActor {
             Ok(CompactOutcome::NothingToCompact) => Ok(false),
             Ok(CompactOutcome::Cancelled) => Err("compact cancelled".into()),
             Ok(CompactOutcome::Failed { message, .. }) => Err(message),
+            Ok(CompactOutcome::Unconfirmed {
+                id,
+                message,
+                terminal_undelivered,
+                ..
+            }) => Err(format_unconfirmed(id, message, terminal_undelivered)),
             Err(error) => Err(error.to_string()),
         };
         let _ = respond_to.send(command_result);
@@ -4380,7 +4409,7 @@ impl SessionActor {
                     }
                     changed = windows.changed(), if windows_open => {
                         match changed {
-                            Ok(()) => self.note_runtime_windows(),
+                            Ok(()) => self.note_windows_and_usage().await,
                             Err(_) => windows_open = false,
                         }
                         continue;

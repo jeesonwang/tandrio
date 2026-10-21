@@ -31,16 +31,20 @@ pub use commands::{
     RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot, SessionCommand, SteerLease,
     SteerPayload, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
 };
-pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
+pub use compact::{
+    fail_next_compaction_identity, script_compaction_notify_faults, CompactionNotifyFault,
+    COMPACTION_TERMINAL_UNDELIVERED, SUMMARY_BUDGET_RESERVE_TOKENS,
+};
 
 /// `shutdown_running` emits this as `TurnOutcome::Error`. It is an internal
 /// stop, not a model failure the parent can reload.
 pub(crate) const SHUTDOWN_TURN_ERROR: &str = "session shut down";
 pub use compact_policy::CompactPolicy;
 pub use events::{
-    session_event_channel, EventDeliveryPolicy, EventWriteToken, QueuedKind, QueuedPromptView,
-    SessionEvent, SessionEventReceiver, SessionEventSender, SessionOperation, StopCause,
-    SubagentWriteReceipt, SubagentWriteStatus, SubscribeError,
+    session_event_channel, CompactionSummaryOp, CompactionTerminal, EventDeliveryPolicy,
+    EventWriteToken, QueuedKind, QueuedPromptView, SessionEvent, SessionEventReceiver,
+    SessionEventSender, SessionOperation, StopCause, SubagentWriteReceipt, SubagentWriteStatus,
+    SubscribeError,
 };
 pub(crate) use events::{SessionSendError, WeakSessionEventSender};
 pub use handle::{
@@ -495,6 +499,13 @@ impl TurnCtx {
         let context = crate::skill_extension_context(&self.extensions.skills());
         let estimate = chat::estimate_items_tokens_with_extension_context(&items, &context);
         let used = ledger.effective_input_tokens(estimate);
+        // The window is the sampler the session is executing on. Sending it
+        // with used lets a subscriber that missed the startup announce pair them,
+        // and a changed window stays unpublished until this fresh used value.
+        let _ = self.events.send(SessionEvent::ModelWindows {
+            context_window: self.sampler.context_window(),
+            max_completion_tokens: self.sampler.max_completion_tokens(),
+        });
         let _ = self.events.send(SessionEvent::Usage { used_tokens: used });
     }
 }

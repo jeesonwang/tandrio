@@ -269,7 +269,9 @@ mod tests {
     fn shared_parser_preserves_whitespace_and_permissive_commands() {
         assert!(matches!(parse_input("\t \n"), ParsedInput::Empty));
         assert!(matches!(parse_input(" /help  "), ParsedInput::Prompt(s) if s == " /help"));
-        assert!(matches!(parse_input("hello  world\n"), ParsedInput::Prompt(s) if s == "hello  world"));
+        assert!(
+            matches!(parse_input("hello  world\n"), ParsedInput::Prompt(s) if s == "hello  world")
+        );
         for (line, expected) in [
             ("/help ignored", "Help"),
             ("/quit ignored", "Exit"),

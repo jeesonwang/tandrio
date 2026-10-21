@@ -646,7 +646,7 @@ impl ChatStateHandle {
         snapshot: CompactSnapshot,
         candidate: Vec<ConversationItem>,
         budget: CompactCommitBudget,
-    ) -> ChatResult<Vec<ConversationItem>> {
+    ) -> ChatResult<crate::CommittedCompaction> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::CommitCompact {

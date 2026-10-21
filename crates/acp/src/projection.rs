@@ -14,6 +14,36 @@ pub fn fail_next_journal_appends(session: &Path, count: usize) {
         .lock()
         .expect("journal append faults")
         .insert(session.to_path_buf(), count);
+    neutral_journal_faults()
+        .lock()
+        .expect("neutral journal faults")
+        .insert(session.to_path_buf(), count);
+}
+
+fn neutral_journal_faults() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static FAULTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn consume_neutral_journal_fault(session: &Path) -> bool {
+    take_fault(neutral_journal_faults(), session)
+}
+
+/// Test seam. The next fallback assistant commits fail instead of being skipped.
+pub fn fail_next_fallback_commits(session: &Path, count: usize) {
+    fallback_commit_faults()
+        .lock()
+        .expect("fallback commit faults")
+        .insert(session.to_path_buf(), count);
+}
+
+fn fallback_commit_faults() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static FAULTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn consume_fallback_commit_fault(session: &Path) -> bool {
+    take_fault(fallback_commit_faults(), session)
 }
 
 fn journal_append_faults() -> &'static Mutex<HashMap<PathBuf, usize>> {
@@ -141,9 +171,11 @@ fn append_child_payload(session: &Path, payload: &Value) -> crate::AcpResult<()>
 }
 
 fn take_journal_append_fault(session: &Path) -> bool {
-    let mut faults = journal_append_faults()
-        .lock()
-        .expect("journal append faults");
+    take_fault(journal_append_faults(), session)
+}
+
+fn take_fault(faults: &Mutex<HashMap<PathBuf, usize>>, session: &Path) -> bool {
+    let mut faults = faults.lock().expect("journal append faults");
     let Some(left) = faults.get_mut(session) else {
         return false;
     };
@@ -307,6 +339,19 @@ pub(crate) async fn snapshot_budgeted(
     let mut previous_turn = None;
     for row in rows {
         if row.source.history_epoch != epoch {
+            continue;
+        }
+        if let Some(neutral) = row.payload.get("neutralCompaction") {
+            for update in crate::observability::neutral_compaction(neutral) {
+                updates.push(ReplayRecord {
+                    turn_id: row.source.owner.turn_id.clone(),
+                    update,
+                    covered_items: None,
+                    native: None,
+                    display_id: None,
+                    before_assistant: None,
+                });
+            }
             continue;
         }
         if row.payload.get("nativeProjection").is_some() {

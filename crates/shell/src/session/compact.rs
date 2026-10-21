@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chat::{
@@ -17,7 +17,7 @@ use tools::{
     parse_agents_md_discovery_reminder, workspace_display_path, TaskSnapshot, AGENTS_MD_FILENAME,
 };
 
-use super::events::SessionSendError;
+use super::events::{CompactionSummaryOp, CompactionTerminal, SessionSendError};
 use super::turn::{drain_sample, fail_content_budget, CurrentRequestGuard, SampleOut};
 use super::{
     session_event_channel, SessionEvent, SessionEventSender, SessionOperation, TurnCtx, TurnOutcome,
@@ -69,11 +69,53 @@ pub enum CompactFailKind {
     Size,
 }
 
+/// Injected failure for one compaction lifecycle send. Empty script entries pass through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionNotifyFault {
+    Budget,
+    Closed,
+}
+
+static NOTIFY_SCRIPT: Mutex<VecDeque<Option<CompactionNotifyFault>>> = Mutex::new(VecDeque::new());
+static IDENTITY_FAULTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Test seam. The next compaction lifecycle sends use this script, then real delivery resumes.
+pub fn script_compaction_notify_faults(script: Vec<Option<CompactionNotifyFault>>) {
+    *NOTIFY_SCRIPT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = VecDeque::from(script);
+}
+
+/// Test seam. The next `display_id(Compaction)` allocations fail before a lifecycle starts.
+pub fn fail_next_compaction_identity(count: usize) {
+    IDENTITY_FAULTS.store(count, Ordering::SeqCst);
+}
+
+fn scripted_notify_fault() -> Result<(), CompactionNotifyFault> {
+    match NOTIFY_SCRIPT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .pop_front()
+    {
+        Some(Some(fault)) => Err(fault),
+        Some(None) | None => Ok(()),
+    }
+}
+
+fn consume_identity_fault() -> bool {
+    IDENTITY_FAULTS
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+            count.checked_sub(1)
+        })
+        .is_ok()
+}
+
 pub(crate) enum CompactOutcome {
     Compacted {
         before_tokens: u64,
         after_tokens: u64,
         request_tokens: u64,
+        retained_summary: Option<String>,
     },
     NothingToCompact,
     Cancelled,
@@ -81,7 +123,20 @@ pub(crate) enum CompactOutcome {
         message: String,
         kind: CompactFailKind,
     },
+    /// Commit or lifecycle receipt is not a clean success. `committed` is set
+    /// only after `commit_compact` has already returned.
+    /// `terminal_undelivered` means the client still has no terminal, so the
+    /// connection must close instead of staying on `in_progress`.
+    Unconfirmed {
+        id: String,
+        message: String,
+        committed: bool,
+        terminal_undelivered: bool,
+    },
 }
+
+/// Present in the command or turn error when the terminal notification never left.
+pub const COMPACTION_TERMINAL_UNDELIVERED: &str = "compaction terminal undelivered";
 
 pub async fn compact_chat(
     ctx: &TurnCtx,
@@ -104,14 +159,35 @@ pub async fn compact_chat(
         });
     }
     let started_at = Instant::now();
-    let compaction_id = ctx
-        .events
-        .display_id(protocol::DisplayKind::Compaction)
-        .ok();
-    if let Some((id, source)) = compaction_id.clone() {
-        let _ = ctx
-            .events
-            .send(SessionEvent::CompactionStarted { id, source });
+    if consume_identity_fault() {
+        return Ok(CompactOutcome::Failed {
+            message: "compaction identity failed".into(),
+            kind: CompactFailKind::Transient,
+        });
+    }
+    let (id, source) = match ctx.events.display_id(protocol::DisplayKind::Compaction) {
+        Ok(pair) => pair,
+        Err(message) => {
+            return Ok(CompactOutcome::Failed {
+                message: format!("compaction identity failed: {message}"),
+                kind: CompactFailKind::Transient,
+            });
+        }
+    };
+    let epoch = ctx.events.history_epoch();
+    if let Err(fault) = deliver_compaction(
+        ctx,
+        cancel,
+        SessionEvent::CompactionStarted {
+            id: id.clone(),
+            source,
+            epoch,
+        },
+    ) {
+        return Ok(CompactOutcome::Failed {
+            message: notify_message(fault).into(),
+            kind: CompactFailKind::Transient,
+        });
     }
     let guard = SessionOperationGuard::start(ctx.events.clone(), SessionOperation::Compacting);
     let before_tokens = estimated_context_tokens(ctx, tools, extension_context).await?;
@@ -131,35 +207,201 @@ pub async fn compact_chat(
     )
     .await;
     drop(guard);
-    if let Ok(CompactOutcome::Compacted {
-        before_tokens,
-        after_tokens,
-        ..
-    }) = &result
-    {
-        let _ = ctx.events.send(SessionEvent::CompactionCompleted {
-            elapsed: started_at.elapsed(),
-            before_tokens: *before_tokens,
-            after_tokens: *after_tokens,
-        });
-        if let Some((id, _)) = compaction_id {
-            let summary = format!("{before_tokens} -> {after_tokens}");
-            if let Err(SessionSendError::Budget(_)) =
-                ctx.events.send(SessionEvent::CompactionSummary {
-                    id: id.clone(),
-                    text: summary,
-                })
-            {
-                fail_content_budget(ctx, cancel);
-                return Ok(CompactOutcome::Failed {
-                    message: "content budget exceeded".into(),
-                    kind: CompactFailKind::Transient,
-                });
+    let epoch = ctx.events.history_epoch();
+    match result {
+        Ok(CompactOutcome::Compacted {
+            before_tokens,
+            after_tokens,
+            request_tokens,
+            retained_summary,
+        }) => {
+            if let Some(summary) = retained_summary.as_ref() {
+                if let Err(fault) = deliver_compaction(
+                    ctx,
+                    cancel,
+                    SessionEvent::CompactionSummary {
+                        id: id.clone(),
+                        text: summary.clone(),
+                        op: CompactionSummaryOp::Replace,
+                        epoch,
+                    },
+                ) {
+                    return Ok(unconfirmed_receipt(ctx, cancel, id, epoch, fault));
+                }
             }
-            let _ = ctx.events.send(SessionEvent::CompactionFinished { id });
+            if let Err(fault) = deliver_compaction(
+                ctx,
+                cancel,
+                SessionEvent::CompactionFinished {
+                    id: id.clone(),
+                    status: CompactionTerminal::Completed,
+                    error: None,
+                    epoch,
+                },
+            ) {
+                return Ok(unconfirmed_receipt(ctx, cancel, id, epoch, fault));
+            }
+            let _ = ctx.events.send(SessionEvent::CompactionCompleted {
+                elapsed: started_at.elapsed(),
+                before_tokens,
+                after_tokens,
+            });
+            Ok(CompactOutcome::Compacted {
+                before_tokens,
+                after_tokens,
+                request_tokens,
+                retained_summary,
+            })
+        }
+        Ok(CompactOutcome::Failed { message, kind }) => Ok(finish_known(
+            ctx,
+            cancel,
+            id,
+            epoch,
+            CompactionTerminal::Failed,
+            Some(message.clone()),
+            CompactOutcome::Failed { message, kind },
+            false,
+        )),
+        Ok(CompactOutcome::Cancelled) => Ok(finish_known(
+            ctx,
+            cancel,
+            id,
+            epoch,
+            CompactionTerminal::Cancelled,
+            None,
+            CompactOutcome::Cancelled,
+            false,
+        )),
+        Ok(CompactOutcome::NothingToCompact) => Ok(CompactOutcome::NothingToCompact),
+        Ok(outcome @ CompactOutcome::Unconfirmed { .. }) => Ok(outcome),
+        Err(error) => {
+            let message = error.to_string();
+            match finish_known(
+                ctx,
+                cancel,
+                id,
+                epoch,
+                CompactionTerminal::Failed,
+                Some(message.clone()),
+                CompactOutcome::Failed {
+                    message,
+                    kind: CompactFailKind::Transient,
+                },
+                false,
+            ) {
+                CompactOutcome::Failed { .. } => Err(error),
+                other => Ok(other),
+            }
         }
     }
-    result
+}
+
+fn finish_known(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    id: String,
+    epoch: u64,
+    status: CompactionTerminal,
+    error: Option<String>,
+    confirmed: CompactOutcome,
+    committed: bool,
+) -> CompactOutcome {
+    let detail = error.clone().unwrap_or_else(|| match status {
+        CompactionTerminal::Cancelled => "compact cancelled".into(),
+        CompactionTerminal::Failed => "compaction failed".into(),
+        CompactionTerminal::Completed => "compaction completed".into(),
+    });
+    match deliver_compaction(
+        ctx,
+        cancel,
+        SessionEvent::CompactionFinished {
+            id: id.clone(),
+            status,
+            error,
+            epoch,
+        },
+    ) {
+        Ok(()) => confirmed,
+        Err(fault) => CompactOutcome::Unconfirmed {
+            id,
+            message: format!("{detail}; {}", notify_message(fault)),
+            committed,
+            terminal_undelivered: true,
+        },
+    }
+}
+
+/// Summary or completed terminal did not land. Try one non-completed terminal
+/// so the client is not left on `in_progress`, and keep the same operation id.
+fn unconfirmed_receipt(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    id: String,
+    epoch: u64,
+    fault: CompactionNotifyFault,
+) -> CompactOutcome {
+    let message = format!("compaction receipt unconfirmed: {}", notify_message(fault));
+    let (message, terminal_undelivered) = match deliver_compaction(
+        ctx,
+        cancel,
+        SessionEvent::CompactionFinished {
+            id: id.clone(),
+            status: CompactionTerminal::Failed,
+            error: Some(message.clone()),
+            epoch,
+        },
+    ) {
+        Ok(()) => (message, false),
+        Err(terminal) => (format!("{message}; {}", notify_message(terminal)), true),
+    };
+    CompactOutcome::Unconfirmed {
+        id,
+        message,
+        committed: true,
+        terminal_undelivered,
+    }
+}
+
+pub(crate) fn format_unconfirmed(
+    id: String,
+    message: String,
+    terminal_undelivered: bool,
+) -> String {
+    let mut text = format!("{message}; operation {id}");
+    if terminal_undelivered {
+        text.push_str("; ");
+        text.push_str(COMPACTION_TERMINAL_UNDELIVERED);
+    }
+    text
+}
+
+fn notify_message(fault: CompactionNotifyFault) -> &'static str {
+    match fault {
+        CompactionNotifyFault::Budget => "content budget exceeded",
+        CompactionNotifyFault::Closed => "compaction notification closed",
+    }
+}
+
+fn deliver_compaction(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    event: SessionEvent,
+) -> Result<(), CompactionNotifyFault> {
+    if let Err(fault) = scripted_notify_fault() {
+        if fault == CompactionNotifyFault::Budget {
+            fail_content_budget(ctx, cancel);
+        }
+        return Err(fault);
+    }
+    match ctx.events.send(event) {
+        Ok(()) => Ok(()),
+        Err(SessionSendError::Budget(_)) => {
+            fail_content_budget(ctx, cancel);
+            Err(CompactionNotifyFault::Budget)
+        }
+        Err(SessionSendError::Closed(_)) => Err(CompactionNotifyFault::Closed),
+    }
 }
 
 async fn estimated_context_tokens(
@@ -624,9 +866,9 @@ async fn compact_full_replace(
         }),
     };
     let committed = ctx.chat.commit_compact(snapshot, fitted, budget).await?;
-    if let Ok(epoch) = ctx.chat.history_epoch().await {
-        ctx.events.set_history_epoch(epoch);
-    }
+    ctx.events.set_history_epoch(committed.epoch);
+    let retained_summary = committed.retained_summary;
+    let committed = committed.items;
     let request_tokens = estimate_candidate_request_tokens(
         &committed,
         tools,
@@ -643,6 +885,7 @@ async fn compact_full_replace(
         before_tokens,
         after_tokens,
         request_tokens,
+        retained_summary,
     })
 }
 
