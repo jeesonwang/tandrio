@@ -482,7 +482,12 @@ impl SubagentProjection {
                             .is_some_and(|k| k.starts_with("tool_call"))
                         {
                             if index >= child.body_sent {
-                                tickets.push(self.send(&root, &root.session_id(), child, update)?);
+                                tickets.push(self.send(
+                                    &root,
+                                    &root.session_id(),
+                                    child,
+                                    update,
+                                )?);
                                 child.body_sent = index + 1;
                             }
                             index += 1;

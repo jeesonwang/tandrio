@@ -285,6 +285,7 @@ fn tool_item(id: &str, content: &str, images: Vec<ImageRef>) -> ConversationItem
         ok: None,
         display: None,
         outcome: None,
+        control: None,
     })
 }
 

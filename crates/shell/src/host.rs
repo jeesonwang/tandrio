@@ -11,7 +11,7 @@ use crate::session::{
 };
 use agent::{Agent, AgentBuilder, AgentDefinition, DelegationPromptMode, PermissionMode};
 use chat::ChatStateHandle;
-use mcp::{McpRuntime, McpRuntimeBinding, McpServerConfig};
+use mcp::{McpInteractionHandler, McpRuntime, McpRuntimeBinding, McpServerConfig};
 use protocol::{ProviderScope, RouteItem, ThinkingLevel, WorkspaceIdentity};
 use sampler::{SamplerConfig, SamplerHandle};
 use skills::{DiscoveryRoots, DiscoverySource, SkillsConfig};
@@ -51,11 +51,12 @@ pub struct SessionInheritance {
     pub backends: ToolBackends,
     pub budget: Option<Arc<protocol::ContentBudget>>,
     pub discovery: Option<Arc<dyn DiscoverySource>>,
+    pub interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
 }
 
 #[derive(Clone)]
 pub struct SessionWiring {
-    resident_budget:Option<Arc<protocol::ContentBudget>>,
+    resident_budget: Option<Arc<protocol::ContentBudget>>,
     pub provider_scope: ProviderScope,
     pub policy: SessionPolicy,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -82,7 +83,7 @@ pub struct SessionWiring {
     child_config_resolver: Option<Arc<dyn ChildConfigResolver>>,
     subagent_origins: SubagentOrigins,
     child_sampler_factory: Option<ChildSamplerFactory>,
-    child_turn_admission:Option<Arc<dyn Fn(&ProviderScope)->Result<(),String>+Send+Sync>>,
+    child_turn_admission: Option<Arc<dyn Fn(&ProviderScope) -> Result<(), String> + Send + Sync>>,
     child_observer: Option<ChildSessionObserver>,
     sampler_override: Arc<Mutex<Option<SamplerHandle>>>,
     prepared_subagent_boot: Arc<Mutex<Option<SubagentBoot>>>,
@@ -92,14 +93,19 @@ pub struct SessionWiring {
     workspace: Option<WorkspaceIdentity>,
     backends: Option<ToolBackends>,
     storage: Option<chat::SessionStorageLayout>,
+    interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
+    mcp_interaction: Option<Arc<dyn McpInteractionHandler>>,
 }
 
 impl SessionWiring {
-    pub fn with_resident_budget(mut self,budget:Arc<protocol::ContentBudget>)->Self{self.resident_budget=Some(budget);self}
+    pub fn with_resident_budget(mut self, budget: Arc<protocol::ContentBudget>) -> Self {
+        self.resident_budget = Some(budget);
+        self
+    }
 
     pub fn new(provider_scope: ProviderScope) -> Self {
         Self {
-            resident_budget:None,
+            resident_budget: None,
             provider_scope,
             policy: SessionPolicy::default(),
             mcp_servers: BTreeMap::new(),
@@ -120,7 +126,7 @@ impl SessionWiring {
             child_config_resolver: None,
             subagent_origins: SubagentOrigins::default(),
             child_sampler_factory: None,
-            child_turn_admission:None,
+            child_turn_admission: None,
             child_observer: None,
             sampler_override: Arc::new(Mutex::new(None)),
             prepared_subagent_boot: Arc::new(Mutex::new(None)),
@@ -129,7 +135,22 @@ impl SessionWiring {
             workspace: None,
             backends: None,
             storage: None,
+            interaction: None,
+            mcp_interaction: None,
         }
+    }
+
+    pub fn with_mcp_interaction(mut self, interaction: Arc<dyn McpInteractionHandler>) -> Self {
+        self.mcp_interaction = Some(interaction);
+        self
+    }
+
+    pub fn with_interaction(
+        mut self,
+        interaction: Arc<dyn tools::interaction::InteractionHandle>,
+    ) -> Self {
+        self.interaction = Some(interaction);
+        self
     }
 
     pub fn with_backends(mut self, workspace: WorkspaceIdentity, backends: ToolBackends) -> Self {
@@ -180,7 +201,13 @@ impl SessionWiring {
         self
     }
 
-    pub fn with_child_turn_admission<F>(mut self,check:F)->Self where F:Fn(&ProviderScope)->Result<(),String>+Send+Sync+'static {self.child_turn_admission=Some(Arc::new(check));self}
+    pub fn with_child_turn_admission<F>(mut self, check: F) -> Self
+    where
+        F: Fn(&ProviderScope) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.child_turn_admission = Some(Arc::new(check));
+        self
+    }
 
     pub fn with_child_sampler_factory<F>(mut self, factory: F) -> Self
     where
@@ -410,7 +437,7 @@ fn finish_session(
             wiring.skill_home,
             wiring.skill_config_dir,
         );
-        if !wiring.mcp_bindings.is_empty() {
+        if runtime.mcp.is_some() || !wiring.mcp_bindings.is_empty() {
             let injected_names: std::collections::HashSet<_> = wiring
                 .mcp_bindings
                 .iter()
@@ -431,6 +458,11 @@ fn finish_session(
                 bindings,
                 cwd.clone(),
             )));
+        }
+        if let Some(handler) = wiring.mcp_interaction.clone() {
+            if let Some(mcp) = &runtime.mcp {
+                mcp.set_interaction(handler);
+            }
         }
         let ops = match runtime.mcp {
             Some(mcp) => ExtensionOps::from_runtime(mcp),
@@ -532,6 +564,9 @@ pub(crate) async fn load_child_chat(
     }
     let agent = builder.build();
     let bridge = Arc::clone(&agent.tools);
+    if let Some(interaction) = inherited.as_ref().and_then(|item| item.interaction.clone()) {
+        bridge.set_interaction(interaction);
+    }
     let chat = if reload {
         ChatStateHandle::load_with_environment(
             session_path,
@@ -582,7 +617,10 @@ pub(crate) fn finish_child_session(
     }
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
     let (event_tx, event_rx) = session_event_channel();
-    if matches!(&delivery,EventDeliveryPolicy::Reliable(_)){let native=session_stem(&chat.path());event_tx.bind_identity(&native,&native,&chat.path(),0);}
+    if matches!(&delivery, EventDeliveryPolicy::Reliable(_)) {
+        let native = session_stem(&chat.path());
+        event_tx.bind_identity(&native, &native, &chat.path(), 0);
+    }
     let event_tx = event_tx.with_policy(delivery.clone());
     let rewind = Arc::new(
         RewindState::new(chat.path()).with_writable_roots(config.policy.writable_roots.clone()),
@@ -791,6 +829,9 @@ impl AgentHost {
                 .as_ref()
                 .map(|(_, paths, chain)| (paths.clone(), None, chain.clone())),
         );
+        if let Some(interaction) = wiring.interaction.clone() {
+            built.bridge.set_interaction(interaction);
+        }
         let resuming = resume_path.is_some();
         let chat = match resume_path {
             Some(path) => ChatStateHandle::load_with_environment(
@@ -1096,7 +1137,9 @@ fn bind_subagent_manager(
     if let Some(inherited) = handle.inheritance() {
         factory = factory.with_inherited(inherited);
     }
-    if let Some(check)=wiring.child_turn_admission.clone(){factory=factory.with_turn_admission(move |scope|check(scope));}
+    if let Some(check) = wiring.child_turn_admission.clone() {
+        factory = factory.with_turn_admission(move |scope| check(scope));
+    }
     if let Some(make) = wiring.child_sampler_factory.clone() {
         factory = factory.with_sampler_factory(move |config| make(config));
     }

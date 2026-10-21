@@ -116,7 +116,7 @@ pub struct SubagentAssociation {
     pub history_path: Option<std::path::PathBuf>,
     pub history_only: bool,
     pub cancellable: bool,
-    pub active_turn_id:Option<String>,
+    pub active_turn_id: Option<String>,
     pub snapshot: SubagentSnapshot,
 }
 pub struct SubagentAssociations {
@@ -150,11 +150,23 @@ pub enum SubagentError {
 
 #[async_trait]
 pub trait SubagentControl: Send + Sync {
-    async fn associations(&self, _budget: Option<Arc<protocol::ContentBudget>>) -> Result<SubagentAssociations, SubagentError> {
-        Ok(SubagentAssociations { entries: Vec::new(), reservations: Vec::new() })
+    async fn associations(
+        &self,
+        _budget: Option<Arc<protocol::ContentBudget>>,
+    ) -> Result<SubagentAssociations, SubagentError> {
+        Ok(SubagentAssociations {
+            entries: Vec::new(),
+            reservations: Vec::new(),
+        })
     }
 
-    fn association_transcript(&self, _association: &SubagentAssociation, _budget: &Arc<protocol::ContentBudget>) -> Result<(Vec<ConversationItem>, protocol::ContentReservation), SubagentError> { Err(SubagentError::NotFound) }
+    fn association_transcript(
+        &self,
+        _association: &SubagentAssociation,
+        _budget: &Arc<protocol::ContentBudget>,
+    ) -> Result<(Vec<ConversationItem>, protocol::ContentReservation), SubagentError> {
+        Err(SubagentError::NotFound)
+    }
 
     async fn freeze_for_fork(
         &self,

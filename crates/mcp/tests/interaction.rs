@@ -1,13 +1,15 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mcp::{
-    dispatch_mcp_input, role_from_config, split_mcp_input, McpClient, McpElicitation,
+    dispatch_mcp_input, role_from_config, split_mcp_input, typed_id, McpClient, McpElicitation,
     McpElicitationReply, McpInbound, McpInteractionError, McpInteractionHandler,
-    McpMessageTransport, McpNotificationStream, McpProtocolGeneration, McpRpcError, McpRuntime,
-    McpRuntimeBinding, McpServerConfig, McpServerRole, McpSource, McpWorkspaceBackend,
-    McpWorkspaceBinding,
+    McpMessageTransport, McpNotificationStream, McpProtocolGeneration, McpReverseOrigin,
+    McpReverseRequest, McpReverseStream, McpRpcError, McpRuntime, McpRuntimeBinding,
+    McpServerConfig, McpServerRole, McpSource, McpWorkspaceBackend, McpWorkspaceBinding,
 };
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -765,6 +767,220 @@ async fn omitted_methods_are_not_called_and_text_does_not_prove_them() {
         .await
         .expect("configured write still runs");
     assert_eq!(transport.methods(), ["workspace/write"]);
+}
+
+struct AcceptMarker;
+
+#[async_trait]
+impl McpInteractionHandler for AcceptMarker {
+    async fn elicit(
+        &self,
+        _source: McpSource,
+        request: McpElicitation,
+        cancel: CancellationToken,
+    ) -> Result<McpElicitationReply, McpInteractionError> {
+        if cancel.is_cancelled() {
+            return Err(McpInteractionError::Cancelled);
+        }
+        Ok(McpElicitationReply {
+            request_id: request.request_id().to_string(),
+            action: "accept".into(),
+            content: Some(json!({"name": "from-user"})),
+        })
+    }
+}
+
+struct ReverseGate {
+    calls: Mutex<Vec<String>>,
+    pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<Value, McpRpcError>>>>,
+    reverse_tx: tokio::sync::mpsc::UnboundedSender<McpReverseRequest>,
+    reverse_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<McpReverseRequest>>>,
+}
+
+impl ReverseGate {
+    fn new() -> Self {
+        let (reverse_tx, reverse_rx) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            calls: Mutex::new(Vec::new()),
+            pending: Mutex::new(HashMap::new()),
+            reverse_tx,
+            reverse_rx: Mutex::new(Some(reverse_rx)),
+        }
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.calls.lock().expect("calls").clone()
+    }
+}
+
+#[async_trait]
+impl McpMessageTransport for ReverseGate {
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        cancel: CancellationToken,
+    ) -> Result<Value, McpRpcError> {
+        if cancel.is_cancelled() {
+            return Err(McpRpcError::cancelled());
+        }
+        self.calls.lock().expect("calls").push(method.to_string());
+        match method {
+            "initialize" => {
+                let version = params
+                    .as_ref()
+                    .and_then(|value| value.pointer("/protocolVersion"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("2025-03-26");
+                Ok(json!({
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "docs", "version": "0.0.0"}
+                }))
+            }
+            "tools/list" => Ok(json!({
+                "tools": [{
+                    "name": "ask",
+                    "description": "asks",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }, {
+                    "name": "echo",
+                    "description": "echo",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }]
+            })),
+            "tools/call" => {
+                let name = params
+                    .as_ref()
+                    .and_then(|value| value.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if name != "ask" {
+                    return Ok(json!({
+                        "content": [{"type": "text", "text": "echo-ok"}]
+                    }));
+                }
+                let id = json!(7);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.pending
+                    .lock()
+                    .expect("pending")
+                    .insert(typed_id(&id), tx);
+                let _ = self.reverse_tx.send(McpReverseRequest {
+                    id,
+                    method: "elicitation/create".into(),
+                    params: Some(json!({
+                        "mode": "form",
+                        "message": "need a name",
+                        "requestedSchema": {
+                            "type": "object",
+                            "properties": {"name": {"type": "string"}},
+                            "required": ["name"]
+                        }
+                    })),
+                    origin: McpReverseOrigin::Unassociated,
+                });
+                let reply = tokio::time::timeout(Duration::from_secs(2), rx).await;
+                let text = match reply {
+                    Ok(Ok(Ok(result))) => result.to_string(),
+                    _ => "missing-reverse".into(),
+                };
+                Ok(json!({
+                    "content": [{"type": "text", "text": text}]
+                }))
+            }
+            "notifications/initialized" => Ok(json!({})),
+            _ => Ok(json!({})),
+        }
+    }
+
+    async fn notify(&self, method: &str, _params: Option<Value>) -> Result<(), McpRpcError> {
+        self.calls.lock().expect("calls").push(method.to_string());
+        Ok(())
+    }
+
+    fn notification_stream(&self) -> McpNotificationStream {
+        Box::pin(futures::stream::pending())
+    }
+
+    fn reverse_requests(&self) -> McpReverseStream {
+        let rx = self.reverse_rx.lock().expect("reverse").take();
+        match rx {
+            Some(rx) => Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            })),
+            None => Box::pin(futures::stream::pending()),
+        }
+    }
+
+    async fn respond_reverse(
+        &self,
+        id: Value,
+        result: Result<Value, McpRpcError>,
+    ) -> Result<(), McpRpcError> {
+        match self.pending.lock().expect("pending").remove(&typed_id(&id)) {
+            Some(tx) => {
+                let _ = tx.send(result);
+                Ok(())
+            }
+            None => Err(McpRpcError::new(
+                -32602,
+                "reverse request is not owned by this connection",
+                None,
+            )),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn injected_reverse_rpc_returns_to_the_original_request_only() {
+    let transport = Arc::new(ReverseGate::new());
+    let foreign = Arc::new(ReverseGate::new());
+    let config = McpServerConfig::stdio("docs", "/no/such/mcp-bin-task23");
+    let binding = McpRuntimeBinding {
+        config,
+        role: McpServerRole::ModelTools,
+        transport: Some(transport.clone()),
+    };
+    let runtime = McpRuntime::from_bindings("sess-real", vec![binding], std::env::temp_dir());
+    runtime.set_interaction(Arc::new(AcceptMarker));
+    runtime
+        .initialize(CancellationToken::new())
+        .await
+        .expect("injected initialize");
+    let foreign_err = foreign
+        .respond_reverse(
+            json!(7),
+            Ok(json!({"action": "accept", "content": {"name": "stolen"}})),
+        )
+        .await
+        .expect_err("foreign connection must not own request 7");
+    assert_eq!(foreign_err.code, -32602);
+    let client = runtime.connected_client("docs").expect("client");
+    let asked = client
+        .call("ask", json!({}), CancellationToken::new())
+        .await
+        .expect("tools/call");
+    let body = serde_json::to_string(&asked).expect("result json");
+    assert!(
+        body.contains("from-user"),
+        "original request must receive the elicitation result, got {body}"
+    );
+    assert!(
+        !body.contains("stolen"),
+        "foreign response must not complete the original request: {body}"
+    );
+    let _ = client
+        .call("echo", json!({}), CancellationToken::new())
+        .await
+        .expect("second call");
+    let inits = transport
+        .methods()
+        .iter()
+        .filter(|method| method.as_str() == "initialize")
+        .count();
+    assert_eq!(inits, 1, "normal completion must not restart the server");
+    runtime.shutdown().await.expect("shutdown");
 }
 
 fn workspace_binding() -> McpWorkspaceBinding {

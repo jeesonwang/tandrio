@@ -55,52 +55,83 @@ impl CommandCatalog {
 }
 
 fn commands_from_skills(skills: &[SkillInfo]) -> Vec<AvailableCommand> {
-        let mut commands: Vec<_> = BUILTINS
-            .iter()
-            .map(|(name, description, hint)| AvailableCommand {
-                name: (*name).to_string(),
-                description: (*description).to_string(),
-                hint: hint.map(str::to_string),
-            })
-            .collect();
-        for skill in skills {
-            if !skill.enabled || !skill.user_invocable {
-                continue;
-            }
-            if BUILTIN_SLASH_NAMES.contains(&skill.name.as_str()) {
-                continue;
-            }
-            commands.push(AvailableCommand {
-                name: skill.name.clone(),
-                description: skill.description.clone(),
-                hint: skill.argument_hint.clone().or_else(|| Some("[args]".into())),
-            });
+    let mut commands: Vec<_> = BUILTINS
+        .iter()
+        .map(|(name, description, hint)| AvailableCommand {
+            name: (*name).to_string(),
+            description: (*description).to_string(),
+            hint: hint.map(str::to_string),
+        })
+        .collect();
+    for skill in skills {
+        if !skill.enabled || !skill.user_invocable {
+            continue;
         }
-        commands
+        if BUILTIN_SLASH_NAMES.contains(&skill.name.as_str()) {
+            continue;
+        }
+        commands.push(AvailableCommand {
+            name: skill.name.clone(),
+            description: skill.description.clone(),
+            hint: skill
+                .argument_hint
+                .clone()
+                .or_else(|| Some("[args]".into())),
+        });
+    }
+    commands
 }
 
 const BUILTINS: &[(&str, &str, Option<&str>)] = &[
     ("help", "Show commands and parser usage", None),
-    ("exit", "Close the session after this reply is written", None),
-    ("quit", "Close the session after this reply is written", None),
+    (
+        "exit",
+        "Close the session after this reply is written",
+        None,
+    ),
+    (
+        "quit",
+        "Close the session after this reply is written",
+        None,
+    ),
     ("always-approve", "Toggle bypass permission mode", None),
     ("accept-edits", "Toggle accept-edits permission mode", None),
     ("new", "Create a new session", None),
     ("clear", "Create a new session", None),
-    ("delete", "Delete the session after this reply is written", None),
+    (
+        "delete",
+        "Delete the session after this reply is written",
+        None,
+    ),
     ("compact", "Compact the conversation", Some("[focus]")),
     ("rewind", "Choose a prompt and rewind to it", None),
     ("resume", "List resumable sessions", None),
     ("mcp", "List MCP servers", Some("[reconnect <server>]")),
     ("mcps", "List MCP servers", Some("[reconnect <server>]")),
-    ("skills", "List, reload, or invoke a skill", Some("[reload | <name> [args]]")),
+    (
+        "skills",
+        "List, reload, or invoke a skill",
+        Some("[reload | <name> [args]]"),
+    ),
     ("copy", "Show the latest assistant text", Some("[last]")),
     ("status", "Show session status", None),
-    ("model", "Show or set the model route", Some("[provider/id]")),
+    (
+        "model",
+        "Show or set the model route",
+        Some("[provider/id]"),
+    ),
     ("effort", "Show or set reasoning effort", Some("[level]")),
-    ("rename", "Show, set, or reset the session title", Some("[title | --reset]")),
+    (
+        "rename",
+        "Show, set, or reset the session title",
+        Some("[title | --reset]"),
+    ),
     ("queue", "Show the follow-up queue", None),
-    ("steer", "Steer the current turn through the negotiated extension", None),
+    (
+        "steer",
+        "Steer the current turn through the negotiated extension",
+        None,
+    ),
     ("settings", "Show the committed configuration", None),
     ("agents", "Show live and retained subagents", None),
 ];
@@ -141,7 +172,10 @@ pub fn pure_text(blocks: &[Value]) -> Option<String> {
     if block.get("type").and_then(Value::as_str) != Some("text") {
         return None;
     }
-    block.get("text").and_then(Value::as_str).map(str::to_string)
+    block
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 pub fn resolve_line(line: &str, skills: &[SkillInfo]) -> LineKind {
@@ -151,9 +185,9 @@ pub fn resolve_line(line: &str, skills: &[SkillInfo]) -> LineKind {
             if let Some((name, args)) = skill_parts(&raw) {
                 if name != "skill"
                     && !BUILTIN_SLASH_NAMES.contains(&name.as_str())
-                    && skills.iter().any(|skill| {
-                        skill.name == name && skill.enabled && skill.user_invocable
-                    })
+                    && skills
+                        .iter()
+                        .any(|skill| skill.name == name && skill.enabled && skill.user_invocable)
                 {
                     return LineKind::Skill { name, args };
                 }
@@ -179,7 +213,9 @@ pub struct CommandExecutor {
 
 impl CommandExecutor {
     pub fn new(lifecycle: std::sync::Arc<SessionLifecycleService>) -> Self {
-        Self { lifecycle: (*lifecycle).clone() }
+        Self {
+            lifecycle: (*lifecycle).clone(),
+        }
     }
 
     pub fn from_service(lifecycle: SessionLifecycleService) -> Self {
@@ -190,24 +226,36 @@ impl CommandExecutor {
         let skills = cell.handle().skills_status();
         match resolve_line(input, &skills) {
             LineKind::Prompt => Err(ProtocolError::invalid_request("not a slash command")),
-            LineKind::Skill { .. } => Err(ProtocolError::invalid_request("skill prompts are turns")),
+            LineKind::Skill { .. } => {
+                Err(ProtocolError::invalid_request("skill prompts are turns"))
+            }
             LineKind::Local(command) => self.execute_command(command, cell).await,
         }
     }
 
-    async fn execute_command(&self, command: SlashCommand, cell: &SessionCell) -> AcpResult<CommandResult> {
+    async fn execute_command(
+        &self,
+        command: SlashCommand,
+        cell: &SessionCell,
+    ) -> AcpResult<CommandResult> {
         match command {
             SlashCommand::Help => Ok(done(help_text())),
             SlashCommand::Exit => {
                 cell.arm_lifecycle_hold();
-                Ok(later("Close requested. It runs after this reply is written.", DeferredCommandAction::Close))
+                Ok(later(
+                    "Close requested. It runs after this reply is written.",
+                    DeferredCommandAction::Close,
+                ))
             }
             SlashCommand::AlwaysApprove => self.toggle_mode(cell, true).await,
             SlashCommand::AcceptEdits => self.toggle_mode(cell, false).await,
             SlashCommand::New | SlashCommand::Clear => self.create_session(cell).await,
             SlashCommand::Delete => {
                 cell.arm_lifecycle_hold();
-                Ok(later("Delete requested. It runs after this reply is written.", DeferredCommandAction::Delete))
+                Ok(later(
+                    "Delete requested. It runs after this reply is written.",
+                    DeferredCommandAction::Delete,
+                ))
             }
             SlashCommand::Compact { focus } => self.compact(cell, focus).await,
             SlashCommand::Rewind => self.rewind_menu(cell).await,
@@ -216,32 +264,45 @@ impl CommandExecutor {
             SlashCommand::McpReconnect(server) => self.reconnect(cell, server).await,
             SlashCommand::SkillsList => Ok(done(skills_text(cell))),
             SlashCommand::SkillsReload => self.reload_skills(cell).await,
-            SlashCommand::SkillInvoke { .. } => Err(ProtocolError::invalid_request("skill prompts are turns")),
+            SlashCommand::SkillInvoke { .. } => {
+                Err(ProtocolError::invalid_request("skill prompts are turns"))
+            }
             SlashCommand::Copy => Ok(done(copy_text(cell).await?)),
             SlashCommand::Status => Ok(done(status_text(cell).await?)),
             SlashCommand::Model { id } => self.model(cell, id).await,
             SlashCommand::Effort { level } => self.effort(cell, level).await,
             SlashCommand::Rename { title, reset } => self.rename(cell, title, reset).await,
             SlashCommand::Queue => Ok(done(queue_text(cell))),
-            SlashCommand::Steer => Ok(done("steer does not change later prompts; call the negotiated _nanobuild/steer method".into())),
+            SlashCommand::Steer => Ok(done(
+                "steer does not change later prompts; call the negotiated _nanobuild/steer method"
+                    .into(),
+            )),
             SlashCommand::Settings => Ok(done(settings_text(cell).await?)),
             SlashCommand::Agents => Ok(done(agents_text(cell).await)),
-            SlashCommand::InvalidUsage { command, usage } => Ok(done(format!("invalid usage for {command}; usage: {usage}"))),
+            SlashCommand::InvalidUsage { command, usage } => {
+                Ok(done(format!("invalid usage for {command}; usage: {usage}")))
+            }
             SlashCommand::Unknown(raw) => Ok(done(unknown_text(&raw))),
         }
     }
 
     async fn create_session(&self, cell: &SessionCell) -> AcpResult<CommandResult> {
-        let origin = self.lifecycle.origin(&cell.handle().session_id()).ok_or_else(|| {
-            ProtocolError::internal("session create context is unavailable")
-        })?;
+        let origin = self
+            .lifecycle
+            .origin(&cell.handle().session_id())
+            .ok_or_else(|| ProtocolError::internal("session create context is unavailable"))?;
         let setup = self.lifecycle.recreate(origin).await?;
         let id = setup.session.handle.session_id();
-        self.lifecycle.remember_origin(&id, self.lifecycle.origin(&cell.handle().session_id()).unwrap_or(SessionOrigin {
-            cwd: cell.handle().cwd(),
-            additional: Vec::new(),
-            mcp: Vec::new(),
-        }));
+        self.lifecycle.remember_origin(
+            &id,
+            self.lifecycle
+                .origin(&cell.handle().session_id())
+                .unwrap_or(SessionOrigin {
+                    cwd: cell.handle().cwd(),
+                    additional: Vec::new(),
+                    mcp: Vec::new(),
+                }),
+        );
         Ok(later(
             format!("created session {id}"),
             DeferredCommandAction::ActivateNotifications { setup },
@@ -249,9 +310,17 @@ impl CommandExecutor {
     }
 
     async fn toggle_mode(&self, cell: &SessionCell, bypass: bool) -> AcpResult<CommandResult> {
-        let snapshot = cell.handle().config_snapshot().await.map_err(ProtocolError::internal)?;
+        let snapshot = cell
+            .handle()
+            .config_snapshot()
+            .await
+            .map_err(ProtocolError::internal)?;
         let next = if bypass {
-            if snapshot.mode == PermissionMode::Bypass { "default" } else { "bypass" }
+            if snapshot.mode == PermissionMode::Bypass {
+                "default"
+            } else {
+                "bypass"
+            }
         } else if snapshot.mode == PermissionMode::AcceptEdits {
             "default"
         } else {
@@ -263,23 +332,45 @@ impl CommandExecutor {
 
     async fn compact(&self, cell: &SessionCell, focus: Option<String>) -> AcpResult<CommandResult> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        cell.handle().send(SessionCommand::Compact { focus, respond_to: tx });
+        cell.handle().send(SessionCommand::Compact {
+            focus,
+            respond_to: tx,
+        });
         match rx.await {
-            Ok(Ok(changed)) => Ok(done(if changed { "compacted".into() } else { "nothing to compact".into() })),
+            Ok(Ok(changed)) => Ok(done(if changed {
+                "compacted".into()
+            } else {
+                "nothing to compact".into()
+            })),
             Ok(Err(error)) => Err(ProtocolError::invalid_request(error)),
             Err(_) => Err(ProtocolError::internal("session actor closed")),
         }
     }
 
     async fn rewind_menu(&self, cell: &SessionCell) -> AcpResult<CommandResult> {
-        let items = cell.handle().rewind_history().await.map_err(ProtocolError::internal)?;
-        let picks: Vec<(u64, String)> = items.iter().filter_map(|item| {
-            if item.is_environment_context() { return None; }
-            let protocol::ConversationItem::User(user) = item else { return None; };
-            let index = user.prompt_index?;
-            let preview = user.content.lines().find(|line| !line.trim().is_empty()).unwrap_or("(no preview)");
-            Some((index, preview.chars().take(80).collect()))
-        }).collect();
+        let items = cell
+            .handle()
+            .rewind_history()
+            .await
+            .map_err(ProtocolError::internal)?;
+        let picks: Vec<(u64, String)> = items
+            .iter()
+            .filter_map(|item| {
+                if item.is_environment_context() {
+                    return None;
+                }
+                let protocol::ConversationItem::User(user) = item else {
+                    return None;
+                };
+                let index = user.prompt_index?;
+                let preview = user
+                    .content
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("(no preview)");
+                Some((index, preview.chars().take(80).collect()))
+            })
+            .collect();
         if picks.is_empty() {
             cell.clear_rewind_choice();
             return Ok(done("no rewind points recorded yet".into()));
@@ -291,27 +382,61 @@ impl CommandExecutor {
             lines.push(format!("{index} {preview}"));
             lines.push(format!("选择 {token} {index}"));
         }
-        cell.arm_rewind_choice(token, epoch, picks.into_iter().map(|(index, _)| index).collect());
+        cell.arm_rewind_choice(
+            token,
+            epoch,
+            picks.into_iter().map(|(index, _)| index).collect(),
+        );
         Ok(done(lines.join("\n")))
     }
 
-    pub async fn rewind_to(&self, cell: &SessionCell, index: u64, epoch: u64, armed: &[u64], generation: u64) -> AcpResult<CommandResult> {
+    pub async fn rewind_to(
+        &self,
+        cell: &SessionCell,
+        index: u64,
+        epoch: u64,
+        armed: &[u64],
+        generation: u64,
+    ) -> AcpResult<CommandResult> {
         let _gate = cell.enter_mutation()?;
         if cell.rewind_generation_cancelled(generation) {
             cell.clear_rewind_choice();
-            return Err(ProtocolError::invalid_request("rewind selection was cancelled"));
+            return Err(ProtocolError::invalid_request(
+                "rewind selection was cancelled",
+            ));
         }
-        let actor_epoch = cell.handle().history_epoch().await.map_err(ProtocolError::internal)?;
-        let current = cell.handle().rewind_history().await.map_err(ProtocolError::internal)?;
+        let actor_epoch = cell
+            .handle()
+            .history_epoch()
+            .await
+            .map_err(ProtocolError::internal)?;
+        let current = cell
+            .handle()
+            .rewind_history()
+            .await
+            .map_err(ProtocolError::internal)?;
         let current = rewind_candidate_indexes(&current);
-        if actor_epoch != epoch || armed.is_empty() || !current.starts_with(armed) || !armed.contains(&index) {
+        if actor_epoch != epoch
+            || armed.is_empty()
+            || !current.starts_with(armed)
+            || !armed.contains(&index)
+        {
             cell.clear_rewind_choice();
             return Err(ProtocolError::invalid_request("rewind selection is stale"));
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
-        cell.handle().send(SessionCommand::Rewind { target: Some(index), respond_to: tx });
-        let report = rx.await.map_err(|_| ProtocolError::internal("session actor closed"))?;
-        if report.message != "rewound" && report.target.is_none() && !report.message.is_empty() && report.conflicts.is_empty() {
+        cell.handle().send(SessionCommand::Rewind {
+            target: Some(index),
+            respond_to: tx,
+        });
+        let report = rx
+            .await
+            .map_err(|_| ProtocolError::internal("session actor closed"))?;
+        if report.message != "rewound"
+            && report.target.is_none()
+            && !report.message.is_empty()
+            && report.conflicts.is_empty()
+        {
             if report.message != "rewound" {
                 return Err(ProtocolError::invalid_request(report.message));
             }
@@ -320,9 +445,19 @@ impl CommandExecutor {
             return Err(ProtocolError::invalid_request(report.message));
         }
         if report.message != "rewound" && report.target.is_none() {
-            return Err(ProtocolError::invalid_request(if report.message.is_empty() { "rewind failed".into() } else { report.message }));
+            return Err(ProtocolError::invalid_request(
+                if report.message.is_empty() {
+                    "rewind failed".into()
+                } else {
+                    report.message
+                },
+            ));
         }
-        let epoch = cell.handle().history_epoch().await.map_err(ProtocolError::internal)?;
+        let epoch = cell
+            .handle()
+            .history_epoch()
+            .await
+            .map_err(ProtocolError::internal)?;
         cell.set_history_epoch(epoch);
         cell.clear_rewind_choice();
         Ok(done(format!("rewound to {index}; history epoch {epoch}")))
@@ -340,9 +475,17 @@ impl CommandExecutor {
         if page.items.is_empty() {
             return Ok(done("no resumable sessions".into()));
         }
-        let lines: Vec<_> = page.items.iter().map(|item| {
-            format!("{} {}", item.session_id, item.title.clone().unwrap_or_else(|| "(untitled)".into()))
-        }).collect();
+        let lines: Vec<_> = page
+            .items
+            .iter()
+            .map(|item| {
+                format!(
+                    "{} {}",
+                    item.session_id,
+                    item.title.clone().unwrap_or_else(|| "(untitled)".into())
+                )
+            })
+            .collect();
         Ok(done(lines.join("\n")))
     }
 
@@ -368,45 +511,88 @@ impl CommandExecutor {
     }
 
     async fn model(&self, cell: &SessionCell, id: Option<String>) -> AcpResult<CommandResult> {
-        let snapshot = cell.handle().config_snapshot().await.map_err(ProtocolError::internal)?;
+        let snapshot = cell
+            .handle()
+            .config_snapshot()
+            .await
+            .map_err(ProtocolError::internal)?;
         let Some(id) = id else {
-            let mut lines = vec![format!("model {}/{}", snapshot.route.route_name, snapshot.route.model_id)];
+            let mut lines = vec![format!(
+                "model {}/{}",
+                snapshot.route.route_name, snapshot.route.model_id
+            )];
             for route in &snapshot.routes {
                 lines.push(format!("available {}/{}", route.route_name, route.model_id));
             }
             return Ok(done(lines.join("\n")));
         };
         let Some((provider, model)) = id.split_once('/') else {
-            return Ok(done("invalid usage for /model; usage: /model [provider/id]".into()));
+            return Ok(done(
+                "invalid usage for /model; usage: /model [provider/id]".into(),
+            ));
         };
         if provider.is_empty() || model.is_empty() {
-            return Ok(done("invalid usage for /model; usage: /model [provider/id]".into()));
+            return Ok(done(
+                "invalid usage for /model; usage: /model [provider/id]".into(),
+            ));
         }
-        let value = serde_json::to_string(&(provider, model)).map_err(|_| ProtocolError::internal("model id encoding failed"))?;
+        let value = serde_json::to_string(&(provider, model))
+            .map_err(|_| ProtocolError::internal("model id encoding failed"))?;
         cell.apply_config("model", &value).await?;
         Ok(done(format!("model {provider}/{model}")))
     }
 
     async fn effort(&self, cell: &SessionCell, level: Option<String>) -> AcpResult<CommandResult> {
-        let snapshot = cell.handle().config_snapshot().await.map_err(ProtocolError::internal)?;
+        let snapshot = cell
+            .handle()
+            .config_snapshot()
+            .await
+            .map_err(ProtocolError::internal)?;
         let Some(level) = level else {
-            let current = snapshot.effort.map(|level| level.as_str().to_string()).unwrap_or_else(|| "(unset)".into());
+            let current = snapshot
+                .effort
+                .map(|level| level.as_str().to_string())
+                .unwrap_or_else(|| "(unset)".into());
             return Ok(done(format!("effort {current}")));
         };
         cell.apply_config("effort", &level).await?;
         Ok(done(format!("effort {level}")))
     }
 
-    async fn rename(&self, cell: &SessionCell, title: Option<String>, reset: bool) -> AcpResult<CommandResult> {
+    async fn rename(
+        &self,
+        cell: &SessionCell,
+        title: Option<String>,
+        reset: bool,
+    ) -> AcpResult<CommandResult> {
         if reset {
-            cell.handle().push_item(protocol::ConversationItem::SessionMeta(protocol::SessionMetaItem { title: None, manual: false })).await.map_err(ProtocolError::internal)?;
+            cell.handle()
+                .push_item(protocol::ConversationItem::SessionMeta(
+                    protocol::SessionMetaItem {
+                        title: None,
+                        manual: false,
+                    },
+                ))
+                .await
+                .map_err(ProtocolError::internal)?;
             return Ok(done("title reset".into()));
         }
         let Some(title) = title.filter(|title| !title.is_empty()) else {
             return Ok(done(format!("title: {}", current_title(cell).await)));
         };
-        let title: String = title.chars().take(chat::SESSION_PREVIEW_TITLE_CHARS).collect();
-        cell.handle().push_item(protocol::ConversationItem::SessionMeta(protocol::SessionMetaItem { title: Some(title.clone()), manual: true })).await.map_err(ProtocolError::internal)?;
+        let title: String = title
+            .chars()
+            .take(chat::SESSION_PREVIEW_TITLE_CHARS)
+            .collect();
+        cell.handle()
+            .push_item(protocol::ConversationItem::SessionMeta(
+                protocol::SessionMetaItem {
+                    title: Some(title.clone()),
+                    manual: true,
+                },
+            ))
+            .await
+            .map_err(ProtocolError::internal)?;
         Ok(done(format!("title: {title}")))
     }
 }
@@ -425,7 +611,11 @@ fn record(text: String, after_flush: Option<DeferredCommandAction>) -> CommandRe
             id: String::new(),
             kind: DisplayKind::Assistant,
             source: DisplaySource {
-                owner: ExecutionOwner { session_id: String::new(), executor_id: None, turn_id: None },
+                owner: ExecutionOwner {
+                    session_id: String::new(),
+                    executor_id: None,
+                    turn_id: None,
+                },
                 history_epoch: 0,
             },
             payload: json!({"text": text}),
@@ -435,12 +625,14 @@ fn record(text: String, after_flush: Option<DeferredCommandAction>) -> CommandRe
 }
 
 fn help_text() -> String {
-    BUILTINS.iter().map(|(name, description, hint)| {
-        match hint {
+    BUILTINS
+        .iter()
+        .map(|(name, description, hint)| match hint {
             Some(hint) => format!("/{name} {hint} — {description}"),
             None => format!("/{name} — {description}"),
-        }
-    }).collect::<Vec<_>>().join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn unknown_text(raw: &str) -> String {
@@ -455,33 +647,65 @@ fn mcp_text(cell: &SessionCell) -> String {
     if servers.is_empty() {
         return "no MCP servers".into();
     }
-    servers.into_iter().map(|server| {
-        format!("{} {:?} tools={}", server.name, server.status, server.tool_count)
-    }).collect::<Vec<_>>().join("\n")
+    servers
+        .into_iter()
+        .map(|server| {
+            format!(
+                "{} {:?} tools={}",
+                server.name, server.status, server.tool_count
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn skills_text(cell: &SessionCell) -> String {
-    let mut lines: Vec<_> = cell.handle().skills_status().into_iter().map(|skill| {
-        format!("{} enabled={} user={}", skill.name, skill.enabled, skill.user_invocable)
-    }).collect();
+    let mut lines: Vec<_> = cell
+        .handle()
+        .skills_status()
+        .into_iter()
+        .map(|skill| {
+            format!(
+                "{} enabled={} user={}",
+                skill.name, skill.enabled, skill.user_invocable
+            )
+        })
+        .collect();
     for diagnostic in cell.handle().skills_diagnostics() {
         lines.push(format!("diagnostic: {}", diagnostic.message));
     }
-    if lines.is_empty() { "no skills".into() } else { lines.join("\n") }
+    if lines.is_empty() {
+        "no skills".into()
+    } else {
+        lines.join("\n")
+    }
 }
 
 async fn copy_text(cell: &SessionCell) -> AcpResult<String> {
-    let items = cell.handle().items().await.map_err(ProtocolError::internal)?;
+    let items = cell
+        .handle()
+        .items()
+        .await
+        .map_err(ProtocolError::internal)?;
     let text = items.iter().rev().find_map(|item| match item {
-        protocol::ConversationItem::Assistant(message) if !message.content.is_empty() => Some(message.content.clone()),
+        protocol::ConversationItem::Assistant(message) if !message.content.is_empty() => {
+            Some(message.content.clone())
+        }
         _ => None,
     });
     Ok(text.unwrap_or_else(|| "no assistant reply to copy".into()))
 }
 
 async fn status_text(cell: &SessionCell) -> AcpResult<String> {
-    let snapshot = cell.handle().config_snapshot().await.map_err(ProtocolError::internal)?;
-    let effort = snapshot.effort.map(|level| level.as_str().to_string()).unwrap_or_else(|| "(unset)".into());
+    let snapshot = cell
+        .handle()
+        .config_snapshot()
+        .await
+        .map_err(ProtocolError::internal)?;
+    let effort = snapshot
+        .effort
+        .map(|level| level.as_str().to_string())
+        .unwrap_or_else(|| "(unset)".into());
     Ok(format!(
         "session {}\nmodel {}/{}\nmode {:?}\neffort {effort}\nbusy {}",
         cell.handle().session_id(),
@@ -493,7 +717,11 @@ async fn status_text(cell: &SessionCell) -> AcpResult<String> {
 }
 
 async fn settings_text(cell: &SessionCell) -> AcpResult<String> {
-    let snapshot = cell.handle().config_snapshot().await.map_err(ProtocolError::internal)?;
+    let snapshot = cell
+        .handle()
+        .config_snapshot()
+        .await
+        .map_err(ProtocolError::internal)?;
     Ok(format!(
         "model {}/{}\nmode {:?}\ncompact {}%\nwindow {}\nmax output {}",
         snapshot.route.route_name,
@@ -508,9 +736,16 @@ async fn settings_text(cell: &SessionCell) -> AcpResult<String> {
 async fn agents_text(cell: &SessionCell) -> String {
     match cell.handle().subagents().await {
         Ok(agents) if agents.is_empty() => "no subagents".into(),
-        Ok(agents) => agents.into_iter().map(|agent| {
-            format!("{} {:?} resident={} reloadable={}", agent.agent_id, agent.status, agent.resident, agent.reloadable)
-        }).collect::<Vec<_>>().join("\n"),
+        Ok(agents) => agents
+            .into_iter()
+            .map(|agent| {
+                format!(
+                    "{} {:?} resident={} reloadable={}",
+                    agent.agent_id, agent.status, agent.resident, agent.reloadable
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
         Err(error) => format!("subagents unavailable: {error}"),
     }
 }
@@ -520,24 +755,40 @@ fn queue_text(cell: &SessionCell) -> String {
     if queued.is_empty() {
         "queue empty".into()
     } else {
-        queued.into_iter().enumerate().map(|(index, preview)| format!("{}. {preview}", index + 1)).collect::<Vec<_>>().join("\n")
+        queued
+            .into_iter()
+            .enumerate()
+            .map(|(index, preview)| format!("{}. {preview}", index + 1))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
 async fn current_title(cell: &SessionCell) -> String {
     let items = cell.handle().items().await.unwrap_or_default();
-    items.iter().rev().find_map(|item| match item {
-        protocol::ConversationItem::SessionMeta(meta) => meta.title.clone(),
-        _ => None,
-    }).unwrap_or_else(|| "(untitled)".into())
+    items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            protocol::ConversationItem::SessionMeta(meta) => meta.title.clone(),
+            _ => None,
+        })
+        .unwrap_or_else(|| "(untitled)".into())
 }
 
 fn rewind_candidate_indexes(items: &[protocol::ConversationItem]) -> Vec<u64> {
-    items.iter().filter_map(|item| {
-        if item.is_environment_context() { return None; }
-        let protocol::ConversationItem::User(user) = item else { return None; };
-        user.prompt_index
-    }).collect()
+    items
+        .iter()
+        .filter_map(|item| {
+            if item.is_environment_context() {
+                return None;
+            }
+            let protocol::ConversationItem::User(user) = item else {
+                return None;
+            };
+            user.prompt_index
+        })
+        .collect()
 }
 
 pub fn parse_rewind_choice(text: &str) -> Option<(String, u64)> {
@@ -570,7 +821,10 @@ pub fn catalog_for_handle(handle: &SessionHandle) -> Vec<AvailableCommand> {
 }
 
 pub fn available_command_names(skills: &[SkillInfo]) -> Vec<String> {
-    commands_from_skills(skills).into_iter().map(|command| command.name).collect()
+    commands_from_skills(skills)
+        .into_iter()
+        .map(|command| command.name)
+        .collect()
 }
 
 pub fn literal(text: String) -> CommandResult {

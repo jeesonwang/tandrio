@@ -1232,6 +1232,7 @@ mod tests {
             images: Vec::new(),
             display: None,
             outcome: None,
+            control: None,
         })
         .await
         .unwrap();
@@ -1321,6 +1322,7 @@ mod tests {
             images: Vec::new(),
             display: None,
             outcome: None,
+            control: None,
         })
         .await
         .unwrap();

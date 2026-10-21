@@ -11,9 +11,6 @@ use agent_client_protocol::{ByteStreams, ConnectTo, Error};
 use async_trait::async_trait;
 use chat::SessionStorageLayout;
 use futures::io::{AsyncRead, AsyncWrite};
-use mcp::{
-    McpElicitation, McpElicitationReply, McpInteractionError, McpInteractionHandler, McpSource,
-};
 use protocol::{ContentBudget, WorkspaceIdentity};
 use serde_json::Value;
 use shell::{EventDeliveryPolicy, ToolBackends};
@@ -23,9 +20,7 @@ use tools::{NativeFileBackend, SessionPolicy};
 
 use crate::agent::build_router;
 use crate::error::{AcpResult, ProtocolError};
-use crate::factory::{
-    FactoryContext, SessionBindings, SessionFactory, SessionStart,
-};
+use crate::factory::{FactoryContext, SessionBindings, SessionFactory, SessionStart};
 use crate::limits::ServerLimits;
 use crate::mcp::CancelResource;
 use crate::protocol::ProtocolFlavor;
@@ -98,6 +93,7 @@ pub(crate) struct GatewayInner {
     pub peer_rx: Mutex<Option<mpsc::UnboundedReceiver<PeerCmd>>>,
     pub peer: ClientPeer,
     pub transport_stop: CancellationToken,
+    interactions: Mutex<Vec<Arc<dyn tools::interaction::InteractionHandle>>>,
 }
 
 #[derive(Clone)]
@@ -164,7 +160,7 @@ impl Gateway {
             shared_helper_root: Mutex::new(None),
             phase: Mutex::new(Phase::New),
             generation: AtomicU64::new(0),
-                catalog:Arc::new(crate::factory::CatalogAccess::default()),
+            catalog: Arc::new(crate::factory::CatalogAccess::default()),
             pending_reverse,
             cancels: AtomicUsize::new(0),
             capabilities: Mutex::new(Value::Null),
@@ -173,6 +169,7 @@ impl Gateway {
             peer_rx: Mutex::new(Some(peer_rx)),
             peer,
             transport_stop,
+            interactions: Mutex::new(Vec::new()),
         });
         let watch = Arc::clone(&inner);
         let shutdown = options.shutdown.clone();
@@ -185,19 +182,30 @@ impl Gateway {
         inner.lifecycle.set_recreator(Arc::new(move |origin| {
             let weak = weak.clone();
             Box::pin(async move {
-                let inner = weak.upgrade().ok_or_else(|| {
-                    crate::ProtocolError::internal("connection is closed")
-                })?;
+                let inner = weak
+                    .upgrade()
+                    .ok_or_else(|| crate::ProtocolError::internal("connection is closed"))?;
                 let providers = inner.catalog.snapshot();
                 if !providers.overrides.is_empty()
-                    && providers.overrides.keys().all(|name| providers.disabled.contains(name))
+                    && providers
+                        .overrides
+                        .keys()
+                        .all(|name| providers.disabled.contains(name))
                 {
-                    return Err(crate::ProtocolError::invalid_request("provider is disabled"));
+                    return Err(crate::ProtocolError::invalid_request(
+                        "provider is disabled",
+                    ));
                 }
                 let mut bindings = inner.bindings_with_roots(origin.cwd, origin.additional)?;
                 let mut start = inner.start_for(bindings.workspace.clone());
                 let flavor = bindings.flavor;
-                crate::mcp::attach_servers(&inner, &mut start, &mut bindings, origin.mcp.clone(), flavor)?;
+                crate::mcp::attach_servers(
+                    &inner,
+                    &mut start,
+                    &mut bindings,
+                    origin.mcp.clone(),
+                    flavor,
+                )?;
                 inner.lifecycle.create(start, bindings).await
             })
         }));
@@ -244,6 +252,20 @@ impl Gateway {
 
     pub fn pending_reverse_requests(&self) -> usize {
         self.inner.pending_reverse.load(Ordering::SeqCst)
+    }
+
+    pub fn pending_prompt_leases(&self) -> usize {
+        self.inner.lifecycle.pending_prompt_leases()
+    }
+
+    /// Complete a URL elicitation owned by this connection. A foreign id is refused.
+    pub fn complete_elicitation(&self, elicitation_id: &str) -> bool {
+        self.inner
+            .interactions
+            .lock()
+            .expect("interactions")
+            .iter()
+            .any(|interaction| interaction.complete_url(elicitation_id))
     }
 
     pub fn session_count(&self) -> usize {
@@ -328,7 +350,9 @@ pub struct ClientPeer {
 }
 
 impl ClientPeer {
-    pub(crate) async fn barrier(&self,tickets:&[WriteTicket])->AcpResult<()> {self.outbox.barrier(tickets).await}
+    pub(crate) async fn barrier(&self, tickets: &[WriteTicket]) -> AcpResult<()> {
+        self.outbox.barrier(tickets).await
+    }
     /// Register the reverse-request resource before the connection task sends it.
     pub async fn request(
         &self,
@@ -496,23 +520,41 @@ impl GatewayInner {
         self.bindings_with_roots(cwd, Vec::new())
     }
 
-    pub(crate) fn bindings_with_roots(&self, cwd: PathBuf, additional: Vec<PathBuf>) -> AcpResult<SessionBindings> {
+    pub(crate) fn bindings_with_roots(
+        &self,
+        cwd: PathBuf,
+        additional: Vec<PathBuf>,
+    ) -> AcpResult<SessionBindings> {
         let (cwd, additional) = if shares_local_filesystem(&self.workspace.namespace) {
             let canonical = |path: PathBuf| -> AcpResult<PathBuf> {
-                if !path.is_absolute() { return Err(ProtocolError::invalid_params("workspace root must be absolute")); }
-                let path = path.canonicalize().map_err(|_| ProtocolError::invalid_params("workspace root is unavailable"))?;
-                if !path.is_dir() { return Err(ProtocolError::invalid_params("workspace root is not a directory")); }
+                if !path.is_absolute() {
+                    return Err(ProtocolError::invalid_params(
+                        "workspace root must be absolute",
+                    ));
+                }
+                let path = path
+                    .canonicalize()
+                    .map_err(|_| ProtocolError::invalid_params("workspace root is unavailable"))?;
+                if !path.is_dir() {
+                    return Err(ProtocolError::invalid_params(
+                        "workspace root is not a directory",
+                    ));
+                }
                 Ok(path)
             };
-            (canonical(cwd)?, additional.into_iter().map(canonical).collect::<AcpResult<Vec<_>>>()?)
-        } else { (cwd, additional) };
+            (
+                canonical(cwd)?,
+                additional
+                    .into_iter()
+                    .map(canonical)
+                    .collect::<AcpResult<Vec<_>>>()?,
+            )
+        } else {
+            (cwd, additional)
+        };
         let terminal_cwd = cwd.clone();
-        let workspace = WorkspaceIdentity::new(
-            self.workspace.namespace.clone(),
-            cwd,
-            additional,
-        )
-        .map_err(|error| ProtocolError::invalid_params(error.to_string()))?;
+        let workspace = WorkspaceIdentity::new(self.workspace.namespace.clone(), cwd, additional)
+            .map_err(|error| ProtocolError::invalid_params(error.to_string()))?;
         let policy = SessionPolicy {
             policy: tools::PermissionPolicy::compile(&tools::default_sensitive_rules())
                 .map_err(|error| ProtocolError::invalid_params(error.to_string()))?,
@@ -541,8 +583,32 @@ impl GatewayInner {
             Phase::Ready { flavor } => flavor,
             _ => crate::protocol::ProtocolFlavor::V1,
         };
-        let native=flavor==crate::ProtocolFlavor::V2 || self.capabilities.lock().expect("capabilities").pointer("/subagents").is_some_and(Value::is_object);
-        *permit.subagents.lock().expect("subagents")=Some(Arc::new(crate::subagents::SubagentProjection::new(flavor,native,self.peer.clone(),self.content.clone())));
+        let native = flavor == crate::ProtocolFlavor::V2
+            || self
+                .capabilities
+                .lock()
+                .expect("capabilities")
+                .pointer("/subagents")
+                .is_some_and(Value::is_object);
+        *permit.subagents.lock().expect("subagents") =
+            Some(Arc::new(crate::subagents::SubagentProjection::new(
+                flavor,
+                native,
+                self.peer.clone(),
+                self.content.clone(),
+            )));
+        let interaction = Arc::new(crate::interaction::AcpInteraction::new(
+            Arc::clone(&permit),
+            self.peer.clone(),
+            self.connection_id,
+            self.capabilities.lock().expect("capabilities").clone(),
+            self.shutdown.clone(),
+            Arc::clone(&self.content),
+        ));
+        self.interactions
+            .lock()
+            .expect("interactions")
+            .push(interaction.clone());
         let permission = Arc::new(crate::permission::AcpPermission::new(
             Arc::clone(&permit),
             self.peer.clone(),
@@ -553,8 +619,8 @@ impl GatewayInner {
             self.shutdown.clone(),
         ));
         Ok(SessionBindings {
-            catalog:self.catalog.clone(),
-            resident_budget:None,
+            catalog: self.catalog.clone(),
+            resident_budget: None,
             flavor,
             workspace: workspace.clone(),
             backends: ToolBackends {
@@ -564,7 +630,8 @@ impl GatewayInner {
             },
             permission,
             permission_slot: Some(permit),
-            mcp_interaction: Arc::new(DeclineInteraction),
+            mcp_interaction: interaction.clone(),
+            tools_interaction: Some(interaction),
             mcp_bindings: Vec::new(),
             mcp_tunnel_leases: Vec::new(),
             delivery: EventDeliveryPolicy::Reliable(Arc::clone(&self.content)),
@@ -652,27 +719,6 @@ impl GatewayInner {
             mcp_servers: Default::default(),
             max_turns: None,
         }
-    }
-}
-
-struct DeclineInteraction;
-
-#[async_trait]
-impl McpInteractionHandler for DeclineInteraction {
-    async fn elicit(
-        &self,
-        _source: McpSource,
-        request: McpElicitation,
-        cancel: CancellationToken,
-    ) -> Result<McpElicitationReply, McpInteractionError> {
-        if cancel.is_cancelled() {
-            return Err(McpInteractionError::Cancelled);
-        }
-        Ok(McpElicitationReply {
-            request_id: request.request_id().to_string(),
-            action: "decline".into(),
-            content: None,
-        })
     }
 }
 

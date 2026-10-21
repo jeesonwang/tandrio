@@ -56,9 +56,13 @@ pub enum FollowUpRoute {
     Queue,
     /// Insert the sidecar, flush that echo, then start sampling.
     DeferredQueue,
-    SteerCurrent { expected_target: TurnKey },
+    SteerCurrent {
+        expected_target: TurnKey,
+    },
     /// Fail unless this exact turn is still accepting an injection. Never becomes the next turn.
-    StrictSteer { expected_target: TurnKey },
+    StrictSteer {
+        expected_target: TurnKey,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -421,11 +425,29 @@ impl RewindReport {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TurnOutcome {
-    Completed { final_text: String },
+    Completed {
+        final_text: String,
+    },
     Cancelled,
     Empty,
-    Error { message: String },
+    Error {
+        message: String,
+    },
     StationarityEnded,
-    MaxTurnsReached { limit: u32 },
-    Steered { target_prompt_id: String },
+    MaxTurnsReached {
+        limit: u32,
+    },
+    Steered {
+        target_prompt_id: String,
+    },
+    /// The turn ended so the user can answer. This is not a completed answer.
+    WaitingUser {
+        question_id: String,
+        message: String,
+    },
+    /// The prompt itself is rejected. `code` is a JSON-RPC error code.
+    RejectedInteraction {
+        code: i32,
+        message: String,
+    },
 }

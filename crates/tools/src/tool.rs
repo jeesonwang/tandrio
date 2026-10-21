@@ -649,6 +649,20 @@ pub struct ToolRunResult {
     /// not change this snapshot.
     pub todo_list: Option<crate::implementations::todo::TodoListSnapshot>,
     pub images: Vec<ImageRef>,
+    pub control: Option<ToolControl>,
+}
+
+/// Typed tool control. Callers must not infer this by scanning result text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolControl {
+    WaitingUser {
+        question_id: String,
+        message: String,
+    },
+    Rejected {
+        code: i32,
+        message: String,
+    },
 }
 
 impl ToolRunResult {
@@ -665,7 +679,13 @@ impl ToolRunResult {
             },
             todo_list: None,
             images: Vec::new(),
+            control: None,
         }
+    }
+
+    pub fn with_control(mut self, control: ToolControl) -> Self {
+        self.control = Some(control);
+        self
     }
 
     pub fn with_todo_list(
@@ -689,6 +709,7 @@ impl ToolRunResult {
             outcome,
             todo_list: None,
             images: Vec::new(),
+            control: None,
         }
     }
 

@@ -34,6 +34,7 @@ use super::{
 
 struct ClearTurn {
     permission: Arc<dyn tools::PermissionHandle>,
+    interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
     owner: protocol::ExecutionOwner,
     generation: u64,
 }
@@ -41,6 +42,27 @@ struct ClearTurn {
 impl Drop for ClearTurn {
     fn drop(&mut self) {
         self.permission.clear_turn(&self.owner, self.generation);
+        if let Some(interaction) = &self.interaction {
+            interaction.clear_turn(&self.owner, self.generation);
+        }
+    }
+}
+
+struct TurnInteractionEvents {
+    events: SessionEventSender,
+}
+
+impl tools::interaction::InteractionNotifier for TurnInteractionEvents {
+    fn opened(&self, key: &str) {
+        let _ = self.events.send(SessionEvent::InteractionOpened {
+            key: key.to_string(),
+        });
+    }
+
+    fn closed(&self, key: &str) {
+        let _ = self.events.send(SessionEvent::InteractionClosed {
+            key: key.to_string(),
+        });
     }
 }
 
@@ -86,7 +108,13 @@ async fn persist_sample_response(
     response: ConversationResponse,
 ) -> Result<(), ChatError> {
     chat::validate_jsonl_items(&response.items)?;
-    for item in &response.items{if let ConversationItem::Assistant(assistant)=item{ctx.events.bind_native_assistant(assistant).map_err(ChatError::PersistenceFailed)?;}}
+    for item in &response.items {
+        if let ConversationItem::Assistant(assistant) = item {
+            ctx.events
+                .bind_native_assistant(assistant)
+                .map_err(ChatError::PersistenceFailed)?;
+        }
+    }
     let extension = crate::skill_extension_context(&ctx.extensions.skills());
     ctx.chat
         .commit_sample(
@@ -625,8 +653,16 @@ pub(crate) async fn process_conversation_turn(
         turn_id: Some(prompt_index.to_string()),
     };
     ctx.permission.bind_turn(&turn_owner, prompt_index, &cancel);
+    let interaction = ctx.bridge.interaction();
+    if let Some(interaction) = &interaction {
+        interaction.bind_turn(&turn_owner, prompt_index, &cancel);
+        interaction.attach_notifier(Arc::new(TurnInteractionEvents {
+            events: ctx.events.clone(),
+        }));
+    }
     let _clear_turn = ClearTurn {
         permission: Arc::clone(&ctx.permission),
+        interaction,
         owner: turn_owner,
         generation: prompt_index,
     };
@@ -1435,8 +1471,10 @@ pub(crate) fn spawn_turn_supervisor(
     ctx: TurnCtx,
     start: oneshot::Receiver<()>,
 ) -> (JoinHandle<()>, AbortHandle) {
-    let mut ctx=ctx;
-    if ctx.events.is_reliable(){ctx.events=ctx.events.scoped_turn(&prompt_id,key.generation);}
+    let mut ctx = ctx;
+    if ctx.events.is_reliable() {
+        ctx.events = ctx.events.scoped_turn(&prompt_id, key.generation);
+    }
     let TurnStart {
         request,
         persisted_prompt_index,
@@ -1477,22 +1515,22 @@ pub(crate) fn spawn_turn_supervisor(
                         skill_invocation: None,
                     }
                 } else {
-                match load_user_skill(
-                    &worker_prompt_id,
-                    &name,
-                    &args,
-                    &original_input,
-                    &ctx,
-                    &cancel,
-                )
-                .await
-                {
-                    Ok(input) => PreparedTurnInput {
-                        images: super::commands::image_refs_in_span_order(&image_spans),
-                        ..input
-                    },
-                    Err(outcome) => return outcome,
-                }
+                    match load_user_skill(
+                        &worker_prompt_id,
+                        &name,
+                        &args,
+                        &original_input,
+                        &ctx,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        Ok(input) => PreparedTurnInput {
+                            images: super::commands::image_refs_in_span_order(&image_spans),
+                            ..input
+                        },
+                        Err(outcome) => return outcome,
+                    }
                 }
             }
         };

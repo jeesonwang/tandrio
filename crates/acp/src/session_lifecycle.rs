@@ -30,7 +30,7 @@ struct Sessions {
 }
 
 struct LifecycleInner {
-    resident_budget:Arc<protocol::ContentBudget>,
+    resident_budget: Arc<protocol::ContentBudget>,
     factory: Arc<dyn SessionFactory>,
     resources: Arc<ResourceRegistry>,
     limits: ServerLimits,
@@ -61,7 +61,7 @@ pub(crate) type SessionRecreator = Arc<
 /// One in-flight `create`. Drop releases the slot. The success path disarms
 /// before inserting the factory id so Drop cannot free that slot.
 struct ResidentSlot {
-    residency:Option<protocol::ContentReservation>,
+    residency: Option<protocol::ContentReservation>,
     inner: Arc<LifecycleInner>,
     armed: bool,
 }
@@ -96,7 +96,9 @@ pub(crate) struct ServiceLink(Weak<LifecycleInner>);
 
 impl ServiceLink {
     pub(crate) fn upgrade(&self) -> Option<SessionLifecycleService> {
-        self.0.upgrade().map(|inner| SessionLifecycleService { inner })
+        self.0
+            .upgrade()
+            .map(|inner| SessionLifecycleService { inner })
     }
 }
 
@@ -115,7 +117,7 @@ impl SessionLifecycleService {
     ) -> Self {
         Self {
             inner: Arc::new(LifecycleInner {
-                resident_budget:protocol::ContentBudget::new(limits.resident_sessions,0),
+                resident_budget: protocol::ContentBudget::new(limits.resident_sessions, 0),
                 namespace,
                 catalog: Some(crate::SessionCatalogService::new(
                     factory.storage().unwrap_or(storage),
@@ -146,7 +148,11 @@ impl SessionLifecycleService {
     }
 
     pub fn remember_origin(&self, id: &str, origin: SessionOrigin) {
-        self.inner.origins.lock().expect("origins").insert(id.to_string(), origin);
+        self.inner
+            .origins
+            .lock()
+            .expect("origins")
+            .insert(id.to_string(), origin);
     }
 
     pub fn origin(&self, id: &str) -> Option<SessionOrigin> {
@@ -158,9 +164,13 @@ impl SessionLifecycleService {
     }
 
     pub async fn recreate(&self, origin: SessionOrigin) -> AcpResult<SessionSetup> {
-        let recreator = self.inner.recreator.lock().expect("recreator").clone().ok_or_else(|| {
-            ProtocolError::internal("session create context is unavailable")
-        })?;
+        let recreator = self
+            .inner
+            .recreator
+            .lock()
+            .expect("recreator")
+            .clone()
+            .ok_or_else(|| ProtocolError::internal("session create context is unavailable"))?;
         recreator(origin).await
     }
 
@@ -180,7 +190,9 @@ impl SessionLifecycleService {
         bindings: SessionBindings,
     ) -> AcpResult<SessionSetup> {
         let mut slot = self.reserve_slot()?;
-        let (id, live, setup) = self.create_reserved(start, bindings, false, &mut slot.residency).await?;
+        let (id, live, setup) = self
+            .create_reserved(start, bindings, false, &mut slot.residency)
+            .await?;
         slot.publish(id, live);
         Ok(setup)
     }
@@ -202,11 +214,15 @@ impl SessionLifecycleService {
         {
             return Err(ProtocolError::internal("resident session limit"));
         }
-        let residency=self.inner.resident_budget.try_reserve(1,0).map_err(|_|ProtocolError::internal("resident session limit"))?;
+        let residency = self
+            .inner
+            .resident_budget
+            .try_reserve(1, 0)
+            .map_err(|_| ProtocolError::internal("resident session limit"))?;
         sessions.inflight += 1;
         drop(sessions);
         Ok(ResidentSlot {
-            residency:Some(residency),
+            residency: Some(residency),
             inner: Arc::clone(&self.inner),
             armed: true,
         })
@@ -217,7 +233,7 @@ impl SessionLifecycleService {
         start: SessionStart,
         mut bindings: SessionBindings,
         fork_cleanup: bool,
-        residency:&mut Option<protocol::ContentReservation>,
+        residency: &mut Option<protocol::ContentReservation>,
     ) -> AcpResult<(String, LiveSession, SessionSetup)> {
         let expected_id = start
             .resume_path
@@ -226,7 +242,7 @@ impl SessionLifecycleService {
             .and_then(|id| id.to_str())
             .map(str::to_owned);
         let connection = start.context.connection;
-        let flavor=bindings.flavor;
+        let flavor = bindings.flavor;
         let cancel = bindings.cancel.clone();
         let tunnel_leases = std::mem::take(&mut bindings.mcp_tunnel_leases);
         let attachments = tunnel_leases.len();
@@ -245,7 +261,7 @@ impl SessionLifecycleService {
         let permission_slot = bindings.permission_slot.clone();
         // Do not drop a factory future after it may have spawned an actor. Its
         // cancellation token is already signalled; reclaim its eventual result.
-        bindings.resident_budget=Some(self.inner.resident_budget.clone());
+        bindings.resident_budget = Some(self.inner.resident_budget.clone());
         let created = self.inner.factory.create(start, bindings).await;
         let runtime = match created {
             Ok(runtime) => runtime,
@@ -314,13 +330,19 @@ impl SessionLifecycleService {
             connection,
             execution: execution_owner(id.clone()),
         };
-        if let Some(lease)=residency.take(){runtime.handle.hold_residency(lease);}
+        if let Some(lease) = residency.take() {
+            runtime.handle.hold_residency(lease);
+        }
         let cell = SessionCell::new(
             Arc::clone(&runtime.handle),
             cancel.child_token(),
             self.inner.links.clone(),
         );
-        if let Some(projection)=permission_slot.and_then(|p|p.subagents.lock().expect("subagents").clone()){cell.bind_subagents(projection);}
+        if let Some(projection) =
+            permission_slot.and_then(|p| p.subagents.lock().expect("subagents").clone())
+        {
+            cell.bind_subagents(projection);
+        }
         cell.bind_lifecycle_gate(self.operation(&id));
         cell.bind_service(self.link());
         let mut leases = Vec::with_capacity(1 + attachments);
@@ -519,8 +541,9 @@ impl SessionLifecycleService {
             if cancel.is_cancelled() {
                 return Err(crate::session_transactions::cancelled());
             }
-            let (created, mut live, mut setup) =
-                self.create_reserved(start, bindings, true, &mut slot.residency).await?;
+            let (created, mut live, mut setup) = self
+                .create_reserved(start, bindings, true, &mut slot.residency)
+                .await?;
             live._leases.append(&mut preparation_leases);
             if created != id {
                 slot.publish(id.clone(), live);
@@ -533,12 +556,13 @@ impl SessionLifecycleService {
         .await;
         match result {
             Ok(setup) => Ok(setup),
-            Err(error) => {
-                match self.cleanup_deleted_target(&id,&transactions).await {
-                    Ok(())=>Err(error),
-                    Err(cleanup)=>Err(ProtocolError::internal("fork committed; target cleanup unconfirmed").with_data(json!({"committedSessionId":id,"cause":cleanup.to_string()}))),
-                }
-            }
+            Err(error) => match self.cleanup_deleted_target(&id, &transactions).await {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(ProtocolError::internal(
+                    "fork committed; target cleanup unconfirmed",
+                )
+                .with_data(json!({"committedSessionId":id,"cause":cleanup.to_string()}))),
+            },
         }
     }
 
@@ -746,11 +770,15 @@ impl SessionLifecycleService {
                 let mut sessions = self.inner.sessions.lock().expect("sessions");
                 // Quiesce released the old actor's slot. Another root or child
                 // may have taken it; admission must succeed before registry changes.
-                let residency=self.inner.resident_budget.try_reserve(1,0).map_err(|_|ProtocolError::internal("resident session limit"))?;
+                let residency = self
+                    .inner
+                    .resident_budget
+                    .try_reserve(1, 0)
+                    .map_err(|_| ProtocolError::internal("resident session limit"))?;
                 let old = sessions.live.remove(id);
                 sessions.inflight += 1;
                 replacement = Some(ResidentSlot {
-                    residency:Some(residency),
+                    residency: Some(residency),
                     inner: Arc::clone(&self.inner),
                     armed: true,
                 });
@@ -760,7 +788,9 @@ impl SessionLifecycleService {
         }
         start.resume_path = Some(path);
         let mut setup = if let Some(mut slot) = replacement {
-            let (id, live, setup) = self.create_reserved(start, bindings, false, &mut slot.residency).await?;
+            let (id, live, setup) = self
+                .create_reserved(start, bindings, false, &mut slot.residency)
+                .await?;
             slot.publish(id, live);
             setup
         } else {
@@ -773,11 +803,37 @@ impl SessionLifecycleService {
     pub fn registry(&self) -> Arc<ResourceRegistry> {
         Arc::clone(&self.inner.resources)
     }
-    pub(crate) fn response_gate(&self)->Arc<tokio::sync::Mutex<()>>{self.inner.links.response_gate.clone()}
+    pub(crate) fn response_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.inner.links.response_gate.clone()
+    }
 
-    pub(crate) async fn cancel_child(&self,id:&str)->AcpResult<()> {
-        let cells:Vec<_>=self.inner.sessions.lock().expect("sessions").live.values().map(|l|l.cell.clone()).collect();
-        for cell in cells {if cell.cancel_child(id).await?{return Ok(())}}Ok(())
+    pub(crate) async fn cancel_child(&self, id: &str) -> AcpResult<()> {
+        let cells: Vec<_> = self
+            .inner
+            .sessions
+            .lock()
+            .expect("sessions")
+            .live
+            .values()
+            .map(|l| l.cell.clone())
+            .collect();
+        for cell in cells {
+            if cell.cancel_child(id).await? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pending_prompt_leases(&self) -> usize {
+        self.inner
+            .sessions
+            .lock()
+            .expect("sessions")
+            .live
+            .values()
+            .filter(|live| live.cell.handle().running_turn().is_some())
+            .count()
     }
 
     pub fn session_count(&self) -> usize {
@@ -795,7 +851,15 @@ impl SessionLifecycleService {
     }
 
     pub fn clear_rewind_choices(&self) {
-        let cells: Vec<_> = self.inner.sessions.lock().expect("sessions").live.values().map(|live| live.cell.clone()).collect();
+        let cells: Vec<_> = self
+            .inner
+            .sessions
+            .lock()
+            .expect("sessions")
+            .live
+            .values()
+            .map(|live| live.cell.clone())
+            .collect();
         for cell in cells {
             cell.clear_rewind_choice();
         }

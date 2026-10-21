@@ -616,6 +616,20 @@ impl McpMessageTransport for AcpMcpTransport {
     fn notification_eof_is_terminal(&self) -> bool {
         true
     }
+    fn reverse_consumers(&self) -> usize {
+        self.registry
+            .upgrade()
+            .and_then(|inner| {
+                inner.state.lock().ok().and_then(|state| {
+                    state
+                        .bindings
+                        .get(&self.server)
+                        .map(|binding| binding.consumers.len())
+                })
+            })
+            .unwrap_or(0)
+    }
+
     fn notification_stream(&self) -> McpNotificationStream {
         let rx = self.notifications.subscribe();
         let cancel = self.cancel.clone();

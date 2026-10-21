@@ -478,6 +478,7 @@ impl TranscriptModel {
                 self.apply_turn_ended(outcome, tick);
                 self.turn_started = None;
             }
+            SessionEvent::InteractionOpened { .. } | SessionEvent::InteractionClosed { .. } => {}
         }
     }
 
@@ -1781,6 +1782,15 @@ impl TranscriptModel {
                     "internal protocol error: steered outcome on turn end",
                     SystemKind::Error,
                 );
+            }
+            TurnOutcome::WaitingUser { message, .. } => {
+                self.system(
+                    &format!("waiting for your reply: {message}"),
+                    SystemKind::Info,
+                );
+            }
+            TurnOutcome::RejectedInteraction { message, .. } => {
+                self.system(message, SystemKind::Error);
             }
         }
     }
@@ -5620,6 +5630,7 @@ mod tests {
                 ok: Some(true),
                 display: Some(serde_json::to_value(&display).unwrap()),
                 outcome: Some(InvocationOutcome::Succeeded),
+                control: None,
             }),
         ]);
 
@@ -5687,6 +5698,7 @@ mod tests {
                 ok: Some(true),
                 display: Some(dirty),
                 outcome: Some(InvocationOutcome::Succeeded),
+                control: None,
             }),
         ]);
         match only_tool(&t) {
@@ -6012,6 +6024,7 @@ mod tests {
                 ok: Some(true),
                 display: Some(serde_json::to_value(&display).unwrap()),
                 outcome: Some(InvocationOutcome::Succeeded),
+                control: None,
             }),
         ]);
         match (only_tool(&live), only_tool(&replay)) {

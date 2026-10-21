@@ -86,11 +86,15 @@ impl fmt::Debug for SubmittedPrompt {
 // Rust handle is dropped. Only confirmed actor + writer shutdown releases it.
 struct ResidentHold(Option<protocol::ContentReservation>);
 impl Drop for ResidentHold {
-    fn drop(&mut self) { if let Some(lease)=self.0.take(){std::mem::forget(lease);} }
+    fn drop(&mut self) {
+        if let Some(lease) = self.0.take() {
+            std::mem::forget(lease);
+        }
+    }
 }
 
 pub struct SessionHandle {
-    residency:Mutex<ResidentHold>,
+    residency: Mutex<ResidentHold>,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     event_rx: Mutex<Option<SessionEventReceiver>>,
     session_id: String,
@@ -143,7 +147,7 @@ impl SessionHandle {
         permission: Arc<dyn PermissionHandle>,
     ) -> Self {
         Self {
-            residency:Mutex::new(ResidentHold(None)),
+            residency: Mutex::new(ResidentHold(None)),
             cmd_tx,
             event_rx: Mutex::new(Some(event_rx)),
             session_id,
@@ -270,6 +274,7 @@ impl SessionHandle {
             backends,
             budget: self.budget.clone(),
             discovery: self.extensions.discovery_source(),
+            interaction: bridge.interaction(),
         })
     }
 
@@ -459,7 +464,12 @@ impl SessionHandle {
     pub fn frozen_event_sender_for_test(&self) -> Option<SessionEventSender> {
         self.events.as_ref()?.frozen_test_sender()
     }
-    pub fn pending_event_content_bytes(&self)->usize{self.events.as_ref().map(|events|events.pending_content_bytes()).unwrap_or(0)}
+    pub fn pending_event_content_bytes(&self) -> usize {
+        self.events
+            .as_ref()
+            .map(|events| events.pending_content_bytes())
+            .unwrap_or(0)
+    }
 
     pub fn open_checkpoint_taints(&self) -> Option<Vec<CheckpointTaint>> {
         self.rewind.as_ref().and_then(|rewind| rewind.open_taints())
@@ -511,21 +521,34 @@ impl SessionHandle {
     }
 
     pub fn prompt_client_with_images(
-        &self, prompt_id: String, text: String, image_spans: Vec<ImageSpan>, submission: ClientSubmission,
-    ) -> Result<(oneshot::Receiver<Result<chat::PromptAccepted, chat::PromptInsertError>>, oneshot::Receiver<TurnOutcome>), String> {
+        &self,
+        prompt_id: String,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        submission: ClientSubmission,
+    ) -> Result<
+        (
+            oneshot::Receiver<Result<chat::PromptAccepted, chat::PromptInsertError>>,
+            oneshot::Receiver<TurnOutcome>,
+        ),
+        String,
+    > {
         let (accepted_tx, accepted) = oneshot::channel();
         let (done_tx, completion) = oneshot::channel();
         if let Err(error) = self.cmd_tx.send(SessionCommand::Prompt {
-                prompt_id,
-                text,
-                image_spans,
-                route: FollowUpRoute::Queue,
-                respond_to: done_tx,
-                accepted_to: Some(accepted_tx),
+            prompt_id,
+            text,
+            image_spans,
+            route: FollowUpRoute::Queue,
+            respond_to: done_tx,
+            accepted_to: Some(accepted_tx),
+            client_submission: Some(submission),
+        }) {
+            if let SessionCommand::Prompt {
                 client_submission: Some(submission),
-            })
- {
-            if let SessionCommand::Prompt { client_submission: Some(submission), .. } = error.0 {
+                ..
+            } = error.0
+            {
                 submission.reclaim();
             }
             return Err("session actor closed".to_string());
@@ -539,7 +562,8 @@ impl SessionHandle {
         prompt_id: String,
         text: String,
         submission: ClientSubmission,
-    ) -> Result<oneshot::Receiver<Result<chat::PromptAccepted, chat::PromptInsertError>>, String> {
+    ) -> Result<oneshot::Receiver<Result<chat::PromptAccepted, chat::PromptInsertError>>, String>
+    {
         let (accepted_tx, accepted) = oneshot::channel();
         if let Err(error) = self.cmd_tx.send(SessionCommand::InsertLocal {
             prompt_id,
@@ -548,7 +572,11 @@ impl SessionHandle {
             client_submission: Some(submission),
             accepted_to: accepted_tx,
         }) {
-            if let SessionCommand::InsertLocal { client_submission: Some(submission), .. } = error.0 {
+            if let SessionCommand::InsertLocal {
+                client_submission: Some(submission),
+                ..
+            } = error.0
+            {
                 submission.reclaim();
             }
             return Err("session actor closed".to_string());
@@ -556,16 +584,27 @@ impl SessionHandle {
         Ok(accepted)
     }
 
-    pub fn finish_local(&self, prompt_id: String, reply: String) -> Result<oneshot::Receiver<Result<(), String>>, String> {
+    pub fn finish_local(
+        &self,
+        prompt_id: String,
+        reply: String,
+    ) -> Result<oneshot::Receiver<Result<(), String>>, String> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
-            .send(SessionCommand::FinishLocal { prompt_id, reply, respond_to: tx })
+            .send(SessionCommand::FinishLocal {
+                prompt_id,
+                reply,
+                respond_to: tx,
+            })
             .map_err(|_| "session actor closed".to_string())?;
         Ok(rx)
     }
 
     pub fn release_local(&self, prompt_id: String, start_next: bool) {
-        let _ = self.cmd_tx.send(SessionCommand::ReleaseLocal { prompt_id, start_next });
+        let _ = self.cmd_tx.send(SessionCommand::ReleaseLocal {
+            prompt_id,
+            start_next,
+        });
     }
 
     pub fn running_turn(&self) -> Option<super::TurnKey> {
@@ -573,7 +612,11 @@ impl SessionHandle {
     }
 
     pub fn queued_previews(&self) -> Vec<String> {
-        self.hub.queue_preview.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+        self.hub
+            .queue_preview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub async fn kill_task(&self, id: &str) -> tools::KillOutcome {
@@ -794,17 +837,32 @@ impl SessionHandle {
 
     pub async fn history_epoch(&self) -> Result<u64, String> {
         match &self.chat {
-            Some(chat) => chat.history_epoch().await.map_err(|error| error.to_string()),
+            Some(chat) => chat
+                .history_epoch()
+                .await
+                .map_err(|error| error.to_string()),
             None => Ok(0),
         }
     }
 
     pub async fn client_message_sequence(&self) -> Result<u64, String> {
-        match &self.chat { Some(chat)=>chat.client_message_sequence().await.map_err(|error|error.to_string()),None=>Ok(0) }
+        match &self.chat {
+            Some(chat) => chat
+                .client_message_sequence()
+                .await
+                .map_err(|error| error.to_string()),
+            None => Ok(0),
+        }
     }
 
-    pub async fn replay_allocation_bound(&self,limit:usize)->Result<usize,String>{
-        match &self.chat {Some(chat)=>chat.replay_allocation_bound(limit).await.map_err(|error|error.to_string()),None=>Err("history snapshot unavailable".into())}
+    pub async fn replay_allocation_bound(&self, limit: usize) -> Result<usize, String> {
+        match &self.chat {
+            Some(chat) => chat
+                .replay_allocation_bound(limit)
+                .await
+                .map_err(|error| error.to_string()),
+            None => Err("history snapshot unavailable".into()),
+        }
     }
 
     /// Capture the real actor owner; the snapshot barrier holds its safe point.
@@ -843,15 +901,28 @@ impl SessionHandle {
             .map_err(|e| e.to_string())
     }
 
-    pub fn hold_residency(&self,lease:protocol::ContentReservation) {
-        let mut residency=self.residency.lock().expect("residency");
+    pub fn hold_residency(&self, lease: protocol::ContentReservation) {
+        let mut residency = self.residency.lock().expect("residency");
         // A second attachment refers to the same real actor, not a new slot.
         // Never replace and prematurely release its original owner lease.
-        if residency.0.is_none(){residency.0=Some(lease);}
+        if residency.0.is_none() {
+            residency.0 = Some(lease);
+        }
     }
     pub async fn shutdown_history(&self) -> Result<(), String> {
-        if let Some(chat)=&self.chat {chat.shutdown_history().await.map_err(|error|error.to_string())?;}
-        if self.shutdown_gate.phase.load(Ordering::SeqCst)==SHUTDOWN_STOPPED && self.shutdown_gate.wait.borrow().as_ref().is_some_and(Result::is_ok) {
+        if let Some(chat) = &self.chat {
+            chat.shutdown_history()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        if self.shutdown_gate.phase.load(Ordering::SeqCst) == SHUTDOWN_STOPPED
+            && self
+                .shutdown_gate
+                .wait
+                .borrow()
+                .as_ref()
+                .is_some_and(Result::is_ok)
+        {
             self.residency.lock().expect("residency").0.take();
         }
         Ok(())
@@ -871,9 +942,17 @@ impl SessionHandle {
         rx.await.map_err(|_| "session actor closed".to_string())?
     }
 
-    pub async fn submit_config(&self, change: super::SessionConfigChange, cancel: tokio_util::sync::CancellationToken) -> Result<super::CommittedConfig, String> {
+    pub async fn submit_config(
+        &self,
+        change: super::SessionConfigChange,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<super::CommittedConfig, String> {
         let (tx, rx) = oneshot::channel();
-        self.send(SessionCommand::SubmitConfig { change, cancel: cancel.clone(), respond_to: tx });
+        self.send(SessionCommand::SubmitConfig {
+            change,
+            cancel: cancel.clone(),
+            respond_to: tx,
+        });
         tokio::select! {
             result = rx => result.map_err(|_| "session actor closed".to_string())?,
             _ = cancel.cancelled() => Err("cancelled".into()),
@@ -1071,7 +1150,10 @@ impl SessionHandle {
             accepted_to: accepted_tx,
             respond_to: done_tx,
         }) {
-            if let SessionCommand::SkillClient { client_submission, .. } = error.0 {
+            if let SessionCommand::SkillClient {
+                client_submission, ..
+            } = error.0
+            {
                 client_submission.reclaim();
             }
             return Err("session actor closed".to_string());

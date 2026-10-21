@@ -6,6 +6,8 @@ mod changes;
 mod dispatch;
 mod file_op_lock;
 pub mod implementations;
+pub mod interaction;
+pub use interaction::run_pattern_worker;
 mod paths;
 pub mod permission;
 mod presentation;
@@ -32,13 +34,13 @@ pub use backends::{
     BackendErrorKind, BackendOperationContext, BackendResult, ByteSpan, ClientCommandBackend,
     CommandBackend, CommandExit, CommandHandle, CommandOutput, CommandSpec, DirectoryEntry,
     DirectoryEntryKind, FileBackend, FileIntent, HeartbeatReport, HelperCommandBackend,
-    HelperJobId, HelperOutput, HelperSnapshot, HelperStreamSnapshot, SnapshotWire, StreamSnapshotWire,
-    HELPER_SNAPSHOT_BUDGET, IdleCommandHandle, JobParams, NativeCommandBackend,
-    NativeFileBackend, OutputCursor, OutputParams, OutputView, OutputWire, PathIdentity,
-    PrepareParams, PreparedShellJob, SandboxRequirement, SandboxWire, StateWire, TextRevision,
-    TextSnapshot, WriteGuarantee, WritePrecondition, WriteReceipt, HEARTBEAT_INTERVAL,
-    HELPER_ROOT_ENV, HELPER_SERVER_NAME, JOB_ARG_PREFIX, LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL,
-    TOOL_OUTPUT, TOOL_PREPARE, TOOL_RELEASE, TOOL_STATE,
+    HelperJobId, HelperOutput, HelperSnapshot, HelperStreamSnapshot, IdleCommandHandle, JobParams,
+    NativeCommandBackend, NativeFileBackend, OutputCursor, OutputParams, OutputView, OutputWire,
+    PathIdentity, PrepareParams, PreparedShellJob, SandboxRequirement, SandboxWire, SnapshotWire,
+    StateWire, StreamSnapshotWire, TextRevision, TextSnapshot, WriteGuarantee, WritePrecondition,
+    WriteReceipt, HEARTBEAT_INTERVAL, HELPER_ROOT_ENV, HELPER_SERVER_NAME, HELPER_SNAPSHOT_BUDGET,
+    JOB_ARG_PREFIX, LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT, TOOL_PREPARE,
+    TOOL_RELEASE, TOOL_STATE,
 };
 pub use bridge::{BashRegistry, ToolBridge};
 pub use changes::{
@@ -90,15 +92,14 @@ pub use schema::{generate_schema, IntegerSchema};
 pub use shell_state::{private_state_file, OwnedStateDump, ShellState, ShellStateSnapshot};
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
 pub use subagents::{
-    SubagentAssociation, SubagentAssociations,
-    SubagentControl, SubagentDelivery, SubagentError, SubagentInterruptResult, SubagentListResult,
-    SubagentListRow, SubagentSnapshot, SubagentSpawnResult, SubagentStatus, SubagentUpdate,
-    SubagentWaitResult,
+    SubagentAssociation, SubagentAssociations, SubagentControl, SubagentDelivery, SubagentError,
+    SubagentInterruptResult, SubagentListResult, SubagentListRow, SubagentSnapshot,
+    SubagentSpawnResult, SubagentStatus, SubagentUpdate, SubagentWaitResult,
 };
 pub use tasks::{
     BackgroundTask, KillOutcome, RunningTaskSnapshot, TaskRegistry, TaskSnapshot, TaskStatus,
 };
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ImageStore, MutationIntent,
-    SnapshotObserver, Tool, ToolContext, ToolOutputDelta, ToolRunResult,
+    SnapshotObserver, Tool, ToolContext, ToolControl, ToolOutputDelta, ToolRunResult,
 };

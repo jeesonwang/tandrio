@@ -148,6 +148,20 @@ pub struct ToolResultItem {
     pub display: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<InvocationOutcome>,
+    /// Durable follow-up marker. Absent on ordinary results. Not a user answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<WaitingUserControl>,
+}
+
+/// Versioned record that a turn stopped to wait for the user.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaitingUserControl {
+    pub version: u32,
+    pub question_id: String,
+    pub call_id: String,
+    pub message: String,
+    #[serde(default)]
+    pub consumed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -901,6 +915,7 @@ impl ConversationItem {
             images: Vec::new(),
             display: None,
             outcome: None,
+            control: None,
         })
     }
     pub fn system_reminder(content: impl Into<String>) -> Self {
@@ -1121,6 +1136,7 @@ mod tests {
                 images: Vec::new(),
                 display: None,
                 outcome: None,
+                control: None,
             }),
             ConversationItem::SystemReminder(SystemReminderItem {
                 content: "stop looping".into(),

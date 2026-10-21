@@ -543,6 +543,7 @@ fn tool_item(id: &str, content: &str, images: Vec<ImageRef>) -> ConversationItem
         ok: None,
         display: None,
         outcome: None,
+        control: None,
     })
 }
 
@@ -922,6 +923,7 @@ fn messages_tool_result_is_error_follows_outcome_then_ok() {
                     ok,
                     display: None,
                     outcome,
+                    control: None,
                 }),
             ],
             vec![],
@@ -990,5 +992,6 @@ fn tool_item_status(
         ok,
         display: None,
         outcome,
+        control: None,
     })
 }

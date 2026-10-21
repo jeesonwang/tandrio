@@ -173,6 +173,7 @@ async fn call_load_skill(ctx: &TurnCtx, call_id: &str, args: &str) {
                 .transpose()
                 .unwrap(),
             outcome: Some(result.outcome),
+            control: None,
         })
         .await
         .unwrap();
@@ -531,6 +532,7 @@ async fn skill_invocation_outcome_display_round_trip_and_provider_omits_ui() {
         ok: Some(true),
         display: Some(skill_display()),
         outcome: Some(InvocationOutcome::Succeeded),
+        control: None,
     })
     .await
     .unwrap();

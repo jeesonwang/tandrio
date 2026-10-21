@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use protocol::{
     repaired_tool_arguments, ConversationItem, ImageRef, InvocationOutcome, InvocationPhase,
-    ToolCall, ToolResultItem,
+    ToolCall, ToolResultItem, WaitingUserControl,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -76,6 +76,7 @@ struct ExecutedCall {
     discovered: Vec<std::path::PathBuf>,
     todo_list: Option<tools::TodoListSnapshot>,
     images: Vec<ImageRef>,
+    control: Option<tools::ToolControl>,
 }
 
 impl ExecutedCall {
@@ -94,6 +95,7 @@ impl ExecutedCall {
             discovered: Vec::new(),
             todo_list: None,
             images: Vec::new(),
+            control: None,
         }
     }
 
@@ -148,6 +150,7 @@ impl ExecutedCall {
             discovered: Vec::new(),
             todo_list: result.todo_list,
             images: result.images,
+            control: result.control,
         };
         if executed.display.is_none() {
             executed = executed.with_mcp_identity(origin, args, false);
@@ -341,6 +344,7 @@ pub async fn fail_truncated_tool_calls(
             executed.display.as_ref(),
             false,
             InvocationOutcome::Failed,
+            None,
         )
         .await
         {
@@ -436,6 +440,7 @@ pub async fn execute_tool_calls(
             }
             Preflight::Run(prepared) => {
                 let ordered_todo = prepared.call.name == "todo_write";
+                let ask_user = prepared.call.name == "ask_user";
                 // A todo write changes shared session state even though it does
                 // not need the file mutation lock. Once started, cancellation
                 // must retain its actual result instead of aborting the task.
@@ -458,11 +463,21 @@ pub async fn execute_tool_calls(
                         result: TaskOutcome::Finished(Box::new(executed)),
                     });
                 }));
-                if ordered_todo {
+                if ordered_todo || ask_user {
                     // The model sees tool results in slot order. Finish each
                     // todo write before starting a later call in this batch so
-                    // result order matches shared-list update order.
+                    // result order matches shared-list update order. A question
+                    // is a barrier: later calls must not start until it settles.
                     coord.wait_for_slot(index).await;
+                }
+                if ask_user && slot_pauses(&coord.slots[index]) {
+                    finish_unstarted(
+                        &mut coord,
+                        index + 1,
+                        InvocationOutcome::Skipped,
+                        "skipped until the user answers",
+                    );
+                    break;
                 }
             }
         }
@@ -1024,6 +1039,19 @@ async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> 
             Some(executed) => executed.images.clone(),
             None => Vec::new(),
         };
+        let control = executed.and_then(|outcome| match &outcome.control {
+            Some(tools::ToolControl::WaitingUser {
+                question_id,
+                message,
+            }) => Some(WaitingUserControl {
+                version: 1,
+                question_id: question_id.clone(),
+                call_id: slot.id.clone(),
+                message: message.clone(),
+                consumed: false,
+            }),
+            _ => None,
+        });
         if let Err(error) = push_tool_result(
             ctx,
             &slot.id,
@@ -1032,6 +1060,7 @@ async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> 
             display,
             ok,
             outcome,
+            control,
         )
         .await
         {
@@ -1054,10 +1083,54 @@ async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> 
         });
     }
     if cancelled {
-        ToolBatch::Stop(TurnOutcome::Cancelled)
-    } else {
-        ToolBatch::Continue
+        return ToolBatch::Stop(TurnOutcome::Cancelled);
     }
+    for slot in &slots {
+        let Some(control) = slot
+            .outcome
+            .as_ref()
+            .and_then(|outcome| outcome.control.clone())
+        else {
+            continue;
+        };
+        match control {
+            tools::ToolControl::WaitingUser {
+                question_id,
+                message,
+            } => {
+                if ctx
+                    .chat
+                    .push_item(ConversationItem::assistant(message.clone(), Vec::new()))
+                    .await
+                    .is_err()
+                {
+                    return ToolBatch::Stop(TurnOutcome::Error {
+                        message: "failed to persist the question".into(),
+                    });
+                }
+                let _ = ctx.events.send(SessionEvent::TextDelta {
+                    text: message.clone(),
+                });
+                return ToolBatch::Stop(TurnOutcome::WaitingUser {
+                    question_id,
+                    message,
+                });
+            }
+            tools::ToolControl::Rejected { code, message } => {
+                return ToolBatch::Stop(TurnOutcome::RejectedInteraction { code, message });
+            }
+        }
+    }
+    ToolBatch::Continue
+}
+
+fn slot_pauses(slot: &Slot) -> bool {
+    slot.outcome.as_ref().is_some_and(|outcome| {
+        matches!(
+            outcome.control,
+            Some(tools::ToolControl::WaitingUser { .. } | tools::ToolControl::Rejected { .. })
+        )
+    })
 }
 
 fn guarded_context(
@@ -1199,6 +1272,7 @@ async fn push_tool_result(
     display: Option<&ToolDisplayData>,
     ok: bool,
     outcome: InvocationOutcome,
+    control: Option<WaitingUserControl>,
 ) -> chat::ChatResult<()> {
     debug_assert_eq!(ok, outcome == InvocationOutcome::Succeeded);
     let display = display.map(serde_json::to_value).transpose()?;
@@ -1210,6 +1284,7 @@ async fn push_tool_result(
             images,
             display,
             outcome: Some(outcome),
+            control,
         })
         .await
 }

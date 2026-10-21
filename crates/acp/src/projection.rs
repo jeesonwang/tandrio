@@ -61,14 +61,17 @@ impl JournalQueue {
         update: &Value,
         before_assistant: Option<u64>,
     ) {
-        self.rows.lock().expect("journal queue").push_back(PendingRow::Public {
-            epoch,
-            flavor,
-            turn_id: turn_id.to_string(),
-            display_id: display_id.map(str::to_string),
-            update: update.clone(),
-            before_assistant,
-        });
+        self.rows
+            .lock()
+            .expect("journal queue")
+            .push_back(PendingRow::Public {
+                epoch,
+                flavor,
+                turn_id: turn_id.to_string(),
+                display_id: display_id.map(str::to_string),
+                update: update.clone(),
+                before_assistant,
+            });
         let _ = self.flush(session);
     }
 

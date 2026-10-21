@@ -68,7 +68,8 @@ pub struct ProviderEndpointOverride {
 
 impl fmt::Debug for ProviderEndpointOverride {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("ProviderEndpointOverride")
+        formatter
+            .debug_struct("ProviderEndpointOverride")
             .field("api_type", &self.api_type)
             .field("base_url", &"[redacted]")
             .field("headers", &self.headers)
@@ -85,13 +86,40 @@ pub struct ProviderOverlaySnapshot {
 /// Mutable directory policy belonging to one ACP connection. Credential authority
 /// remains with SamplingAccess; this object only admits provider/model routes.
 #[derive(Default)]
-pub struct CatalogAccess { providers: std::sync::RwLock<ProviderOverlaySnapshot> }
+pub struct CatalogAccess {
+    providers: std::sync::RwLock<ProviderOverlaySnapshot>,
+}
 impl CatalogAccess {
-    pub fn snapshot(&self)->ProviderOverlaySnapshot {self.providers.read().expect("connection catalog").clone()}
-    pub fn update(&self, update:impl FnOnce(&mut ProviderOverlaySnapshot)){update(&mut self.providers.write().expect("connection catalog"));}
-    pub fn replace(&self, providers:ProviderOverlaySnapshot){*self.providers.write().expect("connection catalog")=providers;}
-    pub fn set_provider_disabled(&self,provider:&str,disabled:bool){let mut state=self.providers.write().expect("connection catalog");if disabled{state.disabled.insert(provider.into());}else{state.disabled.remove(provider);}}
-    pub fn check_turn(&self,scope:&protocol::ProviderScope)->Result<(),String>{if self.providers.read().expect("connection catalog").disabled.contains(&scope.provider_id){Err("child provider is disabled".into())}else{Ok(())}}
+    pub fn snapshot(&self) -> ProviderOverlaySnapshot {
+        self.providers.read().expect("connection catalog").clone()
+    }
+    pub fn update(&self, update: impl FnOnce(&mut ProviderOverlaySnapshot)) {
+        update(&mut self.providers.write().expect("connection catalog"));
+    }
+    pub fn replace(&self, providers: ProviderOverlaySnapshot) {
+        *self.providers.write().expect("connection catalog") = providers;
+    }
+    pub fn set_provider_disabled(&self, provider: &str, disabled: bool) {
+        let mut state = self.providers.write().expect("connection catalog");
+        if disabled {
+            state.disabled.insert(provider.into());
+        } else {
+            state.disabled.remove(provider);
+        }
+    }
+    pub fn check_turn(&self, scope: &protocol::ProviderScope) -> Result<(), String> {
+        if self
+            .providers
+            .read()
+            .expect("connection catalog")
+            .disabled
+            .contains(&scope.provider_id)
+        {
+            Err("child provider is disabled".into())
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -112,13 +140,14 @@ pub struct SessionStart {
 
 pub struct SessionBindings {
     pub catalog: Arc<CatalogAccess>,
-    pub(crate) resident_budget:Option<Arc<ContentBudget>>,
-    pub flavor:crate::ProtocolFlavor,
+    pub(crate) resident_budget: Option<Arc<ContentBudget>>,
+    pub flavor: crate::ProtocolFlavor,
     pub workspace: WorkspaceIdentity,
     pub backends: ToolBackends,
     pub permission: Arc<dyn PermissionHandle>,
     pub(crate) permission_slot: Option<Arc<SessionPermit>>,
     pub mcp_interaction: Arc<dyn mcp::McpInteractionHandler>,
+    pub tools_interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
     pub mcp_bindings: Vec<mcp::McpRuntimeBinding>,
     pub mcp_tunnel_leases: Vec<crate::TunnelLease>,
     pub delivery: EventDeliveryPolicy,
@@ -140,7 +169,9 @@ pub struct SessionSetup {
 pub trait SessionFactory: Send + Sync {
     /// Validate new bindings without acquiring the source history lease or
     /// changing the resident actor. Restore calls this before its commit point.
-    async fn prepare(&self, _start: &SessionStart, _bindings: &SessionBindings) -> AcpResult<()> { Ok(()) }
+    async fn prepare(&self, _start: &SessionStart, _bindings: &SessionBindings) -> AcpResult<()> {
+        Ok(())
+    }
     fn storage(&self) -> Option<SessionStorageLayout> {
         None
     }
@@ -160,7 +191,7 @@ pub trait SessionFactory: Send + Sync {
 pub struct ShellSessionFactory {
     storage: SessionStorageLayout,
     sampler_factory: Option<Arc<dyn Fn() -> SamplerHandle + Send + Sync>>,
-    child_sampler_factory:Option<Arc<dyn Fn(&ChildSessionConfig)->SamplerHandle+Send+Sync>>,
+    child_sampler_factory: Option<Arc<dyn Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync>>,
     max_turns: Option<u32>,
     route: Option<RouteSnapshot>,
     permission_mode: agent::PermissionMode,
@@ -172,7 +203,7 @@ impl ShellSessionFactory {
         Self {
             storage,
             sampler_factory: None,
-            child_sampler_factory:None,
+            child_sampler_factory: None,
             max_turns: None,
             route: None,
             permission_mode: agent::PermissionMode::Default,
@@ -194,7 +225,13 @@ impl ShellSessionFactory {
     }
 
     /// Build a sampler from each child's immutable route/mode snapshot.
-    pub fn with_child_sampler_factory<F>(mut self,factory:F)->Self where F:Fn(&ChildSessionConfig)->SamplerHandle+Send+Sync+'static {self.child_sampler_factory=Some(Arc::new(factory));self}
+    pub fn with_child_sampler_factory<F>(mut self, factory: F) -> Self
+    where
+        F: Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync + 'static,
+    {
+        self.child_sampler_factory = Some(Arc::new(factory));
+        self
+    }
 
     /// Publish this route as the live model so window changes emit `ModelWindows`.
     pub fn with_route(mut self, route: RouteSnapshot) -> Self {
@@ -230,12 +267,24 @@ impl ChildConfigResolver for EphemeralChildResolver {
 #[async_trait]
 impl SessionFactory for ShellSessionFactory {
     async fn prepare(&self, start: &SessionStart, bindings: &SessionBindings) -> AcpResult<()> {
-        if start.workspace != bindings.workspace { return Err(ProtocolError::invalid_params("session workspace bindings do not match")); }
+        if start.workspace != bindings.workspace {
+            return Err(ProtocolError::invalid_params(
+                "session workspace bindings do not match",
+            ));
+        }
         self.catalog(&start.context).await?;
-        let files=select_file_backend(bindings.fs_caps.clone(),&bindings.workspace,bindings.workspace_mcp.clone())?;
-        if files.authority()=="native" {
+        let files = select_file_backend(
+            bindings.fs_caps.clone(),
+            &bindings.workspace,
+            bindings.workspace_mcp.clone(),
+        )?;
+        if files.authority() == "native" {
             for root in bindings.workspace.roots() {
-                if !root.is_dir() {return Err(ProtocolError::invalid_params("workspace root is unavailable"));}
+                if !root.is_dir() {
+                    return Err(ProtocolError::invalid_params(
+                        "workspace root is unavailable",
+                    ));
+                }
             }
         }
         Ok(())
@@ -299,7 +348,13 @@ impl SessionFactory for ShellSessionFactory {
             .with_mcp_servers(start.mcp_servers.clone())
             .with_mcp_bindings(bindings.mcp_bindings)
             .with_backends(bindings.workspace.clone(), tool_backends);
-        if let Some(budget)=bindings.resident_budget.clone(){wiring=wiring.with_resident_budget(budget);}
+        if let Some(interaction) = bindings.tools_interaction.clone() {
+            wiring = wiring.with_interaction(interaction);
+        }
+        wiring = wiring.with_mcp_interaction(Arc::clone(&bindings.mcp_interaction));
+        if let Some(budget) = bindings.resident_budget.clone() {
+            wiring = wiring.with_resident_budget(budget);
+        }
         if let Some(factory) = &self.sampler_factory {
             wiring = wiring.with_sampler_override(factory());
         }
@@ -307,14 +362,25 @@ impl SessionFactory for ShellSessionFactory {
             wiring = wiring
                 .with_subagents(true)
                 .with_child_config_resolver(Arc::new(EphemeralChildResolver));
-            if let Some(factory)=&self.child_sampler_factory {let factory=factory.clone();wiring=wiring.with_child_sampler_factory(move |config|factory(config));}
-            else if let Some(factory) = &self.sampler_factory {let factory=factory.clone();wiring=wiring.with_child_sampler_factory(move |_config| factory());}
-            let catalog=bindings.catalog.clone();
-            wiring=wiring.with_child_turn_admission(move |scope|catalog.check_turn(scope));
+            if let Some(factory) = &self.child_sampler_factory {
+                let factory = factory.clone();
+                wiring = wiring.with_child_sampler_factory(move |config| factory(config));
+            } else if let Some(factory) = &self.sampler_factory {
+                let factory = factory.clone();
+                wiring = wiring.with_child_sampler_factory(move |_config| factory());
+            }
+            let catalog = bindings.catalog.clone();
+            wiring = wiring.with_child_turn_admission(move |scope| catalog.check_turn(scope));
         }
         wiring.routes = self.catalog(&start.context).await?;
         if let Some(route) = self.route.clone() {
-            if !wiring.routes.iter().any(|item| item.route_name == route.route_name && item.model_id == route.model_id) { wiring.routes.push(route.clone()); }
+            if !wiring
+                .routes
+                .iter()
+                .any(|item| item.route_name == route.route_name && item.model_id == route.model_id)
+            {
+                wiring.routes.push(route.clone());
+            }
             wiring.startup_route = Some(route.clone());
             wiring.active_route = Some(route.clone());
             wiring.live_route = Some(Arc::new(Mutex::new(route)));
@@ -332,10 +398,13 @@ impl SessionFactory for ShellSessionFactory {
         )
         .await
         .map_err(|error| ProtocolError::internal(error.to_string()))?;
-        if chat::write_session_manifest(&handle.session_path(), &bindings.workspace, false).is_err() {
+        if chat::write_session_manifest(&handle.session_path(), &bindings.workspace, false).is_err()
+        {
             let _ = handle.shutdown().await;
             let _ = handle.shutdown_history().await;
-            return Err(ProtocolError::internal("session workspace manifest could not be persisted"));
+            return Err(ProtocolError::internal(
+                "session workspace manifest could not be persisted",
+            ));
         }
         runtime_from_handle(handle, bindings.workspace)
     }

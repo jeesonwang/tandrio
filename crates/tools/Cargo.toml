@@ -12,6 +12,7 @@ libc = "0.2"
 skills = { path = "../skills" }
 protocol = { path = "../protocol" }
 regex = { workspace = true }
+rquickjs = { version = "=0.14.0", default-features = false, features = ["std"] }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -21,6 +22,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 uuid = { workspace = true }
+
+[[bin]]
+name = "pattern-worker"
+path = "src/bin/pattern_worker.rs"
 
 [dev-dependencies]
 image = { workspace = true }

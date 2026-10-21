@@ -3,13 +3,17 @@
 mod agent;
 mod commands;
 mod extensions;
+mod interaction;
 pub use commands::{available_command_names, AvailableCommand, CommandCatalog, CommandExecutor};
 mod client_fs;
 mod client_terminal;
-mod content;
 mod config;
+mod content;
 pub use config::reject_next_config_update_for;
-pub use config::{ConfigCapabilities, ConfigView, LegacySetModelRequest, LegacySetModelResponse, LegacyModelState, legacy_model_id, legacy_model_change, legacy_model_selection};
+pub use config::{
+    legacy_model_change, legacy_model_id, legacy_model_selection, ConfigCapabilities, ConfigView,
+    LegacyModelState, LegacySetModelRequest, LegacySetModelResponse,
+};
 mod error;
 mod events;
 mod factory;
@@ -18,16 +22,16 @@ mod limits;
 mod mcp;
 mod mcp_tunnel;
 pub use mcp_tunnel::{AcpMcpPeer, AcpMcpRegistry, AcpMcpTransport, TunnelLease};
+mod history;
 mod permission;
 mod protocol;
 mod resources;
 mod sdk_transport;
 mod session;
-mod subagents;
+mod session_catalog;
 mod session_lifecycle;
 mod session_transactions;
-mod session_catalog;
-mod history;
+mod subagents;
 pub use history::{HistoryProjector, ReplayStart, ReplayTicket};
 mod projection;
 pub use projection::fail_next_journal_appends;
@@ -43,8 +47,9 @@ pub use client_terminal::{
 };
 pub use error::{AcpResult, ProtocolError};
 pub use factory::{
-    CatalogAccess, FactoryContext, ProviderEndpointOverride, ProviderOverlaySnapshot, SecretHeaders,
-    SessionBindings, SessionFactory, SessionSetup, SessionStart, ShellSessionFactory,
+    CatalogAccess, FactoryContext, ProviderEndpointOverride, ProviderOverlaySnapshot,
+    SecretHeaders, SessionBindings, SessionFactory, SessionSetup, SessionStart,
+    ShellSessionFactory,
 };
 pub use gateway::{run_stdio, AcpServerOptions, ClientPeer, Gateway, WorkspaceProfile};
 pub use limits::ServerLimits;

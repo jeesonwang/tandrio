@@ -106,6 +106,15 @@ pub async fn run_headless(
             );
             1
         }
+        TurnOutcome::WaitingUser { message, .. } => {
+            let _ = writeln!(stdout, "{message}");
+            let _ = writeln!(stderr, "waiting for your reply");
+            0
+        }
+        TurnOutcome::RejectedInteraction { message, .. } => {
+            let _ = writeln!(stderr, "{message}");
+            1
+        }
     };
     // TurnEnded stops the live read. A child update can still be queued, or
     // not sent yet, when the parent turn ends. Drain, then name every current

@@ -15,6 +15,7 @@ use crate::dispatch::ToolAdapter;
 use crate::file_op_lock::FileOpLock;
 use crate::implementations::load_skill::LoadSkillTool;
 use crate::implementations::todo::{TodoItem, TodoState};
+use crate::interaction::InteractionHandle;
 use crate::registry::{
     RegisteredTool, RegistrationAccess, RegistrationError, ToolOrigin, ToolSnapshot,
 };
@@ -86,6 +87,7 @@ pub struct ToolBridge {
     files: Option<Arc<dyn FileBackend>>,
     commands: Arc<dyn CommandBackend>,
     subagents: Option<Arc<dyn SubagentControl>>,
+    interaction: Arc<Mutex<Option<Arc<dyn InteractionHandle>>>>,
 }
 
 impl ToolBridge {
@@ -101,7 +103,16 @@ impl ToolBridge {
             files: None,
             commands: Arc::new(NativeCommandBackend::new()),
             subagents: None,
+            interaction: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_interaction(&self, handle: Arc<dyn InteractionHandle>) {
+        *self.interaction.lock().expect("interaction") = Some(handle);
+    }
+
+    pub fn interaction(&self) -> Option<Arc<dyn InteractionHandle>> {
+        self.interaction.lock().expect("interaction").clone()
     }
 
     pub fn files(&self) -> Option<Arc<dyn FileBackend>> {
@@ -243,6 +254,9 @@ impl ToolBridge {
         b.register(crate::implementations::kill_task::KillTaskTool { tasks });
         b.register(crate::implementations::todo::TodoWriteTool {
             todos: b.todos.clone(),
+        });
+        b.register(crate::implementations::ask_user::AskUserTool {
+            interaction: Arc::clone(&b.interaction),
         });
         b
     }

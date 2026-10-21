@@ -645,25 +645,84 @@ fn v2_agent(
 
 // Failed consumers keep the writer alive so retained tickets can really flush.
 // Closing that writer must follow the close reply's own physical receipt.
-async fn publish_close_response(inner:&GatewayInner,cell:Option<crate::SessionCell>,key:String,respond:impl FnOnce()->Result<(),Error>)->Result<(),Error>{
-    let Some(cell)=cell.filter(|cell|cell.consumer_connection_cleanup_pending()) else{return respond();};
-    let gate=inner.lifecycle.response_gate();let _gate=gate.lock().await;
-    let ticket=inner.outbox.enqueue_reply(crate::RpcToken::fresh(),&key).map_err(to_sdk)?;
-    respond()?;inner.outbox.written(ticket).await.map_err(to_sdk)?;
-    cell.finish_consumer_connection_cleanup();Ok(())
+async fn publish_close_response(
+    inner: &GatewayInner,
+    cell: Option<crate::SessionCell>,
+    key: String,
+    respond: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let Some(cell) = cell.filter(|cell| cell.consumer_connection_cleanup_pending()) else {
+        return respond();
+    };
+    let gate = inner.lifecycle.response_gate();
+    let _gate = gate.lock().await;
+    let ticket = inner
+        .outbox
+        .enqueue_reply(crate::RpcToken::fresh(), &key)
+        .map_err(to_sdk)?;
+    respond()?;
+    inner.outbox.written(ticket).await.map_err(to_sdk)?;
+    cell.finish_consumer_connection_cleanup();
+    Ok(())
 }
 
-async fn publish_session_response(inner:&GatewayInner,setup:crate::SessionSetup,key:String,respond:impl FnOnce()->Result<(),Error>)->Result<(),Error>{
-    let cell=config_cell(inner,&setup.session.handle.session_id())?;
-    if let Ok(ticket)=cell.publish_commands().await { let _=inner.outbox.barrier(&[ticket]).await; }
-    let gate=inner.lifecycle.response_gate();let _gate=gate.lock().await;
-    let outbox=inner.outbox.clone();let ticket=outbox.enqueue_reply(crate::RpcToken::fresh(),&key).map_err(to_sdk)?;respond()?;
-    tokio::spawn(async move{if outbox.written(ticket).await.is_ok(){drop(setup);cell.activate_live();}});Ok(())
+async fn publish_session_response(
+    inner: &GatewayInner,
+    setup: crate::SessionSetup,
+    key: String,
+    respond: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let cell = config_cell(inner, &setup.session.handle.session_id())?;
+    if let Ok(ticket) = cell.publish_commands().await {
+        let _ = inner.outbox.barrier(&[ticket]).await;
+    }
+    let gate = inner.lifecycle.response_gate();
+    let _gate = gate.lock().await;
+    let outbox = inner.outbox.clone();
+    let ticket = outbox
+        .enqueue_reply(crate::RpcToken::fresh(), &key)
+        .map_err(to_sdk)?;
+    respond()?;
+    tokio::spawn(async move {
+        if outbox.written(ticket).await.is_ok() {
+            drop(setup);
+            cell.activate_live();
+        }
+    });
+    Ok(())
 }
 
-fn list_sessions(inner: &GatewayInner, cwd: Option<&std::path::Path>, cursor: Option<&str>) -> Result<Value, Error> {
-    let workspace=cwd.map(|cwd|protocol::WorkspaceIdentity::new(inner.workspace.namespace.clone(),cwd.to_path_buf(),Vec::new())).transpose().map_err(|_|to_sdk(crate::ProtocolError::invalid_params("invalid catalog workspace")))?;
-    let page=inner.lifecycle.catalog().map_err(to_sdk)?.list_in_namespace(cwd,workspace.as_ref(),&inner.workspace.namespace,cursor,inner.connection_id).map_err(to_sdk)?;
+fn list_sessions(
+    inner: &GatewayInner,
+    cwd: Option<&std::path::Path>,
+    cursor: Option<&str>,
+) -> Result<Value, Error> {
+    let workspace = cwd
+        .map(|cwd| {
+            protocol::WorkspaceIdentity::new(
+                inner.workspace.namespace.clone(),
+                cwd.to_path_buf(),
+                Vec::new(),
+            )
+        })
+        .transpose()
+        .map_err(|_| {
+            to_sdk(crate::ProtocolError::invalid_params(
+                "invalid catalog workspace",
+            ))
+        })?;
+    let page = inner
+        .lifecycle
+        .catalog()
+        .map_err(to_sdk)?
+        .list_in_namespace(
+            cwd,
+            workspace.as_ref(),
+            &inner.workspace.namespace,
+            cursor,
+            inner.connection_id,
+        )
+        .map_err(to_sdk)?;
     let sessions:Vec<_>=page.items.into_iter().map(|item|serde_json::json!({"sessionId":item.session_id,"cwd":item.workspace.roots()[0],"additionalDirectories":&item.workspace.roots()[1..],"title":item.title,"updatedAt":item.updated_at})).collect();
     Ok(serde_json::json!({"sessions":sessions,"nextCursor":page.next_cursor}))
 }
@@ -681,14 +740,23 @@ async fn open_session(
 ) -> Result<crate::SessionSetup, Error> {
     inner.ensure_ready()?;
     let _guard = inner.admit_inbound(bytes)?;
-    let origin = crate::session_lifecycle::SessionOrigin { cwd: cwd.clone(), additional: additional.clone(), mcp: servers.clone() };
+    let origin = crate::session_lifecycle::SessionOrigin {
+        cwd: cwd.clone(),
+        additional: additional.clone(),
+        mcp: servers.clone(),
+    };
     let mut bindings = inner.bindings_with_roots(cwd, additional).map_err(to_sdk)?;
     let mut start = inner.start_for(bindings.workspace.clone());
     crate::mcp::attach_servers(inner, &mut start, &mut bindings, servers, flavor)
         .map_err(to_sdk)?;
     let cancel = bindings.cancel.clone();
-    if cancellation.is_cancelled() { cancel.cancel(); }
-    let watcher = tokio::spawn(async move { cancellation.cancelled().await; cancel.cancel(); });
+    if cancellation.is_cancelled() {
+        cancel.cancel();
+    }
+    let watcher = tokio::spawn(async move {
+        cancellation.cancelled().await;
+        cancel.cancel();
+    });
     let result = if let Some(id) = restore_id {
         if replay && flavor == crate::ProtocolFlavor::V1 {
             inner.lifecycle.load(&id, start, bindings).await
@@ -697,21 +765,36 @@ async fn open_session(
         }
     } else {
         inner.lifecycle.create(start, bindings).await
-    }.map_err(to_sdk);
+    }
+    .map_err(to_sdk);
     watcher.abort();
     if let Ok(setup) = &result {
-        inner.lifecycle.remember_origin(&setup.session.handle.session_id(), origin);
+        inner
+            .lifecycle
+            .remember_origin(&setup.session.handle.session_id(), origin);
         if replay && flavor == crate::ProtocolFlavor::V2 {
-            let cell=config_cell(inner,&setup.session.handle.session_id())?;
-            crate::HistoryProjector::new(flavor).replay(&cell,crate::ReplayStart::Start).await.map_err(to_sdk)?.written().await.map_err(to_sdk)?;
+            let cell = config_cell(inner, &setup.session.handle.session_id())?;
+            crate::HistoryProjector::new(flavor)
+                .replay(&cell, crate::ReplayStart::Start)
+                .await
+                .map_err(to_sdk)?
+                .written()
+                .await
+                .map_err(to_sdk)?;
         }
     }
     result
 }
 
-fn config_cell(inner: &GatewayInner, session_id: &str) -> Result<crate::session::SessionCell, Error> {
+fn config_cell(
+    inner: &GatewayInner,
+    session_id: &str,
+) -> Result<crate::session::SessionCell, Error> {
     inner.ensure_ready()?;
-    inner.lifecycle.session(session_id).ok_or_else(|| Error::invalid_params().data("unknown session"))
+    inner
+        .lifecycle
+        .session(session_id)
+        .ok_or_else(|| Error::invalid_params().data("unknown session"))
 }
 
 fn start_v1_peer(
@@ -738,6 +821,20 @@ fn start_v1_peer(
                 }
                 PeerCmd::Request(request) if is_client_terminal(request.method) => {
                     drive_v1_terminal(&task_connection, request);
+                }
+                PeerCmd::Request(request) if request.method == ClientMethod::CreateElicitation => {
+                    match serde_json::from_value::<v1::CreateElicitationRequest>(request.params) {
+                        Ok(typed) => spawn_fs_reply(
+                            request.cancel,
+                            request.reply,
+                            task_connection.send_request(typed),
+                        ),
+                        Err(_) => {
+                            let _ = request.reply.send(Err(crate::ProtocolError::invalid_params(
+                                "invalid elicitation",
+                            )));
+                        }
+                    }
                 }
                 other => {
                     drive_peer(&task_connection, other, v1_permission, v1_notify, &outbox).await;
@@ -783,6 +880,20 @@ fn start_v2_peer(
                     let _ = request.reply.send(Err(crate::ProtocolError::invalid_params(
                         "client terminal callbacks are not available on v2",
                     )));
+                }
+                PeerCmd::Request(request) if request.method == ClientMethod::CreateElicitation => {
+                    match serde_json::from_value::<v2::CreateElicitationRequest>(request.params) {
+                        Ok(typed) => spawn_fs_reply(
+                            request.cancel,
+                            request.reply,
+                            task_connection.send_request(typed),
+                        ),
+                        Err(_) => {
+                            let _ = request.reply.send(Err(crate::ProtocolError::invalid_params(
+                                "invalid elicitation",
+                            )));
+                        }
+                    }
                 }
                 other => {
                     drive_peer(&task_connection, other, v2_permission, v2_notify, &outbox).await;
@@ -1010,10 +1121,14 @@ fn v1_notify(
     params: &Value,
 ) -> Result<(), Error> {
     if method == "session/update" {
-        return connection.send_notification(agent_client_protocol::UntypedMessage::new(method,params)?);
+        return connection
+            .send_notification(agent_client_protocol::UntypedMessage::new(method, params)?);
     }
     if method == "mcp/message" {
-        return connection.send_notification(serde_json::from_value::<v1::MessageMcpNotification>(params.clone()).map_err(|_| Error::invalid_params())?);
+        return connection.send_notification(
+            serde_json::from_value::<v1::MessageMcpNotification>(params.clone())
+                .map_err(|_| Error::invalid_params())?,
+        );
     }
 
     let notification = v1::AgentNotification::parse_message(method, params)?;
@@ -1026,10 +1141,14 @@ fn v2_notify(
     params: &Value,
 ) -> Result<(), Error> {
     if method == "session/update" {
-        return connection.send_notification(agent_client_protocol::UntypedMessage::new(method,params)?);
+        return connection
+            .send_notification(agent_client_protocol::UntypedMessage::new(method, params)?);
     }
     if method == "mcp/message" {
-        return connection.send_notification(serde_json::from_value::<v2::MessageMcpNotification>(params.clone()).map_err(|_| Error::invalid_params())?);
+        return connection.send_notification(
+            serde_json::from_value::<v2::MessageMcpNotification>(params.clone())
+                .map_err(|_| Error::invalid_params())?,
+        );
     }
 
     let notification = v2::AgentNotification::parse_message(method, params)?;

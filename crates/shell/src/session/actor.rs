@@ -137,6 +137,8 @@ pub(crate) struct SessionActor {
     /// When the held turn is released, start the queue only if the worker end asked to.
     release_starts_queue: bool,
     released_turns: HashSet<String>,
+    /// Pauses automatic queue drain until the next real user prompt.
+    waiting_user: bool,
 }
 
 impl SessionActor {
@@ -156,6 +158,7 @@ impl SessionActor {
         accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
         hub: SessionHub,
     ) -> Self {
+        let waiting_user = waiting_user_pending(&turn_ctx.chat.path());
         let catalog_provider_origins = origins.providers.clone();
         let startup_provider_origin = turn_ctx
             .startup_route
@@ -202,6 +205,7 @@ impl SessionActor {
             holding_release: None,
             release_starts_queue: false,
             released_turns: HashSet::new(),
+            waiting_user,
             local_hold: None,
         };
         actor.prime_initialize();
@@ -225,7 +229,11 @@ impl SessionActor {
             parent_input_pending,
             any_queued,
         );
-        *self.hub.queue_preview.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        *self
+            .hub
+            .queue_preview
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             queued.iter().map(|row| row.preview.clone()).collect();
         if matches!(
             self.turn_ctx.events.send(SessionEvent::PromptQueueState {
@@ -372,7 +380,10 @@ impl SessionActor {
         respond_to: oneshot::Sender<Result<(), String>>,
     ) {
         if !reply.is_empty() {
-            let _ = self.turn_ctx.events.send(SessionEvent::TextDelta { text: reply });
+            let _ = self
+                .turn_ctx
+                .events
+                .send(SessionEvent::TextDelta { text: reply });
         }
         let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
             prompt_id,
@@ -475,7 +486,12 @@ impl SessionActor {
             interjection: false,
             client_message: None,
         };
-        match self.turn_ctx.chat.append_client_user(item, prepared, meta).await {
+        match self
+            .turn_ctx
+            .chat
+            .append_client_user(item, prepared, meta)
+            .await
+        {
             Ok(mut accepted) => {
                 accepted.prompt_id = prompt_id.clone();
                 if accepted_to.send(Ok(accepted)).is_err() {
@@ -546,10 +562,9 @@ impl SessionActor {
         }
         // A deferred queue keeps the echo/`-run` split even when the sampler
         // gate is closed. Insert stays deferred until the running turn releases.
-        let deferred_release = matches!(route, FollowUpRoute::DeferredQueue)
-            && client_submission.is_some();
-        let queue_after_barrier =
-            deferred_release && !self.sampler_gate_closed() && start_if_idle;
+        let auto_queue = matches!(route, FollowUpRoute::DeferredQueue);
+        let deferred_release = auto_queue && client_submission.is_some();
+        let queue_after_barrier = deferred_release && !self.sampler_gate_closed() && start_if_idle;
         let strict_steer = matches!(route, FollowUpRoute::StrictSteer { .. });
         let inject_target = match route {
             FollowUpRoute::Queue | FollowUpRoute::DeferredQueue => None,
@@ -575,6 +590,10 @@ impl SessionActor {
             if deferred_release {
                 queued.local_only = true;
                 queued.release_to_turn = true;
+            }
+            if self.waiting_user && auto_queue {
+                self.enqueue_queued(queued);
+                return;
             }
             if queue_after_barrier {
                 if self.local_hold.is_none() {
@@ -610,6 +629,9 @@ impl SessionActor {
             return;
         }
         if self.start_turn(prompt_id, request, respond_to) {
+            if self.waiting_user {
+                let _ = self.consume_waiting_question().await;
+            }
             self.publish_queue_state();
         }
     }
@@ -758,6 +780,9 @@ impl SessionActor {
                         });
                         return;
                     }
+                }
+                if self.waiting_user && !queued.local_only {
+                    let _ = self.consume_waiting_question().await;
                 }
                 if queued.local_only {
                     let echo = match &queued.request {
@@ -1241,9 +1266,19 @@ impl SessionActor {
         }
         // Incarnations of a reloaded child share its native id. A process-wide
         // generation prevents its previous supervisor from becoming current again.
-        static NEXT_GENERATION: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
-        let generation=if self.turn_ctx.events.is_reliable(){NEXT_GENERATION.fetch_add(1,std::sync::atomic::Ordering::SeqCst)}else{let value=self.next_turn_generation;self.next_turn_generation=self.next_turn_generation.saturating_add(1);value};
-        if self.turn_ctx.events.is_reliable(){self.turn_ctx.events.set_turn_generation(&prompt_id,generation);}
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let generation = if self.turn_ctx.events.is_reliable() {
+            NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        } else {
+            let value = self.next_turn_generation;
+            self.next_turn_generation = self.next_turn_generation.saturating_add(1);
+            value
+        };
+        if self.turn_ctx.events.is_reliable() {
+            self.turn_ctx
+                .events
+                .set_turn_generation(&prompt_id, generation);
+        }
         let (text, skill_name) = match request {
             TurnRequest::Prompt { text, .. } => (text.clone(), None),
             TurnRequest::Skill {
@@ -1282,12 +1317,26 @@ impl SessionActor {
         {
             hook(&prompt_id);
         }
-        let check=self.hub.turn_admission.lock().unwrap_or_else(|e|e.into_inner()).clone();
-        if let Some(check)=check {if let Err(message)=check(&self.turn_ctx.provider_scope){
-            let outcome=TurnOutcome::Error{message};self.emit_stopped(&prompt_id,&outcome);
-            let _=self.turn_ctx.events.send(SessionEvent::TurnEnded{prompt_id:prompt_id.clone(),outcome:outcome.clone()});
-            let _=respond_to.send(outcome.clone());self.fail_queue(outcome);self.publish_queue_state();return false;
-        }}
+        let check = self
+            .hub
+            .turn_admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(check) = check {
+            if let Err(message) = check(&self.turn_ctx.provider_scope) {
+                let outcome = TurnOutcome::Error { message };
+                self.emit_stopped(&prompt_id, &outcome);
+                let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
+                    prompt_id: prompt_id.clone(),
+                    outcome: outcome.clone(),
+                });
+                let _ = respond_to.send(outcome.clone());
+                self.fail_queue(outcome);
+                self.publish_queue_state();
+                return false;
+            }
+        }
         let key = TurnKey {
             prompt_id: prompt_id.clone(),
             generation,
@@ -1374,7 +1423,7 @@ impl SessionActor {
     }
 
     fn start_next_queued(&mut self) {
-        if self.holding_release.is_some() || self.local_hold.is_some() {
+        if self.waiting_user || self.holding_release.is_some() || self.local_hold.is_some() {
             return;
         }
         if self.turn_ctx.sampling_blocked {
@@ -1419,7 +1468,7 @@ impl SessionActor {
     }
 
     fn maybe_start_next(&mut self) {
-        if self.holding_release.is_some() || self.local_hold.is_some() {
+        if self.holding_release.is_some() || self.local_hold.is_some() || self.waiting_user {
             return;
         }
         if self.queue_edit_hold.is_none() && self.running.is_none() {
@@ -1470,7 +1519,7 @@ impl SessionActor {
             accepted_to: None,
             persisted_prompt_index: None,
             local_only: false,
-                release_to_turn: false,
+            release_to_turn: false,
         };
         if prompt.inject_target.is_some() {
             let index = self.steer_insert_index();
@@ -1792,7 +1841,10 @@ impl SessionActor {
             return false;
         }
         self.close_admission();
-        let kind = if matches!(outcome, TurnOutcome::Error { .. }) {
+        let kind = if matches!(
+            outcome,
+            TurnOutcome::Error { .. } | TurnOutcome::RejectedInteraction { .. }
+        ) {
             PendingTurnTransition::TerminalError
         } else {
             PendingTurnTransition::Finish
@@ -1838,11 +1890,29 @@ impl SessionActor {
                 self.clear_target(&run.key);
             }
         }
-        let outcome = Self::reject_steered_turn_ended(
+        let mut outcome = Self::reject_steered_turn_ended(
             run.finished_outcome
                 .take()
                 .unwrap_or(TurnOutcome::Cancelled),
         );
+        let mut pause_queue = false;
+        if let TurnOutcome::WaitingUser {
+            question_id,
+            message,
+        } = &outcome
+        {
+            let question_id = question_id.clone();
+            let message = message.clone();
+            if write_waiting_mirror(&self.turn_ctx.chat.path(), &question_id, &message).is_ok() {
+                self.waiting_user = true;
+                pause_queue = true;
+            } else {
+                let _ = self.consume_waiting_question().await;
+                outcome = TurnOutcome::Error {
+                    message: "failed to record the pending question".into(),
+                };
+            }
+        }
         self.turn_ctx.emit_usage().await;
         await_inject_pause(&self.turn_ctx, |pause| pause.after_usage.clone()).await;
         self.phase = CoreTurnPhase::CommittingConfig;
@@ -1907,7 +1977,7 @@ impl SessionActor {
                 self.finish_worker(run.prompt_id.clone(), true);
             }
             PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => {
-                self.finish_worker(run.prompt_id.clone(), true);
+                self.finish_worker(run.prompt_id.clone(), !pause_queue);
             }
             PendingTurnTransition::Cancel {
                 drop_queue: false, ..
@@ -2202,46 +2272,45 @@ impl SessionActor {
         }
         // Only idle input can be appended without changing queue/steer ordering.
         // New and reloaded children enter through this path before MCP preparation.
-        let registered =
-            if self.running.is_none()
-                && self.holding_release.is_none()
-                && self.local_hold.is_none()
-                && start_if_idle
-            {
-                let registration = async {
-                    let previous_items = self.turn_ctx.chat.items().await?;
-                    let previous_ledger = self.turn_ctx.chat.usage_snapshot().await?;
-                    let index = self.turn_ctx.chat.reserve_prompt_index().await?;
-                    let TurnRequest::Prompt { text, image_spans } = &request else {
-                        unreachable!()
-                    };
-                    self.turn_ctx
-                        .chat
-                        .push_item(protocol::ConversationItem::User(protocol::UserItem {
-                            client_message: None,
-                            content: text.clone(),
-                            images: super::commands::image_refs_in_span_order(image_spans),
-                            prompt_index: Some(index),
-                            skill_invocation: None,
-                            created_at: None,
-                            interjection: false,
-                        }))
-                        .await?;
-                    Ok::<_, chat::ChatError>((index, previous_items, previous_ledger))
+        let registered = if self.running.is_none()
+            && self.holding_release.is_none()
+            && self.local_hold.is_none()
+            && start_if_idle
+        {
+            let registration = async {
+                let previous_items = self.turn_ctx.chat.items().await?;
+                let previous_ledger = self.turn_ctx.chat.usage_snapshot().await?;
+                let index = self.turn_ctx.chat.reserve_prompt_index().await?;
+                let TurnRequest::Prompt { text, image_spans } = &request else {
+                    unreachable!()
+                };
+                self.turn_ctx
+                    .chat
+                    .push_item(protocol::ConversationItem::User(protocol::UserItem {
+                        client_message: None,
+                        content: text.clone(),
+                        images: super::commands::image_refs_in_span_order(image_spans),
+                        prompt_index: Some(index),
+                        skill_invocation: None,
+                        created_at: None,
+                        interjection: false,
+                    }))
+                    .await?;
+                Ok::<_, chat::ChatError>((index, previous_items, previous_ledger))
+            }
+            .await;
+            match registration {
+                Ok(registered) => Some(registered),
+                Err(error) => {
+                    let message = error.to_string();
+                    let _ = accept.send(Err(message.clone()));
+                    let _ = respond_to.send(TurnOutcome::Error { message });
+                    return;
                 }
-                .await;
-                match registration {
-                    Ok(registered) => Some(registered),
-                    Err(error) => {
-                        let message = error.to_string();
-                        let _ = accept.send(Err(message.clone()));
-                        let _ = respond_to.send(TurnOutcome::Error { message });
-                        return;
-                    }
-                }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         if !self
             .deliver_subagent_accept(accept, accepted_id.clone(), hold)
             .await
@@ -2548,7 +2617,11 @@ impl SessionActor {
             SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
-            SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+            SessionCommand::InsertLocal {
+                client_submission,
+                accepted_to,
+                ..
+            } => {
                 if let Some(submission) = client_submission {
                     submission.reclaim();
                 }
@@ -2558,7 +2631,12 @@ impl SessionActor {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::ReleaseLocal { .. } => {}
-            SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+            SessionCommand::SkillClient {
+                client_submission,
+                accepted_to,
+                respond_to,
+                ..
+            } => {
                 client_submission.reclaim();
                 let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                 let _ = respond_to.send(TurnOutcome::Cancelled);
@@ -2901,11 +2979,33 @@ impl SessionActor {
     fn collect_safe_config_commands(&mut self) {
         let mut commands = std::mem::take(&mut self.deferred);
         let count = self.mailbox.len();
-        for _ in 0..count { if let Ok(command) = self.mailbox.try_recv() { commands.push_back(command); } }
+        for _ in 0..count {
+            if let Ok(command) = self.mailbox.try_recv() {
+                commands.push_back(command);
+            }
+        }
         for command in commands {
             match command {
-                SessionCommand::SubmitConfig { change, cancel, respond_to } => self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to }),
-                SessionCommand::ReplaceRoutes { routes, default_thinking_level, origins, respond_to } => { self.replace_route_catalog(routes, default_thinking_level, origins); let _ = respond_to.send(()); }
+                SessionCommand::SubmitConfig {
+                    change,
+                    cancel,
+                    respond_to,
+                } => self
+                    .config_queue
+                    .push_back(super::config_commit::PendingConfig {
+                        change,
+                        cancel,
+                        reply: respond_to,
+                    }),
+                SessionCommand::ReplaceRoutes {
+                    routes,
+                    default_thinking_level,
+                    origins,
+                    respond_to,
+                } => {
+                    self.replace_route_catalog(routes, default_thinking_level, origins);
+                    let _ = respond_to.send(());
+                }
                 other => self.deferred.push_back(other),
             }
         }
@@ -2913,30 +3013,56 @@ impl SessionActor {
 
     fn config_io_control(&mut self, command: SessionCommand) {
         match command {
-            SessionCommand::SubmitConfig { change, cancel, respond_to } => self.config_queue.push_back(super::config_commit::PendingConfig { change, cancel, reply: respond_to }),
-            SessionCommand::Cancel { drop_queue, quiet_drop, respond_to } => self.handle_cancel(drop_queue, quiet_drop, respond_to),
-            SessionCommand::ReadConfig { respond_to } => { let _ = respond_to.send(self.committed_config()); }
+            SessionCommand::SubmitConfig {
+                change,
+                cancel,
+                respond_to,
+            } => self
+                .config_queue
+                .push_back(super::config_commit::PendingConfig {
+                    change,
+                    cancel,
+                    reply: respond_to,
+                }),
+            SessionCommand::Cancel {
+                drop_queue,
+                quiet_drop,
+                respond_to,
+            } => self.handle_cancel(drop_queue, quiet_drop, respond_to),
+            SessionCommand::ReadConfig { respond_to } => {
+                let _ = respond_to.send(self.committed_config());
+            }
             SessionCommand::Delete { respond_to } => {
                 // The current worker may already have been taken out of self.running.
                 // shutdown_session reads this durable intent even when its caller
                 // completes before deferred commands are dispatched again.
-                if self.delete_reply.is_none() { self.delete_reply = Some(respond_to); }
-                else { let _ = respond_to.send(Err("session delete already in progress".into())); }
+                if self.delete_reply.is_none() {
+                    self.delete_reply = Some(respond_to);
+                } else {
+                    let _ = respond_to.send(Err("session delete already in progress".into()));
+                }
                 self.exit_after_transition = true;
                 self.merge_running_pending(PendingTurnTransition::Delete);
-                if let Some(running) = &self.running { running.cancel.cancel(); }
+                if let Some(running) = &self.running {
+                    running.cancel.cancel();
+                }
                 self.deferred.push_front(SessionCommand::Shutdown);
             }
             command @ (SessionCommand::Shutdown | SessionCommand::ConfirmShutdown { .. }) => {
                 self.exit_after_transition = true;
-                if let Some(running) = &self.running { running.cancel.cancel(); }
+                if let Some(running) = &self.running {
+                    running.cancel.cancel();
+                }
                 self.deferred.push_front(command);
             }
             other => self.deferred.push_back(other),
         }
     }
 
-    async fn save_config_state(&mut self, stored: super::config_commit::StoredConfig) -> Result<(), String> {
+    async fn save_config_state(
+        &mut self,
+        stored: super::config_commit::StoredConfig,
+    ) -> Result<(), String> {
         let save = super::config_commit::save(self.turn_ctx.chat.persistent_path(), stored);
         tokio::pin!(save);
         loop {
@@ -2968,18 +3094,16 @@ impl SessionActor {
             mode,
             compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
         };
-        let mut result = self.save_config_state(stored)
-            .await
-            .map(|()| {
-                self.turn_ctx
-                    .permission
-                    .set_bypass(mode == super::PermissionMode::Bypass);
-                self.turn_ctx
-                    .permission
-                    .set_accept_edits(mode == super::PermissionMode::AcceptEdits);
-                self.config_revision = self.config_revision.wrapping_add(1);
-                self.committed_config()
-            });
+        let mut result = self.save_config_state(stored).await.map(|()| {
+            self.turn_ctx
+                .permission
+                .set_bypass(mode == super::PermissionMode::Bypass);
+            self.turn_ctx
+                .permission
+                .set_accept_edits(mode == super::PermissionMode::AcceptEdits);
+            self.config_revision = self.config_revision.wrapping_add(1);
+            self.committed_config()
+        });
         if let Ok(config) = &result {
             if self
                 .turn_ctx
@@ -2993,7 +3117,9 @@ impl SessionActor {
                 result = Err("configuration notification failed".into());
             }
         }
-        if let Some(error) = self.config_durability_error.take() { result = Err(error); }
+        if let Some(error) = self.config_durability_error.take() {
+            result = Err(error);
+        }
         let _ = pending.reply.send(result);
     }
 
@@ -3021,7 +3147,9 @@ impl SessionActor {
         self.phase = CoreTurnPhase::CommittingConfig;
         loop {
             self.collect_safe_config_commands();
-            let Some(pending) = self.config_queue.pop_front() else { break; };
+            let Some(pending) = self.config_queue.pop_front() else {
+                break;
+            };
             if pending.cancel.is_cancelled() || pending.reply.is_closed() {
                 let _ = pending.reply.send(Err("cancelled".into()));
                 continue;
@@ -3044,9 +3172,7 @@ impl SessionActor {
                         mode,
                         compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
                     };
-                    match self.save_config_state(stored)
-                        .await
-                    {
+                    match self.save_config_state(stored).await {
                         Ok(()) => {
                             self.turn_ctx
                                 .permission
@@ -3069,9 +3195,7 @@ impl SessionActor {
                             mode: self.committed_config().mode,
                             compact_threshold: percent,
                         };
-                        match self.save_config_state(stored)
-                        .await
-                        {
+                        match self.save_config_state(stored).await {
                             Ok(()) => {
                                 self.turn_ctx
                                     .sampler
@@ -3100,7 +3224,9 @@ impl SessionActor {
                     result = Err("configuration notification failed".into());
                 }
             }
-            if let Some(error) = self.config_durability_error.take() { result = Err(error); }
+            if let Some(error) = self.config_durability_error.take() {
+                result = Err(error);
+            }
             let _ = pending.reply.send(result);
         }
         self.phase = previous_phase;
@@ -4229,17 +4355,56 @@ impl SessionActor {
                     self.shutdown_session().await;
                     stop = true;
                 }
-                Some(SessionCommand::InsertLocal { prompt_id, text, image_spans, client_submission, accepted_to }) => {
-                    self.handle_insert_local(prompt_id, text, image_spans, client_submission, accepted_to).await;
+                Some(SessionCommand::InsertLocal {
+                    prompt_id,
+                    text,
+                    image_spans,
+                    client_submission,
+                    accepted_to,
+                }) => {
+                    self.handle_insert_local(
+                        prompt_id,
+                        text,
+                        image_spans,
+                        client_submission,
+                        accepted_to,
+                    )
+                    .await;
                 }
-                Some(SessionCommand::FinishLocal { prompt_id, reply, respond_to }) => {
+                Some(SessionCommand::FinishLocal {
+                    prompt_id,
+                    reply,
+                    respond_to,
+                }) => {
                     self.finish_local(prompt_id, reply, respond_to);
                 }
-                Some(SessionCommand::ReleaseLocal { prompt_id, start_next }) => {
+                Some(SessionCommand::ReleaseLocal {
+                    prompt_id,
+                    start_next,
+                }) => {
                     self.release_local(prompt_id, start_next);
                 }
-                Some(SessionCommand::SkillClient { prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to }) => {
-                    self.handle_skill_client(prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to).await;
+                Some(SessionCommand::SkillClient {
+                    prompt_id,
+                    name,
+                    args,
+                    original_input,
+                    image_spans,
+                    client_submission,
+                    accepted_to,
+                    respond_to,
+                }) => {
+                    self.handle_skill_client(
+                        prompt_id,
+                        name,
+                        args,
+                        original_input,
+                        image_spans,
+                        client_submission,
+                        accepted_to,
+                        respond_to,
+                    )
+                    .await;
                 }
                 Some(SessionCommand::Prompt {
                     prompt_id,
@@ -4324,6 +4489,8 @@ impl SessionActor {
                     );
                     let (stop_after, report) = self.poll_rewind(target).await;
                     if report.message == "rewound" {
+                        self.waiting_user = waiting_user_pending(&self.turn_ctx.chat.path());
+                        let _ = std::fs::remove_file(waiting_path(&self.turn_ctx.chat.path()));
                         self.turn_ctx.emit_usage().await;
                         self.turn_ctx.compact.clear_sticky();
                     }
@@ -4632,6 +4799,110 @@ impl SessionActor {
     }
 }
 
+fn waiting_path(session_file: &std::path::Path) -> std::path::PathBuf {
+    session_file
+        .parent()
+        .unwrap_or(session_file)
+        .join("waiting-user.json")
+}
+
+fn waiting_user_pending(session_file: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(session_file) else {
+        return false;
+    };
+    history_has_unconsumed_question(&text)
+}
+
+fn history_has_unconsumed_question(jsonl: &str) -> bool {
+    jsonl.lines().any(|line| {
+        serde_json::from_str::<protocol::ConversationItem>(line)
+            .ok()
+            .is_some_and(|item| {
+                matches!(
+                    item,
+                    protocol::ConversationItem::ToolResult(result)
+                        if result.control.as_ref().is_some_and(|control| !control.consumed)
+                )
+            })
+    })
+}
+
+impl SessionActor {
+    async fn consume_waiting_question(&mut self) -> bool {
+        let Ok(mut items) = self.turn_ctx.chat.items().await else {
+            return false;
+        };
+        let mut changed = false;
+        for item in &mut items {
+            if let protocol::ConversationItem::ToolResult(result) = item {
+                if let Some(control) = result.control.as_mut() {
+                    if !control.consumed {
+                        control.consumed = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed && self.turn_ctx.chat.replace_items(items).await.is_err() {
+            return false;
+        }
+        let _ = mark_sidecar_consumed(&self.turn_ctx.chat.path());
+        self.waiting_user = false;
+        true
+    }
+}
+
+fn write_waiting_mirror(
+    session_file: &std::path::Path,
+    question_id: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    let path = waiting_path(session_file);
+    let body = serde_json::json!({
+        "version": 1,
+        "question_id": question_id,
+        "message": message,
+        "consumed": false,
+    });
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body.to_string())?;
+    std::fs::rename(&tmp, &path)
+}
+
+fn mark_sidecar_consumed(session_file: &std::path::Path) -> std::io::Result<()> {
+    let path = waiting_path(session_file);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return std::fs::remove_file(&path);
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("consumed".into(), serde_json::Value::Bool(true));
+        return std::fs::write(&path, value.to_string());
+    }
+    std::fs::remove_file(&path)
+}
+
+#[cfg(test)]
+mod waiting_record_tests {
+    use super::history_has_unconsumed_question;
+
+    #[test]
+    fn pending_question_is_the_history_control() {
+        let pending = r#"{"type":"tool_result","tool_call_id":"c","content":"wait","control":{"version":1,"question_id":"q","call_id":"c","message":"ask","consumed":false}}"#;
+        assert!(history_has_unconsumed_question(pending));
+        let consumed = pending.replace("\"consumed\":false", "\"consumed\":true");
+        assert!(!history_has_unconsumed_question(&consumed));
+        assert!(!history_has_unconsumed_question(
+            r#"{"consumed":false,"question_id":"q","message":"sidecar"}"#
+        ));
+        assert!(!history_has_unconsumed_question(""));
+    }
+}
+
 fn stop_cause_from_outcome(outcome: &TurnOutcome) -> StopCause {
     match outcome {
         TurnOutcome::Completed { .. } | TurnOutcome::Empty | TurnOutcome::Steered { .. } => {
@@ -4641,6 +4912,8 @@ fn stop_cause_from_outcome(outcome: &TurnOutcome) -> StopCause {
         TurnOutcome::Error { .. } => StopCause::Error,
         TurnOutcome::StationarityEnded => StopCause::Stationarity,
         TurnOutcome::MaxTurnsReached { .. } => StopCause::RequestLimit,
+        TurnOutcome::WaitingUser { .. } => StopCause::Normal,
+        TurnOutcome::RejectedInteraction { .. } => StopCause::Error,
     }
 }
 

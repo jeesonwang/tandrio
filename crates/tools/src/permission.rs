@@ -24,6 +24,7 @@ pub const AUTO_ALLOW_TOOLS: &[&str] = &[
     "wait_subagent",
     "interrupt_subagent",
     "list_subagents",
+    "ask_user",
 ];
 
 pub fn is_auto_allow(name: &str) -> bool {

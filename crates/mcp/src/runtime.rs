@@ -12,6 +12,7 @@ use tools::{RegisteredTool, ToolOrigin};
 use crate::adapter::{read_mcp_resource_tool, ResourceToolConfig};
 use crate::client::McpClient;
 use crate::config::{McpError, McpServerConfig, McpServerRole};
+use crate::interaction::{DeclineHandler, McpInteractionHandler};
 use crate::resources::ScopedResourceAccess;
 use crate::transport::McpMessageTransport;
 use crate::workspace_backend::McpRuntimeBinding;
@@ -67,6 +68,7 @@ struct Inner {
     session_id: String,
     injected: BTreeMap<String, Arc<dyn McpMessageTransport>>,
     lifetime: CancellationToken,
+    interaction: Mutex<Arc<dyn McpInteractionHandler>>,
     concurrency: usize,
     startup_deadline: Duration,
     state: Mutex<RuntimeState>,
@@ -136,6 +138,7 @@ impl McpRuntime {
                 session_id,
                 injected,
                 lifetime: CancellationToken::new(),
+                interaction: Mutex::new(Arc::new(DeclineHandler)),
                 concurrency: concurrency.max(1),
                 startup_deadline,
                 state: Mutex::new(RuntimeState {
@@ -171,6 +174,24 @@ impl McpRuntime {
             Duration::from_secs(SESSION_STARTUP_DEADLINE_SECS),
             session_id.into(),
             injected,
+        )
+    }
+
+    pub fn set_interaction(&self, handler: Arc<dyn McpInteractionHandler>) {
+        *self
+            .inner
+            .interaction
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = handler;
+    }
+
+    fn interaction(&self) -> Arc<dyn McpInteractionHandler> {
+        Arc::clone(
+            &self
+                .inner
+                .interaction
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
         )
     }
 
@@ -360,6 +381,7 @@ impl McpRuntime {
             let init_cancel = init_cancel.clone();
             let session_id = self.inner.session_id.clone();
             let injected = self.inner.injected.get(&config.name).cloned();
+            let handler = self.interaction();
             joins.spawn(async move {
                 let _permit = permit.acquire_owned().await.ok();
                 if init_cancel.is_cancelled() || lifetime.is_cancelled() {
@@ -377,7 +399,7 @@ impl McpRuntime {
                         Err(connect_abort_error(&init_cancel, &lifetime))
                     }
                     _ = lifetime.cancelled() => Err(McpError::Cancelled),
-                    result = connect_configured(config, cwd, lifetime.clone(), &session_id, injected) => result,
+                    result = connect_configured(config, cwd, lifetime.clone(), &session_id, injected, handler) => result,
                 };
                 (name, result)
             });
@@ -666,6 +688,7 @@ impl McpRuntime {
                 connect_lifetime.clone(),
                 &self.inner.session_id,
                 self.inner.injected.get(server).cloned(),
+                self.interaction(),
             ) => result,
         };
         watchdog.abort();
@@ -1044,11 +1067,13 @@ async fn connect_configured(
     lifetime: CancellationToken,
     session_id: &str,
     injected: Option<Arc<dyn McpMessageTransport>>,
+    handler: Arc<dyn McpInteractionHandler>,
 ) -> Result<Arc<McpClient>, McpError> {
     if let Some(transport) = injected {
-        McpClient::connect_injected(config, transport, lifetime, session_id).await
+        McpClient::connect_injected_with_handler(config, transport, lifetime, session_id, handler)
+            .await
     } else {
-        McpClient::connect_scoped(config, cwd, lifetime, session_id).await
+        McpClient::connect_scoped_with_handler(config, cwd, lifetime, session_id, handler).await
     }
 }
 

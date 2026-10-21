@@ -1,23 +1,37 @@
 //! Ordered, capability-checked ACP content. Metadata is retained, never promoted.
-use std::io::{self, Write};
-use std::sync::Arc;
+use crate::{AcpResult, ProtocolError, ServerLimits};
 use agent_client_protocol::schema::{v1, v2};
 use base64::Engine as _;
 use chat::{ClientContentStore, SessionImageStore, StagedImages};
 use protocol::{ClientMessageMeta, ContentBudget, ContentReservation, ImageRef, ImageSpan};
 use serde_json::Value;
 use shell::ClientSubmission;
+use std::io::{self, Write};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use crate::{AcpResult, ProtocolError, ServerLimits};
 
-pub enum WireContent { V1(v1::ContentBlock), V2(v2::ContentBlock), Unknown(Value) }
+pub enum WireContent {
+    V1(v1::ContentBlock),
+    V2(v2::ContentBlock),
+    Unknown(Value),
+}
 #[derive(Clone, Copy, Debug, Default)]
-pub struct InputCapabilities { pub images: bool, pub embedded_text: bool, pub embedded_images: bool, pub audio: bool }
+pub struct InputCapabilities {
+    pub images: bool,
+    pub embedded_text: bool,
+    pub embedded_images: bool,
+    pub audio: bool,
+}
 impl InputCapabilities {
     pub fn for_route(route: Option<&shell::RouteSnapshot>) -> Self {
         // All three existing encoders accept text and image parts; none accepts audio.
         let images = route.is_some_and(|route| route.endpoint.accepts_images);
-        Self { images, embedded_text: true, embedded_images: images, audio: false }
+        Self {
+            images,
+            embedded_text: true,
+            embedded_images: images,
+            audio: false,
+        }
     }
 }
 pub struct PreparedPrompt {
@@ -32,11 +46,29 @@ pub struct ContentNormalizer {
     message_id: String,
 }
 impl ContentNormalizer {
-    pub fn new(limits: ServerLimits, budget: Arc<ContentBudget>, image_store: Option<Arc<SessionImageStore>>, message_id: String) -> Self {
-        Self { limits, budget, image_store, message_id }
+    pub fn new(
+        limits: ServerLimits,
+        budget: Arc<ContentBudget>,
+        image_store: Option<Arc<SessionImageStore>>,
+        message_id: String,
+    ) -> Self {
+        Self {
+            limits,
+            budget,
+            image_store,
+            message_id,
+        }
     }
-    pub async fn prepare(&self, blocks: Vec<WireContent>, route: &InputCapabilities, store: &ClientContentStore, cancel: CancellationToken) -> AcpResult<PreparedPrompt> {
-        if blocks.is_empty() || blocks.len() > self.limits.max_blocks { return Err(invalid("prompt block count is invalid")); }
+    pub async fn prepare(
+        &self,
+        blocks: Vec<WireContent>,
+        route: &InputCapabilities,
+        store: &ClientContentStore,
+        cancel: CancellationToken,
+    ) -> AcpResult<PreparedPrompt> {
+        if blocks.is_empty() || blocks.len() > self.limits.max_blocks {
+            return Err(invalid("prompt block count is invalid"));
+        }
         check_cancel(&cancel)?;
         // Count serialization without allocating, then reserve the Value, encoded sidecar,
         // hash verification copy and text buffers before materializing them.
@@ -46,18 +78,27 @@ impl ContentNormalizer {
                 WireContent::V1(block) => serde_json::to_writer(&mut size, block),
                 WireContent::V2(block) => serde_json::to_writer(&mut size, block),
                 WireContent::Unknown(block) => serde_json::to_writer(&mut size, block),
-            }.map_err(|_| invalid("invalid content"))?;
+            }
+            .map_err(|_| invalid("invalid content"))?;
         }
-        if size.0 > self.limits.frame_bytes { return Err(invalid("content exceeds frame budget")); }
+        if size.0 > self.limits.frame_bytes {
+            return Err(invalid("content exceeds frame budget"));
+        }
         let guard = self.reserve(size.0.saturating_mul(2).saturating_add(4096))?;
-        let raw: Vec<Value> = blocks.into_iter().map(|block| match block {
-            WireContent::V1(block) => serde_json::to_value(block),
-            WireContent::V2(block) => serde_json::to_value(block),
-            WireContent::Unknown(block) => Ok(block),
-        }).collect::<Result<_, _>>().map_err(|_| invalid("invalid content"))?;
+        let raw: Vec<Value> = blocks
+            .into_iter()
+            .map(|block| match block {
+                WireContent::V1(block) => serde_json::to_value(block),
+                WireContent::V2(block) => serde_json::to_value(block),
+                WireContent::Unknown(block) => Ok(block),
+            })
+            .collect::<Result<_, _>>()
+            .map_err(|_| invalid("invalid content"))?;
         let mut staged_images = self.image_store.clone().map(StagedImages::new);
-        let mut text = String::new(); let mut images = Vec::new();
-        let mut metadata = 0usize; let mut attachment_bytes = 0usize;
+        let mut text = String::new();
+        let mut images = Vec::new();
+        let mut metadata = 0usize;
+        let mut attachment_bytes = 0usize;
         for block in &raw {
             check_cancel(&cancel)?;
             // Fields other than payload text/data are descriptions, annotations and meta.
@@ -65,85 +106,191 @@ impl ContentNormalizer {
             if let Some(object) = block.as_object() {
                 for (key, value) in object {
                     if key != "text" && key != "data" && key != "resource" {
-                        serde_json::to_writer(&mut count, &(key,value)).map_err(|_| invalid("invalid metadata"))?;
+                        serde_json::to_writer(&mut count, &(key, value))
+                            .map_err(|_| invalid("invalid metadata"))?;
                     }
                 }
             }
             if let Some(resource) = block.get("resource").and_then(Value::as_object) {
                 for (key, value) in resource {
                     if key != "text" && key != "blob" {
-                        serde_json::to_writer(&mut count, &(key, value)).map_err(|_| invalid("invalid resource metadata"))?;
+                        serde_json::to_writer(&mut count, &(key, value))
+                            .map_err(|_| invalid("invalid resource metadata"))?;
                     }
                 }
             }
             metadata = metadata.saturating_add(count.0);
-            if metadata > self.limits.metadata_bytes { return Err(invalid("content metadata is too large")); }
-            match field(block,"type")? {
-                "text" => append_text(&mut text, field(block,"text")?, self.limits.text_bytes)?,
+            if metadata > self.limits.metadata_bytes {
+                return Err(invalid("content metadata is too large"));
+            }
+            match field(block, "type")? {
+                "text" => append_text(&mut text, field(block, "text")?, self.limits.text_bytes)?,
                 "resource_link" => {
-                    append_text(&mut text, field(block,"name")?, self.limits.text_bytes)?;
-                    append_text(&mut text, field(block,"uri")?, self.limits.text_bytes)?;
+                    append_text(&mut text, field(block, "name")?, self.limits.text_bytes)?;
+                    append_text(&mut text, field(block, "uri")?, self.limits.text_bytes)?;
                 }
                 "image" => {
-                    if !route.images { return Err(invalid("images are not supported by this model")); }
-                    self.image(block, &mut text, &mut images, &mut attachment_bytes, &mut staged_images, &cancel).await?;
+                    if !route.images {
+                        return Err(invalid("images are not supported by this model"));
+                    }
+                    self.image(
+                        block,
+                        &mut text,
+                        &mut images,
+                        &mut attachment_bytes,
+                        &mut staged_images,
+                        &cancel,
+                    )
+                    .await?;
                 }
                 "resource" => {
-                    let resource = block.get("resource").ok_or_else(|| invalid("missing embedded resource"))?;
-                    let uri = field(resource,"uri")?;
+                    let resource = block
+                        .get("resource")
+                        .ok_or_else(|| invalid("missing embedded resource"))?;
+                    let uri = field(resource, "uri")?;
                     if resource.get("text").is_some() {
-                        if !route.embedded_text { return Err(invalid("embedded text is not supported by this model")); }
+                        if !route.embedded_text {
+                            return Err(invalid("embedded text is not supported by this model"));
+                        }
                         append_text(&mut text, uri, self.limits.text_bytes)?;
-                        append_text(&mut text, field(resource,"text")?, self.limits.text_bytes)?;
+                        append_text(&mut text, field(resource, "text")?, self.limits.text_bytes)?;
                     } else if let Some(blob) = resource.get("blob").and_then(Value::as_str) {
-                        let mime = field(resource,"mimeType")?;
-                        if !route.embedded_images || !mime.starts_with("image/") { return Err(invalid("embedded binary content is not supported by this model")); }
+                        let mime = field(resource, "mimeType")?;
+                        if !route.embedded_images || !mime.starts_with("image/") {
+                            return Err(invalid(
+                                "embedded binary content is not supported by this model",
+                            ));
+                        }
                         append_text(&mut text, uri, self.limits.text_bytes)?;
-                        self.image_parts(mime, blob, &mut text, &mut images, &mut attachment_bytes, &mut staged_images, &cancel).await?;
-                    } else { return Err(invalid("embedded resource has no content")); }
+                        self.image_parts(
+                            mime,
+                            blob,
+                            &mut text,
+                            &mut images,
+                            &mut attachment_bytes,
+                            &mut staged_images,
+                            &cancel,
+                        )
+                        .await?;
+                    } else {
+                        return Err(invalid("embedded resource has no content"));
+                    }
                 }
                 "audio" => {
                     // No current API encoder supports audio. Do not persist or sample it,
                     // even when an untrusted capability or metadata marker requests it.
-                    return Err(invalid("audio is not supported by the selected API encoder"));
+                    return Err(invalid(
+                        "audio is not supported by the selected API encoder",
+                    ));
                 }
                 _ => { /* Keep future content in the sidecar, without interpreting it. */ }
             }
         }
-        if text.ends_with('\n') { text.pop(); }
-        if text.trim().is_empty() && images.is_empty() { return Err(invalid("prompt text is empty")); }
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        if text.trim().is_empty() && images.is_empty() {
+            return Err(invalid("prompt text is empty"));
+        }
         check_cancel(&cancel)?;
-        let staged = store.stage(raw).await.map_err(|_| ProtocolError::internal("client content could not be staged"))?;
-        let prepared = store.publish_ready(staged).await.map_err(|_| ProtocolError::internal("client content could not be published"))?.with_images(staged_images);
-        if let Err(error) = check_cancel(&cancel) { let _ = prepared.reclaim(); return Err(error); }
-        let meta = ClientMessageMeta { message_id:self.message_id.clone(), content_ref:prepared.content_ref().clone(), history_epoch:0 };
-        Ok(PreparedPrompt {text, images, client_submission:ClientSubmission::new(prepared,meta).with_content_reservation(guard)})
+        let staged = store
+            .stage(raw)
+            .await
+            .map_err(|_| ProtocolError::internal("client content could not be staged"))?;
+        let prepared = store
+            .publish_ready(staged)
+            .await
+            .map_err(|_| ProtocolError::internal("client content could not be published"))?
+            .with_images(staged_images);
+        if let Err(error) = check_cancel(&cancel) {
+            let _ = prepared.reclaim();
+            return Err(error);
+        }
+        let meta = ClientMessageMeta {
+            message_id: self.message_id.clone(),
+            content_ref: prepared.content_ref().clone(),
+            history_epoch: 0,
+        };
+        Ok(PreparedPrompt {
+            text,
+            images,
+            client_submission: ClientSubmission::new(prepared, meta)
+                .with_content_reservation(guard),
+        })
     }
-    fn reserve(&self, bytes:usize) -> AcpResult<ContentReservation> {
-        self.budget.try_reserve(1,bytes).map_err(|_| ProtocolError::internal("content budget exceeded"))
+    fn reserve(&self, bytes: usize) -> AcpResult<ContentReservation> {
+        self.budget
+            .try_reserve(1, bytes)
+            .map_err(|_| ProtocolError::internal("content budget exceeded"))
     }
-    async fn image(&self, block:&Value, text:&mut String, images:&mut Vec<ImageSpan>, total:&mut usize, staged_images:&mut Option<StagedImages>, cancel:&CancellationToken) -> AcpResult<()> {
-        self.image_parts(field(block,"mimeType")?,field(block,"data")?,text,images,total,staged_images,cancel).await
+    async fn image(
+        &self,
+        block: &Value,
+        text: &mut String,
+        images: &mut Vec<ImageSpan>,
+        total: &mut usize,
+        staged_images: &mut Option<StagedImages>,
+        cancel: &CancellationToken,
+    ) -> AcpResult<()> {
+        self.image_parts(
+            field(block, "mimeType")?,
+            field(block, "data")?,
+            text,
+            images,
+            total,
+            staged_images,
+            cancel,
+        )
+        .await
     }
-    async fn image_parts(&self, mime:&str, data:&str, text:&mut String, images:&mut Vec<ImageSpan>, total:&mut usize, staged_images:&mut Option<StagedImages>, cancel:&CancellationToken) -> AcpResult<()> {
-        if images.len() >= self.limits.max_images { return Err(invalid("too many images")); }
-        if !matches!(mime,"image/png"|"image/jpeg"|"image/gif"|"image/webp") { return Err(invalid("unsupported image MIME type")); }
-        let upper = data.len().saturating_add(3)/4*3;
-        if upper > self.limits.image_raw_bytes.saturating_add(2) { return Err(invalid("image is too large")); }
+    async fn image_parts(
+        &self,
+        mime: &str,
+        data: &str,
+        text: &mut String,
+        images: &mut Vec<ImageSpan>,
+        total: &mut usize,
+        staged_images: &mut Option<StagedImages>,
+        cancel: &CancellationToken,
+    ) -> AcpResult<()> {
+        if images.len() >= self.limits.max_images {
+            return Err(invalid("too many images"));
+        }
+        if !matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) {
+            return Err(invalid("unsupported image MIME type"));
+        }
+        let upper = data.len().saturating_add(3) / 4 * 3;
+        if upper > self.limits.image_raw_bytes.saturating_add(2) {
+            return Err(invalid("image is too large"));
+        }
         let raw_guard = self.reserve(upper.saturating_mul(2))?;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| invalid("invalid image base64"))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|_| invalid("invalid image base64"))?;
         *total = total.saturating_add(bytes.len());
-        if bytes.len() > self.limits.image_raw_bytes || *total > self.limits.attachment_raw_bytes { return Err(invalid("image attachments are too large")); }
+        if bytes.len() > self.limits.image_raw_bytes || *total > self.limits.attachment_raw_bytes {
+            return Err(invalid("image attachments are too large"));
+        }
         let accepted = protocol::accept_encoded_image(&bytes).map_err(invalid)?;
-        if accepted.mime != mime { return Err(invalid("image MIME does not match its bytes")); }
+        if accepted.mime != mime {
+            return Err(invalid("image MIME does not match its bytes"));
+        }
         let pixels = u64::from(accepted.width).saturating_mul(u64::from(accepted.height));
         // Same upper allocation limit as protocol's decoder. Reservation moves into
         // the blocking worker: dropping the async caller cannot refund a live decode.
-        let mut decode_guard = self.reserve(usize::try_from(pixels.saturating_mul(8).saturating_add(48*1024*1024)).unwrap_or(usize::MAX))?;
+        let mut decode_guard = self.reserve(
+            usize::try_from(pixels.saturating_mul(8).saturating_add(48 * 1024 * 1024))
+                .unwrap_or(usize::MAX),
+        )?;
         let worker = tokio::task::spawn_blocking(move || {
             let _raw_guard = raw_guard;
             let fitted = protocol::fit_image(&bytes)?;
-            let retained = decode_guard.split(1, fitted.bytes.len()).map_err(|_| "content budget exceeded")?;
+            let retained = decode_guard
+                .split(1, fitted.bytes.len())
+                .map_err(|_| "content budget exceeded")?;
             Ok::<_, &'static str>((fitted, retained))
         });
         let (fitted, _fitted_guard) = tokio::select! {
@@ -151,43 +298,82 @@ impl ContentNormalizer {
             result = worker => result.map_err(|_| ProtocolError::internal("image decode failed"))?.map_err(invalid)?,
         };
         check_cancel(cancel)?;
-        let image_store = staged_images.as_mut().ok_or_else(|| ProtocolError::internal("image storage unavailable"))?;
-        let path = image_store.store(&fitted).map_err(ProtocolError::internal)?;
-        let placeholder = protocol::attached_image_label(images.len()+1);
+        let image_store = staged_images
+            .as_mut()
+            .ok_or_else(|| ProtocolError::internal("image storage unavailable"))?;
+        let path = image_store
+            .store(&fitted)
+            .map_err(ProtocolError::internal)?;
+        let placeholder = protocol::attached_image_label(images.len() + 1);
         let start = text.len();
         append_text(text, &placeholder, self.limits.text_bytes)?;
-        images.push(ImageSpan {id:format!("{}-image-{}",self.message_id,images.len()+1), start, end:start+placeholder.len(), placeholder, image:ImageRef::path(path.to_string_lossy().into_owned())});
+        images.push(ImageSpan {
+            id: format!("{}-image-{}", self.message_id, images.len() + 1),
+            start,
+            end: start + placeholder.len(),
+            placeholder,
+            image: ImageRef::path(path.to_string_lossy().into_owned()),
+        });
         Ok(())
     }
 }
-fn invalid(message:impl Into<String>) -> ProtocolError { ProtocolError::invalid_params(message) }
-fn field<'a>(value:&'a Value,key:&str) -> AcpResult<&'a str> { value.get(key).and_then(Value::as_str).ok_or_else(|| invalid(format!("missing content {key}"))) }
-fn check_cancel(cancel:&CancellationToken) -> AcpResult<()> { if cancel.is_cancelled() {Err(ProtocolError::new(ProtocolError::REQUEST_CANCELLED,"content preparation cancelled"))} else {Ok(())} }
-fn append_text(out:&mut String, text:&str, limit:usize) -> AcpResult<()> {
-    if out.len().saturating_add(text.len())>limit { return Err(invalid("prompt text is too large")); }
-    out.push_str(text); out.push('\n'); Ok(())
+fn invalid(message: impl Into<String>) -> ProtocolError {
+    ProtocolError::invalid_params(message)
+}
+fn field<'a>(value: &'a Value, key: &str) -> AcpResult<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid(format!("missing content {key}")))
+}
+fn check_cancel(cancel: &CancellationToken) -> AcpResult<()> {
+    if cancel.is_cancelled() {
+        Err(ProtocolError::new(
+            ProtocolError::REQUEST_CANCELLED,
+            "content preparation cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+fn append_text(out: &mut String, text: &str, limit: usize) -> AcpResult<()> {
+    if out.len().saturating_add(text.len()) > limit {
+        return Err(invalid("prompt text is too large"));
+    }
+    out.push_str(text);
+    out.push('\n');
+    Ok(())
 }
 struct Counter(usize);
 impl Write for Counter {
-    fn write(&mut self, bytes:&[u8]) -> io::Result<usize> { self.0=self.0.saturating_add(bytes.len()); Ok(bytes.len()) }
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest)]
-#[serde(rename_all="camelCase")]
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
+)]
+#[serde(rename_all = "camelCase")]
 #[request(method="session/prompt", response=v1::PromptResponse)]
 pub(crate) struct RawV1PromptRequest {
     pub session_id: v1::SessionId,
     pub prompt: Vec<Value>,
-    #[serde(default, rename="_meta", skip_serializing_if="Option::is_none")]
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest)]
-#[serde(rename_all="camelCase")]
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
+)]
+#[serde(rename_all = "camelCase")]
 #[request(method="session/prompt", response=v2::PromptResponse)]
 pub(crate) struct RawV2PromptRequest {
     pub session_id: v2::SessionId,
     pub prompt: Vec<Value>,
-    #[serde(default, rename="_meta", skip_serializing_if="Option::is_none")]
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
 }

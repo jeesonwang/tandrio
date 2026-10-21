@@ -9,6 +9,7 @@ mod names;
 mod output;
 mod resources;
 mod runtime;
+mod scope;
 mod sse;
 mod stdio;
 mod transport;
@@ -27,8 +28,9 @@ pub use config::{
 };
 pub use helper_client::HelperClient;
 pub use interaction::{
-    dispatch_mcp_input, split_mcp_input, McpElicitation, McpElicitationEvent, McpElicitationReply,
-    McpInbound, McpInteractionError, McpInteractionHandler, McpSource,
+    dispatch_mcp_input, record_elicitation_event, split_mcp_input, McpElicitation,
+    McpElicitationEvent, McpElicitationReply, McpInbound, McpInteractionError,
+    McpInteractionHandler, McpSource, MAX_ELICITATION_EVENTS,
 };
 pub use names::qualified_name;
 pub use output::{render_result, render_result_with_images, PreparedImageBlock};
@@ -39,7 +41,14 @@ pub use resources::{
 pub use runtime::{
     redact_status_error, McpRuntime, McpRuntimeSnapshot, McpServerInfo, McpServerStatus,
 };
-pub use transport::{McpMessageTransport, McpNotification, McpNotificationStream, McpRpcError};
+pub use scope::{
+    bind_reverse_scope, typed_id, OutboundScope, ReverseBindError, ReverseOrigin, ReverseScope,
+    ReverseSource,
+};
+pub use transport::{
+    McpMessageTransport, McpNotification, McpNotificationStream, McpReverseOrigin,
+    McpReverseRequest, McpReverseStream, McpRpcError,
+};
 pub use workspace_backend::{McpRuntimeBinding, McpWorkspaceBackend, McpWorkspaceBinding};
 
 use std::path::{Path, PathBuf};

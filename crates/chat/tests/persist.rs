@@ -393,6 +393,7 @@ async fn build_request_order_is_system_then_history() {
         images: Vec::new(),
         display: None,
         outcome: None,
+        control: None,
     })
     .await
     .unwrap();

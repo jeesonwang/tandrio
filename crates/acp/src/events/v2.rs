@@ -30,7 +30,9 @@ enum Phase {
 pub(crate) struct V2ForegroundState {
     phase: Phase,
     pending: HashSet<String>,
+    elicitations: HashSet<String>,
     idle_sent: bool,
+    turn_open: bool,
 }
 
 impl Default for V2ForegroundState {
@@ -38,7 +40,9 @@ impl Default for V2ForegroundState {
         Self {
             phase: Phase::Idle,
             pending: HashSet::new(),
+            elicitations: HashSet::new(),
             idle_sent: false,
+            turn_open: false,
         }
     }
 }
@@ -61,20 +65,57 @@ impl V2ForegroundState {
     }
 
     fn release(&mut self, id: &str) -> Option<v2::SessionUpdate> {
-        if !self.pending.remove(id) || !self.pending.is_empty() || self.idle_sent {
+        if !self.pending.remove(id)
+            || !self.pending.is_empty()
+            || !self.elicitations.is_empty()
+            || self.idle_sent
+        {
             return None;
         }
         self.set(Phase::Running)
     }
 
+    fn open_elicitation(&mut self, id: String) -> Option<v2::SessionUpdate> {
+        self.elicitations.insert(id);
+        self.set(Phase::RequiresAction)
+    }
+
+    fn close_elicitation(&mut self, id: &str) -> Option<v2::SessionUpdate> {
+        if !self.elicitations.remove(id) {
+            return None;
+        }
+        if !self.elicitations.is_empty() || !self.pending.is_empty() {
+            return None;
+        }
+        if self.turn_open && !self.idle_sent {
+            self.set(Phase::Running)
+        } else {
+            self.idle_sent = true;
+            self.turn_open = false;
+            self.phase = Phase::Idle;
+            Some(v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
+                v2::IdleStateUpdate::new(),
+            )))
+        }
+    }
+
     fn begin_turn(&mut self) -> Option<v2::SessionUpdate> {
         self.pending.clear();
         self.idle_sent = false;
+        self.turn_open = true;
+        if !self.elicitations.is_empty() {
+            return self.set(Phase::RequiresAction);
+        }
         self.set(Phase::Running)
     }
 
     fn end_turn(&mut self, reason: v2::StopReason) -> Option<v2::SessionUpdate> {
         self.pending.clear();
+        self.turn_open = false;
+        if !self.elicitations.is_empty() {
+            self.idle_sent = false;
+            return self.set(Phase::RequiresAction);
+        }
         if self.idle_sent {
             return None;
         }
@@ -128,8 +169,11 @@ impl V2Events {
         let mut updates = Vec::new();
         match event {
             SessionEvent::ConfigCommitted { config } => {
-                let view = crate::ConfigView::from_runtime(config, crate::ConfigCapabilities::default());
-                updates.push(v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(view.v2_options)));
+                let view =
+                    crate::ConfigView::from_runtime(config, crate::ConfigCapabilities::default());
+                updates.push(v2::SessionUpdate::ConfigOptionUpdate(
+                    v2::ConfigOptionUpdate::new(view.v2_options),
+                ));
             }
 
             SessionEvent::DisplayStarted { id, kind, .. } => match kind {
@@ -315,6 +359,22 @@ impl V2Events {
             }
             SessionEvent::Stopped { cause, .. } => {
                 self.cause = Some(cause.clone());
+            }
+            SessionEvent::InteractionOpened { key } => {
+                if let Some(state) = self
+                    .foreground
+                    .open_elicitation(format!("elicitation:{key}"))
+                {
+                    updates.push(state);
+                }
+            }
+            SessionEvent::InteractionClosed { key } => {
+                if let Some(state) = self
+                    .foreground
+                    .close_elicitation(&format!("elicitation:{key}"))
+                {
+                    updates.push(state);
+                }
             }
             SessionEvent::TurnEnded { outcome, .. } => {
                 let reason = stop_reason(outcome, self.cause.as_ref());
@@ -826,6 +886,11 @@ fn stop_reason(outcome: &TurnOutcome, cause: Option<&StopCause>) -> v2::StopReas
     if let TurnOutcome::Error { message } = outcome {
         return error_stop(message);
     }
+    if let TurnOutcome::RejectedInteraction { code, message } = outcome {
+        return v2::StopReason::Error(
+            v2::ErrorStopReason::new().error(v2::Error::new(*code, message)),
+        );
+    }
     if matches!(cause, Some(StopCause::Error)) {
         return error_stop("turn failed");
     }
@@ -841,6 +906,62 @@ fn error_stop(message: &str) -> v2::StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_elicitation_requires_action_until_the_last_close() {
+        let mut events = V2Events::default();
+        let ended = events
+            .translate(&SessionEvent::TurnEnded {
+                prompt_id: "u1".into(),
+                outcome: TurnOutcome::Completed {
+                    final_text: "done".into(),
+                },
+            })
+            .unwrap();
+        assert!(ended.iter().any(|update| matches!(
+            update,
+            v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(_))
+        )));
+        let opened = events
+            .translate(&SessionEvent::InteractionOpened { key: "e1".into() })
+            .unwrap();
+        assert!(
+            opened.iter().any(|update| matches!(
+                update,
+                v2::SessionUpdate::StateUpdate(v2::StateUpdate::RequiresAction(_))
+            )),
+            "an elicitation opened while idle must require action"
+        );
+        assert!(
+            opened.iter().all(|update| !matches!(
+                update,
+                v2::SessionUpdate::UserMessage(_)
+                    | v2::SessionUpdate::StateUpdate(v2::StateUpdate::Running(_))
+            )),
+            "idle elicitation must not invent a prompt"
+        );
+        let started = events
+            .translate(&SessionEvent::PromptStarted {
+                prompt_id: "u2".into(),
+                text: "next".into(),
+                skill_name: None,
+            })
+            .unwrap();
+        assert!(
+            started.iter().all(|update| !matches!(
+                update,
+                v2::SessionUpdate::StateUpdate(v2::StateUpdate::Running(_))
+            )),
+            "PromptStarted must not clear an open elicitation"
+        );
+        let closed = events
+            .translate(&SessionEvent::InteractionClosed { key: "e1".into() })
+            .unwrap();
+        assert!(closed.iter().any(|update| matches!(
+            update,
+            v2::SessionUpdate::StateUpdate(v2::StateUpdate::Running(_))
+        )));
+    }
 
     #[test]
     fn pending_interactions_hold_requires_action_until_all_release() {

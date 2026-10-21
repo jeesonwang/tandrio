@@ -1,0 +1,75 @@
+//! ECMA-262 `u` patterns are an unanchored search. Rust regex is not that engine.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tools::interaction::{set_pattern_worker, FormSchema, InteractionError};
+
+#[test]
+fn pattern_executor_failure_is_not_an_answer_mismatch() {
+    install_worker();
+    let digits = FormSchema::new(json!({
+        "type": "object",
+        "properties": {"n": {"type": "string", "pattern": "\\d"}}
+    }))
+    .expect("schema accepted while the worker exists");
+    set_pattern_worker("/no/such/pattern-worker");
+    let err = digits
+        .validate(&json!({"n": "5"}))
+        .expect_err("a missing worker must not look like a successful validation");
+    assert!(
+        matches!(err, InteractionError::ExecutorUnavailable),
+        "missing worker became {err:?}"
+    );
+    install_worker();
+}
+
+fn install_worker() {
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.pop();
+    path.pop();
+    path.push("target/debug/pattern-worker");
+    assert!(
+        path.is_file(),
+        "build pattern-worker before this test: {path:?}"
+    );
+    set_pattern_worker(path);
+}
+
+#[test]
+fn unicode_digit_and_lookahead_follow_ecma_not_rust_regex() {
+    install_worker();
+    let digits = FormSchema::new(json!({
+        "type": "object",
+        "properties": {"n": {"type": "string", "pattern": "\\d"}}
+    }))
+    .expect("\\d is valid ECMA");
+    assert!(
+        digits.validate(&json!({"n": "١"})).is_err(),
+        "Arabic digit must not match ECMA \\d"
+    );
+    assert!(digits.validate(&json!({"n": "5"})).is_ok());
+
+    let look = FormSchema::new(json!({
+        "type": "object",
+        "properties": {"n": {"type": "string", "pattern": "(?=a)a"}}
+    }))
+    .expect("lookahead is valid ECMA");
+    assert!(
+        look.validate(&json!({"n": "xa"})).is_ok(),
+        "unanchored search must find a"
+    );
+}
+
+#[test]
+fn catastrophic_pattern_does_not_outrun_the_worker_deadline() {
+    install_worker();
+    let started = Instant::now();
+    let result = tools::interaction::pattern_is_match("^(a+)+$", &format!("{}!", "a".repeat(40)));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "worker was not killed"
+    );
+    assert!(result.is_err(), "catastrophic match must not succeed");
+}

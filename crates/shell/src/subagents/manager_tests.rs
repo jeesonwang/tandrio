@@ -116,8 +116,8 @@ async fn replayed_start_does_not_resurrect_an_actor_finished_turn() {
             text: "old task".into(),
             skill_name: None,
         },
-    None,
-)
+        None,
+    )
     .await;
 
     let actor_id = fixture.view.admission.running_prompt_id();
@@ -355,8 +355,8 @@ async fn shutdown_retries_a_rejected_terminal_notice() {
                     final_text: "done".into(),
                 },
             },
-        None,
-),
+            None,
+        ),
     )
     .await
     .expect("notice publish stopped retrying after shutdown");
@@ -543,8 +543,8 @@ async fn internal_shutdown_does_not_make_a_running_turn_reloadable() {
                 message: "session shut down".into(),
             },
         },
-    None,
-)
+        None,
+    )
     .await;
     let during = fixture.manager.lookup("aa").expect("stopped turn");
     assert_eq!(during.status, SubagentStatus::Interrupted);
@@ -863,8 +863,8 @@ fn answer_child_prompts(
                             text: String::new(),
                             skill_name: None,
                         },
-                    None,
-)
+                        None,
+                    )
                     .await;
                 }
                 let _ = accept.send(Ok(returned));
@@ -881,8 +881,8 @@ async fn push_child(fixture: &Fixture, id: &str, event: SessionEvent) {
         &mut String::new(),
         &mut BTreeSet::new(),
         event,
-    None,
-)
+        None,
+    )
     .await;
 }
 
@@ -1327,7 +1327,10 @@ async fn child_transcript_is_mirrored_without_parent_text() {
     );
     let mut mirrored = Vec::new();
     while let Ok(event) = events.try_recv() {
-        if let SessionEvent::SubagentTranscript { agent_id, event, .. } = event {
+        if let SessionEvent::SubagentTranscript {
+            agent_id, event, ..
+        } = event
+        {
             assert_eq!(agent_id, "aa");
             mirrored.push(*event);
         }
@@ -2159,22 +2162,73 @@ async fn fork_busy_tree_restores_only_its_admission_without_snapshot_side_effect
 
 #[tokio::test]
 async fn associations_include_complete_tree_with_duplicate_native_and_manager_ids() {
-    let fixture=Fixture::new().await;
-    let spec=fixture.manager.shared.parent.snapshot().await.unwrap().reload_spec;
-    let native=uuid::Uuid::now_v7().to_string();
-    let agent_id="abababababababababababababababab";
-    let mut parent=fixture.handle.session_path();
+    let fixture = Fixture::new().await;
+    let spec = fixture
+        .manager
+        .shared
+        .parent
+        .snapshot()
+        .await
+        .unwrap()
+        .reload_spec;
+    let native = uuid::Uuid::now_v7().to_string();
+    let agent_id = "abababababababababababababababab";
+    let mut parent = fixture.handle.session_path();
     for depth in 1..=2 {
-        let store=SubagentStore::open(&parent).unwrap();
-        let path=store.directory().join(format!("{native}.jsonl"));
-        let writer=ChatStateHandle::spawn(path.clone(),"sys".into()).await.unwrap();
-        writer.push_user_message(format!("history depth {depth}")).await.unwrap();
+        let store = SubagentStore::open(&parent).unwrap();
+        let path = store.directory().join(format!("{native}.jsonl"));
+        let writer = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        writer
+            .push_user_message(format!("history depth {depth}"))
+            .await
+            .unwrap();
         writer.shutdown_history().await.unwrap();
-        let record=SubagentRecord{history_only:true,version:1,parent_session_id:parent.file_stem().unwrap().to_str().unwrap().into(),depth,created_at:utc_now(),updated_at:utc_now(),resident:false,reloadable:false,creation_config:spec.clone(),reload_failure:None,snapshot:SubagentSnapshot{agent_id:agent_id.into(),submission_id:None,status:SubagentStatus::Completed,resident:false,reloadable:false,message:None,result_truncated:false,session_path:Some(path.to_string_lossy().into_owned()),reload_failure:None,task_line:Some(format!("depth {depth}")),activity_name:None,activity_summary:None,segment_started_at:None,follow_up:None}};
-        store.write_record(&record).unwrap();parent=path;
+        let record = SubagentRecord {
+            history_only: true,
+            version: 1,
+            parent_session_id: parent.file_stem().unwrap().to_str().unwrap().into(),
+            depth,
+            created_at: utc_now(),
+            updated_at: utc_now(),
+            resident: false,
+            reloadable: false,
+            creation_config: spec.clone(),
+            reload_failure: None,
+            snapshot: SubagentSnapshot {
+                agent_id: agent_id.into(),
+                submission_id: None,
+                status: SubagentStatus::Completed,
+                resident: false,
+                reloadable: false,
+                message: None,
+                result_truncated: false,
+                session_path: Some(path.to_string_lossy().into_owned()),
+                reload_failure: None,
+                task_line: Some(format!("depth {depth}")),
+                activity_name: None,
+                activity_summary: None,
+                segment_started_at: None,
+                follow_up: None,
+            },
+        };
+        store.write_record(&record).unwrap();
+        parent = path;
     }
-    let tree=fixture.manager.associations(Some(protocol::ContentBudget::new(1000,64*1024*1024))).await.unwrap();
-    assert_eq!(tree.entries.len(),2,"child and grandchild must both be exported");
-    assert!(tree.entries.iter().all(|e|!e.cancellable&&e.history_only));
+    let tree = fixture
+        .manager
+        .associations(Some(protocol::ContentBudget::new(1000, 64 * 1024 * 1024)))
+        .await
+        .unwrap();
+    assert_eq!(
+        tree.entries.len(),
+        2,
+        "child and grandchild must both be exported"
+    );
+    assert!(tree
+        .entries
+        .iter()
+        .all(|e| !e.cancellable && e.history_only));
     fixture.stop().await;
 }

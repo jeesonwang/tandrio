@@ -82,6 +82,7 @@ fn extension_fields_roundtrip_through_jsonl() {
         ok: Some(true),
         display: Some(display.clone()),
         outcome: Some(InvocationOutcome::Succeeded),
+        control: None,
     });
     let tool_line = serde_json::to_string(&tool).unwrap();
     assert!(tool_line.contains(r#""outcome":"succeeded""#));
@@ -163,6 +164,7 @@ fn provider_encoders_do_not_leak_extension_fields() {
                     }
                 })),
                 outcome: Some(InvocationOutcome::Succeeded),
+                control: None,
             }),
         ],
         vec![],

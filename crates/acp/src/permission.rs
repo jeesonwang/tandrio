@@ -220,8 +220,15 @@ impl PermissionHandle for AcpPermission {
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
         let resource_session = self.permit.id();
-        let projection=self.permit.subagents.lock().expect("subagents").clone();
-        let session_id=if let Some(projection)=projection {match projection.permission_session(preview).await{Ok(id)=>id,Err(_)=>return PermissionDecision::Deny}}else{resource_session.clone()};
+        let projection = self.permit.subagents.lock().expect("subagents").clone();
+        let session_id = if let Some(projection) = projection {
+            match projection.permission_session(preview).await {
+                Ok(id) => id,
+                Err(_) => return PermissionDecision::Deny,
+            }
+        } else {
+            resource_session.clone()
+        };
         if session_id.is_empty() || self.shutdown.is_cancelled() {
             return PermissionDecision::Deny;
         }

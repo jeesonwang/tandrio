@@ -234,10 +234,19 @@ pub fn legacy_model_selection(capabilities: &serde_json::Value) -> bool {
 
 #[doc(hidden)]
 pub fn reject_next_config_update_for(session_id: String) {
-    config_notify_faults().lock().expect("config notification faults").insert(session_id);
+    config_notify_faults()
+        .lock()
+        .expect("config notification faults")
+        .insert(session_id);
 }
 fn config_notify_faults() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static FAULTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    static FAULTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
     FAULTS.get_or_init(Default::default)
 }
-pub(crate) fn take_config_notification_fault(session_id: &str) -> bool { config_notify_faults().lock().expect("config notification faults").remove(session_id) }
+pub(crate) fn take_config_notification_fault(session_id: &str) -> bool {
+    config_notify_faults()
+        .lock()
+        .expect("config notification faults")
+        .remove(session_id)
+}

@@ -6,6 +6,23 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 pub type McpNotificationStream = Pin<Box<dyn Stream<Item = McpNotification> + Send>>;
+pub type McpReverseStream = Pin<Box<dyn Stream<Item = McpReverseRequest> + Send>>;
+
+/// A server-to-client request observed on an injected transport.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpReverseRequest {
+    pub id: Value,
+    pub method: String,
+    pub params: Option<Value>,
+    pub origin: McpReverseOrigin,
+}
+
+/// Local, non-wire association. Absent or unassociated origins are not a turn guess.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpReverseOrigin {
+    Outbound(Value),
+    Unassociated,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpNotification {
@@ -51,6 +68,29 @@ pub trait McpMessageTransport: Send + Sync {
     async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpRpcError>;
 
     fn notification_stream(&self) -> McpNotificationStream;
+
+    /// Server requests. The default stream stays pending so it is not an EOF.
+    fn reverse_requests(&self) -> McpReverseStream {
+        Box::pin(futures::stream::pending())
+    }
+
+    /// Live consumers of a shared tunnel. One consumer is an unambiguous owner.
+    fn reverse_consumers(&self) -> usize {
+        1
+    }
+
+    /// Deliver a response to the reverse request with this id. Unknown ids fail.
+    async fn respond_reverse(
+        &self,
+        _id: Value,
+        _result: Result<Value, McpRpcError>,
+    ) -> Result<(), McpRpcError> {
+        Err(McpRpcError::new(
+            -32602,
+            "reverse request is not owned by this connection",
+            None,
+        ))
+    }
 
     /// A live receive stream ending means the connection is unusable (including
     /// notification overflow). Optional/unsupported notification sources keep

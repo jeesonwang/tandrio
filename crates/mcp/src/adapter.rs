@@ -282,7 +282,12 @@ impl ErasedTool for McpToolAdapter {
     async fn call(&self, ctx: ToolContext, args: serde_json::Value) -> ToolRunResult {
         match self
             .client
-            .call(&self.raw_name, args.clone(), ctx.cancel)
+            .call_in_turn(
+                &self.raw_name,
+                args.clone(),
+                ctx.cancel,
+                ctx.execution_owner.turn_id.clone(),
+            )
             .await
         {
             Ok(result) => {

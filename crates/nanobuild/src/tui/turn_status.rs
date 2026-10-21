@@ -194,7 +194,9 @@ impl TurnStatus {
             | SessionEvent::CompactionSummary { .. }
             | SessionEvent::CompactionFinished { .. }
             | SessionEvent::CommandTerminal { .. }
-            | SessionEvent::Stopped { .. } => {}
+            | SessionEvent::Stopped { .. }
+            | SessionEvent::InteractionOpened { .. }
+            | SessionEvent::InteractionClosed { .. } => {}
         }
     }
 

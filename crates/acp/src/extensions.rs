@@ -38,7 +38,9 @@ pub fn advertise_meta(existing_legacy: bool) -> Value {
     json!({"nanobuild": body})
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest)]
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
+)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[request(method = "_nanobuild/queue", response = AcceptedResponse)]
 pub struct QueueRequest {
@@ -46,7 +48,9 @@ pub struct QueueRequest {
     pub text: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest)]
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
+)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[request(method = "_nanobuild/steer", response = AcceptedResponse)]
 pub struct SteerRequest {
@@ -56,7 +60,9 @@ pub struct SteerRequest {
     pub generation: u64,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest)]
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
+)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[request(method = "_nanobuild/tasks/kill", response = KillResponse)]
 pub struct KillTaskRequest {
@@ -64,13 +70,17 @@ pub struct KillTaskRequest {
     pub task_id: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcResponse)]
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcResponse,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct AcceptedResponse {
     pub accepted: bool,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcResponse)]
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcResponse,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct KillResponse {
     pub outcome: String,
@@ -87,7 +97,9 @@ pub async fn queue(inner: &GatewayInner, request: QueueRequest) -> Result<Accept
     if cell.lifecycle_hold() {
         return Err(Error::invalid_params().data("session is closing"));
     }
-    cell.enqueue_follow_up(request.text, FollowUpRoute::Queue).await.map_err(to_sdk)?;
+    cell.enqueue_follow_up(request.text, FollowUpRoute::Queue)
+        .await
+        .map_err(to_sdk)?;
     Ok(AcceptedResponse { accepted: true })
 }
 
@@ -97,15 +109,27 @@ pub async fn steer(inner: &GatewayInner, request: SteerRequest) -> Result<Accept
     }
     let cell = session(inner, &request.session_id)?;
     let running = cell.handle().running_turn();
-    if running.as_ref().is_none_or(|key| key.prompt_id != request.prompt_id || key.generation != request.generation) {
+    if running.as_ref().is_none_or(|key| {
+        key.prompt_id != request.prompt_id || key.generation != request.generation
+    }) {
         return Err(Error::invalid_params().data("steer target is not active"));
     }
     let key = running.expect("checked");
-    cell.enqueue_follow_up(request.text, FollowUpRoute::StrictSteer { expected_target: key }).await.map_err(to_sdk)?;
+    cell.enqueue_follow_up(
+        request.text,
+        FollowUpRoute::StrictSteer {
+            expected_target: key,
+        },
+    )
+    .await
+    .map_err(to_sdk)?;
     Ok(AcceptedResponse { accepted: true })
 }
 
-pub async fn kill_task(inner: &GatewayInner, request: KillTaskRequest) -> Result<KillResponse, Error> {
+pub async fn kill_task(
+    inner: &GatewayInner,
+    request: KillTaskRequest,
+) -> Result<KillResponse, Error> {
     if !inner.extensions.lock().expect("extensions").task_kill {
         return Err(Error::method_not_found());
     }
@@ -116,10 +140,15 @@ pub async fn kill_task(inner: &GatewayInner, request: KillTaskRequest) -> Result
         tools::KillOutcome::AlreadyExited => "alreadyExited",
         tools::KillOutcome::NotFound => "notFound",
     };
-    Ok(KillResponse { outcome: outcome.into() })
+    Ok(KillResponse {
+        outcome: outcome.into(),
+    })
 }
 
 fn session(inner: &GatewayInner, id: &str) -> Result<SessionCell, Error> {
     inner.ensure_ready()?;
-    inner.lifecycle.session(id).ok_or_else(|| Error::invalid_params().data("unknown session"))
+    inner
+        .lifecycle
+        .session(id)
+        .ok_or_else(|| Error::invalid_params().data("unknown session"))
 }

@@ -23,6 +23,7 @@ fn tool_with_images(content: &str, paths: &[&str]) -> ConversationItem {
         ok: Some(true),
         display: None,
         outcome: None,
+        control: None,
     })
 }
 
