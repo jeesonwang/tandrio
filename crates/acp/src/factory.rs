@@ -143,7 +143,7 @@ pub struct SessionStart {
 
 pub struct SessionBindings {
     pub catalog: Arc<CatalogAccess>,
-    pub(crate) resident_budget: Option<Arc<ContentBudget>>,
+    pub resident_budget: Option<Arc<ContentBudget>>,
     pub flavor: crate::ProtocolFlavor,
     pub workspace: WorkspaceIdentity,
     pub backends: ToolBackends,

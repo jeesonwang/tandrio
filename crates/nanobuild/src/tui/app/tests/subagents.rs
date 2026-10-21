@@ -615,8 +615,9 @@ fn child_permission_stays_off_the_parent_transcript() {
     );
     v.permission_resolved(true);
     v.apply_event(&SessionEvent::SubagentTranscript {
-        written:None,
-        source:None,generation:0,
+        written: None,
+        source: None,
+        generation: 0,
         agent_id: "aa11".into(),
         event: Box::new(SessionEvent::ToolFinished {
             call_id: "child-only".into(),
@@ -1112,8 +1113,9 @@ fn subagent_row_updates_in_place() {
         snapshot: child.clone(),
     });
     v.apply_event(&SessionEvent::SubagentTranscript {
-        written:None,
-        source:None,generation:0,
+        written: None,
+        source: None,
+        generation: 0,
         agent_id: "aa11".into(),
         event: Box::new(SessionEvent::TextDelta {
             text: "CHILD-TRANSCRIPT-BODY".into(),
@@ -1581,8 +1583,9 @@ fn push_parent_row(v: &mut TuiView) {
 
 fn child_stream_event(event: SessionEvent) -> SessionEvent {
     SessionEvent::SubagentTranscript {
-        written:None,
-        source:None,generation:0,
+        written: None,
+        source: None,
+        generation: 0,
         agent_id: OPEN_AGENT.into(),
         event: Box::new(event),
     }

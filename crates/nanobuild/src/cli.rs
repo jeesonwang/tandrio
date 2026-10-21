@@ -49,6 +49,24 @@ pub struct Cli {
     /// Explicit config file used by `--acp-login`. This does not read the home config.
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
+    /// Home used for ACP config and session storage. Does not change process `HOME`.
+    #[arg(long = "acp-state-dir", value_name = "PATH")]
+    pub acp_state_dir: Option<PathBuf>,
+}
+
+/// `--acp` is a third entry. It cannot take a prompt, print mode, or resume.
+pub fn acp_conflict(cli: &Cli) -> Option<&'static str> {
+    if cli.acp_state_dir.is_some() && !cli.acp {
+        return Some("`--acp-state-dir` requires --acp");
+    }
+    if !cli.acp {
+        return None;
+    }
+    if cli.acp_login || cli.print || cli.prompt.is_some() || cli.resume.is_some() {
+        Some("`--acp` cannot be combined with --acp-login, --print, a prompt, or --resume")
+    } else {
+        None
+    }
 }
 
 pub fn login_conflict(cli: &Cli) -> Option<&'static str> {

@@ -111,13 +111,20 @@ pub struct ResourceRegistry {
 
 impl ResourceRegistry {
     pub fn new(connection: ConnectionId, cancel: CancellationToken) -> Arc<Self> {
+        Self::with_cleanup_hard(connection, cancel, ServerLimits::default().cleanup_hard)
+    }
+
+    pub fn with_cleanup_hard(
+        connection: ConnectionId,
+        cancel: CancellationToken,
+        hard: Duration,
+    ) -> Arc<Self> {
         let (drop_tx, mut drop_rx) = mpsc::unbounded_channel();
-        let limits = ServerLimits::default();
         let inner = Arc::new(RegistryInner {
             connection,
             entries: Mutex::new(Vec::new()),
             drop_tx,
-            hard: limits.cleanup_hard,
+            hard,
         });
         let supervisor = Arc::downgrade(&inner);
         tokio::spawn(async move {
@@ -142,6 +149,22 @@ impl ResourceRegistry {
 
     pub fn connection(&self) -> ConnectionId {
         self.inner.connection
+    }
+
+    /// Entries still registered. A finished cleanup removes its entry.
+    pub fn live_count(&self) -> usize {
+        self.live_identities().len()
+    }
+
+    /// Secret-free owner keys for entries that have not finished cleanup.
+    pub fn live_identities(&self) -> Vec<String> {
+        self.inner
+            .entries
+            .lock()
+            .expect("resources")
+            .iter()
+            .map(|entry| entry.key.clone())
+            .collect()
     }
 
     pub fn register(

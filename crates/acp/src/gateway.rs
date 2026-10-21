@@ -108,7 +108,11 @@ impl Gateway {
         let connection_id = ConnectionId::fresh();
         let outbox = OrderedOutbox::new(options.limits);
         let control = outbox.control();
-        let resources = ResourceRegistry::new(connection_id, options.shutdown.clone());
+        let resources = ResourceRegistry::with_cleanup_hard(
+            connection_id,
+            options.shutdown.clone(),
+            options.limits.cleanup_hard,
+        );
         let (peer_tx, peer_rx) = mpsc::unbounded_channel();
         let pending_reverse = Arc::new(AtomicUsize::new(0));
         let inbound = Arc::new(Mutex::new(crate::transport::InboundBudget::from_limits(

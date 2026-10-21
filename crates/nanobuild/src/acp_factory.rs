@@ -1,0 +1,864 @@
+//! Production ACP session factory. Each session gets its own wiring, live route
+//! slot, and permission owner. Sampling uses the connection credential source.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use acp::{
+    select_file_backend, AcpServerOptions, FactoryContext, Gateway, InputCapabilities,
+    ProtocolError, RuntimeSession, SessionBindings, SessionFactory, SessionStart,
+    SessionStorageLayout, TerminalHelper, WorkspaceProfile,
+};
+use agent::PermissionMode;
+use async_trait::async_trait;
+use chat::SessionDescriptor;
+use mcp::{HelperClient, McpRuntime, McpServerConfig, McpServerRole};
+use protocol::ProviderScope;
+use sampler::{SamplerConfig, SamplerHandle, SamplingAccess};
+use shell::{
+    sampler_config_from_route, AgentHost, ChildSessionConfig, RouteSnapshot, SessionHandle,
+};
+use tokio_util::sync::CancellationToken;
+use tools::{
+    CommandSpec, HelperJobId, HelperOutput, NativeFileBackend, OutputCursor, PreparedShellJob,
+    ShellStateSnapshot,
+};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Record};
+use tracing::{Id, Metadata, Subscriber};
+
+use crate::acp_auth::AppCredentialSource;
+use crate::cli::{acp_conflict, Cli};
+use crate::config::{
+    load_acp_config, print_config_error, session_policy_from_app_config, AppConfig, EnvSnapshot,
+    HelperBinding, WorkspaceProfileConfig,
+};
+use crate::{load_startup_config, print_mcp_diagnostics};
+
+pub struct NanobuildSessionFactory {
+    cfg: AppConfig,
+    storage: SessionStorageLayout,
+    profile: WorkspaceProfileConfig,
+    permission_mode: PermissionMode,
+    max_turns: Option<u32>,
+    skill_user_dir: Option<PathBuf>,
+    skill_home: Option<PathBuf>,
+    skill_config_dir: Option<PathBuf>,
+    access: Arc<Mutex<Option<Arc<dyn SamplingAccess>>>>,
+}
+
+impl NanobuildSessionFactory {
+    pub fn new(
+        cfg: AppConfig,
+        storage: SessionStorageLayout,
+        profile: WorkspaceProfileConfig,
+        permission_mode: PermissionMode,
+        max_turns: Option<u32>,
+        skill_user_dir: Option<PathBuf>,
+        skill_home: Option<PathBuf>,
+        skill_config_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            cfg,
+            storage,
+            profile,
+            permission_mode,
+            max_turns,
+            skill_user_dir,
+            skill_home,
+            skill_config_dir,
+            access: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn install_sampling_access(&self, access: Arc<dyn SamplingAccess>) {
+        *self
+            .access
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(access);
+    }
+
+    fn sampling_access(&self) -> Result<Arc<dyn SamplingAccess>, ProtocolError> {
+        self.access
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or_else(|| ProtocolError::internal("sampling access is not installed"))
+    }
+
+    fn projected_routes(&self, context: &FactoryContext) -> Vec<RouteSnapshot> {
+        let (_startup, routes) = crate::route_snapshots(&self.cfg);
+        let routes = routes
+            .into_iter()
+            .map(|mut route| {
+                apply_overlay(&mut route, context);
+                redact_route(route)
+            })
+            .collect();
+        restrict_models(routes, context)
+    }
+
+    fn startup_route(&self, context: &FactoryContext, routes: &[RouteSnapshot]) -> RouteSnapshot {
+        if let Some(route) = routes.iter().find(|route| {
+            route.route_name == self.cfg.route_name && route.model_id == self.cfg.model
+        }) {
+            return route.clone();
+        }
+        let (mut startup, _) = crate::route_snapshots(&self.cfg);
+        apply_overlay(&mut startup, context);
+        redact_route(startup)
+    }
+}
+
+#[async_trait]
+impl SessionFactory for NanobuildSessionFactory {
+    async fn prepare(
+        &self,
+        start: &SessionStart,
+        bindings: &SessionBindings,
+    ) -> acp::AcpResult<()> {
+        if start.workspace.namespace() != self.profile.namespace {
+            return Err(ProtocolError::invalid_params(
+                "workspace namespace does not match the configured profile",
+            ));
+        }
+        if start.workspace != bindings.workspace {
+            return Err(ProtocolError::invalid_params(
+                "session workspace bindings do not match",
+            ));
+        }
+        self.catalog(&start.context).await?;
+        let files = select_file_backend(
+            bindings.fs_caps.clone(),
+            &bindings.workspace,
+            bindings.workspace_mcp.clone(),
+        )?;
+        if files.authority() == "native" {
+            for root in bindings.workspace.roots() {
+                if !root.is_dir() {
+                    return Err(ProtocolError::invalid_params(
+                        "workspace root is unavailable",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn storage(&self) -> Option<SessionStorageLayout> {
+        Some(self.storage.clone())
+    }
+
+    fn input_capabilities(&self) -> InputCapabilities {
+        let (startup, _) = crate::route_snapshots(&self.cfg);
+        InputCapabilities::for_route(Some(&redact_route(startup)))
+    }
+
+    async fn create(
+        &self,
+        start: SessionStart,
+        bindings: SessionBindings,
+    ) -> acp::AcpResult<RuntimeSession> {
+        let access = self.sampling_access()?;
+        let mut routes = self.projected_routes(&start.context);
+        let startup = self.startup_route(&start.context, &routes);
+        if !routes.iter().any(|route| {
+            route.route_name == startup.route_name && route.model_id == startup.model_id
+        }) {
+            routes.push(startup.clone());
+        }
+        let cwd = start
+            .workspace
+            .roots()
+            .first()
+            .cloned()
+            .ok_or_else(|| ProtocolError::invalid_params("workspace root is unavailable"))?;
+        let mut cfg = self.cfg.clone();
+        for root in &self.profile.writable_roots {
+            if !cfg.writable_roots.contains(root) {
+                cfg.writable_roots.push(root.clone());
+            }
+        }
+        let policy = session_policy_from_app_config(&cfg, &cwd)
+            .map_err(|_| ProtocolError::internal("session configuration is invalid"))?;
+        let scope = scope_for_route(&startup, cfg.auto_compact_threshold_percent)?;
+        let mut wiring =
+            crate::session_wiring_from_app_config(&cfg, &cwd, scope.provider_scope.clone())
+                .map_err(|_| ProtocolError::internal("session configuration is invalid"))?;
+        let live = Arc::new(Mutex::new(startup.clone()));
+        let servers = merge_mcp(&cfg.mcp_servers, start.mcp_servers.clone())?;
+        let selected = select_file_backend(
+            bindings.fs_caps.clone(),
+            &bindings.workspace,
+            bindings.workspace_mcp.clone(),
+        )?;
+        let authority = selected.authority();
+        let files = if authority == "native" {
+            let mut native = NativeFileBackend::new(
+                bindings.workspace.clone(),
+                policy.clone(),
+                tools::workspace_mutations().lock_for(&authority),
+            );
+            if selected.disk_edit() {
+                native = native.with_disk_edit();
+            }
+            Arc::new(native) as Arc<dyn tools::FileBackend>
+        } else {
+            selected
+        };
+        let discovery = Arc::new(NativeFileBackend::new(
+            bindings.workspace.clone(),
+            policy.clone(),
+            tools::workspace_mutations().lock_for(&authority),
+        ));
+        let mut backends = bindings.backends.clone();
+        backends.files = files;
+        backends.discovery_files = discovery;
+        wiring = wiring
+            .with_policy(policy)
+            .with_storage(self.storage.clone())
+            .with_mcp_servers(servers)
+            .with_mcp_bindings(bindings.mcp_bindings)
+            .with_backends(bindings.workspace.clone(), backends)
+            .with_delivery_policy(bindings.delivery.clone())
+            .with_route_catalog(routes, cfg.catalog.default_thinking_level)
+            .with_route_slots(startup.clone(), live)
+            .with_active_route(startup.clone())
+            .with_persisted_routes(true)
+            .with_skill_roots(
+                self.skill_user_dir.clone(),
+                self.skill_home.clone(),
+                self.skill_config_dir.clone(),
+            )
+            .with_sampling_access(access.clone())
+            .with_sampler_override(SamplerHandle::spawn_with_access(
+                scope.clone(),
+                access.clone(),
+            ))
+            .with_subagents(true);
+        if let Some(interaction) = bindings.tools_interaction.clone() {
+            wiring = wiring.with_interaction(interaction);
+        }
+        wiring = wiring.with_mcp_interaction(Arc::clone(&bindings.mcp_interaction));
+        if let Some(budget) = bindings.resident_budget.clone() {
+            wiring = wiring.with_resident_budget(budget);
+        }
+        let child_access = access.clone();
+        wiring = wiring
+            .with_child_sampler_factory(move |config| child_sampler(config, child_access.clone()));
+        let catalog = bindings.catalog.clone();
+        wiring = wiring.with_child_turn_admission(move |scope| catalog.check_turn(scope));
+        let disabled = bindings.catalog.clone();
+        wiring = wiring.with_disabled_providers(move || disabled.snapshot().disabled);
+        let mut definition = agent::AgentDefinition::builtin();
+        definition.permission_mode = self.permission_mode;
+        let max_turns = start.max_turns.or(self.max_turns);
+        let handle = AgentHost::new_session_in_workspace(
+            bindings.workspace.clone(),
+            definition,
+            scope,
+            bindings.permission,
+            start.resume_path,
+            max_turns,
+            wiring,
+        )
+        .await
+        .map_err(|error| ProtocolError::internal(error.to_string()))?;
+        if chat::write_session_manifest(&handle.session_path(), &bindings.workspace, false).is_err()
+        {
+            let _ = handle.shutdown().await;
+            let _ = handle.shutdown_history().await;
+            return Err(ProtocolError::internal(
+                "session workspace manifest could not be persisted",
+            ));
+        }
+        runtime_from_handle(handle, bindings.workspace)
+    }
+
+    async fn catalog(&self, context: &FactoryContext) -> acp::AcpResult<Vec<RouteSnapshot>> {
+        Ok(self.projected_routes(context))
+    }
+}
+
+fn merge_mcp(
+    trusted: &BTreeMap<String, McpServerConfig>,
+    client: BTreeMap<String, McpServerConfig>,
+) -> acp::AcpResult<BTreeMap<String, McpServerConfig>> {
+    let mut servers = trusted.clone();
+    for (name, config) in client {
+        if servers.contains_key(&name) {
+            return Err(ProtocolError::invalid_params(
+                "client MCP server cannot replace a configured server",
+            ));
+        }
+        if config.role != McpServerRole::ModelTools {
+            return Err(ProtocolError::invalid_params(
+                "client MCP server cannot change deployment role",
+            ));
+        }
+        servers.insert(name, config);
+    }
+    Ok(servers)
+}
+
+fn apply_overlay(route: &mut RouteSnapshot, context: &FactoryContext) {
+    let Some(overlay) = context.providers.overrides.get(&route.route_name) else {
+        return;
+    };
+    if let Ok(backend) = overlay.api_type.parse() {
+        route.endpoint.api_backend = backend;
+    }
+    route.endpoint.base_url = overlay.base_url.clone();
+    route.endpoint.model_discovery = false;
+    route.endpoint.models_url = None;
+    route.endpoint.models_inherit_request_config = false;
+}
+
+fn redact_route(mut route: RouteSnapshot) -> RouteSnapshot {
+    route.endpoint.api_key = None;
+    route.endpoint.headers.clear();
+    route.endpoint.query_params.clear();
+    route
+}
+
+fn restrict_models(routes: Vec<RouteSnapshot>, context: &FactoryContext) -> Vec<RouteSnapshot> {
+    let mut grouped: BTreeMap<String, Vec<RouteSnapshot>> = BTreeMap::new();
+    for route in routes {
+        grouped
+            .entry(route.route_name.clone())
+            .or_default()
+            .push(route);
+    }
+    let mut out = Vec::new();
+    for (name, mut group) in grouped {
+        if context.providers.disabled.contains(&name) {
+            continue;
+        }
+        if let Some(models) = context
+            .providers
+            .models
+            .get(&name)
+            .filter(|models| !models.is_empty())
+        {
+            let template = group[0].clone();
+            let mut selected = Vec::new();
+            for model in models {
+                if let Some(found) = group.iter().find(|route| &route.model_id == model) {
+                    selected.push(found.clone());
+                } else {
+                    let mut route = template.clone();
+                    route.model_id = model.clone();
+                    route.endpoint.model = model.clone();
+                    selected.push(route);
+                }
+            }
+            group = selected;
+        }
+        out.extend(group);
+    }
+    out
+}
+
+fn scope_for_route(route: &RouteSnapshot, auto_compact: u8) -> acp::AcpResult<SamplerConfig> {
+    let mut config = sampler_config_from_route(route, auto_compact)
+        .map_err(|_| ProtocolError::internal("session route is invalid"))?;
+    config.provider_scope = ProviderScope::new(
+        config.api_backend,
+        route.route_name.clone(),
+        route.model_id.clone(),
+    );
+    config.model = route.model_id.clone();
+    config.api_key = None;
+    config
+        .validate_provider_scope()
+        .map_err(|_| ProtocolError::internal("session route is invalid"))?;
+    Ok(config)
+}
+
+fn sampler_placeholder(route: &RouteSnapshot, auto_compact: u8) -> SamplerConfig {
+    scope_for_route(route, auto_compact).unwrap_or_else(|_| SamplerConfig {
+        base_url: route.endpoint.base_url.clone(),
+        api_key: None,
+        model: route.model_id.clone(),
+        api_backend: route.endpoint.api_backend,
+        auth_scheme: route.endpoint.auth_scheme,
+        headers: Vec::new(),
+        query_params: Vec::new(),
+        context_window: route.endpoint.context_window,
+        context_window_overridden: route.endpoint.context_window_overridden,
+        max_completion_tokens: route.endpoint.max_completion_tokens,
+        max_completion_tokens_overridden: route.endpoint.max_completion_tokens_overridden,
+        auto_compact_threshold_percent: auto_compact,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        include_stream_options: route.endpoint.include_stream_options,
+        accepts_images: route.endpoint.accepts_images,
+        generation: 0,
+        provider_scope: ProviderScope::new(
+            route.endpoint.api_backend,
+            route.route_name.clone(),
+            route.model_id.clone(),
+        ),
+    })
+}
+
+fn child_sampler(config: &ChildSessionConfig, access: Arc<dyn SamplingAccess>) -> SamplerHandle {
+    let mut built = sampler_config_from_route(&config.route, config.auto_compact_threshold_percent)
+        .unwrap_or_else(|_| {
+            sampler_placeholder(&config.route, config.auto_compact_threshold_percent)
+        });
+    let provider = if config.route.route_name.is_empty() {
+        built.provider_scope.provider_id.clone()
+    } else {
+        config.route.route_name.clone()
+    };
+    built.model = config.route.model_id.clone();
+    built.provider_scope = ProviderScope::new(built.api_backend, provider, built.model.clone());
+    built.api_key = None;
+    built.headers.clear();
+    built.query_params.clear();
+    SamplerHandle::spawn_with_access(built, access)
+}
+
+fn runtime_from_handle(
+    handle: SessionHandle,
+    workspace: protocol::WorkspaceIdentity,
+) -> acp::AcpResult<RuntimeSession> {
+    let session_id = handle.session_id();
+    let path = handle.session_path();
+    let journal = chat::ProjectionJournal::open(&path)
+        .map_err(|error| ProtocolError::internal(error.to_string()))?;
+    let updated_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs().to_string())
+        .unwrap_or_else(|_| "0".into());
+    Ok(RuntimeSession {
+        handle: Arc::new(handle),
+        descriptor: SessionDescriptor {
+            session_id,
+            workspace,
+            title: None,
+            updated_at,
+        },
+        journal,
+    })
+}
+
+struct BoundHelper(Arc<HelperClient>);
+
+#[async_trait]
+impl TerminalHelper for BoundHelper {
+    async fn prepare(&self, spec: CommandSpec) -> tools::BackendResult<PreparedShellJob> {
+        let state = spec.restored_shell.clone().unwrap_or(ShellStateSnapshot {
+            cwd: spec.cwd.clone(),
+            exports: String::new(),
+        });
+        self.0.prepare(spec, state).await
+    }
+
+    async fn output(
+        &self,
+        job: &HelperJobId,
+        cursor: OutputCursor,
+    ) -> tools::BackendResult<HelperOutput> {
+        self.0.output(job, cursor).await
+    }
+
+    async fn state(&self, job: &HelperJobId) -> tools::BackendResult<ShellStateSnapshot> {
+        self.0.state(job).await
+    }
+
+    async fn kill(&self, job: &HelperJobId) -> tools::BackendResult<()> {
+        self.0.kill(job).await
+    }
+
+    async fn release(&self, job: &HelperJobId) -> tools::BackendResult<()> {
+        self.0.release(job).await
+    }
+}
+
+struct HelperSupervisor {
+    runtime: McpRuntime,
+    client: Arc<HelperClient>,
+}
+
+impl HelperSupervisor {
+    async fn shutdown(self) -> usize {
+        let pid = self.client.child_pid();
+        self.client.suspend_heartbeat();
+        let _ = self.runtime.shutdown().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        usize::from(process_alive(pid))
+    }
+}
+
+async fn bind_helper(
+    binding: &HelperBinding,
+    namespace: &str,
+    cwd: &Path,
+) -> Result<HelperSupervisor, String> {
+    if !binding.program.is_file() {
+        return Err("helper program is not available".into());
+    }
+    let mut config =
+        McpServerConfig::stdio("nanobuild-helper", binding.program.display().to_string());
+    config.args = binding.args.clone();
+    config.role = McpServerRole::WorkspaceHelper;
+    if let Some(root) = &binding.shared_root {
+        config
+            .env
+            .insert("NANOBUILD_HELPER_ROOT".into(), root.display().to_string());
+    }
+    let mut configs = BTreeMap::new();
+    configs.insert("nanobuild-helper".into(), config);
+    let runtime = McpRuntime::new(configs, cwd.to_path_buf());
+    runtime
+        .initialize(CancellationToken::new())
+        .await
+        .map_err(|_| "helper did not become ready".to_string())?;
+    let client = runtime
+        .connected_client("nanobuild-helper")
+        .ok_or_else(|| "helper did not become ready".to_string())?;
+    Ok(HelperSupervisor {
+        runtime,
+        client: Arc::new(HelperClient::from_connected(client, namespace)),
+    })
+}
+
+pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>) -> i32 {
+    if let Some(message) = acp_conflict(&cli) {
+        eprintln!("{message}");
+        return 2;
+    }
+    let state_dir = match cli.acp_state_dir.clone().or(fallback_home) {
+        Some(dir) => dir,
+        None => {
+            eprintln!("`--acp` requires --acp-state-dir or a home directory");
+            return 2;
+        }
+    };
+    if !state_dir.is_absolute() {
+        eprintln!("invalid ACP configuration: state directory must be an absolute path");
+        return 2;
+    }
+    if let Err(error) = std::fs::create_dir_all(&state_dir) {
+        eprintln!("invalid ACP configuration: {error}");
+        return 2;
+    }
+    let cfg = match load_startup_config(&cli, &env, Some(&state_dir)) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            print_config_error(&error);
+            return 2;
+        }
+    };
+    let config_file = crate::config::config_path(&state_dir);
+    let text = std::fs::read_to_string(&config_file).ok();
+    let acp_cfg = match load_acp_config(text.as_deref(), &state_dir, config_file.parent()) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            print_config_error(&error);
+            return 2;
+        }
+    };
+    let profile = match acp_cfg.active() {
+        Ok(profile) => profile.clone(),
+        Err(error) => {
+            print_config_error(&error);
+            return 2;
+        }
+    };
+    print_mcp_diagnostics(&cfg.mcp_diagnostics);
+    let secrets = secret_values(&cfg);
+    let _tracing = install_stderr_tracing(secrets.clone());
+    let permission_mode = if cli.bypass {
+        PermissionMode::BypassPermissions
+    } else if cli.accept_edits {
+        PermissionMode::AcceptEdits
+    } else {
+        PermissionMode::Default
+    };
+    let skill_home = Some(state_dir.clone());
+    let skill_user_dir = match std::env::var_os("NANOBUILD_HOME") {
+        Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
+        _ => Some(state_dir.join(".nanobuild")),
+    };
+    let factory = Arc::new(NanobuildSessionFactory::new(
+        cfg.clone(),
+        SessionStorageLayout {
+            root: state_dir.clone(),
+        },
+        profile.clone(),
+        permission_mode,
+        cli.max_turns,
+        skill_user_dir,
+        skill_home,
+        config_file.parent().map(Path::to_path_buf),
+    ));
+    let shutdown = CancellationToken::new();
+    let gateway = Gateway::new(
+        factory.clone(),
+        AcpServerOptions {
+            limits: acp_cfg.limits,
+            storage: SessionStorageLayout {
+                root: state_dir.clone(),
+            },
+            workspace: WorkspaceProfile {
+                namespace: profile.namespace.clone(),
+                writable_roots: profile.writable_roots.clone(),
+            },
+            shutdown: shutdown.clone(),
+        },
+    );
+    let auth = match gateway.install_auth(
+        Arc::new(AppCredentialSource::new(Some(config_file), cli)),
+        &cfg.route_name,
+    ) {
+        Ok(auth) => auth,
+        Err(error) => {
+            eprintln!("acp authentication is unavailable: {error}");
+            return 2;
+        }
+    };
+    factory.install_sampling_access(auth);
+    gateway.set_terminal_login_ready(true);
+    let helper = if let Some(binding) = &acp_cfg.helper {
+        if let Some(root) = &binding.shared_root {
+            gateway.set_shared_helper_root(root.clone());
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| state_dir.clone());
+        match bind_helper(binding, &profile.namespace, &cwd).await {
+            Ok(helper) => {
+                gateway.set_shell_helper(Arc::new(BoundHelper(helper.client.clone())));
+                Some(helper)
+            }
+            Err(error) => {
+                eprintln!("acp helper: {error}");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
+    let registry = gateway.lifecycle().registry();
+    let served = gateway.serve_stdio().await;
+    shutdown.cancel();
+    let unconfirmed = wait_for_acp_cleanup(acp_cfg.limits.cleanup_hard, &TokioCleanupClock, || {
+        registry.live_identities()
+    })
+    .await;
+    let mut live = unconfirmed.len();
+    drop(gateway);
+    if let Some(helper) = helper {
+        live = live.saturating_add(helper.shutdown().await);
+    }
+    eprintln!("{}", format_acp_shutdown(live, &unconfirmed));
+    let cleanup_finished = unconfirmed.is_empty();
+    match served {
+        Ok(()) if cleanup_finished => 0,
+        Err(error) if cleanup_finished => {
+            let message = redact_secrets(&error.to_string(), &secrets);
+            if connection_ended(&message) {
+                0
+            } else {
+                eprintln!("acp connection closed: {message}");
+                1
+            }
+        }
+        Ok(()) => 1,
+        Err(error) => {
+            let message = redact_secrets(&error.to_string(), &secrets);
+            if !connection_ended(&message) {
+                eprintln!("acp connection closed: {message}");
+            }
+            1
+        }
+    }
+}
+
+#[async_trait]
+pub trait AcpCleanupClock: Send + Sync {
+    fn now(&self) -> std::time::Instant;
+    async fn sleep(&self, duration: std::time::Duration);
+}
+
+struct TokioCleanupClock;
+
+#[async_trait]
+impl AcpCleanupClock for TokioCleanupClock {
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
+    async fn sleep(&self, duration: std::time::Duration) {
+        tokio::time::sleep(duration).await;
+    }
+}
+
+/// Wait until `pending` is empty, or until `hard` elapses. The returned names are
+/// resources still unconfirmed at the deadline. An empty list means cleanup finished.
+pub async fn wait_for_acp_cleanup<C: AcpCleanupClock>(
+    hard: std::time::Duration,
+    clock: &C,
+    pending: impl Fn() -> Vec<String>,
+) -> Vec<String> {
+    let deadline = clock.now() + hard;
+    loop {
+        let pending = pending();
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let now = clock.now();
+        if now >= deadline {
+            return pending;
+        }
+        let slice = (deadline - now).min(std::time::Duration::from_millis(20));
+        clock.sleep(slice).await;
+    }
+}
+
+pub fn format_acp_shutdown(live: usize, unconfirmed: &[String]) -> String {
+    if unconfirmed.is_empty() {
+        format!("acp_shutdown live_owned_resources={live}")
+    } else {
+        format!(
+            "acp_shutdown live_owned_resources={live} unconfirmed={}",
+            unconfirmed.join(" ")
+        )
+    }
+}
+
+fn connection_ended(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("eof")
+        || lower.contains("closed")
+        || lower.contains("unexpected end")
+        || lower.contains("broken pipe")
+}
+
+fn secret_values(cfg: &AppConfig) -> Vec<String> {
+    let mut secrets = Vec::new();
+    if let Some(key) = cfg.api_key.clone().filter(|key| key.len() >= 6) {
+        secrets.push(key);
+    }
+    for (_, value) in &cfg.headers {
+        if value.len() >= 6 {
+            secrets.push(value.clone());
+        }
+    }
+    for (_, value) in &cfg.query_params {
+        if value.len() >= 6 {
+            secrets.push(value.clone());
+        }
+    }
+    secrets
+}
+
+fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "<redacted>");
+        }
+    }
+    out
+}
+
+fn install_stderr_tracing(secrets: Vec<String>) -> bool {
+    tracing::subscriber::set_global_default(StderrTracing {
+        next: AtomicU64::new(1),
+        secrets: Arc::new(secrets),
+    })
+    .is_ok()
+}
+
+struct StderrTracing {
+    next: AtomicU64,
+    secrets: Arc<Vec<String>>,
+}
+
+impl Subscriber for StderrTracing {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::INFO
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(self.next.fetch_add(1, Ordering::Relaxed).max(1))
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = RedactingVisit {
+            secrets: &self.secrets,
+            fields: String::new(),
+        };
+        event.record(&mut visitor);
+        eprintln!(
+            "acp_trace {} {}{}",
+            event.metadata().level(),
+            event.metadata().target(),
+            visitor.fields
+        );
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
+struct RedactingVisit<'a> {
+    secrets: &'a [String],
+    fields: String,
+}
+
+impl Visit for RedactingVisit<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.push(field.name(), &format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.push(field.name(), value);
+    }
+}
+
+impl RedactingVisit<'_> {
+    fn push(&mut self, name: &str, value: &str) {
+        let rendered = if secret_field(name) {
+            "<redacted>".to_string()
+        } else {
+            redact_secrets(value, self.secrets)
+        };
+        self.fields.push(' ');
+        self.fields.push_str(name);
+        self.fields.push('=');
+        self.fields.push_str(&rendered);
+    }
+}
+
+fn secret_field(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("key")
+        || name.contains("token")
+        || name.contains("secret")
+        || name.contains("authorization")
+        || name.contains("password")
+        || name.contains("header")
+        || name.contains("credential")
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    pid != 0 && unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    false
+}

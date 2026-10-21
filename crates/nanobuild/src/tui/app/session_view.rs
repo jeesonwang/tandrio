@@ -196,7 +196,10 @@ impl SessionView for TuiView {
 
     fn apply_event(&mut self, event: &SessionEvent) {
         // The wrapper is the child stream. Keep it off the parent transcript.
-        if let SessionEvent::SubagentTranscript { agent_id, event, .. } = event {
+        if let SessionEvent::SubagentTranscript {
+            agent_id, event, ..
+        } = event
+        {
             self.note_subagent_transcript(agent_id, event);
             return;
         }

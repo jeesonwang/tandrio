@@ -88,6 +88,10 @@ nanobuild --resume <id>
 | `--context-window TOKENS` | 自动压缩使用的本地模型上下文预算 |
 | `--max-completion-tokens TOKENS` | 每次模型响应请求的最大输出 token 数 |
 | `--auto-compact-threshold PERCENT` | 达到上下文窗口百分之多少时压缩（默认 85） |
+| `--acp` | 用 stdio 上的 ACP 代替 TUI 或 `-p`。不能和 `-p`、位置提示、`--resume`、`--acp-login` 一起用 |
+| `--acp-state-dir PATH` | ACP 配置和会话文件的绝对目录。必须和 `--acp` 一起用 |
+
+`nanobuild --acp` 是给编辑器用的 agent。stdout 只有 ACP JSON。Zed 命令、状态目录、权限、helper、会话和能力 fallback 见 [docs/acp/usage.md](docs/acp/usage.md)。`--acp-login` 是单独的终端凭据提示，不是 ACP 会话。
 
 交互模式是全屏 TUI，要求 stdin 和 stdout 都是 TTY（否则用 `-p`）。输入 `/` 打开斜杠浮层（Tab 补全；模糊匹配，参数有幽灵字；`/help`、`/always-approve`、`/accept-edits`、`/new`、`/resume`、`/delete`、`/compact [焦点]`、`/rewind`、`/mcps`、`/skills`、`/copy`、`/status`、`/model`、`/effort`、`/rename`、`/queue`、`/steer`、`/settings`、`/exit`；`/mcp` 是隐藏别名）。`/clear` 保留为 `/new` 的兼容别名。`/quit` 是 `/exit` 的隐藏别名。`/help`（空输入时 `?`，或 Ctrl+.）打开居中浮窗（可搜索、按组折叠），不再把目录 dump 进 transcript。`/always-approve` 和 `/accept-edits` 再跑一次即关闭。`/delete` 会二次确认，删除当前会话历史及 sidecar，然后返回 shell。Shift-Enter 或 Alt-Enter 插入换行，行尾 `\` 也可继续多行 prompt；输入框最多增长到六行，编辑或粘贴长 prompt 时会保持光标可见。`@` 提及工作区文件，提交时把内容交给模型；超限或二进制会跳过并以 toast 提示。turn 中有文字时 Enter 入队，或在 `/steer` 开启时注入，且不立刻画用户气泡；`/steer` 写配置；有文字时 Ctrl+Enter / Ctrl+O 注入；turn 进行中空 Enter / Ctrl+Enter / Ctrl+O 立即 send now 队首。`/queue` 或空输入 ↑ 查看（`e` 编辑、`d` 删、`j`/`k` 重排、Enter send now）。Ctrl-C 取消当前 turn 并丢队列；Send now 只取消当前 turn。Ctrl-R 打开 resume 列表。工具活动使用紧凑摘要；运行中的工具会显示蓝色波动强调色和 `running` 标签，目录及流式输出预览最多显示 8 个可视行。工具权限叠层：`y` 一次 / `a` 本会话这条 / `w` Always / `n` 或 Esc 拒绝（不必按 Enter）。`/rewind` 打开 turn picker（↑/↓、PageUp/PageDown、Enter、Esc）；`/rewind N` 跳过 picker 直接确认。确认用 `y` 或 `n`。`/resume` 按最后一次 `/rename` 的标题（否则第一句用户话）和相对 mtime 用近全屏浮窗列出其它会话（可搜索，可用 ←/→ 展开详情）；打字过滤，`d` 再 `y` 删除列表中的会话（不是当前会话）。`/copy`（或 `/copy last`）打开助手回复卡片（新到旧），复制选中条的完整 content。`/status` 打开只读会话卡（model、permission、tokens、session id、cwd、endpoint host）。`/model` 列出 `config.toml` 里的模型（打开时重读；选择器不从 `{base_url}/models` 填充），仅切换当前会话、不写回文件；`/model <id>` 在 id 在名单中或等于当前模型时不打开卡直接切换。`/effort` 改当前会话的思考档，并写回 `config.toml` 中该模型的 `thinking_level`，下次启动该模型时使用这一档。`/settings` 打开居中的偏好浮窗。权限模式只改本会话。Follow-up、启动用的 `model`、自动压缩阈值、Run 和 Edit 卡片、时间戳、主题写回 `config.toml`。`/rename [title | --reset]` 设定 resume 列表标题（取最后一次 `/rename`，否则第一句用户话）；无参数打开输入卡。用户消息第一行右侧显示钟点（回放用 `created_at`，旧会话可能没有）；助手正文不显示。Timestamps 为 off 时全部隐藏。顶栏在收到用量后显示 used / window token；该数值在自动压缩阈值变为警告色，接近窗口耗尽变为错误色。footer 会随叠层补上操作 hint。
 
@@ -456,7 +460,7 @@ flowchart BT
 | `agent` | `AgentDefinition`、`AgentBuilder`、`Agent`、system prompt 与 `AGENTS.md` |
 | `chat` | `ChatStateHandle` / actor、JSONL 追加、`build_request`、会话路径 |
 | `shell` | `AgentHost`、`SessionActor`、turn loop（stationarity + 可选 `--max-turns`） |
-| `nanobuild` | CLI、配置、会话界面、无头 `-p` |
+| `nanobuild` | CLI、配置、会话界面、无头 `-p`、`nanobuild --acp` |
 
 ### `crates/protocol`
 

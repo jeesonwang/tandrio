@@ -1,3 +1,4 @@
+mod acp_factory;
 mod acp_helper;
 mod acp_login;
 pub mod acp_workspace_service;
@@ -29,6 +30,7 @@ use shell::{AgentHost, RouteSnapshot, SessionWiring};
 use tokio_util::sync::CancellationToken;
 use tools::PermissionHandle;
 
+pub use acp_factory::{format_acp_shutdown, wait_for_acp_cleanup, AcpCleanupClock};
 pub use acp_helper::run_acp_helper;
 #[cfg(unix)]
 #[doc(hidden)]
@@ -39,17 +41,18 @@ pub use acp_login::{
     normalize_terminal_args, run_masked_login, save_provider_key, LoginRequest, TERMINAL_LOGIN_ARG,
 };
 pub use cli::{
-    launch_plan, login_conflict, lookup_resume_path, resolve_resume_path, resolve_session_id, Cli,
-    LaunchPlan, ResumeError,
+    acp_conflict, launch_plan, login_conflict, lookup_resume_path, resolve_resume_path,
+    resolve_session_id, Cli, LaunchPlan, ResumeError,
 };
 pub use config::{
-    config_path, load_config, load_config_with_dir, load_model_catalog, load_provider_catalog,
-    print_config_error, read_startup_model, resolve_model_token, session_policy_from_app_config,
-    write_config_atomic, write_follow_up_behavior, write_skills_disabled, write_top_level_string,
-    write_top_level_u8, AppConfig, ConfigDiagnostic, ConfigError, ConfigWriteError, EnvSnapshot,
-    FollowUpBehavior, ModelCapabilities, ModelCatalogEntry, ModelCatalogLoad, ModelTokenError,
-    ProcessEndpointInputs, ProviderCatalog, ProviderDefinition, ResolvedModel, RunEditCards,
-    ShowTimestamps, SkillsDisabledError, ThemePreference,
+    config_path, load_acp_config, load_config, load_config_with_dir, load_model_catalog,
+    load_provider_catalog, print_config_error, read_startup_model, resolve_model_token,
+    session_policy_from_app_config, write_config_atomic, write_follow_up_behavior,
+    write_skills_disabled, write_top_level_string, write_top_level_u8, AcpConfig, AppConfig,
+    ConfigDiagnostic, ConfigError, ConfigWriteError, EnvSnapshot, FollowUpBehavior, HelperBinding,
+    ModelCapabilities, ModelCatalogEntry, ModelCatalogLoad, ModelTokenError, ProcessEndpointInputs,
+    ProviderCatalog, ProviderDefinition, ResolvedModel, RunEditCards, ShowTimestamps,
+    SkillsDisabledError, ThemePreference, WorkspaceProfileConfig,
 };
 pub use headless::{merge_stdin_prompt, run_headless};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
@@ -287,9 +290,8 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
     if cli.acp_login {
         return acp_login::run_public_login(&cli);
     }
-    if cli.acp {
-        eprintln!("ACP server entry is not assembled");
-        return 2;
+    if cli.acp || cli.acp_state_dir.is_some() {
+        return acp_factory::run_acp(cli, env, home).await;
     }
     let config_dir = home
         .as_ref()

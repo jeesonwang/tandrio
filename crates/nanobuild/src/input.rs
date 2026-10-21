@@ -1,6 +1,4 @@
-pub use shell::slash_commands::{
-    parse_input, ParsedInput, SlashCommand, BUILTIN_SLASH_NAMES,
-};
+pub use shell::slash_commands::{parse_input, ParsedInput, SlashCommand, BUILTIN_SLASH_NAMES};
 pub(crate) use shell::slash_commands::{RENAME_USAGE, SKILL_GONE};
 
 pub fn split_continuation(line: &str) -> Option<String> {

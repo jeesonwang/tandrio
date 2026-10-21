@@ -30,6 +30,9 @@ pub struct NativeFileBackend {
     write_guard: WritePathGuard,
     lock: FileOpLock,
     disk_edit: bool,
+    /// Workspace roots plus configured writable roots. The extra roots are not
+    /// session additionalDirectories.
+    boundary: Vec<PathBuf>,
     read_limits: Option<(usize, usize)>,
     pinned_roots: Option<std::sync::Arc<Vec<PinnedRoot>>>,
 }
@@ -41,7 +44,13 @@ impl NativeFileBackend {
             .first()
             .expect("workspace identity has a root")
             .clone();
-        let writable_roots = workspace.roots().iter().skip(1).cloned().collect();
+        let mut boundary = workspace.roots().to_vec();
+        for root in &policy.writable_roots {
+            if !boundary.iter().any(|existing| existing == root) {
+                boundary.push(root.clone());
+            }
+        }
+        let writable_roots = boundary.iter().skip(1).cloned().collect();
         let session = SessionPolicy {
             policy: policy.policy,
             writable_roots,
@@ -57,6 +66,7 @@ impl NativeFileBackend {
             write_guard,
             lock,
             disk_edit: false,
+            boundary,
             read_limits: None,
             pinned_roots: None,
         }
@@ -160,7 +170,7 @@ impl NativeFileBackend {
         intent: FileIntent,
         op: &BackendOperationContext,
     ) -> BackendResult<()> {
-        if !path_within_roots(logical, self.workspace.roots()) {
+        if !path_within_roots(logical, &self.boundary) {
             return Err(BackendError::denied("path is outside workspace roots"));
         }
         match intent {
@@ -179,7 +189,7 @@ impl NativeFileBackend {
     }
 
     fn anchor(&self, logical: &Path) -> BackendResult<PathBuf> {
-        anchored_workspace_root(logical, self.workspace.roots())
+        anchored_workspace_root(logical, &self.boundary)
             .map(Path::to_path_buf)
             .ok_or_else(|| BackendError::denied("path is outside workspace roots"))
     }
@@ -189,7 +199,7 @@ impl NativeFileBackend {
             return root.verify(logical).map_err(map_read_error);
         }
         let verified = canonicalize_nearest_existing(logical).map_err(map_read_error)?;
-        if !path_within_roots(&verified, self.workspace.roots()) {
+        if !path_within_roots(&verified, &self.boundary) {
             return Err(BackendError::denied("path is outside workspace roots"));
         }
         Ok(verified.to_string_lossy().into_owned())

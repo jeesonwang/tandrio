@@ -88,6 +88,29 @@ fn tool_names(handle: &SessionHandle) -> Vec<String> {
     names
 }
 
+/// Builtins registered without `load_skill`. `ask_user` is part of this set.
+fn builtin_tool_names() -> Vec<String> {
+    [
+        "ask_user",
+        "bash",
+        "get_task_output",
+        "grep",
+        "kill_task",
+        "list_dir",
+        "read_file",
+        "search_replace",
+        "todo_write",
+        "write_file",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn assert_builtin_tools(handle: &SessionHandle) {
+    assert_eq!(tool_names(handle), builtin_tool_names());
+}
+
 fn has_load_skill(handle: &SessionHandle) -> bool {
     handle
         .tool_definitions()
@@ -141,7 +164,7 @@ async fn no_skill_dir_keeps_eight_builtins_without_load_skill() {
         vec![completed("ok")],
     )
     .await;
-    assert_eq!(handle.tool_definitions().len(), 9);
+    assert_builtin_tools(&handle);
     assert!(!has_load_skill(&handle));
     assert!(handle.skills_status().is_empty());
     handle.send(SessionCommand::Shutdown);
@@ -163,7 +186,10 @@ async fn model_invocable_skill_registers_load_skill() {
     )
     .await;
     assert!(has_load_skill(&handle), "{:?}", tool_names(&handle));
-    assert!(handle.tool_definitions().len() > 9);
+    let mut with_skill = builtin_tool_names();
+    with_skill.push("load_skill".into());
+    with_skill.sort();
+    assert_eq!(tool_names(&handle), with_skill);
     let names: Vec<_> = handle
         .skills_status()
         .into_iter()
@@ -197,7 +223,7 @@ enabled = false
         vec![completed("ok")],
     )
     .await;
-    assert_eq!(handle.tool_definitions().len(), 9);
+    assert_builtin_tools(&handle);
     assert!(!has_load_skill(&handle));
     assert!(handle.skills_status().is_empty());
     let submitted = handle.submit_skill("review".into(), String::new(), "/skill review".into());
@@ -231,7 +257,7 @@ async fn user_only_skill_does_not_register_load_skill() {
         vec![completed("ok")],
     )
     .await;
-    assert_eq!(handle.tool_definitions().len(), 9);
+    assert_builtin_tools(&handle);
     assert!(!has_load_skill(&handle));
     let status = handle.skills_status();
     assert_eq!(status.len(), 1);
@@ -521,7 +547,7 @@ async fn reload_adds_and_removes_load_skill() {
         .expect("oneshot")
         .expect("reload ok");
     assert!(!has_load_skill(&handle));
-    assert_eq!(handle.tool_definitions().len(), 9);
+    assert_builtin_tools(&handle);
     handle.send(SessionCommand::Shutdown);
 }
 

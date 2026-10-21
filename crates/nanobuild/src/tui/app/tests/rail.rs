@@ -989,8 +989,9 @@ fn spawn_subagent(v: &mut TuiView, call_id: &str, agent_id: &str, task: &str) {
 
 fn child_text(agent_id: &str, text: &str) -> SessionEvent {
     SessionEvent::SubagentTranscript {
-        written:None,
-        source:None,generation:0,
+        written: None,
+        source: None,
+        generation: 0,
         agent_id: agent_id.to_string(),
         event: Box::new(SessionEvent::TextDelta {
             text: text.to_string(),
@@ -1000,8 +1001,9 @@ fn child_text(agent_id: &str, text: &str) -> SessionEvent {
 
 fn child_prompt(agent_id: &str) -> SessionEvent {
     SessionEvent::SubagentTranscript {
-        written:None,
-        source:None,generation:0,
+        written: None,
+        source: None,
+        generation: 0,
         agent_id: agent_id.to_string(),
         event: Box::new(SessionEvent::PromptStarted {
             prompt_id: format!("prompt-{agent_id}"),
@@ -1941,16 +1943,18 @@ fn rail_child_view_keeps_the_parent_column() {
     let mut child_agent = running_agent("child task should stay off the rail");
     child_agent.agent_id = "agent-1".to_string();
     view.apply_event(&SessionEvent::SubagentTranscript {
-        written:None,
-        source:None,generation:0,
+        written: None,
+        source: None,
+        generation: 0,
         agent_id: "agent-1".into(),
         event: Box::new(SessionEvent::SubagentUpdated {
             snapshot: child_agent,
         }),
     });
     view.apply_event(&SessionEvent::SubagentTranscript {
-        written:None,
-        source:None,generation:0,
+        written: None,
+        source: None,
+        generation: 0,
         agent_id: "agent-1".into(),
         event: Box::new(SessionEvent::TodosUpdated {
             items: vec![todo("child-only todo")],
