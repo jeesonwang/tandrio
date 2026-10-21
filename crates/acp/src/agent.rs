@@ -59,7 +59,8 @@ fn v1_agent(
                             .agent_capabilities(v1::AgentCapabilities::new().load_session(true).session_capabilities(serde_json::from_value(serde_json::json!({"list":{},"resume":{},"close":{},"delete":{},"fork":{},"additionalDirectories":{}})).expect("session capabilities")).meta(serde_json::from_value::<serde_json::Map<String,Value>>(serde_json::json!({"nanobuild":{"version":1,"legacyModelSelection":{},"queue":{},"steer":{},"taskKill":{}}})).expect("legacy capability")).mcp_capabilities(serde_json::from_value(crate::mcp::agent_mcp_capabilities(crate::ProtocolFlavor::V1)).expect("MCP capabilities")).prompt_capabilities(
                                 serde_json::from_value(serde_json::json!({"image":inner.lifecycle.input_capabilities().images,"audio":false,"embeddedContext":true})).expect("prompt capabilities")
                             ))
-                            .agent_info(v1::Implementation::new("nanobuild", "0.1.0")),
+                            .agent_info(v1::Implementation::new("nanobuild", "0.1.0"))
+                            .auth_methods(crate::auth_wire::v1_auth_methods(&inner, request.client_capabilities.auth.terminal)),
                     )
                 }
             },
@@ -114,6 +115,12 @@ fn v1_agent(
                         return responder
                             .respond_with_error(Error::invalid_params().data("unknown session"));
                     };
+                    if let Err(error) = crate::auth_wire::prompt_authorized(
+                        &inner,
+                        cell.active_provider().as_deref(),
+                    ) {
+                        return responder.respond_with_error(error);
+                    }
                     let guard_turn = match cell.try_begin() {
                         Ok(guard_turn) => guard_turn,
                         Err(error) => return responder.respond_with_error(to_sdk(error)),
@@ -342,6 +349,101 @@ fn v1_agent(
                 connection.spawn(async move { match crate::extensions::kill_task(&inner, request).await { Ok(response)=>responder.respond(response), Err(error)=>responder.respond_with_error(error) } })
             }
         }, agent_client_protocol::on_receive_request!())
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v1::AuthenticateRequest,
+                            responder: Responder<v1::AuthenticateResponse>,
+                            connection| {
+                    let inner = Arc::clone(&inner);
+                    let cancel = responder.cancellation();
+                    connection.spawn(async move {
+                        match crate::auth_wire::login(&inner, request.method_id.0.as_ref(), cancel).await {
+                            Ok(()) => responder.respond(v1::AuthenticateResponse::new()),
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |_request: v1::LogoutRequest,
+                            responder: Responder<v1::LogoutResponse>,
+                            connection| {
+                    let inner = Arc::clone(&inner);
+                    let cancel = responder.cancellation();
+                    connection.spawn(async move {
+                        match crate::auth_wire::logout(&inner, cancel).await {
+                            Ok(()) => responder.respond(v1::LogoutResponse::new()),
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |_request: v1::ListProvidersRequest,
+                            responder: Responder<v1::ListProvidersResponse>,
+                            connection| {
+                    let inner = Arc::clone(&inner);
+                    connection.spawn(async move {
+                        match crate::auth_wire::list_v1(&inner) {
+                            Ok(response) => responder.respond(response),
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v1::SetProviderRequest,
+                            responder: Responder<v1::SetProviderResponse>,
+                            connection| {
+                    let inner = Arc::clone(&inner);
+                    let cancel = responder.cancellation();
+                    connection.spawn(async move {
+                        match crate::auth_wire::set_v1(&inner, request, cancel).await {
+                            Ok(()) => responder.respond(v1::SetProviderResponse::new()),
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v1::DisableProviderRequest,
+                            responder: Responder<v1::DisableProviderResponse>,
+                            connection| {
+                    let inner = Arc::clone(&inner);
+                    let cancel = responder.cancellation();
+                    connection.spawn(async move {
+                        match crate::auth_wire::disable_provider(
+                            &inner,
+                            request.provider_id.0.as_ref(),
+                            cancel,
+                        )
+                        .await
+                        {
+                            Ok(()) => responder.respond(v1::DisableProviderResponse::new()),
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .on_receive_notification(
             {
                 let inner = Arc::clone(&inner);
@@ -405,6 +507,7 @@ fn v2_agent(
                                 serde_json::from_value::<v2::PromptCapabilities>(serde_json::json!({"image":if inner.lifecycle.input_capabilities().images {Some(serde_json::json!({}))} else {None},"embeddedContext":{}})).expect("prompt capabilities")
                             )),
                         )
+                        .auth_methods(crate::auth_wire::v2_auth_methods(&inner, request.capabilities.auth.as_ref().and_then(|auth| auth.terminal.as_ref()).is_some()))
                         .meta(serde_json::from_value::<serde_json::Map<String,Value>>(serde_json::json!({"nanobuild":{"version":1,"queue":{},"steer":{},"taskKill":{}}})).expect("extension capability")),
                     )
                 }
@@ -457,6 +560,12 @@ fn v2_agent(
                         return responder
                             .respond_with_error(Error::invalid_params().data("unknown session"));
                     };
+                    if let Err(error) = crate::auth_wire::prompt_authorized(
+                        &inner,
+                        cell.active_provider().as_deref(),
+                    ) {
+                        return responder.respond_with_error(error);
+                    }
                     let rpc = crate::transport::RpcToken::fresh();
                     let task_cell = cell.clone();
                     let cancellation = responder.cancellation();
@@ -625,6 +734,101 @@ fn v2_agent(
                 connection.spawn(async move { match crate::extensions::kill_task(&inner, request).await { Ok(response)=>responder.respond(response), Err(error)=>responder.respond_with_error(error) } })
             }
         }, agent_client_protocol::on_receive_request!())
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v2::LoginAuthRequest,
+                            responder: Responder<v2::LoginAuthResponse>,
+                            connection| {
+                    let inner = Arc::clone(&inner);
+                    let cancel = responder.cancellation();
+                    connection.spawn(async move {
+                        match crate::auth_wire::login(&inner, request.method_id.0.as_ref(), cancel).await {
+                            Ok(()) => responder.respond(v2::LoginAuthResponse::new()),
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |_request: v2::LogoutAuthRequest,
+                            responder: Responder<v2::LogoutAuthResponse>,
+                            connection| {
+                    let inner = Arc::clone(&inner);
+                    let cancel = responder.cancellation();
+                    connection.spawn(async move {
+                        match crate::auth_wire::logout(&inner, cancel).await {
+                            Ok(()) => responder.respond(v2::LogoutAuthResponse::new()),
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |_request: v2::ListProvidersRequest,
+                            responder: Responder<v2::ListProvidersResponse>,
+                            connection| {
+                    let inner = Arc::clone(&inner);
+                    connection.spawn(async move {
+                        match crate::auth_wire::list_v2(&inner) {
+                            Ok(response) => responder.respond(response),
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v2::SetProviderRequest,
+                            responder: Responder<v2::SetProviderResponse>,
+                            connection| {
+                    let inner = Arc::clone(&inner);
+                    let cancel = responder.cancellation();
+                    connection.spawn(async move {
+                        match crate::auth_wire::set_v2(&inner, request, cancel).await {
+                            Ok(()) => responder.respond(v2::SetProviderResponse::new()),
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            {
+                let inner = Arc::clone(&inner);
+                async move |request: v2::DisableProviderRequest,
+                            responder: Responder<v2::DisableProviderResponse>,
+                            connection| {
+                    let inner = Arc::clone(&inner);
+                    let cancel = responder.cancellation();
+                    connection.spawn(async move {
+                        match crate::auth_wire::disable_provider(
+                            &inner,
+                            request.provider_id.0.as_ref(),
+                            cancel,
+                        )
+                        .await
+                        {
+                            Ok(()) => responder.respond(v2::DisableProviderResponse::new()),
+                            Err(error) => responder.respond_with_error(error),
+                        }
+                    })
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
         .on_receive_notification(
             {
                 let inner = Arc::clone(&inner);

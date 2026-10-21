@@ -1,0 +1,848 @@
+//! Connection-local authorization over a typed, reloadable credential source.
+use crate::{CatalogAccess, ProviderEndpointOverride, ProviderOverlay, ProviderOverlaySnapshot};
+use ::protocol::ProviderScope;
+use sampler::{
+    SamplerConfig, SamplingAccess, SamplingAccessError, SamplingAuthority, SamplingOwner,
+    SamplingPermit,
+};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{Arc, Mutex},
+};
+pub const CONFIGURED_CREDENTIALS: &str = "configured_credentials";
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AuthError {
+    #[error("authentication required")]
+    AuthRequired,
+    #[error("invalid authentication method")]
+    InvalidMethod,
+    #[error("invalid provider identity")]
+    InvalidProvider,
+    #[error("invalid credential configuration")]
+    InvalidConfiguration,
+    #[error("provider is disabled")]
+    ProviderDisabled,
+    #[error("credential source unavailable")]
+    Unavailable,
+    #[error("multiple pending providers")]
+    AmbiguousTarget,
+}
+#[derive(Clone)]
+pub struct CredentialState {
+    pub(crate) provider_id: String,
+    pub(crate) models: BTreeMap<String, SamplerConfig>,
+}
+impl fmt::Debug for CredentialState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CredentialState(<redacted>)")
+    }
+}
+impl CredentialState {
+    pub fn new(provider: &str, configs: Vec<SamplerConfig>) -> Result<Self, AuthError> {
+        if configs.is_empty() {
+            return Err(AuthError::AuthRequired);
+        }
+        crate::providers::valid_id(provider)?;
+        let mut models = BTreeMap::new();
+        for config in configs {
+            validate_config(provider, &config)?;
+            if models.insert(config.model.clone(), config).is_some() {
+                return Err(AuthError::InvalidConfiguration);
+            }
+        }
+        Ok(Self {
+            provider_id: provider.into(),
+            models,
+        })
+    }
+    /// Explicit trusted boundary: returned sampler configuration contains secrets.
+    pub fn sampler_config(&self, scope: &ProviderScope) -> Result<SamplerConfig, AuthError> {
+        self.models
+            .get(&scope.model)
+            .filter(|c| &c.provider_scope == scope)
+            .cloned()
+            .ok_or(AuthError::AuthRequired)
+    }
+}
+pub trait CredentialSource: Send + Sync {
+    fn reload(&self, provider: &str) -> Result<CredentialState, AuthError>;
+    /// Public provider ids only. Default is empty; loaders override with real ids.
+    fn known_providers(&self) -> Result<Vec<String>, AuthError> {
+        Ok(Vec::new())
+    }
+    /// Sources which validate credentials while parsing must override this to apply
+    /// the complete endpoint replacement before final credential validation.
+    fn reload_with_overlay(
+        &self,
+        provider: &str,
+        overlay: Option<&ProviderEndpointOverride>,
+    ) -> Result<CredentialState, AuthError> {
+        let mut state = self.reload(provider)?;
+        if let Some(overlay) = overlay {
+            for config in state.models.values_mut() {
+                config.api_backend = overlay
+                    .api_type
+                    .parse()
+                    .map_err(|_| AuthError::InvalidConfiguration)?;
+                config.provider_scope.backend = config.api_backend;
+                config.base_url = overlay.base_url.clone();
+                config.api_key = None;
+                config.auth_scheme = protocol::AuthScheme::None;
+                config.headers = overlay.headers.pairs().to_vec();
+                config.query_params.clear();
+                config.models_url = None;
+                config.models_inherit_request_config = false;
+                validate_config(provider, config)?;
+            }
+        }
+        Ok(state)
+    }
+}
+#[derive(Default)]
+struct ConnectionState {
+    generation: u64,
+    logged: std::collections::BTreeSet<String>,
+    credentials: BTreeMap<String, CredentialState>,
+    discovered: BTreeMap<String, CredentialState>,
+    pending: std::collections::BTreeSet<String>,
+    captured: Option<String>,
+    catalog: ProviderOverlaySnapshot,
+    holds: BTreeMap<String, Vec<protocol::ContentReservation>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedProvider {
+    pub id: String,
+    pub api_type: String,
+    pub enabled: bool,
+}
+pub struct ConnectionAuth {
+    source: Arc<dyn CredentialSource>,
+    target: String,
+    catalog: Arc<CatalogAccess>,
+    authority: SamplingAuthority,
+    state: Mutex<ConnectionState>,
+    budget: Mutex<Option<Arc<protocol::ContentBudget>>>,
+}
+impl fmt::Debug for ConnectionAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConnectionAuth(<redacted>)")
+    }
+}
+impl ConnectionAuth {
+    pub fn new(
+        source: Arc<dyn CredentialSource>,
+        target: &str,
+        catalog: Arc<CatalogAccess>,
+    ) -> Result<Self, AuthError> {
+        crate::providers::valid_id(target)?;
+        Ok(Self {
+            source,
+            target: target.into(),
+            catalog,
+            authority: SamplingAuthority::new(),
+            state: Mutex::new(ConnectionState::default()),
+            budget: Mutex::new(None),
+        })
+    }
+    pub fn bind_content_budget(&self, budget: Arc<protocol::ContentBudget>) {
+        *self.budget.lock().expect("content budget") = Some(budget);
+    }
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+    pub fn has_grant(&self, provider: &str) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.logged.contains(provider))
+            .unwrap_or(false)
+    }
+    pub fn is_disabled(&self, provider: &str) -> bool {
+        self.catalog.snapshot().disabled.contains(provider)
+    }
+    pub fn has_any_grant(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| !state.logged.is_empty())
+            .unwrap_or(false)
+    }
+    pub fn login(&self, method: &str) -> Result<(), AuthError> {
+        let provider = self.select_login_target(method)?;
+        self.commit_login(&provider)
+    }
+    /// Explicit login prepare. Discovery may run; this does not grant.
+    pub async fn prepare_login(&self, method: &str) -> Result<String, AuthError> {
+        let provider = self.select_login_target(method)?;
+        if self.peek_load(&provider).is_ok() {
+            return Ok(provider);
+        }
+        self.discover_provider(&provider).await?;
+        if self.peek_load(&provider).is_ok() {
+            Ok(provider)
+        } else {
+            Err(AuthError::AuthRequired)
+        }
+    }
+    pub fn commit_login(&self, provider: &str) -> Result<(), AuthError> {
+        let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        if state.captured.as_deref() != Some(provider)
+            && provider != self.target
+            && !state.pending.contains(provider)
+            && !state.logged.contains(provider)
+        {
+            return Err(AuthError::InvalidProvider);
+        }
+        self.grant_provider(&mut state, provider)
+    }
+    pub fn abandon_prepared(&self, provider: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            if !state.logged.contains(provider) {
+                state.discovered.remove(provider);
+            }
+        }
+    }
+    /// Explicit auth/login only: validate this stable provider identity. Model
+    /// switches must call `authorize_provider` instead, which cannot undo logout.
+    pub fn login_provider(&self, method: &str, provider: &str) -> Result<(), AuthError> {
+        if method != CONFIGURED_CREDENTIALS {
+            return Err(AuthError::InvalidMethod);
+        }
+        crate::providers::valid_id(provider)?;
+        let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        self.grant_provider(&mut state, provider)
+    }
+    /// Model switches may extend an existing connection login grant. They must
+    /// never invoke the explicit login APIs to resurrect a logged-out connection.
+    pub fn authorize_provider(&self, provider: &str) -> Result<(), AuthError> {
+        crate::providers::valid_id(provider)?;
+        let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        if state.logged.is_empty() {
+            return Err(AuthError::AuthRequired);
+        }
+        self.grant_provider(&mut state, provider)
+    }
+    fn grant_provider(&self, state: &mut ConnectionState, provider: &str) -> Result<(), AuthError> {
+        let snapshot = self.catalog.snapshot();
+        observe_catalog(state, &snapshot);
+        if snapshot.disabled.contains(provider) {
+            return Err(AuthError::ProviderDisabled);
+        }
+        match self.load_credentials(state, provider, &snapshot) {
+            Ok(credentials) => {
+                remember(state, provider, credentials);
+                if state.logged.insert(provider.into()) {
+                    advance(state);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                revoke(state, provider);
+                Err(error)
+            }
+        }
+    }
+    fn select_login_target(&self, method: &str) -> Result<String, AuthError> {
+        if method != CONFIGURED_CREDENTIALS {
+            return Err(AuthError::InvalidMethod);
+        }
+        let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        if let Some(captured) = state.captured.clone() {
+            return Ok(captured);
+        }
+        let snapshot = self.catalog.snapshot();
+        let target_ready = self
+            .load_credentials(&state, &self.target, &snapshot)
+            .is_ok();
+        if target_ready || !state.logged.is_empty() {
+            return Ok(self.target.clone());
+        }
+        match pending_candidate(&state, &snapshot)? {
+            Some(id) => {
+                state.captured = Some(id.clone());
+                Ok(id)
+            }
+            None => Ok(self.target.clone()),
+        }
+    }
+    fn peek_load(&self, provider: &str) -> Result<(), AuthError> {
+        let state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        let snapshot = self.catalog.snapshot();
+        self.load_credentials(&state, provider, &snapshot)
+            .map(|_| ())
+    }
+    async fn discover_provider(&self, provider: &str) -> Result<(), AuthError> {
+        let (overlay, generation) = {
+            let state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+            let snapshot = self.catalog.snapshot();
+            if snapshot.disabled.contains(provider) {
+                return Err(AuthError::ProviderDisabled);
+            }
+            let overlay = snapshot
+                .overrides
+                .get(provider)
+                .cloned()
+                .ok_or(AuthError::AuthRequired)?;
+            (overlay, state.generation)
+        };
+        let (admit, body_holds) = self.discovery_admit();
+        let models = sampler::discover_standard_models(&sampler::DiscoveryRequest {
+            base_url: overlay.base_url.clone(),
+            headers: overlay.headers.pairs().to_vec(),
+            admit,
+        })
+        .await
+        .map_err(|_| AuthError::AuthRequired)?;
+        let credentials = discovered_credentials(provider, &overlay, models)?;
+        let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        if state.generation != generation {
+            return Err(AuthError::AuthRequired);
+        }
+        let snapshot = self.catalog.snapshot();
+        let current = snapshot.overrides.get(provider);
+        if snapshot.disabled.contains(provider)
+            || current.map(|item| item.base_url.as_str()) != Some(overlay.base_url.as_str())
+            || current.map(|item| item.api_type.as_str()) != Some(overlay.api_type.as_str())
+            || current.map(|item| item.headers.pairs()) != Some(overlay.headers.pairs())
+        {
+            return Err(AuthError::AuthRequired);
+        }
+        state.discovered.insert(provider.to_string(), credentials);
+        state
+            .holds
+            .entry(provider.to_string())
+            .or_default()
+            .extend(std::mem::take(
+                &mut *body_holds.lock().expect("discovery holds"),
+            ));
+        Ok(())
+    }
+    fn load_credentials(
+        &self,
+        state: &ConnectionState,
+        provider: &str,
+        snapshot: &ProviderOverlaySnapshot,
+    ) -> Result<CredentialState, AuthError> {
+        if snapshot.disabled.contains(provider) {
+            return Err(AuthError::ProviderDisabled);
+        }
+        match self
+            .source
+            .reload_with_overlay(provider, snapshot.overrides.get(provider))
+        {
+            Ok(credentials) if credentials.provider_id == provider => Ok(credentials),
+            Ok(_) => Err(AuthError::InvalidConfiguration),
+            Err(AuthError::InvalidProvider) => state
+                .discovered
+                .get(provider)
+                .cloned()
+                .ok_or(AuthError::InvalidProvider),
+            // A file provider that is missing its key stays AuthRequired.
+            // An id that is not in the file may use a discovery result that
+            // still matches this overlay's URL, headers, and API.
+            Err(AuthError::AuthRequired) if self.absent_from_source(provider)? => {
+                published_discovery(state, provider, snapshot)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    fn absent_from_source(&self, provider: &str) -> Result<bool, AuthError> {
+        Ok(!self
+            .source
+            .known_providers()?
+            .iter()
+            .any(|id| id == provider))
+    }
+    pub fn current_encoder(&self, id: &str) -> Option<String> {
+        let snapshot = self.catalog.snapshot();
+        if let Some(overlay) = snapshot.overrides.get(id) {
+            return Some(overlay.api_type.clone());
+        }
+        self.source.reload(id).ok().and_then(|state| {
+            state
+                .models
+                .values()
+                .next()
+                .map(|config| config.api_backend.as_str().to_string())
+        })
+    }
+    pub fn listed_providers(&self) -> Vec<ListedProvider> {
+        let snapshot = self.catalog.snapshot();
+        let mut ids = self.source.known_providers().unwrap_or_default();
+        for id in snapshot.overrides.keys().chain(snapshot.disabled.iter()) {
+            if !ids.iter().any(|existing| existing == id) {
+                ids.push(id.clone());
+            }
+        }
+        if let Ok(state) = self.state.lock() {
+            for id in &state.pending {
+                if !ids.iter().any(|existing| existing == id) {
+                    ids.push(id.clone());
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        ids.into_iter()
+            .filter_map(|id| {
+                let enabled = !snapshot.disabled.contains(&id);
+                let api_type = snapshot
+                    .overrides
+                    .get(&id)
+                    .map(|item| item.api_type.clone())
+                    .or_else(|| self.current_encoder(&id))
+                    .unwrap_or_default();
+                if enabled && api_type.is_empty() {
+                    return None;
+                }
+                Some(ListedProvider {
+                    id,
+                    api_type,
+                    enabled,
+                })
+            })
+            .collect()
+    }
+    /// Revokes only this connection. Existing permits retain their immutable snapshot.
+    pub fn logout(&self) -> Result<(), AuthError> {
+        let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        state.logged.clear();
+        state.credentials.clear();
+        state.discovered.clear();
+        state.pending.clear();
+        state.captured = None;
+        state.holds.clear();
+        advance(&mut state);
+        self.catalog.update(|catalog| catalog.overrides.clear());
+        state.catalog = self.catalog.snapshot();
+        Ok(())
+    }
+    pub fn generation(&self) -> u64 {
+        self.state.lock().map(|s| s.generation).unwrap_or(0)
+    }
+    pub fn replace_provider(
+        &self,
+        id: &str,
+        api: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<(), AuthError> {
+        let bytes = crate::providers::measure_overlay(id, api, url, headers.clone())?;
+        let hold = self.reserve(1, bytes)?;
+        let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        if let Err(error) =
+            ProviderOverlay::new(self.catalog.clone()).replace(id, api, url, headers)
+        {
+            drop(hold);
+            return Err(error);
+        }
+        if let Some(hold) = hold {
+            state.holds.insert(id.to_string(), vec![hold]);
+        }
+        state.pending.insert(id.to_string());
+        state.discovered.remove(id);
+        observe_catalog(&mut state, &self.catalog.snapshot());
+        Ok(())
+    }
+    pub fn publish_discovery(
+        &self,
+        provider: &str,
+        credentials: CredentialState,
+    ) -> Result<(), AuthError> {
+        let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        let snapshot = self.catalog.snapshot();
+        let overlay = snapshot
+            .overrides
+            .get(provider)
+            .ok_or(AuthError::AuthRequired)?;
+        let sample = credentials
+            .models
+            .values()
+            .next()
+            .ok_or(AuthError::AuthRequired)?;
+        if sample.base_url != overlay.base_url
+            || sample.headers.as_slice() != overlay.headers.pairs()
+            || sample.api_backend.as_str() != overlay.api_type
+        {
+            return Err(AuthError::AuthRequired);
+        }
+        state.discovered.insert(provider.to_string(), credentials);
+        Ok(())
+    }
+    /// Discover models, then retain the overlay. A content-budget failure
+    /// writes nothing. A network or catalog failure still stores the overlay
+    /// and returns no model ids, so an unreachable endpoint is not a fake model.
+    pub async fn install_endpoint(
+        &self,
+        id: &str,
+        api: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<Vec<String>, AuthError> {
+        let overlay_bytes = crate::providers::measure_overlay(id, api, url, headers.clone())?;
+        // Prove the overlay fits before any catalog write or discovery retain.
+        drop(self.reserve(1, overlay_bytes)?);
+        let before = self.generation();
+        let body_holds = Arc::new(Mutex::new(Vec::new()));
+        let budget = self.budget.lock().expect("content budget").clone();
+        let captured = body_holds.clone();
+        let admit = budget.map(|budget| {
+            Arc::new(move |bytes: usize| match budget.try_reserve(0, bytes) {
+                Ok(hold) => {
+                    captured.lock().expect("discovery holds").push(hold);
+                    true
+                }
+                Err(_) => false,
+            }) as Arc<dyn Fn(usize) -> bool + Send + Sync>
+        });
+        let discovered = sampler::discover_standard_models(&sampler::DiscoveryRequest {
+            base_url: url.to_string(),
+            headers: headers.clone(),
+            admit,
+        })
+        .await;
+        if self.generation() != before {
+            return Err(AuthError::AuthRequired);
+        }
+        let models = match discovered {
+            Err(error) if error == "content budget exceeded" => return Err(AuthError::Unavailable),
+            Err(_) => None,
+            Ok(models) => Some(models),
+        };
+        self.replace_provider(id, api, url, headers.clone())?;
+        let Some(models) = models else {
+            return Ok(Vec::new());
+        };
+        let model_ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
+        let credentials = discovered_credentials(
+            id,
+            self.catalog
+                .snapshot()
+                .overrides
+                .get(id)
+                .ok_or(AuthError::AuthRequired)?,
+            models,
+        )?;
+        self.publish_discovery(id, credentials)?;
+        self.catalog.update(|catalog| {
+            catalog.models.insert(id.to_string(), model_ids.clone());
+        });
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .holds
+                .entry(id.to_string())
+                .or_default()
+                .extend(std::mem::take(
+                    &mut *body_holds.lock().expect("discovery holds"),
+                ));
+        }
+        if self.has_any_grant() {
+            self.authorize_provider(id)?;
+        }
+        let _ = overlay_bytes;
+        Ok(model_ids)
+    }
+    fn reserve(
+        &self,
+        items: usize,
+        bytes: usize,
+    ) -> Result<Option<protocol::ContentReservation>, AuthError> {
+        let budget = self.budget.lock().expect("content budget").clone();
+        let Some(budget) = budget else {
+            return Ok(None);
+        };
+        budget
+            .try_reserve(items, bytes)
+            .map(Some)
+            .map_err(|_| AuthError::Unavailable)
+    }
+    fn discovery_admit(
+        &self,
+    ) -> (
+        Option<Arc<dyn Fn(usize) -> bool + Send + Sync>>,
+        Arc<Mutex<Vec<protocol::ContentReservation>>>,
+    ) {
+        let holds = Arc::new(Mutex::new(Vec::new()));
+        let Some(budget) = self.budget.lock().expect("content budget").clone() else {
+            return (None, holds);
+        };
+        let captured = holds.clone();
+        (
+            Some(Arc::new(move |bytes| match budget.try_reserve(0, bytes) {
+                Ok(hold) => {
+                    captured.lock().expect("discovery holds").push(hold);
+                    true
+                }
+                Err(_) => false,
+            })),
+            holds,
+        )
+    }
+    pub fn disable_provider(&self, id: &str) -> Result<(), AuthError> {
+        let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        ProviderOverlay::new(self.catalog.clone()).disable(id)?;
+        observe_catalog(&mut state, &self.catalog.snapshot());
+        Ok(())
+    }
+}
+impl SamplingAccess for ConnectionAuth {
+    fn owner(&self) -> SamplingOwner {
+        self.authority.owner()
+    }
+    fn begin_turn(&self, scope: &ProviderScope) -> Result<SamplingPermit, SamplingAccessError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SamplingAccessError::Unavailable)?;
+        let snapshot = self.catalog.snapshot();
+        observe_catalog(&mut state, &snapshot);
+        if !state.logged.contains(&scope.provider_id)
+            || snapshot.disabled.contains(&scope.provider_id)
+        {
+            return Err(SamplingAccessError::AuthRequired);
+        }
+        let credentials = match self.load_credentials(&state, &scope.provider_id, &snapshot) {
+            Ok(value) => value,
+            Err(_) => {
+                revoke(&mut state, &scope.provider_id);
+                return Err(SamplingAccessError::AuthRequired);
+            }
+        };
+        let config = credentials
+            .sampler_config(scope)
+            .map_err(|_| SamplingAccessError::ScopeMismatch)?;
+        remember(&mut state, &scope.provider_id, credentials);
+        self.authority.issue(state.generation, config)
+    }
+    fn is_current(&self, permit: &SamplingPermit) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let scope = permit.scope();
+        let snapshot = self.catalog.snapshot();
+        observe_catalog(&mut state, &snapshot);
+        if state.generation != permit.auth_generation()
+            || !state.logged.contains(&scope.provider_id)
+            || snapshot.disabled.contains(&scope.provider_id)
+        {
+            return false;
+        }
+        // File/env changes are not pushed into this connection. Re-read the real
+        // source before discovery publication, even if no next turn has begun.
+        let credentials = match self.load_credentials(&state, &scope.provider_id, &snapshot) {
+            Ok(value) => value,
+            Err(_) => {
+                revoke(&mut state, &scope.provider_id);
+                return false;
+            }
+        };
+        let valid_scope = credentials.sampler_config(scope).is_ok();
+        remember(&mut state, &scope.provider_id, credentials);
+        valid_scope
+            && state.generation == permit.auth_generation()
+            && same_catalog(&snapshot, &self.catalog.snapshot())
+    }
+}
+fn published_discovery(
+    state: &ConnectionState,
+    provider: &str,
+    snapshot: &ProviderOverlaySnapshot,
+) -> Result<CredentialState, AuthError> {
+    if snapshot.disabled.contains(provider) {
+        return Err(AuthError::ProviderDisabled);
+    }
+    let found = state
+        .discovered
+        .get(provider)
+        .cloned()
+        .ok_or(AuthError::AuthRequired)?;
+    let overlay = snapshot
+        .overrides
+        .get(provider)
+        .ok_or(AuthError::AuthRequired)?;
+    let sample = found
+        .models
+        .values()
+        .next()
+        .ok_or(AuthError::AuthRequired)?;
+    if sample.base_url != overlay.base_url
+        || sample.headers.as_slice() != overlay.headers.pairs()
+        || sample.api_backend.as_str() != overlay.api_type
+    {
+        return Err(AuthError::AuthRequired);
+    }
+    Ok(found)
+}
+fn pending_candidate(
+    state: &ConnectionState,
+    snapshot: &ProviderOverlaySnapshot,
+) -> Result<Option<String>, AuthError> {
+    let mut ids: Vec<String> = state
+        .pending
+        .iter()
+        .filter(|id| {
+            snapshot.overrides.contains_key(id.as_str()) && !snapshot.disabled.contains(id.as_str())
+        })
+        .cloned()
+        .collect();
+    ids.sort();
+    match ids.len() {
+        0 => Ok(None),
+        1 => Ok(ids.pop()),
+        _ => Err(AuthError::AmbiguousTarget),
+    }
+}
+fn discovered_credentials(
+    provider: &str,
+    overlay: &ProviderEndpointOverride,
+    models: Vec<sampler::DiscoveredModel>,
+) -> Result<CredentialState, AuthError> {
+    let api_backend = overlay
+        .api_type
+        .parse()
+        .map_err(|_| AuthError::InvalidConfiguration)?;
+    let mut configs = Vec::new();
+    for model in models {
+        let window = model
+            .context_window
+            .unwrap_or(sampler::DEFAULT_CONTEXT_WINDOW);
+        let max_out = model
+            .max_completion_tokens
+            .unwrap_or(sampler::DEFAULT_MAX_COMPLETION_TOKENS);
+        configs.push(SamplerConfig {
+            base_url: overlay.base_url.clone(),
+            api_key: None,
+            model: model.id.clone(),
+            api_backend,
+            auth_scheme: protocol::AuthScheme::None,
+            headers: overlay.headers.pairs().to_vec(),
+            query_params: Vec::new(),
+            context_window: window,
+            context_window_overridden: model.context_window.is_some(),
+            max_completion_tokens: max_out,
+            max_completion_tokens_overridden: model.max_completion_tokens.is_some(),
+            auto_compact_threshold_percent: sampler::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: false,
+            generation: 0,
+            provider_scope: protocol::ProviderScope::new(api_backend, provider, model.id),
+        });
+    }
+    CredentialState::new(provider, configs)
+}
+fn advance(state: &mut ConnectionState) {
+    // Never recycle a generation even after a source failure or logout.
+    state.generation = state
+        .generation
+        .checked_add(1)
+        .expect("authorization generation exhausted");
+}
+fn revoke(state: &mut ConnectionState, provider: &str) {
+    state.logged.remove(provider);
+    state.credentials.remove(provider);
+    advance(state);
+}
+fn observe_catalog(state: &mut ConnectionState, catalog: &ProviderOverlaySnapshot) {
+    if !same_catalog(&state.catalog, catalog) {
+        state.catalog = catalog.clone();
+        advance(state);
+    }
+}
+fn same_catalog(a: &ProviderOverlaySnapshot, b: &ProviderOverlaySnapshot) -> bool {
+    a.disabled == b.disabled
+        && a.overrides.len() == b.overrides.len()
+        && a.overrides.iter().all(|(id, x)| {
+            b.overrides.get(id).is_some_and(|y| {
+                x.api_type == y.api_type
+                    && x.base_url == y.base_url
+                    && x.headers.pairs() == y.headers.pairs()
+            })
+        })
+}
+fn remember(state: &mut ConnectionState, id: &str, credentials: CredentialState) {
+    let changed = state.credentials.get(id).is_none_or(|old| {
+        old.models.len() != credentials.models.len()
+            || old.models.iter().any(|(model, a)| {
+                credentials
+                    .models
+                    .get(model)
+                    .is_none_or(|b| !same_config(a, b))
+            })
+    });
+    if changed {
+        advance(state);
+        state.credentials.insert(id.into(), credentials);
+    }
+}
+fn same_config(a: &SamplerConfig, b: &SamplerConfig) -> bool {
+    (
+        &a.base_url,
+        &a.api_key,
+        &a.model,
+        a.api_backend,
+        a.auth_scheme,
+        &a.headers,
+        &a.query_params,
+        a.context_window,
+        a.context_window_overridden,
+        a.max_completion_tokens,
+        a.max_completion_tokens_overridden,
+    ) == (
+        &b.base_url,
+        &b.api_key,
+        &b.model,
+        b.api_backend,
+        b.auth_scheme,
+        &b.headers,
+        &b.query_params,
+        b.context_window,
+        b.context_window_overridden,
+        b.max_completion_tokens,
+        b.max_completion_tokens_overridden,
+    ) && (
+        a.auto_compact_threshold_percent,
+        a.model_discovery,
+        &a.models_url,
+        a.models_inherit_request_config,
+        a.include_stream_options,
+        a.accepts_images,
+        a.generation,
+        &a.provider_scope,
+    ) == (
+        b.auto_compact_threshold_percent,
+        b.model_discovery,
+        &b.models_url,
+        b.models_inherit_request_config,
+        b.include_stream_options,
+        b.accepts_images,
+        b.generation,
+        &b.provider_scope,
+    )
+}
+fn validate_config(provider: &str, config: &SamplerConfig) -> Result<(), AuthError> {
+    if config.provider_scope.provider_id != provider
+        || config.model.is_empty()
+        || config.validate_provider_scope().is_err()
+    {
+        return Err(AuthError::InvalidConfiguration);
+    }
+    sampler::validate_http_url(&config.base_url).map_err(|_| AuthError::InvalidConfiguration)?;
+    if let Some(url) = &config.models_url {
+        sampler::validate_http_url(url).map_err(|_| AuthError::InvalidConfiguration)?;
+    }
+    for (name, value) in &config.headers {
+        sampler::validate_header(name, value).map_err(|_| AuthError::InvalidConfiguration)?;
+    }
+    if config.auth_scheme != protocol::AuthScheme::None
+        && config
+            .api_key
+            .as_deref()
+            .is_none_or(|key| key.trim().is_empty())
+    {
+        return Err(AuthError::AuthRequired);
+    }
+    Ok(())
+}

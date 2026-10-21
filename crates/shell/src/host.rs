@@ -95,6 +95,8 @@ pub struct SessionWiring {
     storage: Option<chat::SessionStorageLayout>,
     interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
     mcp_interaction: Option<Arc<dyn McpInteractionHandler>>,
+    sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
+    disabled_providers: Option<Arc<dyn Fn() -> std::collections::BTreeSet<String> + Send + Sync>>,
 }
 
 impl SessionWiring {
@@ -137,7 +139,22 @@ impl SessionWiring {
             storage: None,
             interaction: None,
             mcp_interaction: None,
+            sampling_access: None,
+            disabled_providers: None,
         }
+    }
+
+    pub fn with_sampling_access(mut self, access: Arc<dyn sampler::SamplingAccess>) -> Self {
+        self.sampling_access = Some(access);
+        self
+    }
+
+    pub fn with_disabled_providers<F>(mut self, providers: F) -> Self
+    where
+        F: Fn() -> std::collections::BTreeSet<String> + Send + Sync + 'static,
+    {
+        self.disabled_providers = Some(Arc::new(providers));
+        self
     }
 
     pub fn with_mcp_interaction(mut self, interaction: Arc<dyn McpInteractionHandler>) -> Self {
@@ -979,6 +996,7 @@ impl AgentHost {
                 slot.ok_or_else(|| HostError::Resume("subagent control slot missing".into()))?;
             bind_subagent_manager(&prepared.handle, &wiring, subagent_boot, resolver, slot)?;
         }
+        install_disabled_providers(&prepared.handle, &wiring);
         Ok(session::start_prepared(prepared))
     }
 
@@ -1050,7 +1068,14 @@ impl AgentHost {
                 }
             }
         }
+        install_disabled_providers(&prepared.handle, &wiring);
         session::start_prepared(prepared)
+    }
+}
+
+fn install_disabled_providers(handle: &SessionHandle, wiring: &SessionWiring) {
+    if let Some(providers) = wiring.disabled_providers.clone() {
+        handle.hub().set_disabled_providers(providers);
     }
 }
 
@@ -1139,6 +1164,12 @@ fn bind_subagent_manager(
     }
     if let Some(check) = wiring.child_turn_admission.clone() {
         factory = factory.with_turn_admission(move |scope| check(scope));
+    }
+    if let Some(providers) = wiring.disabled_providers.clone() {
+        factory = factory.with_disabled_providers(providers);
+    }
+    if let Some(access) = wiring.sampling_access.clone() {
+        factory = factory.with_sampling_access(access);
     }
     if let Some(make) = wiring.child_sampler_factory.clone() {
         factory = factory.with_sampler_factory(move |config| make(config));

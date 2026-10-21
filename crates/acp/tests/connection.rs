@@ -118,6 +118,7 @@ async fn assert_secret_headers_and_separate_budgets() {
             providers: ProviderOverlaySnapshot {
                 overrides,
                 disabled,
+                models: BTreeMap::new(),
             },
             auth_generation: 7,
         })
@@ -978,7 +979,11 @@ async fn placeholder_lookup_does_not_free_resident_slot() {
         closed.get("result").is_none(),
         "closing the resident placeholder must not succeed: {closed}"
     );
-    assert_eq!(closed["error"]["code"], ProtocolError::RESOURCE_NOT_FOUND, "{closed}");
+    assert_eq!(
+        closed["error"]["code"],
+        ProtocolError::RESOURCE_NOT_FOUND,
+        "{closed}"
+    );
     let direct = lifecycle
         .close("\u{0}resident-4")
         .await

@@ -46,6 +46,7 @@ fn snapshot() -> CommittedConfig {
         context_window: 32000,
         max_output: 4000,
         compact_threshold: 85,
+        unavailable_providers: std::collections::BTreeSet::new(),
     }
 }
 #[test]
@@ -67,6 +68,21 @@ fn real_options_have_provider_qualified_values_and_preserve_current_dependencies
     let v2 = serde_json::to_value(&view.v2_options).unwrap();
     assert_eq!(v2[0]["configId"], "model");
     assert!(v2[0].get("id").is_none());
+}
+#[test]
+fn disabling_the_active_provider_does_not_switch_or_relist_it() {
+    let mut snapshot = snapshot();
+    snapshot.unavailable_providers.insert("provider/a".into());
+    let view = ConfigView::from_runtime(&snapshot, ConfigCapabilities::default());
+    let wire = serde_json::to_value(&view.v1_options).unwrap();
+    assert_eq!(wire[0]["currentValue"], "[\"provider/a\",\"same/model\"]");
+    let options = wire[0]["options"].as_array().unwrap();
+    assert!(options
+        .iter()
+        .all(|option| option["value"] != "[\"provider/a\",\"same/model\"]"));
+    assert!(options
+        .iter()
+        .any(|option| option["value"] == "[\"provider/b\",\"same/model\"]"));
 }
 #[test]
 fn unimplemented_window_values_are_not_advertised() {
@@ -450,51 +466,141 @@ async fn wire_same_batch_prompt_keeps_config_pending_until_worker_stops() {
     }
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rejected_v2_config_notification_never_allows_normal_idle() {
-    let started=Arc::new(tokio::sync::Notify::new());let release=Arc::new(tokio::sync::Notify::new());
-    let first=sampler::ScriptedResponse::Gated {started:started.clone(),release:release.clone(),events:vec![sampler::SamplingEvent::Completed {request_id:String::new(),response:protocol::ConversationResponse::assistant("first",vec![])}]};
-    let mut rig=config_rig(ProtocolFlavor::V2,vec![first]).await;let session=rig.open_session().await;
-    rig.call("session/prompt",json!({"sessionId":session,"prompt":[{"type":"text","text":"go"}]})).await;started.notified().await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let first = sampler::ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("first", vec![]),
+        }],
+    };
+    let mut rig = config_rig(ProtocolFlavor::V2, vec![first]).await;
+    let session = rig.open_session().await;
+    rig.call(
+        "session/prompt",
+        json!({"sessionId":session,"prompt":[{"type":"text","text":"go"}]}),
+    )
+    .await;
+    started.notified().await;
     acp::reject_next_config_update_for(session.clone());
-    rig.begin_call_id("fail-notify-config","session/set_config_option",json!({"sessionId":session,"configId":"effort","type":"id","value":"low"})).await;
-    rig.collect().await;release.notify_one();rig.wait_id("fail-notify-config").await;rig.collect().await;
-    assert!(!rig.trace().frames.iter().any(|frame|frame["params"]["update"]["state"]=="idle"),"a rejected committed config notification must not be followed by a normal idle");
+    rig.begin_call_id(
+        "fail-notify-config",
+        "session/set_config_option",
+        json!({"sessionId":session,"configId":"effort","type":"id","value":"low"}),
+    )
+    .await;
+    rig.collect().await;
+    release.notify_one();
+    rig.wait_id("fail-notify-config").await;
+    rig.collect().await;
+    assert!(
+        !rig.trace()
+            .frames
+            .iter()
+            .any(|frame| frame["params"]["update"]["state"] == "idle"),
+        "a rejected committed config notification must not be followed by a normal idle"
+    );
     assert!(rig.trace().closed,"config notification failure must close the connection rather than lose the committed update");
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_config_reply_waits_for_required_notification_write() {
-    for version in [ProtocolFlavor::V1,ProtocolFlavor::V2] {
-        let mut rig=config_rig(version,vec![]).await;let session=rig.open_session().await;
+    for version in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let mut rig = config_rig(version, vec![]).await;
+        let session = rig.open_session().await;
         rig.gate().pause();
-        rig.begin_call_id("idle-barrier","session/set_config_option",json!({"sessionId":session,"configId":"mode","type":"id","value":"accept-edits"})).await;
-        let admitted=tokio::time::timeout(std::time::Duration::from_millis(150),rig.response_ticket("idle-barrier")).await;
-        rig.gate().resume();let response=rig.wait_id("idle-barrier").await;assert!(response["result"].is_object());
-        assert!(admitted.is_err(),"the idle config response must own and await its required notification tickets");
+        rig.begin_call_id(
+            "idle-barrier",
+            "session/set_config_option",
+            json!({"sessionId":session,"configId":"mode","type":"id","value":"accept-edits"}),
+        )
+        .await;
+        let admitted = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            rig.response_ticket("idle-barrier"),
+        )
+        .await;
+        rig.gate().resume();
+        let response = rig.wait_id("idle-barrier").await;
+        assert!(response["result"].is_object());
+        assert!(
+            admitted.is_err(),
+            "the idle config response must own and await its required notification tickets"
+        );
     }
 }
 
-fn stored_session_path(root:&std::path::Path,session:&str)->std::path::PathBuf {
-    let mut dirs=vec![root.to_path_buf()];let name=format!("{session}.jsonl");
-    while let Some(dir)=dirs.pop() { for entry in std::fs::read_dir(dir).unwrap().flatten() {let path=entry.path();if path.is_dir(){dirs.push(path)}else if path.file_name().and_then(|n|n.to_str())==Some(&name){return path;}} }
+fn stored_session_path(root: &std::path::Path, session: &str) -> std::path::PathBuf {
+    let mut dirs = vec![root.to_path_buf()];
+    let name = format!("{session}.jsonl");
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path)
+            } else if path.file_name().and_then(|n| n.to_str()) == Some(&name) {
+                return path;
+            }
+        }
+    }
     panic!("session file missing");
 }
-async fn unsynced_idle_commit_notifies_before_error(version:ProtocolFlavor) {
-    let mut rig=config_rig(version,vec![]).await;let session=rig.open_session().await;
-    let path=stored_session_path(rig.cwd().parent().unwrap(),&session);
+async fn unsynced_idle_commit_notifies_before_error(version: ProtocolFlavor) {
+    let mut rig = config_rig(version, vec![]).await;
+    let session = rig.open_session().await;
+    let path = stored_session_path(rig.cwd().parent().unwrap(), &session);
     shell::config_save_fault::fail_directory_sync(path);
-    let response=rig.call("session/set_config_option",json!({"sessionId":session,"configId":"mode","type":"id","value":"accept-edits"})).await;
-    assert!(response["error"].is_object(),"postcommit durability failure must remain an explicit error");
-    assert!(response.to_string().contains("committed"),"{response}");
+    let response = rig
+        .call(
+            "session/set_config_option",
+            json!({"sessionId":session,"configId":"mode","type":"id","value":"accept-edits"}),
+        )
+        .await;
+    assert!(
+        response["error"].is_object(),
+        "postcommit durability failure must remain an explicit error"
+    );
+    assert!(response.to_string().contains("committed"), "{response}");
     rig.collect().await;
-    let frames=&rig.trace().frames;
-    let update=frames.iter().position(|frame|frame["params"]["update"]["sessionUpdate"]=="config_option_update").expect("an idle committed-but-unsynced change must still notify its actual new options");
-    assert_eq!(mode_value(&frames[update]["params"]["update"]["configOptions"],version),"accept-edits");
-    let error=frames.iter().position(|frame|frame["error"].is_object()).unwrap();assert!(update<error,"required committed config update must be written before its error response");
-    if version==ProtocolFlavor::V1 {assert!(frames.iter().take(error).any(|frame|frame["params"]["update"]["sessionUpdate"]=="current_mode_update" && frame["params"]["update"]["currentModeId"]=="accept-edits"));}
+    let frames = &rig.trace().frames;
+    let update = frames
+        .iter()
+        .position(|frame| frame["params"]["update"]["sessionUpdate"] == "config_option_update")
+        .expect("an idle committed-but-unsynced change must still notify its actual new options");
+    assert_eq!(
+        mode_value(
+            &frames[update]["params"]["update"]["configOptions"],
+            version
+        ),
+        "accept-edits"
+    );
+    let error = frames
+        .iter()
+        .position(|frame| frame["error"].is_object())
+        .unwrap();
+    assert!(
+        update < error,
+        "required committed config update must be written before its error response"
+    );
+    if version == ProtocolFlavor::V1 {
+        assert!(frames
+            .iter()
+            .take(error)
+            .any(
+                |frame| frame["params"]["update"]["sessionUpdate"] == "current_mode_update"
+                    && frame["params"]["update"]["currentModeId"] == "accept-edits"
+            ));
+    }
 }
-#[tokio::test(flavor="multi_thread",worker_threads=4)]
-async fn v1_unsynced_idle_commit_still_notifies_actual_mode() {unsynced_idle_commit_notifies_before_error(ProtocolFlavor::V1).await;}
-#[tokio::test(flavor="multi_thread",worker_threads=4)]
-async fn v2_unsynced_idle_commit_still_notifies_actual_mode() {unsynced_idle_commit_notifies_before_error(ProtocolFlavor::V2).await;}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_unsynced_idle_commit_still_notifies_actual_mode() {
+    unsynced_idle_commit_notifies_before_error(ProtocolFlavor::V1).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_unsynced_idle_commit_still_notifies_actual_mode() {
+    unsynced_idle_commit_notifies_before_error(ProtocolFlavor::V2).await;
+}

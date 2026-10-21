@@ -5,7 +5,8 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 /// Exact post-commit error marker: the visible state changed, durability is uncertain.
-pub const CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED: &str = "configuration committed but directory sync failed";
+pub const CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED: &str =
+    "configuration committed but directory sync failed";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PermissionMode {
@@ -15,10 +16,18 @@ pub enum PermissionMode {
 }
 #[derive(Clone, Debug)]
 pub enum SessionConfigChange {
-    Route { provider: String, model: String },
+    Route {
+        provider: String,
+        model: String,
+    },
     Effort(ThinkingLevel),
     PermissionMode(PermissionMode),
     AutoCompactThreshold(u8),
+    /// Replace route rows for the providers in `routes` without changing the
+    /// active selection. An empty list still commits so a disable can notify.
+    Catalog {
+        routes: Vec<super::RouteSnapshot>,
+    },
 }
 #[derive(Clone, Debug)]
 pub struct CommittedConfig {
@@ -31,6 +40,7 @@ pub struct CommittedConfig {
     pub context_window: u64,
     pub max_output: u32,
     pub compact_threshold: u8,
+    pub unavailable_providers: std::collections::BTreeSet<String>,
 }
 pub(crate) struct PendingConfig {
     pub change: SessionConfigChange,
@@ -47,7 +57,10 @@ pub(crate) fn sidecar(path: &std::path::Path) -> std::path::PathBuf {
     path.with_extension("config.json")
 }
 #[derive(Clone, Copy)]
-pub(crate) enum SaveOutcome { Durable, CommittedDirectorySyncFailed }
+pub(crate) enum SaveOutcome {
+    Durable,
+    CommittedDirectorySyncFailed,
+}
 pub(crate) async fn save(
     path: Option<std::path::PathBuf>,
     state: StoredConfig,
@@ -76,18 +89,26 @@ pub(crate) async fn save(
             if let Some(pause) = fault.pause {
                 pause.started.notify_one();
                 let (mutex, cv) = &*pause.gate;
-                let mut released=mutex.lock().unwrap();
-                while !*released { released=cv.wait(released).unwrap(); }
+                let mut released = mutex.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
             }
             std::fs::rename(&tmp, &target)?;
             let directory_sync = if fault.fail_dir_sync {
                 Err(std::io::Error::other("injected directory sync failure"))
             } else if let Some(parent) = target.parent() {
                 std::fs::File::open(parent).and_then(|directory| directory.sync_all())
-            } else { Ok(()) };
+            } else {
+                Ok(())
+            };
             // Rename is the visibility commit point. A subsequent sync failure
             // cannot be reported as a rollback: reopening sees the new bytes.
-            Ok::<SaveOutcome, std::io::Error>(if directory_sync.is_ok() { SaveOutcome::Durable } else { SaveOutcome::CommittedDirectorySyncFailed })
+            Ok::<SaveOutcome, std::io::Error>(if directory_sync.is_ok() {
+                SaveOutcome::Durable
+            } else {
+                SaveOutcome::CommittedDirectorySyncFailed
+            })
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -101,20 +122,52 @@ pub(crate) async fn save(
 /// Deterministic configuration persistence faults for lifecycle regression tests.
 #[doc(hidden)]
 pub mod config_save_fault {
-    use std::{collections::HashMap, path::PathBuf, sync::{Arc, Condvar, Mutex, OnceLock}};
+    use std::{
+        collections::HashMap,
+        path::PathBuf,
+        sync::{Arc, Condvar, Mutex, OnceLock},
+    };
     #[derive(Clone)]
-    pub struct Pause { pub(crate) started: Arc<tokio::sync::Notify>, pub(crate) gate: Arc<(Mutex<bool>,Condvar)> }
+    pub struct Pause {
+        pub(crate) started: Arc<tokio::sync::Notify>,
+        pub(crate) gate: Arc<(Mutex<bool>, Condvar)>,
+    }
     impl Pause {
-        pub async fn wait_entered(&self) { self.started.notified().await; }
-        pub fn release(&self) { let (mutex,cv)=&*self.gate; *mutex.lock().unwrap()=true; cv.notify_all(); }
+        pub async fn wait_entered(&self) {
+            self.started.notified().await;
+        }
+        pub fn release(&self) {
+            let (mutex, cv) = &*self.gate;
+            *mutex.lock().unwrap() = true;
+            cv.notify_all();
+        }
     }
     #[derive(Default)]
-    pub(crate) struct Fault { pub pause: Option<Pause>, pub fail_dir_sync: bool }
-    fn faults() -> &'static Mutex<HashMap<PathBuf,Fault>> { static FAULTS:OnceLock<Mutex<HashMap<PathBuf,Fault>>>=OnceLock::new(); FAULTS.get_or_init(Default::default) }
-    pub fn pause_before_rename(path: PathBuf) -> Pause {
-        let pause=Pause {started:Arc::new(tokio::sync::Notify::new()),gate:Arc::new((Mutex::new(false),Condvar::new()))};
-        faults().lock().unwrap().entry(path).or_default().pause=Some(pause.clone());pause
+    pub(crate) struct Fault {
+        pub pause: Option<Pause>,
+        pub fail_dir_sync: bool,
     }
-    pub fn fail_directory_sync(path: PathBuf) { faults().lock().unwrap().entry(path).or_default().fail_dir_sync=true; }
-    pub(crate) fn take(path: &std::path::Path) -> Fault { faults().lock().unwrap().remove(path).unwrap_or_default() }
+    fn faults() -> &'static Mutex<HashMap<PathBuf, Fault>> {
+        static FAULTS: OnceLock<Mutex<HashMap<PathBuf, Fault>>> = OnceLock::new();
+        FAULTS.get_or_init(Default::default)
+    }
+    pub fn pause_before_rename(path: PathBuf) -> Pause {
+        let pause = Pause {
+            started: Arc::new(tokio::sync::Notify::new()),
+            gate: Arc::new((Mutex::new(false), Condvar::new())),
+        };
+        faults().lock().unwrap().entry(path).or_default().pause = Some(pause.clone());
+        pause
+    }
+    pub fn fail_directory_sync(path: PathBuf) {
+        faults()
+            .lock()
+            .unwrap()
+            .entry(path)
+            .or_default()
+            .fail_dir_sync = true;
+    }
+    pub(crate) fn take(path: &std::path::Path) -> Fault {
+        faults().lock().unwrap().remove(path).unwrap_or_default()
+    }
 }

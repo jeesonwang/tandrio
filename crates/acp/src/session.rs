@@ -255,6 +255,17 @@ impl Drop for TurnGuard {
 }
 
 impl SessionCell {
+    pub(crate) fn active_provider(&self) -> Option<String> {
+        self.inner.handle.live_route_slot().and_then(|slot| {
+            let route = slot.lock().ok()?;
+            if route.route_name.is_empty() {
+                None
+            } else {
+                Some(route.route_name.clone())
+            }
+        })
+    }
+
     pub(crate) fn bind_subagents(&self, projection: Arc<crate::subagents::SubagentProjection>) {
         projection.bind(&self.inner.handle);
         projection.bind_journal(Arc::clone(&self.inner.pending_journal));
@@ -1602,6 +1613,10 @@ impl SessionCell {
                             }
                         }
                         child_unconfirmed = Some(std::mem::take(&mut tickets));
+                        // The committed update is already durable. A rejected
+                        // notification must drop the transport; leaving it open
+                        // lets the client treat the missing update as idle.
+                        (inner.links.close_connection)();
                         break;
                     }
                     Err(_) if ended => idle_required = true,

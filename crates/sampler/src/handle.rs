@@ -17,6 +17,12 @@ use crate::config::{
 use crate::delivery::SamplingSink;
 use crate::events::SamplingEvent;
 
+/// Per-turn sampling authority. Native and guarded are explicit; neither is `Option`.
+pub enum TurnSampling {
+    Native,
+    Guarded(SamplingPermit),
+}
+
 /// Absolute endpoint replacement. Omitted model windows are already resolved to
 /// the built-in defaults with their override flags cleared.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,6 +323,15 @@ impl SamplerHandle {
         }
     }
 
+    /// Native handles have no access. Guarded handles must return a permit.
+    /// `Unavailable` is not turned into a Native submit.
+    pub fn begin_execution(&self) -> Result<TurnSampling, SamplingAccessError> {
+        if self.access.is_none() {
+            return Ok(TurnSampling::Native);
+        }
+        self.begin_turn().map(TurnSampling::Guarded)
+    }
+
     /// Acquire exactly once at actual turn start. Keep the non-Clone token until
     /// that turn ends; borrow it for retries and tool follow-up samples.
     /// This does not block on model discovery: guarded submissions resolve the
@@ -357,6 +372,26 @@ impl SamplerHandle {
                 permit: Some(permit.snapshot.clone()),
             })
             .map_err(|_| SamplingAccessError::Unavailable)
+    }
+
+    /// One submit path for a turn. Native ignores the permit. Guarded requires it.
+    pub fn submit_for_turn(
+        &self,
+        request_id: String,
+        request: ConversationRequest,
+        token_estimate: Option<RequestTokenEstimate>,
+        permit: Option<&SamplingPermit>,
+    ) -> Result<(), SamplingAccessError> {
+        let token_estimate =
+            token_estimate.unwrap_or_else(|| estimate_request_token_budget(&request));
+        if self.access.is_none() {
+            self.submit_with_token_estimate(request_id, request, token_estimate);
+            return Ok(());
+        }
+        let Some(permit) = permit else {
+            return Err(SamplingAccessError::AuthRequired);
+        };
+        self.submit_with_permit(request_id, request, permit)
     }
 
     /// Queues a new sampling request for the sampler.

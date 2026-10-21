@@ -27,9 +27,11 @@ fn mode_id(mode: PermissionMode) -> &'static str {
 }
 impl ConfigView {
     pub fn from_runtime(snapshot: &CommittedConfig, _caps: ConfigCapabilities) -> Self {
+        let unavailable = &snapshot.unavailable_providers;
         let mut model_values: Vec<(String, String)> = snapshot
             .routes
             .iter()
+            .filter(|r| !unavailable.contains(&r.route_name))
             .map(|r| {
                 (
                     route_id(&r.route_name, &r.model_id),
@@ -38,7 +40,11 @@ impl ConfigView {
             })
             .collect();
         let current_model = route_id(&snapshot.route.route_name, &snapshot.route.model_id);
-        if !model_values.iter().any(|(id, _)| id == &current_model) {
+        // A disabled active provider stays the historical selection and is not
+        // put back into the selectable list or replaced by another provider.
+        if !unavailable.contains(&snapshot.route.route_name)
+            && !model_values.iter().any(|(id, _)| id == &current_model)
+        {
             model_values.push((
                 current_model.clone(),
                 format!(
@@ -192,10 +198,19 @@ pub struct LegacyModelInfo {
 }
 impl LegacyModelState {
     pub fn from_runtime(snapshot: &CommittedConfig) -> Self {
-        let mut routes = snapshot.routes.clone();
-        if !routes.iter().any(|r| {
-            r.route_name == snapshot.route.route_name && r.model_id == snapshot.route.model_id
-        }) {
+        let mut routes: Vec<_> = snapshot
+            .routes
+            .iter()
+            .filter(|r| !snapshot.unavailable_providers.contains(&r.route_name))
+            .cloned()
+            .collect();
+        if !snapshot
+            .unavailable_providers
+            .contains(&snapshot.route.route_name)
+            && !routes.iter().any(|r| {
+                r.route_name == snapshot.route.route_name && r.model_id == snapshot.route.model_id
+            })
+        {
             routes.push(snapshot.route.clone());
         }
         Self {

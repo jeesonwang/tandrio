@@ -2973,7 +2973,18 @@ impl SessionActor {
             context_window: self.turn_ctx.sampler.context_window(),
             max_output: self.turn_ctx.sampler.max_completion_tokens(),
             compact_threshold: self.turn_ctx.sampler.auto_compact_threshold_percent(),
+            unavailable_providers: self.unavailable_providers(),
         }
+    }
+
+    fn unavailable_providers(&self) -> std::collections::BTreeSet<String> {
+        let provider = self
+            .hub
+            .disabled_providers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        provider()
     }
 
     fn collect_safe_config_commands(&mut self) {
@@ -3185,6 +3196,19 @@ impl SessionActor {
                         Err(error) => Err(error),
                     }
                 }
+                super::SessionConfigChange::Catalog { routes } => {
+                    if !routes.is_empty() {
+                        let providers: std::collections::BTreeSet<_> = routes
+                            .iter()
+                            .map(|route| route.route_name.clone())
+                            .collect();
+                        self.turn_ctx
+                            .routes
+                            .retain(|route| !providers.contains(&route.route_name));
+                        self.turn_ctx.routes.extend(routes);
+                    }
+                    Ok(())
+                }
                 super::SessionConfigChange::AutoCompactThreshold(percent) => {
                     if percent != self.turn_ctx.sampler.auto_compact_threshold_percent()
                         && (!(10..=100).contains(&percent) || percent % 10 != 0)
@@ -3260,6 +3284,10 @@ impl SessionActor {
         model_id: String,
         respond_to: oneshot::Sender<Result<(), String>>,
     ) {
+        if self.unavailable_providers().contains(&route_name) {
+            let _ = respond_to.send(Err("provider is disabled".into()));
+            return;
+        }
         if self.route_switch_busy() {
             let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
             return;
@@ -3289,7 +3317,7 @@ impl SessionActor {
             // address change still has to move the sampler and the request scope.
             let scope = match sampler::derive_provider_scope(
                 snapshot.endpoint.api_backend,
-                None,
+                Some(snapshot.route_name.as_str()),
                 snapshot.model_id.clone(),
                 &snapshot.endpoint.base_url,
             ) {
@@ -3307,7 +3335,7 @@ impl SessionActor {
             if self
                 .turn_ctx
                 .sampler
-                .update_endpoint(snapshot.endpoint.clone())
+                .update_endpoint_scoped(snapshot.endpoint.clone(), scope.clone())
                 .is_err()
             {
                 let _ = respond_to.send(Err("model switch failed".into()));
@@ -3348,7 +3376,7 @@ impl SessionActor {
         }
         let scope = match sampler::derive_provider_scope(
             snapshot.endpoint.api_backend,
-            None,
+            Some(snapshot.route_name.as_str()),
             snapshot.model_id.clone(),
             &snapshot.endpoint.base_url,
         ) {
@@ -3362,7 +3390,7 @@ impl SessionActor {
         if self
             .turn_ctx
             .sampler
-            .update_endpoint(snapshot.endpoint.clone())
+            .update_endpoint_scoped(snapshot.endpoint.clone(), scope.clone())
             .is_err()
         {
             self.finish_failed_switch(previous, respond_to).await;
@@ -3974,6 +4002,14 @@ impl SessionActor {
     ) -> bool {
         let cancel = CancellationToken::new();
         let ctx = self.turn_ctx.clone();
+        let sampling = match ctx.sampler.begin_execution() {
+            Ok(sampler::TurnSampling::Native) => None,
+            Ok(sampler::TurnSampling::Guarded(permit)) => Some(permit),
+            Err(_) => {
+                let _ = respond_to.send(Err("authentication required".into()));
+                return false;
+            }
+        };
         let snapshot = ctx.extensions.turn_snapshot(&ctx.bridge);
         let images_omitted_emitted = AtomicBool::new(false);
         let work = compact_chat(
@@ -3983,6 +4019,7 @@ impl SessionActor {
             &snapshot.tools,
             &snapshot.extension_context,
             &images_omitted_emitted,
+            sampling.as_ref(),
         );
         tokio::pin!(work);
         let mut cancel_acks = Vec::new();

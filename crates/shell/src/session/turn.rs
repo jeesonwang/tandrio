@@ -8,7 +8,10 @@ use protocol::{
     ReasoningRequest, SkillInvocationDisplay, StopReason, ThinkingLevel, UsageCompleteness,
     UserItem,
 };
-use sampler::{estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent};
+use sampler::{
+    estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent, SamplingPermit,
+    TurnSampling,
+};
 use skills::{
     load_prepared, prepare_skill_call, InvocationSource, LoadedSkill, PreparedSkillCall, SkillError,
 };
@@ -140,6 +143,7 @@ async fn try_hard_compact(
     window: u64,
     has_compaction_continuation: bool,
     images_omitted_emitted: &AtomicBool,
+    permit: Option<&SamplingPermit>,
 ) -> HardCompactAction {
     match super::compact::compact_chat(
         ctx,
@@ -148,6 +152,7 @@ async fn try_hard_compact(
         &exec.tools,
         &exec.extension_context,
         images_omitted_emitted,
+        permit,
     )
     .await
     {
@@ -636,6 +641,7 @@ pub(crate) async fn process_conversation_turn(
     ctx: TurnCtx,
     exec: TurnExecution,
     target: TurnKey,
+    sampling: Option<SamplingPermit>,
 ) -> TurnOutcome {
     let prompt_index = match input.persisted_prompt_index {
         Some(index) => index,
@@ -783,6 +789,7 @@ pub(crate) async fn process_conversation_turn(
                 &exec.tools,
                 &exec.extension_context,
                 &images_omitted_emitted,
+                sampling.as_ref(),
             )
             .await
             {
@@ -832,8 +839,24 @@ pub(crate) async fn process_conversation_turn(
             let _ = ctx.events.send(SessionEvent::ImagesOmitted);
         }
         stamp_reasoning(&mut req, &ctx);
-        ctx.sampler
-            .submit_with_token_estimate(request_id.clone(), req, token_estimate);
+        if let Some(permit) = sampling.as_ref() {
+            req.provider_scope = permit.scope().clone();
+            req.model = permit.scope().model.clone();
+        }
+        if ctx
+            .sampler
+            .submit_for_turn(
+                request_id.clone(),
+                req,
+                Some(token_estimate),
+                sampling.as_ref(),
+            )
+            .is_err()
+        {
+            return TurnOutcome::Error {
+                message: "authentication required".into(),
+            };
+        }
         let mut response = match drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
@@ -881,6 +904,7 @@ pub(crate) async fn process_conversation_turn(
                         window,
                         has_compaction_continuation,
                         &images_omitted_emitted,
+                        sampling.as_ref(),
                     )
                     .await
                     {
@@ -935,6 +959,7 @@ pub(crate) async fn process_conversation_turn(
                     window,
                     has_compaction_continuation,
                     &images_omitted_emitted,
+                    sampling.as_ref(),
                 )
                 .await
                 {
@@ -999,6 +1024,7 @@ pub(crate) async fn process_conversation_turn(
                     window,
                     has_compaction_continuation,
                     &images_omitted_emitted,
+                    sampling.as_ref(),
                 )
                 .await
                 {
@@ -1542,7 +1568,16 @@ pub(crate) fn spawn_turn_supervisor(
             tools: snapshot.tools,
             extension_context: snapshot.extension_context,
         };
-        process_conversation_turn(input, cancel, ctx, exec, key).await
+        let sampling = match ctx.sampler.begin_execution() {
+            Ok(TurnSampling::Native) => None,
+            Ok(TurnSampling::Guarded(permit)) => Some(permit),
+            Err(_) => {
+                return TurnOutcome::Error {
+                    message: "authentication required".into(),
+                };
+            }
+        };
+        process_conversation_turn(input, cancel, ctx, exec, key, sampling).await
     });
     let worker_abort = worker.abort_handle();
     let supervisor = tokio::spawn(async move {

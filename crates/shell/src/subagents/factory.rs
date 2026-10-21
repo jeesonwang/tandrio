@@ -96,8 +96,9 @@ impl Drop for ReturnToSlot {
 
 #[derive(Clone)]
 pub struct ChildSessionFactory {
-    turn_admission:Option<Arc<dyn Fn(&protocol::ProviderScope)->Result<(),String>+Send+Sync>>,
-    resident_budget:Option<Arc<protocol::ContentBudget>>,
+    turn_admission:
+        Option<Arc<dyn Fn(&protocol::ProviderScope) -> Result<(), String> + Send + Sync>>,
+    resident_budget: Option<Arc<protocol::ContentBudget>>,
     permission: Arc<dyn PermissionHandle>,
     file_op_lock: FileOpLock,
     sessions_dir: PathBuf,
@@ -105,10 +106,15 @@ pub struct ChildSessionFactory {
     changes: Option<Arc<crate::ChangesLedger>>,
     inherited: Option<crate::SessionInheritance>,
     delivery: crate::EventDeliveryPolicy,
+    sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
+    disabled_providers: Option<Arc<dyn Fn() -> std::collections::BTreeSet<String> + Send + Sync>>,
 }
 
 impl ChildSessionFactory {
-    pub fn with_resident_budget(mut self,budget:Option<Arc<protocol::ContentBudget>>)->Self{self.resident_budget=budget;self}
+    pub fn with_resident_budget(mut self, budget: Option<Arc<protocol::ContentBudget>>) -> Self {
+        self.resident_budget = budget;
+        self
+    }
 
     pub fn new(
         permission: Arc<dyn PermissionHandle>,
@@ -116,8 +122,8 @@ impl ChildSessionFactory {
         sessions_dir: PathBuf,
     ) -> Self {
         Self {
-            resident_budget:None,
-            turn_admission:None,
+            resident_budget: None,
+            turn_admission: None,
             permission,
             file_op_lock,
             sessions_dir,
@@ -125,7 +131,22 @@ impl ChildSessionFactory {
             changes: None,
             inherited: None,
             delivery: crate::EventDeliveryPolicy::Native,
+            sampling_access: None,
+            disabled_providers: None,
         }
+    }
+
+    pub fn with_sampling_access(mut self, access: Arc<dyn sampler::SamplingAccess>) -> Self {
+        self.sampling_access = Some(access);
+        self
+    }
+
+    pub fn with_disabled_providers(
+        mut self,
+        providers: Arc<dyn Fn() -> std::collections::BTreeSet<String> + Send + Sync>,
+    ) -> Self {
+        self.disabled_providers = Some(providers);
+        self
     }
 
     pub fn with_inherited(mut self, inherited: crate::SessionInheritance) -> Self {
@@ -153,7 +174,13 @@ impl ChildSessionFactory {
         }
     }
 
-    pub fn with_turn_admission<F>(mut self,check:F)->Self where F:Fn(&protocol::ProviderScope)->Result<(),String>+Send+Sync+'static {self.turn_admission=Some(Arc::new(check));self}
+    pub fn with_turn_admission<F>(mut self, check: F) -> Self
+    where
+        F: Fn(&protocol::ProviderScope) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.turn_admission = Some(Arc::new(check));
+        self
+    }
 
     pub fn with_sampler_factory<F>(self, factory: F) -> Self
     where
@@ -316,10 +343,23 @@ impl ChildSessionFactory {
         reload: bool,
         agent_id: Option<String>,
     ) -> Result<SessionHandle, HostError> {
-        let resident=self.resident_budget.as_ref().map(|b|b.try_reserve(1,0)).transpose().map_err(|_|HostError::Resume("resident session limit".into()))?;
+        let resident = self
+            .resident_budget
+            .as_ref()
+            .map(|b| b.try_reserve(1, 0))
+            .transpose()
+            .map_err(|_| HostError::Resume("resident session limit".into()))?;
         let endpoint = &config.route.endpoint;
-        let provider_scope=sampler::derive_provider_scope(endpoint.api_backend,(!config.route.route_name.is_empty()).then_some(config.route.route_name.as_str()),config.route.model_id.clone(),&endpoint.base_url).map_err(|e|HostError::Resume(e.to_string()))?;
-        if let Some(check)=&self.turn_admission {check(&provider_scope).map_err(HostError::Resume)?;}
+        let provider_scope = sampler::derive_provider_scope(
+            endpoint.api_backend,
+            (!config.route.route_name.is_empty()).then_some(config.route.route_name.as_str()),
+            config.route.model_id.clone(),
+            &endpoint.base_url,
+        )
+        .map_err(|e| HostError::Resume(e.to_string()))?;
+        if let Some(check) = &self.turn_admission {
+            check(&provider_scope).map_err(HostError::Resume)?;
+        }
         let permission = match agent_id {
             Some(agent_id) => Arc::new(ChildPermissionHandle::new(
                 Arc::clone(&self.permission),
@@ -371,12 +411,23 @@ impl ChildSessionFactory {
         {
             Some(factory) => factory(&config),
             None => {
-                let built = crate::session::sampler_config_from_route(
+                let mut built = crate::session::sampler_config_from_route(
                     &config.route,
                     config.auto_compact_threshold_percent,
                 )
                 .map_err(HostError::Resume)?;
-                SamplerHandle::spawn(built)
+                if !config.route.route_name.is_empty() {
+                    built.provider_scope = protocol::ProviderScope::new(
+                        built.api_backend,
+                        config.route.route_name.clone(),
+                        config.route.model_id.clone(),
+                    );
+                }
+                if let Some(access) = &self.sampling_access {
+                    SamplerHandle::spawn_with_access(built, access.clone())
+                } else {
+                    SamplerHandle::spawn(built)
+                }
             }
         };
         let handle = finish_child_session(
@@ -389,8 +440,17 @@ impl ChildSessionFactory {
             self.delivery.clone(),
             self.inherited.clone(),
         );
-        *handle.hub().turn_admission.lock().unwrap_or_else(|e|e.into_inner())=self.turn_admission.clone();
-        if let Some(resident)=resident {handle.hold_residency(resident);}
+        *handle
+            .hub()
+            .turn_admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = self.turn_admission.clone();
+        if let Some(providers) = &self.disabled_providers {
+            handle.hub().set_disabled_providers(providers.clone());
+        }
+        if let Some(resident) = resident {
+            handle.hold_residency(resident);
+        }
         if let Some(catalog) = authorized_skills {
             handle
                 .extensions()

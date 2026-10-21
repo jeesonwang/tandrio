@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -85,6 +85,8 @@ pub(crate) struct GatewayInner {
     phase: Mutex<Phase>,
     pub generation: AtomicU64,
     pub catalog: Arc<crate::factory::CatalogAccess>,
+    pub auth: Mutex<Option<Arc<crate::ConnectionAuth>>>,
+    pub terminal_login_ready: AtomicBool,
     pub pending_reverse: Arc<AtomicUsize>,
     pub cancels: AtomicUsize,
     pub capabilities: Mutex<Value>,
@@ -161,6 +163,8 @@ impl Gateway {
             phase: Mutex::new(Phase::New),
             generation: AtomicU64::new(0),
             catalog: Arc::new(crate::factory::CatalogAccess::default()),
+            auth: Mutex::new(None),
+            terminal_login_ready: AtomicBool::new(false),
             pending_reverse,
             cancels: AtomicUsize::new(0),
             capabilities: Mutex::new(Value::Null),
@@ -237,6 +241,35 @@ impl Gateway {
 
     pub fn connection_id(&self) -> ConnectionId {
         self.inner.connection_id
+    }
+
+    pub fn catalog(&self) -> Arc<crate::factory::CatalogAccess> {
+        Arc::clone(&self.inner.catalog)
+    }
+
+    pub fn install_auth(
+        &self,
+        source: Arc<dyn crate::CredentialSource>,
+        target: &str,
+    ) -> Result<Arc<crate::ConnectionAuth>, crate::AuthError> {
+        let auth = Arc::new(crate::ConnectionAuth::new(
+            source,
+            target,
+            Arc::clone(&self.inner.catalog),
+        )?);
+        auth.bind_content_budget(Arc::clone(&self.inner.content));
+        *self.inner.auth.lock().expect("connection auth") = Some(Arc::clone(&auth));
+        Ok(auth)
+    }
+
+    pub fn auth(&self) -> Option<Arc<crate::ConnectionAuth>> {
+        self.inner.auth.lock().expect("connection auth").clone()
+    }
+
+    pub fn set_terminal_login_ready(&self, ready: bool) {
+        self.inner
+            .terminal_login_ready
+            .store(ready, Ordering::SeqCst);
     }
 
     pub fn lifecycle(&self) -> SessionLifecycleService {
@@ -712,7 +745,13 @@ impl GatewayInner {
             context: FactoryContext {
                 connection: self.connection_id,
                 providers: self.catalog.snapshot(),
-                auth_generation: self.generation.load(Ordering::SeqCst),
+                auth_generation: self
+                    .auth
+                    .lock()
+                    .expect("connection auth")
+                    .as_ref()
+                    .map(|auth| auth.generation())
+                    .unwrap_or_else(|| self.generation.load(Ordering::SeqCst)),
             },
             workspace,
             resume_path: None,

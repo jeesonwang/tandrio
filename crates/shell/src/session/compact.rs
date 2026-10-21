@@ -11,7 +11,7 @@ use chat::{
     CompactAssembleOptions, CompactCommitBudget, CompactSnapshot, WORKING_TAIL_TOKEN_BUDGET,
 };
 use protocol::{ConversationItem, ConversationRequest, ProviderScope, ToolChoice};
-use sampler::estimate_request_token_budget;
+use sampler::{estimate_request_token_budget, SamplingPermit};
 use tokio_util::sync::CancellationToken;
 use tools::{
     parse_agents_md_discovery_reminder, workspace_display_path, TaskSnapshot, AGENTS_MD_FILENAME,
@@ -90,6 +90,7 @@ pub async fn compact_chat(
     tools: &tools::ToolSnapshot,
     extension_context: &str,
     images_omitted_emitted: &AtomicBool,
+    permit: Option<&SamplingPermit>,
 ) -> Result<CompactOutcome, ChatError> {
     let snapshot = ctx.chat.snapshot_for_compact().await?;
     let items = snapshot.items.clone();
@@ -126,6 +127,7 @@ pub async fn compact_chat(
         tools,
         extension_context,
         images_omitted_emitted,
+        permit,
     )
     .await;
     drop(guard);
@@ -328,6 +330,7 @@ async fn compact_full_replace(
     tools: &tools::ToolSnapshot,
     extension_context: &str,
     images_omitted_emitted: &AtomicBool,
+    permit: Option<&SamplingPermit>,
 ) -> Result<CompactOutcome, ChatError> {
     let CompactHistory {
         snapshot,
@@ -426,7 +429,20 @@ async fn compact_full_replace(
                     emit_images_omitted_once(&ctx.events, images_omitted_emitted);
                 }
                 super::turn::stamp_reasoning(&mut request, ctx);
-                ctx.sampler.submit(request_id.clone(), request.clone());
+                if let Some(permit) = permit {
+                    request.provider_scope = permit.scope().clone();
+                    request.model = permit.scope().model.clone();
+                }
+                if ctx
+                    .sampler
+                    .submit_for_turn(request_id.clone(), request.clone(), None, permit)
+                    .is_err()
+                {
+                    return Ok(CompactOutcome::Failed {
+                        message: "authentication required".into(),
+                        kind: CompactFailKind::Transient,
+                    });
+                }
                 let sampled = drain_sample(
                     ctx.sampler.clone(),
                     ctx.sampler_events.clone(),

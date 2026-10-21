@@ -18,6 +18,7 @@ name = "nanobuild-acp-workspace"
 path = "src/bin/nanobuild-acp-workspace.rs"
 
 [dependencies]
+acp = { path = "../acp" }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
@@ -87,4 +88,4 @@ tools = { path = "../tools" }
 protocol = { path = "../protocol" }
 tempfile = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["compat"] }

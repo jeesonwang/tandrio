@@ -865,6 +865,17 @@ impl SessionLifecycleService {
         }
     }
 
+    pub fn resident_cells(&self) -> Vec<SessionCell> {
+        self.inner
+            .sessions
+            .lock()
+            .expect("sessions")
+            .live
+            .values()
+            .map(|live| live.cell.clone())
+            .collect()
+    }
+
     pub fn session(&self, id: &str) -> Option<SessionCell> {
         self.inner
             .sessions

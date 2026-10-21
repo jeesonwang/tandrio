@@ -12,8 +12,8 @@ use protocol::{
     ApiBackend, AuthScheme, ContentBudget, ExecutionOwner, ThinkingLevel, WorkspaceIdentity,
 };
 use sampler::{
-    EndpointUpdate, SamplerConfig, SamplerHandle, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
-    DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
+    EndpointUpdate, SamplerConfig, SamplerHandle, SamplingAccess,
+    DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
 };
 use serde_json::Value;
 use shell::{
@@ -81,6 +81,9 @@ impl fmt::Debug for ProviderEndpointOverride {
 pub struct ProviderOverlaySnapshot {
     pub overrides: BTreeMap<String, ProviderEndpointOverride>,
     pub disabled: BTreeSet<String>,
+    /// Real model ids discovered for an overlay. Empty means the placeholder
+    /// catalog row is still used.
+    pub models: BTreeMap<String, Vec<String>>,
 }
 
 /// Mutable directory policy belonging to one ACP connection. Credential authority
@@ -196,6 +199,7 @@ pub struct ShellSessionFactory {
     route: Option<RouteSnapshot>,
     permission_mode: agent::PermissionMode,
     subagents: bool,
+    access_slot: Arc<Mutex<Option<Arc<dyn SamplingAccess>>>>,
 }
 
 impl ShellSessionFactory {
@@ -208,7 +212,20 @@ impl ShellSessionFactory {
             route: None,
             permission_mode: agent::PermissionMode::Default,
             subagents: false,
+            access_slot: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_access_slot(mut self, slot: Arc<Mutex<Option<Arc<dyn SamplingAccess>>>>) -> Self {
+        self.access_slot = slot;
+        self
+    }
+
+    pub fn install_sampling_access(&self, access: Arc<dyn SamplingAccess>) {
+        *self
+            .access_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(access);
     }
 
     pub fn with_max_turns(mut self, max_turns: u32) -> Self {
@@ -355,6 +372,25 @@ impl SessionFactory for ShellSessionFactory {
         if let Some(budget) = bindings.resident_budget.clone() {
             wiring = wiring.with_resident_budget(budget);
         }
+        let access = self
+            .access_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(access) = access.clone() {
+            if self.sampler_factory.is_none() {
+                wiring = wiring
+                    .with_sampling_access(access.clone())
+                    .with_sampler_override(SamplerHandle::spawn_with_access(
+                        scope.clone(),
+                        access.clone(),
+                    ));
+                let child_access = access.clone();
+                wiring = wiring.with_child_sampler_factory(move |config| {
+                    guarded_child_sampler(config, child_access.clone())
+                });
+            }
+        }
         if let Some(factory) = &self.sampler_factory {
             wiring = wiring.with_sampler_override(factory());
         }
@@ -372,6 +408,8 @@ impl SessionFactory for ShellSessionFactory {
             let catalog = bindings.catalog.clone();
             wiring = wiring.with_child_turn_admission(move |scope| catalog.check_turn(scope));
         }
+        let disabled = bindings.catalog.clone();
+        wiring = wiring.with_disabled_providers(move || disabled.snapshot().disabled);
         wiring.routes = self.catalog(&start.context).await?;
         if let Some(route) = self.route.clone() {
             if !wiring
@@ -415,7 +453,13 @@ impl SessionFactory for ShellSessionFactory {
             if context.providers.disabled.contains(name) {
                 continue;
             }
-            routes.push(route_snapshot(name, overlay)?);
+            if let Some(models) = context.providers.models.get(name) {
+                for model in models {
+                    routes.push(route_snapshot_for(name, overlay, model)?);
+                }
+            } else {
+                routes.push(route_snapshot(name, overlay)?);
+            }
         }
         Ok(routes)
     }
@@ -486,6 +530,69 @@ fn sampler_scope(start: &SessionStart) -> SamplerConfig {
         generation: start.context.auth_generation,
         provider_scope: protocol::ProviderScope::new(api_backend, "local", "nanobuild"),
     }
+}
+
+fn guarded_child_sampler(
+    config: &ChildSessionConfig,
+    access: Arc<dyn SamplingAccess>,
+) -> SamplerHandle {
+    let mut built = sampler_config_from_route(config)
+        .unwrap_or_else(|_| sampler_config_from_route_fallback(config));
+    if !config.route.route_name.is_empty() {
+        built.provider_scope = protocol::ProviderScope::new(
+            built.api_backend,
+            config.route.route_name.clone(),
+            config.route.model_id.clone(),
+        );
+    }
+    SamplerHandle::spawn_with_access(built, access)
+}
+
+fn sampler_config_from_route(config: &ChildSessionConfig) -> Result<SamplerConfig, String> {
+    shell::sampler_config_from_route(&config.route, config.auto_compact_threshold_percent)
+}
+
+fn sampler_config_from_route_fallback(config: &ChildSessionConfig) -> SamplerConfig {
+    let backend = config.route.endpoint.api_backend;
+    let model = config.route.model_id.clone();
+    let provider = if config.route.route_name.is_empty() {
+        "local".to_string()
+    } else {
+        config.route.route_name.clone()
+    };
+    SamplerConfig {
+        base_url: config.route.endpoint.base_url.clone(),
+        api_key: None,
+        model: model.clone(),
+        api_backend: backend,
+        auth_scheme: AuthScheme::None,
+        headers: Vec::new(),
+        query_params: Vec::new(),
+        context_window: DEFAULT_CONTEXT_WINDOW,
+        context_window_overridden: false,
+        max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
+        max_completion_tokens_overridden: false,
+        auto_compact_threshold_percent: config.auto_compact_threshold_percent,
+        model_discovery: false,
+        models_url: None,
+        models_inherit_request_config: false,
+        include_stream_options: false,
+        accepts_images: false,
+        generation: 0,
+        provider_scope: protocol::ProviderScope::new(backend, provider, model),
+    }
+}
+
+pub(crate) fn route_snapshot_for(
+    name: &str,
+    overlay: &ProviderEndpointOverride,
+    model: &str,
+) -> AcpResult<RouteSnapshot> {
+    let mut route = route_snapshot(name, overlay)?;
+    route.model_id = model.to_string();
+    route.endpoint.model = model.to_string();
+    route.endpoint.headers = overlay.headers.pairs().to_vec();
+    Ok(route)
 }
 
 fn route_snapshot(name: &str, overlay: &ProviderEndpointOverride) -> AcpResult<RouteSnapshot> {

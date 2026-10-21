@@ -1,0 +1,808 @@
+use acp::{AuthError, CatalogAccess, ConnectionAuth, CredentialSource, CONFIGURED_CREDENTIALS};
+use clap::Parser;
+use nanobuild::{acp_auth::AppCredentialSource, Cli, EnvSnapshot};
+use protocol::{ApiBackend, ConversationItem, ConversationRequest, ProviderScope};
+use sampler::{SamplerHandle, SamplingAccessError, SamplingEvent, SamplingPermit};
+use std::{sync::Arc, time::Duration};
+use tokio::time::timeout;
+fn cli() -> Cli {
+    Cli::try_parse_from(["nanobuild"]).unwrap()
+}
+fn loader(path: &std::path::Path, global: Option<&str>) -> AppCredentialSource {
+    let key = global.map(str::to_string);
+    AppCredentialSource::with_env_reader(Some(path.to_path_buf()), cli(), move || EnvSnapshot {
+        api_key: key.clone(),
+        ..Default::default()
+    })
+}
+fn scope(provider: &str) -> ProviderScope {
+    ProviderScope::new(ApiBackend::ChatCompletions, provider, "m")
+}
+fn named(id: &str, key: &str, url: &str) -> String {
+    format!("[[providers]]\nid=\"{id}\"\nbase_url=\"{url}\"\napi_key=\"{key}\"\nmodel_discovery=false\nmodels=[{{id=\"m\",context_window=64000,max_completion_tokens=2048}}]\n")
+}
+struct EnvVar(String);
+impl EnvVar {
+    fn new(value: &str) -> Self {
+        let key = format!("NANOBUILD_AUTH_FIXTURE_{}", uuid::Uuid::now_v7().simple());
+        std::env::set_var(&key, value);
+        Self(key)
+    }
+}
+impl Drop for EnvVar {
+    fn drop(&mut self) {
+        std::env::remove_var(&self.0);
+    }
+}
+#[test]
+fn actual_loader_preserves_named_and_legacy_priority_and_rereads_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let var = EnvVar::new("NAMED_ENV_CANARY_1");
+    let text = format!(
+        "{}api_key_env=\"{}\"\n{}api_key_env=\"{}\"\n",
+        named("alpha", "INLINE_CANARY", "https://a.example/v1"),
+        var.0,
+        named("beta", "", "https://b.example/v1"),
+        var.0
+    );
+    std::fs::write(&path, text).unwrap();
+    let source = loader(&path, Some("GLOBAL_CANARY"));
+    assert_eq!(
+        source
+            .reload("alpha")
+            .unwrap()
+            .sampler_config(&scope("alpha"))
+            .unwrap()
+            .api_key
+            .as_deref(),
+        Some("INLINE_CANARY")
+    );
+    assert_eq!(
+        source
+            .reload("beta")
+            .unwrap()
+            .sampler_config(&scope("beta"))
+            .unwrap()
+            .api_key
+            .as_deref(),
+        Some("NAMED_ENV_CANARY_1")
+    );
+    std::env::set_var(&var.0, "NAMED_ENV_CANARY_2");
+    assert_eq!(
+        source
+            .reload("beta")
+            .unwrap()
+            .sampler_config(&scope("beta"))
+            .unwrap()
+            .api_key
+            .as_deref(),
+        Some("NAMED_ENV_CANARY_2")
+    );
+    std::env::remove_var(&var.0);
+    assert!(source.reload("beta").is_err());
+    assert!(source.reload("unknown").is_err());
+    std::fs::write(
+        &path,
+        "base_url='https://legacy.example/v1'\napi_key='TOP_INLINE_CANARY'\nmodel='m'\n",
+    )
+    .unwrap();
+    assert_eq!(
+        source
+            .reload("default")
+            .unwrap()
+            .sampler_config(&scope("default"))
+            .unwrap()
+            .api_key
+            .as_deref(),
+        Some("GLOBAL_CANARY")
+    );
+    assert_eq!(
+        loader(&path, None)
+            .reload("default")
+            .unwrap()
+            .sampler_config(&scope("default"))
+            .unwrap()
+            .api_key
+            .as_deref(),
+        Some("TOP_INLINE_CANARY")
+    );
+}
+#[test]
+fn actual_loader_errors_and_debug_never_reveal_source_canaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, named("alpha", "KEY_CANARY", "https://a.example/v1")).unwrap();
+    let source = loader(&path, None);
+    let state = source.reload("alpha").unwrap();
+    assert!(!format!("{source:?} {state:?}").contains("CANARY"));
+    for text in ["api_key='MALFORMED_CANARY", "[[providers]]\nid='alpha'\nbase_url='URL_CANARY'\napi_key='KEY_CANARY'\nmodels=[{id='m'}]\n"]{
+        std::fs::write(&path,text).unwrap();let error=source.reload("alpha").unwrap_err();assert!(!format!("{error:?}: {error}").contains("CANARY"));
+    }
+}
+async fn endpoint(expected: usize) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for _ in 0..expected {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            let mut bytes = [0; 4096];
+            let mut total = None;
+            loop {
+                let n = stream.read(&mut bytes).await.unwrap();
+                assert!(n > 0);
+                data.extend_from_slice(&bytes[..n]);
+                if total.is_none() {
+                    if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&data[..end]);
+                        let len = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.split_once(':')
+                                    .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                                    .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        total = Some(end + 4 + len);
+                    }
+                }
+                if total.is_some_and(|len| data.len() >= len) {
+                    break;
+                }
+            }
+            requests.push(String::from_utf8(data).unwrap());
+            let body = "data: [DONE]\n\n";
+            let response=format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+        requests
+    });
+    (url, task)
+}
+async fn sample(handle: &SamplerHandle, permit: &SamplingPermit, id: &str) {
+    let mut events = handle.subscribe();
+    handle
+        .submit_with_permit(
+            id.into(),
+            ConversationRequest::new(
+                permit.scope().clone(),
+                vec![ConversationItem::user("hi")],
+                vec![],
+            ),
+            permit,
+        )
+        .unwrap();
+    loop {
+        match timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            SamplingEvent::Completed { request_id, .. } if request_id == id => return,
+            SamplingEvent::Error { error, .. } => panic!("{error}"),
+            _ => {}
+        }
+    }
+}
+#[tokio::test]
+async fn real_loader_auth_permit_rotation_logout_and_connection_isolation() {
+    let (url, record) = endpoint(5).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, named("alpha", "FILE_KEY_ONE", &url)).unwrap();
+    let source = Arc::new(loader(&path, None));
+    let left = Arc::new(
+        ConnectionAuth::new(source.clone(), "alpha", Arc::new(CatalogAccess::default())).unwrap(),
+    );
+    left.login(CONFIGURED_CREDENTIALS).unwrap();
+    let handle = SamplerHandle::spawn_with_access(
+        source
+            .reload("alpha")
+            .unwrap()
+            .sampler_config(&scope("alpha"))
+            .unwrap(),
+        left.clone(),
+    );
+    let old = handle.begin_turn().unwrap();
+    sample(&handle, &old, "first").await;
+    std::fs::write(&path, named("alpha", "FILE_KEY_TWO", &url)).unwrap();
+    assert!(!sampler::SamplingAccess::is_current(left.as_ref(), &old));
+    let new = handle.begin_turn().unwrap();
+    assert!(new.auth_generation() > old.auth_generation());
+    sample(&handle, &old, "old").await;
+    sample(&handle, &new, "new").await;
+    let right = Arc::new(
+        ConnectionAuth::new(source.clone(), "alpha", Arc::new(CatalogAccess::default())).unwrap(),
+    );
+    right.login(CONFIGURED_CREDENTIALS).unwrap();
+    let other = SamplerHandle::spawn_with_access(
+        source
+            .reload("alpha")
+            .unwrap()
+            .sampler_config(&scope("alpha"))
+            .unwrap(),
+        right.clone(),
+    );
+    assert!(other
+        .submit_with_permit(
+            "foreign".into(),
+            ConversationRequest::new(scope("alpha"), vec![], vec![]),
+            &old
+        )
+        .is_err());
+    let before = std::fs::read(&path).unwrap();
+    left.logout().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(matches!(
+        handle.begin_turn(),
+        Err(SamplingAccessError::AuthRequired)
+    ));
+    sample(&handle, &old, "old-after-logout").await;
+    let live = other.begin_turn().unwrap();
+    sample(&other, &live, "other-connection").await;
+    let rows = timeout(Duration::from_secs(3), record)
+        .await
+        .unwrap()
+        .unwrap();
+    for (row, key) in rows.iter().zip([
+        "FILE_KEY_ONE",
+        "FILE_KEY_ONE",
+        "FILE_KEY_TWO",
+        "FILE_KEY_ONE",
+        "FILE_KEY_TWO",
+    ]) {
+        assert!(row.to_ascii_lowercase().contains(&format!(
+            "authorization: bearer {}",
+            key.to_ascii_lowercase()
+        )));
+    }
+}
+#[tokio::test]
+async fn real_source_overlay_replaces_all_headers_and_shared_disable_never_falls_back() {
+    let (old_url, old_record) = endpoint(2).await;
+    let (url, record) = endpoint(2).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let env = EnvVar::new("ENV_HEADER_CANARY");
+    let text=format!("{}extra_headers={{x-old='SOURCE_HEADER_CANARY'}}\nenv_http_headers={{x-env='{}'}}\nquery_params={{token='QUERY_CANARY'}}\n{}",named("alpha","SOURCE_KEY_CANARY",&old_url),env.0,named("beta","OTHER_KEY_CANARY","https://other.example/v1"));
+    std::fs::write(&path, &text).unwrap();
+    let source = Arc::new(loader(&path, None));
+    let catalog = Arc::new(CatalogAccess::default());
+    let auth = Arc::new(ConnectionAuth::new(source.clone(), "alpha", catalog.clone()).unwrap());
+    auth.login(CONFIGURED_CREDENTIALS).unwrap();
+    let old_handle = SamplerHandle::spawn_with_access(
+        source
+            .reload("alpha")
+            .unwrap()
+            .sampler_config(&scope("alpha"))
+            .unwrap(),
+        auth.clone(),
+    );
+    let old_permit = old_handle.begin_turn().unwrap();
+    sample(&old_handle, &old_permit, "original-before-replace").await;
+    auth.replace_provider(
+        "alpha",
+        "chat_completions",
+        &url,
+        vec![
+            ("authorization".into(), "Bearer OVERLAY_CANARY".into()),
+            ("x-first".into(), "FIRST_CANARY".into()),
+        ],
+    )
+    .unwrap();
+    let handle = SamplerHandle::spawn_with_access(
+        source
+            .reload("alpha")
+            .unwrap()
+            .sampler_config(&scope("alpha"))
+            .unwrap(),
+        auth.clone(),
+    );
+    let first = handle.begin_turn().unwrap();
+    sample(&handle, &first, "overlay-first").await;
+    auth.replace_provider(
+        "alpha",
+        "chat_completions",
+        &url,
+        vec![("x-second".into(), "SECOND_CANARY".into())],
+    )
+    .unwrap();
+    let second = handle.begin_turn().unwrap();
+    sample(&handle, &second, "overlay-second").await;
+    sample(&old_handle, &old_permit, "original-after-replace").await;
+    let old_rows = timeout(Duration::from_secs(3), old_record)
+        .await
+        .unwrap()
+        .unwrap();
+    for row in old_rows {
+        for canary in [
+            "SOURCE_KEY_CANARY",
+            "SOURCE_HEADER_CANARY",
+            "ENV_HEADER_CANARY",
+            "QUERY_CANARY",
+        ] {
+            assert!(row.contains(canary));
+        }
+        assert!(!row.contains("OVERLAY_CANARY"));
+        assert!(!row.contains("SECOND_CANARY"));
+    }
+    assert_eq!(
+        source
+            .reload("beta")
+            .unwrap()
+            .sampler_config(&scope("beta"))
+            .unwrap()
+            .api_key
+            .as_deref(),
+        Some("OTHER_KEY_CANARY")
+    );
+    auth.disable_provider("alpha").unwrap();
+    assert!(catalog.check_turn(&scope("alpha")).is_err());
+    assert!(matches!(
+        handle.begin_turn(),
+        Err(SamplingAccessError::AuthRequired)
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let rows = timeout(Duration::from_secs(3), record)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rows[0].contains("OVERLAY_CANARY"));
+    assert!(rows[1].contains("SECOND_CANARY"));
+    assert!(!rows[1].to_ascii_lowercase().contains("authorization:"));
+    for row in rows {
+        for canary in [
+            "SOURCE_KEY_CANARY",
+            "SOURCE_HEADER_CANARY",
+            "ENV_HEADER_CANARY",
+            "QUERY_CANARY",
+        ] {
+            assert!(!row.contains(canary));
+        }
+    }
+}
+#[test]
+fn explicit_anonymous_source_works_but_localhost_does_not_imply_anonymous() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let source = Arc::new(loader(&path, None));
+    std::fs::write(&path,"[[providers]]\nid='alpha'\nbase_url='http://127.0.0.1:12345/v1'\nauth_scheme='none'\nmodels=[{id='m'}]\n").unwrap();
+    let auth =
+        ConnectionAuth::new(source.clone(), "alpha", Arc::new(CatalogAccess::default())).unwrap();
+    auth.login(CONFIGURED_CREDENTIALS).unwrap();
+    std::fs::write(
+        &path,
+        "[[providers]]\nid='alpha'\nbase_url='http://127.0.0.1:12345/v1'\nmodels=[{id='m'}]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        auth.login(CONFIGURED_CREDENTIALS),
+        Err(AuthError::AuthRequired)
+    );
+}
+
+#[test]
+fn complete_overlay_is_applied_before_missing_key_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, named("alpha", "", "https://old.example/v1")).unwrap();
+    let source = Arc::new(loader(&path, None));
+    assert!(source.reload("alpha").is_err());
+    let catalog = Arc::new(CatalogAccess::default());
+    let auth = ConnectionAuth::new(source.clone(), "alpha", catalog.clone()).unwrap();
+    auth.replace_provider(
+        "alpha",
+        "chat_completions",
+        "https://new.example/v1",
+        vec![("authorization".into(), "OVERLAY_ONLY_CANARY".into())],
+    )
+    .unwrap();
+    auth.login(CONFIGURED_CREDENTIALS).unwrap();
+    let state = source
+        .reload_with_overlay("alpha", catalog.snapshot().overrides.get("alpha"))
+        .unwrap();
+    let cfg = state.sampler_config(&scope("alpha")).unwrap();
+    assert!(cfg.api_key.is_none());
+    assert_eq!(cfg.auth_scheme, protocol::AuthScheme::None);
+    assert_eq!(
+        cfg.headers,
+        vec![("authorization".into(), "OVERLAY_ONLY_CANARY".into())]
+    );
+    auth.replace_provider(
+        "alpha",
+        "chat_completions",
+        "https://new.example/v1",
+        vec![],
+    )
+    .unwrap();
+    auth.login(CONFIGURED_CREDENTIALS).unwrap();
+    assert!(source.reload("alpha").is_err());
+    std::fs::write(
+        &path,
+        "model='m'\nbase_url='https://old.example/v1'\napi_key='TOP_KEY_CANARY'\n",
+    )
+    .unwrap();
+    let source = loader(&path, Some("GLOBAL_KEY_CANARY"));
+    let overlay = acp::ProviderOverlay::new(catalog.clone());
+    overlay
+        .replace(
+            "default",
+            "chat_completions",
+            "https://new.example/v1",
+            vec![],
+        )
+        .unwrap();
+    let state = source
+        .reload_with_overlay("default", catalog.snapshot().overrides.get("default"))
+        .unwrap();
+    let cfg = state.sampler_config(&scope("default")).unwrap();
+    assert!(cfg.api_key.is_none());
+    assert!(cfg.headers.is_empty());
+    assert!(cfg.query_params.is_empty());
+    assert!(cfg.models_url.is_none());
+}
+
+#[test]
+fn global_snapshot_is_refreshed_and_unknown_scope_never_falls_back() {
+    use sampler::SamplingAccess;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "model='m'\nbase_url='https://legacy.example/v1'\n").unwrap();
+    let global = Arc::new(std::sync::Mutex::new(Some("GLOBAL_ONE_CANARY".to_string())));
+    let reader = global.clone();
+    let source = Arc::new(AppCredentialSource::with_env_reader(
+        Some(path),
+        cli(),
+        move || EnvSnapshot {
+            api_key: reader.lock().unwrap().clone(),
+            ..Default::default()
+        },
+    ));
+    let auth = ConnectionAuth::new(
+        source.clone(),
+        "default",
+        Arc::new(CatalogAccess::default()),
+    )
+    .unwrap();
+    auth.login(CONFIGURED_CREDENTIALS).unwrap();
+    let old = auth.begin_turn(&scope("default")).unwrap();
+    *global.lock().unwrap() = Some("GLOBAL_TWO_CANARY".into());
+    let next = auth.begin_turn(&scope("default")).unwrap();
+    assert!(next.auth_generation() > old.auth_generation());
+    assert_eq!(
+        source
+            .reload("default")
+            .unwrap()
+            .sampler_config(&scope("default"))
+            .unwrap()
+            .api_key
+            .as_deref(),
+        Some("GLOBAL_TWO_CANARY")
+    );
+    let mut wrong = scope("default");
+    wrong.model = "unknown-model".into();
+    assert!(matches!(
+        auth.begin_turn(&wrong),
+        Err(SamplingAccessError::ScopeMismatch)
+    ));
+    wrong = scope("default");
+    wrong.backend = ApiBackend::Messages;
+    assert!(matches!(
+        auth.begin_turn(&wrong),
+        Err(SamplingAccessError::ScopeMismatch)
+    ));
+    assert!(source.reload("unknown-provider").is_err());
+    *global.lock().unwrap() = None;
+    assert!(matches!(
+        auth.begin_turn(&scope("default")),
+        Err(SamplingAccessError::AuthRequired)
+    ));
+}
+
+#[tokio::test]
+async fn removed_source_key_denies_new_turn_without_http_but_old_turn_finishes() {
+    let (url, record) = endpoint(2).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, named("alpha", "OLD_SOURCE_CANARY", &url)).unwrap();
+    let source = Arc::new(loader(&path, None));
+    let auth = Arc::new(
+        ConnectionAuth::new(source.clone(), "alpha", Arc::new(CatalogAccess::default())).unwrap(),
+    );
+    auth.login(CONFIGURED_CREDENTIALS).unwrap();
+    let handle = SamplerHandle::spawn_with_access(
+        source
+            .reload("alpha")
+            .unwrap()
+            .sampler_config(&scope("alpha"))
+            .unwrap(),
+        auth,
+    );
+    let old = handle.begin_turn().unwrap();
+    sample(&handle, &old, "before-removal").await;
+    std::fs::write(&path, named("alpha", "", &url)).unwrap();
+    assert!(matches!(
+        handle.begin_turn(),
+        Err(SamplingAccessError::AuthRequired)
+    ));
+    sample(&handle, &old, "after-removal").await;
+    let rows = timeout(Duration::from_secs(3), record)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(row.contains("OLD_SOURCE_CANARY"));
+    }
+}
+
+#[tokio::test]
+async fn named_env_and_legacy_global_keys_never_follow_replacement_endpoint() {
+    let named_key = EnvVar::new("NAMED_KEY_MUST_STAY_CANARY");
+    for legacy in [false, true] {
+        let (url, record) = endpoint(1).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let id = if legacy { "default" } else { "alpha" };
+        let text = if legacy {
+            "model='m'\nbase_url='https://old.example/v1'\napi_key='TOP_KEY_MUST_STAY_CANARY'\nmodel_discovery=false\nquery_params={token='QUERY_MUST_STAY_CANARY'}\n".to_string()
+        } else {
+            format!(
+                "{}api_key_env='{}'\nquery_params={{token='QUERY_MUST_STAY_CANARY'}}\n",
+                named("alpha", "", "https://old.example/v1"),
+                named_key.0
+            )
+        };
+        std::fs::write(&path, &text).unwrap();
+        let source = Arc::new(loader(&path, Some("GLOBAL_KEY_MUST_STAY_CANARY")));
+        let catalog = Arc::new(CatalogAccess::default());
+        let auth = Arc::new(ConnectionAuth::new(source.clone(), id, catalog).unwrap());
+        auth.login(CONFIGURED_CREDENTIALS).unwrap();
+        let cfg = source
+            .reload(id)
+            .unwrap()
+            .sampler_config(&scope(id))
+            .unwrap();
+        assert_eq!(
+            cfg.api_key.as_deref(),
+            Some(if legacy {
+                "GLOBAL_KEY_MUST_STAY_CANARY"
+            } else {
+                "NAMED_KEY_MUST_STAY_CANARY"
+            })
+        );
+        auth.replace_provider(
+            id,
+            "chat_completions",
+            &url,
+            vec![("x-only".into(), "WIRE_NEW_HEADER".into())],
+        )
+        .unwrap();
+        let handle = SamplerHandle::spawn_with_access(cfg, auth);
+        let permit = handle.begin_turn().unwrap();
+        sample(&handle, &permit, "replacement").await;
+        let rows = timeout(Duration::from_secs(3), record)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("WIRE_NEW_HEADER"));
+        assert!(!rows[0].contains("MUST_STAY_CANARY"));
+        assert!(!rows[0].to_ascii_lowercase().contains("authorization:"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
+}
+
+#[tokio::test]
+async fn explicit_provider_switch_revalidates_its_own_source_and_keeps_keys_isolated() {
+    let (a_url, a_record) = endpoint(2).await;
+    let (b_url, b_record) = endpoint(1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "{}{}",
+            named("alpha", "ALPHA_ONLY_CANARY", &a_url),
+            named("beta", "BETA_ONLY_CANARY", &b_url)
+        ),
+    )
+    .unwrap();
+    let source = Arc::new(loader(&path, Some("GLOBAL_NOT_FOR_NAMED_CANARY")));
+    let auth = Arc::new(
+        ConnectionAuth::new(source.clone(), "alpha", Arc::new(CatalogAccess::default())).unwrap(),
+    );
+    auth.login(CONFIGURED_CREDENTIALS).unwrap();
+    let a = SamplerHandle::spawn_with_access(
+        source
+            .reload("alpha")
+            .unwrap()
+            .sampler_config(&scope("alpha"))
+            .unwrap(),
+        auth.clone(),
+    );
+    let old_a = a.begin_turn().unwrap();
+    assert!(matches!(
+        sampler::SamplingAccess::begin_turn(auth.as_ref(), &scope("beta")),
+        Err(SamplingAccessError::AuthRequired)
+    ));
+    auth.authorize_provider("beta").unwrap();
+    let b = SamplerHandle::spawn_with_access(
+        source
+            .reload("beta")
+            .unwrap()
+            .sampler_config(&scope("beta"))
+            .unwrap(),
+        auth.clone(),
+    );
+    let new_b = b.begin_turn().unwrap();
+    assert!(new_b.auth_generation() > old_a.auth_generation());
+    assert!(b
+        .submit_with_permit(
+            "borrow-alpha".into(),
+            ConversationRequest::new(scope("beta"), vec![], vec![]),
+            &old_a
+        )
+        .is_err());
+    sample(&a, &old_a, "alpha-existing-turn").await;
+    sample(&b, &new_b, "beta-new-turn").await;
+    let next_a = a.begin_turn().unwrap();
+    sample(&a, &next_a, "alpha-next-turn").await;
+    auth.logout().unwrap();
+    assert_eq!(
+        auth.authorize_provider("beta"),
+        Err(AuthError::AuthRequired)
+    );
+    assert_eq!(
+        auth.authorize_provider("alpha"),
+        Err(AuthError::AuthRequired)
+    );
+    assert!(matches!(
+        b.begin_turn(),
+        Err(SamplingAccessError::AuthRequired)
+    ));
+    // Only the explicit auth handler may restore the connection's login grant.
+    auth.login_provider(CONFIGURED_CREDENTIALS, "beta").unwrap();
+    assert!(b.begin_turn().is_ok());
+    let a_rows = timeout(Duration::from_secs(3), a_record)
+        .await
+        .unwrap()
+        .unwrap();
+    let b_rows = timeout(Duration::from_secs(3), b_record)
+        .await
+        .unwrap()
+        .unwrap();
+    for row in a_rows {
+        assert!(row.contains("ALPHA_ONLY_CANARY"));
+        assert!(!row.contains("BETA_ONLY_CANARY"));
+        assert!(!row.contains("GLOBAL_NOT_FOR_NAMED_CANARY"));
+    }
+    for row in b_rows {
+        assert!(row.contains("BETA_ONLY_CANARY"));
+        assert!(!row.contains("ALPHA_ONLY_CANARY"));
+        assert!(!row.contains("GLOBAL_NOT_FOR_NAMED_CANARY"));
+    }
+}
+
+fn fix1_source(text: &str) -> (tempfile::TempDir, AppCredentialSource) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("synthetic.toml");
+    std::fs::write(&path, text).unwrap();
+    let source = loader(&path, None);
+    (dir, source)
+}
+fn fix1_overlay_accepts(text: &str, id: &str) {
+    let (_dir, source) = fix1_source(text);
+    source
+        .reload(id)
+        .expect("existing real parser accepts baseline");
+    let catalog = Arc::new(CatalogAccess::default());
+    acp::ProviderOverlay::new(catalog.clone())
+        .replace(
+            id,
+            "messages",
+            "https://replacement.invalid/v1",
+            vec![("x-new".into(), "WIRE_HEADER_CANARY".into())],
+        )
+        .unwrap();
+    let state = source
+        .reload_with_overlay(id, catalog.snapshot().overrides.get(id))
+        .unwrap();
+    let cfg = state
+        .sampler_config(&ProviderScope::new(ApiBackend::Messages, id, "m"))
+        .unwrap();
+    assert_eq!(cfg.base_url, "https://replacement.invalid/v1");
+    assert_eq!(
+        cfg.headers,
+        vec![("x-new".into(), "WIRE_HEADER_CANARY".into())]
+    );
+    assert!(cfg.api_key.is_none());
+    assert!(cfg.query_params.is_empty());
+    assert!(cfg.models_url.is_none());
+    assert_eq!(
+        std::fs::read_to_string(_dir.path().join("synthetic.toml")).unwrap(),
+        text
+    );
+}
+#[test]
+fn fix1_inline_provider_array_accepts_complete_overlay() {
+    fix1_overlay_accepts("providers=[{id='alpha',base_url='https://original.invalid/v1',api_key='SOURCE_CANARY',extra_headers={xold='OLD_HEADER_CANARY'},query_params={token='OLD_QUERY_CANARY'},models_url='https://old-models.invalid/v1',models=[{id='m'}]}]", "alpha");
+}
+#[test]
+fn fix1_implicit_default_with_named_accepts_complete_overlay() {
+    fix1_overlay_accepts(&format!("base_url='https://default.invalid/v1'\napi_key='DEFAULT_CANARY'\nmodels=[{{id='m'}}]\n{}", named("alpha", "ALPHA_CANARY", "https://alpha.invalid/v1")), "default");
+}
+fn fix1_rejects_selected(text: &str) {
+    let (_dir, source) = fix1_source(text);
+    assert!(matches!(
+        source.reload("alpha"),
+        Err(AuthError::InvalidConfiguration)
+    ));
+    let catalog = Arc::new(CatalogAccess::default());
+    acp::ProviderOverlay::new(catalog.clone())
+        .replace(
+            "alpha",
+            "messages",
+            "https://replacement.invalid/v1",
+            vec![],
+        )
+        .unwrap();
+    assert!(matches!(
+        source.reload_with_overlay("alpha", catalog.snapshot().overrides.get("alpha")),
+        Err(AuthError::InvalidConfiguration)
+    ));
+    let auth = ConnectionAuth::new(Arc::new(source), "alpha", catalog).unwrap();
+    assert_eq!(
+        auth.login(CONFIGURED_CREDENTIALS),
+        Err(AuthError::InvalidConfiguration)
+    );
+}
+#[test]
+fn fix1_duplicate_selected_provider_is_rejected_before_lenient_drops() {
+    fix1_rejects_selected(&format!(
+        "{}{}",
+        named("alpha", "FIRST_CANARY", "https://first.invalid/v1"),
+        named("alpha", "SECOND_CANARY", "https://second.invalid/v1")
+    ));
+}
+#[test]
+fn fix1_duplicate_normalized_selected_model_is_rejected_before_lenient_drops() {
+    for models in ["[{id='m'},{id='m'}]", "[{id=' m '},{id='m'}]"] {
+        fix1_rejects_selected(&format!("[[providers]]\nid='alpha'\nbase_url='https://alpha.invalid/v1'\napi_key='KEY_CANARY'\nmodels={models}\n"));
+    }
+}
+#[test]
+fn fix1_empty_selected_model_is_rejected_before_lenient_drops() {
+    for models in [
+        "[{id='m'},{id=''}]",
+        "[{id='m'},{id='  '}]",
+        "[{id='m'},{}]",
+    ] {
+        fix1_rejects_selected(&format!("providers=[{{id='alpha',base_url='https://alpha.invalid/v1',api_key='KEY_CANARY',models={models}}}]"));
+    }
+}
+#[test]
+fn fix1_unrelated_bad_provider_does_not_block_selected_valid_alpha() {
+    fix1_overlay_accepts(&format!("{}[[providers]]\nid='broken'\nbase_url='BAD_URL_CANARY'\nmodels=[{{id=''}},{{id='b'}},{{id='b'}}]\n", named("alpha", "ALPHA_CANARY", "https://alpha.invalid/v1")), "alpha");
+}
+#[test]
+fn fix1_implicit_default_without_explicit_models_keeps_model_synthesis() {
+    let base = "base_url='https://default.invalid/v1'\napi_key='DEFAULT_CANARY'\nmodel='m'\n";
+    fix1_overlay_accepts(base, "default");
+    fix1_overlay_accepts(
+        &format!(
+            "{base}{}",
+            named("alpha", "ALPHA_CANARY", "https://alpha.invalid/v1")
+        ),
+        "default",
+    );
+    fix1_overlay_accepts(&format!("{base}models=[]\n"), "default");
+}
+
+#[test]
+fn fix1_selected_typed_model_drop_cannot_silently_reduce_authorized_models() {
+    fix1_rejects_selected("providers=[{id='alpha',base_url='https://alpha.invalid/v1',api_key='KEY_CANARY',models=[{id='m'},{id='other',reasoning='INVALID_TYPE_CANARY'}]}]");
+}

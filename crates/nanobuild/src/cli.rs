@@ -37,6 +37,29 @@ pub struct Cli {
     /// Auto-compact when estimated input reaches this percentage of the context window.
     #[arg(long = "auto-compact-threshold", value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(1..=100))]
     pub auto_compact_threshold_percent: Option<u8>,
+    /// ACP transport. Mutually exclusive with `--acp-login`.
+    #[arg(long)]
+    pub acp: bool,
+    /// Read one provider credential from the controlling terminal.
+    #[arg(long = "acp-login")]
+    pub acp_login: bool,
+    /// Provider selected for `--acp-login`.
+    #[arg(long)]
+    pub provider: Option<String>,
+    /// Explicit config file used by `--acp-login`. This does not read the home config.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+}
+
+pub fn login_conflict(cli: &Cli) -> Option<&'static str> {
+    if !cli.acp_login {
+        return None;
+    }
+    if cli.acp || cli.print || cli.prompt.is_some() || cli.resume.is_some() {
+        Some("`--acp-login` cannot be combined with --acp, --print, a prompt, or --resume")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

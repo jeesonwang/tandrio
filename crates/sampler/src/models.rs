@@ -97,7 +97,7 @@ async fn fetch_model_capabilities(
     }
     let response = builder.send().await.ok()?;
     if !response.status().is_success() {
-        tracing::debug!(status = %response.status(), url, "model discovery unavailable");
+        tracing::debug!(status = %response.status(), "model discovery unavailable");
         return None;
     }
     let body = response.json::<Value>().await.ok()?;
@@ -166,6 +166,96 @@ fn first_u64(
             metadata
                 .and_then(|metadata| keys.iter().find_map(|key| get_positive_u64(metadata, key)))
         })
+}
+
+/// Standard catalog discovery. No vendor headers and no redirects.
+#[derive(Clone)]
+pub struct DiscoveryRequest {
+    pub base_url: String,
+    pub headers: Vec<(String, String)>,
+    /// Called with each response chunk before those bytes are retained.
+    /// `false` rejects the body. `None` only applies the metadata cap.
+    pub admit: Option<std::sync::Arc<dyn Fn(usize) -> bool + Send + Sync>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub context_window: Option<u64>,
+    pub max_completion_tokens: Option<u32>,
+}
+
+const DISCOVERY_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
+pub async fn discover_standard_models(
+    request: &DiscoveryRequest,
+) -> Result<Vec<DiscoveredModel>, String> {
+    let url = endpoint_url(&request.base_url, "/models", &[])?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(MODELS_DISCOVERY_TIMEOUT)
+        .build()
+        .map_err(|_| "discovery client unavailable".to_string())?;
+    let mut builder = client.get(&url);
+    builder = apply_headers(builder, &request.headers)?;
+    let response = builder
+        .send()
+        .await
+        .map_err(|_| "discovery request failed".to_string())?;
+    if !response.status().is_success() {
+        return Err("discovery request failed".into());
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    use futures::StreamExt;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| "discovery request failed".to_string())?;
+        if let Some(admit) = &request.admit {
+            if !admit(chunk.len()) {
+                return Err("content budget exceeded".into());
+            }
+        }
+        if body.len().saturating_add(chunk.len()) > DISCOVERY_BODY_LIMIT {
+            return Err("discovery response exceeds metadata budget".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let parsed: Value =
+        serde_json::from_slice(&body).map_err(|_| "malformed catalog".to_string())?;
+    parse_standard_catalog(&parsed)
+}
+
+fn parse_standard_catalog(body: &Value) -> Result<Vec<DiscoveredModel>, String> {
+    let entries = body
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "malformed catalog".to_string())?;
+    if entries.is_empty() {
+        return Err("empty catalog".into());
+    }
+    let mut models = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries {
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if id.is_empty() {
+            return Err("empty model id".into());
+        }
+        if !seen.insert(id.clone()) {
+            return Err("duplicate model id".into());
+        }
+        let capabilities = parse_model_capabilities(body, &id).unwrap_or_default();
+        models.push(DiscoveredModel {
+            id,
+            context_window: capabilities.context_window,
+            max_completion_tokens: capabilities.max_completion_tokens,
+        });
+    }
+    Ok(models)
 }
 
 fn get_positive_u64(object: &Map<String, Value>, key: &str) -> Option<u64> {

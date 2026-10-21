@@ -67,3 +67,15 @@ pub use transport::{
 
 pub use content::{ContentNormalizer, InputCapabilities, PreparedPrompt, WireContent};
 
+mod auth;
+mod auth_wire;
+mod providers;
+pub use auth::{
+    AuthError, ConnectionAuth, CredentialSource, CredentialState, ListedProvider,
+    CONFIGURED_CREDENTIALS,
+};
+#[doc(hidden)]
+pub use auth_wire::{arm_auth_commit_gate, AuthCommitGate};
+pub use providers::{
+    map_wire_api, wire_api_label, ProviderOverlay, PublicProvider, REDACTED_BASE_URL,
+};

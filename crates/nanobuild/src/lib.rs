@@ -1,5 +1,6 @@
-pub mod acp_workspace_service;
 mod acp_helper;
+mod acp_login;
+pub mod acp_workspace_service;
 mod cli;
 mod config;
 #[cfg(test)]
@@ -34,9 +35,12 @@ pub use acp_helper::run_acp_helper;
 pub use acp_helper::{
     helper_reap_recorded_job, helper_recorded_pid, helper_release_token, helper_signal_targets,
 };
+pub use acp_login::{
+    normalize_terminal_args, run_masked_login, save_provider_key, LoginRequest, TERMINAL_LOGIN_ARG,
+};
 pub use cli::{
-    launch_plan, lookup_resume_path, resolve_resume_path, resolve_session_id, Cli, LaunchPlan,
-    ResumeError,
+    launch_plan, login_conflict, lookup_resume_path, resolve_resume_path, resolve_session_id, Cli,
+    LaunchPlan, ResumeError,
 };
 pub use config::{
     config_path, load_config, load_config_with_dir, load_model_catalog, load_provider_catalog,
@@ -276,6 +280,17 @@ fn print_mcp_diagnostics(diagnostics: &[ConfigDiagnostic]) {
 
 /// Load config, resolve resume once, then branch on `-p` vs session UI.
 pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
+    if let Some(message) = login_conflict(&cli) {
+        eprintln!("{message}");
+        return 2;
+    }
+    if cli.acp_login {
+        return acp_login::run_public_login(&cli);
+    }
+    if cli.acp {
+        eprintln!("ACP server entry is not assembled");
+        return 2;
+    }
     let config_dir = home
         .as_ref()
         .and_then(|dir| config_path(dir).parent().map(PathBuf::from));
@@ -458,3 +473,5 @@ fn read_merged_prompt(cli_prompt: Option<String>) -> Result<String, String> {
     };
     merge_stdin_prompt(cli_prompt, stdin_is_tty, &stdin)
 }
+
+pub mod acp_auth;
