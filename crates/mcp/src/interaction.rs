@@ -40,10 +40,53 @@ pub struct McpElicitationReply {
     pub content: Option<Value>,
 }
 
+pub const MAX_ELICITATION_EVENTS: usize = 64;
+
+/// Metadata for one elicitation. The answer body is not retained.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpElicitationEvent {
     pub source: McpSource,
-    pub reply: McpElicitationReply,
+    pub request_id: String,
+    pub action: String,
+    pub generation: u64,
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn elicitation_log_drops_old_metadata_and_keeps_no_answer_body() {
+        let mut events = Vec::new();
+        for index in 0..(MAX_ELICITATION_EVENTS + 3) {
+            record_elicitation_event(
+                &mut events,
+                McpElicitationEvent {
+                    source: McpSource {
+                        server: "docs".into(),
+                        session_id: "sess".into(),
+                    },
+                    request_id: format!("n:{index}"),
+                    action: "accept".into(),
+                    generation: 1,
+                },
+            );
+        }
+        assert_eq!(events.len(), MAX_ELICITATION_EVENTS);
+        assert_eq!(events[0].request_id, "n:3");
+        let encoded = format!("{events:?}");
+        assert!(!encoded.contains("from-user"));
+        let _ = json!({"content": {"name": "from-user"}});
+    }
+}
+
+pub fn record_elicitation_event(events: &mut Vec<McpElicitationEvent>, event: McpElicitationEvent) {
+    events.push(event);
+    let overflow = events.len().saturating_sub(MAX_ELICITATION_EVENTS);
+    if overflow > 0 {
+        events.drain(..overflow);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

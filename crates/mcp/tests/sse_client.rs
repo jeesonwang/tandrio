@@ -112,7 +112,7 @@ async fn all_transports_and_reverse_elicitation() {
     assert_eq!(http_result, sse_result);
     assert_eq!(stdio_result, "decline");
 
-    let elicitation_reply = sse.1.elicitation_events()[0].reply.clone();
+    let elicitation_reply = sse.1.elicitation_events()[0].clone();
     assert_eq!(elicitation_reply.action, "decline");
     assert!(!elicitation_reply.request_id.is_empty());
     assert_eq!(
@@ -121,8 +121,8 @@ async fn all_transports_and_reverse_elicitation() {
     );
     assert_eq!(http.1.elicitation_events()[0].source.server, "docs");
     assert_eq!(sse.1.elicitation_events()[0].source.session_id, "sess-sse");
-    assert_eq!(stdio.1.elicitation_events()[0].reply.action, "decline");
-    assert_eq!(http.1.elicitation_events()[0].reply.action, "decline");
+    assert_eq!(stdio.1.elicitation_events()[0].action, "decline");
+    assert_eq!(http.1.elicitation_events()[0].action, "decline");
 
     assert!(matches!(stdio.2, McpError::Cancelled));
     assert!(matches!(http.2, McpError::Cancelled));
