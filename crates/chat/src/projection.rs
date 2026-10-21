@@ -372,6 +372,17 @@ impl ProjectionJournal {
             .collect())
     }
 
+    /// Reserve and read a live journal under the same writer mutex. Preflight
+    /// and snapshot cannot observe two different lengths while an actor emits.
+    pub fn snapshot_reserved(session:&Path,budget:&std::sync::Arc<protocol::ContentBudget>)->ChatResult<(Vec<DisplayRecord>,protocol::ContentReservation)> {
+        let _io=JOURNAL_IO.lock().unwrap_or_else(|e|e.into_inner());
+        let snapshot=budget.snapshot();
+        let (bytes,cap)=projection_replay_bound(session,snapshot.max_bytes.saturating_sub(snapshot.bytes))?;
+        let hold=budget.try_reserve(0,bytes).map_err(|_|ChatError::ContentBudgetExceeded)?;
+        let rows=read_lines_impl(&projection_path(session),Some(cap))?.into_iter().filter_map(|line|match line{JournalLine::Record{id,kind,source,payload,..}=>Some(DisplayRecord{id,kind,source,payload}),_=>None}).collect();
+        Ok((rows,hold))
+    }
+
     pub async fn snapshot_bounded(&self, cap: u64) -> ChatResult<Vec<DisplayRecord>> {
         let _io = JOURNAL_IO.lock().unwrap_or_else(|error| error.into_inner());
         Ok(read_lines_impl(&self.path, Some(cap))?

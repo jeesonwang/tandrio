@@ -24,7 +24,7 @@ use tools::{NativeFileBackend, SessionPolicy};
 use crate::agent::build_router;
 use crate::error::{AcpResult, ProtocolError};
 use crate::factory::{
-    FactoryContext, ProviderOverlaySnapshot, SessionBindings, SessionFactory, SessionStart,
+    FactoryContext, SessionBindings, SessionFactory, SessionStart,
 };
 use crate::limits::ServerLimits;
 use crate::mcp::CancelResource;
@@ -89,6 +89,7 @@ pub(crate) struct GatewayInner {
     shared_helper_root: Mutex<Option<PathBuf>>,
     phase: Mutex<Phase>,
     pub generation: AtomicU64,
+    pub catalog: Arc<crate::factory::CatalogAccess>,
     pub pending_reverse: Arc<AtomicUsize>,
     pub cancels: AtomicUsize,
     pub capabilities: Mutex<Value>,
@@ -162,6 +163,7 @@ impl Gateway {
             shared_helper_root: Mutex::new(None),
             phase: Mutex::new(Phase::New),
             generation: AtomicU64::new(0),
+                catalog:Arc::new(crate::factory::CatalogAccess::default()),
             pending_reverse,
             cancels: AtomicUsize::new(0),
             capabilities: Mutex::new(Value::Null),
@@ -303,6 +305,7 @@ pub struct ClientPeer {
 }
 
 impl ClientPeer {
+    pub(crate) async fn barrier(&self,tickets:&[WriteTicket])->AcpResult<()> {self.outbox.barrier(tickets).await}
     /// Register the reverse-request resource before the connection task sends it.
     pub async fn request(
         &self,
@@ -513,6 +516,8 @@ impl GatewayInner {
             Phase::Ready { flavor } => flavor,
             _ => crate::protocol::ProtocolFlavor::V1,
         };
+        let native=flavor==crate::ProtocolFlavor::V2 || self.capabilities.lock().expect("capabilities").pointer("/subagents").is_some_and(Value::is_object);
+        *permit.subagents.lock().expect("subagents")=Some(Arc::new(crate::subagents::SubagentProjection::new(flavor,native,self.peer.clone(),self.content.clone())));
         let permission = Arc::new(crate::permission::AcpPermission::new(
             Arc::clone(&permit),
             self.peer.clone(),
@@ -523,6 +528,8 @@ impl GatewayInner {
             self.shutdown.clone(),
         ));
         Ok(SessionBindings {
+            catalog:self.catalog.clone(),
+            resident_budget:None,
             flavor,
             workspace: workspace.clone(),
             backends: ToolBackends {
@@ -612,7 +619,7 @@ impl GatewayInner {
         SessionStart {
             context: FactoryContext {
                 connection: self.connection_id,
-                providers: ProviderOverlaySnapshot::default(),
+                providers: self.catalog.snapshot(),
                 auth_generation: self.generation.load(Ordering::SeqCst),
             },
             workspace,

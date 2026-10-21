@@ -106,6 +106,24 @@ pub struct SubagentSnapshot {
     pub follow_up: Option<SubagentDelivery>,
 }
 
+/// Authoritative read-only association; presentation snapshots do not confer authority.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentAssociation {
+    pub parent_history_path: std::path::PathBuf,
+    pub parent_native_id: String,
+    pub agent_id: String,
+    pub native_id: Option<String>,
+    pub history_path: Option<std::path::PathBuf>,
+    pub history_only: bool,
+    pub cancellable: bool,
+    pub active_turn_id:Option<String>,
+    pub snapshot: SubagentSnapshot,
+}
+pub struct SubagentAssociations {
+    pub entries: Vec<SubagentAssociation>,
+    pub reservations: Vec<protocol::ContentReservation>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SubagentError {
     #[error("invalid arguments: {0}")]
@@ -132,6 +150,12 @@ pub enum SubagentError {
 
 #[async_trait]
 pub trait SubagentControl: Send + Sync {
+    async fn associations(&self, _budget: Option<Arc<protocol::ContentBudget>>) -> Result<SubagentAssociations, SubagentError> {
+        Ok(SubagentAssociations { entries: Vec::new(), reservations: Vec::new() })
+    }
+
+    fn association_transcript(&self, _association: &SubagentAssociation, _budget: &Arc<protocol::ContentBudget>) -> Result<(Vec<ConversationItem>, protocol::ContentReservation), SubagentError> { Err(SubagentError::NotFound) }
+
     async fn freeze_for_fork(
         &self,
         _budget: Option<std::sync::Arc<protocol::ContentBudget>>,

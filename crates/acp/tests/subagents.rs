@@ -1,0 +1,3778 @@
+mod common;
+use acp::{ProtocolFlavor, SessionFactory};
+use common::runtime::AcpTestRig;
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+
+struct Factory {
+    catalogs: Mutex<Vec<Arc<acp::CatalogAccess>>>,
+    inner: acp::ShellSessionFactory,
+    handles: Mutex<Vec<Arc<shell::SessionHandle>>>,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+#[async_trait::async_trait]
+impl SessionFactory for Factory {
+    fn storage(&self) -> Option<chat::SessionStorageLayout> {
+        self.inner.storage()
+    }
+    async fn prepare(&self, s: &acp::SessionStart, b: &acp::SessionBindings) -> acp::AcpResult<()> {
+        self.inner.prepare(s, b).await
+    }
+    async fn create(
+        &self,
+        s: acp::SessionStart,
+        b: acp::SessionBindings,
+    ) -> acp::AcpResult<acp::RuntimeSession> {
+        self.catalogs.lock().unwrap().push(b.catalog.clone());
+        let r = self.inner.create(s, b).await?;
+        self.handles.lock().unwrap().push(r.handle.clone());
+        Ok(r)
+    }
+    async fn catalog(&self, c: &acp::FactoryContext) -> acp::AcpResult<Vec<shell::RouteSnapshot>> {
+        self.inner.catalog(c).await
+    }
+}
+async fn rig(flavor: ProtocolFlavor, native: bool) -> (AcpTestRig, Arc<Factory>) {
+    rig_limited(flavor, native, acp::ServerLimits::default()).await
+}
+async fn rig_limited(
+    flavor: ProtocolFlavor,
+    native: bool,
+    limits: acp::ServerLimits,
+) -> (AcpTestRig, Arc<Factory>) {
+    let home = tempfile::tempdir().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let st = started.clone();
+    let rel = release.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let f = Arc::new(Factory {
+        catalogs: Mutex::new(vec![]),
+        inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_subagents()
+        .with_route(test_route())
+        .with_sampler_factory(move || {
+            if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return sampler::scripted_handle(vec![sampler::ScriptedResponse::Gated {
+                    started: st.clone(),
+                    release: rel.clone(),
+                    events: vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("ROOT ONLY", vec![]),
+                    }],
+                }])
+                .0;
+            }
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: "CHILD ONLY".into(),
+                },
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("CHILD ONLY", vec![]),
+                },
+            ])])
+            .0
+        }),
+        handles: Mutex::new(vec![]),
+        started,
+        release,
+    });
+    let mut r = AcpTestRig::start_with_factory(flavor, limits, f.clone(), home).await;
+    if native {
+        r.set_client_capabilities(json!({"subagents":{}}));
+    } else {
+        r.set_client_capabilities(json!({"session":{"subagents":{}}}));
+    }
+    r.initialize().await;
+    (r, f)
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_announcement_and_idle_transcript_routing() {
+    for (flavor, native) in [
+        (ProtocolFlavor::V1, true),
+        (ProtocolFlavor::V1, false),
+        (ProtocolFlavor::V2, true),
+        (ProtocolFlavor::V2, false),
+    ] {
+        let (mut r, f) = rig(flavor, native).await;
+        let root = r.open_session().await;
+        let prompt = r
+            .begin_call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":"root task"}]}),
+            )
+            .await;
+        f.started.notified().await;
+        let h = f.handles.lock().unwrap()[0].clone();
+        let control = h.subagent_control().unwrap();
+        let spawned = control
+            .spawn(
+                "child task".into(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let rows = control.snapshots().await.unwrap();
+                if rows.iter().any(|s| {
+                    s.agent_id == spawned.agent_id && s.status == tools::SubagentStatus::Completed
+                }) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await
+            }
+        })
+        .await
+        .unwrap();
+        f.release.notify_one();
+        let _ = r.wait_id(&prompt).await;
+        let _ = r.collect().await;
+        let rows = &r.trace().frames;
+        let updates: Vec<_> = rows
+            .iter()
+            .filter(|v| v["method"] == "session/update")
+            .collect();
+        assert!(
+            updates.iter().any(|v| v.to_string().contains("CHILD ONLY")),
+            "child transcript missing: {updates:?}"
+        );
+        if native || flavor == ProtocolFlavor::V2 {
+            let pos = updates
+                .iter()
+                .position(|v| v["params"]["update"]["sessionUpdate"] == "subagent_update")
+                .expect("direct parent declaration");
+            assert_eq!(updates[pos]["params"]["sessionId"], root);
+            let child = updates[pos]["params"]["update"]["sessionId"]
+                .as_str()
+                .unwrap();
+            let text = updates
+                .iter()
+                .position(|v| v.to_string().contains("CHILD ONLY"))
+                .unwrap();
+            assert!(pos < text);
+            assert_eq!(updates[text]["params"]["sessionId"], child);
+        } else {
+            assert!(updates
+                .iter()
+                .filter(|v| v.to_string().contains("CHILD ONLY"))
+                .all(|v| v["params"]["update"]["sessionUpdate"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("tool_call")));
+        }
+        h.shutdown_subagents().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resident_limit_includes_roots_and_child_actors() {
+    let limits = acp::ServerLimits {
+        resident_sessions: 2,
+        ..Default::default()
+    };
+    let (mut r, f) = rig_limited(ProtocolFlavor::V1, true, limits).await;
+    let root = r.open_session().await;
+    let second = r.open_session().await;
+    let prompt = r
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"hold parent"}]}),
+        )
+        .await;
+    f.started.notified().await;
+    let h = f.handles.lock().unwrap()[0].clone();
+    let c = h.subagent_control().unwrap();
+    let result = c
+        .spawn(
+            "exceeds actual residency".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "root plus root already exhaust resident budget; got {result:?}"
+    );
+    let close = r.call("session/close", json!({"sessionId":second})).await;
+    assert!(close.get("result").is_some(), "{close}");
+    let child = c
+        .spawn(
+            "released slot".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(child.resident);
+    f.release.notify_one();
+    r.wait_id(&prompt).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fork_load_preserves_child_identity_and_never_reexecutes() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let (mut r, f) = rig(flavor, true).await;
+        let root = r.open_session().await;
+        let prompt = r
+            .begin_call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+            )
+            .await;
+        f.started.notified().await;
+        let h = f.handles.lock().unwrap()[0].clone();
+        let c = h.subagent_control().unwrap();
+        c.spawn(
+            "historical child".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if c.snapshots()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|s| s.status == tools::SubagentStatus::Completed)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await
+            }
+        })
+        .await
+        .unwrap();
+        f.release.notify_one();
+        r.wait_id(&prompt).await;
+        let _ = r.collect().await;
+        let source_child = r
+            .trace()
+            .frames
+            .iter()
+            .find(|v| v["params"]["update"]["sessionUpdate"] == "subagent_update")
+            .unwrap()["params"]["update"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let cwd = r.cwd().to_path_buf();
+        let mut branch_children = std::collections::HashSet::new();
+        for _branch in 0..2 {
+            let branch = r
+                .call(
+                    "session/fork",
+                    json!({"sessionId":root,"cwd":cwd,"mcpServers":[]}),
+                )
+                .await;
+            let branch = branch["result"]["sessionId"].as_str().unwrap().to_string();
+            let mut previous = None;
+            for replay in [true, false, true] {
+                let method = if replay && flavor == ProtocolFlavor::V1 {
+                    "session/load"
+                } else {
+                    "session/resume"
+                };
+                let mut params = json!({"sessionId":branch,"cwd":cwd,"mcpServers":[]});
+                if replay && flavor == ProtocolFlavor::V2 {
+                    params["replayFrom"] = json!({"type":"start"});
+                }
+                let begin = r.trace().frames.len();
+                let loaded = r.call(method, params).await;
+                assert!(loaded.get("result").is_some(), "{loaded}");
+                if !replay {
+                    assert!(f
+                        .handles
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .subagents()
+                        .await
+                        .unwrap()
+                        .iter()
+                        .all(|s| !s.resident && !s.reloadable));
+                    continue;
+                }
+                let trace = &r.trace().frames[begin..];
+                let declared = trace
+                    .iter()
+                    .find(|v| v["params"]["update"]["sessionUpdate"] == "subagent_update")
+                    .expect("fork must replay child association");
+                let id = declared["params"]["update"]["sessionId"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                assert_ne!(id, source_child);
+                assert!(declared["params"]["update"]["capabilities"]["cancel"].is_null());
+                if let Some(old) = previous {
+                    assert_eq!(id, old)
+                } else {
+                    assert!(
+                        branch_children.insert(id.clone()),
+                        "fork branches must have distinct child identities"
+                    );
+                }
+                previous = Some(id.clone());
+                assert!(trace.iter().any(
+                    |v| v["params"]["sessionId"] == id && v.to_string().contains("CHILD ONLY")
+                ));
+                let loaded_handle = f.handles.lock().unwrap().last().unwrap().clone();
+                assert!(loaded_handle
+                    .subagents()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|s| !s.resident && !s.reloadable));
+            }
+        }
+    }
+}
+
+async fn rig_scripts(
+    flavor: ProtocolFlavor,
+    native: bool,
+    children: Vec<Vec<sampler::ScriptedResponse>>,
+) -> (AcpTestRig, Arc<Factory>) {
+    let home = tempfile::tempdir().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let st = started.clone();
+    let rel = release.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let scripts = Mutex::new(std::collections::VecDeque::from(children));
+    let f = Arc::new(Factory {
+        catalogs: Mutex::new(vec![]),
+        inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_subagents()
+        .with_route(test_route())
+        .with_sampler_factory(move || {
+            let scripts = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                vec![
+                    sampler::ScriptedResponse::Gated {
+                        started: st.clone(),
+                        release: rel.clone(),
+                        events: vec![sampler::SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: protocol::ConversationResponse::assistant(
+                                "ROOT ONLY",
+                                vec![],
+                            ),
+                        }],
+                    },
+                    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant(
+                            "ROOT CONTINUES",
+                            vec![],
+                        ),
+                    }]),
+                ]
+            } else {
+                scripts.lock().unwrap().pop_front().unwrap_or_default()
+            };
+            sampler::scripted_handle(scripts).0
+        }),
+        handles: Mutex::new(vec![]),
+        started,
+        release,
+    });
+    let mut r =
+        AcpTestRig::start_with_factory(flavor, acp::ServerLimits::default(), f.clone(), home).await;
+    if native {
+        r.set_client_capabilities(json!({"subagents":{}}));
+    }
+    r.initialize().await;
+    (r, f)
+}
+fn tool_response() -> Vec<sampler::SamplingEvent> {
+    vec![sampler::SamplingEvent::Completed {
+        request_id: String::new(),
+        response: protocol::ConversationResponse::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "same-provider-call".into(),
+                name: "bash".into(),
+                arguments: json!({"command":"touch child-permission-executed"}).to_string(),
+            }],
+        ),
+    }]
+}
+async fn permission_frame(r: &mut AcpTestRig) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let _ = r.collect().await;
+            if let Some(v) = r
+                .trace()
+                .frames
+                .iter()
+                .find(|v| v["method"] == "session/request_permission")
+            {
+                return v.clone();
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parent_idle_child_permission_has_same_display_id_and_cancel_is_targeted() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let child_start = Arc::new(tokio::sync::Notify::new());
+        let child_release = Arc::new(tokio::sync::Notify::new());
+        let (mut r, f) = rig_scripts(
+            flavor,
+            true,
+            vec![
+                vec![sampler::ScriptedResponse::Gated {
+                    started: child_start.clone(),
+                    release: child_release.clone(),
+                    events: tool_response(),
+                }],
+                vec![sampler::ScriptedResponse::HangUntilCancel],
+            ],
+        )
+        .await;
+        let root = r.open_session().await;
+        let prompt = r
+            .begin_call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+            )
+            .await;
+        f.started.notified().await;
+        let h = f.handles.lock().unwrap()[0].clone();
+        let c = h.subagent_control().unwrap();
+        let target = c
+            .spawn("target".into(), &tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        let sibling = c
+            .spawn(
+                "sibling".into(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        child_start.notified().await;
+        f.release.notify_one();
+        r.wait_id(&prompt).await;
+        child_release.notify_one();
+        let permission = permission_frame(&mut r).await;
+        let id = permission["params"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(id, root);
+        let frames = &r.trace().frames;
+        let announce = frames
+            .iter()
+            .position(|v| {
+                v["params"]["update"]["sessionUpdate"] == "subagent_update"
+                    && v["params"]["update"]["sessionId"] == id
+            })
+            .unwrap();
+        let request = frames.iter().position(|v| v == &permission).unwrap();
+        assert!(announce < request);
+        let call = if flavor == ProtocolFlavor::V1 {
+            &permission["params"]["toolCall"]["toolCallId"]
+        } else {
+            &permission["params"]["subject"]["toolCall"]["toolCallId"]
+        };
+        assert!(call.is_string(), "{permission}");
+        assert_ne!(call, "same-provider-call");
+        let call = call.clone();
+        let matched = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if r.trace().frames.iter().any(|v| {
+                    v["params"]["sessionId"] == id && v["params"]["update"]["toolCallId"] == call
+                }) {
+                    break;
+                }
+                let _ = r.collect().await;
+            }
+        })
+        .await;
+        assert!(
+            matched.is_ok(),
+            "permission/tool display id mismatch {flavor:?} {permission} {:?}",
+            r.trace().frames
+        );
+        for method in [
+            "session/prompt",
+            "session/set_config_option",
+            "session/close",
+        ] {
+            let result=r.call(method,json!({"sessionId":id,"prompt":[{"type":"text","text":"forbidden"}],"configId":"mode","type":"id","value":"bypass"})).await;
+            assert!(
+                result.get("error").is_some(),
+                "child operation unexpectedly permitted: {result}"
+            );
+        }
+        r.notify("session/cancel", json!({"sessionId":id})).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let rows = c.snapshots().await.unwrap();
+                if rows.iter().any(|s| {
+                    s.agent_id == target.agent_id && s.status == tools::SubagentStatus::Cancelled
+                }) {
+                    assert!(rows.iter().any(|s| s.agent_id == sibling.agent_id
+                        && s.status == tools::SubagentStatus::Running));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await
+            }
+        })
+        .await
+        .unwrap();
+        let late = json!({"outcome":{"outcome":"selected","optionId":"allow-once"}});
+        r.reply(permission["id"].as_str().unwrap(), late).await;
+        assert!(!r.cwd().join("child-permission-executed").exists());
+        assert!(r
+            .call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":"root continues"}]})
+            )
+            .await
+            .get("result")
+            .is_some());
+        h.shutdown_subagents().await.unwrap();
+    }
+}
+
+fn test_route() -> shell::RouteSnapshot {
+    shell::RouteSnapshot {
+        route_name: "local".into(),
+        model_id: "nanobuild".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            api_key: None,
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "nanobuild".into(),
+            context_window: 8_192,
+            max_completion_tokens: 1_024,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: false,
+        },
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: std::collections::BTreeMap::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn catalog_disable_rechecks_reused_child_and_queued_turn_without_changing_running_snapshot() {
+    let start = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let done = || {
+        vec![
+            sampler::SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "CHILD OWN SNAPSHOT".into(),
+            },
+            sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("CHILD OWN SNAPSHOT", vec![]),
+            },
+        ]
+    };
+    let (mut r, f) = rig_scripts(
+        ProtocolFlavor::V1,
+        true,
+        vec![vec![
+            sampler::ScriptedResponse::Gated {
+                started: start.clone(),
+                release: release.clone(),
+                events: done(),
+            },
+            sampler::ScriptedResponse::Events(done()),
+        ]],
+    )
+    .await;
+    let root = r.open_session().await;
+    let prompt = r
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    f.started.notified().await;
+    let h = f.handles.lock().unwrap()[0].clone();
+    let c = h.subagent_control().unwrap();
+    let child = c
+        .spawn("first".into(), &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
+    start.notified().await;
+    let catalog = f.catalogs.lock().unwrap()[0].clone();
+    catalog.set_provider_disabled("local", true);
+    c.send_message(
+        &child.agent_id,
+        "queued after disable".into(),
+        tools::SubagentDelivery::Queue,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let rows = c.snapshots().await.unwrap();
+            if rows
+                .iter()
+                .any(|s| s.agent_id == child.agent_id && s.status == tools::SubagentStatus::Failed)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await
+        }
+    })
+    .await
+    .expect("disabled queued turn must fail without sampling");
+    let _ = r.collect().await;
+    assert!(
+        r.trace()
+            .frames
+            .iter()
+            .any(|v| v.to_string().contains("CHILD OWN SNAPSHOT")),
+        "running child retains its snapshot"
+    );
+    let declared = r
+        .trace()
+        .frames
+        .iter()
+        .find(|v| v["params"]["update"]["sessionUpdate"] == "subagent_update")
+        .unwrap()["params"]["update"]["sessionId"]
+        .clone();
+    let mut enabled = catalog.snapshot();
+    enabled.disabled.clear();
+    catalog.replace(enabled);
+    c.send_message(
+        &child.agent_id,
+        "reuse same actor".into(),
+        tools::SubagentDelivery::Queue,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if c.snapshots().await.unwrap().iter().any(|s| {
+                s.agent_id == child.agent_id && s.status == tools::SubagentStatus::Completed
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await
+        }
+    })
+    .await
+    .unwrap();
+    let _ = r.collect().await;
+    assert!(r
+        .trace()
+        .frames
+        .iter()
+        .filter(|v| v["params"]["update"]["sessionUpdate"] == "subagent_update")
+        .all(|v| v["params"]["update"]["sessionId"] == declared));
+    f.release.notify_one();
+    r.wait_id(&prompt).await;
+    h.shutdown_subagents().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_foreground_roots_reject_fifth_while_parent_waits_for_background_child() {
+    let home = tempfile::tempdir().unwrap();
+    let child_started = Arc::new(tokio::sync::Notify::new());
+    let child_release = Arc::new(tokio::sync::Notify::new());
+    let child_st = child_started.clone();
+    let child_rel = child_release.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let tool = |name: &str, args: serde_json::Value| {
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: format!("call-{name}"),
+                    name: name.into(),
+                    arguments: args.to_string(),
+                }],
+            ),
+        }])
+    };
+    let root_script = Mutex::new(Some(vec![
+        tool("spawn_subagent", json!({"message":"background"})),
+        tool("wait_subagent", json!({"timeout_ms":30000})),
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("PARENT CHILD DONE", vec![]),
+        }]),
+    ]));
+    let f = Arc::new(Factory {
+        catalogs: Mutex::new(vec![]),
+        handles: Mutex::new(vec![]),
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_subagents()
+        .with_route(test_route())
+        .with_sampler_factory(move || {
+            let scripts = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                root_script.lock().unwrap().take().unwrap()
+            } else {
+                vec![sampler::ScriptedResponse::HangUntilCancel]
+            };
+            sampler::scripted_handle(scripts).0
+        })
+        .with_child_sampler_factory(move |config| {
+            assert_eq!(config.route.route_name, "local");
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::Gated {
+                started: child_st.clone(),
+                release: child_rel.clone(),
+                events: vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("BACKGROUND DONE", vec![]),
+                }],
+            }])
+            .0
+        }),
+    });
+    let mut r = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        f.clone(),
+        home,
+    )
+    .await;
+    r.set_client_capabilities(json!({"subagents":{}}));
+    r.initialize().await;
+    let mut roots = Vec::new();
+    for _ in 0..5 {
+        roots.push(r.open_session().await);
+    }
+    let mut prompts = Vec::new();
+    for root in roots.iter().take(4) {
+        prompts.push(
+            r.begin_call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":"hold foreground"}]}),
+            )
+            .await,
+        );
+    }
+    child_started.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let _ = r.collect().await;
+            if r.trace().frames.iter().any(|v| {
+                v["params"]["update"]["title"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("wait_subagent"))
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let fifth = r
+        .call(
+            "session/prompt",
+            json!({"sessionId":roots[4],"prompt":[{"type":"text","text":"must reject"}]}),
+        )
+        .await;
+    assert!(
+        fifth.get("error").is_some(),
+        "fifth foreground unexpectedly admitted {fifth}"
+    );
+    child_release.notify_one();
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(5), r.wait_id(&prompts[0]))
+        .await
+        .expect("parent waiting for child must not deadlock");
+    assert!(finished.get("result").is_some(), "{finished}");
+    for root in roots.iter().skip(1).take(3) {
+        r.notify("session/cancel", json!({"sessionId":root})).await;
+    }
+    for prompt in prompts.iter().skip(1) {
+        r.wait_id(prompt).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_child_keeps_resident_slot_until_actor_and_writer_stop() {
+    let (mut r, f) = rig_limited(
+        ProtocolFlavor::V1,
+        true,
+        acp::ServerLimits {
+            resident_sessions: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    let root = r.open_session().await;
+    let prompt = r
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    f.started.notified().await;
+    let h = f.handles.lock().unwrap()[0].clone();
+    let c = h.subagent_control().unwrap();
+    c.spawn("child".into(), &tokio_util::sync::CancellationToken::new())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if c.snapshots()
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.status == tools::SubagentStatus::Completed)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await
+        }
+    })
+    .await
+    .unwrap();
+    f.release.notify_one();
+    r.wait_id(&prompt).await;
+    let denied = r
+        .call("session/new", json!({"cwd":r.cwd(),"mcpServers":[]}))
+        .await;
+    assert!(
+        denied.get("error").is_some(),
+        "completed actor still occupies residency {denied}"
+    );
+    h.shutdown_subagents().await.unwrap();
+    let admitted = r
+        .call("session/new", json!({"cwd":r.cwd(),"mcpServers":[]}))
+        .await;
+    assert!(
+        admitted.get("result").is_some(),
+        "confirmed child stop frees its slot {admitted}"
+    );
+}
+
+#[test]
+fn official_subagent_patches_preserve_absent_null_and_replacement() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        for patch in [
+            json!({"sessionUpdate":"subagent_update","sessionId":"child"}),
+            json!({"sessionUpdate":"subagent_update","sessionId":"child","capabilities":null,"state":null}),
+            json!({"sessionUpdate":"subagent_update","sessionId":"child","capabilities":{"cancel":{}},"state":{"state":"running"}}),
+        ] {
+            let encoded = if flavor == ProtocolFlavor::V1 {
+                serde_json::to_value(
+                    serde_json::from_value::<agent_client_protocol::schema::v1::SessionUpdate>(
+                        patch.clone(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            } else {
+                serde_json::to_value(
+                    serde_json::from_value::<agent_client_protocol::schema::v2::SessionUpdate>(
+                        patch.clone(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                encoded, patch,
+                "official optional fields must preserve three distinct patch states"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn load_large_legacy_tree_declares_direct_parents_without_resident_children() {
+    let (mut r, f) = rig_limited(
+        ProtocolFlavor::V1,
+        true,
+        acp::ServerLimits {
+            resident_sessions: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    let root = r.open_session().await;
+    let prompt = r
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    f.started.notified().await;
+    let h = f.handles.lock().unwrap()[0].clone();
+    let c = h.subagent_control().unwrap();
+    let child = c
+        .spawn(
+            "seed child".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if c.snapshots()
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.status == tools::SubagentStatus::Completed)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await
+        }
+    })
+    .await
+    .unwrap();
+    f.release.notify_one();
+    r.wait_id(&prompt).await;
+    let rootpath = h.session_path();
+    let childpath = std::path::PathBuf::from(
+        c.snapshots().await.unwrap()[0]
+            .session_path
+            .clone()
+            .unwrap(),
+    );
+    let directory = childpath.parent().unwrap().to_path_buf();
+    assert!(r
+        .call("session/close", json!({"sessionId":root}))
+        .await
+        .get("result")
+        .is_some());
+    let mut template: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(directory.join(format!("{}.meta.json", child.agent_id))).unwrap(),
+    )
+    .unwrap();
+    let bytes = std::fs::read(&childpath).unwrap();
+    template["history_only"] = json!(true);
+    template["resident"] = json!(false);
+    template["reloadable"] = json!(false);
+    template["snapshot"]["resident"] = json!(false);
+    template["snapshot"]["reloadable"] = json!(false);
+    for n in 0..70 {
+        let (native, path) = chat::create_session_file(&directory).unwrap();
+        let agent = format!("{n:032x}");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut record = template.clone();
+        record["parent_session_id"] = json!(root);
+        record["snapshot"]["agent_id"] = json!(agent);
+        record["snapshot"]["session_path"] = json!(path);
+        record["snapshot"]["task_line"] = json!(format!("history-{n}"));
+        std::fs::write(
+            directory.join(format!("{agent}.meta.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        if n == 0 {
+            let grand_dir = directory.join("subagents").join(&native);
+            std::fs::create_dir_all(&grand_dir).unwrap();
+            let grand_path = grand_dir.join(format!("{native}.jsonl"));
+            std::fs::write(&grand_path, &bytes).unwrap();
+            record["parent_session_id"] = json!(native);
+            record["depth"] = json!(2);
+            record["snapshot"]["session_path"] = json!(grand_path);
+            record["snapshot"]["task_line"] = json!("grandchild duplicate native and manager ids");
+            std::fs::write(
+                grand_dir.join(format!("{agent}.meta.json")),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    let begin = r.trace().frames.len();
+    let loaded = r
+        .call(
+            "session/load",
+            json!({"sessionId":root,"cwd":r.cwd(),"mcpServers":[]}),
+        )
+        .await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let frames = &r.trace().frames[begin..];
+    let declarations: Vec<_> = frames
+        .iter()
+        .filter(|v| v["params"]["update"]["sessionUpdate"] == "subagent_update")
+        .collect();
+    assert_eq!(
+        declarations.len(),
+        72,
+        "must read beyond display snapshot's 64 limit"
+    );
+    let parent = declarations
+        .iter()
+        .find(|v| v["params"]["update"]["title"] == "history-0")
+        .unwrap()["params"]["update"]["sessionId"]
+        .clone();
+    let grand = declarations
+        .iter()
+        .find(|v| v["params"]["update"]["title"] == "grandchild duplicate native and manager ids")
+        .unwrap();
+    assert_eq!(grand["params"]["sessionId"], parent);
+    assert_ne!(grand["params"]["update"]["sessionId"], parent);
+    let grand_id = &grand["params"]["update"]["sessionId"];
+    assert!(frames
+        .iter()
+        .any(|v| v["params"]["sessionId"] == *grand_id && v.to_string().contains("CHILD ONLY")));
+    assert!(declarations
+        .iter()
+        .all(|v| v["params"]["update"]["capabilities"].is_null()));
+    let restored = f.handles.lock().unwrap().last().unwrap().clone();
+    assert!(restored
+        .subagents()
+        .await
+        .unwrap()
+        .iter()
+        .all(|s| !s.resident && !s.reloadable));
+    assert!(
+        r.call("session/new", json!({"cwd":r.cwd(),"mcpServers":[]}))
+            .await
+            .get("result")
+            .is_some(),
+        "72 history children must consume no actor slots"
+    );
+    assert!(rootpath.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_reuse_waits_for_real_outer_writer_receipt() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let first = Arc::new(tokio::sync::Notify::new());
+        let first_release = Arc::new(tokio::sync::Notify::new());
+        let second = Arc::new(tokio::sync::Notify::new());
+        let second_release = Arc::new(tokio::sync::Notify::new());
+        let done = || {
+            vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("child finished", vec![]),
+            }]
+        };
+        let (mut r, f) = rig_scripts(
+            flavor,
+            true,
+            vec![vec![
+                sampler::ScriptedResponse::Gated {
+                    started: first.clone(),
+                    release: first_release.clone(),
+                    events: done(),
+                },
+                sampler::ScriptedResponse::Gated {
+                    started: second.clone(),
+                    release: second_release.clone(),
+                    events: done(),
+                },
+            ]],
+        )
+        .await;
+        let root = r.open_session().await;
+        let prompt = r
+            .begin_call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+            )
+            .await;
+        f.started.notified().await;
+        let h = f.handles.lock().unwrap()[0].clone();
+        let c = h.subagent_control().unwrap();
+        let child = c
+            .spawn(
+                "first turn".into(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        first.notified().await;
+        let _ = r.collect().await;
+        let gate = r.gate();
+        gate.pause();
+        c.send_message(
+            &child.agent_id,
+            "second turn".into(),
+            tools::SubagentDelivery::Queue,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        first_release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), second.notified())
+                .await
+                .is_err(),
+            "child must not reuse before outer bytes written"
+        );
+        assert!(
+            r.content_bytes() > 0,
+            "unwritten child content remains charged"
+        );
+        gate.resume();
+        tokio::time::timeout(std::time::Duration::from_secs(5), second.notified())
+            .await
+            .expect("written terminal releases next child turn");
+        second_release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if c.snapshots()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|s| s.status == tools::SubagentStatus::Completed)
+                {
+                    break;
+                }
+                let _ = r.collect().await;
+            }
+        })
+        .await
+        .unwrap();
+        f.release.notify_one();
+        r.wait_id(&prompt).await;
+        h.shutdown_subagents().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generic_client_child_permission_uses_known_root_and_child_tool_display_id() {
+    let start = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (mut r, f) = rig_scripts(
+        ProtocolFlavor::V1,
+        false,
+        vec![vec![sampler::ScriptedResponse::Gated {
+            started: start.clone(),
+            release: release.clone(),
+            events: tool_response(),
+        }]],
+    )
+    .await;
+    let root = r.open_session().await;
+    let prompt = r
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    f.started.notified().await;
+    let h = f.handles.lock().unwrap()[0].clone();
+    let c = h.subagent_control().unwrap();
+    let child = c
+        .spawn(
+            "generic child".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    start.notified().await;
+    f.release.notify_one();
+    r.wait_id(&prompt).await;
+    release.notify_one();
+    let permission = permission_frame(&mut r).await;
+    assert_eq!(permission["params"]["sessionId"], root);
+    let call = permission["params"]["toolCall"]["toolCallId"].clone();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let _ = r.collect().await;
+            if r.trace().frames.iter().any(|v| {
+                v["params"]["sessionId"] == root && v["params"]["update"]["toolCallId"] == call
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(r
+        .trace()
+        .frames
+        .iter()
+        .all(|v| v["params"]["update"]["sessionUpdate"] != "subagent_update"));
+    assert_ne!(call, "same-provider-call");
+    c.interrupt(&child.agent_id).await.unwrap();
+    h.shutdown_subagents().await.unwrap();
+    assert!(r
+        .call("session/close", json!({"sessionId":root}))
+        .await
+        .get("result")
+        .is_some());
+}
+
+#[test]
+fn provider_overlay_debug_redacts_endpoint_credentials() {
+    let overlay = acp::ProviderEndpointOverride {
+        api_type: "responses".into(),
+        base_url: "https://user:URL_CANARY@host.invalid/?token=QUERY_CANARY".into(),
+        headers: acp::SecretHeaders::from_pairs(vec![(
+            "Authorization".into(),
+            "HEADER_CANARY".into(),
+        )]),
+    };
+    let text = format!("{overlay:?}");
+    for secret in [
+        "URL_CANARY",
+        "QUERY_CANARY",
+        "HEADER_CANARY",
+        "host.invalid",
+    ] {
+        assert!(!text.contains(secret), "Debug exposed {secret}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_writer_failure_retains_credit_and_close_retry_retires_owner() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let first = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let next = Arc::new(tokio::sync::Notify::new());
+        let (mut r, f) = rig_scripts(
+            flavor,
+            true,
+            vec![vec![
+                sampler::ScriptedResponse::Gated {
+                    started: first.clone(),
+                    release: release.clone(),
+                    events: vec![
+                        sampler::SamplingEvent::TextDelta {
+                            request_id: String::new(),
+                            text: "pending child bytes".repeat(1024),
+                        },
+                        sampler::SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: protocol::ConversationResponse::assistant("done", vec![]),
+                        },
+                    ],
+                },
+                sampler::ScriptedResponse::Gated {
+                    started: next.clone(),
+                    release: Arc::new(tokio::sync::Notify::new()),
+                    events: vec![],
+                },
+            ]],
+        )
+        .await;
+        let root = r.open_session().await;
+        let prompt = r
+            .begin_call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+            )
+            .await;
+        f.started.notified().await;
+        let h = f.handles.lock().unwrap()[0].clone();
+        let c = h.subagent_control().unwrap();
+        let child = c
+            .spawn("first".into(), &tokio_util::sync::CancellationToken::new())
+            .await
+            .unwrap();
+        first.notified().await;
+        c.send_message(
+            &child.agent_id,
+            "must never run".into(),
+            tools::SubagentDelivery::Queue,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        f.release.notify_one();
+        r.wait_id(&prompt).await;
+        let cell = r.gateway().lifecycle().session(&root).unwrap();
+        r.gate().pause();
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(13), async {
+            while cell.consumer_failure().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await
+            }
+        })
+        .await
+        .expect("real child barrier must time out");
+        assert!(r.content_bytes() > 0);
+        assert!(r.outbox_queued_bytes() > 0);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), next.notified())
+                .await
+                .is_err()
+        );
+        let error = tokio::time::timeout(std::time::Duration::from_secs(12), cell.close())
+            .await
+            .expect("bounded close")
+            .expect_err("unconfirmed bytes cannot retire owner");
+        assert!(error.message.contains("not confirmed"), "{error:?}");
+        assert!(r.content_bytes() > 0);
+        assert_eq!(r.session_count(), 1);
+        r.gate().resume();
+        let closed = cell.close().await;
+        assert!(closed.is_ok(), "{closed:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while r.content_bytes() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await
+            }
+        })
+        .await
+        .expect(
+            "confirmed close releases projection and child source guards even with retained handle",
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identical_provider_call_ids_are_scoped_to_root_and_each_child() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let home = tempfile::tempdir().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let st = started.clone();
+        let rel = release.clone();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let f = Arc::new(Factory {
+            catalogs: Mutex::new(vec![]),
+            handles: Mutex::new(vec![]),
+            started,
+            release,
+            inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+                root: home.path().into(),
+            })
+            .with_subagents()
+            .with_route(test_route())
+            .with_sampler_factory(move || {
+                let first = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                sampler::scripted_handle(vec![if first {
+                    sampler::ScriptedResponse::Gated {
+                        started: st.clone(),
+                        release: rel.clone(),
+                        events: tool_response(),
+                    }
+                } else {
+                    sampler::ScriptedResponse::Events(tool_response())
+                }])
+                .0
+            }),
+        });
+        let mut r =
+            AcpTestRig::start_with_factory(flavor, acp::ServerLimits::default(), f.clone(), home)
+                .await;
+        r.set_client_capabilities(json!({"subagents":{}}));
+        r.initialize().await;
+        let root = r.open_session().await;
+        let prompt = r
+            .begin_call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+            )
+            .await;
+        f.started.notified().await;
+        let h = f.handles.lock().unwrap()[0].clone();
+        let c = h.subagent_control().unwrap();
+        for n in 0..2 {
+            c.spawn(
+                format!("child {n}"),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        }
+        f.release.notify_one();
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let _ = r.collect().await;
+                let requests: Vec<_> = r
+                    .trace()
+                    .frames
+                    .iter()
+                    .filter(|v| v["method"] == "session/request_permission")
+                    .cloned()
+                    .collect();
+                if requests.len() == 3 {
+                    break requests;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let mut ids = std::collections::HashSet::new();
+        let mut sessions = std::collections::HashSet::new();
+        for request in requests {
+            let session = request["params"]["sessionId"].clone();
+            let call = if flavor == ProtocolFlavor::V1 {
+                request["params"]["toolCall"]["toolCallId"].clone()
+            } else {
+                request["params"]["subject"]["toolCall"]["toolCallId"].clone()
+            };
+            assert!(ids.insert(call.as_str().unwrap().to_string()));
+            sessions.insert(session.as_str().unwrap().to_string());
+            assert_ne!(call, "same-provider-call");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let _ = r.collect().await;
+                    if r.trace().frames.iter().any(|v| {
+                        v["params"]["sessionId"] == session
+                            && v["params"]["update"]["toolCallId"] == call
+                    }) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(sessions.len(), 3);
+        assert!(sessions.contains(&root));
+        h.shutdown_subagents().await.unwrap();
+        r.notify("session/cancel", json!({"sessionId":root})).await;
+        r.wait_id(&prompt).await;
+        assert!(!r.cwd().join("child-permission-executed").exists());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabled_new_child_is_rejected_before_sampler_construction() {
+    let home = tempfile::tempdir().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let st = started.clone();
+    let rel = release.clone();
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe = made.clone();
+    let f = Arc::new(Factory {
+        catalogs: Mutex::new(vec![]),
+        handles: Mutex::new(vec![]),
+        started,
+        release,
+        inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_subagents()
+        .with_route(test_route())
+        .with_sampler_factory(move || {
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::Gated {
+                started: st.clone(),
+                release: rel.clone(),
+                events: vec![],
+            }])
+            .0
+        })
+        .with_child_sampler_factory(move |config| {
+            assert_eq!(config.route.route_name, "local");
+            probe.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::HangUntilCancel]).0
+        }),
+    });
+    let mut r = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        f.clone(),
+        home,
+    )
+    .await;
+    r.set_client_capabilities(json!({"subagents":{}}));
+    r.initialize().await;
+    let root = r.open_session().await;
+    let prompt = r
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    f.started.notified().await;
+    let h = f.handles.lock().unwrap()[0].clone();
+    let c = h.subagent_control().unwrap();
+    let catalog = f.catalogs.lock().unwrap()[0].clone();
+    catalog.set_provider_disabled("local", true);
+    let result = c
+        .spawn(
+            "disabled child".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(
+        made.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "disabled directory must prevent discovery/sampler construction"
+    );
+    catalog.set_provider_disabled("local", false);
+    c.spawn(
+        "enabled child".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+    h.shutdown_subagents().await.unwrap();
+    r.notify("session/cancel", json!({"sessionId":root})).await;
+    r.wait_id(&prompt).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_sixteen_resident_slots_count_actual_roots_and_completed_child() {
+    let (mut r, f) = rig(ProtocolFlavor::V1, true).await;
+    let root = r.open_session().await;
+    for _ in 0..14 {
+        r.open_session().await;
+    }
+    let prompt = r
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    f.started.notified().await;
+    let h = f.handles.lock().unwrap()[0].clone();
+    let c = h.subagent_control().unwrap();
+    c.spawn(
+        "sixteenth resident".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if c.snapshots()
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.status == tools::SubagentStatus::Completed)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await
+        }
+    })
+    .await
+    .unwrap();
+    assert!(c
+        .spawn(
+            "seventeenth child".into(),
+            &tokio_util::sync::CancellationToken::new()
+        )
+        .await
+        .is_err());
+    assert!(r
+        .call("session/new", json!({"cwd":r.cwd(),"mcpServers":[]}))
+        .await
+        .get("error")
+        .is_some());
+    h.shutdown_subagents().await.unwrap();
+    assert!(r
+        .call("session/new", json!({"cwd":r.cwd(),"mcpServers":[]}))
+        .await
+        .get("result")
+        .is_some());
+    f.release.notify_one();
+    r.wait_id(&prompt).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generic_child_history_reopens_as_native_child_without_root_text() {
+    let (mut origin, f) = rig_scripts(
+        ProtocolFlavor::V1,
+        false,
+        vec![vec![sampler::ScriptedResponse::Events(vec![
+            sampler::SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "child first ".into(),
+            },
+            sampler::SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "child second".into(),
+            },
+            sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant(
+                    "child first child second",
+                    vec![],
+                ),
+            },
+        ])]],
+    )
+    .await;
+    let root = origin.open_session().await;
+    let prompt = origin
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    f.started.notified().await;
+    let h = f.handles.lock().unwrap()[0].clone();
+    let c = h.subagent_control().unwrap();
+    c.spawn(
+        "historical child".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if c.snapshots()
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.status == tools::SubagentStatus::Completed)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await
+        }
+    })
+    .await
+    .unwrap();
+    f.release.notify_one();
+    origin.wait_id(&prompt).await;
+    let cwd = origin.cwd().to_path_buf();
+    assert!(origin
+        .call("session/close", json!({"sessionId":root}))
+        .await
+        .get("result")
+        .is_some());
+    let mut restored = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        f.clone(),
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    restored.initialize().await;
+    let result = restored
+        .call(
+            "session/resume",
+            json!({"sessionId":root,"cwd":cwd,"mcpServers":[],"replayFrom":{"type":"start"}}),
+        )
+        .await;
+    assert!(result.get("result").is_some(), "{result}");
+    let frames = &restored.trace().frames;
+    let child = frames
+        .iter()
+        .find(|v| v["params"]["update"]["sessionUpdate"] == "subagent_update")
+        .unwrap()["params"]["update"]["sessionId"]
+        .clone();
+    assert!(
+        frames.iter().any(|v| v["params"]["sessionId"] == child
+            && v["params"]["update"]["sessionUpdate"] == "session_message"
+            && v.to_string().contains("child first child second")),
+        "generic history must restore its real native child scope: {frames:?}"
+    );
+    assert!(!frames.iter().any(|v| v["params"]["sessionId"] == root
+        && v["params"]["update"]["sessionUpdate"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("agent_message"))
+        && v.to_string().contains("child first")));
+}
+
+async fn fix1_generic_history(
+    chunks: usize,
+) -> (AcpTestRig, Arc<Factory>, String, std::path::PathBuf, usize) {
+    let events = (0..2)
+        .map(|_| sampler::SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: "x".into(),
+        })
+        .chain(std::iter::once(sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("x".repeat(chunks), vec![]),
+        }))
+        .collect();
+    let (mut origin, f) = rig_scripts(
+        ProtocolFlavor::V1,
+        false,
+        vec![vec![sampler::ScriptedResponse::Events(events)]],
+    )
+    .await;
+    let root = origin.open_session().await;
+    let prompt = origin
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    f.started.notified().await;
+    let h = f.handles.lock().unwrap()[0].clone();
+    let c = h.subagent_control().unwrap();
+    c.spawn(
+        "many small child chunks".into(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if c.snapshots()
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.status == tools::SubagentStatus::Completed)
+            {
+                break;
+            }
+            let _ = origin.collect().await;
+        }
+    })
+    .await
+    .unwrap();
+    f.release.notify_one();
+    origin.wait_id(&prompt).await;
+    let cwd = origin.cwd().to_path_buf();
+    let history = h.session_path();
+    let _ = origin.collect().await;
+    assert!(origin
+        .call("session/close", json!({"sessionId":root}))
+        .await
+        .get("result")
+        .is_some());
+    let journal = chat::ProjectionJournal::open(&history).unwrap();
+    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+    let (rows, _guard) = chat::ProjectionJournal::snapshot_reserved(&history, &budget).unwrap();
+    let row = rows
+        .iter()
+        .find(|r| {
+            r.payload["acpChild"] == 1
+                && r.payload["update"]["sessionUpdate"] == "tool_call_update"
+                && r.payload["update"]["content"].is_array()
+        })
+        .unwrap();
+    // Synthesize a valid long persisted generic transcript through the real journal API.
+    // Each replacement has the same real child association and 1 additional byte.
+    let original_replacements = rows
+        .iter()
+        .filter(|r| {
+            r.payload["acpChild"] == 1
+                && r.payload["update"]["toolCallId"] == row.payload["update"]["toolCallId"]
+                && r.payload["update"]["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "content"))
+        })
+        .count();
+    for n in 1..=chunks {
+        let mut payload = row.payload.clone();
+        payload["update"]["content"] =
+            json!([{"type":"content","content":{"type":"text","text":"x".repeat(n)}}]);
+        journal
+            .append_public(
+                protocol::DisplayKind::ChildSession,
+                row.source.clone(),
+                payload,
+            )
+            .unwrap();
+    }
+    (origin, f, root, cwd, original_replacements)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_generic_to_native_replay_over_one_outbox_window() {
+    let (_origin, f, root, cwd, original_replacements) = fix1_generic_history(1200).await;
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let mut restored = AcpTestRig::start_with_factory(
+            flavor,
+            acp::ServerLimits::default(),
+            f.clone(),
+            tempfile::tempdir().unwrap(),
+        )
+        .await;
+        restored.set_client_capabilities(json!({"subagents":{}}));
+        restored.initialize().await;
+        let gate = restored.gate();
+        gate.pause();
+        let response = restored
+            .begin_call(
+                if flavor == ProtocolFlavor::V1 {
+                    "session/load"
+                } else {
+                    "session/resume"
+                },
+                json!({"sessionId":root,"cwd":cwd,"mcpServers":[],"replayFrom":{"type":"start"}}),
+            )
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        gate.resume();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            restored.wait_id(&response),
+        )
+        .await
+        .unwrap();
+        println!("1200 one-byte child chunks, paused then resumed replay: {result}");
+        assert!(
+            result.get("result").is_some(),
+            "bounded replay must resume successfully: {result}"
+        );
+        let _ = restored.collect().await;
+        let messages: Vec<_> = restored
+            .trace()
+            .frames
+            .iter()
+            .filter(|frame| {
+                frame["params"]["update"]["sessionUpdate"] == "session_message"
+                    && frame["params"]["update"]["messageId"]
+                        .as_str()
+                        .is_some_and(|id| id.ends_with("-transcript"))
+            })
+            .collect();
+        assert_eq!(
+            messages.len(),
+            original_replacements + 1200,
+            "all persisted replacements replayed"
+        );
+        assert_eq!(
+            messages.last().unwrap()["params"]["update"]["content"][0]["text"],
+            "x".repeat(1200)
+        );
+        assert!(restored
+            .call("session/close", json!({"sessionId":root}))
+            .await
+            .get("result")
+            .is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_partial_replay_retains_snapshot_until_written_close_retry() {
+    let (_origin, f, root, cwd, _) = fix1_generic_history(24).await;
+    // Admission fails after a real prefix has entered a deliberately small
+    // outbox. That prefix and the child snapshot stay owned until retry close.
+    let mut limits = acp::ServerLimits::default();
+    limits.outbound_items = 40;
+    limits.outbound_reserved_items = 32;
+    let mut partial = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        limits,
+        f.clone(),
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    partial.initialize().await;
+    partial.gate().pause();
+    let response = partial
+        .begin_call(
+            "session/resume",
+            json!({"sessionId":root,"cwd":cwd,"mcpServers":[],"replayFrom":{"type":"start"}}),
+        )
+        .await;
+    let cell = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(cell) = partial.gateway().lifecycle().session(&root) {
+                if partial.outbox_queued_bytes() > 0 {
+                    break cell;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(partial.outbox_queued_bytes() > 0);
+    let error = tokio::time::timeout(std::time::Duration::from_secs(12), cell.close())
+        .await
+        .unwrap()
+        .expect_err("partial child replay cannot retire before the actual prefix is written");
+    assert!(
+        error.message.contains("write") || error.message.contains("barrier"),
+        "{error:?}"
+    );
+    assert!(
+        partial.content_bytes() > 0,
+        "partial child snapshot remains charged after failed close"
+    );
+    partial.gate().resume();
+    cell.close().await.unwrap();
+    let failed = partial.wait_id(&response).await;
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("outbound budget exceeded"),
+        "{failed}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while partial.content_bytes() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+struct Fix1QuiesceGate {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+#[async_trait::async_trait]
+impl acp::OwnedResource for Fix1QuiesceGate {
+    async fn cleanup(&mut self) -> Result<(), acp::ResourceCleanupError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_restore_slot_stolen_by_real_child_preserves_registry_and_admission() {
+    let mut limits = acp::ServerLimits::default();
+    limits.resident_sessions = 2;
+    let (mut r, f) = rig_limited(ProtocolFlavor::V2, true, limits).await;
+    let second = r.open_session().await;
+    let first = r.open_session().await;
+    assert_eq!(r.session_count(), 2);
+    let other = f.handles.lock().unwrap()[0].clone();
+    let prompt = r
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":second,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    f.started.notified().await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let registry = r.gateway().lifecycle().registry();
+    let lease = registry
+        .register(
+            acp::ResourceOwner::new(registry.connection(), first.clone()),
+            Box::new(Fix1QuiesceGate {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+        )
+        .unwrap();
+    let resume = r
+        .begin_call(
+            "session/resume",
+            json!({"sessionId":first,"cwd":r.cwd(),"mcpServers":[]}),
+        )
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("old actor and writer stopped before resource cleanup gate");
+    let control = other.subagent_control().unwrap();
+    control
+        .spawn(
+            "steal released resident slot".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        control
+            .spawn(
+                "over limit".into(),
+                &tokio_util::sync::CancellationToken::new()
+            )
+            .await
+            .is_err(),
+        "actual root plus child exhaust the two real slots"
+    );
+    release.notify_one();
+    let failed = r.wait_id(&resume).await;
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("resident session limit"),
+        "{failed}"
+    );
+    assert!(
+        r.gateway().lifecycle().session(&first).is_some(),
+        "failed reserve must retain the quiesced registry entry"
+    );
+    assert!(r.gateway().lifecycle().session(&second).is_some());
+    assert_eq!(
+        r.session_count(),
+        2,
+        "two live registry entries imply zero inflight admissions"
+    );
+    println!("restore rejected after child stole slot: registry=2, registry+inflight=2; resident root+child=2 and next child denied");
+    drop(lease);
+    f.release.notify_one();
+    r.wait_id(&prompt).await;
+    assert!(r
+        .call("session/close", json!({"sessionId":second}))
+        .await
+        .get("result")
+        .is_some());
+    assert!(r
+        .call("session/close", json!({"sessionId":first}))
+        .await
+        .get("result")
+        .is_some());
+    assert_eq!(
+        r.session_count(),
+        0,
+        "all actual owners retired, no permanent inflight count"
+    );
+    println!("after both owners close: registry+inflight=0; reclaim verified by two subsequent root admissions");
+    let _ = r.open_session().await;
+    let _ = r.open_session().await;
+    assert!(r
+        .call("session/new", json!({"cwd":r.cwd(),"mcpServers":[]}))
+        .await
+        .get("error")
+        .is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_child_discard_cannot_refund_unwritten_root_source() {
+    for (flavor, native) in [
+        (ProtocolFlavor::V1, true),
+        (ProtocolFlavor::V1, false),
+        (ProtocolFlavor::V2, true),
+    ] {
+        fix1_child_discard_case(flavor, native, false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_root_writer_failure_keeps_tokens_until_close_retry() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        fix1_child_discard_case(flavor, true, true).await;
+    }
+}
+
+async fn fix1_child_discard_case(flavor: ProtocolFlavor, native: bool, fail_writer: bool) {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (mut r, f) = rig_scripts(
+        flavor,
+        native,
+        vec![vec![sampler::ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("done", vec![]),
+            }],
+        }]],
+    )
+    .await;
+    let root = r.open_session().await;
+    let prompt = r
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    f.started.notified().await;
+    let h = f.handles.lock().unwrap()[0].clone();
+    let control = h.subagent_control().unwrap();
+    let child = control
+        .spawn(
+            "child held".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    started.notified().await;
+    let sender = h.frozen_event_sender_for_test().unwrap();
+    // A real actor/pump barrier ensures the initial child declarations and
+    // source association have reached the single receiver before pausing IO.
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    ack.await.unwrap();
+    let _ = r.collect().await;
+    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+    let (rows, _hold) =
+        chat::ProjectionJournal::snapshot_reserved(&h.session_path(), &budget).unwrap();
+    let row = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.payload["acpChildAssociation"] == 1 && row.payload["agentId"] == child.agent_id
+        })
+        .expect("actual frozen child association");
+    let source = protocol::DisplaySource {
+        owner: protocol::ExecutionOwner {
+            session_id: row.payload["nativeId"].as_str().unwrap().into(),
+            executor_id: Some(row.payload["executorId"].as_str().unwrap().into()),
+            turn_id: Some(row.payload["turnId"].as_str().unwrap().into()),
+        },
+        history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
+    };
+    let generation = row.payload["generation"].as_u64().unwrap();
+    r.gate().pause();
+    let root_text = "ROOT_UNWRITTEN".repeat(1000);
+    sender
+        .send(shell::SessionEvent::TextDelta {
+            text: root_text.clone(),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while r.outbox_queued_bytes() < root_text.len() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let before = r.content_bytes();
+    // Both accepted auxiliary events (no wire output) and stale sources
+    // receive a local discard receipt, but none owns the root reservation.
+    for stale in [false, true] {
+        for _ in 0..32 {
+            let mut source = source.clone();
+            if stale {
+                source.owner.turn_id = Some("old-child-turn".into());
+            }
+            sender
+                .send(shell::SessionEvent::SubagentTranscript {
+                    written: None,
+                    source: Some(source),
+                    generation,
+                    agent_id: child.agent_id.clone(),
+                    event: Box::new(shell::SessionEvent::HistoryPosition {
+                        before_assistant_ordinal: 0,
+                    }),
+                })
+                .unwrap();
+        }
+        let (done, ack) = tokio::sync::oneshot::channel();
+        sender
+            .send(shell::SessionEvent::ForkBarrier {
+                done: Arc::new(Mutex::new(Some(done))),
+            })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), ack)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            r.content_bytes(),
+            before,
+            "{flavor:?}/{native} stale={stale}: unrelated child ack refunded unwritten root source"
+        );
+    }
+    if fail_writer {
+        let cell = r.gateway().lifecycle().session(&root).unwrap();
+        f.release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(13), async {
+            while cell.consumer_failure().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("root barrier failure observed");
+        assert!(
+            r.content_bytes() >= root_text.len(),
+            "root failure cannot confirm source token"
+        );
+        let error = tokio::time::timeout(std::time::Duration::from_secs(12), cell.close())
+            .await
+            .unwrap()
+            .expect_err("failed writer cannot retire source owner");
+        assert!(error.message.contains("not confirmed"), "{error:?}");
+        assert!(r.content_bytes() >= root_text.len());
+        r.gate().resume();
+        cell.close().await.unwrap();
+        r.wait_id(&prompt).await;
+    } else {
+        r.gate().resume();
+        release.notify_one();
+        f.release.notify_one();
+        r.wait_id(&prompt).await;
+        assert!(r
+            .call("session/close", json!({"sessionId":root}))
+            .await
+            .get("result")
+            .is_some());
+    }
+    assert_eq!(r.content_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_v1_unread_root_survives_failure_exit() {
+    let child_started = Arc::new(tokio::sync::Notify::new());
+    let child_release = Arc::new(tokio::sync::Notify::new());
+    let (mut r, f) = rig_scripts(
+        ProtocolFlavor::V1,
+        true,
+        vec![vec![sampler::ScriptedResponse::Gated {
+            started: child_started.clone(),
+            release: child_release.clone(),
+            events: vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("child-held", vec![]),
+            }],
+        }]],
+    )
+    .await;
+    let root = r.open_session().await;
+    let prompt = r
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    f.started.notified().await;
+    let h = f.handles.lock().unwrap()[0].clone();
+    let control = h.subagent_control().unwrap();
+    let child = control
+        .spawn(
+            "child held".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    child_started.notified().await;
+    let sender = h.frozen_event_sender_for_test().unwrap();
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    ack.await.unwrap();
+    let _ = r.collect().await;
+    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+    let (rows, _hold) =
+        chat::ProjectionJournal::snapshot_reserved(&h.session_path(), &budget).unwrap();
+    let row = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.payload["acpChildAssociation"] == 1 && row.payload["agentId"] == child.agent_id
+        })
+        .expect("child association");
+    let source = protocol::DisplaySource {
+        owner: protocol::ExecutionOwner {
+            session_id: row.payload["nativeId"].as_str().unwrap().into(),
+            executor_id: Some(row.payload["executorId"].as_str().unwrap().into()),
+            turn_id: Some(row.payload["turnId"].as_str().unwrap().into()),
+        },
+        history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
+    };
+    let generation = row.payload["generation"].as_u64().unwrap();
+    let usage_started = Arc::new(tokio::sync::Notify::new());
+    let usage_release = Arc::new(tokio::sync::Notify::new());
+    h.set_inject_test_pause(Some(shell::InjectTestPause {
+        after_lease: None,
+        after_persist: None,
+        after_empty_lease: None,
+        after_usage: Some(usage_started.clone()),
+        resume: usage_release.clone(),
+    }));
+    r.gate().pause();
+    f.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(3), usage_started.notified())
+        .await
+        .expect("root turn paused after usage and before TurnEnded");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while h.pending_event_content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("event queue did not drain before the terminal barrier");
+    // The consumer is still in its read loop. This body becomes the ticket set
+    // whose barrier fails; the later canary is dequeued only after that loop exits.
+    let prefix = "N1_PREFIX_ROOT".repeat(400);
+    let before_prefix = r.outbox_queued_bytes();
+    sender
+        .send(shell::SessionEvent::TextDelta {
+            text: prefix.clone(),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while r.outbox_queued_bytes() <= before_prefix {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("in-loop consumer should admit the prefix before TurnEnded");
+    // Actor publishes TurnEnded only after this release. Yield once so that
+    // publish is queued before the following barrier.
+    usage_release.notify_one();
+    tokio::task::yield_now().await;
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), ack)
+        .await
+        .expect("pump did not reach the post-turn barrier")
+        .unwrap();
+    let admitted = r.outbox_queued_bytes();
+    let charged = r.content_bytes();
+    let canary = "N1_UNREAD_ROOT".repeat(1000);
+    sender
+        .send(shell::SessionEvent::TextDelta {
+            text: canary.clone(),
+        })
+        .unwrap();
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), ack)
+        .await
+        .expect("canary was not dequeued")
+        .unwrap();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        h.pending_event_content_bytes(),
+        0,
+        "canary must already have left the reliable queue"
+    );
+    assert!(
+        r.content_bytes() >= charged.saturating_add(canary.len()),
+        "dequeued canary must stay charged, content={} charged={} canary={}",
+        r.content_bytes(),
+        charged,
+        canary.len()
+    );
+    assert_eq!(
+        r.outbox_queued_bytes(),
+        admitted,
+        "consumer must not have admitted the canary before the failure exit"
+    );
+    let child_body = "N1_CHILD_BARRIER".repeat(200);
+    let before_child = r.outbox_queued_bytes();
+    sender
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: None,
+            source: Some(source),
+            generation,
+            agent_id: child.agent_id.clone(),
+            event: Box::new(shell::SessionEvent::TextDelta {
+                text: child_body.clone(),
+            }),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while r.outbox_queued_bytes() <= before_child {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child barrier must have admitted tickets and be the pump's failure wait");
+    let cell = r.gateway().lifecycle().session(&root).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(13), async {
+        while cell.consumer_failure().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("writer barrier must fail while the canary is still unread");
+    assert!(
+        r.content_bytes() >= canary.len(),
+        "failure exit refunded the dequeued canary before close"
+    );
+    r.gate().resume();
+    cell.close().await.expect("resumed close");
+    let _ = r.wait_id(&prompt).await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let _ = r.collect().await;
+            if r.trace().frames.iter().any(|frame| {
+                frame.to_string().contains("N1_UNREAD_ROOT")
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("close refunded an already-dequeued root body that was never written");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while r.content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("confirmed close must release source credit");
+    drop(child_release);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
+    let child_started = Arc::new(tokio::sync::Notify::new());
+    let child_release = Arc::new(tokio::sync::Notify::new());
+    let root_started = Arc::new(tokio::sync::Notify::new());
+    let root_release = Arc::new(tokio::sync::Notify::new());
+    let home = tempfile::tempdir().unwrap();
+    let st = root_started.clone();
+    let rel = root_release.clone();
+    let child_st = child_started.clone();
+    let child_rel = child_release.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let f = Arc::new(Factory {
+        catalogs: Mutex::new(vec![]),
+        handles: Mutex::new(vec![]),
+        started: root_started.clone(),
+        release: root_release.clone(),
+        inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_subagents()
+        .with_route(test_route())
+        .with_sampler_factory(move || {
+            let script = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                vec![sampler::ScriptedResponse::Gated {
+                    started: st.clone(),
+                    release: rel.clone(),
+                    events: vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("ROOT ONLY", vec![]),
+                    }],
+                }]
+            } else {
+                vec![sampler::ScriptedResponse::Gated {
+                    started: child_st.clone(),
+                    release: child_rel.clone(),
+                    events: vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("child-held", vec![]),
+                    }],
+                }]
+            };
+            sampler::scripted_handle(script).0
+        }),
+    });
+    // 32 slots stay reserved for control. Data admission fails before the
+    // parked root bodies can all be notified in one unbarriered pass.
+    let mut limits = acp::ServerLimits::default();
+    limits.outbound_items = 64;
+    limits.outbound_reserved_items = 32;
+    let mut r =
+        AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, f.clone(), home).await;
+    r.set_client_capabilities(json!({"subagents":{}}));
+    r.initialize().await;
+    let root = r.open_session().await;
+    let prompt = r
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    root_started.notified().await;
+    let h = f.handles.lock().unwrap()[0].clone();
+    let child = h
+        .subagent_control()
+        .unwrap()
+        .spawn(
+            "child held".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    child_started.notified().await;
+    let sender = h.frozen_event_sender_for_test().unwrap();
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    ack.await.unwrap();
+    let _ = r.collect().await;
+    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+    let (rows, _hold) =
+        chat::ProjectionJournal::snapshot_reserved(&h.session_path(), &budget).unwrap();
+    let row = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.payload["acpChildAssociation"] == 1 && row.payload["agentId"] == child.agent_id
+        })
+        .expect("child association");
+    let source = protocol::DisplaySource {
+        owner: protocol::ExecutionOwner {
+            session_id: row.payload["nativeId"].as_str().unwrap().into(),
+            executor_id: Some(row.payload["executorId"].as_str().unwrap().into()),
+            turn_id: Some(row.payload["turnId"].as_str().unwrap().into()),
+        },
+        history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
+    };
+    let generation = row.payload["generation"].as_u64().unwrap();
+    let usage_started = Arc::new(tokio::sync::Notify::new());
+    let usage_release = Arc::new(tokio::sync::Notify::new());
+    h.set_inject_test_pause(Some(shell::InjectTestPause {
+        after_lease: None,
+        after_persist: None,
+        after_empty_lease: None,
+        after_usage: Some(usage_started.clone()),
+        resume: usage_release.clone(),
+    }));
+    r.gate().pause();
+    root_release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(3), usage_started.notified())
+        .await
+        .expect("root turn paused after usage");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while h.pending_event_content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("queue did not drain before the prefix");
+    let prefix = "N2_PREFIX".repeat(80);
+    let before_prefix = r.outbox_queued_bytes();
+    sender
+        .send(shell::SessionEvent::TextDelta {
+            text: prefix,
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while r.outbox_queued_bytes() <= before_prefix {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("prefix admitted before TurnEnded");
+    usage_release.notify_one();
+    tokio::task::yield_now().await;
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), ack)
+        .await
+        .expect("post-turn barrier")
+        .unwrap();
+    let child_body = "N2_CHILD_BARRIER".repeat(40);
+    let before_child = r.outbox_queued_bytes();
+    sender
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: None,
+            source: Some(source),
+            generation,
+            agent_id: child.agent_id.clone(),
+            event: Box::new(shell::SessionEvent::TextDelta { text: child_body }),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while r.outbox_queued_bytes() <= before_child {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child barrier is holding the pump");
+    let markers: Vec<String> = (0..40).map(|i| format!("N2_HELD_{i:02}")).collect();
+    let queued: usize = markers.iter().map(|marker| marker.len()).sum();
+    for marker in &markers {
+        sender
+            .send(shell::SessionEvent::TextDelta {
+                text: marker.clone(),
+            })
+            .unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while h.pending_event_content_bytes() < queued {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("parked root bodies did not fill the reliable queue");
+    let cell = r.gateway().lifecycle().session(&root).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(13), async {
+        while cell.consumer_failure().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("writer barrier must fail while parked bodies are still unwritten");
+    assert!(
+        r.content_bytes() >= queued,
+        "failure exit refunded parked root bodies before close, content={}",
+        r.content_bytes()
+    );
+    r.gate().resume();
+    cell.close()
+        .await
+        .expect("resumed close must admit every parked root body");
+    let _ = r.wait_id(&prompt).await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let _ = r.collect().await;
+            let wire = r
+                .trace()
+                .frames
+                .iter()
+                .map(|frame| frame.to_string())
+                .collect::<String>();
+            if markers.iter().all(|marker| wire.contains(marker)) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("close dropped already-dequeued root bodies after outbound budget rejection");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while r.content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("confirmed close must release source credit");
+    drop(child_release);
+}
+
+fn count_wire(frames: &[serde_json::Value], needle: &str) -> usize {
+    frames
+        .iter()
+        .filter(|frame| frame.to_string().contains(needle))
+        .count()
+}
+
+fn count_journal(path: &std::path::Path, needle: &str) -> usize {
+    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+    let (rows, _hold) = chat::ProjectionJournal::snapshot_reserved(path, &budget).unwrap();
+    rows.iter()
+        .filter(|row| row.payload.to_string().contains(needle))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_v1_partial_config_notify_keeps_mode_suffix() {
+    let child_started = Arc::new(tokio::sync::Notify::new());
+    let child_release = Arc::new(tokio::sync::Notify::new());
+    let root_started = Arc::new(tokio::sync::Notify::new());
+    let root_release = Arc::new(tokio::sync::Notify::new());
+    let home = tempfile::tempdir().unwrap();
+    let st = root_started.clone();
+    let rel = root_release.clone();
+    let child_st = child_started.clone();
+    let child_rel = child_release.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let f = Arc::new(Factory {
+        catalogs: Mutex::new(vec![]),
+        handles: Mutex::new(vec![]),
+        started: root_started.clone(),
+        release: root_release.clone(),
+        inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_subagents()
+        .with_route(test_route())
+        .with_sampler_factory(move || {
+            let script = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                vec![sampler::ScriptedResponse::Gated {
+                    started: st.clone(),
+                    release: rel.clone(),
+                    events: vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("ROOT ONLY", vec![]),
+                    }],
+                }]
+            } else {
+                vec![sampler::ScriptedResponse::Gated {
+                    started: child_st.clone(),
+                    release: child_rel.clone(),
+                    events: vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("child-held", vec![]),
+                    }],
+                }]
+            };
+            sampler::scripted_handle(script).0
+        }),
+    });
+    let mut limits = acp::ServerLimits::default();
+    limits.outbound_items = 40;
+    limits.outbound_reserved_items = 32;
+    let mut rig =
+        AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, f.clone(), home).await;
+    rig.set_client_capabilities(json!({"subagents":{}}));
+    rig.initialize().await;
+    let root = rig.open_session().await;
+    let _prompt = rig
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    root_started.notified().await;
+    let handle = f.handles.lock().unwrap()[0].clone();
+    let child = handle
+        .subagent_control()
+        .unwrap()
+        .spawn(
+            "child held".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    child_started.notified().await;
+    let sender = handle.frozen_event_sender_for_test().unwrap();
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    ack.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.outbox_queued_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup writes did not flush");
+    let _ = rig.collect().await;
+    let modes_before = count_wire(&rig.trace().frames, "current_mode_update");
+    rig.gate().pause();
+    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+    let (rows, _hold) =
+        chat::ProjectionJournal::snapshot_reserved(&handle.session_path(), &budget).unwrap();
+    let row = rows
+        .iter()
+        .rev()
+        .find(|row| {
+            row.payload["acpChildAssociation"] == 1 && row.payload["agentId"] == child.agent_id
+        })
+        .expect("child association");
+    let source = protocol::DisplaySource {
+        owner: protocol::ExecutionOwner {
+            session_id: row.payload["nativeId"].as_str().unwrap().into(),
+            executor_id: Some(row.payload["executorId"].as_str().unwrap().into()),
+            turn_id: Some(row.payload["turnId"].as_str().unwrap().into()),
+        },
+        history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
+    };
+    let generation = row.payload["generation"].as_u64().unwrap();
+    let before_child = rig.outbox_queued_bytes();
+    sender
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: None,
+            source: Some(source),
+            generation,
+            agent_id: child.agent_id,
+            event: Box::new(shell::SessionEvent::TextDelta {
+                text: "N3_CHILD_HOLD".into(),
+            }),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.outbox_queued_bytes() <= before_child {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child notify should occupy the first data slot");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.gateway().control().snapshot().internal_queued_items < 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child notify was not queued");
+    // Data cap is 8. Leave exactly one queued item of room for the config
+    // option update; its mode update must then be rejected.
+    let mut seen = rig.gateway().control().snapshot().internal_queued_items;
+    let mut probe = 0;
+    while seen < 6 {
+        rig.peer_notify(
+            "session/update",
+            json!({"sessionUpdate":"n3_probe","n":probe}),
+        )
+        .unwrap_or_else(|error| panic!("probe {probe} at {seen} items: {error}"));
+        probe += 1;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while rig.gateway().control().snapshot().internal_queued_items <= seen {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("probe {probe} did not queue, seen={seen}"));
+        seen = rig.gateway().control().snapshot().internal_queued_items;
+        assert!(probe < 8, "filled the data cap before leaving one slot");
+    }
+    assert_eq!(seen, 6, "expected two free data slots before the stray and config option, queued {seen}");
+    let mut config = handle.config_snapshot().await.unwrap();
+    config.revision = 1_000_000;
+    config.mode = shell::PermissionMode::Bypass;
+    config.route.model_id = "N3_SUFFIX_MODEL".into();
+    let charged = rig.content_bytes();
+    let occupied = rig.outbox_queued_bytes();
+    let queued_before = rig.gateway().control().snapshot().internal_queued_items;
+    sender
+        .send(shell::SessionEvent::ConfigCommitted {
+            config: Box::new(config),
+        })
+        .unwrap();
+    root_release.notify_one();
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        if cell.consumer_failure().is_some()
+            && rig.gateway().control().snapshot().internal_queued_items >= 8
+            && rig.outbox_queued_bytes() >= occupied.saturating_add(200)
+        {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(13) {
+            panic!(
+                "partial config not observed failure={:?} items={} bytes={} occupied={}",
+                cell.consumer_failure().is_some(),
+                rig.gateway().control().snapshot().internal_queued_items,
+                rig.outbox_queued_bytes(),
+                occupied
+            );
+        }
+        tokio::task::yield_now().await;
+    }
+    let _ = queued_before;
+    assert!(
+        rig.content_bytes() >= charged,
+        "unwritten suffix must not refund source credit, content={} charged={}",
+        rig.content_bytes(),
+        charged
+    );
+    assert_eq!(
+        count_wire(&rig.trace().frames, "N3_SUFFIX_MODEL"),
+        0,
+        "mode suffix fixture flushed before the rejected notify"
+    );
+    root_release.notify_one();
+    child_release.notify_one();
+    rig.gate().resume();
+    cell.close().await.expect("retry close");
+    let _ = rig.collect().await;
+    let modes = count_wire(&rig.trace().frames, "\"currentModeId\":\"bypass\"");
+    let models = count_wire(&rig.trace().frames, "N3_SUFFIX_MODEL");
+    assert_eq!(
+        models, 1,
+        "config option update was resent or never queued: {models} modes_before={modes_before}"
+    );
+    assert_eq!(modes, 1, "mode suffix missing or duplicated after retry");
+    drop(child_release);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_v1_rejected_text_delta_is_journaled_once() {
+    let child_started = Arc::new(tokio::sync::Notify::new());
+    let child_release = Arc::new(tokio::sync::Notify::new());
+    let root_started = Arc::new(tokio::sync::Notify::new());
+    let root_release = Arc::new(tokio::sync::Notify::new());
+    let home = tempfile::tempdir().unwrap();
+    let st = root_started.clone();
+    let rel = root_release.clone();
+    let child_st = child_started.clone();
+    let child_rel = child_release.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let f = Arc::new(Factory {
+        catalogs: Mutex::new(vec![]),
+        handles: Mutex::new(vec![]),
+        started: root_started.clone(),
+        release: root_release.clone(),
+        inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_subagents()
+        .with_route(test_route())
+        .with_sampler_factory(move || {
+            let script = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                vec![sampler::ScriptedResponse::Gated {
+                    started: st.clone(),
+                    release: rel.clone(),
+                    events: vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("ROOT ONLY", vec![]),
+                    }],
+                }]
+            } else {
+                vec![sampler::ScriptedResponse::Gated {
+                    started: child_st.clone(),
+                    release: child_rel.clone(),
+                    events: vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("child-held", vec![]),
+                    }],
+                }]
+            };
+            sampler::scripted_handle(script).0
+        }),
+    });
+    let mut limits = acp::ServerLimits::default();
+    limits.outbound_items = 40;
+    limits.outbound_reserved_items = 32;
+    let mut rig =
+        AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, f.clone(), home).await;
+    rig.set_client_capabilities(json!({"subagents":{}}));
+    rig.initialize().await;
+    let root = rig.open_session().await;
+    let _prompt = rig
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    root_started.notified().await;
+    let handle = f.handles.lock().unwrap()[0].clone();
+    let child = handle
+        .subagent_control()
+        .unwrap()
+        .spawn(
+            "child held".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    child_started.notified().await;
+    let sender = handle.frozen_event_sender_for_test().unwrap();
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    ack.await.unwrap();
+    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+    let row = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let (rows, _hold) =
+                chat::ProjectionJournal::snapshot_reserved(&handle.session_path(), &budget)
+                    .unwrap();
+            if let Some(row) = rows.into_iter().rev().find(|row| {
+                row.payload["acpChildAssociation"] == 1
+                    && row.payload["agentId"] == child.agent_id
+                    && row.payload["turnId"].is_string()
+            }) {
+                return row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child association with turn id");
+    let source = protocol::DisplaySource {
+        owner: protocol::ExecutionOwner {
+            session_id: row.payload["nativeId"].as_str().unwrap().into(),
+            executor_id: Some(row.payload["executorId"].as_str().unwrap().into()),
+            turn_id: Some(row.payload["turnId"].as_str().unwrap().into()),
+        },
+        history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
+    };
+    let generation = row.payload["generation"].as_u64().unwrap();
+    let flushed = std::time::Instant::now();
+    let mut saw_child_notify = false;
+    loop {
+        let _ = rig.collect().await;
+        if count_wire(&rig.trace().frames, "child held") > 0 {
+            saw_child_notify = true;
+        }
+        if saw_child_notify
+            && rig.outbox_queued_bytes() == 0
+            && handle.pending_event_content_bytes() == 0
+        {
+            break;
+        }
+        if flushed.elapsed() > std::time::Duration::from_secs(3) {
+            panic!(
+                "startup writes did not flush saw={saw_child_notify} bytes={} pending={}",
+                rig.outbox_queued_bytes(),
+                handle.pending_event_content_bytes()
+            );
+        }
+        tokio::task::yield_now().await;
+    }
+    rig.gate().pause();
+    let before_child = rig.outbox_queued_bytes();
+    sender
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: None,
+            source: Some(source),
+            generation,
+            agent_id: child.agent_id,
+            event: Box::new(shell::SessionEvent::TextDelta {
+                text: "N4_CHILD_HOLD".repeat(40),
+            }),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.outbox_queued_bytes() < before_child.saturating_add(400) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child notify should hold the pump");
+    // Data cap is 8. Fill every slot while the child barrier still owns the
+    // pump, then park one root chunk that notify must reject.
+    let mut seen = rig.gateway().control().snapshot().internal_queued_items;
+    let mut probe = 0;
+    loop {
+        match rig.peer_notify(
+            "session/update",
+            json!({"sessionUpdate":"n4_probe","n":probe}),
+        ) {
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        probe += 1;
+        assert!(
+            probe <= 8,
+            "data cap accepted more probes than the data budget, seen={seen}"
+        );
+        let waiting = seen;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while rig.gateway().control().snapshot().internal_queued_items <= waiting {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("probe {probe} did not queue, seen={waiting}"));
+        seen = rig.gateway().control().snapshot().internal_queued_items;
+    }
+    assert!(
+        probe > 0,
+        "outbound data cap was not full before the rejected chunk, seen={seen}"
+    );
+    let marker = "N4_ONCE_CHUNK";
+    sender
+        .send(shell::SessionEvent::TextDelta {
+            text: marker.into(),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while handle.pending_event_content_bytes() < marker.len() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("rejected chunk was not queued");
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    assert!(
+        cell.consumer_failure().is_none(),
+        "child barrier expired before the chunk was parked"
+    );
+    let charged = rig.content_bytes();
+    let occupied = rig.outbox_queued_bytes();
+    root_release.notify_one();
+    let started = std::time::Instant::now();
+    loop {
+        if cell.consumer_connection_cleanup_pending() {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(25) {
+            panic!(
+                "rejected chunk was not admitted pending={} failure={} journal={} items={}",
+                handle.pending_event_content_bytes(),
+                cell.consumer_failure().is_some(),
+                count_journal(&handle.session_path(), marker),
+                rig.gateway().control().snapshot().internal_queued_items
+            );
+        }
+        tokio::task::yield_now().await;
+    }
+    let paused_journal = count_journal(&handle.session_path(), marker);
+    assert!(
+        rig.outbox_queued_bytes() < occupied.saturating_add(120),
+        "rejected chunk was admitted to the outbox, bytes={} occupied={occupied}",
+        rig.outbox_queued_bytes()
+    );
+    assert_eq!(
+        count_wire(&rig.trace().frames, marker),
+        0,
+        "rejected chunk reached the wire while the writer was paused"
+    );
+    assert!(
+        rig.content_bytes() >= charged,
+        "unwritten chunk refunded source credit, content={} charged={charged}",
+        rig.content_bytes()
+    );
+    root_release.notify_one();
+    child_release.notify_one();
+    rig.gate().resume();
+    cell.close().await.expect("retry close");
+    let _ = rig.collect().await;
+    assert_eq!(
+        count_wire(&rig.trace().frames, marker),
+        1,
+        "rejected chunk was notified more than once"
+    );
+    assert_eq!(
+        count_journal(&handle.session_path(), marker),
+        1,
+        "failed notify left a journal row that retry appended again (paused journal={paused_journal})"
+    );
+    drop(child_release);
+}
+
+async fn idle_v1_pump(limits: acp::ServerLimits) -> (AcpTestRig, Arc<shell::SessionHandle>, String) {
+    let home = tempfile::tempdir().unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let factory = Arc::new(Factory {
+        catalogs: Mutex::new(vec![]),
+        handles: Mutex::new(vec![]),
+        started,
+        release,
+        inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_route(test_route())
+        .with_sampler_factory(|| {
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("unused", vec![]),
+                },
+            ])])
+            .0
+        }),
+    });
+    let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, factory.clone(), home).await;
+    rig.initialize().await;
+    let root = rig.open_session().await;
+    let handle = factory.handles.lock().unwrap()[0].clone();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.outbox_queued_bytes() != 0 || handle.pending_event_content_bytes() != 0 {
+            let _ = rig.collect().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup writes did not drain");
+    // No prompt is open, so v1_active stays None and the pump emits inline.
+    let sender = handle.frozen_event_sender_for_test().unwrap();
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), ack)
+        .await
+        .expect("inline pump did not ack the barrier")
+        .unwrap();
+    (rig, handle, root)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_v1_inline_partial_config_keeps_mode_suffix() {
+    let mut limits = acp::ServerLimits::default();
+    limits.outbound_items = 40;
+    limits.outbound_reserved_items = 32;
+    let (mut rig, handle, root) = idle_v1_pump(limits).await;
+    rig.gate().pause();
+    let mut seen = rig.gateway().control().snapshot().internal_queued_items;
+    assert_eq!(seen, 0, "data queue was not empty before the inline config, queued {seen}");
+    let mut probe = 0;
+    while seen < 7 {
+        rig.peer_notify(
+            "session/update",
+            json!({"sessionUpdate":"inline_probe","n":probe}),
+        )
+        .unwrap_or_else(|error| panic!("probe {probe} at {seen} items: {error}"));
+        probe += 1;
+        let waiting = seen;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while rig.gateway().control().snapshot().internal_queued_items <= waiting {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("probe {probe} did not queue, seen={waiting}"));
+        seen = rig.gateway().control().snapshot().internal_queued_items;
+        assert!(probe < 8, "filled the data cap before leaving one slot");
+    }
+    assert_eq!(seen, 7, "expected one free data slot for the config option, queued {seen}");
+    let mut config = handle.config_snapshot().await.unwrap();
+    config.revision = 1_000_000;
+    config.mode = shell::PermissionMode::Bypass;
+    config.route.model_id = "N5_INLINE_MODEL".into();
+    let sender = handle.frozen_event_sender_for_test().unwrap();
+    sender
+        .send(shell::SessionEvent::ConfigCommitted {
+            config: Box::new(config),
+        })
+        .unwrap();
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        if cell.consumer_failure().is_some()
+            && rig.gateway().control().snapshot().internal_queued_items >= 8
+        {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(13) {
+            panic!(
+                "inline config did not reject the mode update failure={:?} items={}",
+                cell.consumer_failure().is_some(),
+                rig.gateway().control().snapshot().internal_queued_items
+            );
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        count_wire(&rig.trace().frames, "\"currentModeId\":\"bypass\""),
+        0,
+        "mode suffix was admitted before the rejected notify"
+    );
+    rig.gate().resume();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let _ = rig.collect().await;
+            if count_wire(&rig.trace().frames, "N5_INLINE_MODEL") >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("option update was not flushed");
+    cell.close().await.expect("retry close");
+    let _ = rig.collect().await;
+    let models = count_wire(&rig.trace().frames, "N5_INLINE_MODEL");
+    let modes = count_wire(&rig.trace().frames, "\"currentModeId\":\"bypass\"");
+    assert_eq!(models, 1, "config option update was resent or never queued");
+    assert_eq!(modes, 1, "mode suffix missing or duplicated after inline retry");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_v1_journal_append_failure_replays_once() {
+    let (mut rig, handle, root) = idle_v1_pump(acp::ServerLimits::default()).await;
+    let marker = "N5_JOURNAL_ONCE";
+    acp::fail_next_journal_appends(&handle.session_path(), 1);
+    let sender = handle.frozen_event_sender_for_test().unwrap();
+    sender
+        .send(shell::SessionEvent::TextDelta {
+            text: marker.into(),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let _ = rig.collect().await;
+            if count_wire(&rig.trace().frames, marker) >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("notified chunk did not reach the wire");
+    let live = count_wire(&rig.trace().frames, marker);
+    assert_eq!(live, 1, "notified chunk was sent more than once");
+    let cwd = rig.cwd().display().to_string();
+    let before = rig.trace().frames.len();
+    let loaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId":root,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let _ = rig.collect().await;
+    let replay = count_wire(&rig.trace().frames[before..], marker);
+    assert_eq!(
+        replay,
+        1,
+        "notified chunk missing from replay (journal={}, wire={live})",
+        count_journal(&handle.session_path(), marker)
+    );
+}
+
+fn count_frames(frames: &[serde_json::Value], pred: impl Fn(&serde_json::Value) -> bool) -> usize {
+    frames.iter().filter(|frame| pred(frame)).count()
+}
+
+async fn native_v1_holding_root(
+    limits: acp::ServerLimits,
+) -> (AcpTestRig, Arc<shell::SessionHandle>, String) {
+    native_holding_root(ProtocolFlavor::V1, limits).await
+}
+
+async fn native_holding_root(
+    flavor: ProtocolFlavor,
+    limits: acp::ServerLimits,
+) -> (AcpTestRig, Arc<shell::SessionHandle>, String) {
+    let home = tempfile::tempdir().unwrap();
+    let root_started = Arc::new(tokio::sync::Notify::new());
+    let root_release = Arc::new(tokio::sync::Notify::new());
+    let child_started = Arc::new(tokio::sync::Notify::new());
+    let child_release = Arc::new(tokio::sync::Notify::new());
+    let st = root_started.clone();
+    let rel = root_release.clone();
+    let child_st = child_started.clone();
+    let child_rel = child_release.clone();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let factory = Arc::new(Factory {
+        catalogs: Mutex::new(vec![]),
+        handles: Mutex::new(vec![]),
+        started: root_started.clone(),
+        release: root_release.clone(),
+        inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_subagents()
+        .with_route(test_route())
+        .with_sampler_factory(move || {
+            let script = if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                vec![sampler::ScriptedResponse::Gated {
+                    started: st.clone(),
+                    release: rel.clone(),
+                    events: vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("ROOT ONLY", vec![]),
+                    }],
+                }]
+            } else {
+                vec![sampler::ScriptedResponse::Gated {
+                    started: child_st.clone(),
+                    release: child_rel.clone(),
+                    events: vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("child-held", vec![]),
+                    }],
+                }]
+            };
+            sampler::scripted_handle(script).0
+        }),
+    });
+    let mut rig = AcpTestRig::start_with_factory(flavor, limits, factory.clone(), home).await;
+    rig.set_client_capabilities(json!({"subagents":{}}));
+    rig.initialize().await;
+    let root = rig.open_session().await;
+    let _prompt = rig
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+        )
+        .await;
+    root_started.notified().await;
+    let handle = factory.handles.lock().unwrap()[0].clone();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.outbox_queued_bytes() != 0 {
+            let _ = rig.collect().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup writes did not drain");
+    let _ = (child_started, child_release, root_release);
+    (rig, handle, root)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_v1_live_child_body_survives_partial_notify() {
+    let mut limits = acp::ServerLimits::default();
+    limits.outbound_items = 40;
+    limits.outbound_reserved_items = 32;
+    let (mut rig, handle, root) = native_v1_holding_root(limits).await;
+    let control = handle.subagent_control().unwrap();
+    let child = control
+        .spawn(
+            "child announced".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let sender = handle.frozen_event_sender_for_test().unwrap();
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), ack)
+        .await
+        .expect("pump did not ack")
+        .unwrap();
+    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+    let row = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let (rows, _hold) =
+                chat::ProjectionJournal::snapshot_reserved(&handle.session_path(), &budget)
+                    .unwrap();
+            if let Some(row) = rows.into_iter().rev().find(|row| {
+                row.payload["acpChildAssociation"] == 1
+                    && row.payload["agentId"] == child.agent_id
+                    && row.payload["turnId"].is_string()
+            }) {
+                return row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child association with turn id");
+    let source = protocol::DisplaySource {
+        owner: protocol::ExecutionOwner {
+            session_id: row.payload["nativeId"].as_str().unwrap().into(),
+            executor_id: Some(row.payload["executorId"].as_str().unwrap().into()),
+            turn_id: Some(row.payload["turnId"].as_str().unwrap().into()),
+        },
+        history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
+    };
+    let generation = row.payload["generation"].as_u64().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.outbox_queued_bytes() != 0 {
+            let _ = rig.collect().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup child writes did not drain");
+    rig.gate().pause();
+    let mut seen = rig.gateway().control().snapshot().internal_queued_items;
+    let mut probe = 0;
+    loop {
+        match rig.peer_notify(
+            "session/update",
+            json!({"sessionUpdate":"n5_probe","n":probe}),
+        ) {
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        probe += 1;
+        assert!(probe <= 8, "data cap accepted more probes than the data budget, seen={seen}");
+        let waiting = seen;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while rig.gateway().control().snapshot().internal_queued_items <= waiting {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("probe {probe} did not queue, seen={waiting}"));
+        seen = rig.gateway().control().snapshot().internal_queued_items;
+    }
+    assert!(probe > 0, "outbound data cap was not full, seen={seen}");
+    let marker = "N5_CHILD_BODY".repeat(8);
+    let charged = rig.content_bytes();
+    sender
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: None,
+            source: Some(source),
+            generation,
+            agent_id: child.agent_id,
+            event: Box::new(shell::SessionEvent::TextDelta {
+                text: marker.clone(),
+            }),
+        })
+        .unwrap();
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while handle.pending_event_content_bytes() < marker.len() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child body was not queued");
+    let started = std::time::Instant::now();
+    loop {
+        if cell.consumer_failure().is_some() {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(5) {
+            panic!(
+                "live pump did not reject the child body items={} content={} charged={charged}",
+                rig.gateway().control().snapshot().internal_queued_items,
+                rig.content_bytes()
+            );
+        }
+        tokio::task::yield_now().await;
+    }
+    let _ = rig.collect().await;
+    assert_eq!(
+        count_wire(&rig.trace().frames, &marker),
+        0,
+        "rejected child body reached the wire"
+    );
+    assert!(
+        rig.content_bytes() > charged,
+        "source credit refunded while the child body was unwritten, content={} charged={charged}",
+        rig.content_bytes()
+    );
+    rig.gate().resume();
+    cell.close().await.expect("retry close");
+    let _ = rig.collect().await;
+    assert_eq!(
+        count_wire(&rig.trace().frames, &marker),
+        1,
+        "child body missing or duplicated after close"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_v2_live_child_body_survives_partial_notify() {
+    let mut limits = acp::ServerLimits::default();
+    limits.outbound_items = 40;
+    limits.outbound_reserved_items = 32;
+    let (mut rig, handle, root) = native_holding_root(ProtocolFlavor::V2, limits).await;
+    let control = handle.subagent_control().unwrap();
+    let child = control
+        .spawn(
+            "child announced".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let sender = handle.frozen_event_sender_for_test().unwrap();
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), ack)
+        .await
+        .expect("pump did not ack")
+        .unwrap();
+    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+    let row = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let (rows, _hold) =
+                chat::ProjectionJournal::snapshot_reserved(&handle.session_path(), &budget)
+                    .unwrap();
+            if let Some(row) = rows.into_iter().rev().find(|row| {
+                row.payload["acpChildAssociation"] == 1
+                    && row.payload["agentId"] == child.agent_id
+                    && row.payload["turnId"].is_string()
+            }) {
+                return row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child association with turn id");
+    let source = protocol::DisplaySource {
+        owner: protocol::ExecutionOwner {
+            session_id: row.payload["nativeId"].as_str().unwrap().into(),
+            executor_id: Some(row.payload["executorId"].as_str().unwrap().into()),
+            turn_id: Some(row.payload["turnId"].as_str().unwrap().into()),
+        },
+        history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
+    };
+    let generation = row.payload["generation"].as_u64().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.outbox_queued_bytes() != 0 {
+            let _ = rig.collect().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup child writes did not drain");
+    rig.gate().pause();
+    let mut seen = rig.gateway().control().snapshot().internal_queued_items;
+    let mut probe = 0;
+    loop {
+        match rig.peer_notify(
+            "session/update",
+            json!({"sessionUpdate":"n7_probe","n":probe}),
+        ) {
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        probe += 1;
+        assert!(
+            probe <= 8,
+            "data cap accepted more probes than the data budget, seen={seen}"
+        );
+        let waiting = seen;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while rig.gateway().control().snapshot().internal_queued_items <= waiting {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("probe {probe} did not queue, seen={waiting}"));
+        seen = rig.gateway().control().snapshot().internal_queued_items;
+    }
+    assert!(probe > 0, "outbound data cap was not full, seen={seen}");
+    let marker = "N7_CHILD_BODY".repeat(8);
+    let charged = rig.content_bytes();
+    sender
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: None,
+            source: Some(source),
+            generation,
+            agent_id: child.agent_id,
+            event: Box::new(shell::SessionEvent::TextDelta {
+                text: marker.clone(),
+            }),
+        })
+        .unwrap();
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while handle.pending_event_content_bytes() < marker.len() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child body was not queued");
+    let started = std::time::Instant::now();
+    loop {
+        if cell.consumer_failure().is_some() {
+            break;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(5) {
+            panic!(
+                "v2 pump did not reject the child body items={} content={} charged={charged}",
+                rig.gateway().control().snapshot().internal_queued_items,
+                rig.content_bytes()
+            );
+        }
+        tokio::task::yield_now().await;
+    }
+    let _ = rig.collect().await;
+    assert_eq!(
+        count_wire(&rig.trace().frames, &marker),
+        0,
+        "rejected child body reached the wire"
+    );
+    assert!(
+        rig.content_bytes() > charged,
+        "source credit refunded while the child body was unwritten, content={} charged={charged}",
+        rig.content_bytes()
+    );
+    rig.gate().resume();
+    cell.close().await.expect("retry close");
+    let _ = rig.collect().await;
+    assert_eq!(
+        count_wire(&rig.trace().frames, &marker),
+        1,
+        "child body missing or duplicated after close"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fix1_v1_child_journal_close_keeps_unflushed_row() {
+    let (mut rig, handle, root) = native_v1_holding_root(acp::ServerLimits::default()).await;
+    let control = handle.subagent_control().unwrap();
+    let child = control
+        .spawn(
+            "child journal".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let sender = handle.frozen_event_sender_for_test().unwrap();
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), ack)
+        .await
+        .expect("pump did not ack")
+        .unwrap();
+    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+    let row = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let (rows, _hold) =
+                chat::ProjectionJournal::snapshot_reserved(&handle.session_path(), &budget)
+                    .unwrap();
+            if let Some(row) = rows.into_iter().rev().find(|row| {
+                row.payload["acpChildAssociation"] == 1
+                    && row.payload["agentId"] == child.agent_id
+                    && row.payload["turnId"].is_string()
+            }) {
+                return row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child association with turn id");
+    let source = protocol::DisplaySource {
+        owner: protocol::ExecutionOwner {
+            session_id: row.payload["nativeId"].as_str().unwrap().into(),
+            executor_id: Some(row.payload["executorId"].as_str().unwrap().into()),
+            turn_id: Some(row.payload["turnId"].as_str().unwrap().into()),
+        },
+        history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
+    };
+    let generation = row.payload["generation"].as_u64().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.outbox_queued_bytes() != 0 {
+            let _ = rig.collect().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup child writes did not drain");
+    let marker = "N6_CHILD_JOURNAL";
+    acp::fail_next_journal_appends(&handle.session_path(), 64);
+    sender
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: None,
+            source: Some(source),
+            generation,
+            agent_id: child.agent_id,
+            event: Box::new(shell::SessionEvent::TextDelta {
+                text: marker.into(),
+            }),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let _ = rig.collect().await;
+            if count_wire(&rig.trace().frames, marker) >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child chunk did not reach the wire");
+    let live = count_wire(&rig.trace().frames, marker);
+    assert_eq!(live, 1, "child chunk was notified more than once");
+    assert_eq!(
+        count_journal(&handle.session_path(), marker),
+        0,
+        "stuck journal append still wrote a row"
+    );
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    let closed = cell.close().await;
+    assert!(
+        closed.is_err(),
+        "close returned Ok after a stuck child journal append (journal={}, wire={live})",
+        count_journal(&handle.session_path(), marker)
+    );
+    acp::fail_next_journal_appends(&handle.session_path(), 0);
+    cell.close().await.expect("journal flush close");
+    assert_eq!(
+        count_journal(&handle.session_path(), marker),
+        1,
+        "flushed child row missing or duplicated"
+    );
+    assert_eq!(
+        count_wire(&rig.trace().frames, marker),
+        1,
+        "journal flush notified the child chunk again"
+    );
+    let cwd = rig.cwd().display().to_string();
+    let before = rig.trace().frames.len();
+    let loaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId":root,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let _ = rig.collect().await;
+    assert_eq!(
+        count_wire(&rig.trace().frames[before..], marker),
+        1,
+        "replay did not show the flushed child chunk once"
+    );
+}

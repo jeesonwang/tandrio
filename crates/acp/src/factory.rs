@@ -59,17 +59,39 @@ impl fmt::Debug for SecretHeaders {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProviderEndpointOverride {
     pub api_type: String,
     pub base_url: String,
     pub headers: SecretHeaders,
 }
 
+impl fmt::Debug for ProviderEndpointOverride {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("ProviderEndpointOverride")
+            .field("api_type", &self.api_type)
+            .field("base_url", &"[redacted]")
+            .field("headers", &self.headers)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProviderOverlaySnapshot {
     pub overrides: BTreeMap<String, ProviderEndpointOverride>,
     pub disabled: BTreeSet<String>,
+}
+
+/// Mutable directory policy belonging to one ACP connection. Credential authority
+/// remains with SamplingAccess; this object only admits provider/model routes.
+#[derive(Default)]
+pub struct CatalogAccess { providers: std::sync::RwLock<ProviderOverlaySnapshot> }
+impl CatalogAccess {
+    pub fn snapshot(&self)->ProviderOverlaySnapshot {self.providers.read().expect("connection catalog").clone()}
+    pub fn update(&self, update:impl FnOnce(&mut ProviderOverlaySnapshot)){update(&mut self.providers.write().expect("connection catalog"));}
+    pub fn replace(&self, providers:ProviderOverlaySnapshot){*self.providers.write().expect("connection catalog")=providers;}
+    pub fn set_provider_disabled(&self,provider:&str,disabled:bool){let mut state=self.providers.write().expect("connection catalog");if disabled{state.disabled.insert(provider.into());}else{state.disabled.remove(provider);}}
+    pub fn check_turn(&self,scope:&protocol::ProviderScope)->Result<(),String>{if self.providers.read().expect("connection catalog").disabled.contains(&scope.provider_id){Err("child provider is disabled".into())}else{Ok(())}}
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +111,8 @@ pub struct SessionStart {
 }
 
 pub struct SessionBindings {
+    pub catalog: Arc<CatalogAccess>,
+    pub(crate) resident_budget:Option<Arc<ContentBudget>>,
     pub flavor:crate::ProtocolFlavor,
     pub workspace: WorkspaceIdentity,
     pub backends: ToolBackends,
@@ -136,6 +160,7 @@ pub trait SessionFactory: Send + Sync {
 pub struct ShellSessionFactory {
     storage: SessionStorageLayout,
     sampler_factory: Option<Arc<dyn Fn() -> SamplerHandle + Send + Sync>>,
+    child_sampler_factory:Option<Arc<dyn Fn(&ChildSessionConfig)->SamplerHandle+Send+Sync>>,
     max_turns: Option<u32>,
     route: Option<RouteSnapshot>,
     permission_mode: agent::PermissionMode,
@@ -147,6 +172,7 @@ impl ShellSessionFactory {
         Self {
             storage,
             sampler_factory: None,
+            child_sampler_factory:None,
             max_turns: None,
             route: None,
             permission_mode: agent::PermissionMode::Default,
@@ -166,6 +192,9 @@ impl ShellSessionFactory {
         self.sampler_factory = Some(Arc::new(factory));
         self
     }
+
+    /// Build a sampler from each child's immutable route/mode snapshot.
+    pub fn with_child_sampler_factory<F>(mut self,factory:F)->Self where F:Fn(&ChildSessionConfig)->SamplerHandle+Send+Sync+'static {self.child_sampler_factory=Some(Arc::new(factory));self}
 
     /// Publish this route as the live model so window changes emit `ModelWindows`.
     pub fn with_route(mut self, route: RouteSnapshot) -> Self {
@@ -270,6 +299,7 @@ impl SessionFactory for ShellSessionFactory {
             .with_mcp_servers(start.mcp_servers.clone())
             .with_mcp_bindings(bindings.mcp_bindings)
             .with_backends(bindings.workspace.clone(), tool_backends);
+        if let Some(budget)=bindings.resident_budget.clone(){wiring=wiring.with_resident_budget(budget);}
         if let Some(factory) = &self.sampler_factory {
             wiring = wiring.with_sampler_override(factory());
         }
@@ -277,10 +307,10 @@ impl SessionFactory for ShellSessionFactory {
             wiring = wiring
                 .with_subagents(true)
                 .with_child_config_resolver(Arc::new(EphemeralChildResolver));
-            if let Some(factory) = &self.sampler_factory {
-                let factory = Arc::clone(factory);
-                wiring = wiring.with_child_sampler_factory(move |_config| factory());
-            }
+            if let Some(factory)=&self.child_sampler_factory {let factory=factory.clone();wiring=wiring.with_child_sampler_factory(move |config|factory(config));}
+            else if let Some(factory) = &self.sampler_factory {let factory=factory.clone();wiring=wiring.with_child_sampler_factory(move |_config| factory());}
+            let catalog=bindings.catalog.clone();
+            wiring=wiring.with_child_turn_admission(move |scope|catalog.check_turn(scope));
         }
         wiring.routes = self.catalog(&start.context).await?;
         if let Some(route) = self.route.clone() {

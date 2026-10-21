@@ -20,12 +20,14 @@ mod protocol;
 mod resources;
 mod sdk_transport;
 mod session;
+mod subagents;
 mod session_lifecycle;
 mod session_transactions;
 mod session_catalog;
 mod history;
 pub use history::{HistoryProjector, ReplayStart, ReplayTicket};
 mod projection;
+pub use projection::fail_next_journal_appends;
 pub use session_catalog::{SessionCatalogService, SessionPage};
 mod transport;
 
@@ -38,7 +40,7 @@ pub use client_terminal::{
 };
 pub use error::{AcpResult, ProtocolError};
 pub use factory::{
-    FactoryContext, ProviderEndpointOverride, ProviderOverlaySnapshot, SecretHeaders,
+    CatalogAccess, FactoryContext, ProviderEndpointOverride, ProviderOverlaySnapshot, SecretHeaders,
     SessionBindings, SessionFactory, SessionSetup, SessionStart, ShellSessionFactory,
 };
 pub use gateway::{run_stdio, AcpServerOptions, ClientPeer, Gateway, WorkspaceProfile};
@@ -56,3 +58,4 @@ pub use transport::{
 };
 
 pub use content::{ContentNormalizer, InputCapabilities, PreparedPrompt, WireContent};
+

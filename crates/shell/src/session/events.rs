@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,6 +14,17 @@ use super::event_identity::EventIdentity;
 
 use super::commands::{ExtensionOperationKind, TurnKey, TurnPreparation};
 use super::TurnOutcome;
+
+/// Confirmation from the unique outer writer. Dropping the receiver or an
+/// unconfirmed transport is never a successful write receipt.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum SubagentWriteStatus { Written, Discarded, Unconfirmed }
+#[derive(Clone,Debug)]
+pub struct SubagentWriteReceipt { sender:Arc<Mutex<Option<tokio::sync::oneshot::Sender<SubagentWriteStatus>>>> }
+impl SubagentWriteReceipt {
+    pub(crate) fn channel()->(Self,tokio::sync::oneshot::Receiver<SubagentWriteStatus>){let(tx,rx)=tokio::sync::oneshot::channel();(Self{sender:Arc::new(Mutex::new(Some(tx)))},rx)}
+    pub fn confirm(&self,status:SubagentWriteStatus){if let Some(tx)=self.sender.lock().unwrap_or_else(|e|e.into_inner()).take(){let _=tx.send(status);}}
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueuedKind {
@@ -214,6 +225,9 @@ pub enum SessionEvent {
     },
     /// One child display event. The inner event is boxed so it cannot nest directly.
     SubagentTranscript {
+        written: Option<SubagentWriteReceipt>,
+        source: Option<protocol::DisplaySource>,
+        generation:u64,
         agent_id: String,
         event: Box<SessionEvent>,
     },
@@ -275,12 +289,14 @@ struct Outbox {
 }
 
 struct Inflight {
+    source:Option<(DisplaySource,u64)>,
     reservations: Vec<ContentReservation>,
     outbox_items: usize,
     outbox_bytes: usize,
 }
 
 struct DeliveryShared {
+    generation:AtomicU64,
     closed: Mutex<bool>,
     policy: Mutex<EventDeliveryPolicy>,
     inflight: Mutex<VecDeque<Inflight>>,
@@ -292,6 +308,7 @@ struct DeliveryShared {
 
 #[derive(Clone)]
 pub struct SessionEventSender {
+    source:Option<(DisplaySource,u64)>,
     tx: mpsc::UnboundedSender<SessionEvent>,
     pending_tool_output_cost: Arc<AtomicUsize>,
     max_pending_tool_output_cost: usize,
@@ -307,13 +324,21 @@ pub(crate) struct WeakSessionEventSender {
     shared: Arc<DeliveryShared>,
 }
 
+/// Identity of one dequeued Reliable event. A token can only release its own
+/// source reservation, even when later child events finish before a root turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventWriteToken(u64);
+static NEXT_EVENT_WRITE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
 pub struct SessionEventReceiver {
+    last_write_token: Option<EventWriteToken>,
+    last_source:Option<(DisplaySource,u64)>,
     rx: mpsc::UnboundedReceiver<SessionEvent>,
     pending_tool_output_cost: Arc<AtomicUsize>,
     shared: Arc<DeliveryShared>,
     /// Content reservations for events already dequeued. They stay charged until
     /// [`Self::finish_write`] after the bytes have been written.
-    pending_content: VecDeque<Vec<ContentReservation>>,
+    pending_content: VecDeque<(EventWriteToken, Vec<ContentReservation>)>,
 }
 
 pub fn session_event_channel() -> (SessionEventSender, SessionEventReceiver) {
@@ -326,6 +351,7 @@ fn session_event_channel_with_limit(
     let (tx, rx) = mpsc::unbounded_channel();
     let pending_tool_output_cost = Arc::new(AtomicUsize::new(0));
     let shared = Arc::new(DeliveryShared {
+        generation:AtomicU64::new(0),
         closed: Mutex::new(false),
         policy: Mutex::new(EventDeliveryPolicy::Native),
         inflight: Mutex::new(VecDeque::new()),
@@ -336,12 +362,15 @@ fn session_event_channel_with_limit(
     });
     (
         SessionEventSender {
+            source:None,
             tx,
             pending_tool_output_cost: pending_tool_output_cost.clone(),
             max_pending_tool_output_cost,
             shared: Arc::clone(&shared),
         },
         SessionEventReceiver {
+            last_write_token: None,
+            last_source:None,
             rx,
             pending_tool_output_cost,
             shared,
@@ -351,6 +380,11 @@ fn session_event_channel_with_limit(
 }
 
 impl SessionEventSender {
+    pub fn set_turn_generation(&self,turn:&str,generation:u64){self.set_turn(turn);self.shared.generation.store(generation,Ordering::SeqCst);}
+    pub fn scoped_turn(&self,turn:&str,generation:u64)->Self {
+        let mut sender=self.clone();let mut source=self.shared.identity.lock().unwrap_or_else(|e|e.into_inner()).source();source.owner.turn_id=Some(turn.into());sender.source=Some((source,generation));sender
+    }
+
     pub fn with_policy(self, policy: EventDeliveryPolicy) -> Self {
         *self
             .shared
@@ -554,6 +588,7 @@ impl SessionEventSender {
         if !self.acquire_outbox(control, 1, bytes) {
             return Err(SessionSendError::Budget(event));
         }
+        let source=self.source.clone().or_else(||Some((self.shared.identity.lock().unwrap_or_else(|e|e.into_inner()).source(),self.shared.generation.load(Ordering::SeqCst))));
         match self.tx.send(event) {
             Ok(()) => {
                 self.shared
@@ -561,6 +596,7 @@ impl SessionEventSender {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push_back(Inflight {
+                        source,
                         reservations,
                         outbox_items: 1,
                         outbox_bytes: bytes,
@@ -636,6 +672,16 @@ impl SessionEventSender {
 }
 
 impl WeakSessionEventSender {
+    pub(crate) fn frozen_test_sender(&self) -> Option<SessionEventSender> {
+        Some(SessionEventSender {
+            source: Some((self.shared.identity.lock().unwrap_or_else(|e| e.into_inner()).source(), self.shared.generation.load(Ordering::SeqCst))),
+            tx: self.tx.upgrade()?,
+            pending_tool_output_cost: self.pending_tool_output_cost.clone(),
+            max_pending_tool_output_cost: self.max_pending_tool_output_cost,
+            shared: self.shared.clone(),
+        })
+    }
+
     pub(crate) fn pending_content_bytes(&self) -> usize {
         self.shared
             .inflight
@@ -661,6 +707,7 @@ impl WeakSessionEventSender {
             return Err(SessionSendError::Closed(event));
         };
         SessionEventSender {
+            source:None,
             tx,
             pending_tool_output_cost: self.pending_tool_output_cost.clone(),
             max_pending_tool_output_cost: self.max_pending_tool_output_cost,
@@ -671,6 +718,8 @@ impl WeakSessionEventSender {
 }
 
 impl SessionEventReceiver {
+    pub fn last_source(&self)->Option<(DisplaySource,u64)>{self.last_source.clone()}
+
     pub async fn recv(&mut self) -> Option<SessionEvent> {
         let event = self.rx.recv().await?;
         self.detach_content(&event);
@@ -683,12 +732,27 @@ impl SessionEventReceiver {
         Ok(event)
     }
 
-    /// Release one dequeued event's content reservation after its bytes are written.
+    /// Release the oldest dequeued event after its bytes are written. Sequential
+    /// Native/child consumers retain this API. Consumers that acknowledge out of
+    /// dequeue order must use `finish_write_token` instead.
     pub fn finish_write(&mut self) {
         self.pending_content.pop_front();
     }
 
+    pub fn last_write_token(&self) -> Option<EventWriteToken> {
+        self.last_write_token
+    }
+
+    /// Confirm only this event, independent of dequeue order. Repeated or
+    /// foreign tokens do not release another event's reservation.
+    pub fn finish_write_token(&mut self, token: EventWriteToken) {
+        if let Some(index) = self.pending_content.iter().position(|entry| entry.0 == token) {
+            self.pending_content.remove(index);
+        }
+    }
+
     fn detach_content(&mut self, event: &SessionEvent) {
+        self.last_write_token = None;
         let _delivery = self
             .shared
             .closed
@@ -709,9 +773,12 @@ impl SessionEventReceiver {
             .outbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.last_source=inflight.source;
         outbox.items = outbox.items.saturating_sub(inflight.outbox_items);
         outbox.bytes = outbox.bytes.saturating_sub(inflight.outbox_bytes);
-        self.pending_content.push_back(inflight.reservations);
+        let token = EventWriteToken(NEXT_EVENT_WRITE_TOKEN.fetch_add(1, Ordering::Relaxed));
+        self.last_write_token = Some(token);
+        self.pending_content.push_back((token, inflight.reservations));
     }
 
     fn release_tool_output(&self, event: &SessionEvent) {

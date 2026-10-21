@@ -90,6 +90,7 @@ pub use schema::{generate_schema, IntegerSchema};
 pub use shell_state::{private_state_file, OwnedStateDump, ShellState, ShellStateSnapshot};
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
 pub use subagents::{
+    SubagentAssociation, SubagentAssociations,
     SubagentControl, SubagentDelivery, SubagentError, SubagentInterruptResult, SubagentListResult,
     SubagentListRow, SubagentSnapshot, SubagentSpawnResult, SubagentStatus, SubagentUpdate,
     SubagentWaitResult,

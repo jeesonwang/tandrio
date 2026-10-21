@@ -219,7 +219,9 @@ impl PermissionHandle for AcpPermission {
         preview: &PermissionPreview,
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
-        let session_id = self.permit.id();
+        let resource_session = self.permit.id();
+        let projection=self.permit.subagents.lock().expect("subagents").clone();
+        let session_id=if let Some(projection)=projection {match projection.permission_session(preview).await{Ok(id)=>id,Err(_)=>return PermissionDecision::Deny}}else{resource_session.clone()};
         if session_id.is_empty() || self.shutdown.is_cancelled() {
             return PermissionDecision::Deny;
         }
@@ -265,7 +267,7 @@ impl PermissionHandle for AcpPermission {
             .map(|token| token.child_token())
             .unwrap_or_else(CancellationToken::new);
         let mut cancel_on_drop = CancelOnDrop(Some(rpc_cancel.clone()));
-        let owner = ResourceOwner::new(self.connection, session_id);
+        let owner = ResourceOwner::new(self.connection, resource_session);
         let request = self.peer.request(
             ClientMethod::RequestPermission,
             params,

@@ -331,7 +331,7 @@ fn v1_agent(
                         .session(&notification.session_id.to_string())
                     {
                         let _ = cell.cancel_current().await;
-                    }
+                    } else { let _=inner.lifecycle.cancel_child(&notification.session_id.to_string()).await; }
                     Ok(())
                 }
             },
@@ -589,7 +589,7 @@ fn v2_agent(
                         .session(&notification.session_id.to_string())
                     {
                         let _ = cell.cancel_current().await;
-                    }
+                    } else { let _=inner.lifecycle.cancel_child(&notification.session_id.to_string()).await; }
                     Ok(())
                 }
             },

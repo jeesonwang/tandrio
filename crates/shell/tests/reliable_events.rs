@@ -992,6 +992,8 @@ async fn prompt_and_transcript_bodies_use_real_content_bytes() {
     );
     assert!(
         tx.send(SessionEvent::SubagentTranscript {
+        written:None,
+        source:None,generation:0,
             agent_id: "aa".into(),
             event: Box::new(SessionEvent::TextDelta { text }),
         })
@@ -1018,6 +1020,8 @@ async fn prompt_and_transcript_bodies_use_real_content_bytes() {
     );
     assert_eq!(budget.snapshot().items, 1);
     tx.send(SessionEvent::SubagentTranscript {
+        written:None,
+        source:None,generation:0,
         agent_id: "aa".into(),
         event: Box::new(SessionEvent::TextDelta {
             text: "nested".into(),
@@ -1170,7 +1174,9 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
         match timeout(Duration::from_millis(200), events.recv()).await {
-            Ok(Some(SessionEvent::SubagentTranscript { event, .. })) => match event.as_ref() {
+            Ok(Some(SessionEvent::SubagentTranscript { event, written, .. })) => {
+                if let Some(receipt)=written{receipt.confirm(shell::SubagentWriteStatus::Written);}
+                match event.as_ref() {
                 SessionEvent::TextDelta { text } if text.len() > 200 => saw_body = true,
                 SessionEvent::TurnEnded { outcome, .. } => {
                     saw_error = matches!(outcome, TurnOutcome::Error { .. });
@@ -1178,7 +1184,7 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
                     break;
                 }
                 _ => {}
-            },
+            }},
             Ok(Some(_)) => {}
             _ => {}
         }
@@ -1528,6 +1534,7 @@ async fn subagent_updated_budget_ends_child_with_error() {
                     SessionEvent::SubagentTranscript { event, .. }
                         if matches!(event.as_ref(), SessionEvent::ToolCallPrepared { summary, .. } if summary.len() == summary_len)
                 );
+                if let SessionEvent::SubagentTranscript{written:Some(receipt),..}=&event{receipt.confirm(shell::SubagentWriteStatus::Written);}
                 release_received(&mut events);
                 if prepared {
                     saw_prepared = true;
@@ -1559,6 +1566,7 @@ async fn subagent_updated_budget_ends_child_with_error() {
     while tokio::time::Instant::now() < deadline {
         match timeout(Duration::from_millis(200), events.recv()).await {
             Ok(Some(event)) => {
+                if let SessionEvent::SubagentTranscript{written:Some(receipt),..}=&event{receipt.confirm(shell::SubagentWriteStatus::Written);}
                 release_received(&mut events);
                 match event {
                     SessionEvent::SubagentUpdated { snapshot } => {
@@ -1916,4 +1924,69 @@ async fn holding_release_queues_prompt_skill_and_subagent() {
     release_turn(&handle, "p-sub");
     handle.send(SessionCommand::Shutdown);
     drain.abort();
+}
+
+#[tokio::test]
+async fn frozen_child_sender_preserves_actual_old_turn_and_generation_after_new_turn(){
+ let dir=tempfile::tempdir().unwrap();let path=dir.path().join("child.jsonl");
+ let (tx,mut rx)=session_event_channel();tx.bind_identity("child","child",&path,0);let tx=tx.with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(100,1024*1024)));
+ tx.set_turn_generation("old",7);let old=tx.scoped_turn("old",7);
+ tx.set_turn_generation("new",8);let new=tx.scoped_turn("new",8);
+ new.send(SessionEvent::TextDelta{text:"current".into()}).unwrap();old.send(SessionEvent::TextDelta{text:"late from actual old worker".into()}).unwrap();
+ rx.recv().await.unwrap();let current=rx.last_source().unwrap();assert_eq!(current.0.owner.turn_id.as_deref(),Some("new"));assert_eq!(current.1,8);rx.finish_write();
+ rx.recv().await.unwrap();let late=rx.last_source().unwrap();assert_eq!(late.0.owner.turn_id.as_deref(),Some("old"));assert_eq!(late.1,7);rx.finish_write();
+}
+
+#[test]
+fn fix1_dequeue_tokens_release_only_the_named_event_and_native_needs_no_token() {
+    let budget = ContentBudget::new(100, 1024 * 1024);
+    let (tx, mut rx) = session_event_channel();
+    let tx = tx.with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
+    tx.send(SessionEvent::TextDelta {
+        text: "root".repeat(1000),
+    })
+    .unwrap();
+    tx.send(SessionEvent::TextDelta {
+        text: "child".into(),
+    })
+    .unwrap();
+    let _root = rx.try_recv().unwrap();
+    let root = rx.last_write_token().unwrap();
+    let _child = rx.try_recv().unwrap();
+    let child = rx.last_write_token().unwrap();
+    rx.finish_write_token(child);
+    assert_eq!(budget.snapshot().bytes, 4000);
+    rx.finish_write_token(child);
+    assert_eq!(budget.snapshot().bytes, 4000, "duplicate ACK must be inert");
+    let (other, mut other_rx) = session_event_channel();
+    let other = other.with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
+    other
+        .send(SessionEvent::TextDelta {
+            text: "other".into(),
+        })
+        .unwrap();
+    other_rx.try_recv().unwrap();
+    rx.finish_write_token(other_rx.last_write_token().unwrap());
+    assert_eq!(
+        budget.snapshot().bytes,
+        4005,
+        "foreign receiver token must be inert"
+    );
+    rx.finish_write_token(root);
+    assert_eq!(budget.snapshot().bytes, 5);
+    other_rx.finish_write();
+    assert_eq!(
+        budget.snapshot().bytes,
+        0,
+        "sequential native consumers retain the FIFO API"
+    );
+    let (native, mut native_rx) = session_event_channel();
+    native
+        .send(SessionEvent::TextDelta {
+            text: "native".into(),
+        })
+        .unwrap();
+    native_rx.try_recv().unwrap();
+    assert_eq!(native_rx.last_write_token(), None);
+    native_rx.finish_write();
 }

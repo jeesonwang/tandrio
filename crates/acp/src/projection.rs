@@ -1,7 +1,159 @@
 //! Public history projection excludes provider state and internal context.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
 use crate::ProtocolFlavor;
 use base64::Engine;
 use serde_json::{json, Value};
+
+/// Test-only. Production never calls this, so appends succeed.
+#[doc(hidden)]
+pub fn fail_next_journal_appends(session: &Path, count: usize) {
+    journal_append_faults()
+        .lock()
+        .expect("journal append faults")
+        .insert(session.to_path_buf(), count);
+}
+
+fn journal_append_faults() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static FAULTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn consume_journal_append_fault(session: &Path) -> bool {
+    take_journal_append_fault(session)
+}
+
+enum PendingRow {
+    Public {
+        epoch: u64,
+        flavor: ProtocolFlavor,
+        turn_id: String,
+        display_id: Option<String>,
+        update: Value,
+        before_assistant: Option<u64>,
+    },
+    Child {
+        payload: Value,
+    },
+}
+
+/// Append-only retries for notifies that already reached the wire.
+pub(crate) struct JournalQueue {
+    rows: Mutex<std::collections::VecDeque<PendingRow>>,
+}
+
+impl JournalQueue {
+    pub(crate) fn new() -> Self {
+        Self {
+            rows: Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    pub(crate) fn remember_public(
+        &self,
+        session: &Path,
+        epoch: u64,
+        flavor: ProtocolFlavor,
+        turn_id: &str,
+        display_id: Option<&str>,
+        update: &Value,
+        before_assistant: Option<u64>,
+    ) {
+        self.rows.lock().expect("journal queue").push_back(PendingRow::Public {
+            epoch,
+            flavor,
+            turn_id: turn_id.to_string(),
+            display_id: display_id.map(str::to_string),
+            update: update.clone(),
+            before_assistant,
+        });
+        let _ = self.flush(session);
+    }
+
+    pub(crate) fn remember_child(&self, session: &Path, payload: Value) {
+        self.rows
+            .lock()
+            .expect("journal queue")
+            .push_back(PendingRow::Child { payload });
+        let _ = self.flush(session);
+    }
+
+    /// True when every queued append has landed. A failure leaves the row in place.
+    pub(crate) fn flush(&self, session: &Path) -> bool {
+        let mut rows = self.rows.lock().expect("journal queue");
+        while let Some(row) = rows.front() {
+            let appended = match row {
+                PendingRow::Public {
+                    epoch,
+                    flavor,
+                    turn_id,
+                    display_id,
+                    update,
+                    before_assistant,
+                } => append_at_position(
+                    session,
+                    *epoch,
+                    *flavor,
+                    turn_id,
+                    display_id.as_deref(),
+                    update,
+                    *before_assistant,
+                ),
+                PendingRow::Child { payload } => append_child_payload(session, payload),
+            };
+            if appended.is_err() {
+                return false;
+            }
+            rows.pop_front();
+        }
+        true
+    }
+}
+
+fn append_child_payload(session: &Path, payload: &Value) -> crate::AcpResult<()> {
+    if consume_journal_append_fault(session) {
+        return Err(crate::ProtocolError::internal(
+            "injected history projection failure",
+        ));
+    }
+    let journal = chat::ProjectionJournal::open(session)
+        .map_err(|_| crate::ProtocolError::internal("history projection unavailable"))?;
+    let id = session
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    journal
+        .append_public(
+            protocol::DisplayKind::ChildSession,
+            protocol::DisplaySource {
+                owner: crate::factory::execution_owner(id),
+                history_epoch: 0,
+            },
+            payload.clone(),
+        )
+        .map(|_| ())
+        .map_err(|_| crate::ProtocolError::internal("history projection persistence failed"))
+}
+
+fn take_journal_append_fault(session: &Path) -> bool {
+    let mut faults = journal_append_faults()
+        .lock()
+        .expect("journal append faults");
+    let Some(left) = faults.get_mut(session) else {
+        return false;
+    };
+    if *left == 0 {
+        faults.remove(session);
+        return false;
+    }
+    *left -= 1;
+    if *left == 0 {
+        faults.remove(session);
+    }
+    true
+}
 
 /// Internal association only: `turn_id` is never part of a wire update.
 pub(crate) struct ReplayRecord {
@@ -91,6 +243,11 @@ pub(crate) fn append_at_position(
         public_update["content"] = json!([]);
     } else if kind == "user_message_chunk" {
         public_update["content"] = text("");
+    }
+    if take_journal_append_fault(session) {
+        return Err(crate::ProtocolError::internal(
+            "injected history projection failure",
+        ));
     }
     journal
         .append_public(
@@ -303,7 +460,7 @@ impl CrossProjection {
         content.extend(self.transcripts.get(call).cloned().unwrap_or_default());
         Ok(content)
     }
-    fn flush(&mut self) -> crate::AcpResult<Vec<Value>> {
+    pub(crate) fn flush(&mut self) -> crate::AcpResult<Vec<Value>> {
         let mut updates = Vec::new();
         for call in std::mem::take(&mut self.pending) {
             let content = self.replacement_content(&call)?;

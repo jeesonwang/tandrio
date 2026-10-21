@@ -1646,6 +1646,45 @@ impl SubagentManager {
 
 #[async_trait]
 impl SubagentControl for SubagentManager {
+    async fn associations(&self, budget: Option<Arc<protocol::ContentBudget>>) -> Result<tools::SubagentAssociations, SubagentError> {
+        let root = &self.shared.parent.parent_path;
+        let mut queue=std::collections::VecDeque::from([root.clone()]);
+        let mut seen=BTreeSet::new();
+        let mut entries=Vec::new();let mut reservations=Vec::new();
+        while let Some(parent)=queue.pop_front() {
+            if !seen.insert(parent.clone()) { return Err(SubagentError::Runtime("cyclic child history".into())); }
+            let (mut records,holds)=read_fork_records(&parent,&budget).map_err(SubagentError::Runtime)?;
+            reservations.extend(holds);
+            let state=self.shared.state.lock().unwrap_or_else(|e|e.into_inner());
+            if &parent==root { records.extend(state.records.clone()); }
+            for (id,record) in records {
+                let mut snapshot=record.snapshot.clone();
+                let live=if &parent==root {state.runtimes.get(&id)}else{None};
+                if let Some(live)=live {overlay_live(&mut snapshot,&live.view);}
+                let history_path=if record.snapshot.session_path.is_some(){Some(checked_child_path(&parent,&record).map_err(SubagentError::Persistence)?)}else{None};
+                let native_id=history_path.as_ref().and_then(|p|p.file_stem()).and_then(|s|s.to_str()).map(str::to_owned);
+                let cancellable=!record.history_only&&live.is_some_and(|r|r.handle.is_some()&&r.stop_rx.is_none()&&r.stop_failed.is_none()&&r.view.admission.running_prompt_id().is_some());
+                if let Some(path)=&history_path {queue.push_back(path.clone());}
+                let active_turn_id=live.and_then(|r|r.view.admission.running_prompt_id());
+                let entry=tools::SubagentAssociation{active_turn_id,parent_history_path:parent.clone(),parent_native_id:record.parent_session_id,agent_id:id,native_id,history_path,history_only:record.history_only,cancellable,snapshot};
+                if let Some(budget)=&budget {reservations.push(budget.try_reserve(1,chat::projection_allocation_bound(&entry,budget.snapshot().max_bytes)).map_err(|e|SubagentError::Runtime(e.to_string()))?);}
+                entries.push(entry);
+            }
+        }
+        Ok(tools::SubagentAssociations{entries,reservations})
+    }
+
+    fn association_transcript(&self,a:&tools::SubagentAssociation,budget:&Arc<protocol::ContentBudget>)->Result<(Vec<ConversationItem>,protocol::ContentReservation),SubagentError> {
+        let path=a.history_path.as_ref().ok_or(SubagentError::NotFound)?;
+        let checked=checked_transcript_path(self.shared.store.directory(),path)?;
+        let (records,_holds)=read_fork_records(&a.parent_history_path,&Some(budget.clone())).map_err(SubagentError::Persistence)?;
+        let record=records.get(&a.agent_id).ok_or(SubagentError::NotFound)?;
+        if checked_child_path(&a.parent_history_path,record).map_err(SubagentError::Persistence)?!=checked {return Err(SubagentError::NotFound)}
+        let (bytes,guard)=chat::SessionTransactions::read_owned_file_reserved(&checked,Some(budget)).map_err(|e|SubagentError::Persistence(e.to_string()))?;
+        let items=read_transcript(std::io::BufReader::new(std::io::Cursor::new(bytes)))?;
+        Ok((items,guard.ok_or_else(transcript_unavailable)?))
+    }
+
     async fn freeze_for_fork(
         &self,
         budget: Option<Arc<protocol::ContentBudget>>,
@@ -3184,7 +3223,7 @@ async fn supervise_child(
             _ = stop.cancelled() => break,
             event = events.recv() => {
                 match event {
-                    Some(event) => buffered.push(event),
+                    Some(event) => buffered.push((event,events.last_source())),
                     None => return,
                 }
             }
@@ -3193,31 +3232,32 @@ async fn supervise_child(
     }
     let mut partial = String::new();
     let mut noticed = BTreeSet::new();
-    for event in buffered {
-        apply_child_event(&shared, &agent_id, &view, &mut partial, &mut noticed, event).await;
+    for (event,source) in buffered {
+        if !apply_child_event(&shared, &agent_id, &view, &mut partial, &mut noticed, event,source).await{return}events.finish_write();
     }
     loop {
         tokio::select! {
             biased;
             _ = stop.cancelled() => {
                 while let Ok(event) = events.try_recv() {
-                    apply_child_event(&shared, &agent_id, &view, &mut partial, &mut noticed, event)
-                        .await;
+                    if !apply_child_event(&shared, &agent_id, &view, &mut partial, &mut noticed, event,events.last_source()).await{return}events.finish_write();
                 }
                 return;
             }
             event = events.recv() => {
                 match event {
                     Some(event) => {
-                        apply_child_event(
+                        let written=apply_child_event(
                             &shared,
                             &agent_id,
                             &view,
                             &mut partial,
                             &mut noticed,
                             event,
+                            events.last_source(),
                         )
                         .await;
+                        if !written{return}events.finish_write();
                     }
                     None => return,
                 }
@@ -3233,15 +3273,16 @@ async fn apply_child_event(
     partial: &mut String,
     noticed: &mut BTreeSet<String>,
     event: SessionEvent,
-) {
+    source:Option<(protocol::DisplaySource,u64)>,
+) -> bool {
     if let SessionEvent::ForkBarrier { done } = &event {
         if let Some(done) = done.lock().expect("fork barrier").take() {
             let _ = done.send(());
         }
-        return;
+        return true;
     }
     // The snapshot gate below can drop a tool. The mirror is the child stream.
-    mirror_child_display(shared, agent_id, &event);
+    if !mirror_child_display(shared, agent_id, &event,source.clone()).await {return false;}
     match event {
         SessionEvent::PromptStarted { prompt_id, .. } => {
             partial.clear();
@@ -3281,13 +3322,13 @@ async fn apply_child_event(
                 TurnOutcome::Error { message } if message == crate::session::SHUTDOWN_TURN_ERROR
             ) {
                 mark_unfinished_stop(shared, view, agent_id);
-                return;
+                return true;
             }
             let Some((status, message)) = notice_from_outcome(&outcome, partial) else {
-                return;
+                return true;
             };
             if !noticed.insert(prompt_id.clone()) {
-                return;
+                return true;
             }
             let (message, result_truncated) = cap_notice(&message);
             let draft = SubagentNoticeDraft {
@@ -3302,13 +3343,17 @@ async fn apply_child_event(
                     .await
                 {
                     Ok(()) => break,
-                    Err(NoticeSend::Closed) => return,
+                    Err(NoticeSend::Closed) => return true,
                     Err(NoticeSend::Rejected) => {
                         tokio::time::sleep(NOTICE_RETRY_PAUSE).await;
                     }
                 }
             }
             partial.clear();
+            if source.is_some(){
+                let state=shared.state.lock().unwrap_or_else(|e|e.into_inner());
+                if let Some(runtime)=state.runtimes.get(agent_id){let _=runtime.cmd.send(SessionCommand::ReleaseTurn{prompt_id});}
+            }
         }
         SessionEvent::Usage { .. } => {}
         SessionEvent::ToolStarted { name, summary, .. } => {
@@ -3332,26 +3377,27 @@ async fn apply_child_event(
                 (None, _) => false,
             };
             if !open {
-                return;
+                return true;
             }
             record_child_activity(shared, agent_id, name, summary);
             emit_subagent_updated(shared, agent_id);
         }
         _ => {}
     }
+    true
 }
 
-fn mirror_child_display(shared: &Shared, agent_id: &str, event: &SessionEvent) {
-    if !mirrored_child_event(event) {
-        return;
+async fn mirror_child_display(shared:&Arc<Shared>,agent_id:&str,event:&SessionEvent,source:Option<(protocol::DisplaySource,u64)>)->bool {
+    if !mirrored_child_event(event){return true}
+    let (written,receipt)=if source.is_some(){let(tx,rx)=crate::SubagentWriteReceipt::channel();(Some(tx),Some(rx))}else{(None,None)};
+    match shared.parent.events.send(SessionEvent::SubagentTranscript{written,source:source.as_ref().map(|s|s.0.clone()),generation:source.as_ref().map_or(0,|s|s.1),agent_id:agent_id.into(),event:Box::new(event.clone())}) {
+        Ok(())=>{},Err(SessionSendError::Budget(_))=>{fail_child_content_budget(shared,agent_id);return true},Err(_)=>return false,
     }
-    if let Err(SessionSendError::Budget(_)) =
-        shared.parent.events.send(SessionEvent::SubagentTranscript {
-            agent_id: agent_id.to_string(),
-            event: Box::new(event.clone()),
-        })
-    {
-        fail_child_content_budget(shared, agent_id);
+    let Some(receipt)=receipt else{return true};
+    let status=tokio::select!{biased;_ = shared.lifetime.cancelled()=>return false,result=receipt=>result.unwrap_or(crate::SubagentWriteStatus::Unconfirmed)};
+    match status {
+        crate::SubagentWriteStatus::Written|crate::SubagentWriteStatus::Discarded=>true,
+        crate::SubagentWriteStatus::Unconfirmed=>{shared.lifetime.cancelled().await;false},
     }
 }
 
@@ -3382,7 +3428,12 @@ fn fail_child_content_budget(shared: &Shared, agent_id: &str) {
 fn mirrored_child_event(event: &SessionEvent) -> bool {
     matches!(
         event,
-        SessionEvent::PromptStarted { .. }
+        SessionEvent::DisplayStarted { .. }
+            | SessionEvent::ToolOutputDelta { .. }
+            | SessionEvent::ToolPhaseChanged { .. }
+            | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::SubagentTranscript { .. }
+            | SessionEvent::PromptStarted { .. }
             | SessionEvent::TextDelta { .. }
             | SessionEvent::ReasoningDelta { .. }
             | SessionEvent::ToolCallPrepared { .. }
@@ -3403,7 +3454,10 @@ const TRANSCRIPT_LINE_MAX: usize = 16 * 1024 * 1024;
 fn read_transcript_file(store: &Path, path: &Path) -> Result<Vec<ConversationItem>, SubagentError> {
     let checked = checked_transcript_path(store, path)?;
     let file = std::fs::File::open(&checked).map_err(|_| transcript_unavailable())?;
-    let mut reader = std::io::BufReader::new(file);
+    read_transcript(std::io::BufReader::new(file))
+}
+
+fn read_transcript(mut reader:impl std::io::BufRead) -> Result<Vec<ConversationItem>, SubagentError> {
     let mut buf = Vec::new();
     let mut items = Vec::new();
     let mut saw_content = false;
@@ -4484,13 +4538,9 @@ fn read_fork_records(
         else {
             continue;
         };
-        if let Some(guard) = chat::SessionTransactions::reserve_fork_file(&entry.path(), budget)
-            .map_err(|e| e.to_string())?
-        {
-            holds.push(guard);
-        }
-        let bytes =
-            chat::SessionTransactions::read_owned_file(&entry.path()).map_err(|e| e.to_string())?;
+        let (bytes, guard) = chat::SessionTransactions::read_owned_file_reserved(&entry.path(), budget.as_ref())
+            .map_err(|e| e.to_string())?;
+        if let Some(guard) = guard { holds.push(guard); }
         let record: SubagentRecord =
             serde_json::from_slice(&bytes).map_err(|_| "invalid child metadata".to_string())?;
         if record.version != 1

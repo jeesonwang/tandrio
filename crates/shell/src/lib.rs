@@ -9,6 +9,7 @@ pub use host::{AgentHost, HostError, SessionInheritance, SessionWiring, ToolBack
 pub use mcp::{McpServerConfig, McpServerInfo, McpServerStatus};
 pub use sampler::SamplerConfig;
 pub use session::{
+    SubagentWriteReceipt, SubagentWriteStatus,
     config_save_fault, CommittedConfig, PermissionMode, SessionConfigChange, CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED,
     clamp_retained_thinking, interjection_reminder, merge_pending_transition,
     route_snapshot_from_sampler, sampler_config_from_route, session_event_channel, ChangesError,
@@ -16,7 +17,7 @@ pub use session::{
     ExtensionOps, ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute, InjectTestPause,
     NoticeAnnounceHold, NoticePublishHold, PendingTurnTransition, QueuedKind, QueuedPromptView,
     RestoredQueueItem, RewindRecheckHold, RewindReport, RewindState, RewindTestHold, RouteSnapshot,
-    RunningTurn, SessionCommand, SessionEvent, SessionEventReceiver, SessionEventSender,
+    RunningTurn, SessionCommand, SessionEvent, SessionEventReceiver, SessionEventSender, EventWriteToken,
     SessionHandle, SessionOperation, SharedSamplerEvents, SteerLease, SteerPayload,
     SteerResolveReason, StopCause, SubagentAcceptSendHold, SubmittedOperation, SubmittedSkill,
     SubscribeError, TurnCtx, TurnKey, TurnOutcome, TurnPreparation, TurnRequest, INTERJECTION_NOTE,

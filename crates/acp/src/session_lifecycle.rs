@@ -27,6 +27,7 @@ struct Sessions {
 }
 
 struct LifecycleInner {
+    resident_budget:Arc<protocol::ContentBudget>,
     factory: Arc<dyn SessionFactory>,
     resources: Arc<ResourceRegistry>,
     limits: ServerLimits,
@@ -42,6 +43,7 @@ struct LifecycleInner {
 /// One in-flight `create`. Drop releases the slot. The success path disarms
 /// before inserting the factory id so Drop cannot free that slot.
 struct ResidentSlot {
+    residency:Option<protocol::ContentReservation>,
     inner: Arc<LifecycleInner>,
     armed: bool,
 }
@@ -86,6 +88,7 @@ impl SessionLifecycleService {
     ) -> Self {
         Self {
             inner: Arc::new(LifecycleInner {
+                resident_budget:protocol::ContentBudget::new(limits.resident_sessions,0),
                 namespace,
                 catalog: Some(crate::SessionCatalogService::new(
                     factory.storage().unwrap_or(storage),
@@ -121,7 +124,7 @@ impl SessionLifecycleService {
         bindings: SessionBindings,
     ) -> AcpResult<SessionSetup> {
         let mut slot = self.reserve_slot()?;
-        let (id, live, setup) = self.create_reserved(start, bindings, false).await?;
+        let (id, live, setup) = self.create_reserved(start, bindings, false, &mut slot.residency).await?;
         slot.publish(id, live);
         Ok(setup)
     }
@@ -143,9 +146,11 @@ impl SessionLifecycleService {
         {
             return Err(ProtocolError::internal("resident session limit"));
         }
+        let residency=self.inner.resident_budget.try_reserve(1,0).map_err(|_|ProtocolError::internal("resident session limit"))?;
         sessions.inflight += 1;
         drop(sessions);
         Ok(ResidentSlot {
+            residency:Some(residency),
             inner: Arc::clone(&self.inner),
             armed: true,
         })
@@ -156,6 +161,7 @@ impl SessionLifecycleService {
         start: SessionStart,
         mut bindings: SessionBindings,
         fork_cleanup: bool,
+        residency:&mut Option<protocol::ContentReservation>,
     ) -> AcpResult<(String, LiveSession, SessionSetup)> {
         let expected_id = start
             .resume_path
@@ -183,6 +189,7 @@ impl SessionLifecycleService {
         let permission_slot = bindings.permission_slot.clone();
         // Do not drop a factory future after it may have spawned an actor. Its
         // cancellation token is already signalled; reclaim its eventual result.
+        bindings.resident_budget=Some(self.inner.resident_budget.clone());
         let created = self.inner.factory.create(start, bindings).await;
         let runtime = match created {
             Ok(runtime) => runtime,
@@ -244,18 +251,20 @@ impl SessionLifecycleService {
         // An unexpected factory identity must not collide with another live
         // registry owner; cleanup remains attached to the requested identity.
         let id = expected_id.unwrap_or(actual_id);
-        if let Some(permit) = permission_slot {
+        if let Some(permit) = &permission_slot {
             permit.bind(id.clone());
         }
         let owner = ResourceOwner {
             connection,
             execution: execution_owner(id.clone()),
         };
+        if let Some(lease)=residency.take(){runtime.handle.hold_residency(lease);}
         let cell = SessionCell::new(
             Arc::clone(&runtime.handle),
             cancel.child_token(),
             self.inner.links.clone(),
         );
+        if let Some(projection)=permission_slot.and_then(|p|p.subagents.lock().expect("subagents").clone()){cell.bind_subagents(projection);}
         cell.bind_lifecycle_gate(self.operation(&id));
         let mut leases = Vec::with_capacity(1 + attachments);
         leases.push(
@@ -454,7 +463,7 @@ impl SessionLifecycleService {
                 return Err(crate::session_transactions::cancelled());
             }
             let (created, mut live, mut setup) =
-                self.create_reserved(start, bindings, true).await?;
+                self.create_reserved(start, bindings, true, &mut slot.residency).await?;
             live._leases.append(&mut preparation_leases);
             if created != id {
                 slot.publish(id.clone(), live);
@@ -678,9 +687,13 @@ impl SessionLifecycleService {
             self.quiesce_locked(id).await?;
             let old = {
                 let mut sessions = self.inner.sessions.lock().expect("sessions");
+                // Quiesce released the old actor's slot. Another root or child
+                // may have taken it; admission must succeed before registry changes.
+                let residency=self.inner.resident_budget.try_reserve(1,0).map_err(|_|ProtocolError::internal("resident session limit"))?;
                 let old = sessions.live.remove(id);
                 sessions.inflight += 1;
                 replacement = Some(ResidentSlot {
+                    residency:Some(residency),
                     inner: Arc::clone(&self.inner),
                     armed: true,
                 });
@@ -690,7 +703,7 @@ impl SessionLifecycleService {
         }
         start.resume_path = Some(path);
         let mut setup = if let Some(mut slot) = replacement {
-            let (id, live, setup) = self.create_reserved(start, bindings, false).await?;
+            let (id, live, setup) = self.create_reserved(start, bindings, false, &mut slot.residency).await?;
             slot.publish(id, live);
             setup
         } else {
@@ -704,6 +717,11 @@ impl SessionLifecycleService {
         Arc::clone(&self.inner.resources)
     }
     pub(crate) fn response_gate(&self)->Arc<tokio::sync::Mutex<()>>{self.inner.links.response_gate.clone()}
+
+    pub(crate) async fn cancel_child(&self,id:&str)->AcpResult<()> {
+        let cells:Vec<_>=self.inner.sessions.lock().expect("sessions").live.values().map(|l|l.cell.clone()).collect();
+        for cell in cells {if cell.cancel_child(id).await?{return Ok(())}}Ok(())
+    }
 
     pub fn session_count(&self) -> usize {
         let sessions = self.inner.sessions.lock().expect("sessions");

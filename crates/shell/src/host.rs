@@ -55,6 +55,7 @@ pub struct SessionInheritance {
 
 #[derive(Clone)]
 pub struct SessionWiring {
+    resident_budget:Option<Arc<protocol::ContentBudget>>,
     pub provider_scope: ProviderScope,
     pub policy: SessionPolicy,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -81,6 +82,7 @@ pub struct SessionWiring {
     child_config_resolver: Option<Arc<dyn ChildConfigResolver>>,
     subagent_origins: SubagentOrigins,
     child_sampler_factory: Option<ChildSamplerFactory>,
+    child_turn_admission:Option<Arc<dyn Fn(&ProviderScope)->Result<(),String>+Send+Sync>>,
     child_observer: Option<ChildSessionObserver>,
     sampler_override: Arc<Mutex<Option<SamplerHandle>>>,
     prepared_subagent_boot: Arc<Mutex<Option<SubagentBoot>>>,
@@ -93,8 +95,11 @@ pub struct SessionWiring {
 }
 
 impl SessionWiring {
+    pub fn with_resident_budget(mut self,budget:Arc<protocol::ContentBudget>)->Self{self.resident_budget=Some(budget);self}
+
     pub fn new(provider_scope: ProviderScope) -> Self {
         Self {
+            resident_budget:None,
             provider_scope,
             policy: SessionPolicy::default(),
             mcp_servers: BTreeMap::new(),
@@ -115,6 +120,7 @@ impl SessionWiring {
             child_config_resolver: None,
             subagent_origins: SubagentOrigins::default(),
             child_sampler_factory: None,
+            child_turn_admission:None,
             child_observer: None,
             sampler_override: Arc::new(Mutex::new(None)),
             prepared_subagent_boot: Arc::new(Mutex::new(None)),
@@ -173,6 +179,8 @@ impl SessionWiring {
         self.fail_subagent_bind = true;
         self
     }
+
+    pub fn with_child_turn_admission<F>(mut self,check:F)->Self where F:Fn(&ProviderScope)->Result<(),String>+Send+Sync+'static {self.child_turn_admission=Some(Arc::new(check));self}
 
     pub fn with_child_sampler_factory<F>(mut self, factory: F) -> Self
     where
@@ -574,6 +582,7 @@ pub(crate) fn finish_child_session(
     }
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
     let (event_tx, event_rx) = session_event_channel();
+    if matches!(&delivery,EventDeliveryPolicy::Reliable(_)){let native=session_stem(&chat.path());event_tx.bind_identity(&native,&native,&chat.path(),0);}
     let event_tx = event_tx.with_policy(delivery.clone());
     let rewind = Arc::new(
         RewindState::new(chat.path()).with_writable_roots(config.policy.writable_roots.clone()),
@@ -1082,10 +1091,12 @@ fn bind_subagent_manager(
     let lock = handle.file_op_lock().unwrap_or_default();
     let mut factory = ChildSessionFactory::new(handle.permission(), lock, sessions_dir)
         .with_changes_if_absent(handle.changes_ledger())
-        .with_delivery(wiring.delivery_policy.clone());
+        .with_delivery(wiring.delivery_policy.clone())
+        .with_resident_budget(wiring.resident_budget.clone());
     if let Some(inherited) = handle.inheritance() {
         factory = factory.with_inherited(inherited);
     }
+    if let Some(check)=wiring.child_turn_admission.clone(){factory=factory.with_turn_admission(move |scope|check(scope));}
     if let Some(make) = wiring.child_sampler_factory.clone() {
         factory = factory.with_sampler_factory(move |config| make(config));
     }

@@ -82,7 +82,15 @@ impl fmt::Debug for SubmittedPrompt {
     }
 }
 
+// An unconfirmed owner must keep its residency charged even when its last
+// Rust handle is dropped. Only confirmed actor + writer shutdown releases it.
+struct ResidentHold(Option<protocol::ContentReservation>);
+impl Drop for ResidentHold {
+    fn drop(&mut self) { if let Some(lease)=self.0.take(){std::mem::forget(lease);} }
+}
+
 pub struct SessionHandle {
+    residency:Mutex<ResidentHold>,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     event_rx: Mutex<Option<SessionEventReceiver>>,
     session_id: String,
@@ -135,6 +143,7 @@ impl SessionHandle {
         permission: Arc<dyn PermissionHandle>,
     ) -> Self {
         Self {
+            residency:Mutex::new(ResidentHold(None)),
             cmd_tx,
             event_rx: Mutex::new(Some(event_rx)),
             session_id,
@@ -443,6 +452,12 @@ impl SessionHandle {
         ActorExitProbe {
             cmd_tx: self.cmd_tx.clone(),
         }
+    }
+    /// Integration-test producer access; no receiver is created and the current
+    /// event provenance is frozen in the returned sender.
+    #[doc(hidden)]
+    pub fn frozen_event_sender_for_test(&self) -> Option<SessionEventSender> {
+        self.events.as_ref()?.frozen_test_sender()
     }
     pub fn pending_event_content_bytes(&self)->usize{self.events.as_ref().map(|events|events.pending_content_bytes()).unwrap_or(0)}
 
@@ -771,11 +786,18 @@ impl SessionHandle {
             .map_err(|e| e.to_string())
     }
 
+    pub fn hold_residency(&self,lease:protocol::ContentReservation) {
+        let mut residency=self.residency.lock().expect("residency");
+        // A second attachment refers to the same real actor, not a new slot.
+        // Never replace and prematurely release its original owner lease.
+        if residency.0.is_none(){residency.0=Some(lease);}
+    }
     pub async fn shutdown_history(&self) -> Result<(), String> {
-        match &self.chat {
-            Some(chat) => chat.shutdown_history().await.map_err(|error|error.to_string()),
-            None => Ok(()),
+        if let Some(chat)=&self.chat {chat.shutdown_history().await.map_err(|error|error.to_string())?;}
+        if self.shutdown_gate.phase.load(Ordering::SeqCst)==SHUTDOWN_STOPPED && self.shutdown_gate.wait.borrow().as_ref().is_some_and(Result::is_ok) {
+            self.residency.lock().expect("residency").0.take();
         }
+        Ok(())
     }
 
     pub async fn push_item(&self, item: ConversationItem) -> Result<(), String> {

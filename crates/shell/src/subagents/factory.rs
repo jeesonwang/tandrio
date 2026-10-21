@@ -96,6 +96,8 @@ impl Drop for ReturnToSlot {
 
 #[derive(Clone)]
 pub struct ChildSessionFactory {
+    turn_admission:Option<Arc<dyn Fn(&protocol::ProviderScope)->Result<(),String>+Send+Sync>>,
+    resident_budget:Option<Arc<protocol::ContentBudget>>,
     permission: Arc<dyn PermissionHandle>,
     file_op_lock: FileOpLock,
     sessions_dir: PathBuf,
@@ -106,12 +108,16 @@ pub struct ChildSessionFactory {
 }
 
 impl ChildSessionFactory {
+    pub fn with_resident_budget(mut self,budget:Option<Arc<protocol::ContentBudget>>)->Self{self.resident_budget=budget;self}
+
     pub fn new(
         permission: Arc<dyn PermissionHandle>,
         file_op_lock: FileOpLock,
         sessions_dir: PathBuf,
     ) -> Self {
         Self {
+            resident_budget:None,
+            turn_admission:None,
             permission,
             file_op_lock,
             sessions_dir,
@@ -146,6 +152,8 @@ impl ChildSessionFactory {
             None => self,
         }
     }
+
+    pub fn with_turn_admission<F>(mut self,check:F)->Self where F:Fn(&protocol::ProviderScope)->Result<(),String>+Send+Sync+'static {self.turn_admission=Some(Arc::new(check));self}
 
     pub fn with_sampler_factory<F>(self, factory: F) -> Self
     where
@@ -308,14 +316,10 @@ impl ChildSessionFactory {
         reload: bool,
         agent_id: Option<String>,
     ) -> Result<SessionHandle, HostError> {
+        let resident=self.resident_budget.as_ref().map(|b|b.try_reserve(1,0)).transpose().map_err(|_|HostError::Resume("resident session limit".into()))?;
         let endpoint = &config.route.endpoint;
-        let provider_scope = sampler::derive_provider_scope(
-            endpoint.api_backend,
-            None,
-            config.route.model_id.clone(),
-            &endpoint.base_url,
-        )
-        .map_err(|err| HostError::Resume(err.to_string()))?;
+        let provider_scope=sampler::derive_provider_scope(endpoint.api_backend,(!config.route.route_name.is_empty()).then_some(config.route.route_name.as_str()),config.route.model_id.clone(),&endpoint.base_url).map_err(|e|HostError::Resume(e.to_string()))?;
+        if let Some(check)=&self.turn_admission {check(&provider_scope).map_err(HostError::Resume)?;}
         let permission = match agent_id {
             Some(agent_id) => Arc::new(ChildPermissionHandle::new(
                 Arc::clone(&self.permission),
@@ -385,6 +389,8 @@ impl ChildSessionFactory {
             self.delivery.clone(),
             self.inherited.clone(),
         );
+        *handle.hub().turn_admission.lock().unwrap_or_else(|e|e.into_inner())=self.turn_admission.clone();
+        if let Some(resident)=resident {handle.hold_residency(resident);}
         if let Some(catalog) = authorized_skills {
             handle
                 .extensions()

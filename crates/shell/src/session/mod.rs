@@ -38,8 +38,9 @@ pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
 pub(crate) const SHUTDOWN_TURN_ERROR: &str = "session shut down";
 pub use compact_policy::CompactPolicy;
 pub use events::{
+    SubagentWriteReceipt, SubagentWriteStatus,
     session_event_channel, EventDeliveryPolicy, QueuedKind, QueuedPromptView, SessionEvent,
-    SessionEventReceiver, SessionEventSender, SessionOperation, StopCause, SubscribeError,
+    SessionEventReceiver, SessionEventSender, EventWriteToken, SessionOperation, StopCause, SubscribeError,
 };
 pub(crate) use events::{SessionSendError, WeakSessionEventSender};
 pub use handle::{
@@ -334,6 +335,7 @@ pub(crate) struct SessionHub {
     pub last_accepted: Arc<Mutex<Option<String>>>,
     pub admission: Arc<AdmissionMirror>,
     pub prompt_started: Arc<Mutex<Option<PromptStartedHook>>>,
+    pub turn_admission: Arc<Mutex<Option<Arc<dyn Fn(&ProviderScope)->Result<(),String>+Send+Sync>>>>,
     pub before_delete: Arc<Mutex<Option<SessionStopHook>>>,
     /// Test hook. The next N parent notice appends fail before they touch the transcript.
     pub notice_failures: Arc<AtomicUsize>,
@@ -349,6 +351,7 @@ impl SessionHub {
             last_accepted: Arc::new(Mutex::new(None)),
             admission: Arc::new(AdmissionMirror::new()),
             prompt_started: Arc::new(Mutex::new(None)),
+            turn_admission:Arc::new(Mutex::new(None)),
             before_delete: Arc::new(Mutex::new(None)),
             notice_failures: Arc::new(AtomicUsize::new(0)),
         }

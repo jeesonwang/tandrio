@@ -46,6 +46,8 @@ impl SubagentControlSlot {
 
 #[async_trait]
 impl SubagentControl for SubagentControlSlot {
+    async fn associations(&self,budget:Option<Arc<protocol::ContentBudget>>)->Result<tools::SubagentAssociations,SubagentError>{self.bound()?.associations(budget).await}
+
     async fn freeze_for_fork(
         &self,
         budget: Option<Arc<protocol::ContentBudget>>,
@@ -108,6 +110,8 @@ impl SubagentControl for SubagentControlSlot {
             .as_ref()
             .is_some_and(|control| control.has_open_agents())
     }
+
+    fn association_transcript(&self, association: &tools::SubagentAssociation, budget: &Arc<protocol::ContentBudget>) -> Result<(Vec<ConversationItem>, protocol::ContentReservation), SubagentError> { self.bound()?.association_transcript(association,budget) }
 
     fn read_transcript(&self, id: &str) -> Result<Vec<ConversationItem>, SubagentError> {
         self.bound()?.read_transcript(id)

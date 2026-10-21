@@ -915,6 +915,11 @@ impl SessionActor {
             });
             return false;
         }
+        // Incarnations of a reloaded child share its native id. A process-wide
+        // generation prevents its previous supervisor from becoming current again.
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+        let generation=if self.turn_ctx.events.is_reliable(){NEXT_GENERATION.fetch_add(1,std::sync::atomic::Ordering::SeqCst)}else{let value=self.next_turn_generation;self.next_turn_generation=self.next_turn_generation.saturating_add(1);value};
+        if self.turn_ctx.events.is_reliable(){self.turn_ctx.events.set_turn_generation(&prompt_id,generation);}
         let (text, skill_name) = match request {
             TurnRequest::Prompt { text, .. } => (text.clone(), None),
             TurnRequest::Skill {
@@ -953,8 +958,12 @@ impl SessionActor {
         {
             hook(&prompt_id);
         }
-        let generation = self.next_turn_generation;
-        self.next_turn_generation = self.next_turn_generation.saturating_add(1);
+        let check=self.hub.turn_admission.lock().unwrap_or_else(|e|e.into_inner()).clone();
+        if let Some(check)=check {if let Err(message)=check(&self.turn_ctx.provider_scope){
+            let outcome=TurnOutcome::Error{message};self.emit_stopped(&prompt_id,&outcome);
+            let _=self.turn_ctx.events.send(SessionEvent::TurnEnded{prompt_id:prompt_id.clone(),outcome:outcome.clone()});
+            let _=respond_to.send(outcome.clone());self.fail_queue(outcome);self.publish_queue_state();return false;
+        }}
         let key = TurnKey {
             prompt_id: prompt_id.clone(),
             generation,
@@ -1511,6 +1520,9 @@ impl SessionActor {
         await_inject_pause(&self.turn_ctx, |pause| pause.after_usage.clone()).await;
         self.phase = CoreTurnPhase::CommittingConfig;
         self.committing_prompt = Some(run.prompt_id.clone());
+        // Submissions queued during the completion await still belong to the
+        // cancelling episode; absorb them before moving mailbox commands away.
+        self.absorb_mailbox_submits_during_episode();
         let mut boundary_commands = std::mem::take(&mut self.deferred);
         let count = self.mailbox.len();
         for _ in 0..count {

@@ -1424,6 +1424,8 @@ pub(crate) fn spawn_turn_supervisor(
     ctx: TurnCtx,
     start: oneshot::Receiver<()>,
 ) -> (JoinHandle<()>, AbortHandle) {
+    let mut ctx=ctx;
+    if ctx.events.is_reliable(){ctx.events=ctx.events.scoped_turn(&prompt_id,key.generation);}
     let TurnStart {
         request,
         persisted_prompt_index,
