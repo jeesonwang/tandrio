@@ -2,6 +2,7 @@ mod discovery_backend;
 mod extensions;
 mod host;
 pub mod session;
+pub mod slash_commands;
 mod subagents;
 
 pub use extensions::{skill_extension_context, ExtensionRuntime, ExtensionTurnSnapshot};

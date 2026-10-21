@@ -54,7 +54,11 @@ pub struct TurnKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FollowUpRoute {
     Queue,
+    /// Insert the sidecar, flush that echo, then start sampling.
+    DeferredQueue,
     SteerCurrent { expected_target: TurnKey },
+    /// Fail unless this exact turn is still accepting an injection. Never becomes the next turn.
+    StrictSteer { expected_target: TurnKey },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -351,6 +355,36 @@ pub enum SessionCommand {
     /// Reliable sessions hold the next queued turn until the adapter finishes its barrier.
     ReleaseTurn {
         prompt_id: String,
+    },
+    /// Insert a client user and echo it without starting a sampler turn.
+    InsertLocal {
+        prompt_id: String,
+        text: String,
+        image_spans: Vec<ImageSpan>,
+        client_submission: Option<super::client_prompt::ClientSubmission>,
+        accepted_to: oneshot::Sender<Result<chat::PromptAccepted, chat::PromptInsertError>>,
+    },
+    /// Publish the local reply and the terminal event. Does not release the sampler hold.
+    FinishLocal {
+        prompt_id: String,
+        reply: String,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    /// Drop the local sampler hold. `start_next` is false when the terminal write failed.
+    ReleaseLocal {
+        prompt_id: String,
+        start_next: bool,
+    },
+    /// Skill prompt that keeps the original client sidecar through expansion.
+    SkillClient {
+        prompt_id: String,
+        name: String,
+        args: String,
+        original_input: String,
+        image_spans: Vec<ImageSpan>,
+        client_submission: super::client_prompt::ClientSubmission,
+        accepted_to: oneshot::Sender<Result<chat::PromptAccepted, chat::PromptInsertError>>,
+        respond_to: oneshot::Sender<TurnOutcome>,
     },
 }
 

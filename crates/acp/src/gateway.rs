@@ -93,6 +93,7 @@ pub(crate) struct GatewayInner {
     pub pending_reverse: Arc<AtomicUsize>,
     pub cancels: AtomicUsize,
     pub capabilities: Mutex<Value>,
+    pub extensions: Mutex<crate::extensions::NegotiatedExtensions>,
     pub inbound: Arc<Mutex<crate::transport::InboundBudget>>,
     pub peer_rx: Mutex<Option<mpsc::UnboundedReceiver<PeerCmd>>>,
     pub peer: ClientPeer,
@@ -167,6 +168,7 @@ impl Gateway {
             pending_reverse,
             cancels: AtomicUsize::new(0),
             capabilities: Mutex::new(Value::Null),
+            extensions: Mutex::new(crate::extensions::NegotiatedExtensions::default()),
             inbound,
             peer_rx: Mutex::new(Some(peer_rx)),
             peer,
@@ -179,6 +181,26 @@ impl Gateway {
             watch.mcp_registry.close();
             *watch.phase.lock().expect("phase") = Phase::Closed;
         });
+        let weak = Arc::downgrade(&inner);
+        inner.lifecycle.set_recreator(Arc::new(move |origin| {
+            let weak = weak.clone();
+            Box::pin(async move {
+                let inner = weak.upgrade().ok_or_else(|| {
+                    crate::ProtocolError::internal("connection is closed")
+                })?;
+                let providers = inner.catalog.snapshot();
+                if !providers.overrides.is_empty()
+                    && providers.overrides.keys().all(|name| providers.disabled.contains(name))
+                {
+                    return Err(crate::ProtocolError::invalid_request("provider is disabled"));
+                }
+                let mut bindings = inner.bindings_with_roots(origin.cwd, origin.additional)?;
+                let mut start = inner.start_for(bindings.workspace.clone());
+                let flavor = bindings.flavor;
+                crate::mcp::attach_servers(&inner, &mut start, &mut bindings, origin.mcp.clone(), flavor)?;
+                inner.lifecycle.create(start, bindings).await
+            })
+        }));
         Self { inner }
     }
 
@@ -274,6 +296,7 @@ impl Gateway {
             _ = stop.cancelled() => Ok(()),
         };
         self.inner.mcp_registry.close();
+        self.lifecycle().clear_rewind_choices();
         result
     }
 
@@ -444,7 +467,9 @@ impl GatewayInner {
 
     pub(crate) fn store_capabilities(&self, capabilities: impl serde::Serialize) {
         if let Ok(value) = serde_json::to_value(capabilities) {
+            let negotiated = crate::extensions::negotiate(&value);
             *self.capabilities.lock().expect("capabilities") = value;
+            *self.extensions.lock().expect("extensions") = negotiated;
         }
     }
 

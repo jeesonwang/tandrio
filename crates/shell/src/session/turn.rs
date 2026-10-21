@@ -355,6 +355,17 @@ async fn authorize_skill_read(
     }
 }
 
+pub(crate) async fn load_user_skill_for_client(
+    prompt_id: &str,
+    name: &str,
+    args: &str,
+    original_input: &str,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+) -> Result<PreparedTurnInput, TurnOutcome> {
+    load_user_skill(prompt_id, name, args, original_input, ctx, cancel).await
+}
+
 async fn load_user_skill(
     prompt_id: &str,
     name: &str,
@@ -571,10 +582,10 @@ pub(crate) struct TurnStart {
 }
 
 pub(crate) struct PreparedTurnInput {
-    persisted_prompt_index: Option<u64>,
-    content: String,
-    images: Vec<ImageRef>,
-    skill_invocation: Option<SkillInvocationDisplay>,
+    pub(crate) persisted_prompt_index: Option<u64>,
+    pub(crate) content: String,
+    pub(crate) images: Vec<ImageRef>,
+    pub(crate) skill_invocation: Option<SkillInvocationDisplay>,
 }
 
 async fn inject_at_safe_point(
@@ -1458,6 +1469,14 @@ pub(crate) fn spawn_turn_supervisor(
                 original_input,
                 image_spans,
             } => {
+                if persisted_prompt_index.is_some() {
+                    PreparedTurnInput {
+                        persisted_prompt_index,
+                        content: String::new(),
+                        images: super::commands::image_refs_in_span_order(&image_spans),
+                        skill_invocation: None,
+                    }
+                } else {
                 match load_user_skill(
                     &worker_prompt_id,
                     &name,
@@ -1473,6 +1492,7 @@ pub(crate) fn spawn_turn_supervisor(
                         ..input
                     },
                     Err(outcome) => return outcome,
+                }
                 }
             }
         };

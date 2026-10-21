@@ -314,8 +314,8 @@ fn completed(text: &str) -> ScriptedResponse {
     }])
 }
 
-/// One running turn plus three queued prompts on the same session must leave a
-/// foreground slot, so another session can still start.
+/// A running turn rejects further standard prompts, so they do not take
+/// foreground slots and another session can still start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_queued_prompts_do_not_fill_foreground_slots() {
     let started = Arc::new(Notify::new());
@@ -349,28 +349,26 @@ async fn v2_queued_prompts_do_not_fill_foreground_slots() {
         .await
         .expect("running turn did not reach the sampler");
     gateway.collect().await;
-    let mut queued_bytes = gateway.content_bytes();
     for index in 1..=3 {
-        gateway
-            .begin_call_id(
-                &format!("queued-{index}"),
+        let rejected = gateway
+            .call(
                 "session/prompt",
                 prompt(&busy, &format!("queued-waiter-{index}")),
             )
             .await;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if gateway.content_bytes() > queued_bytes {
-                queued_bytes = gateway.content_bytes();
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "queued prompt {index} was not admitted: {}",
-                serde_json::to_string(&gateway.trace().frames).unwrap_or_default()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let rejected_text = rejected.to_string();
+        assert!(
+            rejected.get("error").is_some(),
+            "a second standard prompt must be rejected: {rejected}"
+        );
+        assert!(
+            rejected_text.contains("active prompt"),
+            "rejection must name the active prompt: {rejected}"
+        );
+        assert!(
+            !rejected_text.contains("queued-waiter-"),
+            "a rejected prompt must not be admitted: {rejected}"
+        );
     }
     let started_other = gateway
         .call("session/prompt", prompt(&other, "other-session"))
@@ -379,7 +377,7 @@ async fn v2_queued_prompts_do_not_fill_foreground_slots() {
         started_other["result"]["messageId"]
             .as_str()
             .is_some_and(|id| !id.is_empty()),
-        "one running turn and three waiters must not fill the connection quota: {started_other}"
+        "a rejected follow-up must not fill the connection quota: {started_other}"
     );
     release.notify_one();
 }

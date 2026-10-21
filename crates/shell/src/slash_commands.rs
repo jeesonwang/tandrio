@@ -1,0 +1,651 @@
+//! Shared CLI and ACP slash-command syntax. Parsing does not execute commands.
+
+#[derive(Debug)]
+pub enum SlashCommand {
+    Help,
+    Exit,
+    AlwaysApprove,
+    AcceptEdits,
+    New,
+    Clear,
+    Delete,
+    Compact {
+        focus: Option<String>,
+    },
+    Rewind,
+    Resume,
+    McpList,
+    McpReconnect(String),
+    SkillsList,
+    SkillsReload,
+    SkillInvoke {
+        name: String,
+        args: String,
+    },
+    Copy,
+    Status,
+    Model {
+        id: Option<String>,
+    },
+    Effort {
+        level: Option<String>,
+    },
+    Rename {
+        title: Option<String>,
+        reset: bool,
+    },
+    Queue,
+    Steer,
+    Settings,
+    Agents,
+    InvalidUsage {
+        command: &'static str,
+        usage: &'static str,
+    },
+    Unknown(String),
+}
+
+#[derive(Debug)]
+pub enum ParsedInput {
+    Empty,
+    Prompt(String),
+    Slash(SlashCommand),
+}
+
+pub fn parse_input(line: &str) -> ParsedInput {
+    let line = line.trim_end();
+    if line.is_empty() {
+        return ParsedInput::Empty;
+    }
+    if line.starts_with('/') {
+        let mut parts = line.split_whitespace();
+        let cmd = parts.next().unwrap_or(line);
+        return ParsedInput::Slash(match cmd {
+            "/help" => SlashCommand::Help,
+            "/exit" | "/quit" => SlashCommand::Exit,
+            "/always-approve" => SlashCommand::AlwaysApprove,
+            "/accept-edits" => SlashCommand::AcceptEdits,
+            "/new" if parts.next().is_none() => SlashCommand::New,
+            "/new" => SlashCommand::InvalidUsage {
+                command: "/new",
+                usage: "/new",
+            },
+            "/clear" if parts.next().is_none() => SlashCommand::Clear,
+            "/clear" => SlashCommand::InvalidUsage {
+                command: "/clear",
+                usage: "/clear",
+            },
+            "/delete" if parts.next().is_none() => SlashCommand::Delete,
+            "/delete" => SlashCommand::InvalidUsage {
+                command: "/delete",
+                usage: "/delete",
+            },
+            "/compact" => {
+                let focus = line
+                    .strip_prefix("/compact")
+                    .map(str::trim)
+                    .filter(|rest| !rest.is_empty())
+                    .map(str::to_string);
+                SlashCommand::Compact { focus }
+            }
+            "/rewind" => SlashCommand::Rewind,
+            "/resume" if parts.next().is_none() => SlashCommand::Resume,
+            "/resume" => SlashCommand::InvalidUsage {
+                command: "/resume",
+                usage: "/resume",
+            },
+            "/mcps" | "/mcp" => parse_mcp_command(parts),
+            "/skills" => parse_skills_command(line, parts),
+            "/copy" => match (parts.next(), parts.next()) {
+                (None, _) => SlashCommand::Copy,
+                (Some("last"), None) => SlashCommand::Copy,
+                _ => SlashCommand::InvalidUsage {
+                    command: "/copy",
+                    usage: "/copy [last]",
+                },
+            },
+            "/status" if parts.next().is_none() => SlashCommand::Status,
+            "/status" => SlashCommand::InvalidUsage {
+                command: "/status",
+                usage: "/status",
+            },
+            "/model" => match (parts.next(), parts.next()) {
+                (None, _) => SlashCommand::Model { id: None },
+                (Some(id), None) => SlashCommand::Model {
+                    id: Some(id.to_string()),
+                },
+                _ => SlashCommand::InvalidUsage {
+                    command: "/model",
+                    usage: MODEL_USAGE,
+                },
+            },
+            "/effort" => match (parts.next(), parts.next()) {
+                (None, _) => SlashCommand::Effort { level: None },
+                (Some(level), None) => SlashCommand::Effort {
+                    level: Some(level.to_string()),
+                },
+                _ => SlashCommand::InvalidUsage {
+                    command: "/effort",
+                    usage: EFFORT_USAGE,
+                },
+            },
+            "/rename" => parse_rename_command(line),
+            "/queue" if parts.next().is_none() => SlashCommand::Queue,
+            "/queue" => SlashCommand::InvalidUsage {
+                command: "/queue",
+                usage: "/queue",
+            },
+            "/steer" if parts.next().is_none() => SlashCommand::Steer,
+            "/steer" => SlashCommand::InvalidUsage {
+                command: "/steer",
+                usage: "/steer",
+            },
+            "/settings" if parts.next().is_none() => SlashCommand::Settings,
+            "/settings" => SlashCommand::InvalidUsage {
+                command: "/settings",
+                usage: "/settings",
+            },
+            "/agents" if parts.next().is_none() => SlashCommand::Agents,
+            "/agents" => SlashCommand::InvalidUsage {
+                command: "/agents",
+                usage: "/agents",
+            },
+            "/skill" => SlashCommand::Unknown(line.to_string()),
+            _ => SlashCommand::Unknown(line.to_string()),
+        });
+    }
+    ParsedInput::Prompt(line.to_string())
+}
+
+const MCP_USAGE: &str = "/mcps [reconnect <server>]";
+const SKILLS_USAGE: &str = "/skills [reload | <name> [args]]";
+pub const RENAME_USAGE: &str = "/rename [title | --reset]";
+const MODEL_USAGE: &str = "/model [provider/id]";
+const EFFORT_USAGE: &str = "/effort [level]";
+pub const SKILL_GONE: &str = "unknown command: /skill; use /skills <name> [args] or /<name>";
+
+pub const BUILTIN_SLASH_NAMES: &[&str] = &[
+    "help",
+    "exit",
+    "always-approve",
+    "accept-edits",
+    "new",
+    "clear",
+    "delete",
+    "compact",
+    "rewind",
+    "resume",
+    "mcp",
+    "mcps",
+    "skills",
+    "agents",
+    "skill",
+    "copy",
+    "status",
+    "model",
+    "effort",
+    "rename",
+    "queue",
+    "steer",
+    "settings",
+    "quit",
+];
+
+fn parse_rename_command(line: &str) -> SlashCommand {
+    let rest = line
+        .strip_prefix("/rename")
+        .map(str::trim)
+        .filter(|rest| !rest.is_empty());
+    match rest {
+        None => SlashCommand::Rename {
+            title: None,
+            reset: false,
+        },
+        Some("--reset") => SlashCommand::Rename {
+            title: None,
+            reset: true,
+        },
+        Some(rest) if rest.split_whitespace().next() == Some("--reset") => {
+            SlashCommand::InvalidUsage {
+                command: "/rename",
+                usage: RENAME_USAGE,
+            }
+        }
+        Some(title) => SlashCommand::Rename {
+            title: Some(title.to_string()),
+            reset: false,
+        },
+    }
+}
+
+fn parse_mcp_command<'a>(mut parts: impl Iterator<Item = &'a str>) -> SlashCommand {
+    match parts.next() {
+        None => SlashCommand::McpList,
+        Some("reconnect") => match (parts.next(), parts.next()) {
+            (Some(server), None) if !server.is_empty() => {
+                SlashCommand::McpReconnect(server.to_string())
+            }
+            _ => SlashCommand::InvalidUsage {
+                command: "/mcps",
+                usage: MCP_USAGE,
+            },
+        },
+        Some(_) => SlashCommand::InvalidUsage {
+            command: "/mcps",
+            usage: MCP_USAGE,
+        },
+    }
+}
+
+fn parse_skills_command<'a>(line: &str, mut parts: impl Iterator<Item = &'a str>) -> SlashCommand {
+    match parts.next() {
+        None => SlashCommand::SkillsList,
+        Some("reload") if parts.next().is_none() => SlashCommand::SkillsReload,
+        Some("reload") => SlashCommand::InvalidUsage {
+            command: "/skills",
+            usage: SKILLS_USAGE,
+        },
+        Some(_) => {
+            let rest = line.strip_prefix("/skills").unwrap_or(line).trim_start();
+            match rest.split_once(char::is_whitespace) {
+                Some((name, args)) if !name.is_empty() => SlashCommand::SkillInvoke {
+                    name: name.to_string(),
+                    args: args.trim_start().to_string(),
+                },
+                _ => SlashCommand::SkillInvoke {
+                    name: rest.to_string(),
+                    args: String::new(),
+                },
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_parser_preserves_whitespace_and_permissive_commands() {
+        assert!(matches!(parse_input("\t \n"), ParsedInput::Empty));
+        assert!(matches!(parse_input(" /help  "), ParsedInput::Prompt(s) if s == " /help"));
+        assert!(matches!(parse_input("hello  world\n"), ParsedInput::Prompt(s) if s == "hello  world"));
+        for (line, expected) in [
+            ("/help ignored", "Help"),
+            ("/quit ignored", "Exit"),
+            ("/always-approve ignored", "AlwaysApprove"),
+            ("/accept-edits ignored", "AcceptEdits"),
+            ("/rewind ignored", "Rewind"),
+        ] {
+            let ParsedInput::Slash(command) = parse_input(line) else {
+                panic!("expected builtin command: {line}");
+            };
+            assert_eq!(format!("{command:?}"), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn parse_rewind_ignores_trailing_text() {
+        for line in [
+            "/rewind",
+            "/rewind ",
+            "/rewind 1",
+            "/rewind 3",
+            "/rewind abc",
+            "/rewind 1 extra",
+        ] {
+            assert!(
+                matches!(parse_input(line), ParsedInput::Slash(SlashCommand::Rewind)),
+                "{line}"
+            );
+        }
+        assert!(matches!(
+            parse_input("/rewindfoo"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/rewindfoo"
+        ));
+    }
+
+    #[test]
+    fn resume_is_tui_picker_only_and_rejects_session_id_arguments() {
+        assert!(matches!(
+            parse_input("/resume"),
+            ParsedInput::Slash(SlashCommand::Resume)
+        ));
+        assert!(matches!(
+            parse_input("/resume abc"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/resume",
+                usage: "/resume"
+            })
+        ));
+    }
+
+    #[test]
+    fn parse_mcps_and_hidden_mcp_alias() {
+        assert!(matches!(
+            parse_input("/mcps"),
+            ParsedInput::Slash(SlashCommand::McpList)
+        ));
+        assert!(matches!(
+            parse_input("/mcp"),
+            ParsedInput::Slash(SlashCommand::McpList)
+        ));
+        assert!(matches!(
+            parse_input("/mcps reconnect docs"),
+            ParsedInput::Slash(SlashCommand::McpReconnect(ref s)) if s == "docs"
+        ));
+        match parse_input("/mcp reconnect") {
+            ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
+                assert_eq!(command, "/mcps");
+                assert_eq!(usage, "/mcps [reconnect <server>]");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn builtin_slash_names_cover_parse_aliases() {
+        assert_eq!(
+            BUILTIN_SLASH_NAMES,
+            &[
+                "help",
+                "exit",
+                "always-approve",
+                "accept-edits",
+                "new",
+                "clear",
+                "delete",
+                "compact",
+                "rewind",
+                "resume",
+                "mcp",
+                "mcps",
+                "skills",
+                "agents",
+                "skill",
+                "copy",
+                "status",
+                "model",
+                "effort",
+                "rename",
+                "queue",
+                "steer",
+                "settings",
+                "quit",
+            ]
+        );
+        assert_eq!(
+            SKILL_GONE,
+            "unknown command: /skill; use /skills <name> [args] or /<name>"
+        );
+    }
+
+    #[test]
+    fn parse_skills_invoke_and_reject_skill_command() {
+        assert!(matches!(
+            parse_input("/skills review a  \"b c\""),
+            ParsedInput::Slash(SlashCommand::SkillInvoke { ref name, ref args })
+                if name == "review" && args == "a  \"b c\""
+        ));
+        assert!(matches!(
+            parse_input("/skills reload extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/skills",
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_input("/skill"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/skill"
+        ));
+        assert!(matches!(
+            parse_input("/skill review"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s.starts_with("/skill")
+        ));
+    }
+
+    #[test]
+    fn unknown_slash_keeps_full_tail() {
+        assert!(matches!(
+            parse_input("/review a  \"b c\""),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/review a  \"b c\""
+        ));
+        assert!(matches!(
+            parse_input("/yes"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/yes"
+        ));
+    }
+
+    #[test]
+    fn new_and_delete_are_no_argument_commands() {
+        assert!(matches!(
+            parse_input("/new"),
+            ParsedInput::Slash(SlashCommand::New)
+        ));
+        assert!(matches!(
+            parse_input("/clear"),
+            ParsedInput::Slash(SlashCommand::Clear)
+        ));
+        assert!(matches!(
+            parse_input("/delete"),
+            ParsedInput::Slash(SlashCommand::Delete)
+        ));
+        assert!(matches!(
+            parse_input("/new extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/new",
+                usage: "/new"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/delete extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/delete",
+                usage: "/delete"
+            })
+        ));
+    }
+
+    #[test]
+    fn quit_is_hidden_exit_alias() {
+        assert!(matches!(
+            parse_input("/quit"),
+            ParsedInput::Slash(SlashCommand::Exit)
+        ));
+        assert!(matches!(
+            parse_input("/exit"),
+            ParsedInput::Slash(SlashCommand::Exit)
+        ));
+    }
+
+    #[test]
+    fn parse_copy_status_model_slash_commands() {
+        assert!(matches!(
+            parse_input("/copy"),
+            ParsedInput::Slash(SlashCommand::Copy)
+        ));
+        assert!(matches!(
+            parse_input("/copy last"),
+            ParsedInput::Slash(SlashCommand::Copy)
+        ));
+        assert!(matches!(
+            parse_input("/copy foo"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/copy",
+                usage: "/copy [last]"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/copy last extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/copy",
+                usage: "/copy [last]"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/status"),
+            ParsedInput::Slash(SlashCommand::Status)
+        ));
+        assert!(matches!(
+            parse_input("/status extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/status",
+                usage: "/status"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/model"),
+            ParsedInput::Slash(SlashCommand::Model { id: None })
+        ));
+        assert!(matches!(
+            parse_input("/model grok-3"),
+            ParsedInput::Slash(SlashCommand::Model { id: Some(ref s) }) if s == "grok-3"
+        ));
+        assert!(matches!(
+            parse_input("/model grok-3 extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/model",
+                usage: "/model [provider/id]"
+            })
+        ));
+    }
+
+    #[test]
+    fn parse_compact_optional_focus() {
+        assert!(matches!(
+            parse_input("/compact"),
+            ParsedInput::Slash(SlashCommand::Compact { focus: None })
+        ));
+        assert!(matches!(
+            parse_input("/compact 关注 auth"),
+            ParsedInput::Slash(SlashCommand::Compact { focus: Some(ref s) }) if s == "关注 auth"
+        ));
+        assert!(matches!(
+            parse_input("/compacted"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/compacted"
+        ));
+    }
+
+    #[test]
+    fn parse_rename_keeps_full_title_and_reset_flag() {
+        match parse_input("/rename") {
+            ParsedInput::Slash(SlashCommand::Rename {
+                title: None,
+                reset: false,
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        match parse_input("/rename Fix picker wrap") {
+            ParsedInput::Slash(SlashCommand::Rename {
+                title: Some(title),
+                reset: false,
+            }) => assert_eq!(title, "Fix picker wrap"),
+            other => panic!("must not split title to first word: {other:?}"),
+        }
+        match parse_input("/rename --reset") {
+            ParsedInput::Slash(SlashCommand::Rename {
+                title: None,
+                reset: true,
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        match parse_input("/rename --reset extra") {
+            ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
+                assert_eq!(command, "/rename");
+                assert_eq!(usage, "/rename [title | --reset]");
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_input("/rename  Fix  picker wrap") {
+            ParsedInput::Slash(SlashCommand::Rename {
+                title: Some(title),
+                reset: false,
+            }) => assert_eq!(title, "Fix  picker wrap"),
+            other => panic!("{other:?}"),
+        }
+        match parse_input("/renamed") {
+            ParsedInput::Slash(SlashCommand::Unknown(cmd)) => assert_eq!(cmd, "/renamed"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_queue_slash_command() {
+        assert!(matches!(
+            parse_input("/queue"),
+            ParsedInput::Slash(SlashCommand::Queue)
+        ));
+        assert!(matches!(
+            parse_input("/queue extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/queue",
+                usage: "/queue"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/queued"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/queued"
+        ));
+    }
+
+    #[test]
+    fn parse_steer_toggle() {
+        assert!(matches!(
+            parse_input("/steer"),
+            ParsedInput::Slash(SlashCommand::Steer)
+        ));
+        assert!(matches!(
+            parse_input("/steer extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/steer",
+                usage: "/steer"
+            })
+        ));
+        assert!(matches!(
+            parse_input("/steered"),
+            ParsedInput::Slash(SlashCommand::Unknown(ref s)) if s == "/steered"
+        ));
+    }
+
+    #[test]
+    fn settings_parses_bare_command_and_rejects_args() {
+        assert!(matches!(
+            parse_input("/settings"),
+            ParsedInput::Slash(SlashCommand::Settings)
+        ));
+        match parse_input("/settings theme") {
+            ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
+                assert_eq!(command, "/settings");
+                assert_eq!(usage, "/settings");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_effort_high_is_slash_variant() {
+        assert!(matches!(
+            parse_input("/effort"),
+            ParsedInput::Slash(SlashCommand::Effort { level: None })
+        ));
+        assert!(matches!(
+            parse_input("/effort high"),
+            ParsedInput::Slash(SlashCommand::Effort { level: Some(ref level) }) if level == "high"
+        ));
+        assert!(matches!(
+            parse_input("/effort HIGH"),
+            ParsedInput::Slash(SlashCommand::Effort { level: Some(ref level) }) if level == "HIGH"
+        ));
+    }
+
+    #[test]
+    fn parse_effort_extra_token_is_invalid_usage() {
+        assert!(matches!(
+            parse_input("/effort high extra"),
+            ParsedInput::Slash(SlashCommand::InvalidUsage {
+                command: "/effort",
+                usage: "/effort [level]",
+            })
+        ));
+    }
+}

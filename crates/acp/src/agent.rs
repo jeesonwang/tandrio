@@ -56,7 +56,7 @@ fn v1_agent(
                     }
                     responder.respond(
                         v1::InitializeResponse::new(request.protocol_version)
-                            .agent_capabilities(v1::AgentCapabilities::new().load_session(true).session_capabilities(serde_json::from_value(serde_json::json!({"list":{},"resume":{},"close":{},"delete":{},"fork":{},"additionalDirectories":{}})).expect("session capabilities")).meta(serde_json::from_value::<serde_json::Map<String,Value>>(serde_json::json!({"nanobuild":{"version":1,"legacyModelSelection":{}}})).expect("legacy capability")).mcp_capabilities(serde_json::from_value(crate::mcp::agent_mcp_capabilities(crate::ProtocolFlavor::V1)).expect("MCP capabilities")).prompt_capabilities(
+                            .agent_capabilities(v1::AgentCapabilities::new().load_session(true).session_capabilities(serde_json::from_value(serde_json::json!({"list":{},"resume":{},"close":{},"delete":{},"fork":{},"additionalDirectories":{}})).expect("session capabilities")).meta(serde_json::from_value::<serde_json::Map<String,Value>>(serde_json::json!({"nanobuild":{"version":1,"legacyModelSelection":{},"queue":{},"steer":{},"taskKill":{}}})).expect("legacy capability")).mcp_capabilities(serde_json::from_value(crate::mcp::agent_mcp_capabilities(crate::ProtocolFlavor::V1)).expect("MCP capabilities")).prompt_capabilities(
                                 serde_json::from_value(serde_json::json!({"image":inner.lifecycle.input_capabilities().images,"audio":false,"embeddedContext":true})).expect("prompt capabilities")
                             ))
                             .agent_info(v1::Implementation::new("nanobuild", "0.1.0")),
@@ -321,6 +321,27 @@ fn v1_agent(
             },
             agent_client_protocol::on_receive_request!(),
         )
+        .on_receive_request({
+            let inner = Arc::clone(&inner);
+            async move |request: crate::extensions::QueueRequest, responder: agent_client_protocol::Responder<crate::extensions::AcceptedResponse>, connection| {
+                let inner = Arc::clone(&inner);
+                connection.spawn(async move { match crate::extensions::queue(&inner, request).await { Ok(response)=>responder.respond(response), Err(error)=>responder.respond_with_error(error) } })
+            }
+        }, agent_client_protocol::on_receive_request!())
+        .on_receive_request({
+            let inner = Arc::clone(&inner);
+            async move |request: crate::extensions::SteerRequest, responder: agent_client_protocol::Responder<crate::extensions::AcceptedResponse>, connection| {
+                let inner = Arc::clone(&inner);
+                connection.spawn(async move { match crate::extensions::steer(&inner, request).await { Ok(response)=>responder.respond(response), Err(error)=>responder.respond_with_error(error) } })
+            }
+        }, agent_client_protocol::on_receive_request!())
+        .on_receive_request({
+            let inner = Arc::clone(&inner);
+            async move |request: crate::extensions::KillTaskRequest, responder: agent_client_protocol::Responder<crate::extensions::KillResponse>, connection| {
+                let inner = Arc::clone(&inner);
+                connection.spawn(async move { match crate::extensions::kill_task(&inner, request).await { Ok(response)=>responder.respond(response), Err(error)=>responder.respond_with_error(error) } })
+            }
+        }, agent_client_protocol::on_receive_request!())
         .on_receive_notification(
             {
                 let inner = Arc::clone(&inner);
@@ -383,7 +404,8 @@ fn v2_agent(
                             v2::AgentCapabilities::new().session(v2::SessionCapabilities::new().delete(v2::SessionDeleteCapabilities::new()).fork(v2::SessionForkCapabilities::new()).mcp(serde_json::from_value::<v2::McpCapabilities>(crate::mcp::agent_mcp_capabilities(crate::ProtocolFlavor::V2)).expect("MCP capabilities")).prompt(
                                 serde_json::from_value::<v2::PromptCapabilities>(serde_json::json!({"image":if inner.lifecycle.input_capabilities().images {Some(serde_json::json!({}))} else {None},"embeddedContext":{}})).expect("prompt capabilities")
                             )),
-                        ),
+                        )
+                        .meta(serde_json::from_value::<serde_json::Map<String,Value>>(serde_json::json!({"nanobuild":{"version":1,"queue":{},"steer":{},"taskKill":{}}})).expect("extension capability")),
                     )
                 }
             },
@@ -403,7 +425,8 @@ fn v2_agent(
                             Ok(setup) => {
                                 let cell = config_cell(&inner, &setup.session.handle.session_id())?;
                                 let view = cell.config_view().await.map_err(to_sdk)?;
-                                let response=v2::NewSessionResponse::new(setup.session.handle.session_id()).config_options(view.v2_options);let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(response)).await
+                                let commands=crate::commands::v2_commands(&crate::commands::catalog_for_handle(&setup.session.handle));
+                                let response=v2::NewSessionResponse::new(setup.session.handle.session_id()).config_options(view.v2_options).available_commands(commands);let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(response)).await
                             },
                             Err(error)=>responder.respond_with_error(error),
                         }
@@ -495,7 +518,8 @@ fn v2_agent(
                         match open_session(&inner, request.cwd.0, request.additional_directories.into_iter().map(|p|p.0).collect(), Some(request.session_id.to_string()), replay, bytes, servers, crate::ProtocolFlavor::V2, responder.cancellation()).await {
                             Ok(setup) => {
                                 let view = config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
-                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(v2::ResumeSessionResponse::new().config_options(view.v2_options))).await
+                                let commands=crate::commands::v2_commands(&crate::commands::catalog_for_handle(&setup.session.handle));
+                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(v2::ResumeSessionResponse::new().config_options(view.v2_options).available_commands(commands))).await
                             },
                             Err(error) => responder.respond_with_error(error),
                         }
@@ -533,7 +557,8 @@ fn v2_agent(
                         match fork_session(&inner,request.session_id.to_string(),request.cwd.0,request.additional_directories.into_iter().map(|p|p.0).collect(),bytes,servers,crate::ProtocolFlavor::V2,responder.cancellation()).await {
                             Ok(setup)=>{
                                 let view=config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
-                                let response=v2::ForkSessionResponse::new(setup.session.handle.session_id()).config_options(view.v2_options);
+                                let commands=crate::commands::v2_commands(&crate::commands::catalog_for_handle(&setup.session.handle));
+                                let response=v2::ForkSessionResponse::new(setup.session.handle.session_id()).config_options(view.v2_options).available_commands(commands);
                                 let key=agent_client_protocol::response_admit_key(responder.id());
                                 publish_session_response(&inner,setup,key,move||responder.respond(response)).await
                             },
@@ -579,6 +604,27 @@ fn v2_agent(
             },
             agent_client_protocol::on_receive_request!(),
         )
+        .on_receive_request({
+            let inner = Arc::clone(&inner);
+            async move |request: crate::extensions::QueueRequest, responder: agent_client_protocol::Responder<crate::extensions::AcceptedResponse>, connection| {
+                let inner = Arc::clone(&inner);
+                connection.spawn(async move { match crate::extensions::queue(&inner, request).await { Ok(response)=>responder.respond(response), Err(error)=>responder.respond_with_error(error) } })
+            }
+        }, agent_client_protocol::on_receive_request!())
+        .on_receive_request({
+            let inner = Arc::clone(&inner);
+            async move |request: crate::extensions::SteerRequest, responder: agent_client_protocol::Responder<crate::extensions::AcceptedResponse>, connection| {
+                let inner = Arc::clone(&inner);
+                connection.spawn(async move { match crate::extensions::steer(&inner, request).await { Ok(response)=>responder.respond(response), Err(error)=>responder.respond_with_error(error) } })
+            }
+        }, agent_client_protocol::on_receive_request!())
+        .on_receive_request({
+            let inner = Arc::clone(&inner);
+            async move |request: crate::extensions::KillTaskRequest, responder: agent_client_protocol::Responder<crate::extensions::KillResponse>, connection| {
+                let inner = Arc::clone(&inner);
+                connection.spawn(async move { match crate::extensions::kill_task(&inner, request).await { Ok(response)=>responder.respond(response), Err(error)=>responder.respond_with_error(error) } })
+            }
+        }, agent_client_protocol::on_receive_request!())
         .on_receive_notification(
             {
                 let inner = Arc::clone(&inner);
@@ -608,7 +654,9 @@ async fn publish_close_response(inner:&GatewayInner,cell:Option<crate::SessionCe
 }
 
 async fn publish_session_response(inner:&GatewayInner,setup:crate::SessionSetup,key:String,respond:impl FnOnce()->Result<(),Error>)->Result<(),Error>{
-    let cell=config_cell(inner,&setup.session.handle.session_id())?;let gate=inner.lifecycle.response_gate();let _gate=gate.lock().await;
+    let cell=config_cell(inner,&setup.session.handle.session_id())?;
+    if let Ok(ticket)=cell.publish_commands().await { let _=inner.outbox.barrier(&[ticket]).await; }
+    let gate=inner.lifecycle.response_gate();let _gate=gate.lock().await;
     let outbox=inner.outbox.clone();let ticket=outbox.enqueue_reply(crate::RpcToken::fresh(),&key).map_err(to_sdk)?;respond()?;
     tokio::spawn(async move{if outbox.written(ticket).await.is_ok(){drop(setup);cell.activate_live();}});Ok(())
 }
@@ -633,6 +681,7 @@ async fn open_session(
 ) -> Result<crate::SessionSetup, Error> {
     inner.ensure_ready()?;
     let _guard = inner.admit_inbound(bytes)?;
+    let origin = crate::session_lifecycle::SessionOrigin { cwd: cwd.clone(), additional: additional.clone(), mcp: servers.clone() };
     let mut bindings = inner.bindings_with_roots(cwd, additional).map_err(to_sdk)?;
     let mut start = inner.start_for(bindings.workspace.clone());
     crate::mcp::attach_servers(inner, &mut start, &mut bindings, servers, flavor)
@@ -651,6 +700,7 @@ async fn open_session(
     }.map_err(to_sdk);
     watcher.abort();
     if let Ok(setup) = &result {
+        inner.lifecycle.remember_origin(&setup.session.handle.session_id(), origin);
         if replay && flavor == crate::ProtocolFlavor::V2 {
             let cell=config_cell(inner,&setup.session.handle.session_id())?;
             crate::HistoryProjector::new(flavor).replay(&cell,crate::ReplayStart::Start).await.map_err(to_sdk)?.written().await.map_err(to_sdk)?;

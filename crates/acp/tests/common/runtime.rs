@@ -263,6 +263,10 @@ impl AcpTestRig {
         self.peer.wait_id(id, Duration::from_secs(10)).await
     }
 
+    pub fn response_ticket_ready(&self, id: &str) -> bool {
+        self.gateway.response_ticket(id).is_some()
+    }
+
     pub async fn response_ticket(&self, id: &str) -> WriteTicket {
         let key = response_flush_key(id);
         let control = self.control.clone();

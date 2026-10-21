@@ -533,6 +533,56 @@ impl SessionHandle {
         Ok((accepted, completion))
     }
 
+    /// Insert a client user without starting the sampler. The receipt is the real sidecar id.
+    pub fn insert_local_client(
+        &self,
+        prompt_id: String,
+        text: String,
+        submission: ClientSubmission,
+    ) -> Result<oneshot::Receiver<Result<chat::PromptAccepted, chat::PromptInsertError>>, String> {
+        let (accepted_tx, accepted) = oneshot::channel();
+        if let Err(error) = self.cmd_tx.send(SessionCommand::InsertLocal {
+            prompt_id,
+            text,
+            image_spans: Vec::new(),
+            client_submission: Some(submission),
+            accepted_to: accepted_tx,
+        }) {
+            if let SessionCommand::InsertLocal { client_submission: Some(submission), .. } = error.0 {
+                submission.reclaim();
+            }
+            return Err("session actor closed".to_string());
+        }
+        Ok(accepted)
+    }
+
+    pub fn finish_local(&self, prompt_id: String, reply: String) -> Result<oneshot::Receiver<Result<(), String>>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::FinishLocal { prompt_id, reply, respond_to: tx })
+            .map_err(|_| "session actor closed".to_string())?;
+        Ok(rx)
+    }
+
+    pub fn release_local(&self, prompt_id: String, start_next: bool) {
+        let _ = self.cmd_tx.send(SessionCommand::ReleaseLocal { prompt_id, start_next });
+    }
+
+    pub fn running_turn(&self) -> Option<super::TurnKey> {
+        self.hub.admission.running_key()
+    }
+
+    pub fn queued_previews(&self) -> Vec<String> {
+        self.hub.queue_preview.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    pub async fn kill_task(&self, id: &str) -> tools::KillOutcome {
+        match self.bridge.as_ref() {
+            Some(bridge) => bridge.tasks.kill(id).await,
+            None => tools::KillOutcome::NotFound,
+        }
+    }
+
     pub fn submit_prompt(&self, text: String) -> Result<SubmittedPrompt, String> {
         let prompt_id = uuid::Uuid::now_v7().to_string();
         let (accept_tx, accepted) = oneshot::channel();
@@ -735,6 +785,13 @@ impl SessionHandle {
     }
 
     /// The committed history generation used to invalidate display replay after rewind.
+    pub async fn seal_uncertain_receipt(&self) -> Result<(), chat::PromptInsertError> {
+        match &self.chat {
+            Some(chat) => chat.seal_uncertain_receipt().await,
+            None => Ok(()),
+        }
+    }
+
     pub async fn history_epoch(&self) -> Result<u64, String> {
         match &self.chat {
             Some(chat) => chat.history_epoch().await.map_err(|error| error.to_string()),
@@ -986,6 +1043,40 @@ impl SessionHandle {
             prompt_id,
             completion: out_rx,
         }
+    }
+
+    pub fn submit_skill_client(
+        &self,
+        prompt_id: String,
+        name: String,
+        args: String,
+        original_input: String,
+        submission: ClientSubmission,
+    ) -> Result<
+        (
+            oneshot::Receiver<Result<chat::PromptAccepted, chat::PromptInsertError>>,
+            oneshot::Receiver<TurnOutcome>,
+        ),
+        String,
+    > {
+        let (accepted_tx, accepted) = oneshot::channel();
+        let (done_tx, done) = oneshot::channel();
+        if let Err(error) = self.cmd_tx.send(SessionCommand::SkillClient {
+            prompt_id,
+            name,
+            args,
+            original_input,
+            image_spans: Vec::new(),
+            client_submission: submission,
+            accepted_to: accepted_tx,
+            respond_to: done_tx,
+        }) {
+            if let SessionCommand::SkillClient { client_submission, .. } = error.0 {
+                client_submission.reclaim();
+            }
+            return Err("session actor closed".to_string());
+        }
+        Ok((accepted, done))
     }
 
     pub fn submit_skills_reload(&self) -> SubmittedOperation {

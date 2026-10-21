@@ -619,6 +619,21 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                SessionCommand::FinishLocal { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -759,6 +774,21 @@ fn spawn_latched_handle_at(
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                SessionCommand::FinishLocal { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -4545,6 +4575,21 @@ fn spawn_latched_compact_handle(
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                SessionCommand::FinishLocal { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -4874,6 +4919,21 @@ fn spawn_latched_rewind_handle_at(
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                SessionCommand::FinishLocal { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -5693,6 +5753,21 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                SessionCommand::FinishLocal { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -5813,6 +5888,21 @@ fn spawn_latched_counted_handle(
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                SessionCommand::FinishLocal { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -5930,6 +6020,21 @@ fn spawn_gated_delete_handle(
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                SessionCommand::FinishLocal { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -6035,6 +6140,21 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                SessionCommand::FinishLocal { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -6144,6 +6264,21 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                SessionCommand::FinishLocal { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -6561,6 +6696,21 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                SessionCommand::FinishLocal { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -6764,6 +6914,21 @@ fn spawn_hanging_reconnect_handle() -> (
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                SessionCommand::FinishLocal { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
@@ -7172,6 +7337,21 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 }
                 SessionCommand::ExtensionCompleted { .. }
                 | SessionCommand::SkillsReloadCompleted { .. } => {}
+                SessionCommand::InsertLocal { client_submission, accepted_to, .. } => {
+                    if let Some(submission) = client_submission {
+                        submission.reclaim();
+                    }
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                SessionCommand::FinishLocal { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                SessionCommand::ReleaseLocal { .. } => {}
+                SessionCommand::SkillClient { client_submission, accepted_to, respond_to, .. } => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Cancelled);
+                }
                 SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }

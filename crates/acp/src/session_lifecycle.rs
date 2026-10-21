@@ -1,9 +1,12 @@
 //! Real session/new and close. Later tasks extend this service in place.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::error::{AcpResult, ProtocolError};
 use crate::factory::{
@@ -38,7 +41,22 @@ struct LifecycleInner {
     operations: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     deletions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<chat::DeleteGuard>>>>,
     recovery: tokio::sync::OnceCell<AcpResult<()>>,
+    origins: Mutex<HashMap<String, SessionOrigin>>,
+    recreator: Mutex<Option<SessionRecreator>>,
 }
+
+#[derive(Clone, Debug)]
+pub struct SessionOrigin {
+    pub cwd: PathBuf,
+    pub additional: Vec<PathBuf>,
+    pub mcp: Vec<Value>,
+}
+
+pub(crate) type SessionRecreator = Arc<
+    dyn Fn(SessionOrigin) -> Pin<Box<dyn Future<Output = AcpResult<SessionSetup>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// One in-flight `create`. Drop releases the slot. The success path disarms
 /// before inserting the factory id so Drop cannot free that slot.
@@ -73,6 +91,15 @@ pub struct SessionLifecycleService {
     inner: Arc<LifecycleInner>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ServiceLink(Weak<LifecycleInner>);
+
+impl ServiceLink {
+    pub(crate) fn upgrade(&self) -> Option<SessionLifecycleService> {
+        self.0.upgrade().map(|inner| SessionLifecycleService { inner })
+    }
+}
+
 impl SessionLifecycleService {
     pub(crate) fn input_capabilities(&self) -> crate::InputCapabilities {
         self.inner.factory.input_capabilities()
@@ -96,6 +123,8 @@ impl SessionLifecycleService {
                 operations: Mutex::new(HashMap::new()),
                 deletions: Mutex::new(HashMap::new()),
                 recovery: tokio::sync::OnceCell::new(),
+                origins: Mutex::new(HashMap::new()),
+                recreator: Mutex::new(None),
                 factory,
                 resources,
                 limits,
@@ -106,6 +135,33 @@ impl SessionLifecycleService {
                 }),
             }),
         }
+    }
+
+    pub(crate) fn link(&self) -> ServiceLink {
+        ServiceLink(Arc::downgrade(&self.inner))
+    }
+
+    pub fn namespace(&self) -> String {
+        self.inner.namespace.clone()
+    }
+
+    pub fn remember_origin(&self, id: &str, origin: SessionOrigin) {
+        self.inner.origins.lock().expect("origins").insert(id.to_string(), origin);
+    }
+
+    pub fn origin(&self, id: &str) -> Option<SessionOrigin> {
+        self.inner.origins.lock().expect("origins").get(id).cloned()
+    }
+
+    pub(crate) fn set_recreator(&self, recreator: SessionRecreator) {
+        *self.inner.recreator.lock().expect("recreator") = Some(recreator);
+    }
+
+    pub async fn recreate(&self, origin: SessionOrigin) -> AcpResult<SessionSetup> {
+        let recreator = self.inner.recreator.lock().expect("recreator").clone().ok_or_else(|| {
+            ProtocolError::internal("session create context is unavailable")
+        })?;
+        recreator(origin).await
     }
 
     pub async fn create(
@@ -266,6 +322,7 @@ impl SessionLifecycleService {
         );
         if let Some(projection)=permission_slot.and_then(|p|p.subagents.lock().expect("subagents").clone()){cell.bind_subagents(projection);}
         cell.bind_lifecycle_gate(self.operation(&id));
+        cell.bind_service(self.link());
         let mut leases = Vec::with_capacity(1 + attachments);
         leases.push(
             self.inner
@@ -735,6 +792,13 @@ impl SessionLifecycleService {
             .expect("sessions")
             .live
             .contains_key(id)
+    }
+
+    pub fn clear_rewind_choices(&self) {
+        let cells: Vec<_> = self.inner.sessions.lock().expect("sessions").live.values().map(|live| live.cell.clone()).collect();
+        for cell in cells {
+            cell.clear_rewind_choice();
+        }
     }
 
     pub fn session(&self, id: &str) -> Option<SessionCell> {

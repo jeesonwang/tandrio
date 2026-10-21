@@ -166,6 +166,27 @@ struct SessionInner {
     messages: AtomicU64,
     /// One foreground slot for the running turn and every prompt queued behind it.
     v2_foreground: Mutex<V2Foreground>,
+    rewind_choice: Mutex<Option<RewindChoice>>,
+    rewind_generation: AtomicU64,
+    cancelled_rewinds: Mutex<Vec<u64>>,
+    lifecycle_hold: AtomicBool,
+    service: Mutex<Option<crate::session_lifecycle::ServiceLink>>,
+}
+
+#[derive(Clone)]
+struct RewindChoice {
+    token: String,
+    epoch: u64,
+    indexes: Vec<u64>,
+    generation: u64,
+}
+
+enum Intake {
+    Prompt,
+    Command(String),
+    Rewind { index: u64, epoch: u64, candidates: Vec<u64>, generation: u64 },
+    LocalText(String),
+    Skill { name: String, args: String },
 }
 
 struct PendingV2 {
@@ -234,6 +255,10 @@ impl SessionCell {
         *self.inner.lifecycle_gate.lock().expect("lifecycle gate") = Some(gate);
     }
 
+    pub(crate) fn bind_service(&self, link: crate::session_lifecycle::ServiceLink) {
+        *self.inner.service.lock().expect("service") = Some(link);
+    }
+
     pub(crate) fn set_history_epoch(&self, epoch:u64) {self.inner.history_epoch.store(epoch,Ordering::SeqCst);}
 
     pub(crate) async fn initialize_history(&self) -> AcpResult<()> {
@@ -244,7 +269,7 @@ impl SessionCell {
         Ok(())
     }
 
-    fn enter_mutation(&self) -> AcpResult<Option<tokio::sync::OwnedMutexGuard<()>>> {
+    pub(crate) fn enter_mutation(&self) -> AcpResult<Option<tokio::sync::OwnedMutexGuard<()>>> {
         self.inner.lifecycle_gate.lock().expect("lifecycle gate").clone().map(|gate| gate.try_lock_owned().map_err(|_|ProtocolError::invalid_request("session lifecycle operation in progress"))).transpose()
     }
     pub(crate) async fn fork_history(
@@ -283,6 +308,7 @@ impl SessionCell {
     }
 
     pub async fn close(&self) -> AcpResult<crate::CleanupReport> {
+        self.clear_rewind_choice();
         self.inner.closed.store(true, Ordering::SeqCst);
         self.inner.cancel.cancel();
         self.inner.turn_cancel.lock().expect("turn cancel").cancel();
@@ -451,6 +477,11 @@ impl SessionCell {
                 pump: Mutex::new(None),
                 messages: AtomicU64::new(0),
                 v2_foreground: Mutex::new(V2Foreground::default()),
+                rewind_choice: Mutex::new(None),
+                rewind_generation: AtomicU64::new(0),
+                cancelled_rewinds: Mutex::new(Vec::new()),
+                lifecycle_hold: AtomicBool::new(false),
+                service: Mutex::new(None),
             }),
         }
     }
@@ -563,6 +594,7 @@ impl SessionCell {
         let _prompt = self.inner.prompt_lock.lock().await;
         let generation = self.inner.active_generation.load(Ordering::SeqCst);
         let prompt_id = format!("p-{generation}");
+        let intake = self.intake(&request.prompt);
         let turn_cancel = self.inner.turn_cancel.lock().expect("turn cancel").clone();
         let store = ClientContentStore::open(self.inner.handle.session_path().as_path())
             .map_err(|_| ProtocolError::internal("client content store unavailable"))?;
@@ -578,12 +610,15 @@ impl SessionCell {
             Err(error) => return Err(error),
         };
         let session_id = request.session_id.clone();
+        if !matches!(intake, Intake::Prompt | Intake::Skill { .. }) {
+            return self.drive_local_v1(rpc, &session_id, prompt_id, prepared, intake).await;
+        }
         let mut events = EventHold::take(&self.inner)?;
-        let (accepted_rx, outcome_rx) = self
-            .inner
-            .handle
-            .prompt_client_with_images(prompt_id.clone(), prepared.text, prepared.images, prepared.client_submission)
-            .map_err(ProtocolError::internal)?;
+        let (accepted_rx, outcome_rx) = if let Intake::Skill { name, args } = intake {
+            self.inner.handle.submit_skill_client(prompt_id.clone(), name, args, prepared.text, prepared.client_submission).map_err(ProtocolError::internal)?
+        } else {
+            self.inner.handle.prompt_client_with_images(prompt_id.clone(), prepared.text, prepared.images, prepared.client_submission).map_err(ProtocolError::internal)?
+        };
         let handle = Arc::clone(&self.inner.handle);
         let release_id = prompt_id.clone();
         let lease = TurnLease::hold(
@@ -656,6 +691,7 @@ impl SessionCell {
         }
         let generation = self.inner.messages.fetch_add(1, Ordering::Relaxed) + 1;
         let message_id = format!("u{generation}");
+        let intake = self.intake(&request.prompt);
         let store = ClientContentStore::open(self.inner.handle.session_path().as_path())
             .map_err(|_| ProtocolError::internal("client content store unavailable"))?;
         let prepare_cancel = self.inner.cancel.child_token();
@@ -678,6 +714,9 @@ impl SessionCell {
             prepared.client_submission.reclaim();
             return Err(cancelled_error());
         }
+        if !matches!(intake, Intake::Prompt | Intake::Skill { .. }) {
+            return self.drive_local_v2(rpc, share, message_id, prepared, intake).await;
+        }
         let (done_tx, done_rx) = oneshot::channel();
         self.inner
             .pump
@@ -689,11 +728,11 @@ impl SessionCell {
             .lock()
             .expect("pump waiters")
             .insert(message_id.clone(), done_tx);
-        let (accepted_rx, _outcome_rx) = self
-            .inner
-            .handle
-            .prompt_client_with_images(message_id.clone(), prepared.text, prepared.images, prepared.client_submission)
-            .map_err(ProtocolError::internal)?;
+        let (accepted_rx, _outcome_rx) = if let Intake::Skill { name, args } = intake {
+            self.inner.handle.submit_skill_client(message_id.clone(), name, args, prepared.text, prepared.client_submission).map_err(ProtocolError::internal)?
+        } else {
+            self.inner.handle.prompt_client_with_images(message_id.clone(), prepared.text, prepared.images, prepared.client_submission).map_err(ProtocolError::internal)?
+        };
         let release_id = message_id.clone();
         let handle = Arc::clone(&self.inner.handle);
         let mut lease = TurnLease::hold(
@@ -784,6 +823,9 @@ impl SessionCell {
         let _mutation = self.enter_mutation()?;
         if self.inner.closed.load(Ordering::SeqCst) { return Err(ProtocolError::invalid_request("session is closed")); }
         let mut gate = self.inner.v2_foreground.lock().expect("v2 foreground");
+        if gate.inflight > 0 || self.inner.busy.load(Ordering::SeqCst) {
+            return Err(ProtocolError::invalid_request("session already has an active prompt"));
+        }
         if gate.slot.is_none() {
             if !self.inner.links.turns.try_acquire() {
                 return Err(ProtocolError::invalid_request("foreground turn limit"));
@@ -792,7 +834,8 @@ impl SessionCell {
                 turns: Arc::clone(&self.inner.links.turns),
             });
         }
-        gate.inflight = gate.inflight.saturating_add(1);
+        gate.inflight = 1;
+        self.inner.busy.store(true, Ordering::SeqCst);
         Ok(ForegroundShare {
             inner: Arc::clone(&self.inner),
         })
@@ -828,6 +871,13 @@ impl SessionCell {
                     event=rx.recv(),if !stream_closed=>{if event.is_none(){stream_closed=true;inner.v1_active.lock().expect("v1 active").take();}event.map(|event|DequeuedEvent{event,token:rx.last_write_token()})},
                 }};
                 let Some(DequeuedEvent{mut event,token})=event else{continue;};
+                if let SessionEvent::Notice { text } = &event {
+                    if text == "skills catalog changed" {
+                        let _ = cell.publish_commands().await;
+                        finish_token(&mut rx, token);
+                        continue;
+                    }
+                }
                 if let SessionEvent::ForkBarrier{done}=&event {if let Some(done)=done.lock().expect("fork barrier").take(){let _=done.send(());}finish_token(&mut rx,token);continue;}
                 match cell.project_child(&event).await {
                     Ok(Some((tickets,emitted)))=>{match inner.links.outbox.barrier(&tickets).await {Ok(())=>{confirm_child_write(event,emitted);finish_token(&mut rx,token)},Err(error)=>{consumer_fault(&inner,error);merge_tickets(&mut unconfirmed,tickets);break;}}continue;}
@@ -872,6 +922,17 @@ impl SessionCell {
                 }
                 if failure.is_some(){break;}
                 if unconfirmed.is_none(){finish_token(&mut rx,token);}
+                if let SessionEvent::TurnEnded { prompt_id, .. } = &event {
+                    if let Some(waiter) = take_waiter(&inner, prompt_id) {
+                        let (ack_tx, ack_rx) = oneshot::channel();
+                        let done = TurnDone::Finished(TurnTickets { tickets: tickets.clone(), ack: ack_tx });
+                        if waiter.send(done).is_ok() {
+                            let _ = ack_rx.await;
+                        }
+                    } else if inner.v1_active.lock().expect("v1 active").is_none() {
+                        inner.handle.send(SessionCommand::ReleaseTurn { prompt_id: prompt_id.clone() });
+                    }
+                }
             }
             let consumer_gone=inner.v1_active.lock().expect("v1 active").is_none();
             if unconfirmed.is_some()||consumer_gone{
@@ -943,6 +1004,13 @@ impl SessionCell {
                     break;
                 };
                 let token=rx.last_write_token();
+                if let SessionEvent::Notice { text } = &event {
+                    if text == "skills catalog changed" {
+                        let _ = (SessionCell { inner: inner.clone() }).publish_commands().await;
+                        finish_token(&mut rx, token);
+                        continue;
+                    }
+                }
                 if let SessionEvent::ForkBarrier {done}=&event {if let Some(done)=done.lock().expect("fork barrier").take(){let _=done.send(());}finish_token(&mut rx,token);continue;}
                 match (SessionCell{inner:inner.clone()}).project_child(&event).await {
                     Ok(Some((child_tickets,emitted)))=>{if let Err(error)=inner.links.outbox.barrier(&child_tickets).await{consumer_fault(&inner,error);child_unconfirmed=Some(child_tickets);break;}confirm_child_write(event,emitted);finish_token(&mut rx,token);continue;}
@@ -1297,6 +1365,7 @@ impl SessionCell {
 
     /// Cancel the running turn, if any. Does not wait on [`Self::prompt_lock`].
     pub async fn cancel_current(&self) -> AcpResult<()> {
+        self.cancel_rewind_choice();
         self.inner.turn_cancel.lock().expect("turn cancel").cancel();
         let (tx, rx) = oneshot::channel();
         self.inner.handle.send(SessionCommand::Cancel {
@@ -1360,6 +1429,448 @@ impl SessionCell {
         };
         (reply.send)(result).map_err(|error| ProtocolError::internal(error.to_string()))
     }
+
+    pub fn handle(&self) -> &Arc<SessionHandle> {
+        &self.inner.handle
+    }
+
+    pub(crate) fn connection_id(&self) -> crate::transport::ConnectionId {
+        self.inner.links.connection
+    }
+
+    pub(crate) fn history_epoch(&self) -> u64 {
+        self.inner.history_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn arm_rewind_choice(&self, token: String, epoch: u64, indexes: Vec<u64>) {
+        let generation = self.inner.rewind_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.inner.rewind_choice.lock().expect("rewind") = Some(RewindChoice { token, epoch, indexes, generation });
+    }
+
+    pub(crate) fn clear_rewind_choice(&self) {
+        self.inner.rewind_choice.lock().expect("rewind").take();
+    }
+
+    /// Invalidate only the armed selection. A later menu gets a new generation.
+    pub(crate) fn cancel_rewind_choice(&self) {
+        if let Some(choice) = self.inner.rewind_choice.lock().expect("rewind").take() {
+            self.inner.cancelled_rewinds.lock().expect("cancelled rewinds").push(choice.generation);
+        }
+    }
+
+    pub(crate) fn rewind_generation_cancelled(&self, generation: u64) -> bool {
+        self.inner.cancelled_rewinds.lock().expect("cancelled rewinds").contains(&generation)
+    }
+
+    pub(crate) fn rewind_candidates(&self) -> Vec<u64> {
+        self.inner.rewind_choice.lock().expect("rewind").as_ref().map(|choice| choice.indexes.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn arm_lifecycle_hold(&self) {
+        self.inner.lifecycle_hold.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn clear_lifecycle_hold(&self) {
+        self.inner.lifecycle_hold.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn lifecycle_hold(&self) -> bool {
+        self.inner.lifecycle_hold.load(Ordering::SeqCst)
+    }
+
+    fn intake(&self, blocks: &[serde_json::Value]) -> Intake {
+        let Some(text) = crate::commands::pure_text(blocks) else {
+            self.clear_rewind_choice();
+            return Intake::Prompt;
+        };
+        // Drop the guard before clear. The if-let temporary would otherwise stay
+        // borrowed for the body and deadlock this same mutex.
+        let choice = self.inner.rewind_choice.lock().expect("rewind").clone();
+        if let Some(choice) = choice {
+            if let Some((token, index)) = crate::commands::parse_rewind_choice(&text) {
+                let candidates = choice.indexes.clone();
+                let epoch = choice.epoch;
+                let generation = choice.generation;
+                self.clear_rewind_choice();
+                if token == choice.token && candidates.contains(&index) && epoch == self.history_epoch() && !self.rewind_generation_cancelled(generation) {
+                    return Intake::Rewind { index, epoch, candidates, generation };
+                }
+                return Intake::LocalText(format!("rewind selection {token} is not valid for this session"));
+            }
+            self.clear_rewind_choice();
+        }
+        match crate::commands::resolve_line(&text, &self.inner.handle.skills_status()) {
+            crate::commands::LineKind::Prompt => Intake::Prompt,
+            crate::commands::LineKind::Local(command) => {
+                if matches!(command, shell::slash_commands::SlashCommand::Exit | shell::slash_commands::SlashCommand::Delete) {
+                    self.arm_lifecycle_hold();
+                }
+                Intake::Command(text)
+            }
+            crate::commands::LineKind::Skill { name, args } => Intake::Skill { name, args },
+        }
+    }
+
+    pub(crate) async fn apply_config(&self, id: &str, value: &str) -> AcpResult<crate::ConfigView> {
+        let flavor = if self.inner.protocol_v2.load(Ordering::SeqCst) { crate::ProtocolFlavor::V2 } else { crate::ProtocolFlavor::V1 };
+        let change = crate::ConfigView::change(id, value)?;
+        let result = self.inner.handle.submit_config(change, CancellationToken::new()).await;
+        let (snapshot, committed_error) = match result {
+            Ok(snapshot) => (snapshot, None),
+            Err(error) if error == shell::CONFIG_COMMITTED_DIRECTORY_SYNC_FAILED => {
+                let snapshot = self.inner.handle.config_snapshot().await.map_err(ProtocolError::internal)?;
+                (snapshot, Some(error))
+            }
+            Err(error) => return Err(ProtocolError::invalid_params(error)),
+        };
+        if snapshot.active_turn.is_none() {
+            let tickets = emit_config_once(&self.inner, &snapshot, flavor)?;
+            self.inner.links.outbox.barrier(&tickets).await?;
+        }
+        if let Some(error) = committed_error {
+            return Err(ProtocolError::internal(error));
+        }
+        Ok(crate::ConfigView::from_runtime(&snapshot, crate::ConfigCapabilities::default()))
+    }
+
+    pub(crate) async fn publish_commands(&self) -> AcpResult<WriteTicket> {
+        let commands = crate::commands::catalog_for(self);
+        if self.inner.protocol_v2.load(Ordering::SeqCst) {
+            let update = v2::SessionUpdate::AvailableCommandsUpdate(v2::AvailableCommandsUpdate::new(crate::commands::v2_commands(&commands)));
+            emit_v2(&self.inner, &self.inner.handle.session_id(), update)
+        } else {
+            let update = v1::SessionUpdate::AvailableCommandsUpdate(v1::AvailableCommandsUpdate::new(crate::commands::v1_commands(&commands)));
+            self.emit(&v1::SessionId::new(self.inner.handle.session_id()), update)
+        }
+    }
+
+    pub(crate) async fn enqueue_follow_up(&self, text: String, route: shell::FollowUpRoute) -> AcpResult<()> {
+        if matches!(route, shell::FollowUpRoute::Queue | shell::FollowUpRoute::DeferredQueue) {
+            return self.enqueue_after_barrier(text).await;
+        }
+        self.admit_follow_up(text, route).await
+    }
+
+    async fn prepare_follow_up(&self, text: &str) -> AcpResult<crate::content::PreparedPrompt> {
+        let prompt_id = format!("q-{}", uuid_suffix());
+        let store = ClientContentStore::open(self.inner.handle.session_path().as_path())
+            .map_err(|_| ProtocolError::internal("client content store unavailable"))?;
+        let blocks = vec![serde_json::json!({"type": "text", "text": text})];
+        self.normalizer(prompt_id).prepare(
+            blocks.into_iter().map(WireContent::Unknown).collect(),
+            &self.input_capabilities(),
+            &store,
+            CancellationToken::new(),
+        ).await
+    }
+
+    fn register_turn_wait(&self, prompt_id: &str) -> AcpResult<oneshot::Receiver<TurnDone>> {
+        let (done_tx, done_rx) = oneshot::channel();
+        let Some(pump) = self.inner.pump.lock().expect("event pump").clone() else {
+            return Err(ProtocolError::internal("session event pump unavailable"));
+        };
+        pump.waiters.lock().expect("pump waiters").insert(prompt_id.to_string(), done_tx);
+        Ok(done_rx)
+    }
+
+    async fn finish_waited_turn(&self, done_rx: oneshot::Receiver<TurnDone>, failure: &str) -> AcpResult<()> {
+        match done_rx.await {
+            Ok(TurnDone::Finished(done)) => {
+                let barrier = self.inner.links.outbox.barrier(&done.tickets).await;
+                let _ = done.ack.send(barrier.is_ok());
+                barrier.map_err(|_| ProtocolError::internal(failure.to_string()))
+            }
+            _ => Err(ProtocolError::internal(failure.to_string())),
+        }
+    }
+
+    /// Idle queue inserts a real sidecar, waits for that echo's write barrier, then starts sampling.
+    /// Busy and the foreground slot cover the echo barrier itself, then the model turn until its events are written.
+    async fn enqueue_after_barrier(&self, text: String) -> AcpResult<()> {
+        let prepared = self.prepare_follow_up(&text).await?;
+        let prompt_id = format!("q-{}", uuid_suffix());
+        let run_id = format!("{prompt_id}-run");
+        self.ensure_pump().await;
+        let echo_done = self.register_turn_wait(&prompt_id)?;
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        tokio::spawn(async move { let _ = outcome_rx.await; });
+        self.inner.handle.send(SessionCommand::Prompt {
+            prompt_id: prompt_id.clone(),
+            text: prepared.text,
+            image_spans: prepared.images,
+            route: shell::FollowUpRoute::DeferredQueue,
+            respond_to: outcome_tx,
+            accepted_to: Some(accepted_tx),
+            client_submission: Some(prepared.client_submission),
+        });
+        match accepted_rx.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(PromptInsertError::NotInserted)) => return Err(ProtocolError::invalid_request("prompt was not inserted")),
+            Ok(Err(PromptInsertError::CommitUnknown)) | Err(_) => {
+                let _ = self.inner.handle.seal_uncertain_receipt().await;
+                (self.inner.links.close_connection)();
+                return Err(ProtocolError::internal("prompt commit outcome is unknown"));
+            }
+        }
+        let share = match self.share_foreground() {
+            Ok(share) => share,
+            Err(error) => {
+                // Confirm the echo before dropping its waiter, or the pump faults the session.
+                let _ = self.finish_waited_turn(echo_done, "queue echo was not written").await;
+                self.inner.handle.queue_remove(run_id);
+                self.inner.handle.release_local(prompt_id, false);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.finish_waited_turn(echo_done, "queue echo was not written").await {
+            drop(share);
+            self.inner.handle.queue_remove(run_id);
+            self.inner.handle.release_local(prompt_id, false);
+            return Err(error);
+        }
+        let run_done = match self.register_turn_wait(&run_id) {
+            Ok(done) => done,
+            Err(error) => {
+                drop(share);
+                self.inner.handle.queue_remove(run_id);
+                self.inner.handle.release_local(prompt_id, false);
+                return Err(error);
+            }
+        };
+        let mut lease = TurnLease::hold(self.inner.owner.clone(), run_id, 0, {
+            let handle = Arc::clone(&self.inner.handle);
+            let release_id = format!("{prompt_id}-run");
+            move || handle.send(SessionCommand::ReleaseTurn { prompt_id: release_id })
+        });
+        self.inner.handle.release_local(prompt_id, true);
+        if let Err(error) = self.finish_waited_turn(run_done, "queue model turn was not written").await {
+            lease.disarm();
+            drop(share);
+            return Err(error);
+        }
+        drop(lease);
+        drop(share);
+        Ok(())
+    }
+
+    async fn admit_follow_up(&self, text: String, route: shell::FollowUpRoute) -> AcpResult<()> {
+        let prompt_id = format!("q-{}", uuid_suffix());
+        let (accepted_tx, accepted_rx) = oneshot::channel();
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        tokio::spawn(async move { let _ = outcome_rx.await; });
+        self.inner.handle.send(SessionCommand::Prompt {
+            prompt_id,
+            text,
+            image_spans: Vec::new(),
+            route,
+            respond_to: outcome_tx,
+            accepted_to: Some(accepted_tx),
+            client_submission: None,
+        });
+        match accepted_rx.await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(ProtocolError::invalid_request("steer target is not active")),
+            Err(_) => Err(ProtocolError::internal("steer admission closed")),
+        }
+    }
+
+    async fn drive_local_v1(
+        &self,
+        rpc: RpcToken,
+        session_id: &v1::SessionId,
+        prompt_id: String,
+        prepared: crate::content::PreparedPrompt,
+        intake: Intake,
+    ) -> AcpResult<()> {
+        let accepted = self.inner.handle.insert_local_client(prompt_id.clone(), prepared.text.clone(), prepared.client_submission).map_err(ProtocolError::internal)?;
+        match accepted.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(chat::PromptInsertError::NotInserted)) => {
+                self.clear_lifecycle_hold();
+                return self.finish(rpc, Err(ProtocolError::internal("prompt was not inserted")), None, Vec::new(), None).await;
+            }
+            Ok(Err(chat::PromptInsertError::CommitUnknown)) | Err(_) => {
+                let _ = self.inner.handle.seal_uncertain_receipt().await;
+                (self.inner.links.close_connection)();
+                return Ok(());
+            }
+        }
+        let mut events = EventHold::take(&self.inner)?;
+        let executed = self.execute_intake(&prompt_id, intake).await;
+        let (text, deferred, failed) = match executed {
+            Ok(result) => (result.text(), result.after_flush, None),
+            Err(error) => (error.message.clone(), None, Some(error)),
+        };
+        let finished = self.inner.handle.finish_local(prompt_id.clone(), text).map_err(ProtocolError::internal)?;
+        let _ = finished.await;
+        let mut tickets = Vec::new();
+        loop {
+            let Some(event) = recv_event(&mut events).await else { break };
+            let ended = matches!(event, SessionEvent::TurnEnded { prompt_id: ref id, .. } if id == &prompt_id);
+            if let SessionEvent::DisplayStarted { source, .. } = &event { self.inner.history_epoch.store(source.history_epoch, Ordering::SeqCst); }
+            let updates = self.inner.usage.lock().expect("usage").translate(&event).unwrap_or_default();
+            for update in updates {
+                if let Ok(ticket) = self.emit(session_id, update) { tickets.push(ticket); }
+            }
+            if ended { break; }
+        }
+        let response = self.finish(rpc, failed.map_or(Ok(v1::PromptResponse::new(v1::StopReason::EndTurn)), Err), Some(&mut events), tickets, None).await;
+        drop(events);
+        if response.is_err() {
+            self.compensate_deferred(deferred).await;
+            self.inner.handle.release_local(prompt_id, false);
+            return response;
+        }
+        self.finish_deferred(prompt_id, deferred).await;
+        response
+    }
+
+    async fn drive_local_v2(
+        &self,
+        rpc: RpcToken,
+        share: ForegroundShare,
+        message_id: String,
+        prepared: crate::content::PreparedPrompt,
+        intake: Intake,
+    ) -> AcpResult<()> {
+        self.ensure_pump().await;
+        let (done_tx, done_rx) = oneshot::channel();
+        self.inner.pump.lock().expect("event pump").as_ref().expect("pump").waiters.lock().expect("pump waiters").insert(message_id.clone(), done_tx);
+        let accepted = self.inner.handle.insert_local_client(message_id.clone(), prepared.text.clone(), prepared.client_submission).map_err(ProtocolError::internal)?;
+        match accepted.await {
+            Ok(Ok(accepted)) => { self.reply_v2(rpc, Ok(v2::PromptResponse::new(accepted.message_id)))?; }
+            Ok(Err(chat::PromptInsertError::NotInserted)) => {
+                self.clear_lifecycle_hold();
+                self.forget_waiter(&message_id);
+                self.reply_v2(rpc, Err(ProtocolError::internal("prompt was not inserted")))?;
+                drop(share);
+                return Ok(());
+            }
+            Ok(Err(chat::PromptInsertError::CommitUnknown)) => {
+                self.forget_waiter(&message_id);
+                self.abandon_v2(rpc);
+                (self.inner.links.close_connection)();
+                drop(share);
+                return Ok(());
+            }
+            Err(_) => {
+                self.forget_waiter(&message_id);
+                self.reply_v2(rpc, Err(ProtocolError::internal("prompt receipt closed")))?;
+                drop(share);
+                return Ok(());
+            }
+        }
+        let executed = self.execute_intake(&message_id, intake).await;
+        let (text, deferred, failed) = match executed {
+            Ok(result) => (result.text(), result.after_flush, false),
+            Err(error) => (error.message.clone(), None, true),
+        };
+        if let Ok(finished) = self.inner.handle.finish_local(message_id.clone(), text) { let _ = finished.await; }
+        let written = match done_rx.await {
+            Ok(TurnDone::Finished(done)) => {
+                let barrier = self.inner.links.outbox.barrier(&done.tickets).await;
+                let _ = done.ack.send(barrier.is_ok());
+                barrier
+            }
+            _ => Err(ProtocolError::internal("local command terminal was not written")),
+        };
+        if let Err(error) = written {
+            self.compensate_deferred(deferred).await;
+            self.inner.handle.release_local(message_id, false);
+            share.hold_unfinished();
+            return Err(error);
+        }
+        if failed {
+            self.inner.handle.release_local(message_id, false);
+            drop(share);
+            return Ok(());
+        }
+        self.finish_deferred(message_id, deferred).await;
+        drop(share);
+        Ok(())
+    }
+
+    async fn execute_intake(&self, _prompt_id: &str, intake: Intake) -> AcpResult<crate::commands::CommandResult> {
+        let executor = crate::commands::CommandExecutor::new(std::sync::Arc::new(self.command_lifecycle()));
+        match intake {
+            Intake::Command(text) => executor.execute(&text, self).await,
+            Intake::Rewind { index, epoch, candidates, generation } => executor.rewind_to(self, index, epoch, &candidates, generation).await,
+            Intake::LocalText(text) => Ok(crate::commands::literal(text)),
+            Intake::Prompt | Intake::Skill { .. } => Err(ProtocolError::internal("local intake was a model prompt")),
+        }
+    }
+
+    fn command_lifecycle(&self) -> crate::SessionLifecycleService {
+        self.inner.service.lock().expect("service").as_ref().and_then(|link| link.upgrade()).expect("session lifecycle")
+    }
+
+    fn publish_diagnostic(&self, text: &str) {
+        let session_id = self.inner.handle.session_id();
+        if self.inner.protocol_v2.load(Ordering::SeqCst) {
+            let update = v2::SessionUpdate::Notice(v2::Notice::new(v2::NoticeSeverity::Error, text.to_string()));
+            let _ = emit_v2(&self.inner, &session_id, update);
+        } else {
+            let update = v1::SessionUpdate::Notice(v1::Notice::new(v1::NoticeSeverity::Error, text.to_string()));
+            let _ = self.emit(&v1::SessionId::new(session_id), update);
+        }
+    }
+
+    async fn finish_deferred(&self, prompt_id: String, deferred: Option<crate::commands::DeferredCommandAction>) {
+        let lifecycle = self.command_lifecycle();
+        match deferred {
+            Some(crate::commands::DeferredCommandAction::Close) => {
+                match lifecycle.close(&self.inner.handle.session_id()).await {
+                    Ok(_) => self.inner.handle.release_local(prompt_id, false),
+                    Err(error) => {
+                        self.publish_diagnostic(&format!("close failed: {error}"));
+                        self.clear_lifecycle_hold();
+                        self.inner.handle.release_local(prompt_id, false);
+                    }
+                }
+            }
+            Some(crate::commands::DeferredCommandAction::Delete) => {
+                match lifecycle.delete(&self.inner.handle.session_id()).await {
+                    Ok(_) => self.inner.handle.release_local(prompt_id, false),
+                    Err(error) => {
+                        self.publish_diagnostic(&format!("delete failed: {error}"));
+                        self.clear_lifecycle_hold();
+                        self.inner.handle.release_local(prompt_id, false);
+                    }
+                }
+            }
+            Some(crate::commands::DeferredCommandAction::Enqueue { text }) => {
+                if let Err(error) = self.enqueue_follow_up(text, shell::FollowUpRoute::Queue).await {
+                    self.publish_diagnostic(&format!("queue failed: {error}"));
+                }
+                self.inner.handle.release_local(prompt_id, false);
+            }
+            Some(crate::commands::DeferredCommandAction::ActivateNotifications { setup }) => {
+                let id = setup.session.handle.session_id();
+                if let Some(cell) = lifecycle.session(&id) {
+                    cell.activate_live();
+                    let _ = cell.publish_commands().await;
+                }
+                drop(setup);
+                self.inner.handle.release_local(prompt_id, true);
+            }
+            None => self.inner.handle.release_local(prompt_id, true),
+        }
+    }
+
+    async fn compensate_deferred(&self, deferred: Option<crate::commands::DeferredCommandAction>) {
+        if let Some(crate::commands::DeferredCommandAction::ActivateNotifications { setup }) = deferred {
+            let id = setup.session.handle.session_id();
+            drop(setup);
+            let _ = self.command_lifecycle().close(&id).await;
+        }
+    }
+}
+
+fn uuid_suffix() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 struct DequeuedEvent {
@@ -1477,6 +1988,7 @@ impl Drop for ForegroundShare {
         gate.inflight = gate.inflight.saturating_sub(1);
         if gate.inflight == 0 {
             gate.slot.take();
+            self.inner.busy.store(false, Ordering::SeqCst);
         }
     }
 }

@@ -1,6 +1,9 @@
 //! ACP agent adapter.
 
 mod agent;
+mod commands;
+mod extensions;
+pub use commands::{available_command_names, AvailableCommand, CommandCatalog, CommandExecutor};
 mod client_fs;
 mod client_terminal;
 mod content;
