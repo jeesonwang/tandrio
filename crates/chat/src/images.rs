@@ -28,17 +28,26 @@ pub struct StagedImages {
     paths: Vec<PathBuf>,
 }
 impl StagedImages {
-    pub fn new(store: std::sync::Arc<SessionImageStore>) -> Self { Self { store, paths: Vec::new() } }
+    pub fn new(store: std::sync::Arc<SessionImageStore>) -> Self {
+        Self {
+            store,
+            paths: Vec::new(),
+        }
+    }
     pub fn store(&mut self, fitted: &FittedImage) -> Result<PathBuf, &'static str> {
         let path = self.store.store(fitted)?;
         self.paths.push(path.clone());
         Ok(path)
     }
-    pub(crate) fn disarm(&mut self) { self.paths.clear(); }
+    pub(crate) fn disarm(&mut self) {
+        self.paths.clear();
+    }
 }
 impl Drop for StagedImages {
     fn drop(&mut self) {
-        for path in self.paths.drain(..) { let _ = self.store.remove_staged(&path); }
+        for path in self.paths.drain(..) {
+            let _ = self.store.remove_staged(&path);
+        }
     }
 }
 
@@ -72,14 +81,27 @@ impl SessionImageStore {
     }
 
     fn remove_staged(&self, path: &Path) -> Result<(), &'static str> {
-        if path.parent() != Some(self.path.as_path()) { return Err(UNAVAILABLE); }
-        let name = path.file_name().and_then(|name| name.to_str()).ok_or(UNAVAILABLE)?;
-        let dir = self.dir.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        #[cfg(unix)] {
+        if path.parent() != Some(self.path.as_path()) {
+            return Err(UNAVAILABLE);
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(UNAVAILABLE)?;
+        let dir = self
+            .dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        #[cfg(unix)]
+        {
             let name = std::ffi::CString::new(name).map_err(|_| UNAVAILABLE)?;
             unlink_at(&dir.0, &name).map_err(|_| UNAVAILABLE)
         }
-        #[cfg(not(unix))] { let _ = (name, dir); Err(UNAVAILABLE) }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, dir);
+            Err(UNAVAILABLE)
+        }
     }
 
     pub fn store(&self, fitted: &FittedImage) -> Result<PathBuf, &'static str> {

@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "side": "protocol",
+  "method": "parse",
+  "message": "request",
+  "capability_gate": null,
+  "stability": "stable",
+  "success": false,
+  "invalid_params": false,
+  "illegal_state": false,
+  "unknown_resource": false,
+  "cancel": false,
+  "capability_asserted": true,
+  "security_asserted": true,
+  "zero_response": false,
+  "error_codes": [
+    -32700,
+    -32601
+  ]
+}

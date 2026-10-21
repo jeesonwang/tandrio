@@ -1256,6 +1256,15 @@ impl SessionActor {
     ) -> bool {
         self.turn_ctx.events.clear_budget_failure();
         let request = &start_input.request;
+        if self
+            .unavailable_providers()
+            .contains(&self.turn_ctx.route_name)
+        {
+            let _ = respond_to.send(TurnOutcome::Error {
+                message: "provider is disabled".into(),
+            });
+            return false;
+        }
         if self.turn_ctx.sampling_blocked {
             let _ = respond_to.send(TurnOutcome::Error {
                 message: "model switch failed".into(),

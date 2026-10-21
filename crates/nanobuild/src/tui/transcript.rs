@@ -877,7 +877,7 @@ impl TranscriptModel {
                         hist.status = notice_status_to_subagent(&notice.status);
                     }
                 }
-                ConversationItem::User(user) if item.is_environment_context() => {}
+                ConversationItem::User(_user) if item.is_environment_context() => {}
                 ConversationItem::User(user) => {
                     push_user_item(&mut entries, || self.alloc_id(), user, now_local);
                 }

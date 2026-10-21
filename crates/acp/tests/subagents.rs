@@ -2387,9 +2387,11 @@ async fn fix1_v1_unread_root_survives_failure_exit() {
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
             let _ = r.collect().await;
-            if r.trace().frames.iter().any(|frame| {
-                frame.to_string().contains("N1_UNREAD_ROOT")
-            }) {
+            if r.trace()
+                .frames
+                .iter()
+                .any(|frame| frame.to_string().contains("N1_UNREAD_ROOT"))
+            {
                 break;
             }
             tokio::task::yield_now().await;
@@ -2457,8 +2459,7 @@ async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
     let mut limits = acp::ServerLimits::default();
     limits.outbound_items = 64;
     limits.outbound_reserved_items = 32;
-    let mut r =
-        AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, f.clone(), home).await;
+    let mut r = AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, f.clone(), home).await;
     r.set_client_capabilities(json!({"subagents":{}}));
     r.initialize().await;
     let root = r.open_session().await;
@@ -2532,9 +2533,7 @@ async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
     let prefix = "N2_PREFIX".repeat(80);
     let before_prefix = r.outbox_queued_bytes();
     sender
-        .send(shell::SessionEvent::TextDelta {
-            text: prefix,
-        })
+        .send(shell::SessionEvent::TextDelta { text: prefix })
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while r.outbox_queued_bytes() <= before_prefix {
@@ -2697,8 +2696,7 @@ async fn fix1_v1_partial_config_notify_keeps_mode_suffix() {
     let mut limits = acp::ServerLimits::default();
     limits.outbound_items = 40;
     limits.outbound_reserved_items = 32;
-    let mut rig =
-        AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, f.clone(), home).await;
+    let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, f.clone(), home).await;
     rig.set_client_capabilities(json!({"subagents":{}}));
     rig.initialize().await;
     let root = rig.open_session().await;
@@ -2804,7 +2802,10 @@ async fn fix1_v1_partial_config_notify_keeps_mode_suffix() {
         seen = rig.gateway().control().snapshot().internal_queued_items;
         assert!(probe < 8, "filled the data cap before leaving one slot");
     }
-    assert_eq!(seen, 6, "expected two free data slots before the stray and config option, queued {seen}");
+    assert_eq!(
+        seen, 6,
+        "expected two free data slots before the stray and config option, queued {seen}"
+    );
     let mut config = handle.config_snapshot().await.unwrap();
     config.revision = 1_000_000;
     config.mode = shell::PermissionMode::Bypass;
@@ -2913,8 +2914,7 @@ async fn fix1_v1_rejected_text_delta_is_journaled_once() {
     let mut limits = acp::ServerLimits::default();
     limits.outbound_items = 40;
     limits.outbound_reserved_items = 32;
-    let mut rig =
-        AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, f.clone(), home).await;
+    let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, f.clone(), home).await;
     rig.set_client_capabilities(json!({"subagents":{}}));
     rig.initialize().await;
     let root = rig.open_session().await;
@@ -3115,7 +3115,9 @@ async fn fix1_v1_rejected_text_delta_is_journaled_once() {
     drop(child_release);
 }
 
-async fn idle_v1_pump(limits: acp::ServerLimits) -> (AcpTestRig, Arc<shell::SessionHandle>, String) {
+async fn idle_v1_pump(
+    limits: acp::ServerLimits,
+) -> (AcpTestRig, Arc<shell::SessionHandle>, String) {
     let home = tempfile::tempdir().unwrap();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -3138,7 +3140,8 @@ async fn idle_v1_pump(limits: acp::ServerLimits) -> (AcpTestRig, Arc<shell::Sess
             .0
         }),
     });
-    let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, factory.clone(), home).await;
+    let mut rig =
+        AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, factory.clone(), home).await;
     rig.initialize().await;
     let root = rig.open_session().await;
     let handle = factory.handles.lock().unwrap()[0].clone();
@@ -3173,7 +3176,10 @@ async fn fix1_v1_inline_partial_config_keeps_mode_suffix() {
     let (mut rig, handle, root) = idle_v1_pump(limits).await;
     rig.gate().pause();
     let mut seen = rig.gateway().control().snapshot().internal_queued_items;
-    assert_eq!(seen, 0, "data queue was not empty before the inline config, queued {seen}");
+    assert_eq!(
+        seen, 0,
+        "data queue was not empty before the inline config, queued {seen}"
+    );
     let mut probe = 0;
     while seen < 7 {
         rig.peer_notify(
@@ -3193,7 +3199,10 @@ async fn fix1_v1_inline_partial_config_keeps_mode_suffix() {
         seen = rig.gateway().control().snapshot().internal_queued_items;
         assert!(probe < 8, "filled the data cap before leaving one slot");
     }
-    assert_eq!(seen, 7, "expected one free data slot for the config option, queued {seen}");
+    assert_eq!(
+        seen, 7,
+        "expected one free data slot for the config option, queued {seen}"
+    );
     let mut config = handle.config_snapshot().await.unwrap();
     config.revision = 1_000_000;
     config.mode = shell::PermissionMode::Bypass;
@@ -3243,7 +3252,10 @@ async fn fix1_v1_inline_partial_config_keeps_mode_suffix() {
     let models = count_wire(&rig.trace().frames, "N5_INLINE_MODEL");
     let modes = count_wire(&rig.trace().frames, "\"currentModeId\":\"bypass\"");
     assert_eq!(models, 1, "config option update was resent or never queued");
-    assert_eq!(modes, 1, "mode suffix missing or duplicated after inline retry");
+    assert_eq!(
+        modes, 1,
+        "mode suffix missing or duplicated after inline retry"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3442,7 +3454,10 @@ async fn fix1_v1_live_child_body_survives_partial_notify() {
             Err(_) => break,
         }
         probe += 1;
-        assert!(probe <= 8, "data cap accepted more probes than the data budget, seen={seen}");
+        assert!(
+            probe <= 8,
+            "data cap accepted more probes than the data budget, seen={seen}"
+        );
         let waiting = seen;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while rig.gateway().control().snapshot().internal_queued_items <= waiting {

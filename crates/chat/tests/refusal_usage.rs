@@ -147,7 +147,9 @@ async fn commit_sample_and_reload_keep_pre_exclusion_total() {
     chat.push_indexed_user_message(refused.clone(), 2)
         .await
         .unwrap();
-    chat.push_indexed_user_message(tail.into(), 3).await.unwrap();
+    chat.push_indexed_user_message(tail.into(), 3)
+        .await
+        .unwrap();
     chat.associate_prompt_id("refused-id", 2).await.unwrap();
     chat.exclude_turn_from_model_context("refused-id")
         .await
@@ -185,9 +187,12 @@ async fn commit_sample_and_reload_keep_pre_exclusion_total() {
         40 + tail_tokens,
         "reload must not add the refused user text back into the effective total"
     );
-    assert!(loaded.model_context_items().await.unwrap().iter().all(
-        |item| !matches!(item, ConversationItem::User(user) if user.content == refused)
-    ));
+    assert!(loaded
+        .model_context_items()
+        .await
+        .unwrap()
+        .iter()
+        .all(|item| !matches!(item, ConversationItem::User(user) if user.content == refused)));
 
     let epoch = loaded.history_epoch().await.unwrap();
     let count = loaded.items().await.unwrap().len() as u64;

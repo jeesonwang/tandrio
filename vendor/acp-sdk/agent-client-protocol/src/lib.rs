@@ -164,7 +164,8 @@ pub use budget::{
 };
 
 pub use jsonrpc::{
-    Builder, ByteStreams, Channel, ConnectionContext, ConnectionTo, Dispatch, DynamicHandlerGuard,
+    accounted_error_bytes, Builder, ByteStreams, Channel, ConnectionContext, ConnectionTo, Dispatch,
+    DynamicHandlerGuard,
     HandleConnectionClose, HandleDispatchFrom, Handled, INCOMING_TRANSPORT_CLOSED_REASON,
     IntoHandled, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, Lines,
     NullClose, NullHandler, PreparedRequest, RawConnectionContext, RawJsonRpcError,

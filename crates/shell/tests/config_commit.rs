@@ -504,7 +504,12 @@ impl tokio::io::AsyncWrite for PausedRouteWriter {
         cx: &mut std::task::Context<'_>,
         bytes: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        if !self.passed && String::from_utf8_lossy(bytes).contains("\"type\":\"route\"") && self.pause_model.is_none_or(|model| String::from_utf8_lossy(bytes).contains(&format!("\"model\":\"{model}\""))) {
+        if !self.passed
+            && String::from_utf8_lossy(bytes).contains("\"type\":\"route\"")
+            && self.pause_model.is_none_or(|model| {
+                String::from_utf8_lossy(bytes).contains(&format!("\"model\":\"{model}\""))
+            })
+        {
             self.started.notify_one();
             if self.release.as_mut().poll(cx).is_pending() {
                 return std::task::Poll::Pending;
@@ -640,61 +645,221 @@ async fn permission_save_failure_keeps_previous_runtime_and_returns_error() {
     assert!(!kit.handle.permission().bypass());
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sidecar_writer_pause_still_services_cancel() {
-    let kit=spawn_kit(vec![]).await;
-    let pause=shell::config_save_fault::pause_before_rename(kit.handle.session_path().to_path_buf());
-    let (tx,rx)=oneshot::channel();kit.handle.send(SessionCommand::SubmitConfig {change:SessionConfigChange::PermissionMode(PermissionMode::AcceptEdits),cancel:CancellationToken::new(),respond_to:tx});
-    timeout(Duration::from_secs(2),pause.wait_entered()).await.unwrap();
-    let (cancel_tx,cancel_rx)=oneshot::channel();kit.handle.send(SessionCommand::Cancel {drop_queue:false,quiet_drop:false,respond_to:cancel_tx});
-    let result=timeout(Duration::from_millis(200),cancel_rx).await;
-    pause.release();rx.await.unwrap().unwrap();
-    assert!(result.is_ok(),"sidecar write/fsync must not block cancellation control");
+    let kit = spawn_kit(vec![]).await;
+    let pause =
+        shell::config_save_fault::pause_before_rename(kit.handle.session_path().to_path_buf());
+    let (tx, rx) = oneshot::channel();
+    kit.handle.send(SessionCommand::SubmitConfig {
+        change: SessionConfigChange::PermissionMode(PermissionMode::AcceptEdits),
+        cancel: CancellationToken::new(),
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), pause.wait_entered())
+        .await
+        .unwrap();
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    kit.handle.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+    let result = timeout(Duration::from_millis(200), cancel_rx).await;
+    pause.release();
+    rx.await.unwrap().unwrap();
+    assert!(
+        result.is_ok(),
+        "sidecar write/fsync must not block cancellation control"
+    );
 }
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_rename_sync_failure_reports_committed_state_consistently() {
-    let kit=spawn_kit(vec![]).await;
+    let kit = spawn_kit(vec![]).await;
     shell::config_save_fault::fail_directory_sync(kit.handle.session_path().to_path_buf());
-    let result=submit(&kit,SessionConfigChange::PermissionMode(PermissionMode::AcceptEdits)).await;
+    let result = submit(
+        &kit,
+        SessionConfigChange::PermissionMode(PermissionMode::AcceptEdits),
+    )
+    .await;
     assert!(result.is_err());
-    let disk:serde_json::Value=serde_json::from_slice(&std::fs::read(kit.handle.session_path().with_extension("config.json")).unwrap()).unwrap();
-    assert_eq!(disk["mode"],"AcceptEdits");
-    assert_eq!(kit.handle.config_snapshot().await.unwrap().mode,PermissionMode::AcceptEdits,"rename is the commit point; runtime must match restart state after directory sync failure");
+    let disk: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(kit.handle.session_path().with_extension("config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(disk["mode"], "AcceptEdits");
+    assert_eq!(
+        kit.handle.config_snapshot().await.unwrap().mode,
+        PermissionMode::AcceptEdits,
+        "rename is the commit point; runtime must match restart state after directory sync failure"
+    );
     assert!(result.unwrap_err().contains("committed"));
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=3)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn config_arriving_during_writer_pause_precedes_next_queued_worker() {
-    let dir=tempfile::tempdir().unwrap();let writer_started=Arc::new(Notify::new());let writer_release=Arc::new(Notify::new());
-    let chat=ChatStateHandle::spawn_with_writer(dir.path().join("test.jsonl"),PausedRouteWriter {started:writer_started.clone(),release:Box::pin(writer_release.clone().notified_owned()),passed:false,pause_model:Some("b")},"sys".into()).await.unwrap();
-    let started=Arc::new(Notify::new());let release=Arc::new(Notify::new());
-    let (sampler,probe)=scripted_handle(vec![ScriptedResponse::Gated {started:started.clone(),release:release.clone(),events:vec![SamplingEvent::Completed {request_id:String::new(),response:ConversationResponse::assistant("first",vec![])}]},completed("second")]);
-    let handle=AgentHost::new_session_with_handles(dir.path().into(),AgentDefinition::builtin(),sampler,chat,Arc::new(AtomicPermission::deny_by_default()),SessionWiring::new(ProviderScope::new(ApiBackend::ChatCompletions,"test","grok-4")));
-    handle.replace_routes(vec![route("alpha","a"),route("beta","b")],ThinkingLevel::Low).await;handle.set_route("alpha".into(),"a".into()).await.unwrap();
-    let (first_tx,first_rx)=oneshot::channel();handle.send(SessionCommand::Prompt {accepted_to:None,client_submission:None,prompt_id:"first".into(),text:"first".into(),image_spans:vec![],route:FollowUpRoute::Queue,respond_to:first_tx});started.notified().await;
-    let (route_tx,route_rx)=oneshot::channel();handle.send(SessionCommand::SubmitConfig {change:SessionConfigChange::Route {provider:"beta".into(),model:"b".into()},cancel:CancellationToken::new(),respond_to:route_tx});
-    let (next_tx,next_rx)=oneshot::channel();handle.send(SessionCommand::Prompt {accepted_to:None,client_submission:None,prompt_id:"next".into(),text:"next".into(),image_spans:vec![],route:FollowUpRoute::Queue,respond_to:next_tx});handle.config_snapshot().await.unwrap();release.notify_one();
-    timeout(Duration::from_secs(3),writer_started.notified()).await.unwrap();
-    let (effort_tx,effort_rx)=oneshot::channel();handle.send(SessionCommand::SubmitConfig {change:SessionConfigChange::Effort(ThinkingLevel::High),cancel:CancellationToken::new(),respond_to:effort_tx});
-    let (fence_tx,fence_rx)=oneshot::channel();handle.send(SessionCommand::Cancel {drop_queue:false,quiet_drop:false,respond_to:fence_tx});fence_rx.await.unwrap();
-    writer_release.notify_one();route_rx.await.unwrap().unwrap();first_rx.await.unwrap();next_rx.await.unwrap();effort_rx.await.unwrap().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let writer_started = Arc::new(Notify::new());
+    let writer_release = Arc::new(Notify::new());
+    let chat = ChatStateHandle::spawn_with_writer(
+        dir.path().join("test.jsonl"),
+        PausedRouteWriter {
+            started: writer_started.clone(),
+            release: Box::pin(writer_release.clone().notified_owned()),
+            passed: false,
+            pause_model: Some("b"),
+        },
+        "sys".into(),
+    )
+    .await
+    .unwrap();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (sampler, probe) = scripted_handle(vec![
+        ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("first", vec![]),
+            }],
+        },
+        completed("second"),
+    ]);
+    let handle = AgentHost::new_session_with_handles(
+        dir.path().into(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "grok-4",
+        )),
+    );
+    handle
+        .replace_routes(
+            vec![route("alpha", "a"), route("beta", "b")],
+            ThinkingLevel::Low,
+        )
+        .await;
+    handle.set_route("alpha".into(), "a".into()).await.unwrap();
+    let (first_tx, first_rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "first".into(),
+        text: "first".into(),
+        image_spans: vec![],
+        route: FollowUpRoute::Queue,
+        respond_to: first_tx,
+    });
+    started.notified().await;
+    let (route_tx, route_rx) = oneshot::channel();
+    handle.send(SessionCommand::SubmitConfig {
+        change: SessionConfigChange::Route {
+            provider: "beta".into(),
+            model: "b".into(),
+        },
+        cancel: CancellationToken::new(),
+        respond_to: route_tx,
+    });
+    let (next_tx, next_rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "next".into(),
+        text: "next".into(),
+        image_spans: vec![],
+        route: FollowUpRoute::Queue,
+        respond_to: next_tx,
+    });
+    handle.config_snapshot().await.unwrap();
+    release.notify_one();
+    timeout(Duration::from_secs(3), writer_started.notified())
+        .await
+        .unwrap();
+    let (effort_tx, effort_rx) = oneshot::channel();
+    handle.send(SessionCommand::SubmitConfig {
+        change: SessionConfigChange::Effort(ThinkingLevel::High),
+        cancel: CancellationToken::new(),
+        respond_to: effort_tx,
+    });
+    let (fence_tx, fence_rx) = oneshot::channel();
+    handle.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: fence_tx,
+    });
+    fence_rx.await.unwrap();
+    writer_release.notify_one();
+    route_rx.await.unwrap().unwrap();
+    first_rx.await.unwrap();
+    next_rx.await.unwrap();
+    effort_rx.await.unwrap().unwrap();
     assert_eq!(probe.captured_requests()[1].reasoning,protocol::ReasoningRequest::Effort("high".into()),"a request admitted during writer wait must commit before next queued worker snapshots effort");
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=3)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn delete_during_committing_sidecar_removes_session_and_answers_success() {
-    let started=Arc::new(Notify::new());let release=Arc::new(Notify::new());
-    let kit=spawn_kit(vec![ScriptedResponse::Gated {started:started.clone(),release:release.clone(),events:vec![SamplingEvent::Completed {request_id:String::new(),response:ConversationResponse::assistant("done",vec![])}]}]).await;
-    let path=kit.handle.session_path().to_path_buf();
-    let (prompt_tx,prompt_rx)=oneshot::channel();kit.handle.send(SessionCommand::Prompt {accepted_to:None,client_submission:None,prompt_id:"first".into(),text:"first".into(),image_spans:vec![],route:FollowUpRoute::Queue,respond_to:prompt_tx});started.notified().await;
-    let pause=shell::config_save_fault::pause_before_rename(path.clone());
-    let (config_tx,config_rx)=oneshot::channel();kit.handle.send(SessionCommand::SubmitConfig {change:SessionConfigChange::AutoCompactThreshold(90),cancel:CancellationToken::new(),respond_to:config_tx});
-    kit.handle.config_snapshot().await.unwrap();release.notify_one();timeout(Duration::from_secs(2),pause.wait_entered()).await.unwrap();
-    let (delete_tx,delete_rx)=oneshot::channel();kit.handle.send(SessionCommand::Delete {respond_to:delete_tx});
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let kit = spawn_kit(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release: release.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("done", vec![]),
+        }],
+    }])
+    .await;
+    let path = kit.handle.session_path().to_path_buf();
+    let (prompt_tx, prompt_rx) = oneshot::channel();
+    kit.handle.send(SessionCommand::Prompt {
+        accepted_to: None,
+        client_submission: None,
+        prompt_id: "first".into(),
+        text: "first".into(),
+        image_spans: vec![],
+        route: FollowUpRoute::Queue,
+        respond_to: prompt_tx,
+    });
+    started.notified().await;
+    let pause = shell::config_save_fault::pause_before_rename(path.clone());
+    let (config_tx, config_rx) = oneshot::channel();
+    kit.handle.send(SessionCommand::SubmitConfig {
+        change: SessionConfigChange::AutoCompactThreshold(90),
+        cancel: CancellationToken::new(),
+        respond_to: config_tx,
+    });
+    kit.handle.config_snapshot().await.unwrap();
+    release.notify_one();
+    timeout(Duration::from_secs(2), pause.wait_entered())
+        .await
+        .unwrap();
+    let (delete_tx, delete_rx) = oneshot::channel();
+    kit.handle.send(SessionCommand::Delete {
+        respond_to: delete_tx,
+    });
     kit.handle.config_snapshot().await.unwrap(); // IO control fence proves Delete was consumed.
-    pause.release();config_rx.await.unwrap().unwrap();prompt_rx.await.unwrap();
-    let deleted=timeout(Duration::from_secs(3),delete_rx).await.unwrap().unwrap();
-    assert!(deleted.is_ok(),"Delete must retain its reply and full intent through CommittingConfig: {deleted:?}");
-    assert!(!path.exists(),"Delete must remove JSONL rather than merely shut down");
-    assert!(!path.with_extension("config.json").exists(),"Delete must remove committed config sidecar");
+    pause.release();
+    config_rx.await.unwrap().unwrap();
+    prompt_rx.await.unwrap();
+    let deleted = timeout(Duration::from_secs(3), delete_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        deleted.is_ok(),
+        "Delete must retain its reply and full intent through CommittingConfig: {deleted:?}"
+    );
+    assert!(
+        !path.exists(),
+        "Delete must remove JSONL rather than merely shut down"
+    );
+    assert!(
+        !path.with_extension("config.json").exists(),
+        "Delete must remove committed config sidecar"
+    );
 }

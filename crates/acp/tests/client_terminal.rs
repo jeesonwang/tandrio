@@ -750,8 +750,11 @@ async fn unconfirmed_rpc_still_cleans_client_and_helper_lease() {
     assert!(!lease.exists(), "helper lease still runs");
     assert!(terminal.client_cleanups() >= 1);
     let again = registry.cleanup(owner_for(connection, "dead-sess")).await;
-    assert!(!again.unconfirmed.is_empty(),"dead peer remains unconfirmed on retry");
-    assert!(!lease.exists(),"retry must not resurrect the helper lease");
+    assert!(
+        !again.unconfirmed.is_empty(),
+        "dead peer remains unconfirmed on retry"
+    );
+    assert!(!lease.exists(), "retry must not resurrect the helper lease");
     assert_eq!(again.failed.len(), 0);
 }
 
@@ -1178,8 +1181,16 @@ impl acp::TerminalHelper for FakeHelper {
             cursor,
             eof: true,
             snapshot: Some(tools::HelperSnapshot {
-                stdout: tools::HelperStreamSnapshot {head:Vec::new(),tail:Vec::new(),total:0},
-                stderr: tools::HelperStreamSnapshot {head:Vec::new(),tail:Vec::new(),total:0},
+                stdout: tools::HelperStreamSnapshot {
+                    head: Vec::new(),
+                    tail: Vec::new(),
+                    total: 0,
+                },
+                stderr: tools::HelperStreamSnapshot {
+                    head: Vec::new(),
+                    tail: Vec::new(),
+                    total: 0,
+                },
             }),
         })
     }

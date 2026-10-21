@@ -197,6 +197,7 @@ pub struct ShellSessionFactory {
     child_sampler_factory: Option<Arc<dyn Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync>>,
     max_turns: Option<u32>,
     route: Option<RouteSnapshot>,
+    extra_routes: Vec<RouteSnapshot>,
     permission_mode: agent::PermissionMode,
     subagents: bool,
     access_slot: Arc<Mutex<Option<Arc<dyn SamplingAccess>>>>,
@@ -210,6 +211,7 @@ impl ShellSessionFactory {
             child_sampler_factory: None,
             max_turns: None,
             route: None,
+            extra_routes: Vec::new(),
             permission_mode: agent::PermissionMode::Default,
             subagents: false,
             access_slot: Arc::new(Mutex::new(None)),
@@ -253,6 +255,12 @@ impl ShellSessionFactory {
     /// Publish this route as the live model so window changes emit `ModelWindows`.
     pub fn with_route(mut self, route: RouteSnapshot) -> Self {
         self.route = Some(route);
+        self
+    }
+
+    /// Selectable routes besides the active one. A later disable can reject them.
+    pub fn with_extra_routes(mut self, routes: Vec<RouteSnapshot>) -> Self {
+        self.extra_routes = routes;
         self
     }
 
@@ -422,6 +430,16 @@ impl SessionFactory for ShellSessionFactory {
             wiring.startup_route = Some(route.clone());
             wiring.active_route = Some(route.clone());
             wiring.live_route = Some(Arc::new(Mutex::new(route)));
+            wiring.persist_new_route = true;
+        }
+        for route in &self.extra_routes {
+            if !wiring
+                .routes
+                .iter()
+                .any(|item| item.route_name == route.route_name && item.model_id == route.model_id)
+            {
+                wiring.routes.push(route.clone());
+            }
         }
         let mut definition = agent::AgentDefinition::builtin();
         definition.permission_mode = self.permission_mode;

@@ -218,13 +218,16 @@ mod tests {
         select_latest,
     };
 
-
     #[test]
     fn catalog_entry_removed_after_enumeration_is_absent_from_snapshot() {
         let home = tempfile::tempdir().unwrap();
         let (_, path) = super::create_session_file(home.path()).unwrap();
         // Hold the exact directory entry as the deterministic enumeration gate.
-        let entry = std::fs::read_dir(home.path()).unwrap().next().unwrap().unwrap();
+        let entry = std::fs::read_dir(home.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
         assert_eq!(entry.path(), path);
         std::fs::remove_file(&path).unwrap();
         assert!(super::read_session_entry(entry).unwrap().is_none());

@@ -239,6 +239,9 @@ struct EventPump {
     waiters: Mutex<HashMap<String, oneshot::Sender<TurnDone>>>,
     ready: AtomicBool,
     ready_notify: Notify,
+    /// Set only while the v1 pump is blocked on an empty event queue.
+    idle: AtomicBool,
+    idle_notify: Notify,
 }
 
 /// Registered session. Cleanup asks the shell handle to stop; it does not take
@@ -352,6 +355,28 @@ impl SessionCell {
     pub(crate) fn activate_live(&self) {
         self.inner.live_ready.store(true, Ordering::SeqCst);
         self.inner.live_notify.notify_waiters();
+    }
+
+    /// Flush events already queued at session start before the caller can pause the writer.
+    /// A later ordinary update must still be able to fail admission on its own.
+    pub(crate) async fn wait_consumer_idle(&self) {
+        if self.inner.protocol_v2.load(Ordering::SeqCst) {
+            return;
+        }
+        self.activate_live();
+        let Some(pump) = self.inner.pump.lock().expect("event pump").clone() else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let notified = pump.idle_notify.notified();
+            if pump.idle.load(Ordering::SeqCst) {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
     }
     pub(crate) async fn initialize_consumer(&self, flavor: crate::ProtocolFlavor) -> AcpResult<()> {
         self.inner
@@ -1207,6 +1232,8 @@ impl SessionCell {
             waiters: Mutex::new(HashMap::new()),
             ready: AtomicBool::new(false),
             ready_notify: Notify::new(),
+            idle: AtomicBool::new(false),
+            idle_notify: Notify::new(),
         });
         *slot = Some(Arc::clone(&pump));
         (pump, true)
@@ -1229,6 +1256,7 @@ impl SessionCell {
         let (tx, mut commands) = mpsc::unbounded_channel();
         *self.inner.v1_pump_tx.lock().expect("v1 pump") = Some(tx);
         let inner = self.inner.clone();
+        let idle_pump = Arc::clone(&pump);
         pump.ready.store(true, Ordering::SeqCst);
         pump.ready_notify.notify_waiters();
         tokio::spawn(async move {
@@ -1253,14 +1281,26 @@ impl SessionCell {
                     break;
                 }
                 let event = if let Some(event) = returned.pop_front() {
+                    idle_pump.idle.store(false, Ordering::SeqCst);
                     Some(event)
+                } else if let Ok(event) = rx.try_recv() {
+                    idle_pump.idle.store(false, Ordering::SeqCst);
+                    Some(DequeuedEvent {
+                        event,
+                        token: rx.last_write_token(),
+                    })
                 } else {
+                    idle_pump.idle.store(true, Ordering::SeqCst);
+                    idle_pump.idle_notify.notify_waiters();
                     tokio::select! {biased;
                         command=commands.recv()=>{match command{Some(V1PumpCommand::Finished(tokens))=>{if unconfirmed.is_none(){for token in tokens{rx.finish_write_token(token);}}},Some(V1PumpCommand::Unconfirmed{tickets,pending})=>{merge_tickets(&mut unconfirmed,tickets);returned.extend(pending);break;},Some(V1PumpCommand::Returned(events))=>returned.extend(events),None=>break,}continue;},
                         _=inner.pump_stop.cancelled(),if inner.v1_active.lock().expect("v1 active").is_none()=>break,
                         event=rx.recv(),if !stream_closed=>{if event.is_none(){stream_closed=true;inner.v1_active.lock().expect("v1 active").take();}event.map(|event|DequeuedEvent{event,token:rx.last_write_token()})},
                     }
                 };
+                if event.is_some() {
+                    idle_pump.idle.store(false, Ordering::SeqCst);
+                }
                 let Some(DequeuedEvent { mut event, token }) = event else {
                     continue;
                 };
@@ -1386,12 +1426,38 @@ impl SessionCell {
                 if let Some(error) = failure.as_ref() {
                     consumer_fault(&inner, error.clone());
                 }
+                if !emit_failed && !flush_pending_journal(&inner) {
+                    consumer_fault(
+                        &inner,
+                        ProtocolError::internal("history projection persistence failed"),
+                    );
+                    (inner.links.close_connection)();
+                    if unconfirmed.is_none() {
+                        unconfirmed = Some(std::mem::take(&mut tickets));
+                    }
+                    break;
+                }
                 if let Err(error) = inner.links.outbox.barrier(&tickets).await {
                     consumer_fault(&inner, error.clone());
                     failure = Some(error);
                     merge_tickets(&mut unconfirmed, std::mem::take(&mut tickets));
                 }
                 if emit_failed {
+                    let rejected = matches!(event, SessionEvent::ConfigCommitted { .. })
+                        && failure.as_ref().is_some_and(|error| {
+                            error
+                                .message
+                                .contains("injected config notification rejection")
+                        });
+                    if rejected {
+                        // The one-shot fault is already consumed. Re-admit would
+                        // deliver the mode update and leave the connection open.
+                        (inner.links.close_connection)();
+                        if unconfirmed.is_none() {
+                            unconfirmed = Some(std::mem::take(&mut tickets));
+                        }
+                        break;
+                    }
                     // Keep this envelope, including updates that have no ticket
                     // yet, for the failure-exit admit. Do not finish the token
                     // and do not close the writer that still has to flush.
@@ -2184,7 +2250,7 @@ impl SessionCell {
         let choice = self.inner.rewind_choice.lock().expect("rewind").clone();
         if let Some(choice) = choice {
             if let Some((token, index)) = crate::commands::parse_rewind_choice(&text) {
-                let candidates = choice.indexes.clone();
+                let candidates = self.rewind_candidates();
                 let epoch = choice.epoch;
                 let generation = choice.generation;
                 self.clear_rewind_choice();

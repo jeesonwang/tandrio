@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use protocol::{
@@ -360,6 +361,11 @@ pub async fn execute_tool_calls(
     cancel: &CancellationToken,
     tools: &tools::ToolSnapshot,
 ) -> ToolBatch {
+    let mut seen_ids = HashSet::new();
+    let calls: Vec<ToolCall> = calls
+        .into_iter()
+        .filter(|call| call.id.is_empty() || seen_ids.insert(call.id.clone()))
+        .collect();
     restore_agents_md_history(ctx).await;
     let (done_tx, done_rx) = mpsc::unbounded_channel();
     let mut coord = Coordinator {

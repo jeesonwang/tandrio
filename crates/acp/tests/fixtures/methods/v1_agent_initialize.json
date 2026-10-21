@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "side": "agent",
+  "method": "initialize",
+  "message": "request",
+  "capability_gate": null,
+  "stability": "stable",
+  "success": true,
+  "invalid_params": true,
+  "illegal_state": true,
+  "unknown_resource": false,
+  "cancel": false,
+  "capability_asserted": true,
+  "security_asserted": true,
+  "zero_response": false,
+  "error_codes": [
+    -32603,
+    -32602,
+    -32600
+  ]
+}

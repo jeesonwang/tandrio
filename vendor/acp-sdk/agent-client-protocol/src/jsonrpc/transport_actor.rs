@@ -161,20 +161,17 @@ async fn transport_outgoing_frames_actor(
             }
 
             Err(serialization_error) => {
+                if let Some(hook) = hook.as_ref() {
+                    hook.discarded(&account);
+                }
                 match json_rpc_message {
                     RawJsonRpcMessage::Request(_) | RawJsonRpcMessage::Notification(_) => {
-                        // If we failed to serialize a request,
-                        // just ignore it.
-                        //
-                        // Q: (Maybe it'd be nice to "reply" with an error?)
                         tracing::error!(
                             ?serialization_error,
                             "Failed to serialize request, ignoring"
                         );
                     }
                     RawJsonRpcMessage::Response(response) => {
-                        // If we failed to serialize a *response*,
-                        // send an error in response.
                         let id = match response {
                             Response::Result { id, .. } | Response::Error { id, .. } => id,
                         };
@@ -184,14 +181,43 @@ async fn transport_outgoing_frames_actor(
                             "Failed to serialize response, sending internal_error instead"
                         );
                         let error_line = serde_json::to_string(&RawJsonRpcMessage::response(
-                            id,
+                            id.clone(),
                             Err(crate::Error::internal_error()),
                         ))
                         .unwrap();
-                        outgoing_lines
-                            .send(error_line)
-                            .await
-                            .map_err(crate::Error::into_internal_error)?;
+                        let admitted = if let Some(hook) = hook.as_ref() {
+                            let key = crate::budget::response_admit_key(&id);
+                            match hook.admit(
+                                crate::budget::AdmitKind::Response(key.clone()),
+                                error_line.len().max(1),
+                            ) {
+                                Ok(token) => Some((token, key)),
+                                Err(error) => {
+                                    tracing::error!(?error, "fallback error exceeded the budget");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if hook.is_some() && admitted.is_none() {
+                            continue;
+                        }
+                        match outgoing_lines.send(error_line).await {
+                            Ok(()) => {
+                                if let (Some(hook), Some((_, key))) = (hook.as_ref(), admitted) {
+                                    let mut fallback = crate::budget::FlushAccount::default();
+                                    fallback.responses.push(key);
+                                    hook.flushed(&fallback);
+                                }
+                            }
+                            Err(error) => {
+                                if let (Some(hook), Some((token, _))) = (hook.as_ref(), admitted) {
+                                    hook.rollback(token);
+                                }
+                                return Err(crate::Error::into_internal_error(error));
+                            }
+                        }
                     }
                 }
             }
@@ -346,12 +372,16 @@ pub(super) async fn transport_outgoing_lines_actor(
 pub(super) async fn transport_incoming_lines_actor(
     incoming_lines: impl futures::Stream<Item = std::io::Result<String>>,
     transport_tx: mpsc::UnboundedSender<TransportFrame>,
+    hook: Option<crate::budget::SharedBudgetHook>,
 ) -> Result<(), crate::Error> {
     let mut incoming_lines = pin!(incoming_lines);
     while let Some(line_result) = incoming_lines.next().await {
         let line = line_result.map_err(crate::Error::into_internal_error)?;
         tracing::trace!(bytes = line.len(), "Received JSON-RPC message");
-
+        // Do not charge the shared content budget under the transport lock.
+        // Replay and event reservations already hold that budget, and taking it
+        // here deadlocks a paused writer against the next inbound line.
+        let _ = &hook;
         match parse_incoming_line(&line) {
             ParsedIncomingLine::Single(message) => {
                 transport_tx

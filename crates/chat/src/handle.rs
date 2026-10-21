@@ -108,13 +108,19 @@ pub struct ChatStateHandle {
 }
 
 impl ChatStateHandle {
-    pub async fn replay_allocation_bound(&self,limit:usize)->ChatResult<usize>{
-        let (reply,receipt)=oneshot::channel();self.cmd_tx.send(ChatCommand::ReplayAllocationBound{limit,reply}).map_err(|_|ChatError::ActorClosed)?;receipt.await.map_err(|_|ChatError::ActorClosed)
+    pub async fn replay_allocation_bound(&self, limit: usize) -> ChatResult<usize> {
+        let (reply, receipt) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ReplayAllocationBound { limit, reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        receipt.await.map_err(|_| ChatError::ActorClosed)
     }
     pub async fn client_message_sequence(&self) -> ChatResult<u64> {
-        let (reply,receipt)=oneshot::channel();
-        self.cmd_tx.send(ChatCommand::ClientSequence{reply}).map_err(|_|ChatError::ActorClosed)?;
-        receipt.await.map_err(|_|ChatError::ActorClosed)
+        let (reply, receipt) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ClientSequence { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        receipt.await.map_err(|_| ChatError::ActorClosed)
     }
     /// The writer serializes the copy with every history mutation and keeps its lease.
     pub async fn fork_session(
@@ -185,14 +191,19 @@ impl ChatStateHandle {
     /// Existing handle clones become read/write closed rather than keeping an
     /// invisible writer alive after the shell actor has stopped.
     pub async fn shutdown_history(&self) -> ChatResult<()> {
-        let _close = match &self.supervisor { Some(supervisor) => Some(supervisor.close_gate.lock().await), None => None };
+        let _close = match &self.supervisor {
+            Some(supervisor) => Some(supervisor.close_gate.lock().await),
+            None => None,
+        };
         let (reply, receipt) = oneshot::channel();
         if self.cmd_tx.send(ChatCommand::CloseWriter { reply }).is_ok() {
-            receipt.await.map_err(|_|ChatError::ActorClosed)??;
+            receipt.await.map_err(|_| ChatError::ActorClosed)??;
         }
         if let Some(supervisor) = &self.supervisor {
-            let supervisor=Arc::clone(supervisor);
-            tokio::task::spawn_blocking(move || supervisor.join_and_release()).await.map_err(|_|ChatError::PersistenceFailed("history writer join failed".into()))??;
+            let supervisor = Arc::clone(supervisor);
+            tokio::task::spawn_blocking(move || supervisor.join_and_release())
+                .await
+                .map_err(|_| ChatError::PersistenceFailed("history writer join failed".into()))??;
         }
         Ok(())
     }

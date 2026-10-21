@@ -33,18 +33,40 @@ use crate::{
 /// outlives the writer.
 pub(crate) struct WriterSupervisor {
     pub(crate) close_gate: tokio::sync::Mutex<()>,
-    close_receipt: Mutex<Option<Result<(),String>>>,
+    close_receipt: Mutex<Option<Result<(), String>>>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     lease: Mutex<Option<Arc<SessionWriteLease>>>,
 }
 
 impl WriterSupervisor {
     pub(crate) fn join_and_release(&self) -> ChatResult<()> {
-        if let Some(result)=self.close_receipt.lock().unwrap_or_else(|error|error.into_inner()).clone() {return result.map_err(ChatError::PersistenceFailed)}
-        let joined = self.join.lock().unwrap_or_else(|error|error.into_inner()).take().map(|join|join.join());
-        self.lease.lock().unwrap_or_else(|error|error.into_inner()).take();
-        let result=if joined.is_some_and(|result|result.is_err()) {Err("history writer panicked during shutdown".into())}else{Ok(())};
-        *self.close_receipt.lock().unwrap_or_else(|error|error.into_inner())=Some(result.clone());
+        if let Some(result) = self
+            .close_receipt
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        {
+            return result.map_err(ChatError::PersistenceFailed);
+        }
+        let joined = self
+            .join
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .map(|join| join.join());
+        self.lease
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let result = if joined.is_some_and(|result| result.is_err()) {
+            Err("history writer panicked during shutdown".into())
+        } else {
+            Ok(())
+        };
+        *self
+            .close_receipt
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(result.clone());
         result.map_err(ChatError::PersistenceFailed)
     }
 }
@@ -354,17 +376,27 @@ pub(crate) async fn run(
                 .await;
                 let _ = reply.send(result);
             }
-            ChatCommand::ReplayAllocationBound{limit,reply}=>{
-                let bound=crate::projection::allocation_bound(&(&items,&rewind_history),limit);
-                let _=reply.send(bound);
+            ChatCommand::ReplayAllocationBound { limit, reply } => {
+                let bound = crate::projection::allocation_bound(&(&items, &rewind_history), limit);
+                let _ = reply.send(bound);
             }
             ChatCommand::ClientSequence { reply } => {
-                let sequence=items.iter().chain(rewind_history.iter()).filter_map(|item|{
-                    let ConversationItem::User(user)=item else {return None};
-                    let id=&user.client_message.as_ref()?.message_id;
-                    id.strip_prefix("p-").or_else(||id.strip_prefix('u'))?.parse::<u64>().ok()
-                }).max().unwrap_or(0);
-                let _=reply.send(sequence);
+                let sequence = items
+                    .iter()
+                    .chain(rewind_history.iter())
+                    .filter_map(|item| {
+                        let ConversationItem::User(user) = item else {
+                            return None;
+                        };
+                        let id = &user.client_message.as_ref()?.message_id;
+                        id.strip_prefix("p-")
+                            .or_else(|| id.strip_prefix('u'))?
+                            .parse::<u64>()
+                            .ok()
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let _ = reply.send(sequence);
             }
             ChatCommand::ForkSession {
                 children,
@@ -404,7 +436,9 @@ pub(crate) async fn run(
                 let result = persistence.flush_sync().await;
                 let stop = result.is_ok();
                 let _ = reply.send(result);
-                if stop { break; }
+                if stop {
+                    break;
+                }
             }
             ChatCommand::Push { item, reply } => {
                 let _ = reply.send(

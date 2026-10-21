@@ -63,10 +63,12 @@ pub struct PreparedContent {
 
 impl PreparedContent {
     pub fn with_content_reservation(mut self, reservation: protocol::ContentReservation) -> Self {
-        self.reservation = Some(reservation); self
+        self.reservation = Some(reservation);
+        self
     }
     pub fn with_images(mut self, images: Option<crate::images::StagedImages>) -> Self {
-        self.images = images; self
+        self.images = images;
+        self
     }
 
     pub fn content_ref(&self) -> &StoredContentRef {
@@ -92,7 +94,9 @@ impl PreparedContent {
 
 impl Drop for PreparedContent {
     fn drop(&mut self) {
-        if let Some(images) = self.images.as_mut() { images.disarm(); }
+        if let Some(images) = self.images.as_mut() {
+            images.disarm();
+        }
         // A crash or an uncertain receipt must leave the file for recovery.
         // Deleting here would turn a committed reference into a dangling one.
         let _ = self.armed;
@@ -179,18 +183,32 @@ impl ClientContentStore {
 
     /// Reserve byte copies before reading, then node allocations before decoding.
     /// The caller retains these guards until its display writes are confirmed.
-    pub async fn load_budgeted(&self,reference:&StoredContentRef,budget:&Arc<protocol::ContentBudget>)->ChatResult<(Vec<Value>,Vec<protocol::ContentReservation>)>{
+    pub async fn load_budgeted(
+        &self,
+        reference: &StoredContentRef,
+        budget: &Arc<protocol::ContentBudget>,
+    ) -> ChatResult<(Vec<Value>, Vec<protocol::ContentReservation>)> {
         use std::io::Write;
-        let bytes_bound=usize::try_from(reference.bytes).unwrap_or(usize::MAX).saturating_mul(4);
-        let bytes_guard=budget.try_reserve(1,bytes_bound).map_err(|_|ChatError::ContentBudgetExceeded)?;
-        let bytes=self.read_content_bytes(reference)?;
-        let mut counter=crate::projection::AllocationCounter::new(budget.snapshot().max_bytes);
-        counter.write_all(&bytes).map_err(|_|ChatError::ContentBudgetExceeded)?;
-        let nodes=counter.bound().saturating_sub(bytes_bound);
-        let nodes_guard=budget.try_reserve(1,nodes).map_err(|_|ChatError::ContentBudgetExceeded)?;
-        let parsed:ContentFile=serde_json::from_slice(&bytes).map_err(|_|damaged())?;
-        if parsed.version!=CONTENT_VERSION {return Err(damaged());}
-        Ok((parsed.blocks,vec![bytes_guard,nodes_guard]))
+        let bytes_bound = usize::try_from(reference.bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(4);
+        let bytes_guard = budget
+            .try_reserve(1, bytes_bound)
+            .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        let bytes = self.read_content_bytes(reference)?;
+        let mut counter = crate::projection::AllocationCounter::new(budget.snapshot().max_bytes);
+        counter
+            .write_all(&bytes)
+            .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        let nodes = counter.bound().saturating_sub(bytes_bound);
+        let nodes_guard = budget
+            .try_reserve(1, nodes)
+            .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        let parsed: ContentFile = serde_json::from_slice(&bytes).map_err(|_| damaged())?;
+        if parsed.version != CONTENT_VERSION {
+            return Err(damaged());
+        }
+        Ok((parsed.blocks, vec![bytes_guard, nodes_guard]))
     }
 
     pub fn resolve(&self, reference: &StoredContentRef) -> ChatResult<PathBuf> {
@@ -198,7 +216,7 @@ impl ClientContentStore {
     }
 
     fn load_sync(&self, reference: &StoredContentRef) -> ChatResult<Vec<Value>> {
-        let bytes=self.read_content_bytes(reference)?;
+        let bytes = self.read_content_bytes(reference)?;
         let parsed: ContentFile = serde_json::from_slice(&bytes).map_err(|_| damaged())?;
         if parsed.version != CONTENT_VERSION {
             return Err(damaged());
@@ -206,14 +224,25 @@ impl ClientContentStore {
         Ok(parsed.blocks)
     }
 
-    fn read_content_bytes(&self,reference:&StoredContentRef)->ChatResult<Vec<u8>> {
+    fn read_content_bytes(&self, reference: &StoredContentRef) -> ChatResult<Vec<u8>> {
         use std::io::Read;
-        let path=self.resolve(reference)?;
-        let mut options=std::fs::OpenOptions::new();options.read(true);
-        #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW);}
-        let file=options.open(&path).map_err(|_|damaged())?;
-        if file.metadata().map_err(|_|damaged())?.len()!=reference.bytes {return Err(damaged());}
-        let mut bytes=Vec::new();(&file).take(reference.bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|_|damaged())?;
+        let path = self.resolve(reference)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(&path).map_err(|_| damaged())?;
+        if file.metadata().map_err(|_| damaged())?.len() != reference.bytes {
+            return Err(damaged());
+        }
+        let mut bytes = Vec::new();
+        (&file)
+            .take(reference.bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|_| damaged())?;
         if bytes.len() as u64 != reference.bytes || sha256_hex(&bytes) != reference.sha256 {
             return Err(damaged());
         }

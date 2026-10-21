@@ -626,7 +626,6 @@ struct ClearNotifyFaults;
 
 impl Drop for ClearNotifyFaults {
     fn drop(&mut self) {
-        acp::script_compaction_notify_faults(Vec::new());
         acp::fail_next_compaction_identity(0);
     }
 }
@@ -642,7 +641,6 @@ async fn post_commit_notify_failure_keeps_a_terminal() {
 }
 
 async fn budget_summary_send_is_not_a_clean_compact() {
-    acp::script_compaction_notify_faults(vec![None, Some(acp::CompactionNotifyFault::Budget)]);
     let marker = "BUDGET_SUMMARY_RETAINED";
     let mut rig = start(
         ProtocolFlavor::V1,
@@ -651,6 +649,7 @@ async fn budget_summary_send_is_not_a_clean_compact() {
     )
     .await;
     let id = rig.open_session().await;
+    acp::script_compaction_notify_faults(&id, vec![None, Some(acp::CompactionNotifyFault::Budget)]);
     let seeded = prompt_turn(&mut rig, &id, "remember this").await;
     assert!(seeded.get("result").is_some(), "{seeded}");
     let compacted = prompt_turn(&mut rig, &id, "/compact").await;
@@ -684,7 +683,6 @@ async fn budget_summary_send_is_not_a_clean_compact() {
 }
 
 async fn closed_summary_send_is_not_content_budget() {
-    acp::script_compaction_notify_faults(vec![None, Some(acp::CompactionNotifyFault::Closed)]);
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
@@ -692,6 +690,7 @@ async fn closed_summary_send_is_not_content_budget() {
     )
     .await;
     let id = rig.open_session().await;
+    acp::script_compaction_notify_faults(&id, vec![None, Some(acp::CompactionNotifyFault::Closed)]);
     let seeded = prompt_turn(&mut rig, &id, "remember this").await;
     assert!(seeded.get("result").is_some(), "{seeded}");
     let compacted = prompt_turn(&mut rig, &id, "/compact").await;
@@ -713,7 +712,6 @@ async fn closed_summary_send_is_not_content_budget() {
 }
 
 async fn identity_failure_does_not_report_compacted() {
-    acp::script_compaction_notify_faults(Vec::new());
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
@@ -748,7 +746,6 @@ async fn identity_failure_does_not_report_compacted() {
 }
 
 async fn failed_terminal_send_is_not_dropped() {
-    acp::script_compaction_notify_faults(vec![None, Some(acp::CompactionNotifyFault::Closed)]);
     let overflow = || {
         ScriptedResponse::Events(vec![SamplingEvent::Error {
             request_id: String::new(),
@@ -762,6 +759,7 @@ async fn failed_terminal_send_is_not_dropped() {
     )
     .await;
     let id = rig.open_session().await;
+    acp::script_compaction_notify_faults(&id, vec![None, Some(acp::CompactionNotifyFault::Closed)]);
     let seeded = prompt_turn(&mut rig, &id, "remember this").await;
     assert!(seeded.get("result").is_some(), "{seeded}");
     let failed = prompt_turn(&mut rig, &id, "/compact").await;
@@ -780,7 +778,6 @@ async fn failed_terminal_send_is_not_dropped() {
 }
 
 async fn cancelled_terminal_send_is_not_dropped() {
-    acp::script_compaction_notify_faults(vec![None, Some(acp::CompactionNotifyFault::Closed)]);
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let mut rig = start(
@@ -797,6 +794,7 @@ async fn cancelled_terminal_send_is_not_dropped() {
     )
     .await;
     let id = rig.open_session().await;
+    acp::script_compaction_notify_faults(&id, vec![None, Some(acp::CompactionNotifyFault::Closed)]);
     let seeded = prompt_turn(&mut rig, &id, "remember this").await;
     assert!(seeded.get("result").is_some(), "{seeded}");
     rig.begin_call_id(
@@ -958,11 +956,6 @@ async fn undelivered_terminal_closes_the_connection() {
 }
 
 async fn replacement_terminal_close() {
-    acp::script_compaction_notify_faults(vec![
-        None,
-        Some(acp::CompactionNotifyFault::Closed),
-        Some(acp::CompactionNotifyFault::Closed),
-    ]);
     let mut rig = start(
         ProtocolFlavor::V1,
         caps_on(),
@@ -970,6 +963,14 @@ async fn replacement_terminal_close() {
     )
     .await;
     let id = rig.open_session().await;
+    acp::script_compaction_notify_faults(
+        &id,
+        vec![
+            None,
+            Some(acp::CompactionNotifyFault::Closed),
+            Some(acp::CompactionNotifyFault::Closed),
+        ],
+    );
     let seeded = prompt_turn(&mut rig, &id, "remember this").await;
     assert!(seeded.get("result").is_some(), "{seeded}");
     let compacted = prompt_turn(&mut rig, &id, "/compact").await;
@@ -992,7 +993,6 @@ async fn replacement_terminal_close() {
 }
 
 async fn failed_terminal_close() {
-    acp::script_compaction_notify_faults(vec![None, Some(acp::CompactionNotifyFault::Closed)]);
     let overflow = || {
         ScriptedResponse::Events(vec![SamplingEvent::Error {
             request_id: String::new(),
@@ -1006,6 +1006,7 @@ async fn failed_terminal_close() {
     )
     .await;
     let id = rig.open_session().await;
+    acp::script_compaction_notify_faults(&id, vec![None, Some(acp::CompactionNotifyFault::Closed)]);
     let seeded = prompt_turn(&mut rig, &id, "remember this").await;
     assert!(seeded.get("result").is_some(), "{seeded}");
     let failed = prompt_turn(&mut rig, &id, "/compact").await;

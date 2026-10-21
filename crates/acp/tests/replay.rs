@@ -1051,15 +1051,15 @@ async fn missing_final_body_keeps_public_thought_and_plan_predecessors_in_order(
                         .to_string()
                 })
                 .filter(|kind| {
-            !matches!(
-                kind.as_str(),
-                "session_info_update"
-                    | "usage_update"
-                    | "available_commands_update"
-                    | "config_option_update"
-                    | "current_mode_update"
-            )
-        })
+                    !matches!(
+                        kind.as_str(),
+                        "session_info_update"
+                            | "usage_update"
+                            | "available_commands_update"
+                            | "config_option_update"
+                            | "current_mode_update"
+                    )
+                })
                 .collect();
             assert!(
                 unexpected.is_empty(),

@@ -95,7 +95,13 @@ pub(crate) struct GatewayInner {
     pub peer_rx: Mutex<Option<mpsc::UnboundedReceiver<PeerCmd>>>,
     pub peer: ClientPeer,
     pub transport_stop: CancellationToken,
-    interactions: Mutex<Vec<Arc<dyn tools::interaction::InteractionHandle>>>,
+    interactions: Mutex<Vec<BoundInteraction>>,
+    hosted: Mutex<Vec<ConnectionId>>,
+}
+
+struct BoundInteraction {
+    connection: ConnectionId,
+    handle: Arc<dyn tools::interaction::InteractionHandle>,
 }
 
 #[derive(Clone)]
@@ -119,6 +125,7 @@ impl Gateway {
             &options.limits,
         )));
         let content = ContentBudget::new(usize::MAX / 4, options.limits.content_resource_bytes);
+        outbox.control().bind_content_budget(Arc::clone(&content));
         let peer = ClientPeer {
             tx: peer_tx.clone(),
             resources: Arc::clone(&resources),
@@ -180,6 +187,7 @@ impl Gateway {
             peer,
             transport_stop,
             interactions: Mutex::new(Vec::new()),
+            hosted: Mutex::new(Vec::new()),
         });
         let watch = Arc::clone(&inner);
         let shutdown = options.shutdown.clone();
@@ -297,14 +305,48 @@ impl Gateway {
         self.inner.lifecycle.pending_prompt_leases()
     }
 
+    /// Register another connection on this gateway. It does not own this
+    /// connection's URL elicitations.
+    pub fn host_connection(&self) -> ConnectionId {
+        let connection = ConnectionId::fresh();
+        self.inner
+            .hosted
+            .lock()
+            .expect("hosted connections")
+            .push(connection);
+        connection
+    }
+
     /// Complete a URL elicitation owned by this connection. A foreign id is refused.
     pub fn complete_elicitation(&self, elicitation_id: &str) -> bool {
-        self.inner
-            .interactions
-            .lock()
-            .expect("interactions")
+        self.complete_elicitation_as(self.inner.connection_id, elicitation_id)
+    }
+
+    /// Complete `elicitation_id` as `caller` on this gateway. Another hosted
+    /// connection sees the consented id and is refused; only the owner writes
+    /// `elicitation/complete`.
+    pub fn complete_elicitation_as(&self, caller: ConnectionId, elicitation_id: &str) -> bool {
+        if caller != self.inner.connection_id
+            && !self
+                .inner
+                .hosted
+                .lock()
+                .expect("hosted connections")
+                .contains(&caller)
+        {
+            return false;
+        }
+        let interactions = self.inner.interactions.lock().expect("interactions");
+        let Some(owner) = interactions
             .iter()
-            .any(|interaction| interaction.complete_url(elicitation_id))
+            .find(|item| item.handle.has_consented_url(elicitation_id))
+        else {
+            return false;
+        };
+        if owner.connection != caller {
+            return false;
+        }
+        owner.handle.complete_url(elicitation_id)
     }
 
     pub fn session_count(&self) -> usize {
@@ -647,7 +689,10 @@ impl GatewayInner {
         self.interactions
             .lock()
             .expect("interactions")
-            .push(interaction.clone());
+            .push(BoundInteraction {
+                connection: self.connection_id,
+                handle: interaction.clone(),
+            });
         let permission = Arc::new(crate::permission::AcpPermission::new(
             Arc::clone(&permit),
             self.peer.clone(),

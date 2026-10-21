@@ -56,7 +56,7 @@ fn v1_agent(
                     }
                     responder.respond(
                         v1::InitializeResponse::new(request.protocol_version)
-                            .agent_capabilities(v1::AgentCapabilities::new().load_session(true).session_capabilities(serde_json::from_value(serde_json::json!({"list":{},"resume":{},"close":{},"delete":{},"fork":{},"additionalDirectories":{}})).expect("session capabilities")).meta(serde_json::from_value::<serde_json::Map<String,Value>>(serde_json::json!({"nanobuild":{"version":1,"legacyModelSelection":{},"queue":{},"steer":{},"taskKill":{}}})).expect("legacy capability")).mcp_capabilities(serde_json::from_value(crate::mcp::agent_mcp_capabilities(crate::ProtocolFlavor::V1)).expect("MCP capabilities")).prompt_capabilities(
+                            .agent_capabilities(v1::AgentCapabilities::new().load_session(true).session_capabilities(serde_json::from_value(serde_json::json!({"list":{},"resume":{},"close":{},"delete":{},"fork":{},"additionalDirectories":{}})).expect("session capabilities")).meta(serde_json::from_value::<serde_json::Map<String, Value>>(crate::extensions::advertise_meta(true)).expect("legacy capability")).mcp_capabilities(serde_json::from_value(crate::mcp::agent_mcp_capabilities(crate::ProtocolFlavor::V1)).expect("MCP capabilities")).prompt_capabilities(
                                 serde_json::from_value(serde_json::json!({"image":inner.lifecycle.input_capabilities().images,"audio":false,"embeddedContext":true})).expect("prompt capabilities")
                             ))
                             .agent_info(v1::Implementation::new("nanobuild", "0.1.0"))
@@ -880,6 +880,9 @@ async fn publish_session_response(
     if let Ok(ticket) = cell.publish_commands().await {
         let _ = inner.outbox.barrier(&[ticket]).await;
     }
+    // Startup usage is already queued. Flush it before the new-session result,
+    // so a caller that pauses the writer cannot pin that traffic in the only slot.
+    cell.wait_consumer_idle().await;
     let gate = inner.lifecycle.response_gate();
     let _gate = gate.lock().await;
     let outbox = inner.outbox.clone();

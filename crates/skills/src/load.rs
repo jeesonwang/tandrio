@@ -85,7 +85,7 @@ fn finish_load(prepared: &PreparedSkillCall, bytes: &[u8]) -> Result<LoadedSkill
     if actual_hash != prepared.expected_hash {
         return Err(SkillError::Changed(prepared.name.clone()));
     }
-    let text = std::str::from_utf8(&bytes)
+    let text = std::str::from_utf8(bytes)
         .map_err(|_| SkillError::InvalidMetadata("SKILL.md is not valid UTF-8".into()))?;
     let body = skill_markdown_body(text)?;
     let info = prepared.catalog.get(&prepared.name);

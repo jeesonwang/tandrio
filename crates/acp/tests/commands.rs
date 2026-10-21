@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use acp::ProtocolFlavor;
 use protocol::ConversationResponse;
 use sampler::{SamplingEvent, ScriptedResponse};
-use tokio::sync::Notify;
 use serde_json::{json, Value};
 use shell::SkillInfo;
+use tokio::sync::Notify;
 
 mod common;
 use common::runtime::AcpTestRig;
@@ -44,9 +44,15 @@ fn commands_and_skills_refresh_catalog() {
     assert!(!catalog_names.iter().any(|name| name == "quiet"));
     assert!(catalog_names.iter().any(|name| name == "ship"));
     let hints = acp::CommandCatalog::from_skills(&[skill("ship", true, true)]);
-    let compact = hints.iter().find(|command| command.name == "compact").expect("compact");
+    let compact = hints
+        .iter()
+        .find(|command| command.name == "compact")
+        .expect("compact");
     assert_eq!(compact.hint.as_deref(), Some("[focus]"));
-    let model = hints.iter().find(|command| command.name == "model").expect("model");
+    let model = hints
+        .iter()
+        .find(|command| command.name == "model")
+        .expect("model");
     assert_eq!(model.hint.as_deref(), Some("[provider/id]"));
 }
 
@@ -56,13 +62,18 @@ struct Probes {
 
 impl Probes {
     fn new() -> Self {
-        Self { submits: Arc::new(Mutex::new(Vec::new())) }
+        Self {
+            submits: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     fn factory(&self, root: &std::path::Path) -> Arc<dyn acp::SessionFactory> {
         let submits = Arc::clone(&self.submits);
         Arc::new(
-            acp::ShellSessionFactory::new(acp::SessionStorageLayout { root: root.to_path_buf() }).with_sampler_factory(move || {
+            acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+                root: root.to_path_buf(),
+            })
+            .with_sampler_factory(move || {
                 let (handle, probe) = sampler::scripted_handle(vec![
                     ScriptedResponse::Events(vec![SamplingEvent::Completed {
                         request_id: String::new(),
@@ -80,7 +91,12 @@ impl Probes {
     }
 
     fn calls(&self) -> u32 {
-        self.submits.lock().expect("probes").iter().map(|counter| counter.load(Ordering::SeqCst)).sum()
+        self.submits
+            .lock()
+            .expect("probes")
+            .iter()
+            .map(|counter| counter.load(Ordering::SeqCst))
+            .sum()
     }
 }
 
@@ -89,7 +105,8 @@ async fn start(version: ProtocolFlavor, negotiated: bool) -> (AcpTestRig, Probes
     let home = tempfile::tempdir().expect("home");
     let root = home.path().to_path_buf();
     let factory = probes.factory(&root);
-    let mut rig = AcpTestRig::start_with_factory(version, acp::ServerLimits::default(), factory, home).await;
+    let mut rig =
+        AcpTestRig::start_with_factory(version, acp::ServerLimits::default(), factory, home).await;
     if negotiated {
         rig.set_client_capabilities(json!({"_meta":{"nanobuild":{"version":1,"legacyModelSelection":{},"queue":{},"steer":{},"taskKill":{}}}}));
     }
@@ -108,24 +125,38 @@ fn prompt(session: &str, text: &str) -> Value {
 }
 
 fn updates(rig: &AcpTestRig) -> Vec<Value> {
-    rig.trace().frames.iter().filter(|frame| frame["method"] == "session/update").map(|frame| frame["params"]["update"].clone()).collect()
+    rig.trace()
+        .frames
+        .iter()
+        .filter(|frame| frame["method"] == "session/update")
+        .map(|frame| frame["params"]["update"].clone())
+        .collect()
 }
 
 async fn wait_text(rig: &mut AcpTestRig, needle: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let _ = rig.collect().await;
-        if let Some(update) = updates(rig).into_iter().find(|update| update.to_string().contains(needle)) {
+        if let Some(update) = updates(rig)
+            .into_iter()
+            .find(|update| update.to_string().contains(needle))
+        {
             return update;
         }
         if Instant::now() > deadline {
-            panic!("missing {needle} in {}", serde_json::to_string(&updates(rig)).unwrap_or_default());
+            panic!(
+                "missing {needle} in {}",
+                serde_json::to_string(&updates(rig)).unwrap_or_default()
+            );
         }
     }
 }
 
 fn idle_count(rig: &AcpTestRig) -> usize {
-    updates(rig).iter().filter(|update| update["sessionUpdate"] == "state_update" && update["state"] == "idle").count()
+    updates(rig)
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "state_update" && update["state"] == "idle")
+        .count()
 }
 
 /// The menu command is idle only after a new `state_update`/`idle` frame is in the trace.
@@ -138,7 +169,10 @@ async fn wait_new_idle(rig: &mut AcpTestRig, before: usize) {
         }
         let _ = rig.collect().await;
         if Instant::now() > deadline {
-            panic!("missing idle after {before}; updates={}", serde_json::to_string(&updates(rig)).unwrap_or_default());
+            panic!(
+                "missing idle after {before}; updates={}",
+                serde_json::to_string(&updates(rig)).unwrap_or_default()
+            );
         }
     }
 }
@@ -152,7 +186,11 @@ fn message_text(update: &Value) -> String {
         return text.to_string();
     }
     if let Some(blocks) = content.as_array() {
-        return blocks.iter().filter_map(|block| block["text"].as_str()).collect::<Vec<_>>().join("\n");
+        return blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
     }
     String::new()
 }
@@ -174,7 +212,9 @@ fn alpha_choice(menu: &str) -> (String, u64) {
             continue;
         }
         let Some(token) = parts.next() else { continue };
-        let Some(choice) = parts.next().and_then(|raw| raw.parse::<u64>().ok()) else { continue };
+        let Some(choice) = parts.next().and_then(|raw| raw.parse::<u64>().ok()) else {
+            continue;
+        };
         if choice == index && parts.next().is_none() {
             return (token.to_string(), index);
         }
@@ -183,14 +223,20 @@ fn alpha_choice(menu: &str) -> (String, u64) {
 }
 
 fn session_transcript(rig: &AcpTestRig, session: &str) -> String {
-    let root = rig.cwd().parent().expect("home").join(".nanobuild").join("sessions");
+    let root = rig
+        .cwd()
+        .parent()
+        .expect("home")
+        .join(".nanobuild")
+        .join("sessions");
     let path = std::fs::read_dir(&root)
         .unwrap_or_else(|error| panic!("sessions dir {}: {error}", root.display()))
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path().join(format!("{session}.jsonl")))
         .find(|path| path.is_file())
         .unwrap_or_else(|| panic!("missing transcript for {session} under {}", root.display()));
-    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -204,50 +250,127 @@ async fn commands_and_skills_refresh() {
     assert!(!disabled_catalog.contains(&disabled_skill));
 
     let (mut rig, probes) = start(ProtocolFlavor::V2, false).await;
-    let opened = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await;
-    let session = opened["result"]["sessionId"].as_str().unwrap_or_else(|| panic!("{opened}")).to_string();
-    let names: Vec<_> = opened["result"]["availableCommands"].as_array().unwrap_or_else(|| panic!("{opened}")).iter().filter_map(|command| command["name"].as_str()).collect();
+    let opened = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await;
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{opened}"))
+        .to_string();
+    let names: Vec<_> = opened["result"]["availableCommands"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{opened}"))
+        .iter()
+        .filter_map(|command| command["name"].as_str())
+        .collect();
     assert!(names.contains(&"compact"), "{opened}");
 
     let local_command = rig.call("session/prompt", prompt(&session, "/help")).await;
     assert!(local_command.get("error").is_none(), "{local_command}");
     let _ = wait_text(&mut rig, "/help").await;
-    let user_echo_id = updates(&rig).into_iter().find(|update| update["sessionUpdate"] == "user_message").expect("user echo")["messageId"].as_str().unwrap().to_string();
+    let user_echo_id = updates(&rig)
+        .into_iter()
+        .find(|update| update["sessionUpdate"] == "user_message")
+        .expect("user echo")["messageId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let local_command = LocalEcho {
-        response_id: local_command["result"]["messageId"].as_str().unwrap().to_string(),
+        response_id: local_command["result"]["messageId"]
+            .as_str()
+            .unwrap()
+            .to_string(),
         user_echo_id,
     };
     assert_eq!(local_command.response_id, local_command.user_echo_id);
     assert_eq!(probes.calls(), 0, "a local command must not sample");
 
-    let unnegotiated_extension = rig.call("_nanobuild/queue", json!({"sessionId": session, "text": "later"})).await;
-    assert_eq!(unnegotiated_extension["error"]["code"], -32601, "{unnegotiated_extension}");
+    let unnegotiated_extension = rig
+        .call(
+            "_nanobuild/queue",
+            json!({"sessionId": session, "text": "later"}),
+        )
+        .await;
+    assert_eq!(
+        unnegotiated_extension["error"]["code"], -32601,
+        "{unnegotiated_extension}"
+    );
 
-    let invalid = rig.call("session/prompt", prompt(&session, "/new extra")).await;
+    let invalid = rig
+        .call("session/prompt", prompt(&session, "/new extra"))
+        .await;
     assert!(invalid.get("error").is_none(), "{invalid}");
     let invalid_text = wait_text(&mut rig, "invalid usage for /new").await;
-    assert!(invalid_text.to_string().contains("usage: /new"), "{invalid_text}");
+    assert!(
+        invalid_text.to_string().contains("usage: /new"),
+        "{invalid_text}"
+    );
     assert_eq!(probes.calls(), 0);
 
     let (mut negotiated, _) = start(ProtocolFlavor::V1, true).await;
-    let session = negotiated.call("session/new", json!({"cwd": negotiated.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
-    let created = negotiated.call("session/prompt", prompt(&session, "/new")).await;
+    let session = negotiated
+        .call(
+            "session/new",
+            json!({"cwd": negotiated.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let created = negotiated
+        .call("session/prompt", prompt(&session, "/new"))
+        .await;
     assert!(created.get("result").is_some(), "{created}");
     let created_text = wait_text(&mut negotiated, "created session").await;
-    assert!(created_text.to_string().contains("created session"), "{created_text}");
-    assert!(negotiated.session_count() >= 2, "new must keep the original session and add another");
-    let queued = negotiated.call("_nanobuild/queue", json!({"sessionId": session, "text": "not-a-turn-yet"})).await;
+    assert!(
+        created_text.to_string().contains("created session"),
+        "{created_text}"
+    );
+    assert!(
+        negotiated.session_count() >= 2,
+        "new must keep the original session and add another"
+    );
+    let queued = negotiated
+        .call(
+            "_nanobuild/queue",
+            json!({"sessionId": session, "text": "not-a-turn-yet"}),
+        )
+        .await;
     assert_eq!(queued["result"]["accepted"], true, "{queued}");
-    let ended = negotiated.call("_nanobuild/steer", json!({"sessionId": session, "text": "nope", "promptId": "missing", "generation": 1})).await;
-    assert!(ended.get("error").is_some(), "a finished target must be rejected: {ended}");
-    let killed = negotiated.call("_nanobuild/tasks/kill", json!({"sessionId": session, "taskId": "missing"})).await;
+    let ended = negotiated
+        .call(
+            "_nanobuild/steer",
+            json!({"sessionId": session, "text": "nope", "promptId": "missing", "generation": 1}),
+        )
+        .await;
+    assert!(
+        ended.get("error").is_some(),
+        "a finished target must be rejected: {ended}"
+    );
+    let killed = negotiated
+        .call(
+            "_nanobuild/tasks/kill",
+            json!({"sessionId": session, "taskId": "missing"}),
+        )
+        .await;
     assert_eq!(killed["result"]["outcome"], "notFound", "{killed}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rewind_invokes_the_actor() {
     let (mut rig, _) = start(ProtocolFlavor::V2, true).await;
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let first = rig.call("session/prompt", prompt(&session, "alpha")).await;
     assert!(first["result"]["messageId"].is_string(), "{first}");
     let _ = wait_text(&mut rig, "alpha").await;
@@ -255,7 +378,9 @@ async fn rewind_invokes_the_actor() {
     assert!(second["result"]["messageId"].is_string(), "{second}");
     let _ = wait_text(&mut rig, "beta").await;
     let idles_before_menu = idle_count(&rig);
-    let menu = rig.call("session/prompt", prompt(&session, "/rewind")).await;
+    let menu = rig
+        .call("session/prompt", prompt(&session, "/rewind"))
+        .await;
     assert!(menu.get("error").is_none(), "{menu}");
     let listed = wait_text(&mut rig, "选择").await;
     let listed_json = listed.to_string();
@@ -272,22 +397,40 @@ async fn rewind_invokes_the_actor() {
     let applied = wait_text(&mut rig, "rewound to").await;
     wait_new_idle(&mut rig, idles_before_choice).await;
     let applied_text = message_text(&applied);
-    let applied_text = if applied_text.is_empty() { applied.to_string() } else { applied_text };
+    let applied_text = if applied_text.is_empty() {
+        applied.to_string()
+    } else {
+        applied_text
+    };
     let expected = format!("rewound to {prompt_index}; history epoch ");
-    assert!(applied_text.contains(&expected), "actor rewind target {prompt_index} was not applied: {applied_text}");
+    assert!(
+        applied_text.contains(&expected),
+        "actor rewind target {prompt_index} was not applied: {applied_text}"
+    );
     let epoch: u64 = applied_text
         .split("history epoch ")
         .nth(1)
         .and_then(|rest| rest.split(|ch: char| !ch.is_ascii_digit()).next())
         .and_then(|raw| raw.parse().ok())
         .unwrap_or_else(|| panic!("history epoch missing: {applied_text}"));
-    assert!(epoch > 0, "history epoch must change after Rewind {{ target: Some({prompt_index}) }}: {applied_text}");
+    assert!(
+        epoch > 0,
+        "history epoch must change after Rewind {{ target: Some({prompt_index}) }}: {applied_text}"
+    );
     let transcript = session_transcript(&rig, &session);
-    assert!(!transcript.contains("beta"), "truncated history must drop beta: {transcript}");
+    assert!(
+        !transcript.contains("beta"),
+        "truncated history must drop beta: {transcript}"
+    );
 }
 
 fn session_jsonl(rig: &AcpTestRig, session: &str) -> std::path::PathBuf {
-    let root = rig.cwd().parent().expect("home").join(".nanobuild").join("sessions");
+    let root = rig
+        .cwd()
+        .parent()
+        .expect("home")
+        .join(".nanobuild")
+        .join("sessions");
     std::fs::read_dir(&root)
         .unwrap_or_else(|error| panic!("sessions dir {}: {error}", root.display()))
         .filter_map(|entry| entry.ok())
@@ -316,7 +459,10 @@ async fn standard_prompt_is_rejected_while_busy() {
     let started_factory = Arc::clone(&started);
     let release_factory = Arc::clone(&release);
     let factory: Arc<dyn acp::SessionFactory> = Arc::new(
-        acp::ShellSessionFactory::new(acp::SessionStorageLayout { root: home.path().to_path_buf() }).with_sampler_factory(move || {
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        })
+        .with_sampler_factory(move || {
             let (handle, probe) = sampler::scripted_handle(vec![ScriptedResponse::Gated {
                 started: Arc::clone(&started_factory),
                 release: Arc::clone(&release_factory),
@@ -325,43 +471,96 @@ async fn standard_prompt_is_rejected_while_busy() {
                     response: ConversationResponse::assistant("held", vec![]),
                 }],
             }]);
-            submits_for_factory.lock().expect("submits").push(probe.submits);
+            submits_for_factory
+                .lock()
+                .expect("submits")
+                .push(probe.submits);
             handle
         }),
     );
-    let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V2, acp::ServerLimits::default(), factory, home).await;
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
     let init = rig.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
-    let running = rig.call("session/prompt", prompt(&session, "run-turn")).await;
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let running = rig
+        .call("session/prompt", prompt(&session, "run-turn"))
+        .await;
     assert!(running["result"]["messageId"].is_string(), "{running}");
-    tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("turn did not reach the sampler");
-    rig.begin_call_id("help-during", "session/prompt", prompt(&session, "/help")).await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("turn did not reach the sampler");
+    rig.begin_call_id("help-during", "session/prompt", prompt(&session, "/help"))
+        .await;
     wait_until(|| rig.response_ticket_ready("help-during")).await;
     release.notify_waiters();
     let help = rig.wait_id("help-during").await;
-    assert!(help.get("error").is_some(), "/help during a running turn must be rejected: {help}");
+    assert!(
+        help.get("error").is_some(),
+        "/help during a running turn must be rejected: {help}"
+    );
     assert!(help.to_string().contains("active prompt"), "{help}");
-    let calls: u32 = submits.lock().expect("submits").iter().map(|counter| counter.load(Ordering::SeqCst)).sum();
+    let calls: u32 = submits
+        .lock()
+        .expect("submits")
+        .iter()
+        .map(|counter| counter.load(Ordering::SeqCst))
+        .sum();
     assert_eq!(calls, 1, "help must not sample");
 
     let home = tempfile::tempdir().expect("home");
     let probes = Probes::new();
     let factory = probes.factory(home.path());
-    let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V2, acp::ServerLimits::default(), factory, home).await;
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
     let init = rig.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     rig.gate().pause();
-    rig.begin_call_id("local-help", "session/prompt", prompt(&session, "/help")).await;
+    rig.begin_call_id("local-help", "session/prompt", prompt(&session, "/help"))
+        .await;
     wait_until(|| rig.response_ticket_ready("local-help")).await;
-    rig.begin_call_id("during-local", "session/prompt", prompt(&session, "while-local")).await;
+    rig.begin_call_id(
+        "during-local",
+        "session/prompt",
+        prompt(&session, "while-local"),
+    )
+    .await;
     wait_until(|| rig.response_ticket_ready("during-local")).await;
     rig.gate().resume();
     let during = rig.wait_id("during-local").await;
     let local = rig.wait_id("local-help").await;
     assert!(local.get("error").is_none(), "{local}");
-    assert!(during.get("error").is_some(), "a standard prompt during a local command must be rejected: {during}");
+    assert!(
+        during.get("error").is_some(),
+        "a standard prompt during a local command must be rejected: {during}"
+    );
     assert!(during.to_string().contains("active prompt"), "{during}");
     assert_eq!(probes.calls(), 0, "the rejected prompt must not sample");
 }
@@ -369,84 +568,198 @@ async fn standard_prompt_is_rejected_while_busy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_queue_waits_for_the_write_barrier() {
     let (mut rig, probes) = start(ProtocolFlavor::V2, true).await;
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     rig.gate().pause();
-    rig.begin_call_id("queue-1", "_nanobuild/queue", json!({"sessionId": session, "text": "later-body"})).await;
+    rig.begin_call_id(
+        "queue-1",
+        "_nanobuild/queue",
+        json!({"sessionId": session, "text": "later-body"}),
+    )
+    .await;
     wait_until(|| probes.calls() > 0 || rig.response_ticket_ready("queue-1")).await;
-    assert_eq!(probes.calls(), 0, "an idle queue must not start sampling before its write barrier");
+    assert_eq!(
+        probes.calls(),
+        0,
+        "an idle queue must not start sampling before its write barrier"
+    );
     rig.gate().resume();
     let queued = rig.wait_id("queue-1").await;
     assert_eq!(queued["result"]["accepted"], true, "{queued}");
     let transcript = session_transcript(&rig, &session);
     assert!(transcript.contains("later-body"), "{transcript}");
-    assert!(transcript.contains("clientMessage") || transcript.contains("client_message"), "queue must keep a real client submission: {transcript}");
+    assert!(
+        transcript.contains("clientMessage") || transcript.contains("client_message"),
+        "queue must keep a real client submission: {transcript}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_clears_rewind_choice_before_truncation() {
     let (mut rig, _) = start(ProtocolFlavor::V2, true).await;
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
-    assert!(rig.call("session/prompt", prompt(&session, "alpha")).await["result"]["messageId"].is_string());
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        rig.call("session/prompt", prompt(&session, "alpha")).await["result"]["messageId"]
+            .is_string()
+    );
     let _ = wait_text(&mut rig, "alpha").await;
-    assert!(rig.call("session/prompt", prompt(&session, "beta")).await["result"]["messageId"].is_string());
+    assert!(
+        rig.call("session/prompt", prompt(&session, "beta")).await["result"]["messageId"]
+            .is_string()
+    );
     let _ = wait_text(&mut rig, "beta").await;
     let idles = idle_count(&rig);
-    let menu = rig.call("session/prompt", prompt(&session, "/rewind")).await;
+    let menu = rig
+        .call("session/prompt", prompt(&session, "/rewind"))
+        .await;
     assert!(menu.get("error").is_none(), "{menu}");
     let listed = wait_text(&mut rig, "选择").await;
     wait_new_idle(&mut rig, idles).await;
     let (token, prompt_index) = alpha_choice(&message_text(&listed));
-    rig.notify("session/cancel", json!({"sessionId": session})).await;
-    let selected = rig.call("session/prompt", prompt(&session, &format!("选择 {token} {prompt_index}"))).await;
+    rig.notify("session/cancel", json!({"sessionId": session}))
+        .await;
+    let selected = rig
+        .call(
+            "session/prompt",
+            prompt(&session, &format!("选择 {token} {prompt_index}")),
+        )
+        .await;
     let _ = rig.collect().await;
     let transcript = session_transcript(&rig, &session);
-    assert!(transcript.contains("beta"), "a cancelled rewind token must not truncate: {selected} {transcript}");
-    assert!(!updates(&rig).iter().any(|update| update.to_string().contains("rewound to")), "cancel must not apply rewind: {selected}");
+    assert!(
+        transcript.contains("beta"),
+        "a cancelled rewind token must not truncate: {selected} {transcript}"
+    );
+    assert!(
+        !updates(&rig)
+            .iter()
+            .any(|update| update.to_string().contains("rewound to")),
+        "cancel must not apply rewind: {selected}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v1_local_commit_unknown_is_not_retryable() {
     let (mut rig, _) = start(ProtocolFlavor::V1, false).await;
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
-    chat::client_insert_fault::arm(session_jsonl(&rig, &session).as_path(), chat::client_insert_fault::InsertPoint::Receipt);
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    chat::client_insert_fault::arm(
+        session_jsonl(&rig, &session).as_path(),
+        chat::client_insert_fault::InsertPoint::Receipt,
+    );
     let help = rig.call("session/prompt", prompt(&session, "/help")).await;
-    assert!(!help.to_string().contains("prompt was not inserted"), "{help}");
-    assert!(help.to_string().contains("connection closed"), "CommitUnknown must close the connection instead of a retryable insert error: {help}");
+    assert!(
+        !help.to_string().contains("prompt was not inserted"),
+        "{help}"
+    );
+    assert!(
+        help.to_string().contains("connection closed"),
+        "CommitUnknown must close the connection instead of a retryable insert error: {help}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exit_keeps_the_sampler_gate_until_close_finishes() {
     let (mut rig, probes) = start(ProtocolFlavor::V2, true).await;
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     rig.gate().pause();
-    rig.begin_call_id("exit-1", "session/prompt", prompt(&session, "/exit")).await;
+    rig.begin_call_id("exit-1", "session/prompt", prompt(&session, "/exit"))
+        .await;
     wait_until(|| rig.response_ticket_ready("exit-1")).await;
-    rig.begin_call_id("queue-during-exit", "_nanobuild/queue", json!({"sessionId": session, "text": "should-not-sample"})).await;
+    rig.begin_call_id(
+        "queue-during-exit",
+        "_nanobuild/queue",
+        json!({"sessionId": session, "text": "should-not-sample"}),
+    )
+    .await;
     wait_until(|| probes.calls() > 0 || rig.response_ticket_ready("queue-during-exit")).await;
-    assert_eq!(probes.calls(), 0, "queue during /exit must not sample before close finishes");
+    assert_eq!(
+        probes.calls(),
+        0,
+        "queue during /exit must not sample before close finishes"
+    );
     rig.gate().resume();
     let exit = rig.wait_id("exit-1").await;
     assert!(exit.get("error").is_none(), "{exit}");
     let queued = rig.wait_id("queue-during-exit").await;
-    assert_eq!(probes.calls(), 0, "close must not start the queued model turn: {queued}");
-    assert!(queued.get("error").is_some() || queued["result"]["accepted"] == false, "{queued}");
+    assert_eq!(
+        probes.calls(),
+        0,
+        "close must not start the queued model turn: {queued}"
+    );
+    assert!(
+        queued.get("error").is_some() || queued["result"]["accepted"] == false,
+        "{queued}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn skill_enable_publishes_the_command_catalog() {
     let (mut rig, _) = start(ProtocolFlavor::V2, false).await;
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let help = rig.call("session/prompt", prompt(&session, "/help")).await;
     assert!(help.get("error").is_none(), "{help}");
     let _ = wait_text(&mut rig, "/help").await;
-    let before = updates(&rig).iter().filter(|update| update["sessionUpdate"] == "available_commands_update").count();
-    let cell = rig.gateway().lifecycle().session(&session).expect("session");
+    let before = updates(&rig)
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "available_commands_update")
+        .count();
+    let cell = rig
+        .gateway()
+        .lifecycle()
+        .session(&session)
+        .expect("session");
     let submitted = cell.handle().submit_set_skill_enabled("ship".into(), false);
-    submitted.completion.await.expect("skill enable closed").expect("skill enable");
+    submitted
+        .completion
+        .await
+        .expect("skill enable closed")
+        .expect("skill enable");
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let _ = rig.collect().await;
-        let after = updates(&rig).iter().filter(|update| update["sessionUpdate"] == "available_commands_update").count();
+        let after = updates(&rig)
+            .iter()
+            .filter(|update| update["sessionUpdate"] == "available_commands_update")
+            .count();
         if after > before {
             break;
         }
@@ -459,11 +772,28 @@ async fn skill_enable_publishes_the_command_catalog() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queue_sampling_holds_foreground_until_the_model_write() {
     let (mut rig, probes) = start(ProtocolFlavor::V1, true).await;
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     rig.gate().pause();
-    rig.begin_call_id("queue-v1", "_nanobuild/queue", json!({"sessionId": session, "text": "v1-body"})).await;
+    rig.begin_call_id(
+        "queue-v1",
+        "_nanobuild/queue",
+        json!({"sessionId": session, "text": "v1-body"}),
+    )
+    .await;
     wait_until(|| probes.calls() > 0 || rig.response_ticket_ready("queue-v1")).await;
-    assert_eq!(probes.calls(), 0, "v1 queue must not sample before its write barrier");
+    assert_eq!(
+        probes.calls(),
+        0,
+        "v1 queue must not sample before its write barrier"
+    );
     rig.gate().resume();
     let queued = rig.wait_id("queue-v1").await;
     assert_eq!(queued["result"]["accepted"], true, "{queued}");
@@ -474,7 +804,10 @@ async fn queue_sampling_holds_foreground_until_the_model_write() {
     let release_factory = Arc::clone(&release);
     let home = tempfile::tempdir().expect("home");
     let factory: Arc<dyn acp::SessionFactory> = Arc::new(
-        acp::ShellSessionFactory::new(acp::SessionStorageLayout { root: home.path().to_path_buf() }).with_sampler_factory(move || {
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        })
+        .with_sampler_factory(move || {
             sampler::scripted_handle(vec![ScriptedResponse::Gated {
                 started: Arc::clone(&started_factory),
                 release: Arc::clone(&release_factory),
@@ -482,18 +815,47 @@ async fn queue_sampling_holds_foreground_until_the_model_write() {
                     request_id: String::new(),
                     response: ConversationResponse::assistant("held", vec![]),
                 }],
-            }]).0
+            }])
+            .0
         }),
     );
-    let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V2, acp::ServerLimits::default(), factory, home).await;
-    rig.set_client_capabilities(json!({"_meta":{"nanobuild":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}));
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.set_client_capabilities(
+        json!({"_meta":{"nanobuild":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
+    );
     let init = rig.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
-    rig.begin_call_id("queue-hold", "_nanobuild/queue", json!({"sessionId": session, "text": "hold-body"})).await;
-    tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("queue turn did not reach the sampler");
-    let intrude = rig.call("session/prompt", prompt(&session, "intrude")).await;
-    assert!(intrude.get("error").is_some(), "queue sampling must occupy foreground busy: {intrude}");
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    rig.begin_call_id(
+        "queue-hold",
+        "_nanobuild/queue",
+        json!({"sessionId": session, "text": "hold-body"}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("queue turn did not reach the sampler");
+    let intrude = rig
+        .call("session/prompt", prompt(&session, "intrude"))
+        .await;
+    assert!(
+        intrude.get("error").is_some(),
+        "queue sampling must occupy foreground busy: {intrude}"
+    );
     assert!(intrude.to_string().contains("active prompt"), "{intrude}");
     release.notify_waiters();
     let queued = rig.wait_id("queue-hold").await;
@@ -503,30 +865,60 @@ async fn queue_sampling_holds_foreground_until_the_model_write() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rewind_after_cancel_reaches_the_actor_again() {
     let (mut rig, _) = start(ProtocolFlavor::V2, true).await;
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
-    assert!(rig.call("session/prompt", prompt(&session, "alpha")).await["result"]["messageId"].is_string());
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        rig.call("session/prompt", prompt(&session, "alpha")).await["result"]["messageId"]
+            .is_string()
+    );
     let _ = wait_text(&mut rig, "alpha").await;
-    assert!(rig.call("session/prompt", prompt(&session, "beta")).await["result"]["messageId"].is_string());
+    assert!(
+        rig.call("session/prompt", prompt(&session, "beta")).await["result"]["messageId"]
+            .is_string()
+    );
     let _ = wait_text(&mut rig, "beta").await;
     let idles = idle_count(&rig);
-    let menu = rig.call("session/prompt", prompt(&session, "/rewind")).await;
+    let menu = rig
+        .call("session/prompt", prompt(&session, "/rewind"))
+        .await;
     assert!(menu.get("error").is_none(), "{menu}");
     let _ = wait_text(&mut rig, "选择").await;
     wait_new_idle(&mut rig, idles).await;
-    rig.notify("session/cancel", json!({"sessionId": session})).await;
+    rig.notify("session/cancel", json!({"sessionId": session}))
+        .await;
     let idles = idle_count(&rig);
-    let menu = rig.call("session/prompt", prompt(&session, "/rewind")).await;
+    let menu = rig
+        .call("session/prompt", prompt(&session, "/rewind"))
+        .await;
     assert!(menu.get("error").is_none(), "{menu}");
     let listed = wait_text(&mut rig, "选择").await;
     wait_new_idle(&mut rig, idles).await;
     let (token, prompt_index) = alpha_choice(&message_text(&listed));
-    let selected = rig.call("session/prompt", prompt(&session, &format!("选择 {token} {prompt_index}"))).await;
+    let selected = rig
+        .call(
+            "session/prompt",
+            prompt(&session, &format!("选择 {token} {prompt_index}")),
+        )
+        .await;
     assert!(selected.get("error").is_none(), "{selected}");
     let applied = wait_text(&mut rig, "rewound to").await;
     let applied_text = message_text(&applied);
-    assert!(applied_text.contains(&format!("rewound to {prompt_index}")), "a new menu after cancel must reach Rewind: {applied_text}");
+    assert!(
+        applied_text.contains(&format!("rewound to {prompt_index}")),
+        "a new menu after cancel must reach Rewind: {applied_text}"
+    );
     let transcript = session_transcript(&rig, &session);
-    assert!(!transcript.contains("beta"), "the later rewind must truncate beta: {transcript}");
+    assert!(
+        !transcript.contains("beta"),
+        "the later rewind must truncate beta: {transcript}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -545,7 +937,10 @@ async fn queue_during_running_prompt_stays_inside_the_foreground_gate() {
         response: ConversationResponse::assistant(text, vec![]),
     };
     let factory: Arc<dyn acp::SessionFactory> = Arc::new(
-        acp::ShellSessionFactory::new(acp::SessionStorageLayout { root: home.path().to_path_buf() }).with_sampler_factory(move || {
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        })
+        .with_sampler_factory(move || {
             sampler::scripted_handle(vec![
                 ScriptedResponse::Gated {
                     started: Arc::clone(&first_started_factory),
@@ -558,28 +953,66 @@ async fn queue_during_running_prompt_stays_inside_the_foreground_gate() {
                     events: vec![completed("queued-body")],
                 },
                 ScriptedResponse::Events(vec![completed("after-body")]),
-            ]).0
+            ])
+            .0
         }),
     );
-    let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V2, acp::ServerLimits::default(), factory, home).await;
-    rig.set_client_capabilities(json!({"_meta":{"nanobuild":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}));
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.set_client_capabilities(
+        json!({"_meta":{"nanobuild":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
+    );
     let init = rig.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
-    let running = rig.call("session/prompt", prompt(&session, "running-turn")).await;
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let running = rig
+        .call("session/prompt", prompt(&session, "running-turn"))
+        .await;
     assert!(running["result"]["messageId"].is_string(), "{running}");
-    tokio::time::timeout(Duration::from_secs(5), first_started.notified()).await.expect("standard turn did not reach the sampler");
-    rig.begin_call_id("queue-during", "_nanobuild/queue", json!({"sessionId": session, "text": "queued-turn"})).await;
+    tokio::time::timeout(Duration::from_secs(5), first_started.notified())
+        .await
+        .expect("standard turn did not reach the sampler");
+    rig.begin_call_id(
+        "queue-during",
+        "_nanobuild/queue",
+        json!({"sessionId": session, "text": "queued-turn"}),
+    )
+    .await;
     first_release.notify_waiters();
-    tokio::time::timeout(Duration::from_secs(5), queue_started.notified()).await.expect("queued model turn did not reach the sampler");
-    let during = rig.call("session/prompt", prompt(&session, "during-queue")).await;
-    assert!(during.get("error").is_some(), "a standard prompt must be rejected while the queued model turn runs: {during}");
+    tokio::time::timeout(Duration::from_secs(5), queue_started.notified())
+        .await
+        .expect("queued model turn did not reach the sampler");
+    let during = rig
+        .call("session/prompt", prompt(&session, "during-queue"))
+        .await;
+    assert!(
+        during.get("error").is_some(),
+        "a standard prompt must be rejected while the queued model turn runs: {during}"
+    );
     assert!(during.to_string().contains("active prompt"), "{during}");
     queue_release.notify_waiters();
     let queued = rig.wait_id("queue-during").await;
     assert_eq!(queued["result"]["accepted"], true, "{queued}");
-    let after = rig.call("session/prompt", prompt(&session, "after-queue")).await;
-    assert!(after["result"]["messageId"].is_string(), "the foreground slot must be free after the queued turn is written: {after}");
+    let after = rig
+        .call("session/prompt", prompt(&session, "after-queue"))
+        .await;
+    assert!(
+        after["result"]["messageId"].is_string(),
+        "the foreground slot must be free after the queued turn is written: {after}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -590,33 +1023,64 @@ async fn queue_echo_barrier_does_not_strand_an_admitted_prompt() {
         response: ConversationResponse::assistant(text, vec![]),
     };
     let factory: Arc<dyn acp::SessionFactory> = Arc::new(
-        acp::ShellSessionFactory::new(acp::SessionStorageLayout { root: home.path().to_path_buf() }).with_sampler_factory(move || {
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        })
+        .with_sampler_factory(move || {
             sampler::scripted_handle(vec![
                 ScriptedResponse::Events(vec![completed("queue-body")]),
                 ScriptedResponse::Events(vec![completed("during-body")]),
                 ScriptedResponse::Events(vec![completed("after-body")]),
-            ]).0
+            ])
+            .0
         }),
     );
-    let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V2, acp::ServerLimits::default(), factory, home).await;
-    rig.set_client_capabilities(json!({"_meta":{"nanobuild":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}));
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.set_client_capabilities(
+        json!({"_meta":{"nanobuild":{"version":1,"queue":{},"steer":{},"taskKill":{}}}}),
+    );
     let init = rig.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
-    let session = rig.call("session/new", json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []})).await["result"]["sessionId"].as_str().unwrap().to_string();
+    let session = rig
+        .call(
+            "session/new",
+            json!({"cwd": rig.cwd().display().to_string(), "mcpServers": []}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     rig.gate().pause();
-    rig.begin_call_id("queue-echo", "_nanobuild/queue", json!({"sessionId": session, "text": "echo-body"})).await;
+    rig.begin_call_id(
+        "queue-echo",
+        "_nanobuild/queue",
+        json!({"sessionId": session, "text": "echo-body"}),
+    )
+    .await;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let inserted = std::fs::read_dir(rig.cwd().parent().expect("home").join(".nanobuild").join("sessions"))
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry.ok())
-            .any(|entry| {
-                std::fs::read_to_string(entry.path().join(format!("{session}.jsonl")))
-                    .ok()
-                    .is_some_and(|text| text.contains("echo-body"))
-            });
+        let inserted = std::fs::read_dir(
+            rig.cwd()
+                .parent()
+                .expect("home")
+                .join(".nanobuild")
+                .join("sessions"),
+        )
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| {
+            std::fs::read_to_string(entry.path().join(format!("{session}.jsonl")))
+                .ok()
+                .is_some_and(|text| text.contains("echo-body"))
+        });
         if inserted {
             break;
         }
@@ -625,9 +1089,21 @@ async fn queue_echo_barrier_does_not_strand_an_admitted_prompt() {
         }
         tokio::task::yield_now().await;
     }
-    assert!(!rig.response_ticket_ready("queue-echo"), "the echo barrier must still be open");
-    rig.begin_call_id("during-echo", "session/prompt", prompt(&session, "during-echo")).await;
-    let cell = rig.gateway().lifecycle().session(&session).expect("session");
+    assert!(
+        !rig.response_ticket_ready("queue-echo"),
+        "the echo barrier must still be open"
+    );
+    rig.begin_call_id(
+        "during-echo",
+        "session/prompt",
+        prompt(&session, "during-echo"),
+    )
+    .await;
+    let cell = rig
+        .gateway()
+        .lifecycle()
+        .session(&session)
+        .expect("session");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut rejected_during_barrier = false;
     loop {
@@ -635,7 +1111,12 @@ async fn queue_echo_barrier_does_not_strand_an_admitted_prompt() {
             rejected_during_barrier = true;
             break;
         }
-        if cell.handle().queued_previews().iter().any(|preview| preview.contains("during-echo")) {
+        if cell
+            .handle()
+            .queued_previews()
+            .iter()
+            .any(|preview| preview.contains("during-echo"))
+        {
             break;
         }
         if Instant::now() > deadline {
@@ -651,23 +1132,39 @@ async fn queue_echo_barrier_does_not_strand_an_admitted_prompt() {
         assert!(during.to_string().contains("active prompt"), "{during}");
         assert_eq!(queued["result"]["accepted"], true, "{queued}");
     } else {
-        assert!(during["result"]["messageId"].is_string(), "an admitted prompt must run after the queue claim fails: {during} {queued}");
+        assert!(
+            during["result"]["messageId"].is_string(),
+            "an admitted prompt must run after the queue claim fails: {during} {queued}"
+        );
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let _ = rig.collect().await;
             let frames = updates(&rig);
-            let user_at = frames.iter().position(|update| update["sessionUpdate"] == "user_message" && update.to_string().contains("during-echo"));
+            let user_at = frames.iter().position(|update| {
+                update["sessionUpdate"] == "user_message"
+                    && update.to_string().contains("during-echo")
+            });
             let idle_after = user_at.is_some_and(|index| {
-                frames.iter().skip(index + 1).any(|update| update["sessionUpdate"] == "state_update" && update["state"] == "idle")
+                frames.iter().skip(index + 1).any(|update| {
+                    update["sessionUpdate"] == "state_update" && update["state"] == "idle"
+                })
             });
             if idle_after {
                 break;
             }
             if Instant::now() > deadline {
-                panic!("admitted prompt did not reach idle: {}", serde_json::to_string(&frames).unwrap_or_default());
+                panic!(
+                    "admitted prompt did not reach idle: {}",
+                    serde_json::to_string(&frames).unwrap_or_default()
+                );
             }
         }
     }
-    let after = rig.call("session/prompt", prompt(&session, "after-echo")).await;
-    assert!(after["result"]["messageId"].is_string(), "foreground busy must not stay taken: {after} {queued} {during}");
+    let after = rig
+        .call("session/prompt", prompt(&session, "after-echo"))
+        .await;
+    assert!(
+        after["result"]["messageId"].is_string(),
+        "foreground busy must not stay taken: {after} {queued} {during}"
+    );
 }

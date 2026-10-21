@@ -1,7 +1,7 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use chat::{
@@ -76,14 +76,24 @@ pub enum CompactionNotifyFault {
     Closed,
 }
 
-static NOTIFY_SCRIPT: Mutex<VecDeque<Option<CompactionNotifyFault>>> = Mutex::new(VecDeque::new());
+static NOTIFY_SCRIPTS: LazyLock<Mutex<HashMap<String, VecDeque<Option<CompactionNotifyFault>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static IDENTITY_FAULTS: AtomicUsize = AtomicUsize::new(0);
 
-/// Test seam. The next compaction lifecycle sends use this script, then real delivery resumes.
-pub fn script_compaction_notify_faults(script: Vec<Option<CompactionNotifyFault>>) {
-    *NOTIFY_SCRIPT
+/// Test seam. Compaction lifecycle sends for `session_id` use this script, then real delivery resumes.
+/// An empty script clears that session only, so parallel tests cannot pop each other's faults.
+pub fn script_compaction_notify_faults(
+    session_id: &str,
+    script: Vec<Option<CompactionNotifyFault>>,
+) {
+    let mut scripts = NOTIFY_SCRIPTS
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = VecDeque::from(script);
+        .unwrap_or_else(|error| error.into_inner());
+    if script.is_empty() {
+        scripts.remove(session_id);
+    } else {
+        scripts.insert(session_id.to_string(), VecDeque::from(script));
+    }
 }
 
 /// Test seam. The next `display_id(Compaction)` allocations fail before a lifecycle starts.
@@ -91,12 +101,18 @@ pub fn fail_next_compaction_identity(count: usize) {
     IDENTITY_FAULTS.store(count, Ordering::SeqCst);
 }
 
-fn scripted_notify_fault() -> Result<(), CompactionNotifyFault> {
-    match NOTIFY_SCRIPT
+fn scripted_notify_fault(session_id: &str) -> Result<(), CompactionNotifyFault> {
+    let mut scripts = NOTIFY_SCRIPTS
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .pop_front()
-    {
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(queue) = scripts.get_mut(session_id) else {
+        return Ok(());
+    };
+    let next = queue.pop_front();
+    if queue.is_empty() {
+        scripts.remove(session_id);
+    }
+    match next {
         Some(Some(fault)) => Err(fault),
         Some(None) | None => Ok(()),
     }
@@ -388,7 +404,7 @@ fn deliver_compaction(
     cancel: &CancellationToken,
     event: SessionEvent,
 ) -> Result<(), CompactionNotifyFault> {
-    if let Err(fault) = scripted_notify_fault() {
+    if let Err(fault) = scripted_notify_fault(&ctx.executor_session_id) {
         if fault == CompactionNotifyFault::Budget {
             fail_content_budget(ctx, cancel);
         }

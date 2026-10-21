@@ -230,6 +230,7 @@ pub(super) async fn outgoing_protocol_actor(
                     if let Some(pending_reply) = pending_replies.remove(&id) {
                         pending_reply.fail(error.clone());
                     }
+                    rollback_token(hook.as_ref(), budget_token);
                     return Err(error);
                 }
                 continue;
@@ -259,9 +260,12 @@ pub(super) async fn outgoing_protocol_actor(
                             continue;
                         }
                     };
-                    transport_tx
-                        .unbounded_send(TransportFrame::Single(message))
-                        .map_err(crate::Error::into_internal_error)?;
+                    if let Err(error) = transport_tx.unbounded_send(TransportFrame::Single(message)) {
+                        if !forwarded {
+                            rollback_token(hook.as_ref(), budget_token);
+                        }
+                        return Err(crate::Error::into_internal_error(error));
+                    }
                     forwarded = true;
                 }
                 if !forwarded {

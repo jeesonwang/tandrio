@@ -53,6 +53,22 @@ pub trait TransportBudgetHook: Send + Sync {
 
     /// One frame left the physical writer. Response ids in a batch are confirmed together.
     fn flushed(&self, account: &FlushAccount);
+
+    /// The frame will not be written. Release the same admissions `flushed` would pop.
+    fn discarded(&self, account: &FlushAccount) {
+        let _ = account;
+    }
+
+    /// Reserve shared content bytes before an inbound line is parsed. `Ok(0)` means no hold.
+    fn charge_raw(&self, bytes: usize) -> Result<u64, crate::Error> {
+        let _ = bytes;
+        Ok(0)
+    }
+
+    /// Release a [`Self::charge_raw`] hold. Token `0` is a no-op.
+    fn release_raw(&self, token: u64) {
+        let _ = token;
+    }
 }
 
 /// Shared hook handle stored on a connection and its transport.

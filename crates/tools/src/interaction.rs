@@ -93,6 +93,11 @@ pub trait InteractionHandle: Send + Sync {
     fn complete_url(&self, _elicitation_id: &str) -> bool {
         false
     }
+
+    /// True when this handle has a consented URL elicitation with this id.
+    fn has_consented_url(&self, _elicitation_id: &str) -> bool {
+        false
+    }
 }
 pub struct NativeInteraction;
 #[async_trait]

@@ -66,9 +66,9 @@ pub use usage::{
 
 use std::sync::Arc;
 
-use protocol::ConversationItem;
 pub use projection::assistant_projection_digest;
 pub use projection::projection_allocation_bound;
+use protocol::ConversationItem;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestAnchor {
@@ -104,9 +104,7 @@ pub struct CommittedCompaction {
 
 pub fn retained_compaction_summary(items: &[ConversationItem]) -> Option<String> {
     let reminder = items.iter().rev().find_map(|item| match item {
-        ConversationItem::SystemReminder(reminder) if reminder.compaction_summary => {
-            Some(reminder)
-        }
+        ConversationItem::SystemReminder(reminder) if reminder.compaction_summary => Some(reminder),
         _ => None,
     })?;
     let body = reminder
@@ -159,6 +157,6 @@ pub type ChatResult<T> = Result<T, ChatError>;
 mod subagent_notice_tests;
 
 pub use session_transactions::{
-    session_deletion_pending, ForkIdentityManifest, DeleteGuard, ForkIdentityKey, ForkIdentityKind, ForkNativeIdentity, ForkedSession,
-    SessionTransactions,
+    session_deletion_pending, DeleteGuard, ForkIdentityKey, ForkIdentityKind, ForkIdentityManifest,
+    ForkNativeIdentity, ForkedSession, SessionTransactions,
 };

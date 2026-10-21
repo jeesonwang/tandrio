@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+pub mod matrix;
 pub mod peer;
 pub mod runtime;
 pub mod trace;

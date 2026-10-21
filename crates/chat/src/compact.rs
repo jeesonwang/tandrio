@@ -79,10 +79,12 @@ pub fn assemble_compacted_history_with(
             options.tail_token_budget,
         ));
     }
-    out.push(ConversationItem::SystemReminder(protocol::SystemReminderItem {
-        content: format!("{CONTINUATION_PREFIX}{summary_text}"),
-        compaction_summary: true,
-    }));
+    out.push(ConversationItem::SystemReminder(
+        protocol::SystemReminderItem {
+            content: format!("{CONTINUATION_PREFIX}{summary_text}"),
+            compaction_summary: true,
+        },
+    ));
     for reminder in options.extra_reminders {
         if !reminder.is_empty() {
             out.push(ConversationItem::system_reminder(reminder));

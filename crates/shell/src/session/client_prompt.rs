@@ -40,37 +40,92 @@ mod budget_tests {
     use super::*;
     #[tokio::test]
     async fn content_reservation_reaches_the_chat_writer_commit() {
-        let home=tempfile::tempdir().unwrap();let path=home.path().join("s.jsonl");
-        let chat=chat::ChatStateHandle::spawn(path.clone(),"system".into()).await.unwrap();
-        let store=chat::ClientContentStore::open(&path).unwrap();
-        let staged=store.stage(vec![serde_json::json!({"type":"text","text":"hello"})]).await.unwrap();
-        let prepared=store.publish_ready(staged).await.unwrap();
-        let meta=ClientMessageMeta{message_id:"m".into(),content_ref:prepared.content_ref().clone(),history_epoch:0};
-        let budget=protocol::ContentBudget::new(10,1000);
-        let submission=ClientSubmission::new(prepared,meta).with_content_reservation(budget.try_reserve(1,100).unwrap());
-        let (prepared,meta)=submission.into_parts();
-        let pause=chat::client_insert_fault::arm_prefix_pause(&path);
-        let writer=chat.clone();
-        let append=tokio::spawn(async move {writer.append_client_user(protocol::UserItem{content:"hello".into(),images:vec![],prompt_index:None,skill_invocation:None,created_at:None,interjection:false,client_message:None},prepared,meta).await});
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("s.jsonl");
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "system".into())
+            .await
+            .unwrap();
+        let store = chat::ClientContentStore::open(&path).unwrap();
+        let staged = store
+            .stage(vec![serde_json::json!({"type":"text","text":"hello"})])
+            .await
+            .unwrap();
+        let prepared = store.publish_ready(staged).await.unwrap();
+        let meta = ClientMessageMeta {
+            message_id: "m".into(),
+            content_ref: prepared.content_ref().clone(),
+            history_epoch: 0,
+        };
+        let budget = protocol::ContentBudget::new(10, 1000);
+        let submission = ClientSubmission::new(prepared, meta)
+            .with_content_reservation(budget.try_reserve(1, 100).unwrap());
+        let (prepared, meta) = submission.into_parts();
+        let pause = chat::client_insert_fault::arm_prefix_pause(&path);
+        let writer = chat.clone();
+        let append = tokio::spawn(async move {
+            writer
+                .append_client_user(
+                    protocol::UserItem {
+                        content: "hello".into(),
+                        images: vec![],
+                        prompt_index: None,
+                        skill_invocation: None,
+                        created_at: None,
+                        interjection: false,
+                        client_message: None,
+                    },
+                    prepared,
+                    meta,
+                )
+                .await
+        });
         pause.wait_entered().await;
-        let reserved=budget.snapshot().bytes;
-        pause.release();append.await.unwrap().unwrap();
-        assert_eq!(reserved,100,"guard must survive ClientSubmission::into_parts and the chat validation/commit");
-        assert_eq!(budget.snapshot().bytes,0);
+        let reserved = budget.snapshot().bytes;
+        pause.release();
+        append.await.unwrap().unwrap();
+        assert_eq!(
+            reserved, 100,
+            "guard must survive ClientSubmission::into_parts and the chat validation/commit"
+        );
+        assert_eq!(budget.snapshot().bytes, 0);
     }
     #[tokio::test]
     async fn closed_actor_reclaims_unsubmitted_content() {
-        let home=tempfile::tempdir().unwrap();let path=home.path().join("s.jsonl");
-        let store=chat::ClientContentStore::open(&path).unwrap();
-        let staged=store.stage(vec![serde_json::json!({"type":"text","text":"hello"})]).await.unwrap();
-        let prepared=store.publish_ready(staged).await.unwrap();
-        let reference=prepared.content_ref().clone();
-        let meta=ClientMessageMeta{message_id:"m".into(),content_ref:reference.clone(),history_epoch:0};
-        let (tx,rx)=tokio::sync::mpsc::unbounded_channel();drop(rx);
-        let (_events,receiver)=super::super::events::session_event_channel();
-        let handle=super::super::SessionHandle::from_parts(tx,receiver,"s".into(),home.path().to_path_buf(),path,std::sync::Arc::new(tools::AtomicPermission::allow_all()));
-        assert!(handle.prompt_client("p".into(),"hello".into(),ClientSubmission::new(prepared,meta)).is_err());
-        assert!(store.load(&reference).await.is_err(),"a failed send proves no user row was inserted");
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("s.jsonl");
+        let store = chat::ClientContentStore::open(&path).unwrap();
+        let staged = store
+            .stage(vec![serde_json::json!({"type":"text","text":"hello"})])
+            .await
+            .unwrap();
+        let prepared = store.publish_ready(staged).await.unwrap();
+        let reference = prepared.content_ref().clone();
+        let meta = ClientMessageMeta {
+            message_id: "m".into(),
+            content_ref: reference.clone(),
+            history_epoch: 0,
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let (_events, receiver) = super::super::events::session_event_channel();
+        let handle = super::super::SessionHandle::from_parts(
+            tx,
+            receiver,
+            "s".into(),
+            home.path().to_path_buf(),
+            path,
+            std::sync::Arc::new(tools::AtomicPermission::allow_all()),
+        );
+        assert!(handle
+            .prompt_client(
+                "p".into(),
+                "hello".into(),
+                ClientSubmission::new(prepared, meta)
+            )
+            .is_err());
+        assert!(
+            store.load(&reference).await.is_err(),
+            "a failed send proves no user row was inserted"
+        );
     }
-
 }

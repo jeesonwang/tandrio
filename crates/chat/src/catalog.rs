@@ -95,21 +95,23 @@ impl SessionCatalog {
         let workspace = cwd
             .map(|cwd| local_workspace(cwd.canonicalize()?))
             .transpose()?;
-        self.snapshot_identity(workspace.as_ref(),None)
+        self.snapshot_identity(workspace.as_ref(), None)
     }
 
     /// Freeze history for this authority and primary root. Additional roots do
     /// not grant access to another workspace's history.
     pub fn snapshot_workspace(&self, workspace: &WorkspaceIdentity) -> ChatResult<CatalogSnapshot> {
-        self.snapshot_identity(Some(workspace),Some(workspace.namespace()))
+        self.snapshot_identity(Some(workspace), Some(workspace.namespace()))
     }
 
-    pub fn snapshot_namespace(&self,namespace:&str)->ChatResult<CatalogSnapshot>{self.snapshot_identity(None,Some(namespace))}
+    pub fn snapshot_namespace(&self, namespace: &str) -> ChatResult<CatalogSnapshot> {
+        self.snapshot_identity(None, Some(namespace))
+    }
 
     fn snapshot_identity(
         &self,
         verified: Option<&WorkspaceIdentity>,
-        namespace:Option<&str>,
+        namespace: Option<&str>,
     ) -> ChatResult<CatalogSnapshot> {
         for path in [
             self.layout.root.join(".nanobuild"),
@@ -150,7 +152,20 @@ impl SessionCatalog {
                     continue;
                 }
                 match describe_session(&path, &dir_name, verified) {
-                    Described::Listed(descriptor) => {let canonical=|namespace:&str|if matches!(namespace,"native"|"local"){"native".to_string()}else{namespace.to_string()};if namespace.is_none_or(|namespace|canonical(namespace)==canonical(descriptor.workspace.namespace())){items.push(descriptor);}},
+                    Described::Listed(descriptor) => {
+                        let canonical = |namespace: &str| {
+                            if matches!(namespace, "native" | "local") {
+                                "native".to_string()
+                            } else {
+                                namespace.to_string()
+                            }
+                        };
+                        if namespace.is_none_or(|namespace| {
+                            canonical(namespace) == canonical(descriptor.workspace.namespace())
+                        }) {
+                            items.push(descriptor);
+                        }
+                    }
                     Described::Skip => {}
                     Described::Diagnostic(message) => diagnostics.push(message),
                 }

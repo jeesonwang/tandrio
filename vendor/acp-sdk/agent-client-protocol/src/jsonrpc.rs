@@ -3374,9 +3374,9 @@ impl OutgoingMessage {
             }
             Self::Response { response, .. } => match response {
                 Ok(value) => json_byte_len(value),
-                Err(error) => error.message.len().saturating_add(32),
+                Err(error) => error_budget_len(error),
             },
-            Self::UncorrelatedErrorResponse { error, .. } => error.message.len().saturating_add(32),
+            Self::UncorrelatedErrorResponse { error, .. } => error_budget_len(error),
             Self::AbandonedBatchResponse { method, .. } => method.len().saturating_add(64),
             Self::CloseAfterDraining { .. }
             | Self::BatchDispatchComplete { .. }
@@ -3402,6 +3402,24 @@ fn json_byte_len(value: &impl serde::Serialize) -> usize {
     serde_json::to_vec(value)
         .map(|bytes| bytes.len())
         .unwrap_or(0)
+}
+
+/// Bytes reserved for an automatic JSON-RPC error, including `error.data`.
+pub fn accounted_error_bytes(error: &crate::Error) -> usize {
+    error_budget_len(error)
+}
+
+fn error_budget_len(error: &crate::Error) -> usize {
+    let data_bytes = error
+        .data
+        .as_ref()
+        .map(json_byte_len)
+        .unwrap_or(0);
+    error
+        .message
+        .len()
+        .saturating_add(32)
+        .saturating_add(data_bytes)
 }
 
 /// Return type from JrHandler; indicates whether the request was handled or not.
@@ -7239,7 +7257,11 @@ where
             async move {
                 futures::try_join!(
                     outgoing,
-                    transport_actor::transport_incoming_lines_actor(incoming, tx),
+                    transport_actor::transport_incoming_lines_actor(
+                        incoming,
+                        tx,
+                        budget_hook.shared(),
+                    ),
                 )?;
                 Ok(())
             }

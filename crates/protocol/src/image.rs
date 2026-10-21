@@ -402,14 +402,19 @@ fn decode_within_limits(
         .with_guessed_format()
         .map_err(|_| INVALID_IMAGE_DATA)?;
     reader.limits(limits);
-    let allocation = u64::from(width).saturating_mul(u64::from(height))
-        .saturating_mul(8).saturating_add(32 * 1024 * 1024);
+    let allocation = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(8)
+        .saturating_add(32 * 1024 * 1024);
     let mut reservation = crate::delivery::reserve_encode_copy(
-        usize::try_from(allocation).map_err(|_| IMAGE_TOO_LARGE)?
-    ).map_err(|_| "content budget exceeded")?;
+        usize::try_from(allocation).map_err(|_| IMAGE_TOO_LARGE)?,
+    )
+    .map_err(|_| "content budget exceeded")?;
     let image = reader.decode().map_err(image_failure)?;
     if let Some(mut peak) = reservation.take() {
-        let retained = peak.split(1, image.as_bytes().len()).map_err(|_| "content budget exceeded")?;
+        let retained = peak
+            .split(1, image.as_bytes().len())
+            .map_err(|_| "content budget exceeded")?;
         crate::delivery::keep_encode_copy(retained);
         // Return transient decoder capacity, keeping the resulting pixels charged.
     }

@@ -95,16 +95,47 @@ pub struct ForkIdentityManifest {
     _reservation: Option<protocol::ContentReservation>,
 }
 impl SessionTransactions {
-    pub fn read_fork_identities(path:&Path,budget:Option<std::sync::Arc<protocol::ContentBudget>>)->ChatResult<Option<ForkIdentityManifest>> {
-        let manifest=fork_identity_path(path);
-        match std::fs::symlink_metadata(&manifest) { Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None), Err(e)=>return Err(e.into()),Ok(meta) if !meta.is_file() || meta.file_type().is_symlink()=>return Err(invalid("unsafe fork identity manifest")),_=>{} }
-        let (bytes,reservation)=Self::read_owned_file_reserved(&manifest,budget.as_ref())?;
+    pub fn read_fork_identities(
+        path: &Path,
+        budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<Option<ForkIdentityManifest>> {
+        let manifest = fork_identity_path(path);
+        match std::fs::symlink_metadata(&manifest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                return Err(invalid("unsafe fork identity manifest"))
+            }
+            _ => {}
+        }
+        let (bytes, reservation) = Self::read_owned_file_reserved(&manifest, budget.as_ref())?;
         #[derive(Deserialize)]
-        struct Stored {version:u32,#[serde(rename="nativeSessions")] native_sessions:Vec<ForkNativeIdentity>,identities:Vec<(ForkIdentityKey,String)>}
-        let data:Stored=serde_json::from_slice(&bytes)?;
-        if data.version!=1 || !data.native_sessions.iter().any(|n|n.target_path==path && n.target_parent.is_none()){return Err(invalid("invalid fork identity version or owner"))}
-        let mut identity_map=BTreeMap::new();for (key,value) in data.identities {if identity_map.insert(key,value).is_some(){return Err(invalid("duplicate fork identity"))}}
-        Ok(Some(ForkIdentityManifest{identity_map,native_sessions:data.native_sessions,_reservation:reservation}))
+        struct Stored {
+            version: u32,
+            #[serde(rename = "nativeSessions")]
+            native_sessions: Vec<ForkNativeIdentity>,
+            identities: Vec<(ForkIdentityKey, String)>,
+        }
+        let data: Stored = serde_json::from_slice(&bytes)?;
+        if data.version != 1
+            || !data
+                .native_sessions
+                .iter()
+                .any(|n| n.target_path == path && n.target_parent.is_none())
+        {
+            return Err(invalid("invalid fork identity version or owner"));
+        }
+        let mut identity_map = BTreeMap::new();
+        for (key, value) in data.identities {
+            if identity_map.insert(key, value).is_some() {
+                return Err(invalid("duplicate fork identity"));
+            }
+        }
+        Ok(Some(ForkIdentityManifest {
+            identity_map,
+            native_sessions: data.native_sessions,
+            _reservation: reservation,
+        }))
     }
 }
 
@@ -394,25 +425,51 @@ impl SessionTransactions {
         use std::io::{Seek, SeekFrom};
         let mut file = open_regular(path)?;
         let original = file.metadata()?;
-        let limit = budget.map(|b| b.snapshot().max_bytes).unwrap_or(protocol::CONNECTION_CONTENT_BYTES);
+        let limit = budget
+            .map(|b| b.snapshot().max_bytes)
+            .unwrap_or(protocol::CONNECTION_CONTENT_BYTES);
         let mut counter = crate::projection::AllocationCounter::new(limit);
         let mut buffer = [0u8; 8192];
         let mut length = 0u64;
         loop {
             let count = file.read(&mut buffer)?;
-            if count == 0 { break; }
-            length = length.checked_add(count as u64).ok_or(ChatError::ContentBudgetExceeded)?;
-            if length > limit as u64 { return Err(ChatError::ContentBudgetExceeded); }
-            counter.write_all(&buffer[..count]).map_err(|_| ChatError::ContentBudgetExceeded)?;
+            if count == 0 {
+                break;
+            }
+            length = length
+                .checked_add(count as u64)
+                .ok_or(ChatError::ContentBudgetExceeded)?;
+            if length > limit as u64 {
+                return Err(ChatError::ContentBudgetExceeded);
+            }
+            counter
+                .write_all(&buffer[..count])
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
         }
-        let bound = counter.bound().checked_mul(8).and_then(|b| b.checked_add(65536)).ok_or(ChatError::ContentBudgetExceeded)?;
-        let hold = budget.map(|b| b.try_reserve(0, bound).map_err(|_| ChatError::ContentBudgetExceeded)).transpose()?;
+        let bound = counter
+            .bound()
+            .checked_mul(8)
+            .and_then(|b| b.checked_add(65536))
+            .ok_or(ChatError::ContentBudgetExceeded)?;
+        let hold = budget
+            .map(|b| {
+                b.try_reserve(0, bound)
+                    .map_err(|_| ChatError::ContentBudgetExceeded)
+            })
+            .transpose()?;
         after_scan();
         file.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::new();
-        (&mut file).take(length.saturating_add(1)).read_to_end(&mut bytes)?;
+        (&mut file)
+            .take(length.saturating_add(1))
+            .read_to_end(&mut bytes)?;
         let current = file.metadata()?;
-        if bytes.len() as u64 != length || original.len() != current.len() || original.modified().ok() != current.modified().ok() {return Err(invalid("history changed during bounded read"));}
+        if bytes.len() as u64 != length
+            || original.len() != current.len()
+            || original.modified().ok() != current.modified().ok()
+        {
+            return Err(invalid("history changed during bounded read"));
+        }
         Ok((bytes, hold))
     }
 
@@ -1037,7 +1094,9 @@ fn new_child_id() -> String {
 // These are schema positions, never recursive searches by key name. Unknown
 // updates, future private envelopes, content blocks and _meta remain opaque.
 fn update_schema(payload: &serde_json::Value) -> Option<(u64, &str)> {
-    if payload.get("acpPublic").and_then(|v| v.as_u64()) != Some(1) && payload.get("acpChild").and_then(|v|v.as_u64())!=Some(1) {
+    if payload.get("acpPublic").and_then(|v| v.as_u64()) != Some(1)
+        && payload.get("acpChild").and_then(|v| v.as_u64()) != Some(1)
+    {
         return None;
     }
     let flavor = payload.get("flavor")?.as_u64()?;
@@ -1126,8 +1185,19 @@ fn collect_projection_ids(
     if let Some(id) = neutral_compaction_id(payload) {
         displays.entry(id.into()).or_insert_with(new_display_id);
     }
-    if payload["acpChildAssociation"]==1 {if let Some(id)=payload["wireId"].as_str(){children.entry(id.into()).or_insert_with(new_child_id);}return;}
-    if payload["acpChild"]==1 {if let Some(id)=payload["sessionId"].as_str(){if id!=root {children.entry(id.into()).or_insert_with(new_child_id);}}}
+    if payload["acpChildAssociation"] == 1 {
+        if let Some(id) = payload["wireId"].as_str() {
+            children.entry(id.into()).or_insert_with(new_child_id);
+        }
+        return;
+    }
+    if payload["acpChild"] == 1 {
+        if let Some(id) = payload["sessionId"].as_str() {
+            if id != root {
+                children.entry(id.into()).or_insert_with(new_child_id);
+            }
+        }
+    }
     let Some((flavor, kind)) = update_schema(payload) else {
         return;
     };
@@ -1184,8 +1254,14 @@ fn rewrite_projection(payload: &mut serde_json::Value, ids: &BTreeMap<String, St
             rewrite_field(body, "id", ids);
         }
     }
-    if payload["acpChildAssociation"]==1 {rewrite_field(payload,"wireId",ids);return;}
-    if payload["acpChild"]==1 {rewrite_field(payload,"sessionId",ids);rewrite_field(payload,"childSessionId",ids);}
+    if payload["acpChildAssociation"] == 1 {
+        rewrite_field(payload, "wireId", ids);
+        return;
+    }
+    if payload["acpChild"] == 1 {
+        rewrite_field(payload, "sessionId", ids);
+        rewrite_field(payload, "childSessionId", ids);
+    }
     let Some((flavor, kind)) = update_schema(payload).map(|(f, k)| (f, k.to_string())) else {
         return;
     };
@@ -2121,18 +2197,48 @@ fn fork_journal(
         scoped.insert(source_id.into(), target_id.into());
         if let Some(payload) = payload {
             rewrite_projection(payload, &scoped);
-            if payload["acpChildAssociation"]==1 {
-                let old_parent=payload["parentPath"].as_str().map(PathBuf::from).ok_or_else(||invalid("invalid child identity parent"))?;
-                let old_agent=payload["agentId"].as_str().ok_or_else(||invalid("invalid child identity agent"))?.to_string();
-                let parent=plan.nodes.get(&old_parent).ok_or_else(||invalid("child identity parent outside fork tree"))?;
-                let (agent,_)=plan.agents.get(&(old_parent,old_agent)).ok_or_else(||invalid("child identity outside fork tree"))?;
-                payload["parentPath"]=serde_json::to_value(&parent.target_path)?;payload["parentNative"]=parent.target_native.clone().into();payload["agentId"]=agent.clone().into();
-                if let Some(path)=payload["historyPath"].as_str() {
-                    let child_path=PathBuf::from(path);
-                    let node=plan.nodes.get(&child_path).ok_or_else(||invalid("child executor outside fork tree"))?;
-                    if let Some(turn)=payload["turnId"].as_str(){if let Some(mapped)=plan.turns.get(&child_path).and_then(|turns|turns.get(turn)){payload["turnId"]=mapped.clone().into();}else{return Err(invalid("child turn identity missing from fork tree"))}}
-                    if payload.get("executorId").is_some(){payload["executorId"]=node.target_native.clone().into();}
-                    payload["historyPath"]=serde_json::to_value(&node.target_path)?;payload["nativeId"]=node.target_native.clone().into();
+            if payload["acpChildAssociation"] == 1 {
+                let old_parent = payload["parentPath"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| invalid("invalid child identity parent"))?;
+                let old_agent = payload["agentId"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid child identity agent"))?
+                    .to_string();
+                let parent = plan
+                    .nodes
+                    .get(&old_parent)
+                    .ok_or_else(|| invalid("child identity parent outside fork tree"))?;
+                let (agent, _) = plan
+                    .agents
+                    .get(&(old_parent, old_agent))
+                    .ok_or_else(|| invalid("child identity outside fork tree"))?;
+                payload["parentPath"] = serde_json::to_value(&parent.target_path)?;
+                payload["parentNative"] = parent.target_native.clone().into();
+                payload["agentId"] = agent.clone().into();
+                if let Some(path) = payload["historyPath"].as_str() {
+                    let child_path = PathBuf::from(path);
+                    let node = plan
+                        .nodes
+                        .get(&child_path)
+                        .ok_or_else(|| invalid("child executor outside fork tree"))?;
+                    if let Some(turn) = payload["turnId"].as_str() {
+                        if let Some(mapped) = plan
+                            .turns
+                            .get(&child_path)
+                            .and_then(|turns| turns.get(turn))
+                        {
+                            payload["turnId"] = mapped.clone().into();
+                        } else {
+                            return Err(invalid("child turn identity missing from fork tree"));
+                        }
+                    }
+                    if payload.get("executorId").is_some() {
+                        payload["executorId"] = node.target_native.clone().into();
+                    }
+                    payload["historyPath"] = serde_json::to_value(&node.target_path)?;
+                    payload["nativeId"] = node.target_native.clone().into();
                 }
             }
 
@@ -2625,20 +2731,48 @@ mod task21_bounded_read_tests {
     #[test]
     fn reserved_read_rejects_actual_growth_and_short_read_and_releases_credit() {
         for grow in [true, false] {
-            let dir=tempfile::tempdir().unwrap();let path=dir.path().join("history.jsonl");std::fs::write(&path,b"original bytes").unwrap();
-            let budget=protocol::ContentBudget::new(100,1024*1024);
-            let result=SessionTransactions::read_owned_file_reserved_after_scan(&path,Some(&budget),||{
-                if grow {std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b" appended after scan").unwrap();}
-                else {std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(2).unwrap();}
-            });
-            assert!(result.is_err());assert_eq!(budget.snapshot().bytes,0);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("history.jsonl");
+            std::fs::write(&path, b"original bytes").unwrap();
+            let budget = protocol::ContentBudget::new(100, 1024 * 1024);
+            let result = SessionTransactions::read_owned_file_reserved_after_scan(
+                &path,
+                Some(&budget),
+                || {
+                    if grow {
+                        std::fs::OpenOptions::new()
+                            .append(true)
+                            .open(&path)
+                            .unwrap()
+                            .write_all(b" appended after scan")
+                            .unwrap();
+                    } else {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&path)
+                            .unwrap()
+                            .set_len(2)
+                            .unwrap();
+                    }
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(budget.snapshot().bytes, 0);
         }
     }
     #[test]
     fn reserved_read_scan_is_bounded_before_allocation_and_rejects_symlinks() {
-        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("history.jsonl");std::fs::write(&path,vec![b'x';16384]).unwrap();
-        let budget=protocol::ContentBudget::new(100,128);
-        assert!(SessionTransactions::read_owned_file_reserved(&path,Some(&budget)).is_err());assert_eq!(budget.snapshot().bytes,0);
-        #[cfg(unix)] {let link=dir.path().join("link");std::os::unix::fs::symlink(&path,&link).unwrap();assert!(SessionTransactions::read_owned_file_reserved(&link,None).is_err());}
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        std::fs::write(&path, vec![b'x'; 16384]).unwrap();
+        let budget = protocol::ContentBudget::new(100, 128);
+        assert!(SessionTransactions::read_owned_file_reserved(&path, Some(&budget)).is_err());
+        assert_eq!(budget.snapshot().bytes, 0);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(SessionTransactions::read_owned_file_reserved(&link, None).is_err());
+        }
     }
 }

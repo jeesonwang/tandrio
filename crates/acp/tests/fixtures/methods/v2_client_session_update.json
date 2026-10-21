@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "side": "client",
+  "method": "session/update",
+  "message": "notification",
+  "capability_gate": "session",
+  "stability": "stable",
+  "success": false,
+  "invalid_params": false,
+  "illegal_state": false,
+  "unknown_resource": false,
+  "cancel": true,
+  "capability_asserted": true,
+  "security_asserted": true,
+  "zero_response": true,
+  "error_codes": []
+}

@@ -11,6 +11,7 @@
     {"version": 1, "side": "agent", "method": "session/delete", "message": "request", "capability_gate": "sessionCapabilities.delete", "stability": "stable"},
     {"version": 1, "side": "agent", "method": "session/set_mode", "message": "request", "capability_gate": null, "stability": "stable"},
     {"version": 1, "side": "agent", "method": "session/set_config_option", "message": "request", "capability_gate": null, "stability": "stable"},
+    {"version": 1, "side": "agent", "method": "session/set_model", "message": "request", "capability_gate": "nanobuild.legacyModelSelection", "stability": "extension"},
     {"version": 1, "side": "agent", "method": "session/prompt", "message": "request", "capability_gate": null, "stability": "stable"},
     {"version": 1, "side": "agent", "method": "_nanobuild/queue", "message": "request", "capability_gate": "nanobuild.queue", "stability": "extension"},
     {"version": 1, "side": "agent", "method": "_nanobuild/steer", "message": "request", "capability_gate": "nanobuild.steer", "stability": "extension"},

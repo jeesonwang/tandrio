@@ -992,8 +992,9 @@ async fn prompt_and_transcript_bodies_use_real_content_bytes() {
     );
     assert!(
         tx.send(SessionEvent::SubagentTranscript {
-        written:None,
-        source:None,generation:0,
+            written: None,
+            source: None,
+            generation: 0,
             agent_id: "aa".into(),
             event: Box::new(SessionEvent::TextDelta { text }),
         })
@@ -1020,8 +1021,9 @@ async fn prompt_and_transcript_bodies_use_real_content_bytes() {
     );
     assert_eq!(budget.snapshot().items, 1);
     tx.send(SessionEvent::SubagentTranscript {
-        written:None,
-        source:None,generation:0,
+        written: None,
+        source: None,
+        generation: 0,
         agent_id: "aa".into(),
         event: Box::new(SessionEvent::TextDelta {
             text: "nested".into(),
@@ -1175,16 +1177,19 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
     while tokio::time::Instant::now() < deadline {
         match timeout(Duration::from_millis(200), events.recv()).await {
             Ok(Some(SessionEvent::SubagentTranscript { event, written, .. })) => {
-                if let Some(receipt)=written{receipt.confirm(shell::SubagentWriteStatus::Written);}
-                match event.as_ref() {
-                SessionEvent::TextDelta { text } if text.len() > 200 => saw_body = true,
-                SessionEvent::TurnEnded { outcome, .. } => {
-                    saw_error = matches!(outcome, TurnOutcome::Error { .. });
-                    saw_cancel = matches!(outcome, TurnOutcome::Cancelled);
-                    break;
+                if let Some(receipt) = written {
+                    receipt.confirm(shell::SubagentWriteStatus::Written);
                 }
-                _ => {}
-            }},
+                match event.as_ref() {
+                    SessionEvent::TextDelta { text } if text.len() > 200 => saw_body = true,
+                    SessionEvent::TurnEnded { outcome, .. } => {
+                        saw_error = matches!(outcome, TurnOutcome::Error { .. });
+                        saw_cancel = matches!(outcome, TurnOutcome::Cancelled);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
             Ok(Some(_)) => {}
             _ => {}
         }
@@ -1534,7 +1539,13 @@ async fn subagent_updated_budget_ends_child_with_error() {
                     SessionEvent::SubagentTranscript { event, .. }
                         if matches!(event.as_ref(), SessionEvent::ToolCallPrepared { summary, .. } if summary.len() == summary_len)
                 );
-                if let SessionEvent::SubagentTranscript{written:Some(receipt),..}=&event{receipt.confirm(shell::SubagentWriteStatus::Written);}
+                if let SessionEvent::SubagentTranscript {
+                    written: Some(receipt),
+                    ..
+                } = &event
+                {
+                    receipt.confirm(shell::SubagentWriteStatus::Written);
+                }
                 release_received(&mut events);
                 if prepared {
                     saw_prepared = true;
@@ -1566,7 +1577,13 @@ async fn subagent_updated_budget_ends_child_with_error() {
     while tokio::time::Instant::now() < deadline {
         match timeout(Duration::from_millis(200), events.recv()).await {
             Ok(Some(event)) => {
-                if let SessionEvent::SubagentTranscript{written:Some(receipt),..}=&event{receipt.confirm(shell::SubagentWriteStatus::Written);}
+                if let SessionEvent::SubagentTranscript {
+                    written: Some(receipt),
+                    ..
+                } = &event
+                {
+                    receipt.confirm(shell::SubagentWriteStatus::Written);
+                }
                 release_received(&mut events);
                 match event {
                     SessionEvent::SubagentUpdated { snapshot } => {
@@ -1927,14 +1944,37 @@ async fn holding_release_queues_prompt_skill_and_subagent() {
 }
 
 #[tokio::test]
-async fn frozen_child_sender_preserves_actual_old_turn_and_generation_after_new_turn(){
- let dir=tempfile::tempdir().unwrap();let path=dir.path().join("child.jsonl");
- let (tx,mut rx)=session_event_channel();tx.bind_identity("child","child",&path,0);let tx=tx.with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(100,1024*1024)));
- tx.set_turn_generation("old",7);let old=tx.scoped_turn("old",7);
- tx.set_turn_generation("new",8);let new=tx.scoped_turn("new",8);
- new.send(SessionEvent::TextDelta{text:"current".into()}).unwrap();old.send(SessionEvent::TextDelta{text:"late from actual old worker".into()}).unwrap();
- rx.recv().await.unwrap();let current=rx.last_source().unwrap();assert_eq!(current.0.owner.turn_id.as_deref(),Some("new"));assert_eq!(current.1,8);rx.finish_write();
- rx.recv().await.unwrap();let late=rx.last_source().unwrap();assert_eq!(late.0.owner.turn_id.as_deref(),Some("old"));assert_eq!(late.1,7);rx.finish_write();
+async fn frozen_child_sender_preserves_actual_old_turn_and_generation_after_new_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child.jsonl");
+    let (tx, mut rx) = session_event_channel();
+    tx.bind_identity("child", "child", &path, 0);
+    let tx = tx.with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(
+        100,
+        1024 * 1024,
+    )));
+    tx.set_turn_generation("old", 7);
+    let old = tx.scoped_turn("old", 7);
+    tx.set_turn_generation("new", 8);
+    let new = tx.scoped_turn("new", 8);
+    new.send(SessionEvent::TextDelta {
+        text: "current".into(),
+    })
+    .unwrap();
+    old.send(SessionEvent::TextDelta {
+        text: "late from actual old worker".into(),
+    })
+    .unwrap();
+    rx.recv().await.unwrap();
+    let current = rx.last_source().unwrap();
+    assert_eq!(current.0.owner.turn_id.as_deref(), Some("new"));
+    assert_eq!(current.1, 8);
+    rx.finish_write();
+    rx.recv().await.unwrap();
+    let late = rx.last_source().unwrap();
+    assert_eq!(late.0.owner.turn_id.as_deref(), Some("old"));
+    assert_eq!(late.1, 7);
+    rx.finish_write();
 }
 
 #[test]

@@ -416,6 +416,14 @@ impl InteractionHandle for AcpInteraction {
         *self.notifier.lock().expect("interaction notifier") = Some(notifier);
     }
 
+    fn has_consented_url(&self, elicitation_id: &str) -> bool {
+        self.urls
+            .lock()
+            .expect("url elicitation")
+            .iter()
+            .any(|slot| slot.id == elicitation_id && slot.consented)
+    }
+
     fn complete_url(&self, elicitation_id: &str) -> bool {
         let mut slots = self.urls.lock().expect("url elicitation");
         let Some(index) = slots

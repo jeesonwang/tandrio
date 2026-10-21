@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use agent_client_protocol::{AdmitKind, FlushAccount, SharedBudgetHook, TransportBudgetHook};
 use futures::io::AsyncWrite;
+use protocol::{ContentBudget, ContentReservation};
 
 use crate::error::{AcpResult, ProtocolError};
 
@@ -72,6 +73,9 @@ struct State {
     // The outbox records which tickets a flush confirmed so it can release slots.
     track_flushed_tokens: bool,
     flushed_tokens: Vec<u64>,
+    content: Option<Arc<ContentBudget>>,
+    next_raw: u64,
+    raw_holds: HashMap<u64, ContentReservation>,
 }
 
 struct ControlInner {
@@ -116,6 +120,9 @@ impl SdkTransportControl {
                     last_response: HashMap::new(),
                     track_flushed_tokens: false,
                     flushed_tokens: Vec::new(),
+                    content: None,
+                    next_raw: 1,
+                    raw_holds: HashMap::new(),
                 }),
                 paused: AtomicBool::new(false),
                 accepted: AtomicUsize::new(0),
@@ -125,6 +132,21 @@ impl SdkTransportControl {
                 resume: tokio::sync::Notify::new(),
             }),
         }
+    }
+
+    /// Count SDK queue bytes against the connection content budget until flush or discard.
+    pub fn bind_content_budget(&self, budget: Arc<ContentBudget>) {
+        self.inner.state.lock().expect("transport budget").content = Some(budget);
+    }
+
+    pub(crate) fn charge_raw(&self, bytes: usize) -> Result<u64, agent_client_protocol::Error> {
+        let mut state = self.inner.state.lock().expect("transport budget");
+        charge_raw_state(&mut state, bytes)
+    }
+
+    pub(crate) fn release_raw(&self, token: u64) {
+        let mut state = self.inner.state.lock().expect("transport budget");
+        release_raw_state(&mut state, token);
     }
 
     /// Hook installed on the agent connection and the physical byte stream.
@@ -331,6 +353,8 @@ fn admit_state(
     if state.queued_bytes.saturating_add(bytes) > state.limit_bytes {
         return Err(agent_client_protocol::Error::internal_error().data("outbound budget exceeded"));
     }
+    // Source and replay reservations already hold this payload. A second copy
+    // here rejects the fork/replay response while that guard is still live.
     let token = state.next_token;
     state.next_token += 1;
     let ticket = reserved.unwrap_or_else(|| {
@@ -438,6 +462,21 @@ impl TransportBudgetHook for ControlInner {
         drop(state);
         self.flushed.notify_waiters();
     }
+
+    fn discarded(&self, account: &FlushAccount) {
+        let mut state = self.state.lock().expect("transport budget");
+        discard_account(&mut state, account);
+    }
+
+    fn charge_raw(&self, bytes: usize) -> Result<u64, agent_client_protocol::Error> {
+        let mut state = self.state.lock().expect("transport budget");
+        charge_raw_state(&mut state, bytes)
+    }
+
+    fn release_raw(&self, token: u64) {
+        let mut state = self.state.lock().expect("transport budget");
+        release_raw_state(&mut state, token);
+    }
 }
 
 fn pop_response(responses: &mut HashMap<String, VecDeque<Pending>>, id: &str) -> Option<Pending> {
@@ -482,6 +521,57 @@ fn finish_pending(state: &mut State, pending: Pending, flush: u64) {
     release_queued(state, pending.bytes);
     state.flush_of.insert(pending.ticket.id, flush);
     state.written.push(pending.ticket);
+}
+
+fn discard_pending(state: &mut State, pending: Pending) {
+    state.tokens.remove(&pending.token);
+    if state.track_flushed_tokens {
+        state.flushed_tokens.push(pending.token);
+    }
+    release_queued(state, pending.bytes);
+}
+
+fn discard_account(state: &mut State, account: &FlushAccount) {
+    for _ in 0..account.notifications {
+        if let Some(pending) = state.notifications.pop_front() {
+            discard_pending(state, pending);
+        }
+    }
+    for _ in 0..account.requests {
+        if let Some(pending) = state.requests.pop_front() {
+            discard_pending(state, pending);
+        }
+    }
+    for id in &account.responses {
+        if let Some(pending) = pop_response(&mut state.responses, id) {
+            discard_pending(state, pending);
+        }
+    }
+    for _ in 0..account.others {
+        if let Some(pending) = state.others.pop_front() {
+            discard_pending(state, pending);
+        }
+    }
+}
+
+fn charge_raw_state(state: &mut State, bytes: usize) -> Result<u64, agent_client_protocol::Error> {
+    let Some(budget) = state.content.clone() else {
+        return Ok(0);
+    };
+    let reservation = budget.try_reserve(1, bytes.max(1)).map_err(|_| {
+        agent_client_protocol::Error::internal_error().data("content budget exceeded")
+    })?;
+    let token = state.next_raw;
+    state.next_raw = state.next_raw.saturating_add(1).max(1);
+    state.raw_holds.insert(token, reservation);
+    Ok(token)
+}
+
+fn release_raw_state(state: &mut State, token: u64) {
+    if token == 0 {
+        return;
+    }
+    state.raw_holds.remove(&token);
 }
 
 /// Physical writer that can refuse bytes while a ticket is still inside the SDK.

@@ -35,6 +35,13 @@ use super::{
     TurnPreparation, TurnRequest,
 };
 
+static NEXT_TURN_PANIC: AtomicBool = AtomicBool::new(false);
+
+/// The next turn worker panics once. Integration tests use this; production never arms it.
+pub fn arm_next_turn_panic() {
+    NEXT_TURN_PANIC.store(true, Ordering::SeqCst);
+}
+
 struct ClearTurn {
     permission: Arc<dyn tools::PermissionHandle>,
     interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
@@ -1271,6 +1278,11 @@ fn append_pending_text(
         text: String::new(),
         reservations: Vec::new(),
     });
+    // An identical replay of the chunk already held is one body, not a second copy.
+    if !text.is_empty() && held.text == text {
+        drop(reservation);
+        return None;
+    }
     if let Some(reservation) = reservation {
         held.reservations.push(reservation);
     } else if let Err(()) = events.reserve_content(1, text.len()).map(|reservation| {
@@ -1542,6 +1554,11 @@ pub(crate) fn spawn_turn_supervisor(
         #[cfg(test)]
         if matches!(&request, TurnRequest::Prompt { text, .. } if text == "__panic__") {
             panic!("test panic");
+        }
+        if let TurnRequest::Prompt { text, .. } = &request {
+            if text == "__task27_panic__" && NEXT_TURN_PANIC.swap(false, Ordering::SeqCst) {
+                panic!("armed turn panic");
+            }
         }
         match prepare_turn(&worker_prompt_id, &ctx, &cancel).await {
             PrepareOutcome::Ready => {}

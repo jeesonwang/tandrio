@@ -137,13 +137,19 @@ impl OutboundAction {
         .max(1)
     }
 
+    /// Final session updates and terminal cleanup. Ordinary body traffic stays outside the reserve.
     pub fn is_control(&self) -> bool {
         match self {
             Self::Reply(_) => true,
-            Self::Notification { method, .. } => {
-                method == "session/cancel" || method.starts_with("$/")
+            Self::Notification { method, params } => {
+                method == "session/cancel"
+                    || method.starts_with("$/")
+                    || (method == "session/update" && terminal_outcome(params))
             }
-            Self::ClientRequest { .. } => false,
+            Self::ClientRequest { method, .. } => matches!(
+                method,
+                ClientMethod::KillTerminal | ClientMethod::ReleaseTerminal
+            ),
         }
     }
 
@@ -153,6 +159,22 @@ impl OutboundAction {
             Self::ClientRequest { .. } => 2,
             Self::Reply(_) => 3,
         }
+    }
+}
+
+fn terminal_outcome(params: &Value) -> bool {
+    let update = params.get("update").unwrap_or(params);
+    match update.get("sessionUpdate").and_then(Value::as_str) {
+        Some("state_update") => {
+            update.get("state").and_then(Value::as_str) == Some("idle")
+                || update.get("stopReason").is_some()
+        }
+        Some("tool_call") | Some("tool_call_update") => matches!(
+            update.get("status").and_then(Value::as_str),
+            Some("completed" | "failed" | "cancelled")
+        ),
+        Some("terminal_update") => update.get("exitStatus").is_some(),
+        _ => false,
     }
 }
 
@@ -238,7 +260,7 @@ impl OutboxState {
 
 impl TransportBudgetHook for OutboxState {
     fn admit(&self, kind: AdmitKind, bytes: usize) -> Result<u64, agent_client_protocol::Error> {
-        let control = matches!(kind, AdmitKind::Response(_) | AdmitKind::Other);
+        let control = matches!(kind, AdmitKind::Response(_));
         let matched_ticket = {
             let mut items = self.items.lock().expect("outbox items");
             let index = claim_index(&items, &kind);
@@ -337,6 +359,25 @@ impl TransportBudgetHook for OutboxState {
 
     fn flushed(&self, account: &FlushAccount) {
         self.hook.flushed(account);
+        self.release_settled_tokens();
+    }
+
+    fn discarded(&self, account: &FlushAccount) {
+        self.hook.discarded(account);
+        self.release_settled_tokens();
+    }
+
+    fn charge_raw(&self, bytes: usize) -> Result<u64, agent_client_protocol::Error> {
+        self.control.charge_raw(bytes)
+    }
+
+    fn release_raw(&self, token: u64) {
+        self.control.release_raw(token);
+    }
+}
+
+impl OutboxState {
+    fn release_settled_tokens(&self) {
         let tokens = self.control.take_flushed_tokens();
         if tokens.is_empty() {
             return;
@@ -427,6 +468,10 @@ impl OrderedOutbox {
 
     pub fn hook(&self) -> SharedBudgetHook {
         self.state.clone()
+    }
+
+    pub fn bind_content_budget(&self, budget: Arc<protocol::ContentBudget>) {
+        self.state.control.bind_content_budget(budget);
     }
 
     pub fn queued_bytes(&self) -> usize {
