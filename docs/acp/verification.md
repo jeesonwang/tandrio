@@ -93,3 +93,13 @@ PASS。5 + 2 + 6 + 3 = 16 passed。日志 `/private/tmp/task27-matrix-green.log`
 ## 未宣称
 
 全 workspace `cargo test` 与全 workspace `clippy -D warnings` 都没有 PASS。`sdk_fork_response_must_be_written_before_target_mutation_admission` 在 `9cacd29` 上同样超时。没有提交。
+
+## Task 28 追加
+
+没有重跑上面的全 workspace 测试或全 workspace clippy，也不把它们改成 PASS。本任务实际跑过的命令和真实 IDE 缺口写在 [interop.md](interop.md)。其中与本次 `read_file` 修改直接相关的是：
+
+```text
+/private/tmp/acp-cargo-low-disk test --offline -p tools --lib implementations::read_file::tests -- --test-threads=1
+```
+
+17 passed，0 failed。这不等于 workspace 通过。

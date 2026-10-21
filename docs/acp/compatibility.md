@@ -59,6 +59,8 @@ v2 稳定 19 种：`user_message_chunk`、`user_message`、`agent_message_chunk`
 
 未纳入、因此也不补进依赖的实验面：`nes/*`、`document/did*`、v1 `plan_update` / `plan_removed`、v2 plan 的 file/markdown 与 `plan_removed`、回合结束时的 token usage 字段。v2 稳定 `plan_update` 的 `items` 形状已在 fixture 中覆盖。
 
+v2 不使用 v1 的 `fs/*` 与 `terminal/*`。对真实 `nanobuild --acp` 的检查里，v2 读文件走本机磁盘，`fs/read_text_file` 次数为 0。这不是未保存编辑器缓冲区的证明。mock、SDK 参考客户端和 IDE 的分别记录见 [interop.md](interop.md)。
+
 ## 默认预算
 
 `ServerLimits::default()`：

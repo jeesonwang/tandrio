@@ -102,4 +102,4 @@ cargo build -p nanobuild --bin nanobuild-acp-helper --bin nanobuild-acp-workspac
 | 实验方法（fork、providers、MCP-over-ACP、subagents） | 双方没协商就不发送 |
 | 协议版本 2 | 没请求版本 2 就保持 v1 的消息形状 |
 
-本文只描述 agent 的启动和 fallback。真实 IDE 是否跑通要单独记录，不能用这份配置代替那次验证。
+本文只描述 agent 的启动和 fallback。真实 IDE 是否跑通要单独记录，不能用这份配置代替那次验证。已分开记录的 mock、官方 SDK 参考客户端和真实进程结果见 [interop.md](interop.md)。那里没有 IDE 通过记录。

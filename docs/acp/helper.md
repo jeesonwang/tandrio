@@ -28,3 +28,5 @@ job 目录是 `0700`，manifest、socket、stdout / stderr 日志和状态文件
 ## 只有终端、没有 helper 的远端
 
 标准 terminal-only 远端没有这条补充通道。它没有私有 shell 状态，也没有分流的 stdout / stderr 日志。客户端终端能力只说明对方能开一个终端，不证明 OS sandbox，也不能在命令之间保留 cwd / exports。不要把这种远端说成具备私有状态或分流日志。
+
+Task 28 没有部署远端 helper，也没有连接一台只有终端的远端。本机 helper 测试不能代替那次部署。见 [interop.md](interop.md)。

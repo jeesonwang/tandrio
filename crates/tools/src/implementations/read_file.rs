@@ -77,7 +77,23 @@ impl Tool for ReadFileTool {
         }
         let bytes = match ctx.read_binary_snapshot(&path).await {
             Ok(bytes) => bytes,
-            Err(err) => return failed_read(&path, std::io::Error::other(err.to_string())),
+            // A client text file has no binary proof. Read the same backend's
+            // text, which is the unsaved editor buffer when the client offers it.
+            Err(err) if err.kind() == crate::BackendErrorKind::Unsupported => {
+                match ctx.read_text_snapshot(&path).await {
+                    Ok(crate::TextSnapshot::Present { text, .. }) => text.into_bytes(),
+                    Ok(crate::TextSnapshot::Missing) => {
+                        return failed_read(
+                            &path,
+                            std::io::Error::new(std::io::ErrorKind::NotFound, "file not found"),
+                        );
+                    }
+                    Err(err) => {
+                        return failed_read(&path, std::io::Error::other(err.message));
+                    }
+                }
+            }
+            Err(err) => return failed_read(&path, std::io::Error::other(err.message)),
         };
         if image_magic(&bytes) {
             return image_read_result(ctx, &args.target_file, &bytes);

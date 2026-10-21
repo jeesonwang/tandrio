@@ -404,7 +404,7 @@ stdout 仅用于合法 ACP 消息，诊断写 stderr；协议不能经过 TUI �
 18. 初始化版本回退、二次初始化、缺省／null／对象标记、双向同号 request ID、畸形帧和 v2 batch；所有官方错误码及未知类型的安全处理。
 19. additionalDirectories 在 new／load／resume／fork 的授权、排序、相对路径、恢复省略即清空、子 Agent 继承和列表展示；共享／远端命名空间不能混用本机校验。
 20. v2 用户插入成功与失败的真实回执、live 回显、多消息／工具／计划 ID、upsert 替换与 chunk 追加、null 清除、文件变化和原始字节终端流；跨进程重放 ID 一致。
-21. 手动／自动压缩的摘要与四种终态、v1 能力门控、v2 基线；notice 不入历史；session_info 与列表一致；上下文占用与费用不混淆。
+21. 手动／自动压缩的摘要、开始状态及完成／失败／取消终态、v1 能力门控、v2 基线；notice 不入历史；session_info 与列表一致；上下文占用与费用不混淆。
 22. prompt／配置提交／load／close／delete／fork 交错、两个进程恢复同一历史、分页期间 rename／创建、故障删除与 fork 半提交；actor panic／通道提前关闭能结束请求；不存在双 actor、漏清理或重复执行。
 23. client fs 四种组合、写入结果不确定、没有原子 CAS 时的内容冲突、共享 terminal-only 与远端 helper 通道、迟到 create、断连未确认 release；预览和权限等待的取消也受预算控制。
 24. 普通询问 fallback 结束回合后可继续、form／url 独立协商、秘密不经 form／聊天、MCP elicitation 转发、请求级认证交互及原连接 URL completion；登出后实际停止新凭据使用。
