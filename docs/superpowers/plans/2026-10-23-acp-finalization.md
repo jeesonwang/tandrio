@@ -31,7 +31,7 @@
 |4|vendor SDK incoming/outgoing/batch、acp sdk_transport/transport/gateway/limits、protocol 共享预算、typed handler 所有权接缝及 sampler HTTP 缓冲边界和预算测试 |
 |5|acp client_terminal/resources、必要 tools/mcp helper 生命周期接口、terminal测试 |
 |6|tools backends、acp client_fs/gateway/factory、mcp workspace transport、nanobuild config/acp_factory/service、后端测试 |
-|7|tools interaction/pattern/ask_user、acp interaction、mcp interaction/scope/client/transport，真实反向交互测试 |
+|7|tools interaction/pattern/ask_user、acp interaction/auth、nanobuild acp_auth/acp_login、mcp interaction/scope/client/transport及必要SDK诊断边界，真实反向交互测试 |
 |8|method_matrix/common/fixtures、全部实际红测试对应所有者、全 workspace clippy 必要修复 |
 |9|scripts/acp_interop.py/reference_client、真实IDE隔离driver、远端临时部署、docs/acp、原计划进度与24组证据 |
 
@@ -52,6 +52,8 @@
 ## Task 3: 写出回执、batch、子会话与 journal（ACP-04/06/12/13/14）
 
 执行拆分（总范围不变，全部通过才标Task3完成）：3A transport/batch/pending lifecycle与完整turn/setup所有权；3B exact-envelope事务、child回执与journal保额；3C实际history退出及Task3整合/stdio验证。各阶段顺序实现、独立审核，3B/3C不能以3A通过而延期出本轮。
+
+阶段状态：3A已通过独立审核及Fix1复审（`abdc3e7..26cd170`，固定Rust1.88关联83/83、同提交Linux20/20）；3B与3C继续执行，Task3整体尚未签收。
 
 - [ ] 同batch两session /help/prompt 不依赖10秒超时推进；gate仅保护精确response绑定/提交，不持锁等batchflush。
 - [ ] 最终response及fork/resume写出超时保留 TurnLease/lifecycle guard/tickets/source credit，实际写出或确认关闭才清理并释放；close可重试。
