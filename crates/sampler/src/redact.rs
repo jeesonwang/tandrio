@@ -1,6 +1,6 @@
 //! Secrets belong to the immutable request snapshot, never a global current
-//! provider. Raw errors exist only inside an attempt until classification is
-//! complete; this boundary projects safe errors before any event is published.
+//! provider. Raw diagnostics are request-local temporary data (retry reasons
+//! may live across backoff); only safe projections enter published events.
 use base64::Engine;
 use protocol::ProviderStateError;
 
@@ -67,11 +67,9 @@ impl ErrorRedactor {
         if value.is_empty() {
             return;
         }
-        // Use the same escape normalization for secrets and diagnostics;
-        // actual credentials may themselves contain literal backslashes.
-        if let Ok(normalized) = normalize_json_escapes(value) {
-            self.needles.push(normalized);
-        }
+        // Preserve the actual credential, including literal backslashes. Each
+        // decoded JSON string is matched before another layer is considered.
+        self.needles.push(value.to_string());
         let mut form = reqwest::Url::parse("https://redaction.invalid/").expect("constant URL");
         form.query_pairs_mut().append_pair("", value);
         let encoded = form
@@ -127,16 +125,18 @@ impl ErrorRedactor {
     }
 
     pub(crate) fn text(&self, value: &str) -> String {
-        // Canonicalize equivalent JSON escape sequences before matching. This
-        // handles partially escaped ASCII/Unicode and nested wrappers without
-        // enumerating exponentially many per-character representations.
-        let Ok(value) = normalize_json_escapes(value) else {
-            return "[provider diagnostic omitted: excessive escape nesting]".into();
-        };
-        // Single pass avoids processing replacement markers again when
-        // credentials overlap or are shorter than the marker.
+        self.project_text(value, 0).unwrap_or_else(|()| {
+            "[provider diagnostic omitted: ambiguous or excessive escape nesting]".into()
+        })
+    }
+
+    fn project_text(&self, value: &str, depth: usize) -> Result<String, ()> {
+        if depth > 16 {
+            return Err(());
+        }
         let mut safe = String::with_capacity(value.len());
         let mut offset = 0;
+        let mut run_start = 0;
         while offset < value.len() {
             let rest = &value[offset..];
             if let Some(secret) = self
@@ -144,15 +144,79 @@ impl ErrorRedactor {
                 .iter()
                 .find(|secret| encoded_starts_with(rest, secret))
             {
+                safe.push_str(&self.project_run(&value[run_start..offset], depth)?);
+                // This output is opaque: neither JSON decoding nor secret
+                // matching ever runs over the replacement marker again.
                 safe.push_str("[REDACTED]");
                 offset += secret.len();
+                run_start = offset;
+            } else if rest.starts_with(['{', '[', '"']) {
+                safe.push_str(&self.project_run(&value[run_start..offset], depth)?);
+                // A real JSON parser consumes the string's delimiters. Only
+                // its decoded contents are passed to the next matching layer;
+                // a trailing credential backslash cannot consume that quote.
+                let mut input =
+                    serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+                let parsed = input.next().ok_or(())?.map_err(|_| ())?;
+                let consumed = input.byte_offset();
+                let projected = self.project_json(parsed, depth + 1)?;
+                safe.push_str(&serde_json::to_string(&projected).map_err(|_| ())?);
+                offset += consumed;
+                run_start = offset;
             } else {
-                let ch = rest.chars().next().expect("nonempty suffix");
-                safe.push(ch);
-                offset += ch.len_utf8();
+                offset += rest.chars().next().ok_or(())?.len_utf8();
             }
         }
-        safe
+        safe.push_str(&self.project_run(&value[run_start..], depth)?);
+        Ok(safe)
+    }
+
+    fn project_run(&self, value: &str, depth: usize) -> Result<String, ()> {
+        // These runs contain no unconsumed JSON delimiter. Direct credential
+        // matches have already been removed, so decode one bounded layer and
+        // match again before trying any further layer.
+        match decode_json_escape_layer(value) {
+            Some(decoded) => self.project_text(&decoded, depth + 1),
+            None => Ok(value.to_string()),
+        }
+    }
+
+    fn project_json(
+        &self,
+        value: serde_json::Value,
+        depth: usize,
+    ) -> Result<serde_json::Value, ()> {
+        use serde_json::Value;
+        if depth > 16 {
+            return Err(());
+        }
+        match value {
+            Value::String(text) => self.project_text(&text, depth + 1).map(Value::String),
+            Value::Array(values) => values
+                .into_iter()
+                .map(|value| self.project_json(value, depth + 1))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::Array),
+            Value::Object(values) => values
+                .into_iter()
+                .map(|(key, value)| {
+                    Ok((
+                        self.project_text(&key, depth + 1)?,
+                        self.project_json(value, depth + 1)?,
+                    ))
+                })
+                .collect::<Result<serde_json::Map<_, _>, ()>>()
+                .map(Value::Object),
+            scalar => {
+                let text = scalar.to_string();
+                let projected = self.project_text(&text, depth + 1)?;
+                if projected == text {
+                    Ok(scalar)
+                } else {
+                    Ok(Value::String(projected))
+                }
+            }
+        }
     }
 
     pub(crate) fn error(&self, mut error: SamplingError) -> SamplingError {
@@ -257,23 +321,6 @@ fn decode_json_escape_layer(value: &str) -> Option<String> {
         }
     }
     changed.then_some(decoded)
-}
-
-fn normalize_json_escapes(value: &str) -> Result<String, ()> {
-    let mut normalized = value.to_string();
-    // Bound normalization work. If more layers remain, never publish the raw
-    // diagnostic; callers retain their already-classified typed error fields.
-    for _ in 0..16 {
-        match decode_json_escape_layer(&normalized) {
-            Some(decoded) => normalized = decoded,
-            None => return Ok(normalized),
-        }
-    }
-    if decode_json_escape_layer(&normalized).is_some() {
-        Err(())
-    } else {
-        Ok(normalized)
-    }
 }
 
 // Percent hex digits are case insensitive; credential bytes remain sensitive.

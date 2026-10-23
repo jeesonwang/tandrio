@@ -727,3 +727,63 @@ async fn provider_error_normalizes_literal_secret_escapes_and_bounds_nesting() {
     assert!(error.to_string().contains("diagnostic omitted"));
     assert!(!error.to_string().contains("0037"));
 }
+
+#[tokio::test]
+async fn provider_error_redacts_backslashes_at_json_string_boundaries() {
+    for backend in BACKENDS {
+        for key in [
+            r"boundary-private-903\",
+            r"\boundary-private-903",
+            r"boundary-\n-private-903",
+            r"boundary-\u0037-private-903",
+            "boundary-private-903\\\"",
+        ] {
+            for nested in [false, true] {
+                for unicode in [false, true] {
+                    let server = MockServer::start().await;
+                    let mut config = cfg(&server, backend);
+                    config.api_key = Some(key.into());
+                    let expected = format!("Bearer {key}");
+                    Mock::given(method("POST"))
+                        .respond_with(move |request: &wiremock::Request| {
+                            assert_eq!(
+                                request.headers.get("authorization").unwrap(),
+                                expected.as_str()
+                            );
+                            let received = request
+                                .headers
+                                .get("authorization")
+                                .unwrap()
+                                .to_str()
+                                .unwrap()
+                                .strip_prefix("Bearer ")
+                                .unwrap();
+                            let mut body =
+                                json!({"error": {"message": format!("rejected {received}")}})
+                                    .to_string();
+                            if unicode {
+                                body = body.replace("boundary", r"\u0062oundary");
+                            }
+                            if nested {
+                                body = json!({"error": body}).to_string();
+                            }
+                            ResponseTemplate::new(401).set_body_string(body)
+                        })
+                        .expect(1)
+                        .mount(&server)
+                        .await;
+                    let events = sample_config(config).await;
+                    let Some(SamplingEvent::Error { error, .. }) = events.last() else {
+                        panic!("missing error")
+                    };
+                    assert!(matches!(error, SamplingError::Auth { status: 401, .. }));
+                    assert_eq!(retries(&events), 0);
+                    assert!(
+                        !format!("{events:?}").contains("private-903"),
+                        "credential prefix escaped its JSON string boundary"
+                    );
+                }
+            }
+        }
+    }
+}

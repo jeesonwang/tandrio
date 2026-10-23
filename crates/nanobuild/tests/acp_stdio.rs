@@ -201,13 +201,14 @@ fn assert_conflicts(bin: &Path) {
 }
 
 fn write_config(state: &Path, base_url: &str, api_key: &str) {
+    let encoded_api_key = serde_json::to_string(api_key).unwrap();
     let dir = state.join(".nanobuild");
     std::fs::create_dir_all(&dir).unwrap();
     let text = format!(
         r#"
 api = "chat_completions"
 base_url = "{base_url}"
-api_key = "{api_key}"
+api_key = {encoded_api_key}
 auth_scheme = "bearer"
 model = "stdio-model"
 model_discovery = false
@@ -261,11 +262,35 @@ fn shutdown_report(stderr: &str) -> ShutdownReport {
 async fn provider_errors_never_publish_or_persist_request_secrets() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_nanobuild"));
     for version in [1, 2] {
-        for mode in ["http", "stream", "retry", "json_escape", "form_encoding"] {
+        for mode in [
+            "http",
+            "stream",
+            "retry",
+            "json_escape",
+            "form_encoding",
+            "slash_trailing",
+            "slash_leading",
+            "slash_internal",
+            "slash_unicode",
+            "slash_nested",
+        ] {
             let state = tempfile::tempdir().unwrap();
             let cwd = state.path().join("workspace");
             std::fs::create_dir_all(&cwd).unwrap();
-            let scripts = if mode == "json_escape" || mode == "form_encoding" {
+            let key = match mode {
+                "slash_trailing" | "slash_nested" => r"boundary-private-903\",
+                "slash_leading" => r"\boundary-private-903",
+                "slash_internal" => r"boundary-\n-private-903",
+                "slash_unicode" => r"boundary-\u0037-private-903\",
+                _ => "K7",
+            };
+            let scripts = if mode.starts_with("slash_") {
+                vec![Script::BoundaryProviderError {
+                    key: key.into(),
+                    nested: mode == "slash_nested",
+                    unicode: mode == "slash_unicode",
+                }]
+            } else if mode == "json_escape" || mode == "form_encoding" {
                 vec![Script::EncodedProviderError {
                     json_escape: mode == "json_escape",
                 }]
@@ -287,7 +312,6 @@ async fn provider_errors_never_publish_or_persist_request_secrets() {
                 }]
             };
             let mock = Mock::spawn_with(scripts).await;
-            let key = "K7";
             let header = "fixture-header-private-731";
             let query = if mode == "form_encoding" {
                 "private~*token+value"
@@ -380,6 +404,7 @@ async fn provider_errors_never_publish_or_persist_request_secrets() {
                 r"K\u0037",
                 r"K\\u0037",
                 "private%7E*token%2Bvalue",
+                "private-903",
             ] {
                 assert!(
                     stdout.iter().all(|line| !line.contains(secret)),
@@ -604,8 +629,18 @@ enum Script {
     Raw(String),
     Text(String),
     Hang,
-    ProviderError { stream: bool, retry: bool },
-    EncodedProviderError { json_escape: bool },
+    ProviderError {
+        stream: bool,
+        retry: bool,
+    },
+    EncodedProviderError {
+        json_escape: bool,
+    },
+    BoundaryProviderError {
+        key: String,
+        nested: bool,
+        unicode: bool,
+    },
 }
 
 struct Mock {
@@ -705,6 +740,32 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
     mock.chat.fetch_add(1, Ordering::SeqCst);
     let script = mock.scripts.lock().unwrap().pop_front();
     match script {
+        Some(Script::BoundaryProviderError {
+            key,
+            nested,
+            unicode,
+        }) => {
+            let auth = headers
+                .iter()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim())
+                })
+                .expect("actual authorization");
+            assert_eq!(auth, format!("Bearer {key}"));
+            let received = auth.strip_prefix("Bearer ").unwrap();
+            let mut body =
+                json!({"error": {"message": format!("rejected {received}")}}).to_string();
+            if unicode {
+                body = body.replace("boundary", r"\u0062oundary");
+            }
+            if nested {
+                body = json!({"error": body}).to_string();
+            }
+            let response = format!("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            write_bytes(&mut socket, response.as_bytes()).await
+        }
         Some(Script::EncodedProviderError { json_escape }) => {
             assert!(headers
                 .iter()
