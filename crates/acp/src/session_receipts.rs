@@ -1,0 +1,456 @@
+//! Lifecycle-owned response obligations. Waiters hold weak service links only.
+use super::*;
+use crate::resources::TurnLease;
+use crate::sdk_transport::{WriteReceipt, WriteTicket};
+use crate::session::TurnGuard;
+use crate::transport::RpcToken;
+
+#[derive(Default)]
+pub(crate) struct ReceiptOwner {
+    _turn: Option<TurnGuard>,
+    _lease: Option<TurnLease>,
+    _foreground: Option<crate::session::ForegroundOwner>,
+    setup: Option<SessionSetup>,
+}
+
+impl ReceiptOwner {
+    pub(crate) fn turn(turn: TurnGuard) -> Self {
+        Self {
+            _turn: Some(turn),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn lease(lease: TurnLease) -> Self {
+        Self {
+            _lease: Some(lease),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn foreground(owner: crate::session::ForegroundOwner) -> Self {
+        Self {
+            _foreground: Some(owner),
+            ..Self::default()
+        }
+    }
+    pub(crate) fn setup(setup: SessionSetup) -> Self {
+        Self {
+            setup: Some(setup),
+            ..Self::default()
+        }
+    }
+}
+
+struct ReceiptState {
+    owners: Vec<ReceiptOwner>,
+    tickets: Option<Vec<WriteTicket>>,
+    written: bool,
+    closing: bool,
+    operation_active: bool,
+    batch: Option<agent_client_protocol::ResponseBatchId>,
+}
+
+pub(super) struct ReceiptEntry {
+    id: RpcToken,
+    session: String,
+    state: Mutex<ReceiptState>,
+    changed: Arc<tokio::sync::Notify>,
+    close: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Default)]
+pub(super) struct PendingReceipts {
+    entries: Mutex<HashMap<u64, Arc<ReceiptEntry>>>,
+    stop: tokio_util::sync::CancellationToken,
+}
+
+pub(crate) struct ReceiptOperation {
+    service: ServiceLink,
+    id: RpcToken,
+}
+
+impl Drop for ReceiptOperation {
+    fn drop(&mut self) {
+        if let Some(service) = self.service.upgrade() {
+            service.finish_receipt_operation(self.id);
+        }
+    }
+}
+
+impl Drop for PendingReceipts {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl SessionLifecycleService {
+    pub(crate) fn receipt_operation(&self, id: RpcToken) -> ReceiptOperation {
+        ReceiptOperation {
+            service: self.link(),
+            id,
+        }
+    }
+
+    /// Register real ownership before the first cancellation point.
+    pub(crate) fn retain_receipt(&self, id: RpcToken, session: &str, owner: ReceiptOwner) {
+        let operation_active = owner._foreground.is_some() || owner._turn.is_some();
+        let mut entries = self
+            .inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts");
+        if let Some(entry) = entries.get(&id.raw()) {
+            entry.state.lock().expect("receipt").owners.push(owner);
+            return;
+        }
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let close = entries
+            .values()
+            .find(|entry| entry.session == session)
+            .map(|entry| entry.close.clone())
+            .unwrap_or_default();
+        entries.insert(
+            id.raw(),
+            Arc::new(ReceiptEntry {
+                id,
+                session: session.into(),
+                state: Mutex::new(ReceiptState {
+                    owners: vec![owner],
+                    tickets: None,
+                    written: false,
+                    closing: false,
+                    operation_active,
+                    batch: None,
+                }),
+                changed: changed.clone(),
+                close,
+            }),
+        );
+        drop(entries);
+        let service = self.link();
+        let control = self.inner.links.outbox.control();
+        let stop = self.inner.receipts.stop.clone();
+        tokio::spawn(async move {
+            loop {
+                let changed = changed.notified();
+                let Some((tickets, written)) = service
+                    .upgrade()
+                    .and_then(|service| service.receipt_progress(id))
+                else {
+                    return;
+                };
+                if written {
+                    return;
+                }
+                let completion = async {
+                    if let Some(tickets) = tickets {
+                        for ticket in tickets {
+                            if let WriteReceipt::TransportEnded(reason) =
+                                control.wait_receipt(ticket).await
+                            {
+                                return WriteReceipt::TransportEnded(reason);
+                            }
+                        }
+                        WriteReceipt::Written
+                    } else {
+                        WriteReceipt::TransportEnded(control.wait_termination().await)
+                    }
+                };
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = changed => continue,
+                    receipt = completion => {
+                        if let Some(service) = service.upgrade() {
+                            match receipt {
+                                WriteReceipt::Written => service.receipt_written(id),
+                                WriteReceipt::TransportEnded(_) => {
+                                    // Admission and actor execution must be stopped before
+                                    // dropping a turn lease can send ReleaseTurn.
+                                    if let Some(cell) = service.receipt_cell(id) {
+                                        if !matches!(tokio::time::timeout(service.inner.limits.cleanup_hard, cell.seal_transport_ended()).await, Ok(Ok(()))) { return; }
+                                    }
+                                    service.receipt_terminated(id);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn receipt_progress(&self, id: RpcToken) -> Option<(Option<Vec<WriteTicket>>, bool)> {
+        let entries = self
+            .inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts");
+        let state = entries.get(&id.raw())?.state.lock().expect("receipt");
+        Some((state.tickets.clone(), state.written))
+    }
+
+    fn receipt_cell(&self, id: RpcToken) -> Option<SessionCell> {
+        let session = self
+            .inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts")
+            .get(&id.raw())?
+            .session
+            .clone();
+        self.session(&session)
+    }
+
+    pub(crate) fn submit_receipt(&self, id: RpcToken, tickets: Vec<WriteTicket>) {
+        if let Some(entry) = self
+            .inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts")
+            .get(&id.raw())
+        {
+            entry.state.lock().expect("receipt").tickets = Some(tickets);
+            entry.changed.notify_waiters();
+        }
+    }
+
+    pub(crate) fn bind_receipt_batch(
+        &self,
+        id: RpcToken,
+        batch: Option<agent_client_protocol::ResponseBatchId>,
+    ) {
+        if let Some(entry) = self
+            .inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts")
+            .get(&id.raw())
+        {
+            entry.state.lock().expect("receipt").batch = batch;
+        }
+    }
+
+    pub(crate) fn finish_unstarted_receipt(&self, id: RpcToken) {
+        let removed = {
+            let mut entries = self
+                .inner
+                .receipts
+                .entries
+                .lock()
+                .expect("pending receipts");
+            let removable = entries.get(&id.raw()).is_some_and(|entry| {
+                let state = entry.state.lock().expect("receipt");
+                !state.closing && state.tickets.is_none()
+            });
+            if removable {
+                entries.remove(&id.raw())
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = removed {
+            entry.changed.notify_waiters();
+        }
+    }
+
+    pub(crate) fn finish_ready_receipt(&self, id: RpcToken) {
+        match self.receipt_progress(id) {
+            Some((Some(tickets), _))
+                if tickets.iter().all(|ticket| {
+                    self.inner
+                        .links
+                        .outbox
+                        .control()
+                        .ticket_flush(*ticket)
+                        .is_some()
+                }) =>
+            {
+                self.receipt_written(id)
+            }
+            Some((None, _)) => self.finish_unstarted_receipt(id),
+            _ => {}
+        }
+    }
+
+    /// A peer may send its next request after flush but before the weak watcher runs.
+    /// Admission only settles exact Written entries whose operation has ended.
+    pub(crate) fn settle_written_receipts(&self, session: &str) {
+        let control = self.inner.links.outbox.control();
+        let ready = {
+            let entries = self
+                .inner
+                .receipts
+                .entries
+                .lock()
+                .expect("pending receipts");
+            entries
+                .values()
+                .filter_map(|entry| {
+                    let state = entry.state.lock().expect("receipt");
+                    (entry.session == session
+                        && !state.operation_active
+                        && !state.closing
+                        && state.tickets.as_ref().is_some_and(|tickets| {
+                            tickets
+                                .iter()
+                                .all(|ticket| control.ticket_flush(*ticket).is_some())
+                        }))
+                    .then_some(entry.id)
+                })
+                .collect::<Vec<_>>()
+        };
+        for id in ready {
+            self.receipt_written(id);
+        }
+    }
+
+    pub(crate) fn finish_receipt_operation(&self, id: RpcToken) {
+        {
+            let entries = self
+                .inner
+                .receipts
+                .entries
+                .lock()
+                .expect("pending receipts");
+            let Some(entry) = entries.get(&id.raw()) else {
+                return;
+            };
+            entry.state.lock().expect("receipt").operation_active = false;
+        }
+        if let Some((Some(tickets), _)) = self.receipt_progress(id) {
+            if tickets.iter().all(|ticket| {
+                self.inner
+                    .links
+                    .outbox
+                    .control()
+                    .ticket_flush(*ticket)
+                    .is_some()
+            }) {
+                self.receipt_written(id);
+            }
+        }
+    }
+
+    fn receipt_written(&self, id: RpcToken) {
+        let removed = {
+            let mut entries = self
+                .inner
+                .receipts
+                .entries
+                .lock()
+                .expect("pending receipts");
+            let Some(entry) = entries.get(&id.raw()) else {
+                return;
+            };
+            {
+                let mut state = entry.state.lock().expect("receipt");
+                state.written = true;
+                if state.closing || state.operation_active {
+                    return;
+                }
+            }
+            entries.remove(&id.raw())
+        };
+        if let Some(entry) = removed {
+            let activate = entry
+                .state
+                .lock()
+                .expect("receipt")
+                .owners
+                .iter()
+                .any(|owner| owner.setup.is_some());
+            if activate {
+                if let Some(cell) = self.session(&entry.session) {
+                    cell.activate_live();
+                }
+            }
+            drop(entry);
+        }
+    }
+
+    fn receipt_terminated(&self, id: RpcToken) {
+        let removed = self
+            .inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts")
+            .remove(&id.raw());
+        drop(removed);
+    }
+
+    pub(super) fn pending_close_entry(&self, session: &str) -> Option<Arc<ReceiptEntry>> {
+        self.inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts")
+            .iter()
+            .filter(|(_, entry)| entry.session == session)
+            .min_by_key(|(key, _)| **key)
+            .map(|(_, entry)| entry.clone())
+    }
+
+    pub(super) fn finish_receipt_cleanup(&self, session: &str) {
+        let removed = {
+            let mut entries = self
+                .inner
+                .receipts
+                .entries
+                .lock()
+                .expect("pending receipts");
+            let keys: Vec<_> = entries
+                .iter()
+                .filter(|(_, entry)| entry.session == session)
+                .map(|(key, _)| *key)
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| entries.remove(&key))
+                .collect::<Vec<_>>()
+        };
+        drop(removed);
+    }
+}
+
+impl ReceiptEntry {
+    pub(super) fn close_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.close.clone()
+    }
+
+    pub(super) fn begin_close(
+        &self,
+        control: &crate::SdkTransportControl,
+        batch: Option<agent_client_protocol::ResponseBatchId>,
+    ) -> AcpResult<Option<Arc<tokio::sync::OwnedMutexGuard<()>>>> {
+        let mut state = self.state.lock().expect("receipt");
+        state.closing = true;
+        let same_batch = batch.is_some() && batch == state.batch;
+        let setup_pending = state.owners.iter().any(|owner| owner.setup.is_some());
+        let unconfirmed = match &state.tickets {
+            Some(tickets) => {
+                (same_batch || setup_pending)
+                    && tickets
+                        .iter()
+                        .any(|ticket| control.ticket_flush(*ticket).is_none())
+            }
+            None => same_batch && (state.operation_active || setup_pending),
+        };
+        if control.termination().is_none() && unconfirmed {
+            // A close in the same batch must submit its own response immediately.
+            return Err(ProtocolError::internal(
+                "response write unconfirmed; retry close",
+            ));
+        }
+        Ok(state.owners.iter().find_map(|owner| {
+            owner
+                .setup
+                .as_ref()
+                .and_then(|setup| setup.lifecycle_guard.clone())
+        }))
+    }
+}

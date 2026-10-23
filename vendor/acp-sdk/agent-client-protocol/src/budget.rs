@@ -35,6 +35,15 @@ pub struct FlushAccount {
     pub others: usize,
 }
 
+/// Completion published only by the owner of the physical outgoing driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportTermination {
+    /// The physical sink acknowledged close.
+    Closed,
+    /// An unrecoverable physical output error ended the writer.
+    Failed,
+}
+
 /// Process-neutral accounting. Implementations own the quota.
 pub trait TransportBudgetHook: Send + Sync {
     /// Reserve `bytes` before they sit in an SDK queue or batch aggregate.
@@ -57,6 +66,12 @@ pub trait TransportBudgetHook: Send + Sync {
     /// The frame will not be written. Release the same admissions `flushed` would pop.
     fn discarded(&self, account: &FlushAccount) {
         let _ = account;
+    }
+
+    /// The physical outgoing driver finished. Cancellation and future drop
+    /// must not publish this receipt.
+    fn transport_terminated(&self, reason: TransportTermination) {
+        let _ = reason;
     }
 
     /// Reserve shared content bytes before an inbound line is parsed. `Ok(0)` means no hold.

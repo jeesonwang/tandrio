@@ -78,6 +78,17 @@ impl AcpTestRig {
         home: tempfile::TempDir,
         namespace: &str,
     ) -> Self {
+        Self::start_with_write_gate(version, limits, factory, home, namespace, None).await
+    }
+
+    pub async fn start_with_write_gate(
+        version: ProtocolFlavor,
+        limits: ServerLimits,
+        factory: Arc<dyn SessionFactory>,
+        home: tempfile::TempDir,
+        namespace: &str,
+        gate: Option<Arc<super::write_gate::FinalGate>>,
+    ) -> Self {
         let cwd = home.path().join("workspace");
         std::fs::create_dir_all(&cwd).expect("workspace");
         let storage = SessionStorageLayout {
@@ -105,7 +116,15 @@ impl AcpTestRig {
             let read = agent_read.compat();
             let write = agent_write.compat_write();
             let _ = ready_tx.send(());
-            let _ = gateway_task.serve_streams(read, write).await;
+            if let Some(gate) = gate {
+                let write = super::write_gate::ResponseWriter {
+                    writer: write,
+                    gate,
+                };
+                let _ = gateway_task.serve_streams(read, write).await;
+            } else {
+                let _ = gateway_task.serve_streams(read, write).await;
+            }
         });
         ready_rx.await.expect("gateway task did not start");
         Self {

@@ -353,6 +353,7 @@ impl SessionCell {
         self.inner.pump_stop.is_cancelled()
     }
     pub(crate) fn activate_live(&self) {
+        if self.inner.closed.load(Ordering::SeqCst) { return; }
         self.inner.live_ready.store(true, Ordering::SeqCst);
         self.inner.live_notify.notify_waiters();
     }
@@ -421,6 +422,9 @@ impl SessionCell {
     }
 
     pub(crate) fn enter_mutation(&self) -> AcpResult<Option<tokio::sync::OwnedMutexGuard<()>>> {
+        if let Ok(service) = self.receipt_service() {
+            service.settle_written_receipts(&self.native_id());
+        }
         self.inner
             .lifecycle_gate
             .lock()
@@ -474,6 +478,14 @@ impl SessionCell {
                 > 0
     }
 
+    pub(crate) async fn seal_transport_ended(&self) -> AcpResult<()> {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.cancel.cancel();
+        self.inner.turn_cancel.lock().expect("turn cancel").cancel();
+        self.inner.handle.shutdown_subagents().await.map_err(|error| ProtocolError::internal(error.to_string()))?;
+        self.inner.handle.shutdown().await.map_err(ProtocolError::internal)
+    }
+
     pub async fn close(&self) -> AcpResult<crate::CleanupReport> {
         self.clear_rewind_choice();
         self.inner.closed.store(true, Ordering::SeqCst);
@@ -508,7 +520,12 @@ impl SessionCell {
         // its source guards on failure; a later close can confirm and retry.
         {
             let mut failed = self.inner.failed_consumer.lock().await;
-            if let Some((rx, tickets, held)) = failed.as_mut() {
+            if self.inner.links.outbox.control().termination().is_some() {
+                // The actor and physical writer are both finished. Discarding
+                // the retained source is now failure cleanup, never Written.
+                failed.take();
+                self.inner.consumer_transport_pending.store(false, Ordering::SeqCst);
+            } else if let Some((rx, tickets, held)) = failed.as_mut() {
                 if let Some(held) = held {
                     // The actor sender is already stopped, so this scan cannot race
                     // another enqueue. Events that arrived during re-admit stay here.
@@ -832,15 +849,14 @@ impl SessionCell {
         );
     }
 
+    fn receipt_service(&self) -> AcpResult<crate::SessionLifecycleService> {
+        self.inner.service.lock().expect("service").as_ref().and_then(|link| link.upgrade())
+            .ok_or_else(|| ProtocolError::internal("session receipt owner unavailable"))
+    }
+
     pub(crate) fn fail_reply(&self, rpc: RpcToken, error: ProtocolError) {
-        if let Some(reply) = self
-            .inner
-            .replies
-            .lock()
-            .expect("replies")
-            .remove(&rpc.raw())
-        {
-            let _ = (reply.send)(Err(error));
+        if self.inner.replies.lock().expect("replies").contains_key(&rpc.raw()) {
+            let _ = self.submit_reply(rpc, Err(error), Vec::new());
         }
     }
 
@@ -937,7 +953,6 @@ impl SessionCell {
                         Ok(v1::PromptResponse::new(v1::StopReason::Cancelled)),
                         None,
                         Vec::new(),
-                        None,
                     )
                     .await;
             }
@@ -984,6 +999,7 @@ impl SessionCell {
                 });
             },
         );
+        self.receipt_service()?.retain_receipt(rpc, &self.inner.handle.session_id(), crate::session_lifecycle::ReceiptOwner::lease(lease));
         match accepted_rx.await {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
@@ -993,7 +1009,6 @@ impl SessionCell {
                         Err(ProtocolError::internal(error.to_string())),
                         Some(&mut events),
                         Vec::new(),
-                        Some(lease),
                     )
                     .await;
             }
@@ -1004,7 +1019,6 @@ impl SessionCell {
                         Err(ProtocolError::internal("prompt receipt closed")),
                         Some(&mut events),
                         Vec::new(),
-                        Some(lease),
                     )
                     .await;
             }
@@ -1016,7 +1030,6 @@ impl SessionCell {
             turn_cancel,
             outcome_rx,
             &mut events,
-            lease,
         )
         .await
     }
@@ -1027,19 +1040,21 @@ impl SessionCell {
         &self,
         request: crate::content::RawV2PromptRequest,
         rpc: RpcToken,
+        batch: Option<agent_client_protocol::ResponseBatchId>,
     ) -> AcpResult<()> {
         // Queued prompts share the session's one slot. A new slot is taken only
         // when this prompt is the one that will run.
         let share = self.share_foreground()?;
+        self.receipt_service()?.bind_receipt_batch(share.rpc, batch);
         if self.v2_cancelled(rpc) {
             self.reply_v2(rpc, Err(cancelled_error()))?;
-            drop(share);
+            share.finish();
             return Ok(());
         }
         self.ensure_pump().await;
         if self.v2_cancelled(rpc) {
             self.reply_v2(rpc, Err(cancelled_error()))?;
-            drop(share);
+            share.finish();
             return Ok(());
         }
         let generation = self.inner.messages.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1113,7 +1128,7 @@ impl SessionCell {
         };
         let release_id = message_id.clone();
         let handle = Arc::clone(&self.inner.handle);
-        let mut lease = TurnLease::hold(
+        let lease = TurnLease::hold(
             self.inner.owner.clone(),
             message_id.clone(),
             generation,
@@ -1123,6 +1138,7 @@ impl SessionCell {
                 });
             },
         );
+        share.hold_lease(lease);
         tokio::pin!(accepted_rx);
         let accepted = tokio::select! {
             biased;
@@ -1141,16 +1157,14 @@ impl SessionCell {
                     ProtocolError::internal("prompt was not inserted")
                 };
                 self.reply_v2(rpc, Err(error))?;
-                drop(lease);
-                drop(share);
+                share.finish();
                 return Ok(());
             }
             Ok(Err(PromptInsertError::CommitUnknown)) => {
                 self.forget_waiter(&message_id);
                 self.abandon_v2(rpc);
                 (self.inner.links.close_connection)();
-                drop(lease);
-                drop(share);
+                share.hold_unfinished();
                 return Ok(());
             }
             Err(_) => {
@@ -1161,17 +1175,16 @@ impl SessionCell {
                     ProtocolError::internal("prompt receipt closed")
                 };
                 self.reply_v2(rpc, Err(error))?;
-                drop(lease);
-                drop(share);
+                share.hold_unfinished();
                 return Ok(());
             }
         }
-        let tickets = match done_rx.await {
+        match done_rx.await {
             Ok(TurnDone::Finished(done)) => {
+                share.submitted(&done.tickets);
                 let barrier = self.inner.links.outbox.barrier(&done.tickets).await;
                 let _ = done.ack.send(barrier.is_ok());
                 if let Err(error) = barrier {
-                    lease.disarm();
                     share.hold_unfinished();
                     return Err(error);
                 }
@@ -1179,25 +1192,22 @@ impl SessionCell {
             Ok(TurnDone::TerminalUnsent) => {
                 // Idle never reached the client. Keep the session slot and do
                 // not ReleaseTurn, or the shell starts the next queued prompt.
-                lease.disarm();
                 share.hold_unfinished();
                 return Ok(());
             }
             Err(_) => {
-                drop(lease);
-                drop(share);
+                share.hold_unfinished();
                 return Ok(());
             }
         };
-        let _ = tickets;
-        drop(lease);
-        drop(share);
+        share.finish();
         Ok(())
     }
 
     /// Hold one connection foreground slot for this session's running turn and
     /// its queue. A prompt that only waits does not take another slot.
     fn share_foreground(&self) -> AcpResult<ForegroundShare> {
+        let service = self.receipt_service()?;
         let _mutation = self.enter_mutation()?;
         if self.inner.closed.load(Ordering::SeqCst) {
             return Err(ProtocolError::invalid_request("session is closed"));
@@ -1218,8 +1228,14 @@ impl SessionCell {
         }
         gate.inflight = 1;
         self.inner.busy.store(true, Ordering::SeqCst);
+        drop(gate);
+        let rpc = RpcToken::fresh();
+        service.retain_receipt(rpc, &self.inner.handle.session_id(), crate::session_lifecycle::ReceiptOwner::foreground(ForegroundOwner { inner: Arc::clone(&self.inner) }));
         Ok(ForegroundShare {
             inner: Arc::clone(&self.inner),
+            service: service.link(),
+            rpc,
+            started: AtomicBool::new(false),
         })
     }
 
@@ -1925,7 +1941,6 @@ impl SessionCell {
         turn_cancel: CancellationToken,
         outcome_rx: oneshot::Receiver<TurnOutcome>,
         events: &mut EventHold<'_>,
-        lease: TurnLease,
     ) -> AcpResult<()> {
         let outcome_rx = outcome_rx;
         tokio::pin!(outcome_rx);
@@ -1949,7 +1964,6 @@ impl SessionCell {
                                 Err(ProtocolError::internal("session actor closed")),
                                 Some(events),
                                 tickets,
-                                Some(lease),
                             ).await;
                         }
                     }
@@ -1961,7 +1975,6 @@ impl SessionCell {
                             Err(ProtocolError::internal("session actor closed")),
                             Some(events),
                             tickets,
-                            Some(lease),
                         ).await;
                     };
 
@@ -1997,13 +2010,13 @@ impl SessionCell {
                         Err(error) => {
                             tickets.extend(std::mem::take(&mut *self.inner.failed_config_tickets.lock().expect("failed config tickets")));
                             return self
-                                .finish(rpc, Err(error), Some(events), tickets, Some(lease))
+                                .finish(rpc, Err(error), Some(events), tickets)
                                 .await;
                         }
                     };
                     if let Err(error) = prepare_root_event(&self.inner, &event) {
                         return self
-                            .finish(rpc, Err(error), Some(events), tickets, Some(lease))
+                            .finish(rpc, Err(error), Some(events), tickets)
                             .await;
                     }
                     for update in updates {
@@ -2017,7 +2030,6 @@ impl SessionCell {
                                         Err(error),
                                         Some(events),
                                         tickets,
-                                        Some(lease),
                                     )
                                     .await;
                             }
@@ -2025,7 +2037,7 @@ impl SessionCell {
                     }
                     if let Err(error) = commit_pending_fallbacks(&self.inner, &mut tickets).await {
                         return self
-                            .finish(rpc, Err(error), Some(events), tickets, Some(lease))
+                            .finish(rpc, Err(error), Some(events), tickets)
                             .await;
                     }
                 }
@@ -2042,7 +2054,6 @@ impl SessionCell {
                     Err(ProtocolError::internal("turn ended without an outcome")),
                     Some(events),
                     tickets,
-                    Some(lease),
                 )
                 .await;
         };
@@ -2053,7 +2064,7 @@ impl SessionCell {
         let response = classify_stop(&outcome, cause.as_ref(), turn_cancel.is_cancelled())
             .map(v1::PromptResponse::new);
         let finished = self
-            .finish(rpc, response, Some(events), tickets, Some(lease))
+            .finish(rpc, response, Some(events), tickets)
             .await;
         if undelivered_terminal {
             (self.inner.links.close_connection)();
@@ -2121,25 +2132,32 @@ impl SessionCell {
         result: Result<v1::PromptResponse, ProtocolError>,
         events: Option<&mut EventHold<'_>>,
         tickets: Vec<WriteTicket>,
-        lease: Option<TurnLease>,
     ) -> AcpResult<()> {
         let barrier = self.inner.links.outbox.barrier(&tickets).await;
         if let Some(events) = events {
             if barrier.is_ok() {
                 events.finish_all();
             } else {
-                events.unconfirmed(tickets);
+                events.unconfirmed(tickets.clone());
             }
         }
         if let Err(error) = barrier {
             consumer_fault(&self.inner, error.clone());
-            if let Some(mut lease) = lease {
-                lease.disarm();
-            }
-            self.send_reply(rpc, Err(error.clone()))?;
+            self.submit_reply(rpc, Err(error.clone()), tickets)?;
             return Err(error);
         }
         let _gate = self.inner.links.response_gate.lock().await;
+        let ticket = self.submit_reply(rpc, result, Vec::new())?;
+        drop(_gate);
+        self.inner.links.outbox.written(ticket).await
+    }
+
+    fn submit_reply(
+        &self,
+        rpc: RpcToken,
+        result: Result<v1::PromptResponse, ProtocolError>,
+        mut tickets: Vec<WriteTicket>,
+    ) -> AcpResult<WriteTicket> {
         let wire_id = self
             .inner
             .replies
@@ -2147,13 +2165,15 @@ impl SessionCell {
             .expect("replies")
             .get(&rpc.raw())
             .map(|pending| pending.wire_id.clone())
-            .unwrap_or_default();
+            .ok_or_else(|| ProtocolError::internal("prompt reply was already sent"))?;
         let ticket = self.inner.links.outbox.enqueue_reply(rpc, &wire_id)?;
-        self.send_reply(rpc, result)?;
-        self.inner.links.outbox.written(ticket).await?;
-        drop(_gate);
-        drop(lease);
-        Ok(())
+        if let Err(error) = self.send_reply(rpc, result) {
+            self.inner.links.outbox.release_unsent(ticket);
+            return Err(error);
+        }
+        tickets.push(ticket);
+        self.receipt_service()?.submit_receipt(rpc, tickets);
+        Ok(ticket)
     }
 
     fn send_reply(
@@ -2450,9 +2470,11 @@ impl SessionCell {
         &self,
         done_rx: oneshot::Receiver<TurnDone>,
         failure: &str,
+        share: Option<&ForegroundShare>,
     ) -> AcpResult<()> {
         match done_rx.await {
             Ok(TurnDone::Finished(done)) => {
+                if let Some(share) = share { share.submitted(&done.tickets); }
                 let barrier = self.inner.links.outbox.barrier(&done.tickets).await;
                 let _ = done.ack.send(barrier.is_ok());
                 barrier.map_err(|_| ProtocolError::internal(failure.to_string()))
@@ -2499,18 +2521,19 @@ impl SessionCell {
             Err(error) => {
                 // Confirm the echo before dropping its waiter, or the pump faults the session.
                 let _ = self
-                    .finish_waited_turn(echo_done, "queue echo was not written")
+                    .finish_waited_turn(echo_done, "queue echo was not written", None)
                     .await;
                 self.inner.handle.queue_remove(run_id);
                 self.inner.handle.release_local(prompt_id, false);
                 return Err(error);
             }
         };
+        share.started.store(true, Ordering::SeqCst);
         if let Err(error) = self
-            .finish_waited_turn(echo_done, "queue echo was not written")
+            .finish_waited_turn(echo_done, "queue echo was not written", None)
             .await
         {
-            drop(share);
+            share.hold_unfinished();
             self.inner.handle.queue_remove(run_id);
             self.inner.handle.release_local(prompt_id, false);
             return Err(error);
@@ -2518,13 +2541,13 @@ impl SessionCell {
         let run_done = match self.register_turn_wait(&run_id) {
             Ok(done) => done,
             Err(error) => {
-                drop(share);
+                share.finish();
                 self.inner.handle.queue_remove(run_id);
                 self.inner.handle.release_local(prompt_id, false);
                 return Err(error);
             }
         };
-        let mut lease = TurnLease::hold(self.inner.owner.clone(), run_id, 0, {
+        let lease = TurnLease::hold(self.inner.owner.clone(), run_id, 0, {
             let handle = Arc::clone(&self.inner.handle);
             let release_id = format!("{prompt_id}-run");
             move || {
@@ -2533,17 +2556,16 @@ impl SessionCell {
                 })
             }
         });
+        share.hold_lease(lease);
         self.inner.handle.release_local(prompt_id, true);
         if let Err(error) = self
-            .finish_waited_turn(run_done, "queue model turn was not written")
+            .finish_waited_turn(run_done, "queue model turn was not written", Some(&share))
             .await
         {
-            lease.disarm();
-            drop(share);
+            share.hold_unfinished();
             return Err(error);
         }
-        drop(lease);
-        drop(share);
+        share.finish();
         Ok(())
     }
 
@@ -2597,7 +2619,6 @@ impl SessionCell {
                         Err(ProtocolError::internal("prompt was not inserted")),
                         None,
                         Vec::new(),
-                        None,
                     )
                     .await;
             }
@@ -2663,7 +2684,6 @@ impl SessionCell {
                 failed.map_or(Ok(v1::PromptResponse::new(v1::StopReason::EndTurn)), Err),
                 Some(&mut events),
                 tickets,
-                None,
             )
             .await;
         if undelivered_terminal {
@@ -2708,6 +2728,7 @@ impl SessionCell {
                 prepared.client_submission,
             )
             .map_err(ProtocolError::internal)?;
+        share.started.store(true, Ordering::SeqCst);
         match accepted.await {
             Ok(Ok(accepted)) => {
                 self.reply_v2(rpc, Ok(v2::PromptResponse::new(accepted.message_id)))?;
@@ -2716,20 +2737,20 @@ impl SessionCell {
                 self.clear_lifecycle_hold();
                 self.forget_waiter(&message_id);
                 self.reply_v2(rpc, Err(ProtocolError::internal("prompt was not inserted")))?;
-                drop(share);
+                share.finish();
                 return Ok(());
             }
             Ok(Err(chat::PromptInsertError::CommitUnknown)) => {
                 self.forget_waiter(&message_id);
                 self.abandon_v2(rpc);
                 (self.inner.links.close_connection)();
-                drop(share);
+                share.hold_unfinished();
                 return Ok(());
             }
             Err(_) => {
                 self.forget_waiter(&message_id);
                 self.reply_v2(rpc, Err(ProtocolError::internal("prompt receipt closed")))?;
-                drop(share);
+                share.hold_unfinished();
                 return Ok(());
             }
         }
@@ -2744,6 +2765,7 @@ impl SessionCell {
         }
         let written = match done_rx.await {
             Ok(TurnDone::Finished(done)) => {
+                share.submitted(&done.tickets);
                 let barrier = self.inner.links.outbox.barrier(&done.tickets).await;
                 let _ = done.ack.send(barrier.is_ok());
                 barrier
@@ -2763,11 +2785,11 @@ impl SessionCell {
                 (self.inner.links.close_connection)();
             }
             self.inner.handle.release_local(message_id, false);
-            drop(share);
+            share.finish();
             return Ok(());
         }
         self.finish_deferred(message_id, deferred).await;
-        drop(share);
+        share.finish();
         Ok(())
     }
 
@@ -2990,18 +3012,58 @@ impl Default for V2Foreground {
     }
 }
 
+#[cfg(test)]
+#[path = "session_receipt_tests.rs"]
+mod receipt_owner_tests;
+
 struct ForegroundShare {
+    inner: Arc<SessionInner>,
+    service: crate::session_lifecycle::ServiceLink,
+    rpc: RpcToken,
+    started: AtomicBool,
+}
+
+pub(crate) struct ForegroundOwner {
     inner: Arc<SessionInner>,
 }
 
 impl ForegroundShare {
-    /// Idle was not delivered. Keep this session's foreground slot.
-    fn hold_unfinished(self) {
-        std::mem::forget(self);
+    /// The actual share is already held by LifecycleInner, even if this handle drops.
+    fn hold_unfinished(self) {}
+
+    fn hold_lease(&self, lease: TurnLease) {
+        self.started.store(true, Ordering::SeqCst);
+        if let Some(service) = self.service.upgrade() {
+            service.retain_receipt(self.rpc, &self.inner.handle.session_id(), crate::session_lifecycle::ReceiptOwner::lease(lease));
+        }
+    }
+
+    fn submitted(&self, tickets: &[WriteTicket]) {
+        if let Some(service) = self.service.upgrade() {
+            service.submit_receipt(self.rpc, tickets.to_vec());
+        }
+    }
+
+    fn finish(self) {
+        if let Some(service) = self.service.upgrade() {
+            service.finish_ready_receipt(self.rpc);
+        }
     }
 }
 
 impl Drop for ForegroundShare {
+    fn drop(&mut self) {
+        if let Some(service) = self.service.upgrade() {
+            if self.started.load(Ordering::SeqCst) {
+                service.finish_receipt_operation(self.rpc);
+            } else {
+                service.finish_unstarted_receipt(self.rpc);
+            }
+        }
+    }
+}
+
+impl Drop for ForegroundOwner {
     fn drop(&mut self) {
         let mut gate = self.inner.v2_foreground.lock().expect("v2 foreground");
         gate.inflight = gate.inflight.saturating_sub(1);

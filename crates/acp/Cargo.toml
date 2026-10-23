@@ -48,6 +48,6 @@ sampler = { path = "../sampler", features = ["test-util"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true, features = ["compat"] }
 tracing = "0.1"

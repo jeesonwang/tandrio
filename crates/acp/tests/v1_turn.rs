@@ -785,11 +785,27 @@ async fn v1_usage_reports_window_not_used_count() {
     scripts.route = Some(live_route(256_000));
     let (mut gateway, _, scripts) = start(scripts, None).await;
     let session = open(&mut gateway).await;
+    let initial = usage_updates(gateway.trace());
+    assert!(!initial.is_empty(), "expected initial usage: {}", trace_of(&gateway));
+    assert!(initial.iter().all(|update| update["size"].as_u64() == Some(256_000)), "initial route window: {initial:?}");
+    let baseline = gateway.trace().frames.len();
     {
         let handles = scripts.handles.lock().expect("handles");
         handles[0].test_set_runtime_windows(WINDOW, 4_096);
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let changed = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(index) = gateway.trace().frames.iter().enumerate().skip(baseline).find_map(|(index, frame)| {
+                (frame["method"] == "session/update"
+                    && frame["params"]["sessionId"] == session
+                    && frame["params"]["update"]["sessionUpdate"] == "usage_update"
+                    && frame["params"]["update"]["size"].as_u64() == Some(WINDOW)).then_some(index)
+            }) {
+                break index;
+            }
+            gateway.collect().await;
+        }
+    }).await.expect("this session must publish its new context window");
     let response = gateway
         .call(
             "session/prompt",
@@ -797,7 +813,12 @@ async fn v1_usage_reports_window_not_used_count() {
         )
         .await;
     assert_eq!(stop_reason(&response), "end_turn", "{response}");
-    let updates = usage_updates(gateway.trace());
+    let updates: Vec<_> = gateway.trace().frames[changed..].iter()
+        .filter(|frame| frame["method"] == "session/update"
+            && frame["params"]["sessionId"] == session
+            && frame["params"]["update"]["sessionUpdate"] == "usage_update")
+        .map(|frame| frame["params"]["update"].clone())
+        .collect();
     assert!(
         !updates.is_empty(),
         "expected usage_update frames: {}",

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use agent_client_protocol::{AdmitKind, FlushAccount, SharedBudgetHook, TransportBudgetHook};
+use agent_client_protocol::{AdmitKind, FlushAccount, SharedBudgetHook, TransportBudgetHook, TransportTermination};
 use futures::io::AsyncWrite;
 use protocol::{ContentBudget, ContentReservation};
 
@@ -48,7 +48,15 @@ struct Pending {
     ticket: WriteTicket,
 }
 
+/// Accurate outcome for one outbound ticket. Termination is not a flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteReceipt {
+    Written,
+    TransportEnded(TransportTermination),
+}
+
 struct State {
+    termination: Option<TransportTermination>,
     limit_bytes: usize,
     queued_items: usize,
     queued_bytes: usize,
@@ -101,6 +109,7 @@ impl SdkTransportControl {
         Self {
             inner: Arc::new(ControlInner {
                 state: Mutex::new(State {
+                    termination: None,
                     limit_bytes,
                     queued_items: 0,
                     queued_bytes: 0,
@@ -189,26 +198,33 @@ impl SdkTransportControl {
     /// Wait until `ticket` has been flushed. Does not wait for earlier frames
     /// that are not part of this ticket.
     pub async fn written(&self, ticket: WriteTicket) -> AcpResult<()> {
-        let wait = async {
-            loop {
-                // `notified()` records `notify_waiters` calls immediately, so one
-                // flush wakes every waiter created before that flush.
-                let notified = self.inner.flushed.notified();
-                if self.is_written(ticket) {
-                    return;
-                }
-                notified.await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(10), wait)
-            .await
-            .map_err(|_| {
-                ProtocolError::new(
-                    ProtocolError::INTERNAL_ERROR,
-                    "write barrier timed out before the ticket was flushed",
-                )
-            })?;
-        Ok(())
+        match tokio::time::timeout(Duration::from_secs(10), self.wait_receipt(ticket)).await {
+            Ok(WriteReceipt::Written) => Ok(()),
+            Ok(WriteReceipt::TransportEnded(_)) => Err(ProtocolError::internal("transport ended before the ticket was flushed")),
+            Err(_) => Err(ProtocolError::internal("write barrier timed out before the ticket was flushed")),
+        }
+    }
+
+    /// Wait without an artificial deadline; owned receipts survive caller timeouts.
+    pub async fn wait_receipt(&self, ticket: WriteTicket) -> WriteReceipt {
+        loop {
+            let notified = self.inner.flushed.notified();
+            if self.is_written(ticket) { return WriteReceipt::Written; }
+            if let Some(reason) = self.termination() { return WriteReceipt::TransportEnded(reason); }
+            notified.await;
+        }
+    }
+
+    pub async fn wait_termination(&self) -> TransportTermination {
+        loop {
+            let changed = self.inner.flushed.notified();
+            if let Some(reason) = self.termination() { return reason; }
+            changed.await;
+        }
+    }
+
+    pub fn termination(&self) -> Option<TransportTermination> {
+        self.inner.state.lock().expect("transport budget").termination
     }
 
     /// Reserve an id from the same counter the SDK uses when it mints one.
@@ -466,6 +482,16 @@ impl TransportBudgetHook for ControlInner {
     fn discarded(&self, account: &FlushAccount) {
         let mut state = self.state.lock().expect("transport budget");
         discard_account(&mut state, account);
+    }
+
+    fn transport_terminated(&self, reason: TransportTermination) {
+        let mut state = self.state.lock().expect("transport budget");
+        if state.termination.is_some() { return; }
+        state.termination = Some(reason);
+        let tokens: Vec<_> = state.tokens.keys().copied().collect();
+        for token in tokens { rollback_state(&mut state, token); }
+        drop(state);
+        self.flushed.notify_waiters();
     }
 
     fn charge_raw(&self, bytes: usize) -> Result<u64, agent_client_protocol::Error> {

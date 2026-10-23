@@ -354,7 +354,17 @@ pub(super) async fn transport_outgoing_lines_actor(
     outgoing_lines: impl futures::Sink<String, Error = std::io::Error>,
     hook: Option<crate::budget::SharedBudgetHook>,
 ) -> Result<(), crate::Error> {
-    transport_outgoing_frames_actor(transport_rx, outgoing_lines, hook).await
+    // The physical sink is consumed by the actor. Only its completed return,
+    // never dropping this future, can publish a terminal receipt.
+    let result = transport_outgoing_frames_actor(transport_rx, outgoing_lines, hook.clone()).await;
+    if let Some(hook) = hook {
+        hook.transport_terminated(if result.is_ok() {
+            crate::budget::TransportTermination::Closed
+        } else {
+            crate::budget::TransportTermination::Failed
+        });
+    }
+    result
 }
 
 /// Transport incoming actor for line streams: parses lines into [`TransportFrame`] values.

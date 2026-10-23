@@ -367,6 +367,16 @@ impl TransportBudgetHook for OutboxState {
         self.release_settled_tokens();
     }
 
+    fn transport_terminated(&self, reason: agent_client_protocol::TransportTermination) {
+        self.hook.transport_terminated(reason);
+        let mut items = self.items.lock().expect("outbox items");
+        items.reservations.clear();
+        items.unmatched.clear();
+        items.reserved_items = 0;
+        items.reserved_bytes = 0;
+        items.admitted_items = 0;
+    }
+
     fn charge_raw(&self, bytes: usize) -> Result<u64, agent_client_protocol::Error> {
         self.control.charge_raw(bytes)
     }

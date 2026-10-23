@@ -399,16 +399,15 @@ impl Gateway {
     {
         let streams = ByteStreams::new(
             GatedWrite::new(outgoing, self.inner.control.clone()),
-            LimitedRead::new(incoming, self.inner.limits.frame_bytes.max(1)),
+            LimitedRead::new(StopRead {
+                inner: incoming,
+                stop: Box::pin(self.inner.transport_stop.clone().cancelled_owned()),
+            }, self.inner.limits.frame_bytes.max(1)),
         )
         .with_budget_hook(self.inner.outbox.hook());
-        let stop = self.inner.transport_stop.clone();
-        let result = tokio::select! {
-            result = build_router(Arc::clone(&self.inner)).connect_to(streams) => {
-                result.map_err(from_sdk)
-            }
-            _ = stop.cancelled() => Ok(()),
-        };
+        // A stop request closes input admission. The SDK still owns and polls
+        // its outgoing driver through physical flush/close confirmation.
+        let result = build_router(Arc::clone(&self.inner)).connect_to(streams).await.map_err(from_sdk);
         self.inner.mcp_registry.close();
         self.lifecycle().clear_rewind_choices();
         result
@@ -844,6 +843,19 @@ pub(crate) fn to_sdk(error: ProtocolError) -> Error {
     sdk
 }
 
+struct StopRead<R> {
+    inner: R,
+    stop: Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for StopRead<R> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.stop.as_mut().poll(cx).is_ready() { return Poll::Ready(Ok(0)); }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
 struct LimitedRead<R> {
     inner: R,
     max_line: usize,
@@ -912,5 +924,51 @@ impl crate::AcpMcpPeer for ClientPeer {
     }
     fn notify(&self, message: Value) -> AcpResult<()> {
         self.notify("mcp/message", message).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use futures::FutureExt;
+
+    struct PendingRead;
+    impl AsyncRead for PendingRead {
+        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut [u8]) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+    }
+    struct CloseGate(Arc<AtomicBool>);
+    impl AsyncWrite for CloseGate {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, bytes: &[u8]) -> Poll<std::io::Result<usize>> { Poll::Ready(Ok(bytes.len())) }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.0.load(Ordering::SeqCst) { Poll::Ready(Ok(())) } else { Poll::Pending }
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_request_retains_driver_until_physical_close() {
+        let home = tempfile::tempdir().unwrap();
+        let storage = SessionStorageLayout { root: home.path().to_path_buf() };
+        let gateway = Gateway::new(Arc::new(crate::ShellSessionFactory::new(storage.clone())), AcpServerOptions {
+            limits: ServerLimits::default(), storage,
+            workspace: WorkspaceProfile { namespace: "close-receipt".into(), writable_roots: vec![] },
+            shutdown: CancellationToken::new(),
+        });
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut serve = Box::pin(gateway.serve_streams(PendingRead, CloseGate(closed.clone())));
+        assert!(serve.as_mut().now_or_never().is_none());
+        gateway.inner.transport_stop.cancel();
+        assert!(serve.as_mut().now_or_never().is_none(), "stop request is not physical writer completion");
+        assert!(gateway.control().termination().is_none());
+        closed.store(true, Ordering::SeqCst);
+        let mut result = None;
+        for _ in 0..20 {
+            result = serve.as_mut().now_or_never();
+            if result.is_some() { break; }
+        }
+        result.expect("physical close must finish the transport").unwrap();
+        assert_eq!(gateway.control().termination(), Some(agent_client_protocol::TransportTermination::Closed));
     }
 }

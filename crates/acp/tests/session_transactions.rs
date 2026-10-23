@@ -68,6 +68,7 @@ struct TransactionFactory {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     samples: Arc<AtomicUsize>,
+    probes: Arc<Mutex<Vec<sampler::ScriptedProbe>>>,
     fork_cancel: Mutex<Option<tokio_util::sync::CancellationToken>>,
     turn_started: Arc<tokio::sync::Notify>,
     turn_release: Arc<tokio::sync::Notify>,
@@ -116,12 +117,22 @@ async fn transaction_rig(
     flavor: ProtocolFlavor,
     children: bool,
 ) -> (AcpTestRig, Arc<TransactionFactory>) {
+    transaction_rig_with_gate(flavor, children, None).await
+}
+
+async fn transaction_rig_with_gate(
+    flavor: ProtocolFlavor,
+    children: bool,
+    gate: Option<Arc<common::write_gate::FinalGate>>,
+) -> (AcpTestRig, Arc<TransactionFactory>) {
     let home = tempfile::tempdir().unwrap();
     let storage = chat::SessionStorageLayout {
         root: home.path().into(),
     };
     let samples = Arc::new(AtomicUsize::new(0));
     let calls = samples.clone();
+    let probes = Arc::new(Mutex::new(Vec::new()));
+    let observed = probes.clone();
     let turn_started = Arc::new(tokio::sync::Notify::new());
     let turn_release = Arc::new(tokio::sync::Notify::new());
     let started = turn_started.clone();
@@ -142,7 +153,9 @@ async fn transaction_rig(
             } else {
                 sampler::ScriptedResponse::Events(events)
             };
-            sampler::scripted_handle(vec![response]).0
+            let (handle, probe) = sampler::scripted_handle(vec![response]);
+            observed.lock().unwrap().push(probe);
+            handle
         });
     if children {
         shell = shell.with_subagents();
@@ -156,12 +169,13 @@ async fn transaction_rig(
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
         samples,
+        probes,
         fork_cancel: Mutex::new(None),
         turn_started,
         turn_release,
     });
     let mut rig =
-        AcpTestRig::start_with_factory(flavor, acp::ServerLimits::default(), factory.clone(), home)
+        AcpTestRig::start_with_write_gate(flavor, acp::ServerLimits::default(), factory.clone(), home, "test", gate)
             .await;
     let init = rig.initialize().await;
     let caps = if flavor == ProtocolFlavor::V1 {
@@ -422,16 +436,20 @@ async fn sdk_cancel_after_publication_confirms_new_writer_shutdown_before_compen
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sdk_fork_response_must_be_written_before_target_mutation_admission() {
     for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
-        let (mut rig, factory) = transaction_rig(flavor, false).await;
+        let gate = Arc::new(common::write_gate::FinalGate {
+            idle: false, blocked: AtomicBool::new(true), failed: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(), waker: futures::task::AtomicWaker::new(),
+        });
+        let (mut rig, factory) = transaction_rig_with_gate(flavor, false, Some(gate.clone())).await;
         let id = rig.open_session().await;
         let cwd = rig.cwd().to_path_buf();
-        rig.gate().pause();
         rig.begin_call_id(
-            "fork-written",
+            "held-final",
             "session/fork",
             json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
         )
         .await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), gate.entered.notified()).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
                 if factory.handles.lock().unwrap().len() == 2 && rig.session_count() == 2 {
@@ -444,11 +462,17 @@ async fn sdk_fork_response_must_be_written_before_target_mutation_admission() {
         .unwrap();
         let target = factory.handles.lock().unwrap()[1].session_id();
         rig.begin_call_id("early-prompt","session/prompt",json!({"sessionId":target,"prompt":[{"type":"text","text":"must not run before response"}]})).await;
-        let fork_ticket = rig.response_ticket("fork-written").await;
+        let fork_ticket = rig.response_ticket("held-final").await;
         assert!(rig.gateway_ticket_flush(fork_ticket).is_none());
         let _queued = rig.response_ticket("early-prompt").await;
-        rig.gate().resume();
-        let fork = rig.wait_id("fork-written").await;
+        let target_handle = factory.handles.lock().unwrap()[1].clone();
+        assert!(target_handle.running_turn().is_none());
+        assert!(target_handle.queued_previews().is_empty());
+        assert_eq!(factory.probes.lock().unwrap()[1].submits.load(Ordering::SeqCst), 0);
+        assert!(!std::fs::read_to_string(target_handle.session_path()).unwrap().contains("must not run before response"));
+        gate.blocked.store(false, Ordering::SeqCst);
+        gate.waker.wake();
+        let fork = rig.wait_id("held-final").await;
         assert_eq!(fork["result"]["sessionId"], target);
         let early = rig.wait_id("early-prompt").await;
         assert!(early["error"].is_object(), "{early}");
@@ -462,12 +486,11 @@ async fn sdk_fork_response_must_be_written_before_target_mutation_admission() {
         let frames = &rig.trace().frames;
         let response = frames
             .iter()
-            .position(|f| f["id"] == "fork-written")
+            .position(|f| f["id"] == "held-final")
             .unwrap();
-        assert!(frames
-            .iter()
-            .take(response)
-            .all(|f| f["method"] != "session/update" || f["params"]["sessionId"] != target));
+        for frame in frames.iter().take(response).filter(|f| f["method"] == "session/update" && f["params"]["sessionId"] == target) {
+            assert!(matches!(frame["params"]["update"]["sessionUpdate"].as_str(), Some("available_commands_update" | "usage_update")), "only non-executing startup updates may precede the fork response: {frame}");
+        }
     }
 }
 
@@ -497,6 +520,7 @@ async fn sdk_fork_partial_native_projection_replays_twice_with_stable_order_and_
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
             samples: Arc::new(AtomicUsize::new(0)),
+            probes: Arc::new(Mutex::new(Vec::new())),
             fork_cancel: Mutex::new(None),
             turn_started: Arc::new(tokio::sync::Notify::new()),
             turn_release: Arc::new(tokio::sync::Notify::new()),

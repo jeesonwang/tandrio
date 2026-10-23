@@ -88,7 +88,7 @@ fn v1_agent(
                                 if crate::legacy_model_selection(&inner.capabilities.lock().expect("capabilities")) {
                                     response = response.meta(serde_json::from_value::<serde_json::Map<String,Value>>(serde_json::json!({"nanobuild":{"version":1,"models":view.legacy_models}})).expect("legacy model metadata"));
                                 }
-                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(response)).await
+                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,responder.batch_id(),move||responder.respond(response)).await
                             },
                             Err(error) => responder.respond_with_error(error),
                         }
@@ -132,6 +132,9 @@ fn v1_agent(
                     let rpc = crate::transport::RpcToken::fresh();
                     let wire_id = agent_client_protocol::response_admit_key(responder.id());
                     let task_cell = cell.clone();
+                    inner.lifecycle.retain_receipt(rpc, &session_id, crate::session_lifecycle::ReceiptOwner::turn(guard_turn));
+                    inner.lifecycle.bind_receipt_batch(rpc, responder.batch_id());
+                    let operation = inner.lifecycle.receipt_operation(rpc);
                     cell.arm_reply(
                         rpc,
                         wire_id,
@@ -142,7 +145,7 @@ fn v1_agent(
                     );
                     if connection
                         .spawn(async move {
-                            let _turn = guard_turn;
+                            let _operation = operation;
                             if let Err(error) = task_cell.prompt_v1(request, rpc).await {
                                 task_cell.fail_reply(rpc, error);
                             }
@@ -229,7 +232,7 @@ fn v1_agent(
                         match open_session(&inner, request.cwd, request.additional_directories, Some(request.session_id.to_string()), true, bytes, servers, crate::ProtocolFlavor::V1, responder.cancellation()).await {
                             Ok(setup) => {
                                 let view = config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
-                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(v1::LoadSessionResponse::new().config_options(view.v1_options).modes(view.modes))).await
+                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,responder.batch_id(),move||responder.respond(v1::LoadSessionResponse::new().config_options(view.v1_options).modes(view.modes))).await
                             },
                             Err(error) => responder.respond_with_error(error),
                         }
@@ -248,7 +251,7 @@ fn v1_agent(
                         match open_session(&inner, request.cwd, request.additional_directories, Some(request.session_id.to_string()), false, bytes, servers, crate::ProtocolFlavor::V1, responder.cancellation()).await {
                             Ok(setup) => {
                                 let view = config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
-                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(v1::ResumeSessionResponse::new().config_options(view.v1_options).modes(view.modes))).await
+                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,responder.batch_id(),move||responder.respond(v1::ResumeSessionResponse::new().config_options(view.v1_options).modes(view.modes))).await
                             },
                             Err(error) => responder.respond_with_error(error),
                         }
@@ -288,7 +291,7 @@ fn v1_agent(
                                 let view=config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
                                 let response=v1::ForkSessionResponse::new(setup.session.handle.session_id()).config_options(view.v1_options).modes(view.modes);
                                 let key=agent_client_protocol::response_admit_key(responder.id());
-                                publish_session_response(&inner,setup,key,move||responder.respond(response)).await
+                                publish_session_response(&inner,setup,key,responder.batch_id(),move||responder.respond(response)).await
                             },
                             Err(error)=>responder.respond_with_error(error),
                         }
@@ -326,7 +329,7 @@ fn v1_agent(
                     connection.spawn(async move {
                         let _guard=guard;
                         let cell=inner.lifecycle.session(&request.session_id.to_string());
-                        match inner.lifecycle.close(&request.session_id.to_string()).await {
+                        match inner.lifecycle.close_request(&request.session_id.to_string(), responder.batch_id()).await {
                             Ok(_)=>{let key=agent_client_protocol::response_admit_key(responder.id());publish_close_response(&inner,cell,key,move||responder.respond(v1::CloseSessionResponse::new())).await},
                             Err(error)=>responder.respond_with_error(to_sdk(error)),
                         }
@@ -540,7 +543,7 @@ fn v2_agent(
                                 let cell = config_cell(&inner, &setup.session.handle.session_id())?;
                                 let view = cell.config_view().await.map_err(to_sdk)?;
                                 let commands=crate::commands::v2_commands(&crate::commands::catalog_for_handle(&setup.session.handle));
-                                let response=v2::NewSessionResponse::new(setup.session.handle.session_id()).config_options(view.v2_options).available_commands(commands);let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(response)).await
+                                let response=v2::NewSessionResponse::new(setup.session.handle.session_id()).config_options(view.v2_options).available_commands(commands);let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,responder.batch_id(),move||responder.respond(response)).await
                             },
                             Err(error)=>responder.respond_with_error(error),
                         }
@@ -580,13 +583,14 @@ fn v2_agent(
                     let rpc = crate::transport::RpcToken::fresh();
                     let task_cell = cell.clone();
                     let cancellation = responder.cancellation();
+                    let batch = responder.batch_id();
                     cell.arm_v2(rpc, cancellation, move |result| match result {
                         Ok(response) => responder.respond(response),
                         Err(error) => responder.respond_with_error(to_sdk(error)),
                     });
                     if connection
                         .spawn(async move {
-                            if let Err(error) = task_cell.prompt_v2(request, rpc).await {
+                            if let Err(error) = task_cell.prompt_v2(request, rpc, batch).await {
                                 task_cell.fail_v2(rpc, error);
                             }
                             drop(guard);
@@ -639,7 +643,7 @@ fn v2_agent(
                             Ok(setup) => {
                                 let view = config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
                                 let commands=crate::commands::v2_commands(&crate::commands::catalog_for_handle(&setup.session.handle));
-                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(v2::ResumeSessionResponse::new().config_options(view.v2_options).available_commands(commands))).await
+                                let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,responder.batch_id(),move||responder.respond(v2::ResumeSessionResponse::new().config_options(view.v2_options).available_commands(commands))).await
                             },
                             Err(error) => responder.respond_with_error(error),
                         }
@@ -680,7 +684,7 @@ fn v2_agent(
                                 let commands=crate::commands::v2_commands(&crate::commands::catalog_for_handle(&setup.session.handle));
                                 let response=v2::ForkSessionResponse::new(setup.session.handle.session_id()).config_options(view.v2_options).available_commands(commands);
                                 let key=agent_client_protocol::response_admit_key(responder.id());
-                                publish_session_response(&inner,setup,key,move||responder.respond(response)).await
+                                publish_session_response(&inner,setup,key,responder.batch_id(),move||responder.respond(response)).await
                             },
                             Err(error)=>responder.respond_with_error(error),
                         }
@@ -718,7 +722,7 @@ fn v2_agent(
                     connection.spawn(async move {
                         let _guard=guard;
                         let cell=inner.lifecycle.session(&request.session_id.to_string());
-                        match inner.lifecycle.close(&request.session_id.to_string()).await {
+                        match inner.lifecycle.close_request(&request.session_id.to_string(), responder.batch_id()).await {
                             Ok(_)=>{let key=agent_client_protocol::response_admit_key(responder.id());publish_close_response(&inner,cell,key,move||responder.respond(v2::CloseSessionResponse::new())).await},
                             Err(error)=>responder.respond_with_error(to_sdk(error)),
                         }
@@ -879,6 +883,7 @@ async fn publish_close_response(
         .enqueue_reply(crate::RpcToken::fresh(), &key)
         .map_err(to_sdk)?;
     respond()?;
+    drop(_gate);
     inner.outbox.written(ticket).await.map_err(to_sdk)?;
     cell.finish_consumer_connection_cleanup();
     Ok(())
@@ -888,9 +893,14 @@ async fn publish_session_response(
     inner: &GatewayInner,
     setup: crate::SessionSetup,
     key: String,
+    batch: Option<agent_client_protocol::ResponseBatchId>,
     respond: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
     let cell = config_cell(inner, &setup.session.handle.session_id())?;
+    let rpc = crate::RpcToken::fresh();
+    inner.lifecycle.retain_receipt(rpc, &setup.session.handle.session_id(), crate::session_lifecycle::ReceiptOwner::setup(setup.clone()));
+    inner.lifecycle.bind_receipt_batch(rpc, batch);
+    drop(setup);
     if let Ok(ticket) = cell.publish_commands().await {
         let _ = inner.outbox.barrier(&[ticket]).await;
     }
@@ -901,15 +911,13 @@ async fn publish_session_response(
     let _gate = gate.lock().await;
     let outbox = inner.outbox.clone();
     let ticket = outbox
-        .enqueue_reply(crate::RpcToken::fresh(), &key)
+        .enqueue_reply(rpc, &key)
         .map_err(to_sdk)?;
-    respond()?;
-    tokio::spawn(async move {
-        if outbox.written(ticket).await.is_ok() {
-            drop(setup);
-            cell.activate_live();
-        }
-    });
+    if let Err(error) = respond() {
+        outbox.release_unsent(ticket);
+        return Err(error);
+    }
+    inner.lifecycle.submit_receipt(rpc, vec![ticket]);
     Ok(())
 }
 

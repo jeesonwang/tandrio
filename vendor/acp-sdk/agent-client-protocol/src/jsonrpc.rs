@@ -16,7 +16,7 @@ use std::panic::Location;
 use std::pin::pin;
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 use uuid::Uuid;
 
@@ -2863,6 +2863,10 @@ pub fn is_cancel_request_notification<N: JsonRpcNotification>(notification: &N) 
     }
 }
 
+/// Opaque identity of one response batch. Copying it retains no payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResponseBatchId(u64);
+
 /// Messages send to be serialized over the transport.
 #[derive(Clone)]
 enum ResponseDestination {
@@ -2885,6 +2889,8 @@ impl ResponseDestination {
     }
 
     fn batch(slot_count: usize) -> (impl Iterator<Item = Self>, BatchDispatchCompletion) {
+        static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
+        let group = ResponseBatchId(NEXT_BATCH.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).expect("response batch identity exhausted"));
         let state = Arc::new(Mutex::new(BatchResponseState {
             remaining: slot_count,
             responses: (0..slot_count).map(|_| None).collect(),
@@ -2901,6 +2907,7 @@ impl ResponseDestination {
                     Self::Batch(BatchResponseSlot {
                         state: state.clone(),
                         index,
+                        group,
                     })
                 }
             }),
@@ -3035,6 +3042,7 @@ fn take_completed_batch(state: &mut BatchResponseState) -> Option<Vec<RawJsonRpc
 struct BatchResponseSlot {
     state: Arc<Mutex<BatchResponseState>>,
     index: usize,
+    group: ResponseBatchId,
 }
 
 impl std::fmt::Debug for BatchResponseSlot {
@@ -5112,6 +5120,15 @@ impl Responder<serde_json::Value> {
 }
 
 impl<T: JsonRpcResponse> Responder<T> {
+    /// Identity of the shared response frame, without retaining its accumulator.
+    #[must_use]
+    pub fn batch_id(&self) -> Option<ResponseBatchId> {
+        match &self.destination {
+            ResponseDestination::Individual(_) => None,
+            ResponseDestination::Batch(slot) => Some(slot.group),
+        }
+    }
+
     /// Method of the incoming request
     #[must_use]
     pub fn method(&self) -> &str {
@@ -7218,6 +7235,7 @@ where
         let (channel_for_caller, channel_for_lines) = Channel::duplex();
         let Channel { mut rx, tx } = channel_for_lines;
         let (finish_tx, finish_rx) = oneshot::channel();
+        let finish_tx = Arc::new(std::sync::Mutex::new(Some(finish_tx)));
         let finish = async move {
             // Losing a finish handle is not a shutdown request.
             if finish_rx.await.is_err() {
@@ -7254,16 +7272,28 @@ where
         .shared();
         let serve_self = Box::pin({
             let outgoing = outgoing.clone();
+            let finish_tx = finish_tx.clone();
             async move {
-                futures::try_join!(
-                    outgoing,
-                    transport_actor::transport_incoming_lines_actor(
-                        incoming,
-                        tx,
-                        budget_hook.shared(),
-                    ),
-                )?;
-                Ok(())
+                let incoming = transport_actor::transport_incoming_lines_actor(
+                    incoming, tx, budget_hook.shared(),
+                ).boxed();
+                match future::select(incoming, outgoing).await {
+                    Either::Left((read_result, outgoing)) => {
+                        if read_result.is_err() {
+                            if let Some(finish) = finish_tx.lock().expect("physical finish").take() {
+                                let _ = finish.send(());
+                            }
+                        }
+                        // Incoming failure requests closing; the writer remains
+                        // owned and polled until its physical close completes.
+                        let write_result = outgoing.await;
+                        read_result.and(write_result)
+                    }
+                    Either::Right((write_result, incoming)) => {
+                        write_result?;
+                        incoming.await
+                    }
+                }
             }
         });
         let server_future = crate::ConnectionDriver::with_finish(
@@ -7281,7 +7311,9 @@ where
                 }
             },
             move || {
-                let _ = finish_tx.send(());
+                if let Some(finish) = finish_tx.lock().expect("physical finish").take() {
+                    let _ = finish.send(());
+                }
             },
         );
 
@@ -7303,11 +7335,10 @@ where
 
         match futures::future::select(client_future, serve_self).await {
             Either::Left((result, serve_self)) => {
-                result?;
-                // The local bridge has transferred all accepted client output.
-                // Finish the physical sink without waiting for remote read EOF.
+                // Even an errored bridge must finish the physical writer.
                 finish.request();
-                serve_self.await
+                let physical = serve_self.await;
+                result.and(physical)
             }
             Either::Right((result, _)) => result,
         }

@@ -29,7 +29,12 @@ struct Sessions {
     inflight: usize,
 }
 
+#[path = "session_receipts.rs"]
+mod receipts;
+pub(crate) use receipts::ReceiptOwner;
+
 struct LifecycleInner {
+    receipts: receipts::PendingReceipts,
     resident_budget: Arc<protocol::ContentBudget>,
     factory: Arc<dyn SessionFactory>,
     resources: Arc<ResourceRegistry>,
@@ -117,6 +122,7 @@ impl SessionLifecycleService {
     ) -> Self {
         Self {
             inner: Arc::new(LifecycleInner {
+                receipts: receipts::PendingReceipts::default(),
                 resident_budget: protocol::ContentBudget::new(limits.resident_sessions, 0),
                 namespace,
                 catalog: Some(crate::SessionCatalogService::new(
@@ -654,11 +660,23 @@ impl SessionLifecycleService {
     }
 
     pub async fn close(&self, id: &str) -> AcpResult<CleanupReport> {
-        let operation = self.operation(id);
-        let _operation = operation.try_lock_owned().map_err(|_| {
-            ProtocolError::invalid_request("session lifecycle operation in progress")
-        })?;
-        self.close_locked(id).await
+        self.close_request(id, None).await
+    }
+
+    pub(crate) async fn close_request(&self, id: &str, batch: Option<agent_client_protocol::ResponseBatchId>) -> AcpResult<CleanupReport> {
+        let pending = self.pending_close_entry(id);
+        let _close = match &pending {
+            Some(entry) => Some(entry.close_gate().try_lock_owned().map_err(|_| ProtocolError::invalid_request("session close in progress"))?),
+            None => None,
+        };
+        let authority = pending.as_ref().map(|entry| entry.begin_close(&self.inner.links.outbox.control(), batch)).transpose()?.flatten();
+        let _operation = match authority {
+            Some(authority) => authority,
+            None => Arc::new(self.operation(id).try_lock_owned().map_err(|_| ProtocolError::invalid_request("session lifecycle operation in progress"))?),
+        };
+        let report = self.close_locked(id).await?;
+        self.finish_receipt_cleanup(id);
+        Ok(report)
     }
 
     async fn close_locked(&self, id: &str) -> AcpResult<CleanupReport> {
@@ -701,6 +719,7 @@ impl SessionLifecycleService {
     }
 
     pub(crate) fn operation(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.settle_written_receipts(id);
         let mut operations = self.inner.operations.lock().expect("operations");
         operations.retain(|_, gate| gate.strong_count() > 0);
         if let Some(gate) = operations.get(id).and_then(Weak::upgrade) {

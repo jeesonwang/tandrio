@@ -160,7 +160,7 @@ pub mod util;
 pub use capabilities::*;
 
 pub use budget::{
-    AdmitKind, BudgetHook, FlushAccount, SharedBudgetHook, TransportBudgetHook, response_admit_key,
+    AdmitKind, BudgetHook, FlushAccount, SharedBudgetHook, TransportBudgetHook, TransportTermination, response_admit_key,
 };
 
 pub use jsonrpc::{
@@ -174,7 +174,7 @@ pub use jsonrpc::{
     is_incoming_transport_closed,
     run::{ChainRun, NullRun, RunWithConnectionTo},
 };
-pub use jsonrpc::{RequestCancellation, RequestCancellationHandle, is_cancel_request_notification};
+pub use jsonrpc::{RequestCancellation, RequestCancellationHandle, ResponseBatchId, is_cancel_request_notification};
 #[cfg(feature = "unstable_protocol_v2")]
 pub use jsonrpc::{V2Builder, V2ConnectionContext, V2ConnectionTo};
 

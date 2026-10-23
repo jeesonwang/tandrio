@@ -369,10 +369,10 @@ pub(crate) fn reply_is_current(
         && !live.cancel.is_cancelled()
 }
 
-/// One foreground turn. Drop sends `ReleaseTurn` unless [`TurnLease::disarm`] ran.
+/// One foreground turn. Drop sends `ReleaseTurn`.
 ///
-/// The prompt task holds this until the turn's notifications are flushed, the
-/// final response is written, and only then drops it.
+/// The lifecycle receipt owner holds this until the final write is confirmed
+/// or the physical transport and actor are confirmed stopped.
 pub struct TurnLease {
     pub owner: ResourceOwner,
     pub prompt_id: String,
@@ -393,11 +393,6 @@ impl TurnLease {
             generation,
             release: Some(Box::new(release)),
         }
-    }
-
-    /// Drop without sending `ReleaseTurn`.
-    pub(crate) fn disarm(&mut self) {
-        self.release.take();
     }
 }
 

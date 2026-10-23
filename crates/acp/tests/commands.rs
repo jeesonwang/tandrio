@@ -159,6 +159,27 @@ fn idle_count(rig: &AcpTestRig) -> usize {
         .count()
 }
 
+/// V2 acceptance and user echo precede completion. Match this session's
+/// current user event, then require a later idle before the next prompt.
+async fn wait_idle_after_user(rig: &mut AcpTestRig, session: &str, text: &str) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let frames = &rig.trace().frames;
+            let user = frames.iter().rposition(|frame| {
+                frame["params"]["sessionId"] == session
+                    && frame["params"]["update"]["sessionUpdate"] == "user_message"
+                    && frame["params"]["update"].to_string().contains(text)
+            });
+            if user.is_some_and(|user| frames[user + 1..].iter().any(|frame| {
+                frame["params"]["sessionId"] == session
+                    && frame["params"]["update"]["sessionUpdate"] == "state_update"
+                    && frame["params"]["update"]["state"] == "idle"
+            })) { return; }
+            rig.collect().await;
+        }
+    }).await.expect("this prompt's user event must be followed by idle");
+}
+
 /// The menu command is idle only after a new `state_update`/`idle` frame is in the trace.
 /// `collect` drains the peer; the predicate is that frame, not a sleep.
 async fn wait_new_idle(rig: &mut AcpTestRig, before: usize) {
@@ -271,6 +292,7 @@ async fn commands_and_skills_refresh() {
     let local_command = rig.call("session/prompt", prompt(&session, "/help")).await;
     assert!(local_command.get("error").is_none(), "{local_command}");
     let _ = wait_text(&mut rig, "/help").await;
+    wait_idle_after_user(&mut rig, &session, "/help").await;
     let user_echo_id = updates(&rig)
         .into_iter()
         .find(|update| update["sessionUpdate"] == "user_message")
@@ -304,6 +326,7 @@ async fn commands_and_skills_refresh() {
         .await;
     assert!(invalid.get("error").is_none(), "{invalid}");
     let invalid_text = wait_text(&mut rig, "invalid usage for /new").await;
+    wait_idle_after_user(&mut rig, &session, "/new extra").await;
     assert!(
         invalid_text.to_string().contains("usage: /new"),
         "{invalid_text}"
@@ -374,9 +397,11 @@ async fn rewind_invokes_the_actor() {
     let first = rig.call("session/prompt", prompt(&session, "alpha")).await;
     assert!(first["result"]["messageId"].is_string(), "{first}");
     let _ = wait_text(&mut rig, "alpha").await;
+    wait_idle_after_user(&mut rig, &session, "alpha").await;
     let second = rig.call("session/prompt", prompt(&session, "beta")).await;
     assert!(second["result"]["messageId"].is_string(), "{second}");
     let _ = wait_text(&mut rig, "beta").await;
+    wait_idle_after_user(&mut rig, &session, "beta").await;
     let idles_before_menu = idle_count(&rig);
     let menu = rig
         .call("session/prompt", prompt(&session, "/rewind"))
@@ -618,11 +643,13 @@ async fn cancel_clears_rewind_choice_before_truncation() {
             .is_string()
     );
     let _ = wait_text(&mut rig, "alpha").await;
+    wait_idle_after_user(&mut rig, &session, "alpha").await;
     assert!(
         rig.call("session/prompt", prompt(&session, "beta")).await["result"]["messageId"]
             .is_string()
     );
     let _ = wait_text(&mut rig, "beta").await;
+    wait_idle_after_user(&mut rig, &session, "beta").await;
     let idles = idle_count(&rig);
     let menu = rig
         .call("session/prompt", prompt(&session, "/rewind"))
@@ -879,11 +906,13 @@ async fn rewind_after_cancel_reaches_the_actor_again() {
             .is_string()
     );
     let _ = wait_text(&mut rig, "alpha").await;
+    wait_idle_after_user(&mut rig, &session, "alpha").await;
     assert!(
         rig.call("session/prompt", prompt(&session, "beta")).await["result"]["messageId"]
             .is_string()
     );
     let _ = wait_text(&mut rig, "beta").await;
+    wait_idle_after_user(&mut rig, &session, "beta").await;
     let idles = idle_count(&rig);
     let menu = rig
         .call("session/prompt", prompt(&session, "/rewind"))
