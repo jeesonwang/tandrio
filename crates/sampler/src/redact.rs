@@ -67,58 +67,30 @@ impl ErrorRedactor {
         if value.is_empty() {
             return;
         }
-        let unicode_json = |upper: bool| {
-            let mut escaped = String::new();
-            for ch in value.chars() {
-                if ch.is_ascii() {
-                    escaped.push(ch);
-                } else {
-                    for unit in ch.encode_utf16(&mut [0; 2]) {
-                        if upper {
-                            escaped.push_str(&format!("\\u{unit:04X}"));
-                        } else {
-                            escaped.push_str(&format!("\\u{unit:04x}"));
-                        }
-                    }
-                }
-            }
-            escaped
-        };
-        for mut json in [
-            value.to_string(),
-            value.replace('/', "\\/"),
-            unicode_json(false),
-            unicode_json(true),
-        ] {
-            self.needles.push(json.clone());
-            // Gateways can wrap a JSON provider error inside another JSON string.
-            for _ in 0..5 {
-                let encoded = serde_json::to_string(&json).expect("string JSON");
-                let escaped = &encoded[1..encoded.len() - 1];
-                if escaped == json {
-                    break;
-                }
-                self.needles.push(escaped.to_string());
-                json = escaped.to_string();
+        // Use the same escape normalization for secrets and diagnostics;
+        // actual credentials may themselves contain literal backslashes.
+        if let Ok(normalized) = normalize_json_escapes(value) {
+            self.needles.push(normalized);
+        }
+        let mut form = reqwest::Url::parse("https://redaction.invalid/").expect("constant URL");
+        form.query_pairs_mut().append_pair("", value);
+        let encoded = form
+            .query()
+            .expect("one query pair")
+            .strip_prefix('=')
+            .expect("empty key");
+        self.needles.push(encoded.to_string());
+        // Also accept the RFC3986 component representation used in paths and
+        // by gateways. Form encoding above always uses Url's real serializer.
+        let mut component = String::new();
+        for byte in value.bytes() {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                component.push(char::from(byte));
+            } else {
+                component.push_str(&format!("%{byte:02X}"));
             }
         }
-        for lower_hex in [false, true] {
-            for form in [false, true] {
-                let mut encoded = String::new();
-                for byte in value.bytes() {
-                    if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-                        encoded.push(char::from(byte));
-                    } else if form && byte == b' ' {
-                        encoded.push('+');
-                    } else if lower_hex {
-                        encoded.push_str(&format!("%{byte:02x}"));
-                    } else {
-                        encoded.push_str(&format!("%{byte:02X}"));
-                    }
-                }
-                self.needles.push(encoded);
-            }
-        }
+        self.needles.push(component);
     }
 
     fn add_url(&mut self, value: &str) {
@@ -155,8 +127,14 @@ impl ErrorRedactor {
     }
 
     pub(crate) fn text(&self, value: &str) -> String {
-        // Single pass over the original avoids processing replacement markers
-        // again when credentials overlap or are shorter than the marker.
+        // Canonicalize equivalent JSON escape sequences before matching. This
+        // handles partially escaped ASCII/Unicode and nested wrappers without
+        // enumerating exponentially many per-character representations.
+        let Ok(value) = normalize_json_escapes(value) else {
+            return "[provider diagnostic omitted: excessive escape nesting]".into();
+        };
+        // Single pass avoids processing replacement markers again when
+        // credentials overlap or are shorter than the marker.
         let mut safe = String::with_capacity(value.len());
         let mut offset = 0;
         while offset < value.len() {
@@ -247,8 +225,58 @@ fn decode(value: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-// Percent and Unicode-escape hex digits are case insensitive. Other bytes
-// remain case sensitive, including the credential itself.
+// Decode only escape sequences accepted by serde_json, including UTF16
+// surrogate pairs. Invalid escapes are diagnostic text and stay literal.
+fn decode_json_escape_layer(value: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(value.len());
+    let mut changed = false;
+    let mut offset = 0;
+    while offset < value.len() {
+        let rest = &value[offset..];
+        let lengths: &[usize] = if rest.starts_with("\\u") {
+            &[6, 12]
+        } else if rest.starts_with('\\') {
+            &[2]
+        } else {
+            &[]
+        };
+        let escape = lengths.iter().find_map(|length| {
+            let token = rest.get(..*length)?;
+            serde_json::from_str::<String>(&format!("\"{token}\""))
+                .ok()
+                .map(|text| (*length, text))
+        });
+        if let Some((length, text)) = escape {
+            decoded.push_str(&text);
+            offset += length;
+            changed = true;
+        } else {
+            let ch = rest.chars().next().expect("nonempty suffix");
+            decoded.push(ch);
+            offset += ch.len_utf8();
+        }
+    }
+    changed.then_some(decoded)
+}
+
+fn normalize_json_escapes(value: &str) -> Result<String, ()> {
+    let mut normalized = value.to_string();
+    // Bound normalization work. If more layers remain, never publish the raw
+    // diagnostic; callers retain their already-classified typed error fields.
+    for _ in 0..16 {
+        match decode_json_escape_layer(&normalized) {
+            Some(decoded) => normalized = decoded,
+            None => return Ok(normalized),
+        }
+    }
+    if decode_json_escape_layer(&normalized).is_some() {
+        Err(())
+    } else {
+        Ok(normalized)
+    }
+}
+
+// Percent hex digits are case insensitive; credential bytes remain sensitive.
 fn encoded_starts_with(value: &str, secret: &str) -> bool {
     let value = value.as_bytes();
     let secret = secret.as_bytes();
@@ -257,27 +285,18 @@ fn encoded_starts_with(value: &str, secret: &str) -> bool {
     }
     let mut index = 0;
     while index < secret.len() {
-        let digits = if secret[index] == b'%' {
-            2
-        } else if secret[index..].starts_with(b"\\u") {
-            4
-        } else {
-            0
-        };
-        let prefix = if digits == 4 { 2 } else { 1 };
-        let end = index + prefix + digits;
-        if digits > 0
-            && end <= secret.len()
-            && secret[index + prefix..end]
+        if secret[index] == b'%'
+            && index + 3 <= secret.len()
+            && secret[index + 1..index + 3]
                 .iter()
                 .all(u8::is_ascii_hexdigit)
         {
-            if value[index..index + prefix] != secret[index..index + prefix]
-                || !value[index + prefix..end].eq_ignore_ascii_case(&secret[index + prefix..end])
+            if value[index] != b'%'
+                || !value[index + 1..index + 3].eq_ignore_ascii_case(&secret[index + 1..index + 3])
             {
                 return false;
             }
-            index = end;
+            index += 3;
         } else {
             if value[index] != secret[index] {
                 return false;

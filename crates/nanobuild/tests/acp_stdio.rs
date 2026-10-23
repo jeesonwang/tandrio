@@ -261,11 +261,15 @@ fn shutdown_report(stderr: &str) -> ShutdownReport {
 async fn provider_errors_never_publish_or_persist_request_secrets() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_nanobuild"));
     for version in [1, 2] {
-        for mode in ["http", "stream", "retry"] {
+        for mode in ["http", "stream", "retry", "json_escape", "form_encoding"] {
             let state = tempfile::tempdir().unwrap();
             let cwd = state.path().join("workspace");
             std::fs::create_dir_all(&cwd).unwrap();
-            let scripts = if mode == "retry" {
+            let scripts = if mode == "json_escape" || mode == "form_encoding" {
+                vec![Script::EncodedProviderError {
+                    json_escape: mode == "json_escape",
+                }]
+            } else if mode == "retry" {
                 vec![
                     Script::ProviderError {
                         stream: true,
@@ -285,7 +289,11 @@ async fn provider_errors_never_publish_or_persist_request_secrets() {
             let mock = Mock::spawn_with(scripts).await;
             let key = "K7";
             let header = "fixture-header-private-731";
-            let query = "fixture-query-private-728";
+            let query = if mode == "form_encoding" {
+                "private~*token+value"
+            } else {
+                "fixture-query-private-728"
+            };
             write_config(state.path(), &mock.url, key);
             let config_file = state.path().join(".nanobuild/config.toml");
             let mut config = std::fs::read_to_string(&config_file).unwrap();
@@ -365,7 +373,14 @@ async fn provider_errors_never_publish_or_persist_request_secrets() {
                     .is_some_and(|extension| extension == "jsonl")),
                 "no durable session history was exercised"
             );
-            for secret in [key, header, query] {
+            for secret in [
+                key,
+                header,
+                query,
+                r"K\u0037",
+                r"K\\u0037",
+                "private%7E*token%2Bvalue",
+            ] {
                 assert!(
                     stdout.iter().all(|line| !line.contains(secret)),
                     "v{version}/{mode} stdout exposed credential"
@@ -590,6 +605,7 @@ enum Script {
     Text(String),
     Hang,
     ProviderError { stream: bool, retry: bool },
+    EncodedProviderError { json_escape: bool },
 }
 
 struct Mock {
@@ -689,6 +705,34 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
     mock.chat.fetch_add(1, Ordering::SeqCst);
     let script = mock.scripts.lock().unwrap().pop_front();
     match script {
+        Some(Script::EncodedProviderError { json_escape }) => {
+            assert!(headers
+                .iter()
+                .any(|line| line.trim() == "authorization: Bearer K7"));
+            let body = if json_escape {
+                r#"{"error":{"message":"rejected K\u0037"}}"#.to_string()
+            } else {
+                let target = request.split_whitespace().nth(1).expect("request target");
+                let encoded = target
+                    .split("credential=")
+                    .nth(1)
+                    .unwrap()
+                    .split('&')
+                    .next()
+                    .unwrap();
+                assert_eq!(encoded, "private%7E*token%2Bvalue");
+                assert_eq!(
+                    url::form_urlencoded::parse(format!("credential={encoded}").as_bytes())
+                        .next()
+                        .unwrap()
+                        .1,
+                    "private~*token+value"
+                );
+                json!({"error": {"message": format!("rejected {encoded}")}}).to_string()
+            };
+            let response = format!("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            write_bytes(&mut socket, response.as_bytes()).await
+        }
         Some(Script::ProviderError { stream, retry }) => {
             let credential = |name: &str| {
                 headers

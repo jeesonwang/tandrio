@@ -607,3 +607,123 @@ async fn provider_http_errors_redact_one_character_credentials() {
     ));
     assert!(!format!("{events:?}").contains('$'));
 }
+
+#[tokio::test]
+async fn provider_error_redacts_partial_ascii_unicode_and_nested_json() {
+    for backend in BACKENDS {
+        for fragment in [r"K\u0037", r"\u004b7", r"\u004B\u0037"] {
+            for nested in [false, true] {
+                let server = MockServer::start().await;
+                let mut config = cfg(&server, backend);
+                config.api_key = Some("K7".into());
+                let raw = format!(r#"{{"error":{{"message":"rejected {fragment}"}}}}"#);
+                let body = if nested {
+                    json!({"error": raw}).to_string()
+                } else {
+                    raw
+                };
+                Mock::given(method("POST"))
+                    .respond_with(ResponseTemplate::new(401).set_body_string(body))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+                let events = sample_config(config).await;
+                let Some(SamplingEvent::Error { error, .. }) = events.last() else {
+                    panic!("missing error")
+                };
+                assert!(matches!(error, SamplingError::Auth { status: 401, .. }));
+                assert_eq!(retries(&events), 0);
+                assert!(
+                    !error.to_string().contains("K7"),
+                    "decoded request secret survived"
+                );
+                assert!(
+                    !error.to_string().contains(fragment),
+                    "partial Unicode request secret survived"
+                );
+                assert!(
+                    !format!("{events:?}").contains("0037"),
+                    "nested encoded secret survived"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn provider_error_redacts_actual_form_query_encoding() {
+    for backend in BACKENDS {
+        let server = MockServer::start().await;
+        let mut config = cfg(&server, backend);
+        config.query_params = vec![("credential".into(), "private~*token+value".into())];
+        Mock::given(method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                let encoded = request
+                    .url
+                    .query()
+                    .unwrap()
+                    .strip_prefix("credential=")
+                    .unwrap();
+                assert_eq!(encoded, "private%7E*token%2Bvalue");
+                ResponseTemplate::new(401)
+                    .set_body_json(json!({"error": {"message": format!("rejected {encoded}")}}))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let events = sample_config(config).await;
+        let Some(SamplingEvent::Error { error, .. }) = events.last() else {
+            panic!("missing error")
+        };
+        assert!(matches!(error, SamplingError::Auth { status: 401, .. }));
+        assert!(
+            !error.to_string().contains("private%7E*token%2Bvalue"),
+            "actual form-encoded secret survived"
+        );
+    }
+}
+
+#[tokio::test]
+async fn provider_error_normalizes_literal_secret_escapes_and_bounds_nesting() {
+    let server = MockServer::start().await;
+    let mut config = cfg(&server, ApiBackend::ChatCompletions);
+    config.api_key = Some(r"literal\u0037-key".into());
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(json!({"error": {"message": r"rejected literal\u0037-key"}})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let events = sample_config(config).await;
+    let Some(SamplingEvent::Error { error, .. }) = events.last() else {
+        panic!("missing error")
+    };
+    assert!(!error.to_string().contains("literal7-key"));
+    assert!(!error.to_string().contains("literal\\u0037-key"));
+
+    let server = MockServer::start().await;
+    let mut config = cfg(&server, ApiBackend::ChatCompletions);
+    config.api_key = Some("K7".into());
+    let mut nested = r"K\u0037".to_string();
+    for _ in 0..18 {
+        nested = nested.replacen('\\', r"\u005c", 1);
+    }
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"error": {
+            "code": "context_length_exceeded", "message": nested
+        }})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let events = sample_config(config).await;
+    assert_eq!(retries(&events), 0);
+    let Some(SamplingEvent::Error { error, .. }) = events.last() else {
+        panic!("missing error")
+    };
+    assert!(error.is_context_overflow_hint());
+    assert!(error.to_string().starts_with("api 500:"));
+    assert!(error.to_string().contains("diagnostic omitted"));
+    assert!(!error.to_string().contains("0037"));
+}
