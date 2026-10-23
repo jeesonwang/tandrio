@@ -31,6 +31,9 @@ impl<W: futures::io::AsyncWrite + Unpin> futures::io::AsyncWrite for ResponseWri
                         && v["params"]["update"]["state"] == "idle"
                 } else {
                     v["id"] == "held-final"
+                        || v.as_array().is_some_and(|entries| {
+                            entries.iter().any(|entry| entry["id"] == "held-final")
+                        })
                 }
             })
         {

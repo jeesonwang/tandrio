@@ -46,6 +46,8 @@ struct ReceiptState {
     written: bool,
     closing: bool,
     operation_active: bool,
+    close_authority: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
+    close_report: Option<CleanupReport>,
     batch: Option<agent_client_protocol::ResponseBatchId>,
 }
 
@@ -158,6 +160,8 @@ impl SessionLifecycleService {
                     written: false,
                     closing: false,
                     operation_active,
+                    close_authority: None,
+                    close_report: None,
                     batch: None,
                 }),
                 changed: changed.clone(),
@@ -359,6 +363,7 @@ impl SessionLifecycleService {
                 return;
             };
             entry.state.lock().expect("receipt").operation_active = false;
+            entry.changed.notify_waiters();
         }
         if let Some((Some(tickets), _)) = self.receipt_progress(id) {
             if tickets.iter().all(|ticket| {
@@ -412,14 +417,51 @@ impl SessionLifecycleService {
     }
 
     fn receipt_terminated(&self, id: RpcToken) {
-        let removed = self
-            .inner
+        let removed = {
+            let mut entries = self
+                .inner
+                .receipts
+                .entries
+                .lock()
+                .expect("pending receipts");
+            // A close waiter may have been cancelled after confirmed quiescence.
+            // Keep its authority and completed phase available for the next close.
+            if entries.get(&id.raw()).is_some_and(|entry| {
+                entry
+                    .state
+                    .lock()
+                    .expect("receipt")
+                    .close_authority
+                    .is_some()
+            }) {
+                return;
+            }
+            entries.remove(&id.raw())
+        };
+        drop(removed);
+    }
+
+    pub(super) fn receipt_close_report(&self, session: &str) -> Option<CleanupReport> {
+        self.inner
             .receipts
             .entries
             .lock()
             .expect("pending receipts")
-            .remove(&id.raw());
-        drop(removed);
+            .values()
+            .filter(|entry| entry.session == session)
+            .find_map(|entry| entry.state.lock().expect("receipt").close_report.clone())
+    }
+
+    pub(super) fn confirm_receipt_quiescence(&self, session: &str, report: &CleanupReport) {
+        let entries = self
+            .inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts");
+        for entry in entries.values().filter(|entry| entry.session == session) {
+            entry.state.lock().expect("receipt").close_report = Some(report.clone());
+        }
     }
 
     pub(super) fn pending_close_entry(&self, session: &str) -> Option<Arc<ReceiptEntry>> {
@@ -432,6 +474,92 @@ impl SessionLifecycleService {
             .filter(|(_, entry)| entry.session == session)
             .min_by_key(|(key, _)| **key)
             .map(|(_, entry)| entry.clone())
+    }
+
+    pub(super) fn begin_receipt_close(
+        &self,
+        session: &str,
+        batch: Option<agent_client_protocol::ResponseBatchId>,
+    ) -> AcpResult<Option<Arc<tokio::sync::OwnedMutexGuard<()>>>> {
+        let entries = self
+            .inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts");
+        let control = self.inner.links.outbox.control();
+        let mut authority = None;
+        for entry in entries.values().filter(|entry| entry.session == session) {
+            let retained = entry.begin_close(&control, batch)?;
+            authority = authority.or(retained);
+        }
+        Ok(authority)
+    }
+
+    pub(super) fn retain_close_authority(
+        &self,
+        session: &str,
+        authority: Arc<tokio::sync::OwnedMutexGuard<()>>,
+    ) {
+        let entries = self
+            .inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts");
+        for entry in entries.values().filter(|entry| entry.session == session) {
+            let mut state = entry.state.lock().expect("receipt");
+            state.closing = true;
+            state.close_authority = Some(authority.clone());
+        }
+    }
+
+    /// Called only after actor/consumer quiescence. Their shutdown does not
+    /// confirm terminal responses already queued in the physical writer.
+    pub(super) async fn wait_close_receipts(&self, session: &str) {
+        let entries: Vec<_> = self
+            .inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts")
+            .values()
+            .filter(|entry| entry.session == session)
+            .cloned()
+            .collect();
+        let control = self.inner.links.outbox.control();
+        for entry in entries {
+            loop {
+                let changed = entry.changed.notified();
+                let (tickets, active) = {
+                    let state = entry.state.lock().expect("receipt");
+                    (state.tickets.clone(), state.operation_active)
+                };
+                if control.termination().is_some() {
+                    return;
+                }
+                if let Some(tickets) = tickets {
+                    for ticket in tickets {
+                        if matches!(
+                            control.wait_receipt(ticket).await,
+                            WriteReceipt::TransportEnded(_)
+                        ) {
+                            return;
+                        }
+                    }
+                    break;
+                }
+                if !active {
+                    // No response was submitted. Explicit close has already
+                    // confirmed actor/consumer shutdown, unlike future Drop.
+                    break;
+                }
+                tokio::select! {
+                    _ = changed => {},
+                    _ = control.wait_termination() => return,
+                }
+            }
+        }
     }
 
     pub(super) fn finish_receipt_cleanup(&self, session: &str) {
@@ -484,11 +612,13 @@ impl ReceiptEntry {
                 "response write unconfirmed; retry close",
             ));
         }
-        Ok(state.owners.iter().find_map(|owner| {
-            owner
-                .setup
-                .as_ref()
-                .and_then(|setup| setup.lifecycle_guard.clone())
+        Ok(state.close_authority.clone().or_else(|| {
+            state.owners.iter().find_map(|owner| {
+                owner
+                    .setup
+                    .as_ref()
+                    .and_then(|setup| setup.lifecycle_guard.clone())
+            })
         }))
     }
 }

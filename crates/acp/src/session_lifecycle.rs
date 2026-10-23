@@ -704,24 +704,48 @@ impl SessionLifecycleService {
         self.close_request(id, None).await
     }
 
-    pub(crate) async fn close_request(&self, id: &str, batch: Option<agent_client_protocol::ResponseBatchId>) -> AcpResult<CleanupReport> {
+    pub(crate) async fn close_request(
+        &self,
+        id: &str,
+        batch: Option<agent_client_protocol::ResponseBatchId>,
+    ) -> AcpResult<CleanupReport> {
         let pending = self.pending_close_entry(id);
         let _close = match &pending {
-            Some(entry) => Some(entry.close_gate().try_lock_owned().map_err(|_| ProtocolError::invalid_request("session close in progress"))?),
+            Some(entry) => Some(
+                entry
+                    .close_gate()
+                    .try_lock_owned()
+                    .map_err(|_| ProtocolError::invalid_request("session close in progress"))?,
+            ),
             None => None,
         };
-        let authority = pending.as_ref().map(|entry| entry.begin_close(&self.inner.links.outbox.control(), batch)).transpose()?.flatten();
+        let authority = self.begin_receipt_close(id, batch)?;
         let _operation = match authority {
             Some(authority) => authority,
-            None => Arc::new(self.operation(id).try_lock_owned().map_err(|_| ProtocolError::invalid_request("session lifecycle operation in progress"))?),
+            None => Arc::new(self.operation(id).try_lock_owned().map_err(|_| {
+                ProtocolError::invalid_request("session lifecycle operation in progress")
+            })?),
         };
-        let report = self.close_locked(id).await?;
+        self.retain_close_authority(id, _operation.clone());
+        let report = tokio::time::timeout(self.inner.limits.cleanup_hard, self.close_locked(id))
+            .await
+            .map_err(|_| {
+                ProtocolError::internal("session close receipt unconfirmed; retry close")
+            })??;
         self.finish_receipt_cleanup(id);
         Ok(report)
     }
 
     async fn close_locked(&self, id: &str) -> AcpResult<CleanupReport> {
-        let report = self.quiesce_locked(id).await?;
+        let report = match self.receipt_close_report(id) {
+            Some(report) => report,
+            None => {
+                let report = self.quiesce_locked(id).await?;
+                self.confirm_receipt_quiescence(id, &report);
+                report
+            }
+        };
+        self.wait_close_receipts(id).await;
         let live = self
             .inner
             .sessions

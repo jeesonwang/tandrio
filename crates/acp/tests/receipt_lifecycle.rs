@@ -663,3 +663,278 @@ async fn v2_idle_completion(fail: bool) {
     peer.shutdown().await;
     let _ = tokio::time::timeout(Duration::from_secs(3), serve).await;
 }
+
+#[tokio::test]
+async fn independent_close_drop_retains_unwritten_terminal_owner() {
+    for version in [1, 2] {
+        close_retained_receipt(version, "drop", false).await;
+    }
+}
+
+#[tokio::test]
+async fn independent_and_other_batch_close_deadlines_keep_terminal_authority() {
+    for version in [1, 2] {
+        for context in ["frame", "batch"] {
+            close_retained_receipt(version, context, false).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn pending_close_physical_failure_cleans_only_after_actor_stops() {
+    for version in [1, 2] {
+        for context in ["drop", "batch"] {
+            close_retained_receipt(version, context, true).await;
+        }
+    }
+}
+
+async fn close_retained_receipt(version: u64, context: &str, fail: bool) {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+    let home = tempfile::tempdir().unwrap();
+    let storage = acp::SessionStorageLayout {
+        root: home.path().into(),
+    };
+    let factory = acp::ShellSessionFactory::new(storage.clone())
+        .with_sampler_factory(|| sampler::scripted_handle(vec![]).0);
+    let gateway = acp::Gateway::new(
+        Arc::new(factory),
+        acp::AcpServerOptions {
+            limits: acp::ServerLimits {
+                parallel_foreground_turns: 1,
+                ..Default::default()
+            },
+            storage,
+            workspace: acp::WorkspaceProfile {
+                namespace: "close-terminal-receipt".into(),
+                writable_roots: vec![],
+            },
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        },
+    );
+    let gate = Arc::new(FinalGate {
+        idle: version == 2,
+        blocked: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let (client, agent) = tokio::io::duplex(256 * 1024);
+    let (read, write) = tokio::io::split(agent);
+    let serving = gateway.clone();
+    let output = ResponseWriter {
+        writer: write.compat_write(),
+        gate: gate.clone(),
+    };
+    let driver = tokio::spawn(async move { serving.serve_streams(read.compat(), output).await });
+    let (read, write) = tokio::io::split(client);
+    let mut peer = common::peer::Peer::spawn(read, write);
+    let initialize = if version == 1 {
+        json!({"protocolVersion":1,"clientCapabilities":{}})
+    } else {
+        json!({"protocolVersion":2,"info":{"name":"close-receipt","version":"1"},"capabilities":{}})
+    };
+    assert!(peer.call("initialize", initialize).await["result"].is_object());
+    let opened = peer
+        .call("session/new", json!({"cwd":home.path(),"mcpServers":[]}))
+        .await;
+    let id = opened["result"]["sessionId"].as_str().unwrap().to_owned();
+    let other = peer
+        .call("session/new", json!({"cwd":home.path(),"mcpServers":[]}))
+        .await;
+    let other_id = other["result"]["sessionId"].as_str().unwrap().to_owned();
+    let cell = gateway.lifecycle().session(&id).unwrap();
+    let other_cell = gateway.lifecycle().session(&other_id).unwrap();
+    gate.blocked.store(true, Ordering::SeqCst);
+    let prompt = json!({"jsonrpc":"2.0","id":"held-final","method":"session/prompt","params":{"sessionId":id,"prompt":[{"type":"text","text":"/help"}]}});
+    peer.send_value(if context == "batch" {
+        json!([prompt])
+    } else {
+        prompt
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
+        .await
+        .unwrap();
+    let ticket = if version == 1 {
+        Some(gateway.response_ticket("held-final").unwrap())
+    } else {
+        None
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    if context == "drop" {
+        let closing = gateway.clone();
+        let close_id = id.clone();
+        let close = tokio::spawn(async move { closing.lifecycle().close(&close_id).await });
+        if version == 1 {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while gateway
+                    .lifecycle()
+                    .registry()
+                    .live_identities()
+                    .iter()
+                    .any(|key| key.ends_with(&format!(":{id}")))
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("close must confirm real cleanup before waiting for the final response");
+        } else {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !cell.consumer_shutdown_requested() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("close must enter the idle consumer barrier");
+        }
+        // Consume the resource supervisor's ready receipt before cancelling close.
+        tokio::task::yield_now().await;
+        assert!(
+            !close.is_finished(),
+            "close returned without a terminal receipt"
+        );
+        close.abort();
+        assert!(close.await.unwrap_err().is_cancelled());
+    } else {
+        let close = json!({"jsonrpc":"2.0","id":"close-before-write","method":"session/close","params":{"sessionId":id}});
+        peer.send_value(if context == "batch" {
+            json!([close])
+        } else {
+            close
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while if version == 1 {
+                gateway
+                    .lifecycle()
+                    .registry()
+                    .live_identities()
+                    .iter()
+                    .any(|key| key.ends_with(&format!(":{id}")))
+            } else {
+                !cell.consumer_shutdown_requested()
+            } {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("independent close must enter real actor cleanup");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::resume();
+    }
+    assert!(
+        cell.is_busy(),
+        "v{version}/{context}: stopping actor released an unwritten terminal owner"
+    );
+    assert!(
+        gateway.lifecycle().contains(&id),
+        "unconfirmed close must preserve its registry entry for retry"
+    );
+    assert!(
+        gateway.control().termination().is_none(),
+        "this stage must still have a live physical writer"
+    );
+    if let Some(ticket) = ticket {
+        assert!(gateway.control().ticket_flush(ticket).is_none());
+    }
+    assert!(
+        cell.handle().config_snapshot().await.is_err(),
+        "close actually stopped the actor, not merely rejected admission"
+    );
+    peer.begin_call_id(
+        "quota-held",
+        "session/prompt",
+        json!({"sessionId":other_id,"prompt":[{"type":"text","text":"/help"}]}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while gateway.response_ticket("quota-held").is_none() && !other_cell.is_busy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !other_cell.is_busy(),
+        "pending close must retain the real connection foreground slot"
+    );
+    gate.failed.store(fail, Ordering::SeqCst);
+    gate.blocked.store(false, Ordering::SeqCst);
+    gate.waker.wake();
+    if fail {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), gateway.control().wait_termination())
+                .await
+                .unwrap(),
+            agent_client_protocol::TransportTermination::Failed
+        );
+        if let Some(ticket) = ticket {
+            assert!(
+                gateway.control().ticket_flush(ticket).is_none(),
+                "Failed is never Written"
+            );
+        }
+    } else {
+        let final_response = peer.wait_id("held-final", Duration::from_secs(3)).await;
+        assert!(final_response["result"].is_object(), "{final_response}");
+        if context != "drop" {
+            let close = peer
+                .wait_id("close-before-write", Duration::from_secs(3))
+                .await;
+            assert!(
+                close["error"].is_object(),
+                "hard deadline must report retry, not premature success: {close}"
+            );
+            if version == 1 {
+                assert!(
+                    close
+                        .to_string()
+                        .contains("session close receipt unconfirmed"),
+                    "v1 deadline must be in the receipt phase after confirmed quiescence: {close}"
+                );
+            }
+        }
+        let denied = peer.wait_id("quota-held", Duration::from_secs(3)).await;
+        assert!(denied["error"].is_object(), "{denied}");
+    }
+    tokio::time::timeout(Duration::from_secs(3), gateway.lifecycle().close(&id)).await.unwrap().unwrap_or_else(|error| panic!("v{version}/{context}/failed={fail}: physical completion must allow close to reuse retained authority: {error:?}"));
+    assert!(!cell.is_busy());
+    assert!(!gateway.lifecycle().contains(&id));
+    assert!(
+        gateway.lifecycle().close(&id).await.is_err(),
+        "cleanup is not repeated after registry removal"
+    );
+    if !fail {
+        let next = peer
+            .call(
+                "session/prompt",
+                json!({"sessionId":other_id,"prompt":[{"type":"text","text":"/help"}]}),
+            )
+            .await;
+        assert!(
+            next["result"].is_object(),
+            "the slot must be returned exactly once: {next}"
+        );
+        peer.shutdown().await;
+    }
+    let result = tokio::time::timeout(Duration::from_secs(3), driver)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.is_err(), fail);
+}
