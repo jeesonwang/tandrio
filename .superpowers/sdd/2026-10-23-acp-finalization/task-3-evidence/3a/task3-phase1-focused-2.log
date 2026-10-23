@@ -1,0 +1,64 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 9.82s
+     Running unittests src/lib.rs (target/debug/deps/acp-09326439e223e757)
+
+running 21 tests
+test observability::tests::changed_window_waits_for_a_fresh_used_value ... ok
+test client_terminal::helper_snapshot_fix_tests::single_post_exit_snapshot_preserves_total_tail_and_gap ... ok
+test observability::tests::info_patch_distinguishes_omit_clear_and_value ... ok
+test client_terminal::helper_snapshot_fix_tests::old_snapshot_is_error_but_chunk_cursor_stays_actual ... ok
+test observability::tests::identical_chunks_append_twice_and_late_summary_is_rejected ... ok
+test observability::tests::boolean_capability_does_not_invent_a_product_setting ... ok
+test observability::tests::clear_nulls_summary_and_unknown_cost_omits_the_key ... ok
+test events::v2::tests::idle_elicitation_requires_action_until_the_last_close ... ok
+test events::v1::child_usage_tests::child_usage_does_not_change_root_context ... ok
+test subagents::tests::late_child_turn_generation_and_epoch_cannot_reenter_projection ... ok
+test events::v2::tests::pending_interactions_hold_requires_action_until_all_release ... ok
+test projection::tests::cumulative_replacement_copies_reserve_before_cloning_and_return_budget ... ok
+test subagents::tests::actual_delayed_worker_envelope_keeps_old_source_and_is_rejected ... ok
+test gateway::receipt_tests::stop_request_retains_driver_until_physical_close ... ok
+test projection::tests::cross_protocol_diff_content_uses_each_wire_schema_and_absolute_paths ... ok
+test projection::tests::split_v1_chunks_reuse_persisted_display_identity_after_reopen ... ok
+test projection::tests::v2_tool_chunks_coalesce_once_for_v1_without_losing_final_content ... ok
+test projection::tests::projection_epochs_filter_notices_and_preserve_compaction_across_versions ... ok
+test projection::tests::interleaved_tool_chunks_flush_in_source_order_before_later_content ... ok
+test projection::tests::replacement_fold_keeps_terminal_bytes_across_interleaved_flushes ... ok
+test projection::tests::terminal_plan_and_future_history_use_known_v1_attachments_without_execution ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+     Running tests/commands.rs (target/debug/deps/commands-c2868588e2d2abc5)
+
+running 13 tests
+test commands_and_skills_refresh_catalog ... ok
+test v1_local_commit_unknown_is_not_retryable ... ok
+test exit_keeps_the_sampler_gate_until_close_finishes ... ok
+
+thread 'rewind_invokes_the_actor' panicked at crates/acp/tests/commands.rs:378:5:
+{"jsonrpc":"2.0","id":"c-3","error":{"code":-32600,"message":"session already has an active prompt"}}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'rewind_after_cancel_reaches_the_actor_again' panicked at crates/acp/tests/commands.rs:882:5:
+assertion failed: rig.call("session/prompt",
+                    prompt(&session,
+                        "beta")).await["result"]["messageId"].is_string()
+test rewind_invokes_the_actor ... FAILED
+test standard_prompt_is_rejected_while_busy ... ok
+test rewind_after_cancel_reaches_the_actor_again ... FAILED
+test skill_enable_publishes_the_command_catalog ... ok
+test queue_during_running_prompt_stays_inside_the_foreground_gate ... ok
+test queue_echo_barrier_does_not_strand_an_admitted_prompt ... ok
+test commands_and_skills_refresh ... ok
+test cancel_clears_rewind_choice_before_truncation ... ok
+test idle_queue_waits_for_the_write_barrier ... ok
+test queue_sampling_holds_foreground_until_the_model_write ... ok
+
+failures:
+
+failures:
+    rewind_after_cancel_reaches_the_actor_again
+    rewind_invokes_the_actor
+
+test result: FAILED. 11 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.43s
+
+error: test failed, to rerun pass `-p acp --test commands`

@@ -1,0 +1,9 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 11.02s
+     Running tests/receipt_lifecycle.rs (target/debug/deps/receipt_lifecycle-228a5306c4a2ae98)
+
+running 1 test
+test sdk_v1_two_prompt_responses_in_one_batch_do_not_hold_the_flush_gate ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+

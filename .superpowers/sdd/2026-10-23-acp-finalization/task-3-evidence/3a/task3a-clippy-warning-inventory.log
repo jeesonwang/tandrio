@@ -1,0 +1,430 @@
+    Checking protocol v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/protocol)
+    Checking skills v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/skills)
+    Checking tools v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/tools)
+    Checking sampler v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/sampler)
+    Checking chat v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/chat)
+    Checking mcp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/mcp)
+    Checking agent v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/agent)
+    Checking shell v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/shell)
+    Checking acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+warning: this function has too many arguments (9/7)
+   --> crates/acp/src/agent.rs:959:1
+    |
+959 | / async fn open_session(
+960 | |     inner: &GatewayInner,
+961 | |     cwd: std::path::PathBuf,
+962 | |     additional: Vec<std::path::PathBuf>,
+...   |
+968 | |     cancellation: agent_client_protocol::RequestCancellation,
+969 | | ) -> Result<crate::SessionSetup, Error> {
+    | |_______________________________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#too_many_arguments
+    = note: `#[warn(clippy::too_many_arguments)]` on by default
+
+warning: this function has too many arguments (8/7)
+    --> crates/acp/src/agent.rs:1453:1
+     |
+1453 | / async fn fork_session(
+1454 | |     inner: &GatewayInner,
+1455 | |     source: String,
+1456 | |     cwd: std::path::PathBuf,
+...    |
+1461 | |     cancellation: agent_client_protocol::RequestCancellation,
+1462 | | ) -> Result<crate::SessionSetup, Error> {
+     | |_______________________________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#too_many_arguments
+
+warning: this `if` statement can be collapsed
+   --> crates/acp/src/commands.rs:435:9
+    |
+435 | /         if report.message != "rewound"
+436 | |             && report.target.is_none()
+437 | |             && !report.message.is_empty()
+438 | |             && report.conflicts.is_empty()
+...   |
+443 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#collapsible_if
+    = note: `#[warn(clippy::collapsible_if)]` on by default
+help: collapse nested if block
+    |
+438 ~             && report.conflicts.is_empty()
+439 ~             && report.message != "rewound" {
+440 |                 return Err(ProtocolError::invalid_request(report.message));
+441 ~             }
+    |
+
+warning: the `Err`-variant returned from this function is very large
+   --> crates/acp/src/client_fs.rs:126:55
+    |
+126 |     fn ensure_identity(&self, path: &PathIdentity) -> BackendResult<()> {
+    |                                                       ^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `tools::BackendError`, for example by boxing large elements or replacing it with `Box<tools::BackendError>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#result_large_err
+    = note: `#[warn(clippy::result_large_err)]` on by default
+
+warning: the `Err`-variant returned from this function is very large
+   --> crates/acp/src/client_fs.rs:135:41
+    |
+135 |     fn authorize(&self, path: &Path) -> BackendResult<()> {
+    |                                         ^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `tools::BackendError`, for example by boxing large elements or replacing it with `Box<tools::BackendError>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#result_large_err
+
+warning: the `Err`-variant returned from this function is very large
+   --> crates/acp/src/client_fs.rs:462:41
+    |
+462 | fn snapshot_from_read(value: &Value) -> BackendResult<TextSnapshot> {
+    |                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `tools::BackendError`, for example by boxing large elements or replacing it with `Box<tools::BackendError>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#result_large_err
+
+warning: you should consider adding a `Default` implementation for `TerminalLeaseRegistry`
+   --> crates/acp/src/client_terminal.rs:254:5
+    |
+254 | /     pub fn new() -> Self {
+255 | |         Self {
+256 | |             inner: Arc::new(LeaseInner {
+257 | |                 live: Mutex::new(HashSet::new()),
+...   |
+260 | |     }
+    | |_____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#new_without_default
+    = note: `#[warn(clippy::new_without_default)]` on by default
+help: try adding this
+    |
+253 + impl Default for TerminalLeaseRegistry {
+254 +     fn default() -> Self {
+255 +         Self::new()
+256 +     }
+257 + }
+    |
+
+warning: the `Err`-variant returned from this function is very large
+   --> crates/acp/src/client_terminal.rs:575:49
+    |
+575 |     fn session_id(&self, spec: &CommandSpec) -> BackendResult<String> {
+    |                                                 ^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `tools::BackendError`, for example by boxing large elements or replacing it with `Box<tools::BackendError>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#result_large_err
+
+warning: the `Err`-variant returned from this function is very large
+   --> crates/acp/src/client_terminal.rs:898:34
+    |
+898 | fn id_params(shared: &Shared) -> BackendResult<serde_json::Value> {
+    |                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `tools::BackendError`, for example by boxing large elements or replacing it with `Box<tools::BackendError>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#result_large_err
+
+warning: the `Err`-variant returned from this function is very large
+   --> crates/acp/src/client_terminal.rs:911:38
+    |
+911 | fn output_params(shared: &Shared) -> BackendResult<serde_json::Value> {
+    |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `tools::BackendError`, for example by boxing large elements or replacing it with `Box<tools::BackendError>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#result_large_err
+
+warning: the `Err`-variant returned from this function is very large
+   --> crates/acp/src/client_terminal.rs:934:69
+    |
+934 | fn exit_from_response(shared: &Shared, value: serde_json::Value) -> BackendResult<CommandExit> {
+    |                                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+    |
+    = help: try reducing the size of `tools::BackendError`, for example by boxing large elements or replacing it with `Box<tools::BackendError>`
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#result_large_err
+
+warning: the `Err`-variant returned from this function is very large
+    --> crates/acp/src/client_terminal.rs:1108:52
+     |
+1108 | fn prepare_job(root: &Path, spec: &CommandSpec) -> BackendResult<JobPaths> {
+     |                                                    ^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+     |
+     = help: try reducing the size of `tools::BackendError`, for example by boxing large elements or replacing it with `Box<tools::BackendError>`
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#result_large_err
+
+warning: the `Err`-variant returned from this function is very large
+    --> crates/acp/src/client_terminal.rs:1145:6
+     |
+1145 | ) -> BackendResult<CommandOutput> {
+     |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+     |
+     = help: try reducing the size of `tools::BackendError`, for example by boxing large elements or replacing it with `Box<tools::BackendError>`
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#result_large_err
+
+warning: the `Err`-variant returned from this function is very large
+    --> crates/acp/src/client_terminal.rs:1196:6
+     |
+1196 | ) -> BackendResult<(Projected, usize)> {
+     |      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the `Err`-variant is at least 128 bytes
+     |
+     = help: try reducing the size of `tools::BackendError`, for example by boxing large elements or replacing it with `Box<tools::BackendError>`
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#result_large_err
+
+warning: this function has too many arguments (8/7)
+   --> crates/acp/src/content.rs:246:5
+    |
+246 | /     async fn image_parts(
+247 | |         &self,
+248 | |         mime: &str,
+249 | |         data: &str,
+...   |
+254 | |         cancel: &CancellationToken,
+255 | |     ) -> AcpResult<()> {
+    | |______________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#too_many_arguments
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> crates/acp/src/factory.rs:197:28
+    |
+197 |     child_sampler_factory: Option<Arc<dyn Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync>>,
+    |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#type_complexity
+    = note: `#[warn(clippy::type_complexity)]` on by default
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> crates/acp/src/gateway.rs:529:14
+    |
+529 |     session: Option<(Arc<Mutex<HashMap<String, usize>>>, String)>,
+    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#type_complexity
+
+warning: this function has too many arguments (9/7)
+  --> crates/acp/src/history.rs:40:1
+   |
+40 | / fn flush_public_native(
+41 | |     pending: &mut std::collections::VecDeque<(Value, Option<String>)>,
+42 | |     updates: &mut Vec<Value>,
+43 | |     id: Option<&str>,
+...  |
+49 | |     repair: bool,
+50 | | ) -> AcpResult<()> {
+   | |__________________^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#too_many_arguments
+
+warning: this `else { if .. }` block can be collapsed
+   --> crates/acp/src/history.rs:351:20
+    |
+351 |               } else {
+    |  ____________________^
+352 | |                 if let Some(previous) = ordinal
+353 | |                     .checked_sub(1)
+354 | |                     .and_then(|ordinal| verified_assistants.get(&(turn.clone(), ordinal)))
+...   |
+358 | |             }
+    | |_____________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#collapsible_else_if
+    = note: `#[warn(clippy::collapsible_else_if)]` on by default
+help: collapse nested if block
+    |
+351 ~             } else if let Some(previous) = ordinal
+352 +                 .checked_sub(1)
+353 +                 .and_then(|ordinal| verified_assistants.get(&(turn.clone(), ordinal)))
+354 +             {
+355 +                 after_positions.insert(key.clone(), *previous);
+356 +             }
+    |
+
+warning: this function has too many arguments (8/7)
+   --> crates/acp/src/history.rs:630:1
+    |
+630 | / fn legacy_id(
+631 | |     journal: &chat::ProjectionJournal,
+632 | |     item: &ConversationItem,
+633 | |     index: usize,
+...   |
+638 | |     reservations: &mut Vec<protocol::ContentReservation>,
+639 | | ) -> AcpResult<String> {
+    | |______________________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#too_many_arguments
+
+warning: use of `unwrap_or_else` to construct default value
+   --> crates/acp/src/permission.rs:275:14
+    |
+275 |             .unwrap_or_else(CancellationToken::new);
+    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: try: `unwrap_or_default()`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#unwrap_or_default
+    = note: `#[warn(clippy::unwrap_or_default)]` on by default
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> crates/acp/src/session.rs:115:17
+    |
+115 |     pub notify: Arc<dyn Fn(&str, serde_json::Value) -> AcpResult<WriteTicket> + Send + Sync>,
+    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#type_complexity
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> crates/acp/src/session.rs:136:22
+    |
+136 |       failed_consumer: tokio::sync::Mutex<
+    |  ______________________^
+137 | |         Option<(
+138 | |             SessionEventReceiver,
+139 | |             Vec<WriteTicket>,
+140 | |             Option<VecDeque<DequeuedEvent>>,
+141 | |         )>,
+142 | |     >,
+    | |_____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#type_complexity
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> crates/acp/src/session.rs:219:11
+    |
+219 |       send: Box<
+    |  ___________^
+220 | |         dyn FnOnce(
+221 | |                 Result<v2::PromptResponse, ProtocolError>,
+222 | |             ) -> Result<(), agent_client_protocol::Error>
+223 | |             + Send,
+224 | |     >,
+    | |_____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#type_complexity
+
+warning: omit braces around single expression condition
+    --> crates/acp/src/session.rs:1995:41
+     |
+1995 |                       let updates = match {
+     |  _________________________________________^
+1996 | |                         if let SessionEvent::ConfigCommitted { config } = &event {
+1997 | |                             match emit_config_once(&self.inner, config, crate::ProtocolFlavor::V1) {
+1998 | |                                 Ok(config_tickets) => { tickets.extend(config_tickets); Ok(Vec::new()) },
+...    |
+2005 | |                     } {
+     | |_____________________^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#blocks_in_conditions
+     = note: `#[warn(clippy::blocks_in_conditions)]` on by default
+help: try
+     |
+1995 ~                     let updates = match if let SessionEvent::ConfigCommitted { config } = &event {
+1996 +                         match emit_config_once(&self.inner, config, crate::ProtocolFlavor::V1) {
+1997 +                             Ok(config_tickets) => { tickets.extend(config_tickets); Ok(Vec::new()) },
+1998 +                             Err(error) => Err(error),
+1999 +                         }
+2000 +                     } else {
+2001 +                         let mut usage = self.inner.usage.lock().expect("usage");
+2002 +                         usage.translate(&event)
+2003 ~                     } {
+     |
+
+warning: this `impl` can be derived
+    --> crates/acp/src/session.rs:3003:1
+     |
+3003 | / impl Default for V2Foreground {
+3004 | |     fn default() -> Self {
+3005 | |         Self {
+3006 | |             slot: None,
+...    |
+3010 | | }
+     | |_^
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#derivable_impls
+     = note: `#[warn(clippy::derivable_impls)]` on by default
+help: replace the manual implementation with a derive attribute
+     |
+2998 + #[derive(Default)]
+2999 ~ struct V2Foreground {
+     |
+
+warning: the borrowed expression implements the required traits
+    --> crates/acp/src/session.rs:3552:56
+     |
+3552 |                 owner: crate::factory::execution_owner(&inner.handle.session_id()),
+     |                                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^ help: change this to: `inner.handle.session_id()`
+     |
+     = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#needless_borrows_for_generic_args
+     = note: `#[warn(clippy::needless_borrows_for_generic_args)]` on by default
+
+warning: using `clone` on type `WriteTicket` which implements the `Copy` trait
+   --> crates/acp/src/subagents.rs:282:19
+    |
+282 |             .push(ticket.clone());
+    |                   ^^^^^^^^^^^^^^ help: try removing the `clone` call: `ticket`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#clone_on_copy
+    = note: `#[warn(clippy::clone_on_copy)]` on by default
+
+warning: this function has too many arguments (8/7)
+  --> crates/acp/src/projection.rs:84:5
+   |
+84 | /     pub(crate) fn remember_public(
+85 | |         &self,
+86 | |         session: &Path,
+87 | |         epoch: u64,
+...  |
+92 | |         before_assistant: Option<u64>,
+93 | |     ) {
+   | |_____^
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#too_many_arguments
+
+warning: using `map_err` over `inspect_err`
+   --> crates/acp/src/transport.rs:289:14
+    |
+289 |             .map_err(|error| {
+    |              ^^^^^^^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#manual_inspect
+    = note: `#[warn(clippy::manual_inspect)]` on by default
+help: try
+    |
+289 ~             .inspect_err(|error| {
+290 |                 let mut items = self.items.lock().expect("outbox items");
+...
+300 |                     items.admitted_items = items.admitted_items.saturating_sub(1);
+301 ~                 }
+    |
+
+warning: very complex type used. Consider factoring parts into `type` definitions
+   --> crates/acp/src/auth.rs:560:10
+    |
+560 |       ) -> (
+    |  __________^
+561 | |         Option<Arc<dyn Fn(usize) -> bool + Send + Sync>>,
+562 | |         Arc<Mutex<Vec<protocol::ContentReservation>>>,
+563 | |     ) {
+    | |_____^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#type_complexity
+
+warning: `acp` (lib) generated 31 warnings (run `cargo clippy --fix --lib -p acp` to apply 9 suggestions)
+warning: consider using `sort_by_key`
+  --> crates/acp/tests/common/matrix.rs:68:9
+   |
+68 |         rows.sort_by(|left, right| left.key().cmp(&right.key()));
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: try: `rows.sort_by_key(|left| left.key())`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#unnecessary_sort_by
+   = note: `#[warn(clippy::unnecessary_sort_by)]` on by default
+
+warning: this creates an owned instance just for comparison
+  --> crates/acp/tests/common/trace.rs:77:44
+   |
+77 |     if frame["id"].as_str() == Some(id) || frame["id"].to_string() == id {
+   |                                            ^^^^^^^^^^^^^^^^^^^^^^^ help: try: `frame["id"]`
+   |
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#cmp_owned
+   = note: `#[warn(clippy::cmp_owned)]` on by default
+
+warning: `acp` (test "receipt_lifecycle") generated 2 warnings (run `cargo clippy --fix --test "receipt_lifecycle"` to apply 2 suggestions)
+warning: `acp` (test "commands") generated 2 warnings (2 duplicates)
+    Finished `dev` profile [unoptimized] target(s) in 8.79s

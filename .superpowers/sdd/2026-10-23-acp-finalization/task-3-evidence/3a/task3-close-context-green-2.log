@@ -1,0 +1,25 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 10.48s
+     Running tests/concurrency.rs (target/debug/deps/concurrency-88bd655fc627f7d6)
+
+running 2 tests
+test close_cancel_config_and_fork_share_one_outcome ... ok
+test permission_cap_is_exact ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+
+     Running tests/receipt_lifecycle.rs (target/debug/deps/receipt_lifecycle-e093b379cdc32d2f)
+
+running 9 tests
+test read_error_waits_for_physical_writer_close_confirmation ... ok
+test physical_write_failure_settles_pending_receipt_without_claiming_written ... ok
+test v2_idle_timeout_retains_then_releases_foreground_after_actual_flush ... ok
+test v2_rejected_preparation_releases_only_the_unstarted_foreground ... ok
+test v2_actual_write_failure_allows_owned_source_and_foreground_cleanup ... ok
+test sdk_v1_two_prompt_responses_in_one_batch_do_not_hold_the_flush_gate ... ok
+test sdk_prompt_and_close_share_a_batch_without_waiting_for_its_flush ... ok
+test final_response_timeout_keeps_the_actual_foreground_guard_until_written ... ok
+test setup_response_deadline_keeps_target_authority_and_close_is_retryable ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+

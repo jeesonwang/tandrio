@@ -1,0 +1,27 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 11.36s
+     Running unittests src/lib.rs (target/debug/deps/acp-09326439e223e757)
+
+running 2 tests
+
+thread 'session::receipt_owner_tests::dropping_submitted_operation_keeps_actual_turn_owner_until_close' panicked at crates/acp/src/session_receipt_tests.rs:66:33:
+called `Result::unwrap()` on an `Err` value: NotInserted
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'session::receipt_owner_tests::dropping_submitted_operation_keeps_actual_turn_owner_until_close' panicked at crates/acp/src/session_receipt_tests.rs:70:17:
+called `Result::unwrap()` on an `Err` value: RecvError(())
+test session::receipt_owner_tests::dropping_submitted_operation_keeps_actual_turn_owner_until_close ... FAILED
+
+thread 'session::receipt_owner_tests::written_foreground_stays_owned_until_deferred_operation_finishes' panicked at crates/acp/src/session_receipt_tests.rs:39:44:
+called `Result::unwrap()` on an `Err` value: ProtocolError { code: -32603, message: "write barrier timed out before the ticket was flushed", data: None }
+test session::receipt_owner_tests::written_foreground_stays_owned_until_deferred_operation_finishes ... FAILED
+
+failures:
+
+failures:
+    session::receipt_owner_tests::dropping_submitted_operation_keeps_actual_turn_owner_until_close
+    session::receipt_owner_tests::written_foreground_stays_owned_until_deferred_operation_finishes
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 21 filtered out; finished in 10.07s
+
+error: test failed, to rerun pass `-p acp --lib`

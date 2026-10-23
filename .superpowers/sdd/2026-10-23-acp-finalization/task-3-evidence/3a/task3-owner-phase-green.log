@@ -1,0 +1,9 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+error[E0425]: cannot find value `share` in this scope
+    --> crates/acp/src/session.rs:2608:9
+     |
+2608 |         share.started.store(true, Ordering::SeqCst);
+     |         ^^^^^ not found in this scope
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `acp` (lib) due to 1 previous error

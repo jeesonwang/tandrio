@@ -1,0 +1,20 @@
+   Compiling agent-client-protocol v3.3.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/vendor/acp-sdk/agent-client-protocol)
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 11.69s
+     Running tests/receipt_lifecycle.rs (target/debug/deps/receipt_lifecycle-228a5306c4a2ae98)
+
+running 1 test
+
+thread 'read_error_waits_for_physical_writer_close_confirmation' panicked at crates/acp/tests/receipt_lifecycle.rs:56:5:
+incoming failure is not a physical writer close receipt
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test read_error_waits_for_physical_writer_close_confirmation ... FAILED
+
+failures:
+
+failures:
+    read_error_waits_for_physical_writer_close_confirmation
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p acp --test receipt_lifecycle`

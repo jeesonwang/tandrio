@@ -1,0 +1,19 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 11.89s
+     Running unittests src/lib.rs (target/debug/deps/acp-768c7fe443fa3f81)
+
+running 1 test
+
+thread 'gateway::receipt_tests::stop_request_retains_driver_until_physical_close' panicked at crates/acp/src/gateway.rs:951:9:
+stop request is not physical writer completion
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test gateway::receipt_tests::stop_request_retains_driver_until_physical_close ... FAILED
+
+failures:
+
+failures:
+    gateway::receipt_tests::stop_request_retains_driver_until_physical_close
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p acp --lib`

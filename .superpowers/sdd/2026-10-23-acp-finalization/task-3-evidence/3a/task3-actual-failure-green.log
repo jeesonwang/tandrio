@@ -1,0 +1,9 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 10.27s
+     Running tests/receipt_lifecycle.rs (target/debug/deps/receipt_lifecycle-e093b379cdc32d2f)
+
+running 1 test
+test v2_actual_write_failure_allows_owned_source_and_foreground_cleanup ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.14s
+

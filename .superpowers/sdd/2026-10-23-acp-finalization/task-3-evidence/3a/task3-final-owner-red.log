@@ -1,0 +1,38 @@
+   Compiling tokio v1.53.1
+   Compiling tokio-util v0.7.19
+   Compiling hyper v1.11.0
+   Compiling tower v0.5.3
+   Compiling tokio-rustls v0.26.4
+   Compiling tokio-stream v0.1.17
+   Compiling process-wrap v9.0.0
+   Compiling tower-http v0.6.11
+   Compiling tools v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/tools)
+   Compiling hyper-util v0.1.20
+   Compiling hyper-rustls v0.27.9
+   Compiling reqwest v0.13.4
+   Compiling reqwest v0.12.28
+   Compiling sampler v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/sampler)
+   Compiling rmcp v3.2.0
+   Compiling agent v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/agent)
+   Compiling chat v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/chat)
+   Compiling mcp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/mcp)
+   Compiling shell v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/shell)
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 21.06s
+     Running tests/receipt_lifecycle.rs (target/debug/deps/receipt_lifecycle-e093b379cdc32d2f)
+
+running 1 test
+
+thread 'final_response_timeout_keeps_the_actual_foreground_guard_until_written' panicked at crates/acp/tests/receipt_lifecycle.rs:135:81:
+called `Result::unwrap()` on an `Err` value: Elapsed(())
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test final_response_timeout_keeps_the_actual_foreground_guard_until_written ... FAILED
+
+failures:
+
+failures:
+    final_response_timeout_keeps_the_actual_foreground_guard_until_written
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 3.06s
+
+error: test failed, to rerun pass `-p acp --test receipt_lifecycle`

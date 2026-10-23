@@ -1,0 +1,19 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 2.72s
+     Running tests/receipt_lifecycle.rs (target/debug/deps/receipt_lifecycle-228a5306c4a2ae98)
+
+running 1 test
+
+thread 'sdk_v1_two_prompt_responses_in_one_batch_do_not_hold_the_flush_gate' panicked at crates/acp/tests/receipt_lifecycle.rs:23:14:
+both batch slots must submit before waiting for the physical batch flush: Elapsed(())
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test sdk_v1_two_prompt_responses_in_one_batch_do_not_hold_the_flush_gate ... FAILED
+
+failures:
+
+failures:
+    sdk_v1_two_prompt_responses_in_one_batch_do_not_hold_the_flush_gate
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.10s
+
+error: test failed, to rerun pass `-p acp --test receipt_lifecycle`

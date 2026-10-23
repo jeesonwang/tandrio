@@ -1,0 +1,24 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 11.35s
+     Running tests/receipt_lifecycle.rs (target/debug/deps/receipt_lifecycle-e093b379cdc32d2f)
+
+running 6 tests
+test read_error_waits_for_physical_writer_close_confirmation ... ok
+test physical_write_failure_settles_pending_receipt_without_claiming_written ... ok
+test v2_idle_timeout_retains_then_releases_foreground_after_actual_flush ... ok
+
+thread 'final_response_timeout_keeps_the_actual_foreground_guard_until_written' panicked at crates/acp/tests/receipt_lifecycle.rs:144:5:
+the actor must still own its draining turn
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test final_response_timeout_keeps_the_actual_foreground_guard_until_written ... FAILED
+test sdk_v1_two_prompt_responses_in_one_batch_do_not_hold_the_flush_gate ... ok
+test setup_response_deadline_keeps_target_authority_and_close_is_retryable ... ok
+
+failures:
+
+failures:
+    final_response_timeout_keeps_the_actual_foreground_guard_until_written
+
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+
+error: test failed, to rerun pass `-p acp --test receipt_lifecycle`

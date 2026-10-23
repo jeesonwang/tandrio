@@ -1,0 +1,58 @@
+warning: field `0` is never read
+ --> crates/acp/src/session_receipts.rs:9:10
+  |
+9 |     Turn(TurnGuard),
+  |     ---- ^^^^^^^^^
+  |     |
+  |     field in this variant
+  |
+  = note: `#[warn(dead_code)]` on by default
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+  |
+9 -     Turn(TurnGuard),
+9 +     Turn(()),
+  |
+
+warning: field `0` is never read
+  --> crates/acp/src/session_receipts.rs:10:11
+   |
+10 |     Lease(TurnLease),
+   |     ----- ^^^^^^^^^
+   |     |
+   |     field in this variant
+   |
+help: consider changing the field to be of unit type to suppress this warning while preserving the field numbering, or remove the field
+   |
+10 -     Lease(TurnLease),
+10 +     Lease(()),
+   |
+
+warning: variant `Setup` is never constructed
+  --> crates/acp/src/session_receipts.rs:11:5
+   |
+8  | pub(crate) enum ReceiptOwner {
+   |                 ------------ variant in this enum
+...
+11 |     Setup(SessionSetup),
+   |     ^^^^^
+
+warning: `acp` (lib) generated 3 warnings
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 2.64s
+     Running tests/receipt_lifecycle.rs (target/debug/deps/receipt_lifecycle-e093b379cdc32d2f)
+
+running 1 test
+
+thread 'setup_response_deadline_keeps_target_authority_and_close_is_retryable' panicked at crates/acp/tests/receipt_lifecycle.rs:190:22:
+called `Result::unwrap()` on an `Err` value: Elapsed(())
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test setup_response_deadline_keeps_target_authority_and_close_is_retryable ... FAILED
+
+failures:
+
+failures:
+    setup_response_deadline_keeps_target_authority_and_close_is_retryable
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 3.16s
+
+error: test failed, to rerun pass `-p acp --test receipt_lifecycle`

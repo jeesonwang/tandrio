@@ -1,0 +1,765 @@
+   Compiling agent-client-protocol v3.3.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/vendor/acp-sdk/agent-client-protocol)
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:1962:13
+     |
+1962 |         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+     |             ^^^^^ use of unresolved module or unlinked crate `tokio`
+     |
+     = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio_util`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:1963:13
+     |
+1963 |         use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+     |             ^^^^^^^^^^ use of unresolved module or unlinked crate `tokio_util`
+     |
+     = help: if you wanted to use a crate named `tokio_util`, use `cargo add tokio_util` to add it to your `Cargo.toml`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/raw_error.rs:129:7
+    |
+129 |     #[tokio::test]
+    |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/transport_actor.rs:643:7
+    |
+643 |     #[tokio::test]
+    |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:8901:7
+     |
+8901 |     #[tokio::test]
+     |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:650:7
+    |
+650 |     #[tokio::test]
+    |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:748:7
+    |
+748 |     #[tokio::test]
+    |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:1829:7
+     |
+1829 |     #[tokio::test]
+     |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:1841:7
+     |
+1841 |     #[tokio::test]
+     |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:1880:7
+     |
+1880 |     #[tokio::test]
+     |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:1906:7
+     |
+1906 |     #[tokio::test]
+     |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:1960:7
+     |
+1960 |     #[tokio::test]
+     |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:2071:7
+     |
+2071 |     #[tokio::test]
+     |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:2153:7
+     |
+2153 |     #[tokio::test]
+     |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:2199:7
+     |
+2199 |     #[tokio::test]
+     |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:2236:7
+     |
+2236 |     #[tokio::test]
+     |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:2260:7
+     |
+2260 |     #[tokio::test]
+     |       ^^^^^ use of unresolved module or unlinked crate `tokio`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:693:9
+    |
+693 |         tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    |         ^^^^^ use of unresolved module or unlinked crate `tokio`
+    |
+    = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:1965:39
+     |
+1965 |         let (writer, remote_reader) = tokio::io::duplex(64);
+     |                                       ^^^^^ use of unresolved module or unlinked crate `tokio`
+     |
+     = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:1966:42
+     |
+1966 |         let (mut remote_input, reader) = tokio::io::duplex(64);
+     |                                          ^^^^^ use of unresolved module or unlinked crate `tokio`
+     |
+     = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:1976:9
+     |
+1976 |         tokio::time::timeout(std::time::Duration::from_secs(5), async {
+     |         ^^^^^ use of unresolved module or unlinked crate `tokio`
+     |
+     = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:2131:21
+     |
+2131 |             None => tokio::time::timeout(std::time::Duration::from_secs(1), bridge)
+     |                     ^^^^^ use of unresolved module or unlinked crate `tokio`
+     |
+     = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:2184:21
+     |
+2184 |         let error = tokio::time::timeout(std::time::Duration::from_secs(1), bridge)
+     |                     ^^^^^ use of unresolved module or unlinked crate `tokio`
+     |
+     = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:665:35
+    |
+665 |             context: Mutex<Option<tokio::sync::oneshot::Sender<McpRequestContext<Agent>>>>,
+    |                                   ^^^^^ use of unresolved module or unlinked crate `tokio`
+    |
+    = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+help: consider importing this module through its public re-export
+    |
+647 +     use crate::mcp_server::active_session::oneshot;
+    |
+help: if you import `oneshot`, refer to it directly
+    |
+665 -             context: Mutex<Option<tokio::sync::oneshot::Sender<McpRequestContext<Agent>>>>,
+665 +             context: Mutex<Option<oneshot::Sender<McpRequestContext<Agent>>>>,
+    |
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:666:36
+    |
+666 |             cleaning: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    |                                    ^^^^^ use of unresolved module or unlinked crate `tokio`
+    |
+    = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+help: consider importing this module through its public re-export
+    |
+647 +     use crate::mcp_server::active_session::oneshot;
+    |
+help: if you import `oneshot`, refer to it directly
+    |
+666 -             cleaning: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+666 +             cleaning: Mutex<Option<oneshot::Sender<()>>>,
+    |
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:667:35
+    |
+667 |             release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    |                                   ^^^^^ use of unresolved module or unlinked crate `tokio`
+    |
+    = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+help: consider importing this module through its public re-export
+    |
+647 +     use crate::mcp_server::active_session::oneshot;
+    |
+help: if you import `oneshot`, refer to it directly
+    |
+667 -             release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+667 +             release: Mutex<Option<oneshot::Receiver<()>>>,
+    |
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:695:44
+    |
+695 |             let (context_tx, context_rx) = tokio::sync::oneshot::channel();
+    |                                            ^^^^^ use of unresolved module or unlinked crate `tokio`
+    |
+    = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+help: consider importing this module through its public re-export
+    |
+647 +     use crate::mcp_server::active_session::oneshot;
+    |
+help: if you import `oneshot`, refer to it directly
+    |
+695 -             let (context_tx, context_rx) = tokio::sync::oneshot::channel();
+695 +             let (context_tx, context_rx) = oneshot::channel();
+    |
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:696:46
+    |
+696 |             let (cleaning_tx, cleaning_rx) = tokio::sync::oneshot::channel();
+    |                                              ^^^^^ use of unresolved module or unlinked crate `tokio`
+    |
+    = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+help: consider importing this module through its public re-export
+    |
+647 +     use crate::mcp_server::active_session::oneshot;
+    |
+help: if you import `oneshot`, refer to it directly
+    |
+696 -             let (cleaning_tx, cleaning_rx) = tokio::sync::oneshot::channel();
+696 +             let (cleaning_tx, cleaning_rx) = oneshot::channel();
+    |
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:697:44
+    |
+697 |             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    |                                            ^^^^^ use of unresolved module or unlinked crate `tokio`
+    |
+    = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+help: consider importing this module through its public re-export
+    |
+647 +     use crate::mcp_server::active_session::oneshot;
+    |
+help: if you import `oneshot`, refer to it directly
+    |
+697 -             let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+697 +             let (release_tx, release_rx) = oneshot::channel();
+    |
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:698:42
+    |
+698 |             let (remove_tx, remove_rx) = tokio::sync::oneshot::channel();
+    |                                          ^^^^^ use of unresolved module or unlinked crate `tokio`
+    |
+    = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+help: consider importing this module through its public re-export
+    |
+647 +     use crate::mcp_server::active_session::oneshot;
+    |
+help: if you import `oneshot`, refer to it directly
+    |
+698 -             let (remove_tx, remove_rx) = tokio::sync::oneshot::channel();
+698 +             let (remove_tx, remove_rx) = oneshot::channel();
+    |
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:699:38
+    |
+699 |             let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    |                                      ^^^^^ use of unresolved module or unlinked crate `tokio`
+    |
+    = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+help: consider importing this module through its public re-export
+    |
+647 +     use crate::mcp_server::active_session::oneshot;
+    |
+help: if you import `oneshot`, refer to it directly
+    |
+699 -             let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+699 +             let (stop_tx, stop_rx) = oneshot::channel();
+    |
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:700:48
+    |
+700 |             let (installed_tx, installed_rx) = tokio::sync::oneshot::channel();
+    |                                                ^^^^^ use of unresolved module or unlinked crate `tokio`
+    |
+    = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+help: consider importing this module through its public re-export
+    |
+647 +     use crate::mcp_server::active_session::oneshot;
+    |
+help: if you import `oneshot`, refer to it directly
+    |
+700 -             let (installed_tx, installed_rx) = tokio::sync::oneshot::channel();
+700 +             let (installed_tx, installed_rx) = oneshot::channel();
+    |
+
+error[E0061]: this function takes 3 arguments but 2 arguments were supplied
+   --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/transport_actor.rs:652:9
+    |
+652 |           transport_outgoing_frames_actor(
+    |  _________^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-
+653 | |             futures::stream::iter([TransportFrame::Malformed {
+654 | |                 raw: raw.clone(),
+655 | |                 error: crate::Error::parse_error(),
+656 | |             }]),
+657 | |             outgoing,
+658 | |         )
+    | |_________- argument #3 of type `std::option::Option<std::sync::Arc<(dyn TransportBudgetHook + 'static)>>` is missing
+    |
+note: function defined here
+   --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/transport_actor.rs:112:10
+    |
+112 | async fn transport_outgoing_frames_actor(
+    |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+115 |     hook: Option<crate::budget::SharedBudgetHook>,
+    |     ---------------------------------------------
+help: provide the argument
+    |
+652 ~         transport_outgoing_frames_actor(futures::stream::iter([TransportFrame::Malformed {
+653 +                 raw: raw.clone(),
+654 +                 error: crate::Error::parse_error(),
+655 +             }]), outgoing, /* std::option::Option<std::sync::Arc<(dyn TransportBudgetHook + 'static)>> */)
+    |
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+   --> vendor/acp-sdk/agent-client-protocol/src/mcp_server/active_session.rs:701:24
+    |
+701 |             let task = tokio::spawn(crate::Client.builder().connect_with(transport, async move |cx| {
+    |                        ^^^^^ use of unresolved module or unlinked crate `tokio`
+    |
+    = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+
+error[E0433]: failed to resolve: use of unresolved module or unlinked crate `tokio`
+    --> vendor/acp-sdk/agent-client-protocol/src/role/acp.rs:1969:25
+     |
+1969 |         let connector = tokio::spawn(
+     |                         ^^^^^ use of unresolved module or unlinked crate `tokio`
+     |
+     = help: if you wanted to use a crate named `tokio`, use `cargo add tokio` to add it to your `Cargo.toml`
+
+error[E0027]: pattern does not mention field `budget`
+  --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/prepared_request_tests.rs:43:9
+   |
+43 |         OutgoingMessage::Notification { untyped } if untyped.method() == "following"
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing field `budget`
+   |
+help: include the missing field in the pattern
+   |
+43 |         OutgoingMessage::Notification { untyped, budget } if untyped.method() == "following"
+   |                                                ++++++++
+help: if you don't care about this missing field, you can explicitly ignore it
+   |
+43 |         OutgoingMessage::Notification { untyped, budget: _ } if untyped.method() == "following"
+   |                                                +++++++++++
+help: or always ignore missing fields here
+   |
+43 |         OutgoingMessage::Notification { untyped, .. } if untyped.method() == "following"
+   |                                                ++++
+
+error[E0027]: pattern does not mention field `budget`
+  --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/prepared_request_tests.rs:51:9
+   |
+51 |     let OutgoingMessage::Notification { untyped } = fixture.next_message() else {
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing field `budget`
+   |
+help: include the missing field in the pattern
+   |
+51 |     let OutgoingMessage::Notification { untyped, budget } = fixture.next_message() else {
+   |                                                ++++++++
+help: if you don't care about this missing field, you can explicitly ignore it
+   |
+51 |     let OutgoingMessage::Notification { untyped, budget: _ } = fixture.next_message() else {
+   |                                                +++++++++++
+help: or always ignore missing fields here
+   |
+51 |     let OutgoingMessage::Notification { untyped, .. } = fixture.next_message() else {
+   |                                                ++++
+
+error[E0027]: pattern does not mention field `budget`
+   --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/prepared_request_tests.rs:123:17
+    |
+123 |             let OutgoingMessage::Notification { untyped } = fixture.next_message() else {
+    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing field `budget`
+    |
+help: include the missing field in the pattern
+    |
+123 |             let OutgoingMessage::Notification { untyped, budget } = fixture.next_message() else {
+    |                                                        ++++++++
+help: if you don't care about this missing field, you can explicitly ignore it
+    |
+123 |             let OutgoingMessage::Notification { untyped, budget: _ } = fixture.next_message() else {
+    |                                                        +++++++++++
+help: or always ignore missing fields here
+    |
+123 |             let OutgoingMessage::Notification { untyped, .. } = fixture.next_message() else {
+    |                                                        ++++
+
+error[E0027]: pattern does not mention field `budget`
+   --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/prepared_request_tests.rs:363:9
+    |
+363 |     let OutgoingMessage::Notification { untyped } = fixture.next_message() else {
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing field `budget`
+    |
+help: include the missing field in the pattern
+    |
+363 |     let OutgoingMessage::Notification { untyped, budget } = fixture.next_message() else {
+    |                                                ++++++++
+help: if you don't care about this missing field, you can explicitly ignore it
+    |
+363 |     let OutgoingMessage::Notification { untyped, budget: _ } = fixture.next_message() else {
+    |                                                +++++++++++
+help: or always ignore missing fields here
+    |
+363 |     let OutgoingMessage::Notification { untyped, .. } = fixture.next_message() else {
+    |                                                ++++
+
+error[E0027]: pattern does not mention field `budget`
+   --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/prepared_request_tests.rs:405:17
+    |
+405 |             let OutgoingMessage::Notification { untyped } = fixture.next_message() else {
+    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing field `budget`
+    |
+help: include the missing field in the pattern
+    |
+405 |             let OutgoingMessage::Notification { untyped, budget } = fixture.next_message() else {
+    |                                                        ++++++++
+help: if you don't care about this missing field, you can explicitly ignore it
+    |
+405 |             let OutgoingMessage::Notification { untyped, budget: _ } = fixture.next_message() else {
+    |                                                        +++++++++++
+help: or always ignore missing fields here
+    |
+405 |             let OutgoingMessage::Notification { untyped, .. } = fixture.next_message() else {
+    |                                                        ++++
+
+error[E0599]: no method named `unbounded_send` found for struct `OutgoingMessageTx` in the current scope
+   --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/prepared_request_tests.rs:461:20
+    |
+461 |         message_tx.unbounded_send(message.unwrap()).unwrap();
+    |                    ^^^^^^^^^^^^^^ method not found in `OutgoingMessageTx`
+    |
+   ::: vendor/acp-sdk/agent-client-protocol/src/jsonrpc/outgoing_actor.rs:12:1
+    |
+12  | pub struct OutgoingMessageTx {
+    | ---------------------------- method `unbounded_send` not found for this struct
+
+error[E0027]: pattern does not mention field `budget`
+   --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/prepared_request_tests.rs:475:21
+    |
+475 |                 let OutgoingMessage::Notification { untyped } = fixture.next_message() else {
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing field `budget`
+    |
+help: include the missing field in the pattern
+    |
+475 |                 let OutgoingMessage::Notification { untyped, budget } = fixture.next_message() else {
+    |                                                            ++++++++
+help: if you don't care about this missing field, you can explicitly ignore it
+    |
+475 |                 let OutgoingMessage::Notification { untyped, budget: _ } = fixture.next_message() else {
+    |                                                            +++++++++++
+help: or always ignore missing fields here
+    |
+475 |                 let OutgoingMessage::Notification { untyped, .. } = fixture.next_message() else {
+    |                                                            ++++
+
+error[E0308]: mismatched types
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/prepared_request_tests.rs:574:13
+     |
+572  |         let connection = ConnectionTo::new(
+     |                          ----------------- arguments to this function are incorrect
+573  |             UntypedRole,
+574  |             message_tx,
+     |             ^^^^^^^^^^ expected `OutgoingMessageTx`, found `UnboundedSender<_>`
+     |
+     = note: expected struct `OutgoingMessageTx`
+                found struct `UnboundedSender<_>`
+note: associated function defined here
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:3960:8
+     |
+3960 |     fn new(
+     |        ^^^
+3961 |         counterpart: Counterpart,
+3962 |         message_tx: OutgoingMessageTx,
+     |         -----------------------------
+
+error[E0308]: mismatched types
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:7989:17
+     |
+7987 |             ConnectionTo::new(
+     |             ----------------- arguments to this function are incorrect
+7988 |                 crate::role::UntypedRole,
+7989 |                 message_tx,
+     |                 ^^^^^^^^^^ expected `OutgoingMessageTx`, found `UnboundedSender<_>`
+     |
+     = note: expected struct `OutgoingMessageTx`
+                found struct `UnboundedSender<_>`
+note: associated function defined here
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:3960:8
+     |
+3960 |     fn new(
+     |        ^^^
+3961 |         counterpart: Counterpart,
+3962 |         message_tx: OutgoingMessageTx,
+     |         -----------------------------
+
+error[E0308]: mismatched types
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:8112:13
+     |
+8110 |         let connection = ConnectionTo::new(
+     |                          ----------------- arguments to this function are incorrect
+8111 |             crate::Conductor,
+8112 |             message_tx,
+     |             ^^^^^^^^^^ expected `OutgoingMessageTx`, found `UnboundedSender<_>`
+     |
+     = note: expected struct `OutgoingMessageTx`
+                found struct `UnboundedSender<_>`
+note: associated function defined here
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:3960:8
+     |
+3960 |     fn new(
+     |        ^^^
+3961 |         counterpart: Counterpart,
+3962 |         message_tx: OutgoingMessageTx,
+     |         -----------------------------
+
+error[E0061]: this function takes 6 arguments but 5 arguments were supplied
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:8131:34
+     |
+8131 |           let mut actor = Box::pin(outgoing_actor::outgoing_protocol_actor(
+     |  __________________________________^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-
+8132 | |             message_rx,
+8133 | |             pending_replies,
+8134 | |             transport_tx,
+8135 | |             ProtocolCompat::new(ProtocolMode::v2_proxy()),
+8136 | |             future::pending::<()>().boxed().shared(),
+8137 | |         ));
+     | |_________- argument #6 of type `std::option::Option<std::sync::Arc<(dyn TransportBudgetHook + 'static)>>` is missing
+     |
+note: function defined here
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/outgoing_actor.rs:89:21
+     |
+89   | pub(super) async fn outgoing_protocol_actor(
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^
+...
+95   |     hook: Option<SharedBudgetHook>,
+     |     ------------------------------
+help: provide the argument
+     |
+8131 -         let mut actor = Box::pin(outgoing_actor::outgoing_protocol_actor(
+8132 -             message_rx,
+8133 -             pending_replies,
+8134 -             transport_tx,
+8135 -             ProtocolCompat::new(ProtocolMode::v2_proxy()),
+8136 -             future::pending::<()>().boxed().shared(),
+8137 -         ));
+8131 +         let mut actor = Box::pin(outgoing_actor::outgoing_protocol_actor(message_rx, pending_replies, transport_tx, ProtocolCompat::new(ProtocolMode::v2_proxy()), future::pending::<()>().boxed().shared(), /* std::option::Option<std::sync::Arc<(dyn TransportBudgetHook + 'static)>> */));
+     |
+
+error[E0308]: mismatched types
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:8268:17
+     |
+8266 |             ConnectionTo::new(
+     |             ----------------- arguments to this function are incorrect
+8267 |                 crate::role::UntypedRole,
+8268 |                 message_tx,
+     |                 ^^^^^^^^^^ expected `OutgoingMessageTx`, found `UnboundedSender<_>`
+     |
+     = note: expected struct `OutgoingMessageTx`
+                found struct `UnboundedSender<_>`
+note: associated function defined here
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:3960:8
+     |
+3960 |     fn new(
+     |        ^^^
+3961 |         counterpart: Counterpart,
+3962 |         message_tx: OutgoingMessageTx,
+     |         -----------------------------
+
+error[E0308]: mismatched types
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:8310:17
+     |
+8308 |             ConnectionTo::new(
+     |             ----------------- arguments to this function are incorrect
+8309 |                 crate::role::UntypedRole,
+8310 |                 message_tx,
+     |                 ^^^^^^^^^^ expected `OutgoingMessageTx`, found `UnboundedSender<_>`
+     |
+     = note: expected struct `OutgoingMessageTx`
+                found struct `UnboundedSender<_>`
+note: associated function defined here
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:3960:8
+     |
+3960 |     fn new(
+     |        ^^^
+3961 |         counterpart: Counterpart,
+3962 |         message_tx: OutgoingMessageTx,
+     |         -----------------------------
+
+error[E0061]: this function takes 6 arguments but 5 arguments were supplied
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:8466:34
+     |
+8466 |           let mut actor = Box::pin(outgoing_actor::outgoing_protocol_actor(
+     |  __________________________________^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-
+8467 | |             message_rx,
+8468 | |             pending_replies,
+8469 | |             transport_tx,
+8470 | |             ProtocolCompat::new(ProtocolMode::disabled()),
+8471 | |             future::pending::<()>().boxed().shared(),
+8472 | |         ));
+     | |_________- argument #6 of type `std::option::Option<std::sync::Arc<(dyn TransportBudgetHook + 'static)>>` is missing
+     |
+note: function defined here
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/outgoing_actor.rs:89:21
+     |
+89   | pub(super) async fn outgoing_protocol_actor(
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^
+...
+95   |     hook: Option<SharedBudgetHook>,
+     |     ------------------------------
+help: provide the argument
+     |
+8466 -         let mut actor = Box::pin(outgoing_actor::outgoing_protocol_actor(
+8467 -             message_rx,
+8468 -             pending_replies,
+8469 -             transport_tx,
+8470 -             ProtocolCompat::new(ProtocolMode::disabled()),
+8471 -             future::pending::<()>().boxed().shared(),
+8472 -         ));
+8466 +         let mut actor = Box::pin(outgoing_actor::outgoing_protocol_actor(message_rx, pending_replies, transport_tx, ProtocolCompat::new(ProtocolMode::disabled()), future::pending::<()>().boxed().shared(), /* std::option::Option<std::sync::Arc<(dyn TransportBudgetHook + 'static)>> */));
+     |
+
+error[E0063]: missing field `budget` in initializer of `jsonrpc::OutgoingMessage`
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:8514:13
+     |
+8514 |             OutgoingMessage::Notification {
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `budget`
+
+error[E0063]: missing field `budget` in initializer of `jsonrpc::OutgoingMessage`
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:8532:13
+     |
+8532 |             OutgoingMessage::Notification {
+     |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `budget`
+
+error[E0061]: this function takes 6 arguments but 5 arguments were supplied
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:8544:37
+     |
+8544 |           futures::executor::block_on(outgoing_actor::outgoing_protocol_actor(
+     |  _____________________________________^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-
+8545 | |             message_rx,
+8546 | |             pending_replies.clone(),
+8547 | |             transport_tx,
+8548 | |             ProtocolCompat::new(ProtocolMode::disabled()),
+8549 | |             future::ready(()).boxed().shared(),
+8550 | |         ))
+     | |_________- argument #6 of type `std::option::Option<std::sync::Arc<(dyn TransportBudgetHook + 'static)>>` is missing
+     |
+note: function defined here
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/outgoing_actor.rs:89:21
+     |
+89   | pub(super) async fn outgoing_protocol_actor(
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^
+...
+95   |     hook: Option<SharedBudgetHook>,
+     |     ------------------------------
+help: provide the argument
+     |
+8544 -         futures::executor::block_on(outgoing_actor::outgoing_protocol_actor(
+8545 -             message_rx,
+8546 -             pending_replies.clone(),
+8547 -             transport_tx,
+8548 -             ProtocolCompat::new(ProtocolMode::disabled()),
+8549 -             future::ready(()).boxed().shared(),
+8550 -         ))
+8544 +         futures::executor::block_on(outgoing_actor::outgoing_protocol_actor(message_rx, pending_replies.clone(), transport_tx, ProtocolCompat::new(ProtocolMode::disabled()), future::ready(()).boxed().shared(), /* std::option::Option<std::sync::Arc<(dyn TransportBudgetHook + 'static)>> */))
+     |
+
+error[E0061]: this function takes 6 arguments but 5 arguments were supplied
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:8666:34
+     |
+8666 |           let mut actor = Box::pin(outgoing_actor::outgoing_protocol_actor(
+     |  __________________________________^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-
+8667 | |             message_rx,
+8668 | |             pending_replies,
+8669 | |             transport_tx,
+8670 | |             ProtocolCompat::new(ProtocolMode::disabled()),
+8671 | |             future::pending::<()>().boxed().shared(),
+8672 | |         ));
+     | |_________- argument #6 of type `std::option::Option<std::sync::Arc<(dyn TransportBudgetHook + 'static)>>` is missing
+     |
+note: function defined here
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc/outgoing_actor.rs:89:21
+     |
+89   | pub(super) async fn outgoing_protocol_actor(
+     |                     ^^^^^^^^^^^^^^^^^^^^^^^
+...
+95   |     hook: Option<SharedBudgetHook>,
+     |     ------------------------------
+help: provide the argument
+     |
+8666 -         let mut actor = Box::pin(outgoing_actor::outgoing_protocol_actor(
+8667 -             message_rx,
+8668 -             pending_replies,
+8669 -             transport_tx,
+8670 -             ProtocolCompat::new(ProtocolMode::disabled()),
+8671 -             future::pending::<()>().boxed().shared(),
+8672 -         ));
+8666 +         let mut actor = Box::pin(outgoing_actor::outgoing_protocol_actor(message_rx, pending_replies, transport_tx, ProtocolCompat::new(ProtocolMode::disabled()), future::pending::<()>().boxed().shared(), /* std::option::Option<std::sync::Arc<(dyn TransportBudgetHook + 'static)>> */));
+     |
+
+error[E0308]: mismatched types
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:8699:13
+     |
+8697 |         let connection = ConnectionTo::new(
+     |                          ----------------- arguments to this function are incorrect
+8698 |             crate::role::UntypedRole,
+8699 |             message_tx,
+     |             ^^^^^^^^^^ expected `OutgoingMessageTx`, found `UnboundedSender<_>`
+     |
+     = note: expected struct `OutgoingMessageTx`
+                found struct `UnboundedSender<_>`
+note: associated function defined here
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:3960:8
+     |
+3960 |     fn new(
+     |        ^^^
+3961 |         counterpart: Counterpart,
+3962 |         message_tx: OutgoingMessageTx,
+     |         -----------------------------
+
+error[E0308]: mismatched types
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:8786:17
+     |
+8784 |             inner: ConnectionTo::new(
+     |                    ----------------- arguments to this function are incorrect
+8785 |                 Agent,
+8786 |                 message_tx,
+     |                 ^^^^^^^^^^ expected `OutgoingMessageTx`, found `UnboundedSender<_>`
+     |
+     = note: expected struct `OutgoingMessageTx`
+                found struct `UnboundedSender<_>`
+note: associated function defined here
+    --> vendor/acp-sdk/agent-client-protocol/src/jsonrpc.rs:3960:8
+     |
+3960 |     fn new(
+     |        ^^^
+3961 |         counterpart: Counterpart,
+3962 |         message_tx: OutgoingMessageTx,
+     |         -----------------------------
+
+Some errors have detailed explanations: E0027, E0061, E0063, E0308, E0433, E0599.
+For more information about an error, try `rustc --explain E0027`.
+error: could not compile `agent-client-protocol` (lib test) due to 55 previous errors

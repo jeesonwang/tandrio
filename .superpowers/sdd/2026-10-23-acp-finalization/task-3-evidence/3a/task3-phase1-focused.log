@@ -1,0 +1,29 @@
+error: no test target named `extensions` in `acp` package
+help: available test targets:
+    auth
+    backpressure
+    client_fs
+    client_terminal
+    commands
+    concurrency
+    config_options
+    connection
+    content
+    elicitation
+    faults
+    mcp_tunnel
+    method_matrix
+    observability
+    permission
+    providers
+    receipt_lifecycle
+    replay
+    sdk_compat
+    session_transaction_faults
+    session_transaction_fix1
+    session_transactions
+    sessions
+    subagents
+    v1_turn
+    v2_turn
+    v2_updates

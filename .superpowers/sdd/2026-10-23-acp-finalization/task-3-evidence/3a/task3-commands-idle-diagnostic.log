@@ -1,0 +1,96 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 1.19s
+     Running tests/commands.rs (target/debug/deps/commands-c2868588e2d2abc5)
+
+running 13 tests
+test commands_and_skills_refresh_catalog ... ok
+receipt submit 25 tickets 1
+receipt submit 26 tickets 1
+receipt submit 27 tickets 1
+receipt written 25
+receipt written 26
+receipt submit 31 tickets 1
+receipt submit 30 tickets 1
+receipt submit 34 tickets 1
+receipt submit 35 tickets 1
+receipt submit 36 tickets 1
+receipt written 27
+receipt submit 37 tickets 1
+receipt submit 40 tickets 1
+receipt written 31
+receipt submit 41 tickets 1
+receipt submit 42 tickets 1
+receipt written 30
+receipt written 34
+receipt written 35
+receipt written 36
+receipt written 37
+receipt written 40
+receipt written 41
+receipt written 42
+test v1_local_commit_unknown_is_not_retryable ... ok
+receipt submit 61 tickets 1
+receipt written 61
+test exit_keeps_the_sampler_gate_until_close_finishes ... ok
+wait_text /help idle_count 0
+wait_text alpha idle_count 0
+
+thread 'rewind_after_cancel_reaches_the_actor_again' panicked at crates/acp/tests/commands.rs:883:5:
+assertion failed: rig.call("session/prompt",
+                    prompt(&session,
+                        "beta")).await["result"]["messageId"].is_string()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+wait_text /help idle_count 0
+
+thread 'commands_and_skills_refresh' panicked at crates/acp/tests/commands.rs:306:5:
+{"jsonrpc":"2.0","id":"c-4","error":{"code":-32600,"message":"session already has an active prompt"}}
+receipt submit 29 tickets 6
+receipt written 29
+receipt submit 39 tickets 5
+receipt written 39
+test rewind_after_cancel_reaches_the_actor_again ... FAILED
+test commands_and_skills_refresh ... FAILED
+receipt submit 46 tickets 6
+receipt written 46
+test standard_prompt_is_rejected_while_busy ... ok
+wait_text alpha idle_count 0
+
+thread 'rewind_invokes_the_actor' panicked at crates/acp/tests/commands.rs:379:5:
+{"jsonrpc":"2.0","id":"c-3","error":{"code":-32600,"message":"session already has an active prompt"}}
+test rewind_invokes_the_actor ... FAILED
+receipt submit 57 tickets 5
+receipt written 57
+wait_text alpha idle_count 1
+test skill_enable_publishes_the_command_catalog ... ok
+receipt submit 67 tickets 5
+receipt written 67
+test queue_during_running_prompt_stays_inside_the_foreground_gate ... ok
+receipt submit 71 tickets 5
+receipt written 71
+test queue_echo_barrier_does_not_strand_an_admitted_prompt ... ok
+wait_text beta idle_count 2
+receipt submit 77 tickets 4
+receipt written 77
+wait_text 选择 idle_count 3
+test cancel_clears_rewind_choice_before_truncation ... ok
+receipt submit 54 tickets 5
+receipt written 54
+test idle_queue_waits_for_the_write_barrier ... ok
+receipt submit 55 tickets 0
+receipt written 55
+receipt submit 82 tickets 1
+receipt written 82
+receipt submit 83 tickets 5
+receipt written 83
+test queue_sampling_holds_foreground_until_the_model_write ... ok
+
+failures:
+
+failures:
+    commands_and_skills_refresh
+    rewind_after_cancel_reaches_the_actor_again
+    rewind_invokes_the_actor
+
+test result: FAILED. 10 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.46s
+
+error: test failed, to rerun pass `-p acp --test commands`

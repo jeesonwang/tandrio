@@ -1,0 +1,9 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 8.80s
+     Running unittests src/lib.rs (target/debug/deps/acp-768c7fe443fa3f81)
+
+running 1 test
+test gateway::receipt_tests::stop_request_retains_driver_until_physical_close ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.01s
+

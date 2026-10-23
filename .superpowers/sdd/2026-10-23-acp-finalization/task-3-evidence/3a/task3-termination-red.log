@@ -1,0 +1,19 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 1.37s
+     Running tests/receipt_lifecycle.rs (target/debug/deps/receipt_lifecycle-228a5306c4a2ae98)
+
+running 1 test
+
+thread 'physical_write_failure_settles_pending_receipt_without_claiming_written' panicked at crates/acp/tests/receipt_lifecycle.rs:77:10:
+physical writer completion must wake pending receipt waiters: Elapsed(())
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test physical_write_failure_settles_pending_receipt_without_claiming_written ... FAILED
+
+failures:
+
+failures:
+    physical_write_failure_settles_pending_receipt_without_claiming_written
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.11s
+
+error: test failed, to rerun pass `-p acp --test receipt_lifecycle`

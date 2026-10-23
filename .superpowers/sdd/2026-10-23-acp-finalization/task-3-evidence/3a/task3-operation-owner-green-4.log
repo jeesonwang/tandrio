@@ -1,0 +1,10 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 9.15s
+     Running unittests src/lib.rs (target/debug/deps/acp-09326439e223e757)
+
+running 2 tests
+test session::receipt_owner_tests::written_foreground_stays_owned_until_deferred_operation_finishes ... ok
+test session::receipt_owner_tests::dropping_submitted_operation_keeps_actual_turn_owner_until_close ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.14s
+

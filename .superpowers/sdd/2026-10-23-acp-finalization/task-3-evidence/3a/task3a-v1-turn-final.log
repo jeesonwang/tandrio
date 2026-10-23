@@ -1,0 +1,15 @@
+   Compiling acp v0.1.0 (/Users/wjs/work/ossp/tandrio/.worktrees/acp-agent/crates/acp)
+    Finished `test` profile [unoptimized] target(s) in 3.24s
+     Running tests/v1_turn.rs (target/debug/deps/v1_turn-59a97e9dca97b224)
+
+running 7 tests
+test v1_usage_reports_window_not_used_count ... ok
+test v1_two_workspaces_prompt_in_parallel ... ok
+test v1_prompt_reply_waits_for_its_wire_id ... ok
+test v1_final_response_follows_updates ... ok
+test v1_exhausted_outbox_keeps_terminal_ahead_of_next_turn ... ok
+test v1_cancel_keeps_session_usable ... ok
+test v1_stop_reasons_stay_distinct ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.94s
+
