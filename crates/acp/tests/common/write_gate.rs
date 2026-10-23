@@ -2,6 +2,8 @@
 
 pub struct FinalGate {
     pub idle: bool,
+    pub text: Option<&'static str>,
+    pub update: Option<&'static str>,
     pub blocked: std::sync::atomic::AtomicBool,
     pub failed: std::sync::atomic::AtomicBool,
     pub entered: tokio::sync::Notify,
@@ -25,8 +27,15 @@ impl<W: futures::io::AsyncWrite + Unpin> futures::io::AsyncWrite for ResponseWri
             )));
         }
         if self.gate.blocked.load(std::sync::atomic::Ordering::SeqCst)
+            && self.gate.text.is_none_or(|text| {
+                bytes
+                    .windows(text.len())
+                    .any(|part| part == text.as_bytes())
+            })
             && serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|v| {
-                if self.gate.idle {
+                if let Some(update) = self.gate.update {
+                    v["params"]["update"]["sessionUpdate"] == update
+                } else if self.gate.idle {
                     v["params"]["update"]["sessionUpdate"] == "state_update"
                         && v["params"]["update"]["state"] == "idle"
                 } else {

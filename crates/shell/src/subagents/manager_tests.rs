@@ -2232,3 +2232,312 @@ async fn associations_include_complete_tree_with_duplicate_native_and_manager_id
         .all(|e| !e.cancellable && e.history_only));
     fixture.stop().await;
 }
+
+#[tokio::test]
+async fn completion_before_start_settles_queued_identity_without_touching_running_turn() {
+    for outcome in [
+        TurnOutcome::Cancelled,
+        TurnOutcome::Error {
+            message: "provider is disabled".into(),
+        },
+    ] {
+        let fixture = Fixture::new().await;
+        install_resident(&fixture, "aa", "a").await;
+        let key = crate::session::TurnKey {
+            prompt_id: "a".into(),
+            generation: 9,
+        };
+        fixture
+            .view
+            .admission
+            .set_queue(Some("a".into()), Some(key.clone()), false, false);
+        fixture
+            .view
+            .set_live(SubagentStatus::Running, Some("a".into()));
+        *fixture.view.shown_segment.lock().unwrap() = Some("b".into());
+        let mut partial = "still running a".to_owned();
+        let mut noticed = BTreeSet::new();
+        assert!(
+            apply_child_event(
+                &fixture.manager.shared,
+                "aa",
+                &fixture.view,
+                &mut partial,
+                &mut noticed,
+                SessionEvent::PromptCompletedBeforeStart {
+                    prompt_id: "b".into(),
+                    outcome: outcome.clone()
+                },
+                None
+            )
+            .await
+        );
+        assert_eq!(fixture.view.admission.running_key(), Some(key));
+        assert_eq!(
+            *fixture.view.live_status.lock().unwrap(),
+            Some(SubagentStatus::Running)
+        );
+        assert_eq!(
+            fixture.view.live_submission.lock().unwrap().as_deref(),
+            Some("a")
+        );
+        assert_eq!(partial, "still running a");
+        let items = fixture.handle.items().await.unwrap();
+        assert!(items.iter().any(|item| matches!(item, protocol::ConversationItem::SubagentNotice(notice) if notice.submission_id == "b" && notice.message != "still running a")));
+        // A later accepted queued operation fails before start after A has
+        // actually ended. Its terminal status must replace the old live A.
+        fixture.view.admission.set_queue(None, None, false, false);
+        *fixture.view.shown_segment.lock().unwrap() = Some("c".into());
+        assert!(
+            apply_child_event(
+                &fixture.manager.shared,
+                "aa",
+                &fixture.view,
+                &mut partial,
+                &mut noticed,
+                SessionEvent::PromptCompletedBeforeStart {
+                    prompt_id: "c".into(),
+                    outcome
+                },
+                None
+            )
+            .await
+        );
+        assert_eq!(
+            fixture.view.live_submission.lock().unwrap().as_deref(),
+            Some("c")
+        );
+        assert!(matches!(
+            *fixture.view.live_status.lock().unwrap(),
+            Some(SubagentStatus::Cancelled | SubagentStatus::Failed)
+        ));
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn inherited_child_prepares_completion_before_acceptance() {
+    let fixture = Fixture::new().await;
+    let budget = protocol::ContentBudget::new(64, 512 * 1024);
+    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+        crate::EventProcessingEstimate {
+            workspace_bytes: 1024,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    let workspace = protocol::WorkspaceIdentity::new(
+        "child-completion".into(),
+        fixture._dir.path().to_owned(),
+        vec![],
+    )
+    .unwrap();
+    let files = Arc::new(tools::NativeFileBackend::new(
+        workspace.clone(),
+        tools::SessionPolicy::default(),
+        fixture.handle.file_op_lock().unwrap(),
+    ));
+    let inherited = crate::SessionInheritance {
+        workspace,
+        backends: crate::ToolBackends {
+            files: files.clone(),
+            discovery_files: files,
+            commands: Arc::new(tools::NativeCommandBackend::new()),
+        },
+        budget: Some(budget.clone()),
+        discovery: None,
+        interaction: None,
+    };
+    let factory = ChildSessionFactory::new(
+        fixture.handle.permission(),
+        fixture.handle.file_op_lock().unwrap(),
+        fixture.manager.shared.store.directory().to_owned(),
+    )
+    .with_delivery(crate::EventDeliveryPolicy::ReliablePrepared(
+        budget.clone(),
+        admission.clone(),
+    ))
+    .with_inherited(inherited)
+    .with_sampler_factory(|_| scripted_handle(Vec::new()).0);
+    let config = fixture.manager.shared.parent.snapshot().await.unwrap();
+    let slot = Arc::new(Mutex::new(None));
+    factory
+        .create_tracked_with_id(config, slot.clone(), Some("aa".to_owned()))
+        .await
+        .unwrap();
+    let child = slot.lock().unwrap().take().unwrap();
+    let sender = child.event_sender().unwrap().frozen_test_sender().unwrap();
+    let before = budget.snapshot().bytes;
+    let completion = sender.prepare_completion("child-operation").unwrap();
+    assert!(
+        budget.snapshot().bytes > before,
+        "factory must retain completion prepayment across inherited budget wiring"
+    );
+    drop(completion);
+    assert_eq!(budget.snapshot().bytes, before);
+    child.shutdown().await.unwrap();
+    drop(sender);
+    drop(child);
+    drop(factory);
+    drop(admission);
+    fixture.stop().await;
+    assert_eq!(budget.snapshot().bytes, 0);
+}
+
+#[tokio::test]
+async fn child_terminal_reuses_exact_workspace_through_supervisor_receipt() {
+    for entry in ["normal", "buffered", "stop-drain"] {
+        let fixture = Fixture::new().await;
+        let budget = protocol::ContentBudget::new(16, 128 * 1024);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_bytes: 1024,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let parent_sender = fixture
+            .handle
+            .event_sender()
+            .unwrap()
+            .frozen_test_sender()
+            .unwrap()
+            .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+                budget.clone(),
+                admission.clone(),
+            ));
+        let mut parent_events = fixture.handle.subscribe().unwrap();
+        let context =
+            crate::ChildCompletionAdmission::new(admission.clone(), "aa", "child-native").unwrap();
+        let (child_sender, child_events) = crate::session_event_channel();
+        child_sender.bind_identity(
+            "child-native",
+            "child-native",
+            &fixture._dir.path().join("child-native.jsonl"),
+            7,
+        );
+        let child_sender = child_sender.with_policy(
+            crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), context.clone()),
+        );
+        child_sender
+            .prepare_completion("child-terminal")
+            .unwrap()
+            .commit();
+        child_sender.set_turn_generation("child-terminal", 3);
+        let state = budget.snapshot();
+        let pressure = budget
+            .try_reserve(state.max_items - state.items, state.max_bytes - state.bytes)
+            .unwrap();
+        child_sender
+            .send_turn_ended("child-terminal", &TurnOutcome::Cancelled)
+            .unwrap();
+        let gate = Arc::new(CommitGate::new());
+        if entry != "buffered" {
+            gate.open();
+        }
+        let stop = CancellationToken::new();
+        if entry == "stop-drain" {
+            stop.cancel();
+        }
+        let task = tokio::spawn(supervise_child(
+            fixture.manager.shared.clone(),
+            "aa".into(),
+            child_events,
+            gate.clone(),
+            fixture.view.clone(),
+            stop.clone(),
+        ));
+        if entry == "buffered" {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while child_sender.downgrade().pending_content_bytes() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                parent_events.try_recv().is_err(),
+                "commit gate retains the envelope"
+            );
+            gate.open();
+        }
+        let outer = tokio::time::timeout(Duration::from_millis(300), parent_events.recv()).await;
+        let received = outer.is_ok();
+        if let Ok(Some(SessionEvent::SubagentTranscript {
+            written: Some(written),
+            source: Some(source),
+            generation,
+            event,
+            ..
+        })) = outer
+        {
+            assert_eq!(source.history_epoch, 7);
+            assert_eq!(source.owner.turn_id.as_deref(), Some("child-terminal"));
+            assert_eq!(generation, 3);
+            assert!(matches!(
+                *event,
+                SessionEvent::TurnEnded {
+                    outcome: TurnOutcome::Cancelled,
+                    ..
+                }
+            ));
+            let token = parent_events.last_write_token().unwrap();
+            let workspace = parent_events
+                .processing_workspace(Some(token))
+                .expect("parent token carries child's original prepaid workspace");
+            assert!(
+                !task.is_finished(),
+                "unconfirmed receipt must retain child source"
+            );
+            parent_events.finish_write_token(token);
+            written.confirm(if entry == "stop-drain" {
+                crate::SubagentWriteStatus::Discarded
+            } else {
+                crate::SubagentWriteStatus::Written
+            });
+            drop(workspace);
+        }
+        drop(pressure);
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(child_sender);
+        drop(context);
+        drop(parent_sender);
+        fixture.stop().await;
+        drop(parent_events);
+        drop(admission);
+        assert!(
+            received,
+            "full-budget child terminal vanished at parent envelope admission"
+        );
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
+    }
+}
+
+#[test]
+fn completion_notice_utf8_summary_matches_original_notice() {
+    for scalar in ["x", "é", "界", "🦀"] {
+        let full = scalar.repeat(10_000);
+        let mut end = MAX_NOTICE_BYTES;
+        while !full.is_char_boundary(end) {
+            end -= 1;
+        }
+        let prefix = &full[..end + scalar.len()];
+        let original = TurnOutcome::Completed {
+            final_text: full.clone(),
+        };
+        let summary = TurnOutcome::Completed {
+            final_text: prefix.to_owned(),
+        };
+        let (original_status, original_notice) = notice_from_outcome(&original, "").unwrap();
+        let (summary_status, summary_notice) = notice_from_outcome(&summary, "").unwrap();
+        assert_eq!(original_status, summary_status);
+        assert_eq!(cap_notice(&original_notice), cap_notice(&summary_notice));
+        assert_eq!(cap_notice(&summary_notice), (full[..end].to_owned(), true));
+        assert_eq!(original, TurnOutcome::Completed { final_text: full });
+    }
+}

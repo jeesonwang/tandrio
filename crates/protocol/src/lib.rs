@@ -1,5 +1,7 @@
 pub mod client_content;
+mod content_workspace;
 pub mod conversation;
+pub use content_workspace::{with_content_workspace, ContentWorkspace};
 pub mod delivery;
 pub mod display;
 pub mod error;

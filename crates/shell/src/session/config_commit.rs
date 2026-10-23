@@ -171,3 +171,29 @@ pub mod config_save_fault {
         faults().lock().unwrap().remove(path).unwrap_or_default()
     }
 }
+
+/// Counts actual private endpoint fields without Debug redaction or allocating
+/// a serialized copy. This bound pays the owned configuration notification.
+pub(crate) fn endpoint_allocation_bound(endpoint: &sampler::EndpointUpdate, limit: usize) -> usize {
+    std::mem::size_of::<sampler::EndpointUpdate>().saturating_add(
+        chat::projection_allocation_bound(
+            &(
+                &endpoint.base_url,
+                &endpoint.api_key,
+                &endpoint.headers,
+                &endpoint.query_params,
+                &endpoint.model,
+                &endpoint.models_url,
+            ),
+            limit,
+        ),
+    )
+}
+pub(crate) fn route_allocation_bound(route: &super::RouteSnapshot, limit: usize) -> usize {
+    std::mem::size_of::<super::RouteSnapshot>()
+        .saturating_add(endpoint_allocation_bound(&route.endpoint, limit))
+        .saturating_add(chat::projection_allocation_bound(
+            &(&route.route_name, &route.model_id, &route.thinking_map),
+            limit,
+        ))
+}

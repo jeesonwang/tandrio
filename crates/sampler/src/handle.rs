@@ -563,6 +563,12 @@ impl SamplerHandle {
         publish_model_windows(&self.windows_tx, context_window, max_completion_tokens);
     }
 
+    /// Borrow the confirmed endpoint without cloning its private strings.
+    /// The callback is synchronous and must not re-enter endpoint mutation.
+    pub fn with_current_endpoint<R>(&self, inspect: impl FnOnce(&EndpointUpdate) -> R) -> R {
+        inspect(&lock_endpoint(&self.endpoint))
+    }
+
     /// Endpoint last confirmed by `spawn` or `update_endpoint`.
     pub fn current_endpoint(&self) -> EndpointUpdate {
         lock_endpoint(&self.endpoint).clone()

@@ -863,3 +863,195 @@ async fn delete_during_committing_sidecar_removes_session_and_answers_success() 
         "Delete must remove committed config sidecar"
     );
 }
+
+#[tokio::test]
+async fn config_notification_is_funded_before_the_permission_side_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let budget = protocol::ContentBudget::new(4096, 2 * 1024 * 1024);
+    let processing = shell::EventProcessingAdmission::new(budget.clone(), |event, _| {
+        shell::EventProcessingEstimate {
+            workspace_bytes: if matches!(event, SessionEvent::ConfigCommitted { .. }) {
+                1024
+            } else {
+                0
+            },
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    let disabled = Arc::new(std::sync::Mutex::new(
+        std::collections::BTreeSet::<String>::new(),
+    ));
+    let reader = disabled.clone();
+    let permission = Arc::new(AtomicPermission::deny_by_default());
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let handle = AgentHost::new_session_with_handles(
+        dir.path().to_owned(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        permission.clone(),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "grok-4",
+        ))
+        .with_delivery_policy(shell::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            processing.clone(),
+        ))
+        .with_disabled_providers(move |visit| visit(&reader.lock().unwrap())),
+    );
+    let provider_id = handle.config_snapshot().await.unwrap().route.route_name;
+    let mut events = handle.subscribe().unwrap();
+    while events.try_recv().is_ok() {
+        events.finish_write();
+    }
+    let state = budget.snapshot();
+    let pressure = budget
+        .try_reserve(0, state.max_bytes - state.bytes)
+        .unwrap();
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::SubmitConfig {
+        change: SessionConfigChange::PermissionMode(PermissionMode::Bypass),
+        cancel: CancellationToken::new(),
+        respond_to: tx,
+    });
+    assert!(timeout(Duration::from_secs(2), rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    let changed = tools::PermissionHandle::bypass(permission.as_ref());
+    let persisted = path.with_extension("config.json").exists();
+    drop(pressure);
+    assert!(
+        !changed && !persisted,
+        "Budget rejection happened after permission/config changed"
+    );
+    let pause = shell::config_save_fault::pause_before_rename(path.clone());
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::SubmitConfig {
+        change: SessionConfigChange::PermissionMode(PermissionMode::AcceptEdits),
+        cancel: CancellationToken::new(),
+        respond_to: tx,
+    });
+    timeout(Duration::from_secs(2), pause.wait_entered())
+        .await
+        .unwrap();
+    // The source and notification already own their quota. A later directory
+    // change must not make this operation clone an unbounded fresh view.
+    disabled.lock().unwrap().insert(provider_id.clone());
+    let state = budget.snapshot();
+    let pressure = budget
+        .try_reserve(0, state.max_bytes - state.bytes)
+        .unwrap();
+    pause.release();
+    let committed = timeout(Duration::from_secs(2), rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(committed.mode, PermissionMode::AcceptEdits);
+    assert!(committed.unavailable_providers.is_empty());
+    let mut first_notification = false;
+    while let Ok(event) = events.try_recv() {
+        if let SessionEvent::ConfigCommitted { config } = event {
+            assert_eq!(config.mode, PermissionMode::AcceptEdits);
+            assert!(config.unavailable_providers.is_empty());
+            first_notification = true;
+        }
+        events.finish_write();
+    }
+    assert!(
+        first_notification,
+        "prepared config notification needs no new quota after commit"
+    );
+    drop(pressure);
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::SubmitConfig {
+        change: SessionConfigChange::Catalog { routes: vec![] },
+        cancel: CancellationToken::new(),
+        respond_to: tx,
+    });
+    let catalog = timeout(Duration::from_secs(2), rx)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(catalog.unavailable_providers.contains(&provider_id));
+    let (done, reply) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "disabled-after-config".into(),
+        text: "must not sample".into(),
+        image_spans: vec![],
+        route: FollowUpRoute::Queue,
+        respond_to: done,
+        accepted_to: None,
+        client_submission: None,
+    });
+    assert!(
+        matches!(timeout(Duration::from_secs(2), reply).await.unwrap().unwrap(), TurnOutcome::Error { message } if message == "provider is disabled")
+    );
+    handle.shutdown().await.unwrap();
+    drop(events);
+    drop(handle);
+    drop(processing);
+    assert!(
+        !changed && !persisted,
+        "Budget rejection happened after permission/config changed"
+    );
+    assert_eq!(budget.snapshot().bytes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_endpoint_config_notification_reports_the_actual_retained_capabilities() {
+    let kit = spawn_kit(vec![]).await;
+    kit.handle
+        .replace_routes(vec![route("alpha", "a")], ThinkingLevel::Low)
+        .await;
+    submit(
+        &kit,
+        SessionConfigChange::Route {
+            provider: "alpha".into(),
+            model: "a".into(),
+        },
+    )
+    .await
+    .unwrap();
+    submit(&kit, SessionConfigChange::Effort(ThinkingLevel::High))
+        .await
+        .unwrap();
+    let mut changed_catalog = route("alpha", "a");
+    changed_catalog.reasoning = false;
+    changed_catalog.thinking_map.clear();
+    submit(
+        &kit,
+        SessionConfigChange::Catalog {
+            routes: vec![changed_catalog],
+        },
+    )
+    .await
+    .unwrap();
+    let announced = submit(
+        &kit,
+        SessionConfigChange::Route {
+            provider: "alpha".into(),
+            model: "a".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let actual = kit.handle.config_snapshot().await.unwrap();
+    assert_eq!(
+        announced.effort, actual.effort,
+        "same-endpoint commit must not predict a capability replacement that the actor never made"
+    );
+    assert_eq!(announced.route.thinking_map, actual.route.thinking_map);
+    assert_eq!(announced.route.reasoning, actual.route.reasoning);
+    kit.handle.shutdown().await.unwrap();
+}

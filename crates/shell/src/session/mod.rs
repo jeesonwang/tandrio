@@ -10,6 +10,11 @@ pub use config_commit::{CommittedConfig, PermissionMode, SessionConfigChange};
 mod compact_policy;
 mod event_identity;
 mod events;
+pub(crate) use events::event_payload_bytes;
+mod processing;
+pub use processing::{
+    ChildCompletionAdmission, EventProcessingAdmission, EventProcessingEstimate, EventRetainedOwner,
+};
 mod handle;
 mod mentions;
 mod rewind_cmd;
@@ -40,13 +45,13 @@ pub use compact::{
 /// stop, not a model failure the parent can reload.
 pub(crate) const SHUTDOWN_TURN_ERROR: &str = "session shut down";
 pub use compact_policy::CompactPolicy;
+pub(crate) use events::WeakSessionEventSender;
 pub use events::{
     session_event_channel, CompactionSummaryOp, CompactionTerminal, EventDeliveryPolicy,
     EventWriteToken, QueuedKind, QueuedPromptView, SessionEvent, SessionEventReceiver,
-    SessionEventSender, SessionOperation, StopCause, SubagentWriteReceipt, SubagentWriteStatus,
-    SubscribeError,
+    SessionEventSender, SessionOperation, SessionSendError, StopCause, SubagentWriteReceipt,
+    SubagentWriteStatus, SubscribeError,
 };
-pub(crate) use events::{SessionSendError, WeakSessionEventSender};
 pub use handle::{
     ActorExitProbe, SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill,
 };
@@ -329,6 +334,8 @@ impl AdmissionMirror {
 
 type PromptStartedHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+pub type DisabledProviderReader = dyn Fn(&mut dyn FnMut(&BTreeSet<String>)) + Send + Sync;
+
 /// Shared session objects the manager observes without taking the actor mailbox.
 #[derive(Clone)]
 pub(crate) struct SessionHub {
@@ -342,7 +349,7 @@ pub(crate) struct SessionHub {
     pub prompt_started: Arc<Mutex<Option<PromptStartedHook>>>,
     pub turn_admission:
         Arc<Mutex<Option<Arc<dyn Fn(&ProviderScope) -> Result<(), String> + Send + Sync>>>>,
-    pub disabled_providers: Arc<Mutex<Arc<dyn Fn() -> BTreeSet<String> + Send + Sync>>>,
+    pub disabled_providers: Arc<Mutex<Arc<DisabledProviderReader>>>,
     pub before_delete: Arc<Mutex<Option<SessionStopHook>>>,
     /// Test hook. The next N parent notice appends fail before they touch the transcript.
     pub notice_failures: Arc<AtomicUsize>,
@@ -360,16 +367,13 @@ impl SessionHub {
             queue_preview: Arc::new(Mutex::new(Vec::new())),
             prompt_started: Arc::new(Mutex::new(None)),
             turn_admission: Arc::new(Mutex::new(None)),
-            disabled_providers: Arc::new(Mutex::new(Arc::new(|| BTreeSet::new()))),
+            disabled_providers: Arc::new(Mutex::new(Arc::new(|visit| visit(&BTreeSet::new())))),
             before_delete: Arc::new(Mutex::new(None)),
             notice_failures: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    pub(crate) fn set_disabled_providers(
-        &self,
-        providers: Arc<dyn Fn() -> BTreeSet<String> + Send + Sync>,
-    ) {
+    pub(crate) fn set_disabled_providers(&self, providers: Arc<DisabledProviderReader>) {
         *self
             .disabled_providers
             .lock()

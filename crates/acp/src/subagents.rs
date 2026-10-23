@@ -92,6 +92,7 @@ impl SourceCursor {
 }
 
 struct Child {
+    processing_retained: shell::EventRetainedOwner,
     association: tools::SubagentAssociation,
     wire: String,
     parent_wire: String,
@@ -105,11 +106,35 @@ struct Child {
     announced: bool,
     transaction: Option<ChildTransaction>,
     translator_hold: Option<protocol::ContentReservation>,
+    source_hold: Option<protocol::ContentReservation>,
+}
+impl Child {
+    fn update_retained(&mut self) {
+        // V1/V2 publish their own actual retained state. This owner accounts
+        // only the separate generic transcript and immutable projection ids.
+        let source = self.source.source.as_ref().map_or(0, |source| {
+            source.owner.session_id.capacity()
+                + source
+                    .owner
+                    .executor_id
+                    .as_ref()
+                    .map_or(0, String::capacity)
+                + source.owner.turn_id.as_ref().map_or(0, String::capacity)
+        });
+        self.processing_retained.replace(
+            self.text.capacity()
+                + self.wire.capacity()
+                + self.parent_wire.capacity()
+                + self.turn.as_ref().map_or(0, String::capacity)
+                + source,
+        );
+    }
 }
 struct ChildTransaction {
     token: EventWriteToken,
     source: SourceCursor,
     turn: Option<String>,
+    source_hold: Option<protocol::ContentReservation>,
     announcement_done: bool,
     association_done: bool,
     association: Option<crate::projection::PreparedRow>,
@@ -122,6 +147,7 @@ struct ChildTransaction {
 }
 
 struct ChildReceipt {
+    _hold: protocol::ContentReservation,
     token: EventWriteToken,
     receipts: Vec<shell::SubagentWriteReceipt>,
     tickets: Option<Vec<WriteTicket>>,
@@ -172,7 +198,7 @@ impl SubagentProjection {
     }
     // Only after actor, event consumer and history writer have confirmed stop.
     pub(crate) async fn retire(&self) {
-        self.children.lock().await.clear();
+        *self.children.lock().await = HashMap::new();
         self.pending.lock().expect("child writes").clear();
         *self.root.lock().expect("child root") = Weak::new();
     }
@@ -201,8 +227,7 @@ impl SubagentProjection {
         for row in rows {
             let p = &row.payload;
             if p["acpChildAssociation"] == 1
-                && p["parentPath"]
-                    == serde_json::to_value(&a.parent_history_path).map_err(|_| failure())?
+                && p["parentPath"].as_str() == a.parent_history_path.to_str()
                 && p["agentId"] == a.agent_id
             {
                 if let Some(id) = p["wireId"].as_str() {
@@ -270,17 +295,20 @@ impl SubagentProjection {
                 }
             }
 
+            // Association/map-key/wire/cwd allocations are independent of the
+            // manager's tree snapshot. Reserve their owner before constructing.
+            let reservation = self
+                .budget
+                .try_reserve(
+                    1,
+                    chat::projection_allocation_bound(&a, self.budget.snapshot().max_bytes)
+                        .saturating_add(16384),
+                )
+                .map_err(|_| failure())?;
             let key = association_key(&a.parent_history_path, &a.agent_id);
             if let Some(child) = children.get_mut(&key) {
-                let hold = self
-                    .budget
-                    .try_reserve(
-                        1,
-                        chat::projection_allocation_bound(&a, self.budget.snapshot().max_bytes),
-                    )
-                    .map_err(|_| failure())?;
                 child.association = a;
-                child._reservation = hold;
+                child._reservation = reservation;
                 continue;
             }
             let wire = self.wire(root, &a).await?;
@@ -293,18 +321,17 @@ impl SubagentProjection {
                     .map(|c| c.wire.clone())
                     .ok_or_else(failure)?
             };
-            let reservation = self
-                .budget
-                .try_reserve(
-                    1,
-                    chat::projection_allocation_bound(&a, self.budget.snapshot().max_bytes),
-                )
-                .map_err(|_| failure())?;
             let mut v2 = V2Events::default();
             v2.set_cwd(root.cwd());
+            v2.bind_processing(root.processing_admission());
+            let mut v1 = V1Events::default();
+            v1.bind_processing(root.processing_admission());
             children.insert(
                 key,
                 Child {
+                    processing_retained: shell::EventRetainedOwner::new(
+                        root.processing_admission(),
+                    ),
                     association: a,
                     wire,
                     parent_wire,
@@ -312,12 +339,13 @@ impl SubagentProjection {
                     text_reservations: vec![],
                     turn: None,
                     source: SourceCursor::default(),
-                    v1: V1Events::default(),
+                    v1,
                     v2,
                     text: String::new(),
                     announced: false,
                     transaction: None,
                     translator_hold: None,
+                    source_hold: None,
                 },
             );
         }
@@ -355,7 +383,7 @@ impl SubagentProjection {
             .ok_or_else(failure)?;
         let hold = queue.reserve(&(&update, session, &child.wire))?;
         let row = queue.prepare_child(&root.session_path(),
-            json!({"acpChild":1,"flavor":self.flavor.version(),"sessionId":session,"childSessionId":child.wire,"update":update.clone()}), hold);
+            json!({"acpChild":1,"flavor":self.flavor.version(),"sessionId":session,"childSessionId":child.wire,"update":update.clone()}), hold)?;
         if reject_child_notify(&root.session_path()) {
             return Err(failure());
         }
@@ -410,10 +438,52 @@ impl SubagentProjection {
         let token = token.ok_or_else(failure)?;
         let root = self.root()?;
         let mut children = self.children.lock().await;
-        self.refresh(&root, &mut children).await?;
+        // A live transcript's history/native/parent mapping is immutable after
+        // creation. Updates and unknown descendants refresh the manager tree;
+        // permission/cancellation entry points always refresh independently.
+        let root_path = root.session_path();
+        let mut parent = root_path.as_path();
+        let mut current = event;
+        let known_transcript = loop {
+            let SessionEvent::SubagentTranscript {
+                agent_id,
+                event: inner,
+                ..
+            } = current
+            else {
+                break false;
+            };
+            let Some(child) = children.values().find(|child| {
+                child.association.parent_history_path == parent
+                    && child.association.agent_id == *agent_id
+            }) else {
+                break false;
+            };
+            match inner.as_ref() {
+                SessionEvent::SubagentUpdated { .. } => break false,
+                SessionEvent::SubagentTranscript { .. } => {
+                    let Some(path) = child.association.history_path.as_deref() else {
+                        break false;
+                    };
+                    parent = path;
+                    current = inner;
+                }
+                _ => break true,
+            }
+        };
+        if !known_transcript
+            && !children.values().any(|child| {
+                child
+                    .transaction
+                    .as_ref()
+                    .is_some_and(|txn| txn.token == token)
+            })
+        {
+            self.refresh(&root, &mut children).await?;
+        }
         let mut parent_path = root.session_path();
         let mut envelope = event;
-        let mut ancestors = Vec::new();
+
         let (key, inner, snapshot) = loop {
             match envelope {
                 SessionEvent::SubagentUpdated { snapshot } => {
@@ -455,7 +525,10 @@ impl SubagentProjection {
                             return Ok(Some(vec![]));
                         };
                         parent_path = path.clone();
-                        ancestors.push(key);
+                        // A committed source requires its first announcement to
+                        // have been admitted. Nested envelopes cannot announce
+                        // an ancestor before its own exact transaction commits.
+                        debug_assert!(child.announced);
                         envelope = inner;
                     } else {
                         break (key, Some(inner.as_ref()), None);
@@ -464,16 +537,8 @@ impl SubagentProjection {
                 _ => return Ok(Some(vec![])),
             }
         };
-        let mut parent_tickets = Vec::new();
-        for key in ancestors {
-            if let Some(parent) = children.get_mut(&key) {
-                if !parent.announced {
-                    parent_tickets.extend(self.announce(&root, parent)?);
-                }
-            }
-        }
         let Some(child) = children.get_mut(&key) else {
-            return Ok(Some(parent_tickets));
+            return Ok(Some(vec![]));
         };
         if let Some(txn) = &child.transaction {
             if txn.token != token && !txn.committed {
@@ -494,7 +559,35 @@ impl SubagentProjection {
                 .try_reserve(
                     1,
                     event_allocation_bound(envelope, self.budget.snapshot().max_bytes)
-                        .saturating_add(child.v2.retained_bytes().saturating_mul(16)),
+                        .saturating_add(child.v2.retained_bytes().saturating_mul(16))
+                        .saturating_add(chat::projection_allocation_bound(
+                            &child.text,
+                            self.budget.snapshot().max_bytes,
+                        ))
+                        .saturating_add(
+                            chat::projection_allocation_bound(
+                                &(&child.turn, &child.wire, &child.parent_wire),
+                                self.budget.snapshot().max_bytes,
+                            )
+                            .saturating_mul(4),
+                        ),
+                )
+                .map_err(|_| failure())?;
+            let incoming = match envelope {
+                SessionEvent::SubagentTranscript { source, .. } => source.as_ref(),
+                _ => None,
+            };
+            // This owner follows the committed cursor after the transaction's
+            // update cache retires. Source + turn are independent live strings.
+            let source_hold = self
+                .budget
+                .try_reserve(
+                    1,
+                    chat::projection_allocation_bound(
+                        &(&child.source.source, &child.turn, incoming),
+                        self.budget.snapshot().max_bytes,
+                    )
+                    .saturating_add(1024),
                 )
                 .map_err(|_| failure())?;
             let mut source = child.source.clone();
@@ -511,24 +604,26 @@ impl SubagentProjection {
                     *generation,
                     event,
                 ) {
-                    return Ok(Some(parent_tickets));
+                    return Ok(Some(vec![]));
                 }
             }
             let mut turn = child.turn.clone();
             if let Some(SessionEvent::PromptStarted { prompt_id, .. }) = inner {
                 turn = Some(prompt_id.clone());
             }
+            let receipt_hold = self.receipt_hold(event, 0)?;
             child.transaction = Some(ChildTransaction {
                 token,
                 source,
                 turn,
+                source_hold: Some(source_hold),
                 announcement_done: false,
                 association_done: false,
                 association: None,
                 updates: None,
                 translation_error: None,
                 next: 0,
-                tickets: parent_tickets,
+                tickets: vec![],
                 committed: false,
                 _hold: hold,
             });
@@ -544,6 +639,7 @@ impl SubagentProjection {
                 .lock()
                 .expect("child receipts")
                 .push(ChildReceipt {
+                    _hold: receipt_hold,
                     token,
                     receipts,
                     tickets: None,
@@ -573,7 +669,7 @@ impl SubagentProjection {
                         let source = txn.source.source.as_ref().ok_or_else(failure)?;
                         let hold = queue.reserve(&(a, source, &child.wire))?;
                         txn.association = Some(queue.prepare_child(&root.session_path(),
-                            json!({"acpChildAssociation":1,"parentPath":a.parent_history_path,"parentNative":a.parent_native_id,"agentId":a.agent_id,"historyPath":a.history_path,"nativeId":a.native_id,"executorId":source.owner.executor_id,"turnId":source.owner.turn_id,"historyEpoch":source.history_epoch,"generation":txn.source.generation,"wireId":child.wire}), hold));
+                            json!({"acpChildAssociation":1,"parentPath":a.parent_history_path,"parentNative":a.parent_native_id,"agentId":a.agent_id,"historyPath":a.history_path,"nativeId":a.native_id,"executorId":source.owner.executor_id,"turnId":source.owner.turn_id,"historyEpoch":source.history_epoch,"generation":txn.source.generation,"wireId":child.wire}), hold)?);
                     }
                     queue.append_prepared(
                         &root.session_path(),
@@ -586,43 +682,52 @@ impl SubagentProjection {
                     return Err(error.clone());
                 }
                 if txn.updates.is_none() {
-                    let retained = child
-                        .v1
-                        .retained_bytes()
-                        .saturating_add(child.v2.retained_bytes());
-                    let state_hold = self
-                        .budget
-                        .try_reserve(
-                            1,
-                            retained
-                                .saturating_mul(4)
-                                .saturating_add(event_allocation_bound(
-                                    event,
-                                    self.budget.snapshot().max_bytes,
-                                )),
-                        )
-                        .map_err(|_| failure())?;
-                    // The replacement reservation already covers the old state
-                    // and its growth. Keep it owned even if translation fails.
-                    child.translator_hold = Some(state_hold);
-                    let translated = self.translate_child(child, &txn.turn, event);
-                    let state_bytes = child
-                        .v1
-                        .retained_bytes()
-                        .saturating_add(child.v2.retained_bytes());
-                    match child
-                        .translator_hold
-                        .as_mut()
-                        .expect("translator reservation")
-                        .split(1, state_bytes)
-                    {
-                        Ok(retained) => child.translator_hold = Some(retained),
-                        Err(_) => {
-                            let error = failure();
-                            txn.translation_error = Some(error.clone());
-                            return Err(error);
+                    let direct_native = self.native
+                        && matches!(
+                            event,
+                            SessionEvent::PromptStarted { .. } | SessionEvent::TextDelta { .. }
+                        );
+                    // Native messages bypass both stateful translators. Their
+                    // JSON output belongs to txn._hold; existing translator
+                    // state and its owner are left intact.
+                    let translated = if direct_native {
+                        self.translate_child(child, &txn.turn, event)
+                    } else {
+                        let retained = child
+                            .v1
+                            .retained_bytes()
+                            .saturating_add(child.v2.retained_bytes());
+                        let state_hold = self
+                            .budget
+                            .try_reserve(
+                                1,
+                                retained.saturating_mul(4).saturating_add(
+                                    event_allocation_bound(event, self.budget.snapshot().max_bytes)
+                                        .saturating_mul(4),
+                                ),
+                            )
+                            .map_err(|_| failure())?;
+                        child.translator_hold = Some(state_hold);
+                        let translated = self.translate_child(child, &txn.turn, event);
+                        let state_bytes = child
+                            .v1
+                            .retained_bytes()
+                            .saturating_add(child.v2.retained_bytes());
+                        match child
+                            .translator_hold
+                            .as_mut()
+                            .expect("translator reservation")
+                            .split(1, state_bytes)
+                        {
+                            Ok(retained) => child.translator_hold = Some(retained),
+                            Err(_) => {
+                                let error = failure();
+                                txn.translation_error = Some(error.clone());
+                                return Err(error);
+                            }
                         }
-                    }
+                        translated
+                    };
                     match translated {
                         Ok(updates) => txn.updates = Some(updates),
                         Err(error) => {
@@ -657,8 +762,9 @@ impl SubagentProjection {
                     txn.turn = None;
                 }
             }
-            child.source = txn.source.clone();
-            child.turn = txn.turn.clone();
+            child.source = std::mem::take(&mut txn.source);
+            child.turn = txn.turn.take();
+            child.source_hold = txn.source_hold.take();
             txn.committed = true;
             if let Some(receipt) = self
                 .receipts
@@ -673,6 +779,7 @@ impl SubagentProjection {
             Ok(Some(txn.tickets.clone()))
         })();
         child.transaction = Some(txn);
+        child.update_retained();
         result
     }
 
@@ -755,19 +862,55 @@ impl SubagentProjection {
         }
     }
 
+    fn receipt_hold(
+        &self,
+        event: &SessionEvent,
+        tickets: usize,
+    ) -> AcpResult<protocol::ContentReservation> {
+        let mut depth = 0usize;
+        let mut inner = event;
+        while let SessionEvent::SubagentTranscript { event, .. } = inner {
+            depth = depth.saturating_add(1);
+            inner = event;
+        }
+        let updates = if let SessionEvent::CompactionSummary { text, .. } = inner {
+            text.len() / 4096 + 4
+        } else {
+            4
+        };
+        // Vec capacity growth <= 2x, including the registry slot, cloned Arc
+        // handles and the complete ticket list. No payload copy lives here.
+        self.budget
+            .try_reserve(
+                1,
+                1024usize
+                    .saturating_add(
+                        depth
+                            .saturating_mul(2 * std::mem::size_of::<shell::SubagentWriteReceipt>()),
+                    )
+                    .saturating_add(
+                        tickets
+                            .max(updates)
+                            .saturating_mul(2 * std::mem::size_of::<WriteTicket>()),
+                    ),
+            )
+            .map_err(|_| failure())
+    }
+
     pub(crate) fn retain_complete_receipt(
         &self,
         token: Option<EventWriteToken>,
         event: &SessionEvent,
         tickets: &[WriteTicket],
-    ) {
+    ) -> AcpResult<()> {
         let Some(token) = token else {
-            return;
+            return Ok(());
         };
         let mut pending = self.receipts.lock().expect("child receipts");
         if pending.iter().any(|r| r.token == token) {
-            return;
+            return Ok(());
         }
+        let hold = self.receipt_hold(event, tickets.len())?;
         let mut receipts = Vec::new();
         let mut envelope = event;
         while let SessionEvent::SubagentTranscript { written, event, .. } = envelope {
@@ -777,11 +920,13 @@ impl SubagentProjection {
             envelope = event;
         }
         pending.push(ChildReceipt {
+            _hold: hold,
             token,
             receipts,
             tickets: Some(tickets.to_vec()),
             emitted: !tickets.is_empty(),
         });
+        Ok(())
     }
 
     pub(crate) async fn confirm_receipt(&self, token: Option<EventWriteToken>) {
@@ -801,6 +946,9 @@ impl SubagentProjection {
             .position(|r| Some(r.token) == token && r.tickets.is_some())
         {
             let receipt = receipts.remove(index);
+            if receipts.is_empty() {
+                *receipts = Vec::new();
+            }
             for r in receipt.receipts {
                 r.confirm(if receipt.emitted {
                     shell::SubagentWriteStatus::Written
@@ -1111,41 +1259,135 @@ impl SubagentProjection {
         Ok(true)
     }
 }
-/// Count debug representation without allocating it; the structural overhead
-/// and escaping multiplier conservatively cover cached typed/JSON translation.
+/// Preflight the actual fields used by both translators, without formatting
+/// Debug (EndpointUpdate deliberately redacts allocations). The JSON counter
+/// covers string escaping, container nodes and the retained update copies
+/// (a terminal delta produces three updates). The temporary display/diff/typed
+/// translator working set is admitted separately before invoking it.
+/// Existing terminal snapshot/chunks and message IDs are charged separately
+/// from the incoming event by the transaction and translator owners.
 fn event_allocation_bound(event: &SessionEvent, limit: usize) -> usize {
-    struct Counter {
-        bytes: usize,
-        limit: usize,
+    fn fields<T: serde::Serialize + ?Sized>(value: &T, limit: usize) -> usize {
+        chat::projection_allocation_bound(value, limit)
     }
-    impl std::fmt::Write for Counter {
-        fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            self.bytes = self
-                .bytes
-                .saturating_add(text.len().saturating_mul(8))
-                .saturating_add(
-                    text.bytes()
-                        .filter(|b| matches!(b, b'{' | b'[' | b',' | b':'))
-                        .count()
-                        .saturating_mul(128),
-                );
-            if self.bytes > self.limit {
-                Err(std::fmt::Error)
-            } else {
-                Ok(())
+    let dynamic =
+        match event {
+            SessionEvent::TextDelta { text }
+            | SessionEvent::ReasoningDelta { text }
+            | SessionEvent::Notice { text }
+            | SessionEvent::Error { message: text } => fields(text, limit),
+            SessionEvent::PromptStarted {
+                prompt_id, text, ..
+            } => fields(&(prompt_id, text), limit),
+            SessionEvent::ToolCallPrepared {
+                call_id,
+                name,
+                summary,
+                display,
             }
-        }
-    }
-    use std::fmt::Write;
-    let mut counter = Counter {
-        bytes: 16384,
-        limit,
-    };
-    if write!(&mut counter, "{event:?}").is_err() {
-        usize::MAX
-    } else {
-        counter.bytes
-    }
+            | SessionEvent::ToolStarted {
+                call_id,
+                name,
+                summary,
+                display,
+            } => fields(&(call_id, name, summary, display), limit),
+            SessionEvent::ToolFinished {
+                call_id,
+                name,
+                summary,
+                preview,
+                display,
+                ..
+            } => fields(&(call_id, name, summary, preview, display), limit),
+            SessionEvent::ToolOutputDelta {
+                call_id,
+                name,
+                text,
+            } => fields(&(call_id, name, text), limit),
+            SessionEvent::ToolPhaseChanged { call_id, .. } => fields(call_id, limit),
+            SessionEvent::TodosUpdated { items, .. } => items.iter().fold(0usize, |total, item| {
+                total
+                    .saturating_add(fields(&item.content, limit))
+                    .saturating_add(1024)
+            }),
+            SessionEvent::SkillInvocationUpdated {
+                prompt_id,
+                display,
+                error,
+                ..
+            } => fields(
+                &(prompt_id, display.as_ref().map(|d| &d.name), error),
+                limit,
+            ),
+            SessionEvent::DisplayStarted { id, .. }
+            | SessionEvent::CompactionStarted { id, .. } => fields(id, limit),
+            SessionEvent::CompactionFinished { id, error, .. } => fields(&(id, error), limit),
+            SessionEvent::CompactionSummary { id, text, .. } => {
+                // One stable id per 4096-byte summary chunk plus the final update.
+                fields(&(id, text), limit)
+                    .saturating_add(fields(id, limit).saturating_mul(text.len() / 4096 + 1))
+            }
+            SessionEvent::CommandTerminal { id, name, .. } => fields(&(id, name), limit),
+            SessionEvent::InteractionOpened { key } | SessionEvent::InteractionClosed { key } => {
+                fields(key, limit)
+            }
+            SessionEvent::SubagentUpdated { snapshot } => fields(snapshot, limit),
+            SessionEvent::SubagentTranscript {
+                source,
+                agent_id,
+                event,
+                ..
+            } => fields(&(source, agent_id), limit)
+                .saturating_add(event_allocation_bound(event, limit)),
+            SessionEvent::ConfigCommitted { config } => {
+                // ConfigView builds both SDK catalogs and LegacyModelState clones
+                // route endpoints. Count private bytes but never render/log them.
+                config
+                    .routes
+                    .iter()
+                    .chain(std::iter::once(&config.route))
+                    .fold(0usize, |total, route| {
+                        let endpoint = &route.endpoint;
+                        total
+                            .saturating_add(fields(
+                                &(
+                                    &route.route_name,
+                                    &route.model_id,
+                                    &route.thinking_map,
+                                    &endpoint.base_url,
+                                    &endpoint.api_key,
+                                    &endpoint.headers,
+                                    &endpoint.query_params,
+                                    &endpoint.model,
+                                    &endpoint.models_url,
+                                ),
+                                limit,
+                            ))
+                            .saturating_add(8192)
+                    })
+            }
+            SessionEvent::PromptCompletedBeforeStart { .. }
+            | SessionEvent::ForkBarrier { .. }
+            | SessionEvent::HistoryPosition { .. }
+            | SessionEvent::StreamStarted
+            | SessionEvent::ToolCallWriting { .. }
+            | SessionEvent::Retrying { .. }
+            | SessionEvent::PromptQueued { .. }
+            | SessionEvent::PromptQueueState { .. }
+            | SessionEvent::PromptSteered { .. }
+            | SessionEvent::TurnEnded { .. }
+            | SessionEvent::Usage { .. }
+            | SessionEvent::ModelWindows { .. }
+            | SessionEvent::OperationStarted { .. }
+            | SessionEvent::OperationFinished { .. }
+            | SessionEvent::CompactionCompleted { .. }
+            | SessionEvent::ImagesOmitted
+            | SessionEvent::ExtensionOperationUpdated { .. }
+            | SessionEvent::McpServersUpdated { .. }
+            | SessionEvent::TurnPreparing { .. }
+            | SessionEvent::Stopped { .. } => 0,
+        };
+    dynamic.saturating_add(16384)
 }
 
 fn failure() -> ProtocolError {

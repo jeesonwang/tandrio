@@ -303,6 +303,8 @@ async fn final_response_completion(fail: bool) {
         },
     );
     let gate = Arc::new(FinalGate {
+        text: None,
+        update: None,
         idle: false,
         blocked: AtomicBool::new(true),
         failed: AtomicBool::new(false),
@@ -452,6 +454,8 @@ async fn setup_response_deadline_keeps_target_authority_and_close_is_retryable()
                 },
             );
             let gate = Arc::new(FinalGate {
+                text: None,
+                update: None,
                 idle: false,
                 blocked: AtomicBool::new(true),
                 failed: AtomicBool::new(false),
@@ -600,6 +604,8 @@ async fn v2_idle_completion(fail: bool) {
         },
     );
     let gate = Arc::new(FinalGate {
+        text: None,
+        update: None,
         idle: true,
         blocked: AtomicBool::new(true),
         failed: AtomicBool::new(false),
@@ -717,6 +723,8 @@ async fn close_retained_receipt(version: u64, context: &str, fail: bool) {
         },
     );
     let gate = Arc::new(FinalGate {
+        text: None,
+        update: None,
         idle: version == 2,
         blocked: AtomicBool::new(false),
         failed: AtomicBool::new(false),

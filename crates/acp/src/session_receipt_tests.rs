@@ -11,7 +11,9 @@ async fn fixture() -> (
     fixture_for(2).await
 }
 
-async fn fixture_for(version: u64) -> (
+async fn fixture_for(
+    version: u64,
+) -> (
     tempfile::TempDir,
     crate::Gateway,
     SessionCell,
@@ -61,7 +63,11 @@ async fn fixture_for(version: u64) -> (
         (
             "init",
             "initialize",
-            if version == 1 { serde_json::json!({"protocolVersion":1,"clientCapabilities":{}}) } else { serde_json::json!({"protocolVersion":2,"info":{"name":"receipt-phases","version":"1"},"capabilities":{}}) },
+            if version == 1 {
+                serde_json::json!({"protocolVersion":1,"clientCapabilities":{}})
+            } else {
+                serde_json::json!({"protocolVersion":2,"info":{"name":"receipt-phases","version":"1"},"capabilities":{}})
+            },
         ),
         (
             "new",
@@ -199,3 +205,106 @@ async fn admission_settles_exact_written_owner_before_watcher_runs() {
 
 #[path = "session_setup_receipt_tests.rs"]
 mod setup_tests;
+
+#[tokio::test]
+async fn task3b_public_skip_survives_actual_notify_rejection() {
+    for version in [1, 2] {
+        let (_home, gateway, cell, driver, _client) = fixture_for(version).await;
+        let mut reserved = Vec::new();
+        while let Ok(ticket) = gateway
+            .outbox()
+            .enqueue(crate::OutboundAction::notification(
+                "session/update",
+                serde_json::json!({"update":{"sessionUpdate":"agent_message_chunk"}}),
+            ))
+        {
+            reserved.push(ticket);
+        }
+        cell.inner.skip_agent_journal.store(true, Ordering::SeqCst);
+        let send = || {
+            if version == 1 {
+                cell.emit(&v1::SessionId::new(cell.native_id()), serde_json::from_value(serde_json::json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"SKIP_RETRY"}})).unwrap())
+            } else {
+                emit_v2(&cell.inner, &cell.native_id(), serde_json::from_value(serde_json::json!({"sessionUpdate":"agent_message","messageId":"skip-retry","content":[]})).unwrap())
+            }
+        };
+        assert!(send().is_err(), "real data outbox is full");
+        assert!(
+            cell.inner.skip_agent_journal.load(Ordering::SeqCst),
+            "rejected notify consumed journal skip"
+        );
+        for ticket in reserved {
+            gateway.outbox().release_unsent(ticket);
+        }
+        let ticket = send().unwrap().unwrap();
+        gateway.outbox().written(ticket).await.unwrap();
+        assert!(!cell.inner.skip_agent_journal.load(Ordering::SeqCst));
+        assert!(flush_pending_journal(&cell.inner));
+        let (rows, _hold) = chat::ProjectionJournal::snapshot_reserved(
+            &cell.handle().session_path(),
+            &cell.inner.links.content_budget,
+        )
+        .unwrap();
+        assert!(!rows
+            .iter()
+            .any(|row| row.payload.to_string().contains("SKIP_RETRY")
+                || row.payload.to_string().contains("skip-retry")));
+        gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+        driver.abort();
+    }
+}
+
+#[tokio::test]
+async fn task3b_public_prepare_budget_and_rejected_notify_reclaim_hold() {
+    for version in [1, 2] {
+        let (_home, gateway, cell, driver, _client) = fixture_for(version).await;
+        let send = || {
+            if version == 1 {
+                cell.emit(&v1::SessionId::new(cell.native_id()), serde_json::from_value(serde_json::json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"PREPARED_BUDGET"}})).unwrap())
+            } else {
+                emit_v2(&cell.inner, &cell.native_id(), serde_json::from_value(serde_json::json!({"sessionUpdate":"agent_message","messageId":"prepared-budget","content":[{"type":"text","text":"PREPARED_BUDGET"}]})).unwrap())
+            }
+        };
+        let budget = &cell.inner.links.content_budget;
+        let snapshot = budget.snapshot();
+        let pressure = budget
+            .try_reserve(1, snapshot.max_bytes - snapshot.bytes - 128)
+            .unwrap();
+        let queued = gateway.outbox().queued_bytes();
+        assert!(send().is_err(), "row reservation must reject before notify");
+        assert_eq!(gateway.outbox().queued_bytes(), queued);
+        drop(pressure);
+        let before = budget.snapshot().bytes;
+        let mut reserved = Vec::new();
+        while let Ok(ticket) = gateway
+            .outbox()
+            .enqueue(crate::OutboundAction::notification(
+                "session/update",
+                serde_json::json!({"update":{"sessionUpdate":"agent_message_chunk"}}),
+            ))
+        {
+            reserved.push(ticket);
+        }
+        assert!(
+            send().is_err(),
+            "actual notify admission rejects full outbox"
+        );
+        assert_eq!(
+            budget.snapshot().bytes,
+            before,
+            "prepared row hold must drop after rejection"
+        );
+        for ticket in reserved {
+            gateway.outbox().release_unsent(ticket);
+        }
+        let ticket = send().unwrap().unwrap();
+        assert!(
+            budget.snapshot().bytes > before,
+            "admitted row retains independent hold"
+        );
+        gateway.outbox().written(ticket).await.unwrap();
+        assert!(flush_pending_journal(&cell.inner));
+        gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+        driver.abort();
+    }
+}

@@ -3045,23 +3045,33 @@ fn mark_unfinished_stop(shared: &Shared, view: &ChildView, agent_id: &str) {
     emit_subagent_updated(shared, agent_id);
 }
 
-fn notice_from_outcome(
-    outcome: &TurnOutcome,
-    partial: &str,
-) -> Option<(SubagentNoticeStatus, String)> {
+fn notice_from_outcome<'a>(
+    outcome: &'a TurnOutcome,
+    partial: &'a str,
+) -> Option<(SubagentNoticeStatus, std::borrow::Cow<'a, str>)> {
     match outcome {
-        TurnOutcome::Completed { final_text } => {
-            Some((SubagentNoticeStatus::Completed, final_text.clone()))
-        }
+        TurnOutcome::Completed { final_text } => Some((
+            SubagentNoticeStatus::Completed,
+            std::borrow::Cow::Borrowed(final_text),
+        )),
         TurnOutcome::Cancelled => {
             if partial.is_empty() {
-                Some((SubagentNoticeStatus::Cancelled, CANCELLED_BODY.to_string()))
+                Some((
+                    SubagentNoticeStatus::Cancelled,
+                    std::borrow::Cow::Borrowed(CANCELLED_BODY),
+                ))
             } else {
-                Some((SubagentNoticeStatus::Cancelled, partial.to_string()))
+                Some((
+                    SubagentNoticeStatus::Cancelled,
+                    std::borrow::Cow::Borrowed(partial),
+                ))
             }
         }
         TurnOutcome::Error { message } if message == crate::session::SHUTDOWN_TURN_ERROR => None,
-        TurnOutcome::Error { message } => Some((SubagentNoticeStatus::Failed, message.clone())),
+        TurnOutcome::Error { message } => Some((
+            SubagentNoticeStatus::Failed,
+            std::borrow::Cow::Borrowed(message),
+        )),
         TurnOutcome::Empty => Some((
             SubagentNoticeStatus::Failed,
             "The model returned an empty response.".into(),
@@ -3072,16 +3082,17 @@ fn notice_from_outcome(
         )),
         TurnOutcome::MaxTurnsReached { limit } => Some((
             SubagentNoticeStatus::Failed,
-            format!("The turn reached the maximum of {limit} steps."),
+            format!("The turn reached the maximum of {limit} steps.").into(),
         )),
         TurnOutcome::Steered { .. } => None,
         TurnOutcome::WaitingUser { message, .. } => Some((
             SubagentNoticeStatus::Completed,
-            format!("waiting for your reply: {message}"),
+            format!("waiting for your reply: {message}").into(),
         )),
-        TurnOutcome::RejectedInteraction { message, .. } => {
-            Some((SubagentNoticeStatus::Failed, message.clone()))
-        }
+        TurnOutcome::RejectedInteraction { message, .. } => Some((
+            SubagentNoticeStatus::Failed,
+            std::borrow::Cow::Borrowed(message),
+        )),
     }
 }
 
@@ -3234,10 +3245,49 @@ fn write_child_status(
     let _ = shared.store.write_record(&record);
 }
 
-async fn publish_parent_notice(
+fn settle_before_start_status(
+    shared: &Shared,
+    view: &ChildView,
+    agent_id: &str,
+    prompt_id: &str,
+    status: SubagentNoticeStatus,
+    summary: Option<(String, bool)>,
+) {
+    let _transition = view.transition.lock().unwrap_or_else(|e| e.into_inner());
+    // Only the latest accepted segment can replace an older completed segment.
+    // An active actor turn always wins, even when a queued cancellation arrives.
+    if view.admission.running_prompt_id().is_none()
+        && view
+            .shown_segment
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(prompt_id)
+    {
+        let status = if view.admission.queued_pending() {
+            SubagentStatus::Running
+        } else {
+            aggregate_status(status)
+        };
+        write_child_status(
+            shared,
+            view,
+            agent_id,
+            status,
+            Some(prompt_id.to_owned()),
+            summary,
+        );
+    }
+    view.terminal_seq.fetch_add(1, Ordering::SeqCst);
+    view.status_notify.notify_waiters();
+    emit_subagent_updated(shared, agent_id);
+}
+
+async fn publish_parent_notice_kind(
     shared: Arc<Shared>,
     view: Arc<ChildView>,
     draft: SubagentNoticeDraft,
+    before_start: bool,
 ) -> Result<(), NoticeSend> {
     let status = draft.status;
     let prompt_id = draft.submission_id.clone();
@@ -3252,7 +3302,12 @@ async fn publish_parent_notice(
         .send(SessionCommand::AppendSubagentNotice {
             notice: draft,
             before_announce: Some(Box::new(move || {
-                settle_segment_status(
+                let settle = if before_start {
+                    settle_before_start_status
+                } else {
+                    settle_segment_status
+                };
+                settle(
                     &status_shared,
                     &status_view,
                     &agent_id,
@@ -3297,7 +3352,7 @@ async fn supervise_child(
             _ = stop.cancelled() => break,
             event = events.recv() => {
                 match event {
-                    Some(event) => buffered.push((event,events.last_source())),
+                    Some(event) => buffered.push((event, events.last_source(), events.processing_workspace(events.last_write_token()))),
                     None => return,
                 }
             }
@@ -3306,8 +3361,8 @@ async fn supervise_child(
     }
     let mut partial = String::new();
     let mut noticed = BTreeSet::new();
-    for (event, source) in buffered {
-        if !apply_child_event(
+    for (event, source, workspace) in buffered {
+        if !apply_child_event_with_workspace(
             &shared,
             &agent_id,
             &view,
@@ -3315,6 +3370,7 @@ async fn supervise_child(
             &mut noticed,
             event,
             source,
+            workspace,
         )
         .await
         {
@@ -3327,14 +3383,14 @@ async fn supervise_child(
             biased;
             _ = stop.cancelled() => {
                 while let Ok(event) = events.try_recv() {
-                    if !apply_child_event(&shared, &agent_id, &view, &mut partial, &mut noticed, event,events.last_source()).await{return}events.finish_write();
+                    if !apply_child_event_with_workspace(&shared, &agent_id, &view, &mut partial, &mut noticed, event, events.last_source(), events.processing_workspace(events.last_write_token())).await { return; } events.finish_write();
                 }
                 return;
             }
             event = events.recv() => {
                 match event {
                     Some(event) => {
-                        let written=apply_child_event(
+                        let written=apply_child_event_with_workspace(
                             &shared,
                             &agent_id,
                             &view,
@@ -3342,6 +3398,7 @@ async fn supervise_child(
                             &mut noticed,
                             event,
                             events.last_source(),
+                            events.processing_workspace(events.last_write_token()),
                         )
                         .await;
                         if !written{return}events.finish_write();
@@ -3353,6 +3410,7 @@ async fn supervise_child(
     }
 }
 
+#[cfg(test)]
 async fn apply_child_event(
     shared: &Arc<Shared>,
     agent_id: &str,
@@ -3362,6 +3420,22 @@ async fn apply_child_event(
     event: SessionEvent,
     source: Option<(protocol::DisplaySource, u64)>,
 ) -> bool {
+    apply_child_event_with_workspace(
+        shared, agent_id, view, partial, noticed, event, source, None,
+    )
+    .await
+}
+
+async fn apply_child_event_with_workspace(
+    shared: &Arc<Shared>,
+    agent_id: &str,
+    view: &Arc<ChildView>,
+    partial: &mut String,
+    noticed: &mut BTreeSet<String>,
+    event: SessionEvent,
+    source: Option<(protocol::DisplaySource, u64)>,
+    workspace: Option<Arc<protocol::ContentWorkspace>>,
+) -> bool {
     if let SessionEvent::ForkBarrier { done } = &event {
         if let Some(done) = done.lock().expect("fork barrier").take() {
             let _ = done.send(());
@@ -3369,9 +3443,10 @@ async fn apply_child_event(
         return true;
     }
     // The snapshot gate below can drop a tool. The mirror is the child stream.
-    if !mirror_child_display(shared, agent_id, &event, source.clone()).await {
+    if !mirror_child_display(shared, agent_id, &event, source.as_ref(), workspace).await {
         return false;
     }
+    let before_start = matches!(&event, SessionEvent::PromptCompletedBeforeStart { .. });
     match event {
         SessionEvent::PromptStarted { prompt_id, .. } => {
             partial.clear();
@@ -3405,7 +3480,8 @@ async fn apply_child_event(
         SessionEvent::TextDelta { text } => {
             partial.push_str(&text);
         }
-        SessionEvent::TurnEnded { prompt_id, outcome } => {
+        SessionEvent::TurnEnded { prompt_id, outcome }
+        | SessionEvent::PromptCompletedBeforeStart { prompt_id, outcome } => {
             if matches!(
                 &outcome,
                 TurnOutcome::Error { message } if message == crate::session::SHUTDOWN_TURN_ERROR
@@ -3413,7 +3489,9 @@ async fn apply_child_event(
                 mark_unfinished_stop(shared, view, agent_id);
                 return true;
             }
-            let Some((status, message)) = notice_from_outcome(&outcome, partial) else {
+            let Some((status, message)) =
+                notice_from_outcome(&outcome, if before_start { "" } else { partial })
+            else {
                 return true;
             };
             if !noticed.insert(prompt_id.clone()) {
@@ -3428,8 +3506,13 @@ async fn apply_child_event(
                 result_truncated,
             };
             loop {
-                match publish_parent_notice(Arc::clone(shared), Arc::clone(view), draft.clone())
-                    .await
+                match publish_parent_notice_kind(
+                    Arc::clone(shared),
+                    Arc::clone(view),
+                    draft.clone(),
+                    before_start,
+                )
+                .await
                 {
                     Ok(()) => break,
                     Err(NoticeSend::Closed) => return true,
@@ -3438,8 +3521,10 @@ async fn apply_child_event(
                     }
                 }
             }
-            partial.clear();
-            if source.is_some() {
+            if !before_start {
+                partial.clear();
+            }
+            if !before_start && source.is_some() {
                 let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(runtime) = state.runtimes.get(agent_id) {
                     let _ = runtime.cmd.send(SessionCommand::ReleaseTurn { prompt_id });
@@ -3482,24 +3567,52 @@ async fn mirror_child_display(
     shared: &Arc<Shared>,
     agent_id: &str,
     event: &SessionEvent,
-    source: Option<(protocol::DisplaySource, u64)>,
+    source: Option<&(protocol::DisplaySource, u64)>,
+    workspace: Option<Arc<protocol::ContentWorkspace>>,
 ) -> bool {
     if !mirrored_child_event(event) {
         return true;
     }
+    let outer_charge = if let Some(workspace) = &workspace {
+        let source_ids = source.map_or(0, |(source, _)| {
+            source
+                .owner
+                .session_id
+                .len()
+                .saturating_add(source.owner.executor_id.as_ref().map_or(0, String::len))
+                .saturating_add(source.owner.turn_id.as_ref().map_or(0, String::len))
+        });
+        let bytes = crate::session::event_payload_bytes(event)
+            .saturating_add(std::mem::size_of::<SessionEvent>())
+            .saturating_add(agent_id.len())
+            .saturating_add(source_ids);
+        match workspace.take(1, bytes) {
+            Ok(guard) => Some(guard),
+            Err(_) => return false,
+        }
+    } else {
+        None
+    };
     let (written, receipt) = if source.is_some() {
         let (tx, rx) = crate::SubagentWriteReceipt::channel();
         (Some(tx), Some(rx))
     } else {
         (None, None)
     };
-    match shared.parent.events.send(SessionEvent::SubagentTranscript {
+    let outer = SessionEvent::SubagentTranscript {
         written,
-        source: source.as_ref().map(|s| s.0.clone()),
-        generation: source.as_ref().map_or(0, |s| s.1),
+        source: source.map(|s| s.0.clone()),
+        generation: source.map_or(0, |s| s.1),
         agent_id: agent_id.into(),
         event: Box::new(event.clone()),
-    }) {
+    };
+    let sent = match (workspace, outer_charge) {
+        (Some(workspace), Some(guard)) => {
+            shared.parent.events.send_prepaid(outer, workspace, guard)
+        }
+        _ => shared.parent.events.send(outer),
+    };
+    match sent {
         Ok(()) => {}
         Err(SessionSendError::Budget(_)) => {
             fail_child_content_budget(shared, agent_id);

@@ -654,7 +654,10 @@ async fn cancel_drops_queued_prompt() {
 
     let mut states = Vec::new();
     let mut saw_turn_ended_b = false;
+    let mut saw_completed_before_start = false;
     while let Ok(Some(event)) = timeout(Duration::from_millis(300), ev.recv()).await {
+        saw_completed_before_start |=
+            format!("{event:?}").starts_with("PromptCompletedBeforeStart { prompt_id: \"B\"");
         match event {
             SessionEvent::PromptQueueState {
                 running_prompt_id,
@@ -677,6 +680,10 @@ async fn cancel_drops_queued_prompt() {
         states.last(),
         Some(&(None, 0)),
         "expected final running=None queued=0: {states:?}"
+    );
+    assert!(
+        saw_completed_before_start,
+        "accepted queued B needs a neutral completion notification"
     );
     assert!(
         !saw_turn_ended_b,

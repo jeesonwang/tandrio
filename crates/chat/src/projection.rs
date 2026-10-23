@@ -67,6 +67,132 @@ pub fn projection_allocation_bound<T: serde::Serialize + ?Sized>(value: &T, limi
     allocation_bound(value, limit)
 }
 
+/// One queue's scanner and parse space. All rows share this owner, and the
+/// last row releases it. Growth is charged before allocating or publishing a
+/// larger journal row; it never borrows the control reserve.
+pub struct ProjectionAppendWorkspace {
+    path: PathBuf,
+    budget: std::sync::Arc<protocol::ContentBudget>,
+    holds: Vec<protocol::ContentReservation>,
+    bound: usize,
+    line: Vec<u8>,
+}
+type AppendWorkspace = std::sync::Arc<Mutex<ProjectionAppendWorkspace>>;
+type WeakAppendWorkspace = std::sync::Weak<Mutex<ProjectionAppendWorkspace>>;
+fn append_workspaces() -> &'static Mutex<std::collections::HashMap<PathBuf, WeakAppendWorkspace>> {
+    static WORKSPACES: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<PathBuf, WeakAppendWorkspace>>,
+    > = std::sync::OnceLock::new();
+    WORKSPACES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+impl ProjectionAppendWorkspace {
+    fn grow(&mut self, bound: usize) -> ChatResult<()> {
+        if bound > self.bound {
+            // 128 also covers geometric growth of the reservation vector.
+            let hold = self
+                .budget
+                .try_reserve(0, bound.saturating_sub(self.bound).saturating_add(128))
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+            self.holds.push(hold);
+            self.bound = bound;
+        }
+        Ok(())
+    }
+}
+impl Drop for ProjectionAppendWorkspace {
+    fn drop(&mut self) {
+        let mut registry = append_workspaces()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if registry
+            .get(&self.path)
+            .is_some_and(|reader| reader.strong_count() == 0)
+        {
+            registry.remove(&self.path);
+            if registry.is_empty() {
+                *registry = std::collections::HashMap::new();
+            }
+        }
+    }
+}
+#[derive(serde::Serialize)]
+struct BorrowedLine<'a> {
+    #[serde(rename = "type")]
+    ty: &'static str,
+    id: &'a str,
+    kind: DisplayKind,
+    source: &'a DisplaySource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payload: Option<&'a Value>,
+}
+
+/// Called under JOURNAL_IO by every journal writer. A concurrent producer must
+/// fund growth of each live scanner before making that larger row visible.
+fn prepare_append_readers<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> ChatResult<()> {
+    let reader = append_workspaces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        .and_then(std::sync::Weak::upgrade);
+    if let Some(reader) = reader {
+        let mut reader = reader.lock().unwrap_or_else(|e| e.into_inner());
+        let bound = allocation_bound(value, reader.budget.snapshot().max_bytes);
+        reader.grow(bound.saturating_add(4))?;
+    }
+    Ok(())
+}
+
+/// Fixed-buffer scan; no line or DOM allocation precedes admission.
+fn append_scan(file: &mut std::fs::File, limit: usize) -> ChatResult<(usize, usize, bool)> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut reader = std::io::BufReader::new(&mut *file);
+    let (mut max_line, mut max_bound, mut current) = (0usize, 0usize, 0usize);
+    let mut nonempty = false;
+    let mut counter = AllocationCounter::new(limit);
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            break;
+        }
+        nonempty = true;
+        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+            current = current
+                .checked_add(part.len())
+                .ok_or(ChatError::ContentBudgetExceeded)?;
+            counter
+                .write_all(part)
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+            if part.last() == Some(&b'\n') {
+                max_line = max_line.max(current);
+                max_bound = max_bound.max(counter.bound());
+                current = 0;
+                counter = AllocationCounter::new(limit);
+            }
+        }
+        let count = bytes.len();
+        reader.consume(count);
+    }
+    max_line = max_line.max(current);
+    max_bound = max_bound.max(counter.bound());
+    drop(reader);
+    file.seek(SeekFrom::Start(0))?;
+    Ok((max_line, max_bound, nonempty))
+}
+fn append_reader(path: &Path) -> ChatResult<Option<std::fs::File>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    match options.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Fixed-buffer preflight. No JSON values or content strings are allocated.
 pub fn projection_replay_bound(session: &Path, limit: usize) -> ChatResult<(usize, u64)> {
     use std::io::{Read, Write};
@@ -164,28 +290,87 @@ impl Serialize for JournalLine {
                 payload,
             } => (raw, id, kind, source, Some(payload)),
         };
-        let mut value = if raw.is_object() {
-            raw.clone()
-        } else {
-            serde_json::json!({})
-        };
-        value["type"] = if payload.is_some() {
-            "record"
-        } else {
-            "reserve"
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(raw) = raw.as_object() {
+            for (key, value) in raw {
+                if !matches!(key.as_str(), "type" | "id" | "kind" | "source")
+                    && !(key == "payload" && payload.is_some())
+                {
+                    map.serialize_entry(key, value)?;
+                }
+            }
         }
-        .into();
-        value["id"] = id.clone().into();
-        value["kind"] = serde_json::to_value(kind).map_err(serde::ser::Error::custom)?;
-        let known = serde_json::to_value(source).map_err(serde::ser::Error::custom)?;
-        value["source"]["history_epoch"] = known["history_epoch"].clone();
-        for field in ["session_id", "executor_id", "turn_id"] {
-            value["source"]["owner"][field] = known["owner"][field].clone();
-        }
+        map.serialize_entry(
+            "type",
+            if payload.is_some() {
+                "record"
+            } else {
+                "reserve"
+            },
+        )?;
+        map.serialize_entry("id", id)?;
+        map.serialize_entry("kind", kind)?;
+        map.serialize_entry(
+            "source",
+            &BorrowedSource {
+                raw: &raw["source"],
+                source,
+            },
+        )?;
         if let Some(payload) = payload {
-            value["payload"] = payload.clone();
+            map.serialize_entry("payload", payload)?;
         }
-        value.serialize(serializer)
+        map.end()
+    }
+}
+// Preserve unknown source/owner fields without constructing a merged DOM.
+// This same serializer is used by the allocation-free writer preflight.
+struct BorrowedSource<'a> {
+    raw: &'a Value,
+    source: &'a DisplaySource,
+}
+impl Serialize for BorrowedSource<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(raw) = self.raw.as_object() {
+            for (key, value) in raw {
+                if !matches!(key.as_str(), "owner" | "history_epoch") {
+                    map.serialize_entry(key, value)?;
+                }
+            }
+        }
+        map.serialize_entry("history_epoch", &self.source.history_epoch)?;
+        map.serialize_entry(
+            "owner",
+            &BorrowedOwner {
+                raw: &self.raw["owner"],
+                owner: &self.source.owner,
+            },
+        )?;
+        map.end()
+    }
+}
+struct BorrowedOwner<'a> {
+    raw: &'a Value,
+    owner: &'a protocol::ExecutionOwner,
+}
+impl Serialize for BorrowedOwner<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        if let Some(raw) = self.raw.as_object() {
+            for (key, value) in raw {
+                if !matches!(key.as_str(), "session_id" | "executor_id" | "turn_id") {
+                    map.serialize_entry(key, value)?;
+                }
+            }
+        }
+        map.serialize_entry("session_id", &self.owner.session_id)?;
+        map.serialize_entry("executor_id", &self.owner.executor_id)?;
+        map.serialize_entry("turn_id", &self.owner.turn_id)?;
+        map.end()
     }
 }
 impl<'de> Deserialize<'de> for JournalLine {
@@ -451,68 +636,111 @@ impl ProjectionJournal {
         payload: &Value,
         budget: &std::sync::Arc<protocol::ContentBudget>,
     ) -> ChatResult<()> {
+        let workspace = self.prepare_public_append(id, kind, source, payload, budget, None)?;
+        self.append_public_once_prepared(id, kind, source, payload, &workspace)
+    }
+
+    /// Prepare the shared append working set before notifying the client.
+    pub fn prepare_public_append(
+        &self,
+        id: &str,
+        kind: DisplayKind,
+        source: &DisplaySource,
+        payload: &Value,
+        budget: &std::sync::Arc<protocol::ContentBudget>,
+        existing: Option<AppendWorkspace>,
+    ) -> ChatResult<AppendWorkspace> {
+        let _io = JOURNAL_IO.lock().unwrap_or_else(|e| e.into_inner());
+        // One live workspace per path. Same-budget owners share it; a
+        // different budget must wait for the current owner to retire.
+        let registered = append_workspaces()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.path)
+            .and_then(std::sync::Weak::upgrade);
+        let workspace = if let Some(existing) = existing.or(registered) {
+            existing
+        } else {
+            let hold = budget
+                .try_reserve(1, 32768 + 2048)
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+            let workspace = std::sync::Arc::new(Mutex::new(ProjectionAppendWorkspace {
+                path: self.path.clone(),
+                budget: budget.clone(),
+                holds: vec![hold],
+                bound: 0,
+                line: Vec::new(),
+            }));
+            let mut registry = append_workspaces()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            registry.insert(self.path.clone(), std::sync::Arc::downgrade(&workspace));
+            workspace
+        };
+        {
+            let mut work = workspace.lock().unwrap_or_else(|e| e.into_inner());
+            if work.path != self.path || !std::sync::Arc::ptr_eq(&work.budget, budget) {
+                return Err(ChatError::ContentBudgetExceeded);
+            }
+            let row = BorrowedLine {
+                ty: "record",
+                id,
+                kind,
+                source,
+                payload: Some(payload),
+            };
+            work.grow(allocation_bound(&row, budget.snapshot().max_bytes).saturating_add(4))?;
+            if let Some(mut file) = append_reader(&self.path)? {
+                let (_, bound, _) = append_scan(&mut file, budget.snapshot().max_bytes)?;
+                work.grow(bound)?;
+            }
+        }
+        Ok(workspace)
+    }
+
+    /// Reuse the already admitted scanner even when later source events have
+    /// filled the content budget. All same-path writers preflight its growth.
+    pub fn append_public_once_prepared(
+        &self,
+        id: &str,
+        kind: DisplayKind,
+        source: &DisplaySource,
+        payload: &Value,
+        workspace: &AppendWorkspace,
+    ) -> ChatResult<()> {
         use std::io::{Seek, SeekFrom, Write};
         let _io = JOURNAL_IO.lock().unwrap_or_else(|error| error.into_inner());
-        // Both scanner passes and the atomic copy use fixed buffers; charge
-        // those before opening readers. A line is parsed only after its exact
-        // maximum encoded length has been measured without allocating it.
-        let _buffers = budget
-            .try_reserve(1, 32768)
-            .map_err(|_| ChatError::ContentBudgetExceeded)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
+        prepare_append_readers(
+            &self.path,
+            &BorrowedLine {
+                ty: "record",
+                id,
+                kind,
+                source,
+                payload: Some(payload),
+            },
+        )?;
+        let mut work = workspace.lock().unwrap_or_else(|e| e.into_inner());
+        if work.path != self.path {
+            return Err(ChatError::ContentBudgetExceeded);
         }
-        let mut file = match options.open(&self.path) {
-            Ok(file) => Some(file),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
+        work.line.clear();
+        let mut file = append_reader(&self.path)?;
         let mut existing = false;
         let mut nonempty = false;
         if let Some(file) = file.as_mut() {
+            let (max_line, max_bound, has_bytes) =
+                append_scan(file, work.budget.snapshot().max_bytes)?;
+            nonempty = has_bytes;
+            work.grow(max_bound)?;
+            // reserve_exact avoids geometric line-buffer growth beyond its
+            // prepaid encoded bound. The DOM is covered by the same bound.
+            let additional = max_line.saturating_sub(work.line.len());
+            work.line.reserve_exact(additional);
+            let line = &mut work.line;
             let mut reader = std::io::BufReader::new(&mut *file);
-            let mut max_line = 0usize;
-            let mut max_bound = 0usize;
-            let mut current = 0usize;
-            let mut counter = AllocationCounter::new(budget.snapshot().max_bytes);
-            loop {
-                let bytes = reader.fill_buf()?;
-                if bytes.is_empty() {
-                    break;
-                }
-                nonempty = true;
-                for part in bytes.split_inclusive(|byte| *byte == b'\n') {
-                    current = current
-                        .checked_add(part.len())
-                        .ok_or(ChatError::ContentBudgetExceeded)?;
-                    counter
-                        .write_all(part)
-                        .map_err(|_| ChatError::ContentBudgetExceeded)?;
-                    if part.last() == Some(&b'\n') {
-                        max_line = max_line.max(current);
-                        max_bound = max_bound.max(counter.bound());
-                        current = 0;
-                        counter = AllocationCounter::new(budget.snapshot().max_bytes);
-                    }
-                }
-                let count = bytes.len();
-                reader.consume(count);
-            }
-            max_line = max_line.max(current);
-            max_bound = max_bound.max(counter.bound());
-            drop(reader);
-            file.seek(SeekFrom::Start(0))?;
-            let _line_hold = budget
-                .try_reserve(1, max_bound.saturating_add(2048))
-                .map_err(|_| ChatError::ContentBudgetExceeded)?;
-            let mut reader = std::io::BufReader::new(&mut *file);
-            let mut line = Vec::with_capacity(max_line);
             let mut first = true;
-            while reader.read_until(b'\n', &mut line)? != 0 {
+            while reader.read_until(b'\n', line)? != 0 {
                 if first {
                     let header: Header = serde_json::from_slice(&line)?;
                     if header.schema_version > SCHEMA_VERSION {
@@ -542,16 +770,6 @@ impl ProjectionJournal {
         }
         if let Some(parent) = self.path.parent() {
             crate::persist::ensure_private_session_dir(parent)?;
-        }
-        #[derive(serde::Serialize)]
-        struct BorrowedLine<'a> {
-            #[serde(rename = "type")]
-            ty: &'static str,
-            id: &'a str,
-            kind: DisplayKind,
-            source: &'a DisplaySource,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            payload: Option<&'a Value>,
         }
         crate::persist::write_private_stream_atomic(&self.path, |output| {
             if nonempty {
@@ -713,6 +931,10 @@ fn write_lines(path: &Path, lines: &[JournalLine]) -> ChatResult<()> {
     write_lines_with_header(path, &read_header(path)?, lines)
 }
 fn write_lines_with_header(path: &Path, header: &Value, lines: &[JournalLine]) -> ChatResult<()> {
+    prepare_append_readers(path, header)?;
+    for line in lines {
+        prepare_append_readers(path, line)?;
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             crate::persist::ensure_private_session_dir(parent)?;
@@ -731,6 +953,128 @@ fn write_lines_with_header(path: &Path, header: &Value, lines: &[JournalLine]) -
 #[cfg(test)]
 mod once_tests {
     use super::*;
+    #[test]
+    fn once_prepaid_workspace_grows_before_other_producers_and_reclaims_last_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = ProjectionJournal::open(&dir.path().join("workspace.jsonl")).unwrap();
+        let budget = protocol::ContentBudget::new(100, 1024 * 1024);
+        let other_budget = protocol::ContentBudget::new(100, 1024 * 1024);
+        let source = DisplaySource {
+            owner: protocol::ExecutionOwner {
+                session_id: "workspace".into(),
+                executor_id: None,
+                turn_id: None,
+            },
+            history_epoch: 0,
+        };
+        let payload = serde_json::json!({"text":"prepared"});
+        let work = journal
+            .prepare_public_append(
+                "pending",
+                DisplayKind::Assistant,
+                &source,
+                &payload,
+                &budget,
+                None,
+            )
+            .unwrap();
+        let same = journal
+            .prepare_public_append(
+                "other",
+                DisplayKind::Assistant,
+                &source,
+                &payload,
+                &budget,
+                None,
+            )
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&work, &same));
+        assert!(journal
+            .prepare_public_append(
+                "foreign",
+                DisplayKind::Assistant,
+                &source,
+                &payload,
+                &other_budget,
+                None
+            )
+            .is_err());
+        assert_eq!(other_budget.snapshot().bytes, 0);
+        let fill = || {
+            let state = budget.snapshot();
+            budget
+                .try_reserve(0, state.max_bytes - state.bytes)
+                .unwrap()
+        };
+        let pressure = fill();
+        let large_id = "id".repeat(8192);
+        assert!(journal
+            .reserve_exact(&large_id, DisplayKind::Assistant, source.clone())
+            .is_err());
+        assert!(
+            !journal.path.exists(),
+            "producer was rejected before modifying the file"
+        );
+        drop(pressure);
+        let before = budget.snapshot().bytes;
+        journal
+            .reserve_exact(&large_id, DisplayKind::Assistant, source.clone())
+            .unwrap();
+        assert!(
+            budget.snapshot().bytes > before,
+            "producer prepaid its larger scanner line"
+        );
+        let pressure = fill();
+        journal
+            .append_public_once_prepared(
+                "pending",
+                DisplayKind::Assistant,
+                &source,
+                &payload,
+                &work,
+            )
+            .unwrap();
+        let previous = std::fs::read(&journal.path).unwrap();
+        let large_payload = serde_json::json!({"text":"x".repeat(65536)});
+        assert!(journal
+            .append_public(DisplayKind::Tool, source.clone(), large_payload.clone())
+            .is_err());
+        assert_eq!(std::fs::read(&journal.path).unwrap(), previous);
+        drop(pressure);
+        let before = budget.snapshot().bytes;
+        journal
+            .append_public(DisplayKind::Tool, source.clone(), large_payload)
+            .unwrap();
+        assert!(budget.snapshot().bytes > before);
+        let pressure = fill();
+        journal
+            .append_public_once_prepared(
+                "pending",
+                DisplayKind::Assistant,
+                &source,
+                &payload,
+                &work,
+            )
+            .unwrap();
+        let lines = read_lines(&journal.path).unwrap();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| matches!(line, JournalLine::Record { id, .. } if id == "pending"))
+                .count(),
+            1
+        );
+        drop(pressure);
+        drop(work);
+        assert!(budget.snapshot().bytes > 0);
+        drop(same);
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert!(!append_workspaces()
+            .lock()
+            .unwrap()
+            .contains_key(&journal.path));
+    }
+
     #[test]
     fn once_append_reserves_existing_row_before_read_and_retains_retry_identity() {
         let dir = tempfile::tempdir().unwrap();

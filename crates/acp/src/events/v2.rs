@@ -153,6 +153,7 @@ struct OpenText {
 /// shell reserved them, and from a local counter when a thought reopens.
 #[derive(Debug, Default)]
 pub(crate) struct V2Events {
+    processing_retained: shell::EventRetainedOwner,
     foreground: V2ForegroundState,
     cwd: PathBuf,
     assistant: Option<OpenText>,
@@ -205,7 +206,23 @@ impl V2Events {
         self.cwd = cwd;
     }
 
+    pub(crate) fn bind_processing(
+        &mut self,
+        admission: Option<std::sync::Arc<shell::EventProcessingAdmission>>,
+    ) {
+        self.processing_retained = shell::EventRetainedOwner::new(admission);
+        self.processing_retained.replace(self.retained_bytes());
+    }
+
     pub(crate) fn translate(&mut self, event: &SessionEvent) -> AcpResult<Vec<v2::SessionUpdate>> {
+        let translated = self.translate_inner(event);
+        // Publish even on a partially applied translation error. The source
+        // growth claim is retired only after this actual owner was updated.
+        self.processing_retained.replace(self.retained_bytes());
+        translated
+    }
+
+    fn translate_inner(&mut self, event: &SessionEvent) -> AcpResult<Vec<v2::SessionUpdate>> {
         let mut updates = Vec::new();
         match event {
             SessionEvent::ConfigCommitted { config } => {
@@ -501,6 +518,7 @@ impl V2Events {
             | SessionEvent::ExtensionOperationUpdated { .. }
             | SessionEvent::McpServersUpdated { .. }
             | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::PromptCompletedBeforeStart { .. }
             | SessionEvent::ForkBarrier { .. }
             | SessionEvent::HistoryPosition { .. }
             | SessionEvent::SubagentTranscript { .. } => {}

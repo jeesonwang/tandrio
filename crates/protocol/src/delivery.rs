@@ -70,6 +70,17 @@ impl ContentBudget {
         items: usize,
         bytes: usize,
     ) -> Result<ContentReservation, BudgetExceeded> {
+        if let Some(result) = crate::content_workspace::reserve_current(self, items, bytes) {
+            return result;
+        }
+        self.reserve_direct(items, bytes)
+    }
+
+    pub(crate) fn reserve_direct(
+        self: &Arc<Self>,
+        items: usize,
+        bytes: usize,
+    ) -> Result<ContentReservation, BudgetExceeded> {
         let mut guard = self
             .inner
             .lock()
@@ -89,6 +100,7 @@ impl ContentBudget {
             budget: Arc::clone(self),
             items,
             bytes,
+            return_to: None,
         })
     }
 
@@ -105,7 +117,7 @@ impl ContentBudget {
         }
     }
 
-    fn exceeded(
+    pub(crate) fn exceeded(
         &self,
         requested_items: usize,
         requested_bytes: usize,
@@ -135,9 +147,10 @@ impl ContentBudget {
 /// Guard for one reservation. Not [`Clone`]: [`Self::transfer`] moves it and
 /// [`Self::split`] partitions it. Drop of the last owner returns the quota.
 pub struct ContentReservation {
-    budget: Arc<ContentBudget>,
-    items: usize,
-    bytes: usize,
+    pub(crate) budget: Arc<ContentBudget>,
+    pub(crate) items: usize,
+    pub(crate) bytes: usize,
+    pub(crate) return_to: Option<std::sync::Weak<crate::ContentWorkspace>>,
 }
 
 impl ContentReservation {
@@ -155,6 +168,7 @@ impl ContentReservation {
             budget: Arc::clone(&self.budget),
             items: self.items,
             bytes: self.bytes,
+            return_to: self.return_to.take(),
         };
         self.items = 0;
         self.bytes = 0;
@@ -172,6 +186,7 @@ impl ContentReservation {
             budget: Arc::clone(&self.budget),
             items,
             bytes,
+            return_to: self.return_to.clone(),
         })
     }
 }
@@ -179,6 +194,15 @@ impl ContentReservation {
 impl Drop for ContentReservation {
     fn drop(&mut self) {
         if self.items == 0 && self.bytes == 0 {
+            return;
+        }
+        if let Some(workspace) = self.return_to.take().and_then(|weak| weak.upgrade()) {
+            workspace.recycle(Self {
+                budget: Arc::clone(&self.budget),
+                items: std::mem::take(&mut self.items),
+                bytes: std::mem::take(&mut self.bytes),
+                return_to: None,
+            });
             return;
         }
         self.budget.release(self.items, self.bytes);

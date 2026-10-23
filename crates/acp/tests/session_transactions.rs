@@ -174,9 +174,15 @@ async fn transaction_rig_with_gate(
         turn_started,
         turn_release,
     });
-    let mut rig =
-        AcpTestRig::start_with_write_gate(flavor, acp::ServerLimits::default(), factory.clone(), home, "test", gate)
-            .await;
+    let mut rig = AcpTestRig::start_with_write_gate(
+        flavor,
+        acp::ServerLimits::default(),
+        factory.clone(),
+        home,
+        "test",
+        gate,
+    )
+    .await;
     let init = rig.initialize().await;
     let caps = if flavor == ProtocolFlavor::V1 {
         &init["result"]["agentCapabilities"]["sessionCapabilities"]
@@ -437,8 +443,13 @@ async fn sdk_cancel_after_publication_confirms_new_writer_shutdown_before_compen
 async fn sdk_fork_response_must_be_written_before_target_mutation_admission() {
     for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
         let gate = Arc::new(common::write_gate::FinalGate {
-            idle: false, blocked: AtomicBool::new(true), failed: AtomicBool::new(false),
-            entered: tokio::sync::Notify::new(), waker: futures::task::AtomicWaker::new(),
+            text: None,
+            update: None,
+            idle: false,
+            blocked: AtomicBool::new(true),
+            failed: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            waker: futures::task::AtomicWaker::new(),
         });
         let (mut rig, factory) = transaction_rig_with_gate(flavor, false, Some(gate.clone())).await;
         let id = rig.open_session().await;
@@ -449,7 +460,9 @@ async fn sdk_fork_response_must_be_written_before_target_mutation_admission() {
             json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
         )
         .await;
-        tokio::time::timeout(std::time::Duration::from_secs(3), gate.entered.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), gate.entered.notified())
+            .await
+            .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
                 if factory.handles.lock().unwrap().len() == 2 && rig.session_count() == 2 {
@@ -468,8 +481,15 @@ async fn sdk_fork_response_must_be_written_before_target_mutation_admission() {
         let target_handle = factory.handles.lock().unwrap()[1].clone();
         assert!(target_handle.running_turn().is_none());
         assert!(target_handle.queued_previews().is_empty());
-        assert_eq!(factory.probes.lock().unwrap()[1].submits.load(Ordering::SeqCst), 0);
-        assert!(!std::fs::read_to_string(target_handle.session_path()).unwrap().contains("must not run before response"));
+        assert_eq!(
+            factory.probes.lock().unwrap()[1]
+                .submits
+                .load(Ordering::SeqCst),
+            0
+        );
+        assert!(!std::fs::read_to_string(target_handle.session_path())
+            .unwrap()
+            .contains("must not run before response"));
         gate.blocked.store(false, Ordering::SeqCst);
         gate.waker.wake();
         let fork = rig.wait_id("held-final").await;
@@ -484,12 +504,19 @@ async fn sdk_fork_response_must_be_written_before_target_mutation_admission() {
             .await;
         assert!(later["result"].is_object(), "{later}");
         let frames = &rig.trace().frames;
-        let response = frames
+        let response = frames.iter().position(|f| f["id"] == "held-final").unwrap();
+        for frame in frames
             .iter()
-            .position(|f| f["id"] == "held-final")
-            .unwrap();
-        for frame in frames.iter().take(response).filter(|f| f["method"] == "session/update" && f["params"]["sessionId"] == target) {
-            assert!(matches!(frame["params"]["update"]["sessionUpdate"].as_str(), Some("available_commands_update" | "usage_update")), "only non-executing startup updates may precede the fork response: {frame}");
+            .take(response)
+            .filter(|f| f["method"] == "session/update" && f["params"]["sessionId"] == target)
+        {
+            assert!(
+                matches!(
+                    frame["params"]["update"]["sessionUpdate"].as_str(),
+                    Some("available_commands_update" | "usage_update")
+                ),
+                "only non-executing startup updates may precede the fork response: {frame}"
+            );
         }
     }
 }

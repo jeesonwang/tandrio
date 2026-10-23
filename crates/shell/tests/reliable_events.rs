@@ -2030,3 +2030,191 @@ fn fix1_dequeue_tokens_release_only_the_named_event_and_native_needs_no_token() 
     assert_eq!(native_rx.last_write_token(), None);
     native_rx.finish_write();
 }
+
+#[tokio::test]
+async fn accepted_prompt_keeps_completion_funding_when_content_is_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = ContentBudget::new(4096, 2 * 1024 * 1024);
+    let processing = shell::EventProcessingAdmission::new(budget.clone(), |event, _| {
+        shell::EventProcessingEstimate {
+            workspace_bytes: if matches!(
+                event,
+                SessionEvent::TurnEnded { .. } | SessionEvent::TextDelta { .. }
+            ) {
+                1024
+            } else {
+                0
+            },
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+        started: started.clone(),
+        release,
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("", vec![]),
+        }],
+    }]);
+    let chat = ChatStateHandle::spawn(dir.path().join("history.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        test_wiring(budget.clone()).with_delivery_policy(EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            processing.clone(),
+        )),
+    );
+    let mut events = handle.subscribe().unwrap();
+    let (done, reply) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "prepaid".into(),
+        text: "start".into(),
+        image_spans: vec![],
+        route: FollowUpRoute::Queue,
+        respond_to: done,
+        accepted_to: None,
+        client_submission: None,
+    });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    while events.try_recv().is_ok() {
+        events.finish_write();
+    }
+    let state = budget.snapshot();
+    let pressure = budget
+        .try_reserve(0, state.max_bytes - state.bytes)
+        .unwrap();
+    let (ack, cancelled) = oneshot::channel();
+    handle.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: ack,
+    });
+    timeout(Duration::from_secs(2), cancelled)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), reply)
+            .await
+            .unwrap()
+            .unwrap(),
+        TurnOutcome::Cancelled
+    );
+    let terminal = timeout(Duration::from_millis(300), async {
+        while let Some(event) = events.recv().await {
+            let done = matches!(event, SessionEvent::TurnEnded { ref prompt_id, outcome: TurnOutcome::Cancelled } if prompt_id == "prepaid");
+            events.finish_write();
+            if done { return true; }
+        }
+        false
+    }).await.unwrap_or(false);
+    drop(pressure);
+    handle.shutdown().await.unwrap();
+    drop(events);
+    drop(handle);
+    drop(processing);
+    assert!(
+        terminal,
+        "accepted prompt lost its necessary terminal at full content budget"
+    );
+    assert_eq!(budget.snapshot().bytes, 0);
+}
+
+#[tokio::test]
+async fn completion_summary_preserves_full_body_and_reply_across_delivery_modes() {
+    for mode in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = ContentBudget::new(4096, 2 * 1024 * 1024);
+        let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            shell::EventProcessingEstimate {
+                workspace_bytes: 1024,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let policy = match mode {
+            0 => EventDeliveryPolicy::Native,
+            1 => EventDeliveryPolicy::Reliable(budget.clone()),
+            _ => EventDeliveryPolicy::ReliablePrepared(budget.clone(), processing.clone()),
+        };
+        let body = "界".repeat(6000);
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::Events(vec![
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: body.clone(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant(&body, vec![]),
+            },
+        ])]);
+        let chat = ChatStateHandle::spawn(dir.path().join("history.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_owned(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(budget.clone()).with_delivery_policy(policy),
+        );
+        let mut events = handle.subscribe().unwrap();
+        let reply = send_prompt(&handle, "unicode-completion", "go");
+        let (displayed, terminal) = timeout(Duration::from_secs(3), async {
+            let mut displayed = String::new();
+            while let Some(event) = events.recv().await {
+                match event {
+                    SessionEvent::TextDelta { text } => displayed.push_str(&text),
+                    SessionEvent::TurnEnded { outcome, .. } => {
+                        events.finish_write();
+                        return (displayed, outcome);
+                    }
+                    _ => {}
+                }
+                events.finish_write();
+            }
+            panic!("terminal stream closed");
+        })
+        .await
+        .unwrap();
+        assert_eq!(displayed, body, "stream body is unchanged in mode {mode}");
+        assert_eq!(
+            timeout(Duration::from_secs(2), reply)
+                .await
+                .unwrap()
+                .unwrap(),
+            TurnOutcome::Completed {
+                final_text: body.clone()
+            }
+        );
+        let TurnOutcome::Completed { final_text } = terminal else {
+            panic!("completed class retained")
+        };
+        assert_eq!(
+            final_text,
+            if mode == 2 {
+                body[..8193].to_owned()
+            } else {
+                body
+            }
+        );
+        release_turn(&handle, "unicode-completion");
+        handle.shutdown().await.unwrap();
+        drop(events);
+        drop(handle);
+        drop(processing);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+}

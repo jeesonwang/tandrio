@@ -21,6 +21,7 @@ use crate::error::AcpResult;
 /// `{ used, size: window }`. A window event must not publish `used: 0`.
 #[derive(Default)]
 pub(crate) struct V1Events {
+    processing_retained: shell::EventRetainedOwner,
     usage: UsagePair,
     compaction: CompactionProjection,
 }
@@ -30,7 +31,23 @@ impl V1Events {
         std::mem::size_of::<Self>().saturating_add(self.compaction.retained_bytes())
     }
 
+    pub(crate) fn bind_processing(
+        &mut self,
+        admission: Option<std::sync::Arc<shell::EventProcessingAdmission>>,
+    ) {
+        self.processing_retained = shell::EventRetainedOwner::new(admission);
+        self.processing_retained.replace(self.retained_bytes());
+    }
+
     pub(crate) fn translate(&mut self, event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
+        let translated = self.translate_inner(event);
+        // Publish even on a partially applied translation error. The source
+        // growth claim is retired only after this actual owner was updated.
+        self.processing_retained.replace(self.retained_bytes());
+        translated
+    }
+
+    fn translate_inner(&mut self, event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
         Ok(match event {
             SessionEvent::TextDelta { text } => {
                 vec![v1::SessionUpdate::AgentMessageChunk(chunk(text, "agent"))]
@@ -247,7 +264,8 @@ impl V1Events {
                 }
                 vec![v1::SessionUpdate::SubagentUpdate(update)]
             }
-            SessionEvent::ForkBarrier { .. }
+            SessionEvent::PromptCompletedBeforeStart { .. }
+            | SessionEvent::ForkBarrier { .. }
             | SessionEvent::HistoryPosition { .. }
             | SessionEvent::StreamStarted
             | SessionEvent::ToolCallWriting { .. }

@@ -41,6 +41,7 @@ mod subagents;
 pub use history::{HistoryProjector, ReplayStart, ReplayTicket};
 pub use subagents::script_child_notify_faults;
 mod projection;
+pub use projection::fail_journal_appends_with_text;
 pub use projection::{fail_next_fallback_commits, fail_next_journal_appends};
 pub use session_catalog::{SessionCatalogService, SessionPage};
 pub use shell::{

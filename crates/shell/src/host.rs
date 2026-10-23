@@ -96,7 +96,7 @@ pub struct SessionWiring {
     interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
     mcp_interaction: Option<Arc<dyn McpInteractionHandler>>,
     sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
-    disabled_providers: Option<Arc<dyn Fn() -> std::collections::BTreeSet<String> + Send + Sync>>,
+    disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
 }
 
 impl SessionWiring {
@@ -151,7 +151,7 @@ impl SessionWiring {
 
     pub fn with_disabled_providers<F>(mut self, providers: F) -> Self
     where
-        F: Fn() -> std::collections::BTreeSet<String> + Send + Sync + 'static,
+        F: Fn(&mut dyn FnMut(&std::collections::BTreeSet<String>)) + Send + Sync + 'static,
     {
         self.disabled_providers = Some(Arc::new(providers));
         self
@@ -432,7 +432,7 @@ fn finish_session(
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
     let executor_session_id = session_stem(&chat.path());
     let (event_tx, event_rx) = session_event_channel();
-    if let EventDeliveryPolicy::Reliable(budget) = &wiring.delivery_policy {
+    if let Some(budget) = wiring.delivery_policy.budget() {
         sampler.set_content_budget(Some(Arc::clone(budget)));
         event_tx.bind_identity(&executor_session_id, &executor_session_id, &chat.path(), 0);
     }
@@ -629,12 +629,12 @@ pub(crate) fn finish_child_session(
         (EventDeliveryPolicy::Reliable(_), Some(budget)) => EventDeliveryPolicy::Reliable(budget),
         _ => delivery,
     };
-    if let EventDeliveryPolicy::Reliable(budget) = &delivery {
+    if let Some(budget) = delivery.budget() {
         sampler.set_content_budget(Some(Arc::clone(budget)));
     }
     let sampler_events = Arc::new(tokio::sync::Mutex::new(sampler.subscribe()));
     let (event_tx, event_rx) = session_event_channel();
-    if matches!(&delivery, EventDeliveryPolicy::Reliable(_)) {
+    if delivery.budget().is_some() {
         let native = session_stem(&chat.path());
         event_tx.bind_identity(&native, &native, &chat.path(), 0);
     }
@@ -733,9 +733,9 @@ pub(crate) fn finish_child_session(
             handle.extensions().set_discovery_source(Some(source));
         }
     }
-    if let EventDeliveryPolicy::Reliable(budget) = delivery {
+    if let Some(budget) = delivery.budget() {
         if handle.budget_addr().is_none() {
-            handle = handle.with_budget(budget);
+            handle = handle.with_budget(Arc::clone(budget));
         }
     }
     handle
@@ -988,7 +988,7 @@ impl AgentHost {
                 }
             }
         }
-        if let EventDeliveryPolicy::Reliable(budget) = &wiring.delivery_policy {
+        if let Some(budget) = wiring.delivery_policy.budget() {
             prepared.handle = prepared.handle.with_budget(Arc::clone(budget));
         }
         if let Some((resolver, subagent_boot)) = loaded {

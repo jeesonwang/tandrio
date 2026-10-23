@@ -464,6 +464,9 @@ impl SessionHandle {
     pub fn frozen_event_sender_for_test(&self) -> Option<SessionEventSender> {
         self.events.as_ref()?.frozen_test_sender()
     }
+    pub fn processing_admission(&self) -> Option<Arc<super::EventProcessingAdmission>> {
+        self.events.as_ref()?.processing_admission()
+    }
     pub fn pending_event_content_bytes(&self) -> usize {
         self.events
             .as_ref()

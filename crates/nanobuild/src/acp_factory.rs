@@ -252,7 +252,7 @@ impl SessionFactory for NanobuildSessionFactory {
         let catalog = bindings.catalog.clone();
         wiring = wiring.with_child_turn_admission(move |scope| catalog.check_turn(scope));
         let disabled = bindings.catalog.clone();
-        wiring = wiring.with_disabled_providers(move || disabled.snapshot().disabled);
+        wiring = wiring.with_disabled_providers(move |visit| disabled.inspect_disabled(visit));
         let mut definition = agent::AgentDefinition::builtin();
         definition.permission_mode = self.permission_mode;
         let max_turns = start.max_turns.or(self.max_turns);

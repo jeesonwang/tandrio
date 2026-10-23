@@ -93,6 +93,11 @@ pub struct CatalogAccess {
     providers: std::sync::RwLock<ProviderOverlaySnapshot>,
 }
 impl CatalogAccess {
+    /// Borrow only the disabled set while admission counts and reserves its
+    /// exact snapshot. Private model/endpoint overrides are not cloned.
+    pub fn inspect_disabled(&self, visit: &mut dyn FnMut(&std::collections::BTreeSet<String>)) {
+        visit(&self.providers.read().expect("connection catalog").disabled);
+    }
     pub fn snapshot(&self) -> ProviderOverlaySnapshot {
         self.providers.read().expect("connection catalog").clone()
     }
@@ -418,7 +423,7 @@ impl SessionFactory for ShellSessionFactory {
             wiring = wiring.with_child_turn_admission(move |scope| catalog.check_turn(scope));
         }
         let disabled = bindings.catalog.clone();
-        wiring = wiring.with_disabled_providers(move || disabled.snapshot().disabled);
+        wiring = wiring.with_disabled_providers(move |visit| disabled.inspect_disabled(visit));
         wiring.routes = self.catalog(&start.context).await?;
         if let Some(route) = self.route.clone() {
             if !wiring

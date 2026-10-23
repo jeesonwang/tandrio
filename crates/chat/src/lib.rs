@@ -67,7 +67,7 @@ pub use usage::{
 use std::sync::Arc;
 
 pub use projection::assistant_projection_digest;
-pub use projection::projection_allocation_bound;
+pub use projection::{projection_allocation_bound, ProjectionAppendWorkspace};
 use protocol::ConversationItem;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

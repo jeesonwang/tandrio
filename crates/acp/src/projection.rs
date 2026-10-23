@@ -20,6 +20,43 @@ pub fn fail_next_journal_appends(session: &Path, count: usize) {
         .insert(session.to_path_buf(), count);
 }
 
+/// Fault only the prepared row carrying this text; unrelated startup rows drain.
+#[doc(hidden)]
+pub fn fail_journal_appends_with_text(session: &Path, text: String, count: usize) {
+    let mut faults = text_journal_faults().lock().expect("text journal faults");
+    if count == 0 {
+        faults.remove(session);
+    } else {
+        faults.insert(session.to_path_buf(), (text, count));
+    }
+}
+fn text_journal_faults() -> &'static Mutex<HashMap<PathBuf, (String, usize)>> {
+    static FAULTS: OnceLock<Mutex<HashMap<PathBuf, (String, usize)>>> = OnceLock::new();
+    FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn take_text_journal_fault(session: &Path, payload: &Value) -> bool {
+    fn contains(value: &Value, text: &str) -> bool {
+        match value {
+            Value::String(s) => s.contains(text),
+            Value::Array(values) => values.iter().any(|v| contains(v, text)),
+            Value::Object(values) => values.values().any(|v| contains(v, text)),
+            _ => false,
+        }
+    }
+    let mut faults = text_journal_faults().lock().expect("text journal faults");
+    let Some((text, remaining)) = faults.get_mut(session) else {
+        return false;
+    };
+    if !contains(payload, text) {
+        return false;
+    }
+    *remaining -= 1;
+    if *remaining == 0 {
+        faults.remove(session);
+    }
+    true
+}
+
 fn neutral_journal_faults() -> &'static Mutex<HashMap<PathBuf, usize>> {
     static FAULTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
     FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -62,6 +99,7 @@ pub(crate) struct PreparedRow {
     source: protocol::DisplaySource,
     payload: Value,
     _hold: protocol::ContentReservation,
+    workspace: std::sync::Arc<Mutex<chat::ProjectionAppendWorkspace>>,
 }
 
 pub(crate) struct PublicRowContext<'a> {
@@ -76,6 +114,7 @@ pub(crate) struct PublicRowContext<'a> {
 pub(crate) struct JournalQueue {
     budget: std::sync::Arc<protocol::ContentBudget>,
     rows: Mutex<std::collections::VecDeque<PreparedRow>>,
+    workspace: Mutex<std::sync::Weak<Mutex<chat::ProjectionAppendWorkspace>>>,
 }
 
 impl JournalQueue {
@@ -83,6 +122,7 @@ impl JournalQueue {
         Self {
             budget,
             rows: Mutex::new(std::collections::VecDeque::new()),
+            workspace: Mutex::new(std::sync::Weak::new()),
         }
     }
 
@@ -101,27 +141,59 @@ impl JournalQueue {
             })
     }
 
+    fn prepare_workspace(
+        &self,
+        session: &Path,
+        id: &str,
+        kind: protocol::DisplayKind,
+        source: &protocol::DisplaySource,
+        payload: &Value,
+    ) -> crate::AcpResult<std::sync::Arc<Mutex<chat::ProjectionAppendWorkspace>>> {
+        let mut shared = self.workspace.lock().expect("append workspace");
+        let workspace = chat::ProjectionJournal::open(session)
+            .and_then(|journal| {
+                journal.prepare_public_append(
+                    id,
+                    kind,
+                    source,
+                    payload,
+                    &self.budget,
+                    shared.upgrade(),
+                )
+            })
+            .map_err(|_| {
+                crate::ProtocolError::internal("history append workspace budget exhausted")
+            })?;
+        *shared = std::sync::Arc::downgrade(&workspace);
+        Ok(workspace)
+    }
+
     pub(crate) fn prepare_child(
         &self,
         session: &Path,
         payload: Value,
         hold: protocol::ContentReservation,
-    ) -> PreparedRow {
-        PreparedRow {
-            id: chat::ProjectionJournal::public_append_id(),
-            kind: protocol::DisplayKind::ChildSession,
-            source: protocol::DisplaySource {
-                owner: crate::factory::execution_owner(
-                    session
-                        .file_stem()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default(),
-                ),
-                history_epoch: 0,
-            },
+    ) -> crate::AcpResult<PreparedRow> {
+        let id = chat::ProjectionJournal::public_append_id();
+        let kind = protocol::DisplayKind::ChildSession;
+        let source = protocol::DisplaySource {
+            owner: crate::factory::execution_owner(
+                session
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default(),
+            ),
+            history_epoch: 0,
+        };
+        let workspace = self.prepare_workspace(session, &id, kind, &source, &payload)?;
+        Ok(PreparedRow {
+            id,
+            kind,
+            source,
             payload,
             _hold: hold,
-        }
+            workspace,
+        })
     }
 
     pub(crate) fn prepare_public(
@@ -174,15 +246,20 @@ impl JournalQueue {
         } else if kind == "user_message_chunk" {
             public_update["content"] = text("");
         }
+        let id = chat::ProjectionJournal::public_append_id();
+        let source = protocol::DisplaySource {
+            owner,
+            history_epoch: epoch,
+        };
+        let payload = json!({"acpPublic":1,"flavor":flavor.version(),"displayId":display_id,"beforeAssistantOrdinal":before_assistant,"update":public_update});
+        let workspace = self.prepare_workspace(session, &id, display_kind, &source, &payload)?;
         Ok(Some(PreparedRow {
-            id: chat::ProjectionJournal::public_append_id(),
+            id,
             kind: display_kind,
-            source: protocol::DisplaySource {
-                owner,
-                history_epoch: epoch,
-            },
-            payload: json!({"acpPublic":1,"flavor":flavor.version(),"displayId":display_id,"beforeAssistantOrdinal":before_assistant,"update":public_update}),
+            source,
+            payload,
             _hold: hold,
+            workspace,
         }))
     }
 
@@ -195,19 +272,19 @@ impl JournalQueue {
         session: &Path,
         row: &PreparedRow,
     ) -> crate::AcpResult<()> {
-        if consume_journal_append_fault(session) {
+        if consume_journal_append_fault(session) || take_text_journal_fault(session, &row.payload) {
             return Err(crate::ProtocolError::internal(
                 "injected history projection failure",
             ));
         }
         chat::ProjectionJournal::open(session)
             .and_then(|journal| {
-                journal.append_public_once(
+                journal.append_public_once_prepared(
                     &row.id,
                     row.kind,
                     &row.source,
                     &row.payload,
-                    &self.budget,
+                    &row.workspace,
                 )
             })
             .map_err(|_| crate::ProtocolError::internal("history projection persistence failed"))

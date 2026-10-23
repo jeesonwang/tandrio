@@ -635,6 +635,7 @@ async fn catalog_disable_rechecks_reused_child_and_queued_turn_without_changing_
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let rows = c.snapshots().await.unwrap();
+            let frames = r.collect().await;
             if rows
                 .iter()
                 .any(|s| s.agent_id == child.agent_id && s.status == tools::SubagentStatus::Failed)
@@ -645,7 +646,16 @@ async fn catalog_disable_rechecks_reused_child_and_queued_turn_without_changing_
         }
     })
     .await
-    .expect("disabled queued turn must fail without sampling");
+    .unwrap_or_else(|error| {
+        panic!(
+            "disabled queued turn must fail without sampling: {error:?}; consumer={:?}",
+            r.gateway()
+                .lifecycle()
+                .session(&root)
+                .unwrap()
+                .consumer_failure()
+        )
+    });
     let _ = r.collect().await;
     assert!(
         r.trace()
@@ -1854,34 +1864,35 @@ async fn fix1_partial_replay_retains_snapshot_until_written_close_retry() {
     let mut limits = acp::ServerLimits::default();
     limits.outbound_items = 40;
     limits.outbound_reserved_items = 32;
-    let mut partial = AcpTestRig::start_with_factory(
+    let gate = Arc::new(common::write_gate::FinalGate {
+        text: None,
+        update: Some("subagent_update"),
+        idle: false,
+        blocked: std::sync::atomic::AtomicBool::new(true),
+        failed: std::sync::atomic::AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let mut partial = AcpTestRig::start_with_write_gate(
         ProtocolFlavor::V2,
         limits,
         f.clone(),
         tempfile::tempdir().unwrap(),
+        "test",
+        Some(gate.clone()),
     )
     .await;
     partial.initialize().await;
-    partial.gate().pause();
     let response = partial
         .begin_call(
             "session/resume",
             json!({"sessionId":root,"cwd":cwd,"mcpServers":[],"replayFrom":{"type":"start"}}),
         )
         .await;
-    let cell = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if let Some(cell) = partial.gateway().lifecycle().session(&root) {
-                if partial.outbox_queued_bytes() > 0 {
-                    break cell;
-                }
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("actual child replay declaration reached physical writer");
+    let cell = partial.gateway().lifecycle().session(&root).unwrap();
     assert!(partial.outbox_queued_bytes() > 0);
     let error = tokio::time::timeout(std::time::Duration::from_secs(12), cell.close())
         .await
@@ -1895,7 +1906,9 @@ async fn fix1_partial_replay_retains_snapshot_until_written_close_retry() {
         partial.content_bytes() > 0,
         "partial child snapshot remains charged after failed close"
     );
-    partial.gate().resume();
+    gate.blocked
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    gate.waker.wake();
     cell.close().await.unwrap();
     let failed = partial.wait_id(&response).await;
     assert!(
@@ -4219,6 +4232,8 @@ async fn task3b_child_translator_retains_terminal_bytes_in_shared_budget() {
 async fn task3b_actual_writer_failure_settles_child_even_when_journal_close_fails() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let writer = Arc::new(common::write_gate::FinalGate {
+        text: None,
+        update: None,
         idle: false,
         blocked: AtomicBool::new(false),
         failed: AtomicBool::new(false),
@@ -4281,4 +4296,659 @@ async fn task3b_actual_writer_failure_settles_child_even_when_journal_close_fail
     );
     acp::fail_next_journal_appends(&handle.session_path(), 0);
     cell.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_retains_large_committed_source_metadata_until_child_retirement() {
+    let (mut rig, handle, root) =
+        native_holding_root(ProtocolFlavor::V1, acp::ServerLimits::default()).await;
+    let child = handle
+        .subagent_control()
+        .unwrap()
+        .spawn(
+            "metadata".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (mut source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
+    child_discard_checkpoint(&handle, &source, generation, &child.agent_id).await;
+    let before = rig.content_bytes();
+    let turn = "long-turn-".repeat(8192);
+    source.owner.turn_id = Some(turn.clone());
+    let (receipt, rx) = shell::SubagentWriteReceipt::channel();
+    handle
+        .frozen_event_sender_for_test()
+        .unwrap()
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: Some(receipt),
+            source: Some(source.clone()),
+            generation: generation + 1,
+            agent_id: child.agent_id.clone(),
+            event: Box::new(shell::SessionEvent::PromptStarted {
+                prompt_id: turn.clone(),
+                text: "metadata-body".into(),
+                skill_name: None,
+            }),
+        })
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        shell::SubagentWriteStatus::Written
+    );
+    child_discard_checkpoint(&handle, &source, generation + 1, &child.agent_id).await;
+    assert!(rig.content_bytes() >= before + 2 * turn.len(), "committed source and turn remain allocated after transaction retirement: before={before}, after={}", rig.content_bytes());
+    rig.gateway()
+        .lifecycle()
+        .session(&root)
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    rig.collect().await;
+    assert_eq!(rig.content_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_first_announcement_rejection_recovers_same_envelope() {
+    for (flavor, native) in [
+        (ProtocolFlavor::V1, false),
+        (ProtocolFlavor::V1, true),
+        (ProtocolFlavor::V2, true),
+    ] {
+        let (mut rig, handle, root) =
+            holding_root(flavor, native, acp::ServerLimits::default()).await;
+        acp::script_child_notify_faults(&handle.session_path(), vec![true]);
+        let _child = handle
+            .subagent_control()
+            .unwrap()
+            .spawn(
+                "FIRST_ANNOUNCEMENT".into(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let cell = rig.gateway().lifecycle().session(&root).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while cell.consumer_failure().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        rig.collect().await;
+        assert_eq!(count_wire(&rig.trace().frames, "FIRST_ANNOUNCEMENT"), 0);
+        cell.close().await.unwrap();
+        rig.collect().await;
+        let declarations: Vec<_> = rig
+            .trace()
+            .frames
+            .iter()
+            .filter(|f| f["params"]["update"]["title"] == "FIRST_ANNOUNCEMENT")
+            .collect();
+        assert!(
+            !declarations.is_empty(),
+            "rejected first announcement must recover"
+        );
+        let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+        let (rows, _hold) =
+            chat::ProjectionJournal::snapshot_reserved(&handle.session_path(), &budget).unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.payload["acpChild"] == 1
+                    && r.payload["update"]["title"] == "FIRST_ANNOUNCEMENT")
+                .count(),
+            declarations.len()
+        );
+        assert_eq!(rig.content_bytes(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_nested_receipts_follow_exact_prefix_and_suffix() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for (flavor, native, failed) in [
+        (ProtocolFlavor::V1, false, false),
+        (ProtocolFlavor::V1, true, false),
+        (ProtocolFlavor::V2, true, false),
+        (ProtocolFlavor::V2, true, true),
+    ] {
+        let writer = Arc::new(common::write_gate::FinalGate {
+            text: None,
+            update: Some("terminal_update"),
+            idle: false,
+            blocked: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            waker: futures::task::AtomicWaker::new(),
+        });
+        let (mut rig, handle, root) = holding_root_with_writer(
+            flavor,
+            native,
+            acp::ServerLimits::default(),
+            Some(writer.clone()),
+        )
+        .await;
+        let control = handle.subagent_control().unwrap();
+        let parent = control
+            .spawn(
+                "nested parent".into(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let (parent_source, parent_generation, parent_wire) =
+            child_turn_source(&handle, &parent.agent_id).await;
+        let tree = control.associations(None).await.unwrap();
+        let parent_path = tree
+            .entries
+            .iter()
+            .find(|a| a.agent_id == parent.agent_id)
+            .unwrap()
+            .history_path
+            .clone()
+            .unwrap();
+        let mut record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                parent_path
+                    .parent()
+                    .unwrap()
+                    .join(format!("{}.meta.json", parent.agent_id)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let store = shell::SubagentStore::open(&parent_path).unwrap();
+        let (native_id, path) = chat::create_session_file(store.directory()).unwrap();
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "nested history".into())
+            .await
+            .unwrap();
+        chat.push_user_message("nested input".into()).await.unwrap();
+        chat.shutdown_history().await.unwrap();
+        let leaf_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        record["parent_session_id"] = json!(parent_source.owner.session_id);
+        record["depth"] = json!(2);
+        record["history_only"] = json!(true);
+        record["resident"] = json!(false);
+        record["reloadable"] = json!(false);
+        record["snapshot"]["agent_id"] = json!(leaf_id);
+        record["snapshot"]["session_path"] = json!(path);
+        record["snapshot"]["task_line"] = json!("nested leaf");
+        record["snapshot"]["resident"] = json!(false);
+        record["snapshot"]["reloadable"] = json!(false);
+        std::fs::write(
+            store.directory().join(format!("{leaf_id}.meta.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let source = protocol::DisplaySource {
+            owner: protocol::ExecutionOwner {
+                session_id: native_id.clone(),
+                executor_id: Some(native_id),
+                turn_id: Some("nested-turn".into()),
+            },
+            history_epoch: 0,
+        };
+        let generation = 10000;
+        let (started, started_rx) = shell::SubagentWriteReceipt::channel();
+        handle
+            .frozen_event_sender_for_test()
+            .unwrap()
+            .send(shell::SessionEvent::SubagentTranscript {
+                written: Some(started),
+                source: Some(parent_source.clone()),
+                generation: parent_generation,
+                agent_id: parent.agent_id.clone(),
+                event: Box::new(shell::SessionEvent::SubagentTranscript {
+                    written: None,
+                    source: Some(source.clone()),
+                    generation,
+                    agent_id: leaf_id.clone(),
+                    event: Box::new(shell::SessionEvent::PromptStarted {
+                        prompt_id: "nested-turn".into(),
+                        text: "nested input".into(),
+                        skill_name: None,
+                    }),
+                }),
+            })
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            shell::SubagentWriteStatus::Written
+        );
+        let (_, _, wire) = child_turn_source(&handle, &leaf_id).await;
+        pump_checkpoint(&handle).await;
+        rig.collect().await;
+        let parent_declared = rig
+            .trace()
+            .frames
+            .iter()
+            .position(|f| {
+                f["params"]["update"][if native { "sessionId" } else { "toolCallId" }]
+                    == parent_wire
+            })
+            .unwrap();
+        let leaf_declared = rig
+            .trace()
+            .frames
+            .iter()
+            .position(|f| {
+                f["params"]["update"][if native { "sessionId" } else { "toolCallId" }] == wire
+            })
+            .unwrap();
+        assert!(
+            parent_declared < leaf_declared,
+            "parent declaration precedes nested declaration"
+        );
+        if failed {
+            writer.blocked.store(true, Ordering::SeqCst);
+        } else {
+            acp::script_child_notify_faults(
+                &handle.session_path(),
+                if flavor == ProtocolFlavor::V2 {
+                    vec![false, true]
+                } else {
+                    vec![true]
+                },
+            );
+        }
+        let (outer, mut outer_rx) = shell::SubagentWriteReceipt::channel();
+        let (inner, mut inner_rx) = shell::SubagentWriteReceipt::channel();
+        handle
+            .frozen_event_sender_for_test()
+            .unwrap()
+            .send(shell::SessionEvent::SubagentTranscript {
+                written: Some(outer),
+                source: Some(parent_source),
+                generation: parent_generation,
+                agent_id: parent.agent_id,
+                event: Box::new(shell::SessionEvent::SubagentTranscript {
+                    written: Some(inner),
+                    source: Some(source),
+                    generation,
+                    agent_id: leaf_id,
+                    event: Box::new(if flavor == ProtocolFlavor::V2 {
+                        shell::SessionEvent::ToolOutputDelta {
+                            call_id: "nested-terminal".into(),
+                            name: "bash".into(),
+                            text: "NESTED_SUFFIX".into(),
+                        }
+                    } else {
+                        shell::SessionEvent::TextDelta {
+                            text: "NESTED_SUFFIX".into(),
+                        }
+                    }),
+                }),
+            })
+            .unwrap();
+        let cell = rig.gateway().lifecycle().session(&root).unwrap();
+        if failed {
+            tokio::time::timeout(std::time::Duration::from_secs(5), writer.entered.notified())
+                .await
+                .unwrap();
+            rig.collect().await;
+            assert!(
+                rig.trace()
+                    .frames
+                    .iter()
+                    .any(
+                        |f| f["params"]["update"]["sessionUpdate"] == "terminal_output_chunk"
+                            && f["params"]["sessionId"] == wire
+                    ),
+                "first exact prefix really Written"
+            );
+        } else {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while cell.consumer_failure().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        for rx in [&mut outer_rx, &mut inner_rx] {
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        if failed {
+            writer.failed.store(true, Ordering::SeqCst);
+            writer.waker.wake();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                rig.outbox().control().wait_termination(),
+            )
+            .await
+            .unwrap();
+        }
+        cell.close().await.unwrap();
+        let expected = if failed {
+            shell::SubagentWriteStatus::Discarded
+        } else {
+            shell::SubagentWriteStatus::Written
+        };
+        assert_eq!(outer_rx.await.unwrap(), expected);
+        assert_eq!(inner_rx.await.unwrap(), expected);
+        rig.collect().await;
+        if !failed {
+            assert_eq!(count_wire(&rig.trace().frames, "NESTED_SUFFIX"), 1);
+        }
+        assert_eq!(rig.content_bytes(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_config_translation_preflights_redacted_endpoint_copies() {
+    let limits = acp::ServerLimits {
+        content_resource_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    let (mut rig, handle, root) = native_holding_root(ProtocolFlavor::V2, limits).await;
+    let child = handle
+        .subagent_control()
+        .unwrap()
+        .spawn(
+            "config allocation".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (source, generation, wire) = child_turn_source(&handle, &child.agent_id).await;
+    pump_checkpoint(&handle).await;
+    let mut config = handle.config_snapshot().await.unwrap();
+    // LegacyModelState builds its temporary routes by cloning EndpointUpdate;
+    // Debug intentionally redacts these bytes, so Debug cannot size this work.
+    config.route.endpoint.api_key = Some("x".repeat(2 * 1024 * 1024));
+    config.routes = vec![config.route.clone()];
+    let (receipt, mut rx) = shell::SubagentWriteReceipt::channel();
+    handle
+        .frozen_event_sender_for_test()
+        .unwrap()
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: Some(receipt),
+            source: Some(source),
+            generation,
+            agent_id: child.agent_id,
+            event: Box::new(shell::SessionEvent::ConfigCommitted {
+                config: Box::new(config),
+            }),
+        })
+        .unwrap();
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async { while cell.consumer_failure().is_none() {
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)), "oversized hidden endpoint was copied and configuration notified without prepayment");
+        tokio::task::yield_now().await;
+    } }).await.unwrap();
+    rig.collect().await;
+    assert!(!rig
+        .trace()
+        .frames
+        .iter()
+        .any(|f| f["params"]["sessionId"] == wire
+            && f["params"]["update"]["sessionUpdate"] == "config_option_update"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_small_budget_persistent_append_stops_input_and_recovers_once() {
+    let cap = 4 * 1024 * 1024;
+    let limits = acp::ServerLimits {
+        content_resource_bytes: cap,
+        ..Default::default()
+    };
+    let (mut rig, handle, root) = native_holding_root(ProtocolFlavor::V1, limits).await;
+    let child = handle
+        .subagent_control()
+        .unwrap()
+        .spawn(
+            "bounded append".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
+    child_discard_checkpoint(&handle, &source, generation, &child.agent_id).await;
+    let before = rig.content_bytes();
+    let marker = format!("BOUNDED_APPEND:{}", "x".repeat(8192));
+    acp::fail_journal_appends_with_text(&handle.session_path(), "BOUNDED_APPEND:".into(), 1000);
+    let (receipt, mut rx) = shell::SubagentWriteReceipt::channel();
+    let sender = handle.frozen_event_sender_for_test().unwrap();
+    sender
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: Some(receipt),
+            source: Some(source.clone()),
+            generation,
+            agent_id: child.agent_id.clone(),
+            event: Box::new(shell::SessionEvent::TextDelta {
+                text: marker.clone(),
+            }),
+        })
+        .unwrap();
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while cell.consumer_failure().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            rig.collect().await;
+            if count_wire(&rig.trace().frames, &marker) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "admitted body timeout {e:?}; consumer={:?}; frames={:?}",
+            cell.consumer_failure(),
+            rig.trace().frames
+        )
+    });
+    assert_eq!(count_wire(&rig.trace().frames, &marker), 1);
+    assert_eq!(count_journal(&handle.session_path(), &marker), 0);
+    assert!(
+        rig.content_bytes() > before + marker.len(),
+        "source, transaction, and prepared row remain charged"
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    let mut rejected = 0;
+    let mut admitted = 0;
+    for _ in 0..2000 {
+        let result = sender.send(shell::SessionEvent::SubagentTranscript {
+            written: None,
+            source: Some(source.clone()),
+            generation,
+            agent_id: child.agent_id.clone(),
+            event: Box::new(shell::SessionEvent::TextDelta {
+                text: "EXTRA_BOUNDED".repeat(1024),
+            }),
+        });
+        match result {
+            Err(shell::session::SessionSendError::Budget(_)) => rejected += 1,
+            Err(shell::session::SessionSendError::Closed(_)) => {
+                panic!("producer closed before budget admission was tested")
+            }
+            Ok(()) => admitted += 1,
+        }
+        assert!(rig.content_bytes() <= cap);
+    }
+    assert!(
+        rejected > 0,
+        "continuing producer must hit bounded admission; admitted={admitted}"
+    );
+    assert!(
+        cell.close().await.is_err(),
+        "journal fault remains retryable"
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    acp::fail_journal_appends_with_text(&handle.session_path(), "BOUNDED_APPEND:".into(), 0);
+    cell.close()
+        .await
+        .expect("IO restored must reclaim the bounded backlog");
+    assert_eq!(rx.await.unwrap(), shell::SubagentWriteStatus::Written);
+    rig.collect().await;
+    assert_eq!(count_wire(&rig.trace().frames, &marker), 1);
+    assert_eq!(count_journal(&handle.session_path(), &marker), 1);
+    assert_eq!(rig.content_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_dropped_close_keeps_exact_pending_envelope_and_tickets() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for failed in [false, true] {
+        let writer = Arc::new(common::write_gate::FinalGate {
+            text: Some("CLOSE_DROP_BODY"),
+            update: Some("session_message_chunk"),
+            idle: false,
+            blocked: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            waker: futures::task::AtomicWaker::new(),
+        });
+        let (mut rig, handle, root) = holding_root_with_writer(
+            ProtocolFlavor::V1,
+            true,
+            acp::ServerLimits::default(),
+            Some(writer.clone()),
+        )
+        .await;
+        let child = handle
+            .subagent_control()
+            .unwrap()
+            .spawn(
+                "close-drop".into(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let (source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
+        child_discard_checkpoint(&handle, &source, generation, &child.agent_id).await;
+        acp::script_child_notify_faults(&handle.session_path(), vec![true; 1000]);
+        let sender = handle.frozen_event_sender_for_test().unwrap();
+        sender
+            .send(shell::SessionEvent::SubagentTranscript {
+                written: None,
+                source: Some(source.clone()),
+                generation,
+                agent_id: child.agent_id.clone(),
+                event: Box::new(shell::SessionEvent::TextDelta {
+                    text: "PREPARE_CLOSE".into(),
+                }),
+            })
+            .unwrap();
+        let cell = rig.gateway().lifecycle().session(&root).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while cell.consumer_failure().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Stop the pump while admission remains rejected, leaving its receiver
+        // and the exact envelope in failed_consumer before testing close Drop.
+        assert!(cell.close().await.is_err());
+        acp::script_child_notify_faults(&handle.session_path(), vec![]);
+        // Actors are now stopped. A normal PromptStarted on the existing
+        // projection identity creates a final source after shutdown's events,
+        // so no unrelated successor ticket can mask losing this envelope.
+        let mut source = source;
+        source.owner.turn_id = Some("close-drop-after-stop".into());
+        sender
+            .send(shell::SessionEvent::SubagentTranscript {
+                written: None,
+                source: Some(source.clone()),
+                generation: generation + 1,
+                agent_id: child.agent_id.clone(),
+                event: Box::new(shell::SessionEvent::PromptStarted {
+                    prompt_id: "close-drop-after-stop".into(),
+                    text: "projection receipt fixture".into(),
+                    skill_name: None,
+                }),
+            })
+            .unwrap();
+        let (receipt, mut rx) = shell::SubagentWriteReceipt::channel();
+        sender
+            .send(shell::SessionEvent::SubagentTranscript {
+                written: Some(receipt),
+                source: Some(source),
+                generation: generation + 1,
+                agent_id: child.agent_id,
+                event: Box::new(shell::SessionEvent::TextDelta {
+                    text: "CLOSE_DROP_BODY".repeat(1024),
+                }),
+            })
+            .unwrap();
+        writer.blocked.store(true, Ordering::SeqCst);
+        let mut close = Box::pin(cell.close());
+        tokio::select! {
+            _ = writer.entered.notified() => {},
+            result = &mut close => panic!("close completed before physical write: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => panic!("writer did not reach pending"),
+        }
+        drop(close);
+        let charged = rig.content_bytes();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), cell.close())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            rig.content_bytes(),
+            charged,
+            "dropping close must not release an unconfirmed envelope"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        if failed {
+            writer.failed.store(true, Ordering::SeqCst);
+        }
+        writer.blocked.store(false, Ordering::SeqCst);
+        writer.waker.wake();
+        if failed {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                rig.outbox().control().wait_termination(),
+            )
+            .await
+            .unwrap();
+        }
+        cell.close().await.unwrap();
+        assert_eq!(
+            rx.await.unwrap(),
+            if failed {
+                shell::SubagentWriteStatus::Discarded
+            } else {
+                shell::SubagentWriteStatus::Written
+            }
+        );
+        rig.collect().await;
+        assert_eq!(
+            count_wire(&rig.trace().frames, "CLOSE_DROP_BODY"),
+            usize::from(!failed)
+        );
+        assert_eq!(rig.content_bytes(), 0);
+    }
 }
