@@ -51,6 +51,8 @@
 
 ## Task 3: 写出回执、batch、子会话与 journal（ACP-04/06/12/13/14）
 
+执行拆分（总范围不变，全部通过才标Task3完成）：3A transport/batch/pending lifecycle与完整turn/setup所有权；3B exact-envelope事务、child回执与journal保额；3C实际history退出及Task3整合/stdio验证。各阶段顺序实现、独立审核，3B/3C不能以3A通过而延期出本轮。
+
 - [ ] 同batch两session /help/prompt 不依赖10秒超时推进；gate仅保护精确response绑定/提交，不持锁等batchflush。
 - [ ] 最终response及fork/resume写出超时保留 TurnLease/lifecycle guard/tickets/source credit，实际写出或确认关闭才清理并释放；close可重试。
 - [ ] SourceCursor 开始/终态提交与出站 admission 事务一致，按现有exact EventWriteToken重入且缓存译码/后缀，失败重试不丢开始、正文、终态、不重复journal；child receipt随实际tickets保留至Written或真实终止。
@@ -80,11 +82,19 @@
 
 ## Task 7: 可用安全交互与实际预算（ACP-16及报告候选）
 
+- [ ] 修复已实证的MCP诊断泄密：HTTP bearer/header/query与stdio env从logging notification经rmcp INFO原文进入stderr。明确中立MCP/SDK诊断发布边界，防TRACE通用Value绕过private Debug；覆盖动态会话凭据、SSE/injected真实路径及实际v1/v2，正常工具正文保持。helper原始RPC/transport错误与startup401 challenge是待验证候选，先实证再修，不能把HTTP工具401阴性改报漏洞。
+
+- [ ] 修复已实证的terminal登录完成缺口：实际PTY按广告追加参数save并退出0后，客户端按标准重连/reinitialize，直接重试new/list成功，无需额外agent式authenticate或私有成功信号；与配置/环境凭据、连接grant及logout语义分开，普通启动不隐式绕过授权，初始化仍零HTTP。补v1/v2完整流程、取消/失败/并发/错误provider/config身份和logout回归。
+
 - [ ] 移除占位安全URL，接实际配置授权的URL/登录入口；缺少安全入口时明确SecureInteractionUnavailable，不向form/chat索密。
 - [ ] 验证并修复pattern编译的连接scope/预算/worker配额接线、provider set取消与terminal lease增长候选；结论和证据明确。
 - [ ] 实际QuickJS进程、真实stdio/HTTP/injected MCP反向elicitation、form/url/fallback/cancel/late completion/logout路径，审核后提交。
 
 ## Task 8: 全方法执行器、39个红测试与严格质量门
+
+- [ ] 修复真实IDE v1普通prompt用户正文重复：v1 Client已显示本次输入，不再将root live PromptStarted重复发user_message_chunk；v1历史用户回放、v2插入回执/live用户回显、子会话输入和本地命令持久化/投影身份合同保持。验收按实际用户/助手DOM逐条核对正文，不用全页关键词计数代替。
+
+- [ ] 修复真实IDE选择reject_once/reject_always而未发送session/cancel时仍返回stopReason=cancelled的语义合并：保留工具Denied/后续Skipped、停止本回合且不执行被拒绝写入，协议取消与权限拒绝分开；沿shell中立结果和v1/v2终态验证，不仅在wire根据文案猜测。
 
 - [ ] 全方法矩阵真正对每个declared method运行成功/非法参数/状态/未知资源/取消/能力安全合同；通知零响应按ID/实际协议行为验证，不读手填bool当结果。
 - [ ] 完整消费原39失败及3个ignored入口；诊断并修复其根因/过期fixture，保留用户可观察语义与确定性调度。
