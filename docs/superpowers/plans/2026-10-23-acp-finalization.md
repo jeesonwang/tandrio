@@ -27,7 +27,7 @@
 |---|---|
 |1|sampler actor/events/retry/stream 错误边界、对应回归；必要 protocol neutral 错误 DTO |
 |2|nanobuild config/acp_factory/acp_auth/acp_login/main、ACP auth_wire/auth、进程/PTY测试 |
-|3|acp session/agent/subagents/projection/resources/session_lifecycle，SDK/gateway 最小真实终止确认接口及受影响 shell 中立回执接口、对应测试 |
+|3|acp session/agent/subagents/projection/resources/session_lifecycle，SDK/gateway 最小真实终止确认接口及受影响 shell 中立回执、CLI 实际退出/history writer 关闭接口、对应测试 |
 |4|vendor SDK incoming/outgoing/batch、acp sdk_transport/transport/gateway/limits、protocol 共享预算、typed handler 所有权接缝及 sampler HTTP 缓冲边界和预算测试 |
 |5|acp client_terminal/resources、必要 tools/mcp helper 生命周期接口、terminal测试 |
 |6|tools backends、acp client_fs/gateway/factory、mcp workspace transport、nanobuild config/acp_factory/service、后端测试 |
@@ -44,10 +44,10 @@
 
 ## Task 2: 可启动、可认证的实际入口（ACP-02/03/15）
 
-- [ ] 无key的空HOME及缺key配置 initialize v1/v2 成功且零HTTP；login准确报 AuthRequired，不建sampler假成功。
-- [ ] AppCredentialSource 的 NotFound 与启动 loader 一致，保留其他I/O错误；真实纯环境凭据登录成功，不写入假配置。ACP启动前解析错误/非法URL/TOML源片段不得回显API key等秘密，诊断保留安全类别。
-- [ ] 生产广告 terminal args 与原 `--acp --acp-state-dir` 等支持参数组合原样可用；严格规范化、隐私、显式save和原CLI互斥保持。
-- [ ] 用实际 initialize 返回参数执行PTY，覆盖 Unicode/backspace/EOF/cancel、配置并发保存；在session/new/list副作用前提供真实AuthRequired门，让现有IDE触发标准authenticate，再允许操作；不得自动login绕过连接撤销。审核后提交。
+- [x] 无key的空HOME及缺key配置 initialize v1/v2 成功且零HTTP；login准确报 AuthRequired，不建sampler假成功。
+- [x] AppCredentialSource 的 NotFound 与启动 loader 一致，保留其他I/O错误；真实纯环境凭据登录成功，不写入假配置。ACP启动前解析错误/非法URL/TOML源片段不得回显API key等秘密，诊断保留安全类别。
+- [x] 生产广告 terminal args 与原 `--acp --acp-state-dir` 等支持参数组合原样可用；严格规范化、隐私、显式save和原CLI互斥保持。
+- [x] 用实际 initialize 返回参数执行PTY，覆盖 Unicode/backspace/EOF/cancel、配置并发保存；在session/new/list副作用前提供真实AuthRequired门，让现有IDE触发标准authenticate，再允许操作；不得自动login绕过连接撤销。审核后提交。
 
 ## Task 3: 写出回执、batch、子会话与 journal（ACP-04/06/12/13/14）
 
@@ -55,6 +55,7 @@
 - [ ] 最终response及fork/resume写出超时保留 TurnLease/lifecycle guard/tickets/source credit，实际写出或确认关闭才清理并释放；close可重试。
 - [ ] SourceCursor 开始/终态提交与出站 admission 事务一致，按现有exact EventWriteToken重入且缓存译码/后缀，失败重试不丢开始、正文、终态、不重复journal；child receipt随实际tickets保留至Written或真实终止。
 - [ ] child/public journal在notify前预留payload；成功通知后入队不可再失败，append失败保额并停止消费；不能靠归还source credit制造免费副本。消除ForegroundShare mem::forget，以Weak service边界的可释放pending owner同时持TurnGuard/TurnLease/setup，close重入不互锁。
+- [ ] 修复会话实际退出/关闭链中未确认history writer结束就允许恢复的竞态；保持actor采样shutdown与history所有权API的正确职责，不用测试sleep掩盖WriterActive。
 - [ ] 最小增加由物理writer完成所有者发布的TransportTermination/receipt确认；取消请求、incoming EOF、Future Drop均不等于writer终止，physical poll_close Pending时必须保额。实际SDK v1/v2故障/重试/batch测试与真实stdio probe，审核后提交。
 
 ## Task 4: SDK 全路径内容预算（ACP-05、D04/D31等报告关联项）
