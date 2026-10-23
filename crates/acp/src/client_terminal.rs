@@ -189,6 +189,25 @@ impl TerminalDisplay {
         }
     }
 
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let payload = match &self.kind {
+            DisplayKind::Client => 0,
+            DisplayKind::Authoritative { snapshot } => snapshot.capacity(),
+            DisplayKind::Agent { log, chunks } => log
+                .capacity()
+                .saturating_add(
+                    chunks
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+                )
+                .saturating_add(chunks.iter().map(Vec::capacity).sum::<usize>()),
+        };
+        self.id
+            .capacity()
+            .saturating_add(payload)
+            .saturating_add(std::mem::size_of::<Self>())
+    }
+
     pub fn snapshot_bytes(&self) -> &[u8] {
         match &self.kind {
             DisplayKind::Agent { log, .. } => log,

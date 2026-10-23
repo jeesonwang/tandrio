@@ -268,6 +268,10 @@ async fn fork_load_preserves_child_identity_and_never_reexecutes() {
                     json!({"sessionId":root,"cwd":cwd,"mcpServers":[]}),
                 )
                 .await;
+            assert!(
+                branch["result"]["sessionId"].is_string(),
+                "fork response: {branch}"
+            );
             let branch = branch["result"]["sessionId"].as_str().unwrap().to_string();
             let mut previous = None;
             for replay in [true, false, true] {
@@ -2122,8 +2126,13 @@ async fn fix1_child_discard_case(flavor: ProtocolFlavor, native: bool, fail_writ
     })
     .await
     .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // The wire pause does not freeze the independently owned journal row.
+    // A real no-output child receipt passes the shared journal flush before
+    // measuring source credit, without waiting for the unwritten root ticket.
+    child_discard_checkpoint(&h, &source, generation, &child.agent_id).await;
+    assert_eq!(count_journal(&h.session_path(), "ROOT_UNWRITTEN"), 1);
     let before = r.content_bytes();
+    assert!(before >= root_text.len());
     // Both accepted auxiliary events (no wire output) and stale sources
     // receive a local discard receipt, but none owns the root reservation.
     for stale in [false, true] {
@@ -3315,6 +3324,23 @@ async fn native_holding_root(
     flavor: ProtocolFlavor,
     limits: acp::ServerLimits,
 ) -> (AcpTestRig, Arc<shell::SessionHandle>, String) {
+    holding_root(flavor, true, limits).await
+}
+
+async fn holding_root(
+    flavor: ProtocolFlavor,
+    native: bool,
+    limits: acp::ServerLimits,
+) -> (AcpTestRig, Arc<shell::SessionHandle>, String) {
+    holding_root_with_writer(flavor, native, limits, None).await
+}
+
+async fn holding_root_with_writer(
+    flavor: ProtocolFlavor,
+    native: bool,
+    limits: acp::ServerLimits,
+    writer: Option<Arc<common::write_gate::FinalGate>>,
+) -> (AcpTestRig, Arc<shell::SessionHandle>, String) {
     let home = tempfile::tempdir().unwrap();
     let root_started = Arc::new(tokio::sync::Notify::new());
     let root_release = Arc::new(tokio::sync::Notify::new());
@@ -3358,8 +3384,14 @@ async fn native_holding_root(
             sampler::scripted_handle(script).0
         }),
     });
-    let mut rig = AcpTestRig::start_with_factory(flavor, limits, factory.clone(), home).await;
-    rig.set_client_capabilities(json!({"subagents":{}}));
+    let mut rig =
+        AcpTestRig::start_with_write_gate(flavor, limits, factory.clone(), home, "test", writer)
+            .await;
+    rig.set_client_capabilities(if native {
+        json!({"subagents":{}})
+    } else {
+        json!({})
+    });
     rig.initialize().await;
     let root = rig.open_session().await;
     let _prompt = rig
@@ -3470,6 +3502,7 @@ async fn fix1_v1_live_child_body_survives_partial_notify() {
     }
     assert!(probe > 0, "outbound data cap was not full, seen={seen}");
     let marker = "N5_CHILD_BODY".repeat(8);
+    child_discard_checkpoint(&handle, &source, generation, &child.agent_id).await;
     let charged = rig.content_bytes();
     sender
         .send(shell::SessionEvent::SubagentTranscript {
@@ -3727,9 +3760,10 @@ async fn fix1_v1_child_journal_close_keeps_unflushed_row() {
     .expect("startup child writes did not drain");
     let marker = "N6_CHILD_JOURNAL";
     acp::fail_next_journal_appends(&handle.session_path(), 64);
+    let (receipt, mut receipt_rx) = shell::SubagentWriteReceipt::channel();
     sender
         .send(shell::SessionEvent::SubagentTranscript {
-            written: None,
+            written: Some(receipt),
             source: Some(source),
             generation,
             agent_id: child.agent_id,
@@ -3757,6 +3791,20 @@ async fn fix1_v1_child_journal_close_keeps_unflushed_row() {
         "stuck journal append still wrote a row"
     );
     let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while cell.consumer_failure().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child journal append failure must stop the consumer before close");
+    assert!(
+        matches!(
+            receipt_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "child receipt cannot finish before journal commit"
+    );
     let closed = cell.close().await;
     assert!(
         closed.is_err(),
@@ -3765,6 +3813,11 @@ async fn fix1_v1_child_journal_close_keeps_unflushed_row() {
     );
     acp::fail_next_journal_appends(&handle.session_path(), 0);
     cell.close().await.expect("journal flush close");
+    assert_eq!(
+        receipt_rx.await.unwrap(),
+        shell::SubagentWriteStatus::Written,
+        "close must complete the child's own exact receipt"
+    );
     assert_eq!(
         count_journal(&handle.session_path(), marker),
         1,
@@ -3790,4 +3843,442 @@ async fn fix1_v1_child_journal_close_keeps_unflushed_row() {
         1,
         "replay did not show the flushed child chunk once"
     );
+}
+
+async fn child_turn_source(
+    handle: &shell::SessionHandle,
+    agent_id: &str,
+) -> (protocol::DisplaySource, u64, String) {
+    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let (rows, _hold) =
+                chat::ProjectionJournal::snapshot_reserved(&handle.session_path(), &budget)
+                    .unwrap();
+            if let Some(row) = rows
+                .into_iter()
+                .rev()
+                .find(|r| r.payload["agentId"] == agent_id && r.payload["turnId"].is_string())
+            {
+                return (
+                    protocol::DisplaySource {
+                        owner: protocol::ExecutionOwner {
+                            session_id: row.payload["nativeId"].as_str().unwrap().into(),
+                            executor_id: Some(row.payload["executorId"].as_str().unwrap().into()),
+                            turn_id: Some(row.payload["turnId"].as_str().unwrap().into()),
+                        },
+                        history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
+                    },
+                    row.payload["generation"].as_u64().unwrap(),
+                    row.payload["wireId"].as_str().unwrap().into(),
+                );
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child turn association")
+}
+
+async fn child_discard_checkpoint(
+    handle: &shell::SessionHandle,
+    source: &protocol::DisplaySource,
+    generation: u64,
+    agent_id: &str,
+) {
+    let (receipt, rx) = shell::SubagentWriteReceipt::channel();
+    handle
+        .frozen_event_sender_for_test()
+        .unwrap()
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: Some(receipt),
+            source: Some(source.clone()),
+            generation,
+            agent_id: agent_id.into(),
+            event: Box::new(shell::SessionEvent::HistoryPosition {
+                before_assistant_ordinal: 0,
+            }),
+        })
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), rx)
+            .await
+            .expect("actual child journal/receipt checkpoint")
+            .unwrap(),
+        shell::SubagentWriteStatus::Discarded
+    );
+}
+
+async fn pump_checkpoint(handle: &shell::SessionHandle) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    handle
+        .frozen_event_sender_for_test()
+        .unwrap()
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(tx))),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), rx)
+        .await
+        .expect("pump checkpoint")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_start_association_and_body_retry_exact_envelope() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        for native in [true, false] {
+            if flavor == ProtocolFlavor::V2 && !native {
+                continue;
+            }
+            for association_fault in [true, false] {
+                // Generic PromptStarted deliberately has no public input body.
+                if !native && !association_fault {
+                    continue;
+                }
+                let (mut rig, handle, root) =
+                    holding_root(flavor, native, acp::ServerLimits::default()).await;
+                let child = handle
+                    .subagent_control()
+                    .unwrap()
+                    .spawn(
+                        "txn child".into(),
+                        &tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                let (mut source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
+                pump_checkpoint(&handle).await;
+                source.owner.turn_id = Some("task3b-next".into());
+                if association_fault {
+                    acp::fail_next_journal_appends(&handle.session_path(), 1);
+                } else {
+                    acp::script_child_notify_faults(&handle.session_path(), vec![true]);
+                }
+                let sender = handle.frozen_event_sender_for_test().unwrap();
+                let make_event = || shell::SessionEvent::SubagentTranscript {
+                    written: None,
+                    source: Some(source.clone()),
+                    generation: generation + 1,
+                    agent_id: child.agent_id.clone(),
+                    event: Box::new(shell::SessionEvent::PromptStarted {
+                        prompt_id: "task3b-next".into(),
+                        text: "TASK3B_INPUT".into(),
+                        skill_name: None,
+                    }),
+                };
+                let (receipt, mut received) = shell::SubagentWriteReceipt::channel();
+                let mut event = make_event();
+                if let shell::SessionEvent::SubagentTranscript { written, .. } = &mut event {
+                    *written = Some(receipt);
+                }
+                sender.send(event).unwrap();
+                let cell = rig.gateway().lifecycle().session(&root).unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    while cell.consumer_failure().is_none() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("start failure reached consumer");
+                assert!(matches!(
+                    received.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+                let (duplicate, duplicate_rx) = shell::SubagentWriteReceipt::channel();
+                let mut old = make_event();
+                if let shell::SessionEvent::SubagentTranscript { written, .. } = &mut old {
+                    *written = Some(duplicate);
+                }
+                sender.send(old).unwrap();
+                acp::fail_next_journal_appends(&handle.session_path(), 0);
+                cell.close().await.unwrap();
+                let expected = if native {
+                    shell::SubagentWriteStatus::Written
+                } else {
+                    shell::SubagentWriteStatus::Discarded
+                };
+                assert_eq!(received.await.unwrap(), expected);
+                assert_eq!(
+                    duplicate_rx.await.unwrap(),
+                    shell::SubagentWriteStatus::Discarded
+                );
+                rig.collect().await;
+                assert_eq!(
+                    count_wire(&rig.trace().frames, "TASK3B_INPUT"),
+                    usize::from(native)
+                );
+                let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+                let (rows, _hold) =
+                    chat::ProjectionJournal::snapshot_reserved(&handle.session_path(), &budget)
+                        .unwrap();
+                assert_eq!(
+                    rows.iter()
+                        .filter(|r| r.payload["acpChildAssociation"] == 1
+                            && r.payload["turnId"] == "task3b-next")
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_generic_completion_retry_closes_cursor_and_discards_new_token_replay() {
+    for flavor in [ProtocolFlavor::V1] {
+        let (mut rig, handle, root) =
+            holding_root(flavor, false, acp::ServerLimits::default()).await;
+        let child = handle
+            .subagent_control()
+            .unwrap()
+            .spawn(
+                "completion".into(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let (source, generation, wire) = child_turn_source(&handle, &child.agent_id).await;
+        pump_checkpoint(&handle).await;
+        acp::script_child_notify_faults(&handle.session_path(), vec![true]);
+        let make = |receipt| shell::SessionEvent::SubagentTranscript {
+            written: Some(receipt),
+            source: Some(source.clone()),
+            generation,
+            agent_id: child.agent_id.clone(),
+            event: Box::new(shell::SessionEvent::TurnEnded {
+                prompt_id: source.owner.turn_id.clone().unwrap(),
+                outcome: shell::TurnOutcome::Completed {
+                    final_text: String::new(),
+                },
+            }),
+        };
+        let sender = handle.frozen_event_sender_for_test().unwrap();
+        let (receipt, mut rx) = shell::SubagentWriteReceipt::channel();
+        sender.send(make(receipt)).unwrap();
+        let cell = rig.gateway().lifecycle().session(&root).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while cell.consumer_failure().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let (duplicate, duplicate_rx) = shell::SubagentWriteReceipt::channel();
+        sender.send(make(duplicate)).unwrap();
+        cell.close().await.unwrap();
+        assert_eq!(rx.await.unwrap(), shell::SubagentWriteStatus::Written);
+        assert_eq!(
+            duplicate_rx.await.unwrap(),
+            shell::SubagentWriteStatus::Discarded
+        );
+        rig.collect().await;
+        assert_eq!(
+            count_frames(&rig.trace().frames, |f| f["params"]["update"]["toolCallId"]
+                == wire
+                && f["params"]["update"]["status"] == "completed"),
+            1
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_stateful_multi_update_keeps_terminal_snapshot_suffix_and_receipt() {
+    let (mut rig, handle, root) =
+        native_holding_root(ProtocolFlavor::V2, acp::ServerLimits::default()).await;
+    let child = handle
+        .subagent_control()
+        .unwrap()
+        .spawn(
+            "terminal".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (source, generation, wire) = child_turn_source(&handle, &child.agent_id).await;
+    pump_checkpoint(&handle).await;
+    acp::script_child_notify_faults(&handle.session_path(), vec![false, true]);
+    let (receipt, mut rx) = shell::SubagentWriteReceipt::channel();
+    handle
+        .frozen_event_sender_for_test()
+        .unwrap()
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: Some(receipt),
+            source: Some(source),
+            generation,
+            agent_id: child.agent_id,
+            event: Box::new(shell::SessionEvent::ToolOutputDelta {
+                call_id: "task3b-terminal".into(),
+                name: "bash".into(),
+                text: "terminal-suffix".into(),
+            }),
+        })
+        .unwrap();
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while cell.consumer_failure().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    cell.close().await.unwrap();
+    assert_eq!(rx.await.unwrap(), shell::SubagentWriteStatus::Written);
+    rig.collect().await;
+    let updates = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|f| f["params"]["sessionId"] == wire)
+        .map(|f| f["params"]["update"].clone())
+        .filter(|u| {
+            u["terminalId"]
+                .as_str()
+                .is_some_and(|s| s.contains("task3b-terminal"))
+                || u["toolCallId"] == "task3b-terminal"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        updates.len(),
+        3,
+        "stateful retry must keep exactly the original prefix and suffix: {updates:?}"
+    );
+    assert_eq!(updates[0]["sessionUpdate"], "terminal_output_chunk");
+    assert_eq!(updates[1]["sessionUpdate"], "terminal_update");
+    assert_eq!(updates[2]["sessionUpdate"], "tool_call_content_chunk");
+    assert_eq!(updates[0]["terminalId"], updates[1]["terminalId"]);
+    assert_eq!(updates[0]["data"], "dGVybWluYWwtc3VmZml4");
+    assert_eq!(updates[1]["output"]["data"], "dGVybWluYWwtc3VmZml4");
+    assert_eq!(updates[2]["content"]["content"]["text"], "terminal-suffix");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_child_translator_retains_terminal_bytes_in_shared_budget() {
+    let (mut rig, handle, root) =
+        native_holding_root(ProtocolFlavor::V2, acp::ServerLimits::default()).await;
+    let child = handle
+        .subagent_control()
+        .unwrap()
+        .spawn(
+            "terminal budget".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
+    pump_checkpoint(&handle).await;
+    rig.collect().await;
+    let before = rig.content_bytes();
+    for _ in 0..8 {
+        let (receipt, rx) = shell::SubagentWriteReceipt::channel();
+        handle
+            .frozen_event_sender_for_test()
+            .unwrap()
+            .send(shell::SessionEvent::SubagentTranscript {
+                written: Some(receipt),
+                source: Some(source.clone()),
+                generation,
+                agent_id: child.agent_id.clone(),
+                event: Box::new(shell::SessionEvent::ToolOutputDelta {
+                    call_id: "budget-terminal".into(),
+                    name: "bash".into(),
+                    text: "x".repeat(4096),
+                }),
+            })
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), rx)
+                .await
+                .unwrap()
+                .unwrap(),
+            shell::SubagentWriteStatus::Written
+        );
+        pump_checkpoint(&handle).await;
+        rig.collect().await;
+    }
+    assert!(rig.content_bytes() >= before + 65536,
+        "translator owns both terminal log and chunks after source Written: before={before}, after={}", rig.content_bytes());
+    rig.gateway()
+        .lifecycle()
+        .session(&root)
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_actual_writer_failure_settles_child_even_when_journal_close_fails() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let writer = Arc::new(common::write_gate::FinalGate {
+        idle: false,
+        blocked: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let (rig, handle, root) = holding_root_with_writer(
+        ProtocolFlavor::V2,
+        true,
+        acp::ServerLimits::default(),
+        Some(writer.clone()),
+    )
+    .await;
+    let child = handle
+        .subagent_control()
+        .unwrap()
+        .spawn(
+            "writer failure".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
+    pump_checkpoint(&handle).await;
+    acp::fail_next_journal_appends(&handle.session_path(), 100);
+    writer.failed.store(true, Ordering::SeqCst);
+    let (receipt, mut rx) = shell::SubagentWriteReceipt::channel();
+    handle
+        .frozen_event_sender_for_test()
+        .unwrap()
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: Some(receipt),
+            source: Some(source),
+            generation,
+            agent_id: child.agent_id,
+            event: Box::new(shell::SessionEvent::TextDelta {
+                text: "NEVER_WRITTEN".into(),
+            }),
+        })
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        rig.outbox().control().wait_termination(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rig.outbox().control().termination(),
+        Some(agent_client_protocol::TransportTermination::Failed)
+    );
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    assert!(
+        cell.close().await.is_err(),
+        "persistent journal fault remains visible"
+    );
+    assert_eq!(
+        rx.try_recv(),
+        Ok(shell::SubagentWriteStatus::Discarded),
+        "actual failed transport must settle the child's own receipt despite journal failure"
+    );
+    acp::fail_next_journal_appends(&handle.session_path(), 0);
+    cell.close().await.unwrap();
 }

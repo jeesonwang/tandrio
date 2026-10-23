@@ -719,13 +719,20 @@ pub(crate) fn write_private_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 pub(crate) fn write_private_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
+    write_private_stream_atomic(path, |file| file.write_all(bytes))
+}
 
+pub(crate) fn write_private_stream_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::io::Write;
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".atomic-{}.tmp", uuid::Uuid::now_v7()));
     let tmp = path.with_file_name(name);
     let result = (|| {
         let mut file = open_private_create_new_sync(&tmp)?;
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.flush()?;
         file.sync_all()?;
         tighten_file_mode(&tmp)?;
@@ -749,6 +756,9 @@ pub(crate) fn copy_private_file(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    if fault::take_fail_parent_sync(path) {
+        return Err(io::Error::other("injected parent directory sync failure"));
+    }
     let Some(parent) = path.parent() else {
         return Ok(());
     };
@@ -765,6 +775,21 @@ pub mod fault {
     static FAIL_REOPEN_AFTER_REWRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static SHORT_APPEND: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static FAIL_REMOVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static FAIL_PARENT_SYNC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub fn fail_parent_sync_for(path: PathBuf) {
+        FAIL_PARENT_SYNC.lock().expect("persist fault").push(path);
+    }
+
+    pub(crate) fn take_fail_parent_sync(path: &Path) -> bool {
+        let mut pending = FAIL_PARENT_SYNC.lock().expect("persist fault");
+        if let Some(index) = pending.iter().position(|candidate| candidate == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
+        }
+    }
 
     pub fn fail_remove_for(path: PathBuf) {
         FAIL_REMOVE.lock().expect("persist fault").push(path);

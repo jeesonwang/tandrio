@@ -4,11 +4,38 @@ use crate::gateway::ClientPeer;
 use crate::{AcpResult, ProtocolError, ProtocolFlavor, WriteTicket};
 use agent_client_protocol::schema::{v1, v2};
 use serde_json::{json, Value};
-use shell::{SessionEvent, SessionHandle};
+use shell::{EventWriteToken, SessionEvent, SessionHandle};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
-#[derive(Default)]
+/// Deterministic admission fault seam, scoped to a real root journal.
+#[doc(hidden)]
+pub fn script_child_notify_faults(session: &std::path::Path, script: Vec<bool>) {
+    child_notify_faults()
+        .lock()
+        .expect("child notify faults")
+        .insert(session.to_path_buf(), script.into());
+}
+fn child_notify_faults(
+) -> &'static Mutex<HashMap<std::path::PathBuf, std::collections::VecDeque<bool>>> {
+    static FAULTS: std::sync::OnceLock<
+        Mutex<HashMap<std::path::PathBuf, std::collections::VecDeque<bool>>>,
+    > = std::sync::OnceLock::new();
+    FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn reject_child_notify(session: &std::path::Path) -> bool {
+    let mut faults = child_notify_faults().lock().expect("child notify faults");
+    let rejected = faults
+        .get_mut(session)
+        .and_then(|q| q.pop_front())
+        .unwrap_or(false);
+    if faults.get(session).is_some_and(|q| q.is_empty()) {
+        faults.remove(session);
+    }
+    rejected
+}
+
+#[derive(Clone, Default)]
 struct SourceCursor {
     source: Option<protocol::DisplaySource>,
     generation: u64,
@@ -76,9 +103,31 @@ struct Child {
     v2: V2Events,
     text: String,
     announced: bool,
-    /// Body updates of the in-flight envelope that already have a ticket.
-    body_sent: usize,
+    transaction: Option<ChildTransaction>,
+    translator_hold: Option<protocol::ContentReservation>,
 }
+struct ChildTransaction {
+    token: EventWriteToken,
+    source: SourceCursor,
+    turn: Option<String>,
+    announcement_done: bool,
+    association_done: bool,
+    association: Option<crate::projection::PreparedRow>,
+    updates: Option<Vec<Value>>,
+    translation_error: Option<ProtocolError>,
+    next: usize,
+    tickets: Vec<WriteTicket>,
+    committed: bool,
+    _hold: protocol::ContentReservation,
+}
+
+struct ChildReceipt {
+    token: EventWriteToken,
+    receipts: Vec<shell::SubagentWriteReceipt>,
+    tickets: Option<Vec<WriteTicket>>,
+    emitted: bool,
+}
+
 #[derive(Default)]
 struct ReplayPending {
     tickets: Vec<WriteTicket>,
@@ -89,6 +138,7 @@ struct ReplayPending {
 pub(crate) struct SubagentProjection {
     root: Mutex<Weak<SessionHandle>>,
     pending: Mutex<Vec<WriteTicket>>,
+    receipts: Mutex<Vec<ChildReceipt>>,
     replay_pending: Mutex<ReplayPending>,
     flavor: ProtocolFlavor,
     native: bool,
@@ -106,6 +156,7 @@ impl SubagentProjection {
     ) -> Self {
         Self {
             pending: Mutex::new(vec![]),
+            receipts: Mutex::new(vec![]),
             replay_pending: Mutex::new(ReplayPending::default()),
             root: Mutex::new(Weak::new()),
             flavor,
@@ -159,18 +210,34 @@ impl SubagentProjection {
                 }
             }
         }
+        let queue = self
+            .journal
+            .lock()
+            .expect("child journal")
+            .clone()
+            .ok_or_else(failure)?;
+        let _identity = queue.reserve(a)?;
         let source = protocol::DisplaySource {
             owner: crate::factory::execution_owner(root.session_id()),
             history_epoch: 0,
         };
         let key = serde_json::to_string(&(&a.parent_history_path, a.agent_id.as_str()))
             .map_err(|_| failure())?;
-        let id = journal
-            .legacy_id(&key, protocol::DisplayKind::ChildSession, source.clone())
+        let wire = format!(
+            "child-{}-{}",
+            root.session_id(),
+            chat::ProjectionJournal::public_association_id(&key)
+        );
+        let payload = json!({"acpChildAssociation":1,"parentPath":a.parent_history_path,"parentNative":a.parent_native_id,"agentId":a.agent_id,"historyPath":a.history_path,"nativeId":a.native_id,"wireId":wire});
+        journal
+            .append_public_once(
+                &format!("association-{wire}"),
+                protocol::DisplayKind::ChildSession,
+                &source,
+                &payload,
+                &self.budget,
+            )
             .map_err(|_| failure())?;
-        let wire = format!("child-{}-{id}", root.session_id());
-        let parent_path = &a.parent_history_path;
-        journal.append_public(protocol::DisplayKind::ChildSession,source,json!({"acpChildAssociation":1,"parentPath":parent_path,"parentNative":a.parent_native_id,"agentId":a.agent_id,"historyPath":a.history_path,"nativeId":a.native_id,"wireId":wire})).map_err(|_|failure())?;
         Ok(wire)
     }
     async fn refresh(
@@ -249,7 +316,8 @@ impl SubagentProjection {
                     v2,
                     text: String::new(),
                     announced: false,
-                    body_sent: 0,
+                    transaction: None,
+                    translator_hold: None,
                 },
             );
         }
@@ -262,6 +330,13 @@ impl SubagentProjection {
         child: &Child,
         update: Value,
     ) -> AcpResult<WriteTicket> {
+        let _encoding = self
+            .budget
+            .try_reserve(
+                1,
+                chat::projection_allocation_bound(&update, self.budget.snapshot().max_bytes),
+            )
+            .map_err(|_| failure())?;
         // Validate against the selected official schema before persisting or publishing.
         let update = match self.flavor {
             ProtocolFlavor::V1 => serde_json::to_value(
@@ -272,23 +347,38 @@ impl SubagentProjection {
             ),
         }
         .map_err(|_| failure())?;
+        let queue = self
+            .journal
+            .lock()
+            .expect("child journal")
+            .clone()
+            .ok_or_else(failure)?;
+        let hold = queue.reserve(&(&update, session, &child.wire))?;
+        let row = queue.prepare_child(&root.session_path(),
+            json!({"acpChild":1,"flavor":self.flavor.version(),"sessionId":session,"childSessionId":child.wire,"update":update.clone()}), hold);
+        if reject_child_notify(&root.session_path()) {
+            return Err(failure());
+        }
         let ticket = self.peer.notify(
             "session/update",
-            json!({"sessionId":session,"update":update.clone()}),
+            json!({"sessionId":session,"update":update}),
         )?;
-        self.pending
-            .lock()
-            .expect("child writes")
-            .push(ticket.clone());
-        // Notify already published this update. Persist afterward so a rejected
-        // notify leaves nothing for a retry to append again.
-        let payload = json!({"acpChild":1,"flavor":self.flavor.version(),"sessionId":session,"childSessionId":child.wire,"update":update});
-        if let Some(queue) = self.journal.lock().expect("child journal").clone() {
-            queue.remember_child(&root.session_path(), payload);
-        }
+        self.pending.lock().expect("child writes").push(ticket);
+        queue.commit(row);
         Ok(ticket)
     }
     fn announce(&self, root: &SessionHandle, child: &mut Child) -> AcpResult<Vec<WriteTicket>> {
+        let _prepared = self
+            .budget
+            .try_reserve(
+                1,
+                chat::projection_allocation_bound(
+                    &child.association,
+                    self.budget.snapshot().max_bytes,
+                )
+                .saturating_add(2048),
+            )
+            .map_err(|_| failure())?;
         let a = &child.association;
         let update = if self.native {
             json!({"sessionUpdate":"subagent_update","sessionId":child.wire,"title":a.snapshot.task_line,"capabilities":if a.cancellable {json!({"cancel":{}})}else{Value::Null},"state":{"state":if a.cancellable {"running"}else{"idle"}}})
@@ -306,13 +396,18 @@ impl SubagentProjection {
         child.announced = true;
         Ok(vec![ticket])
     }
-    pub(crate) async fn event(&self, event: &SessionEvent) -> AcpResult<Option<Vec<WriteTicket>>> {
+    pub(crate) async fn event(
+        &self,
+        event: &SessionEvent,
+        token: Option<EventWriteToken>,
+    ) -> AcpResult<Option<Vec<WriteTicket>>> {
         if !matches!(
             event,
             SessionEvent::SubagentUpdated { .. } | SessionEvent::SubagentTranscript { .. }
         ) {
             return Ok(None);
         }
+        let token = token.ok_or_else(failure)?;
         let root = self.root()?;
         let mut children = self.children.lock().await;
         self.refresh(&root, &mut children).await?;
@@ -380,53 +475,226 @@ impl SubagentProjection {
         let Some(child) = children.get_mut(&key) else {
             return Ok(Some(parent_tickets));
         };
-        if let SessionEvent::SubagentTranscript {
-            source: Some(source),
-            generation,
-            event,
-            ..
-        } = envelope
+        if let Some(txn) = &child.transaction {
+            if txn.token != token && !txn.committed {
+                return Err(failure());
+            }
+            if txn.token == token && txn.committed {
+                return Ok(Some(txn.tickets.clone()));
+            }
+        }
+        if child
+            .transaction
+            .as_ref()
+            .is_none_or(|txn| txn.token != token)
         {
-            if !child.source.accept(
-                child.association.native_id.as_deref().unwrap_or(""),
-                source,
-                *generation,
+            // Preflight all retained translation/candidate allocations before cloning.
+            let hold = self
+                .budget
+                .try_reserve(
+                    1,
+                    event_allocation_bound(envelope, self.budget.snapshot().max_bytes)
+                        .saturating_add(child.v2.retained_bytes().saturating_mul(16)),
+                )
+                .map_err(|_| failure())?;
+            let mut source = child.source.clone();
+            if let SessionEvent::SubagentTranscript {
+                source: Some(incoming),
+                generation,
                 event,
-            ) {
-                return Ok(Some(parent_tickets));
+                ..
+            } = envelope
+            {
+                if !source.accept(
+                    child.association.native_id.as_deref().unwrap_or(""),
+                    incoming,
+                    *generation,
+                    event,
+                ) {
+                    return Ok(Some(parent_tickets));
+                }
             }
-        }
-        let mut tickets = parent_tickets;
-        if !child.announced || snapshot.is_some() {
-            tickets.extend(self.announce(&root, child)?);
-        }
-        let Some(event) = inner else {
-            return Ok(Some(tickets));
-        };
-        if let SessionEvent::PromptStarted { prompt_id, .. } = event {
-            child.turn = Some(prompt_id.clone());
-            let a = &child.association;
-            let source = child.source.source.as_ref().ok_or_else(failure)?;
-            chat::ProjectionJournal::open(&root.session_path()).and_then(|journal|journal.append_public(protocol::DisplayKind::ChildSession,protocol::DisplaySource{owner:crate::factory::execution_owner(root.session_id()),history_epoch:0},json!({"acpChildAssociation":1,"parentPath":a.parent_history_path,"parentNative":a.parent_native_id,"agentId":a.agent_id,"historyPath":a.history_path,"nativeId":a.native_id,"executorId":source.owner.executor_id,"turnId":source.owner.turn_id,"historyEpoch":source.history_epoch,"generation":child.source.generation,"wireId":child.wire}))).map_err(|_|failure())?;
-        }
-        if child.turn.is_none() && !matches!(event, SessionEvent::DisplayStarted { .. }) {
-            return Ok(Some(tickets));
-        }
-        if let SessionEvent::TurnEnded { prompt_id, .. } = event {
-            if child.turn.as_deref() != Some(prompt_id) {
-                return Ok(Some(tickets));
+            let mut turn = child.turn.clone();
+            if let Some(SessionEvent::PromptStarted { prompt_id, .. }) = inner {
+                turn = Some(prompt_id.clone());
             }
+            child.transaction = Some(ChildTransaction {
+                token,
+                source,
+                turn,
+                announcement_done: false,
+                association_done: false,
+                association: None,
+                updates: None,
+                translation_error: None,
+                next: 0,
+                tickets: parent_tickets,
+                committed: false,
+                _hold: hold,
+            });
+            let mut receipts = Vec::new();
+            let mut current = event;
+            while let SessionEvent::SubagentTranscript { written, event, .. } = current {
+                if let Some(receipt) = written {
+                    receipts.push(receipt.clone());
+                }
+                current = event;
+            }
+            self.receipts
+                .lock()
+                .expect("child receipts")
+                .push(ChildReceipt {
+                    token,
+                    receipts,
+                    tickets: None,
+                    emitted: false,
+                });
+        }
+        // No await while this transaction is temporarily removed: every return
+        // below restores the same exact owner, including the unsent suffix.
+        let mut txn = child.transaction.take().expect("child transaction");
+        let result = (|| {
+            if !txn.announcement_done {
+                if !child.announced || snapshot.is_some() {
+                    txn.tickets.extend(self.announce(&root, child)?);
+                }
+                txn.announcement_done = true;
+            }
+            if let Some(event) = inner {
+                if matches!(event, SessionEvent::PromptStarted { .. }) && !txn.association_done {
+                    let queue = self
+                        .journal
+                        .lock()
+                        .expect("child journal")
+                        .clone()
+                        .ok_or_else(failure)?;
+                    if txn.association.is_none() {
+                        let a = &child.association;
+                        let source = txn.source.source.as_ref().ok_or_else(failure)?;
+                        let hold = queue.reserve(&(a, source, &child.wire))?;
+                        txn.association = Some(queue.prepare_child(&root.session_path(),
+                            json!({"acpChildAssociation":1,"parentPath":a.parent_history_path,"parentNative":a.parent_native_id,"agentId":a.agent_id,"historyPath":a.history_path,"nativeId":a.native_id,"executorId":source.owner.executor_id,"turnId":source.owner.turn_id,"historyEpoch":source.history_epoch,"generation":txn.source.generation,"wireId":child.wire}), hold));
+                    }
+                    queue.append_prepared(
+                        &root.session_path(),
+                        txn.association.as_ref().expect("association"),
+                    )?;
+                    txn.association.take();
+                    txn.association_done = true;
+                }
+                if let Some(error) = &txn.translation_error {
+                    return Err(error.clone());
+                }
+                if txn.updates.is_none() {
+                    let retained = child
+                        .v1
+                        .retained_bytes()
+                        .saturating_add(child.v2.retained_bytes());
+                    let state_hold = self
+                        .budget
+                        .try_reserve(
+                            1,
+                            retained
+                                .saturating_mul(4)
+                                .saturating_add(event_allocation_bound(
+                                    event,
+                                    self.budget.snapshot().max_bytes,
+                                )),
+                        )
+                        .map_err(|_| failure())?;
+                    // The replacement reservation already covers the old state
+                    // and its growth. Keep it owned even if translation fails.
+                    child.translator_hold = Some(state_hold);
+                    let translated = self.translate_child(child, &txn.turn, event);
+                    let state_bytes = child
+                        .v1
+                        .retained_bytes()
+                        .saturating_add(child.v2.retained_bytes());
+                    match child
+                        .translator_hold
+                        .as_mut()
+                        .expect("translator reservation")
+                        .split(1, state_bytes)
+                    {
+                        Ok(retained) => child.translator_hold = Some(retained),
+                        Err(_) => {
+                            let error = failure();
+                            txn.translation_error = Some(error.clone());
+                            return Err(error);
+                        }
+                    }
+                    match translated {
+                        Ok(updates) => txn.updates = Some(updates),
+                        Err(error) => {
+                            txn.translation_error = Some(error.clone());
+                            return Err(error);
+                        }
+                    }
+                }
+                let updates = txn.updates.as_ref().expect("translated envelope");
+                while txn.next < updates.len() {
+                    let update = &updates[txn.next];
+                    let _copy = self
+                        .budget
+                        .try_reserve(
+                            1,
+                            chat::projection_allocation_bound(
+                                update,
+                                self.budget.snapshot().max_bytes,
+                            ),
+                        )
+                        .map_err(|_| failure())?;
+                    let session = if self.native {
+                        child.wire.clone()
+                    } else {
+                        root.session_id()
+                    };
+                    txn.tickets
+                        .push(self.send(&root, &session, child, update.clone())?);
+                    txn.next += 1;
+                }
+                if matches!(event, SessionEvent::TurnEnded { .. }) {
+                    txn.turn = None;
+                }
+            }
+            child.source = txn.source.clone();
+            child.turn = txn.turn.clone();
+            txn.committed = true;
+            if let Some(receipt) = self
+                .receipts
+                .lock()
+                .expect("child receipts")
+                .iter_mut()
+                .find(|r| r.token == token)
+            {
+                receipt.tickets = Some(txn.tickets.clone());
+                receipt.emitted = !txn.tickets.is_empty();
+            }
+            Ok(Some(txn.tickets.clone()))
+        })();
+        child.transaction = Some(txn);
+        result
+    }
+
+    fn translate_child(
+        &self,
+        child: &mut Child,
+        turn: &Option<String>,
+        event: &SessionEvent,
+    ) -> AcpResult<Vec<Value>> {
+        if turn.is_none() && !matches!(event, SessionEvent::DisplayStarted { .. }) {
+            return Ok(vec![]);
         }
         if self.native {
-            let updates: Vec<Value> = match event {
+            return match event {
                 SessionEvent::PromptStarted {
                     prompt_id, text, ..
-                } => vec![
+                } => Ok(vec![
                     json!({"sessionUpdate":"session_message","messageId":format!("{}-{prompt_id}-input",child.wire),"senderSessionId":child.parent_wire,"recipientSessionId":child.wire,"content":[{"type":"text","text":text}]}),
-                ],
-                SessionEvent::TextDelta { text } => vec![
-                    json!({"sessionUpdate":"session_message_chunk","messageId":format!("{}-{}-output",child.wire,child.turn.as_deref().unwrap_or("")),"senderSessionId":child.wire,"recipientSessionId":child.parent_wire,"content":{"type":"text","text":text}}),
-                ],
+                ]),
+                SessionEvent::TextDelta { text } => Ok(vec![
+                    json!({"sessionUpdate":"session_message_chunk","messageId":format!("{}-{}-output",child.wire,turn.as_deref().unwrap_or("")),"senderSessionId":child.wire,"recipientSessionId":child.parent_wire,"content":{"type":"text","text":text}}),
+                ]),
                 _ => match self.flavor {
                     ProtocolFlavor::V1 => child
                         .v1
@@ -434,74 +702,148 @@ impl SubagentProjection {
                         .into_iter()
                         .map(serde_json::to_value)
                         .collect::<Result<_, _>>()
-                        .map_err(|_| failure())?,
+                        .map_err(|_| failure()),
                     ProtocolFlavor::V2 => child
                         .v2
                         .translate(event)?
                         .into_iter()
                         .map(serde_json::to_value)
                         .collect::<Result<_, _>>()
-                        .map_err(|_| failure())?,
+                        .map_err(|_| failure()),
                 },
             };
-            let sent = child.body_sent;
-            for (index, update) in updates.into_iter().enumerate().skip(sent) {
-                tickets.push(self.send(&root, &child.wire, child, update)?);
-                child.body_sent = index + 1;
-            }
-            child.body_sent = 0;
-        } else {
-            match event {
-                SessionEvent::TextDelta { text } | SessionEvent::ReasoningDelta { text } => {
-                    if child.body_sent == 0 {
-                        let mut rendered = child.text.clone();
-                        rendered.push_str(text);
-                        tickets.push(self.send(&root,&root.session_id(),child,json!({"sessionUpdate":"tool_call_update","toolCallId":child.wire,"status":"in_progress","content":[{"type":"content","content":{"type":"text","text":rendered}}]}))?);
-                        child.text_reservations.push(
-                            self.budget
-                                .try_reserve(0, text.len().saturating_mul(2))
-                                .map_err(|_| failure())?,
-                        );
-                        child.text = rendered;
-                        child.body_sent = 1;
-                    }
-                    child.body_sent = 0;
-                }
-                SessionEvent::TurnEnded { outcome, .. } => {
-                    if child.body_sent == 0 {
-                        tickets.push(self.send(&root,&root.session_id(),child,json!({"sessionUpdate":"tool_call_update","toolCallId":child.wire,"status":if matches!(outcome,shell::TurnOutcome::Completed{..}){"completed"}else{"failed"}}))?);
-                    }
-                    child.body_sent = 0;
-                }
-                _ => {
-                    let mut index = 0usize;
-                    for update in child.v1.translate(event)? {
-                        let update = serde_json::to_value(update).map_err(|_| failure())?;
-                        if update["sessionUpdate"]
-                            .as_str()
-                            .is_some_and(|k| k.starts_with("tool_call"))
-                        {
-                            if index >= child.body_sent {
-                                tickets.push(self.send(
-                                    &root,
-                                    &root.session_id(),
-                                    child,
-                                    update,
-                                )?);
-                                child.body_sent = index + 1;
-                            }
-                            index += 1;
-                        }
-                    }
-                    child.body_sent = 0;
-                }
-            }
         }
-        if matches!(event, SessionEvent::TurnEnded { .. }) {
-            child.turn = None;
+        match event {
+            SessionEvent::TextDelta { text } | SessionEvent::ReasoningDelta { text } => {
+                let hold = self
+                    .budget
+                    .try_reserve(
+                        1,
+                        child
+                            .text
+                            .len()
+                            .saturating_add(text.len())
+                            .saturating_mul(8)
+                            .saturating_add(4096),
+                    )
+                    .map_err(|_| failure())?;
+                let mut rendered = child.text.clone();
+                rendered.push_str(text);
+                let update = json!({"sessionUpdate":"tool_call_update","toolCallId":child.wire,"status":"in_progress","content":[{"type":"content","content":{"type":"text","text":rendered}}]});
+                child.text = rendered;
+                child.text_reservations.clear();
+                child.text_reservations.push(hold);
+                Ok(vec![update])
+            }
+            SessionEvent::TurnEnded { outcome, .. } => Ok(vec![
+                json!({"sessionUpdate":"tool_call_update","toolCallId":child.wire,"status":if matches!(outcome,shell::TurnOutcome::Completed{..}){"completed"}else{"failed"}}),
+            ]),
+            _ => Ok(child
+                .v1
+                .translate(event)?
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| failure())?
+                .into_iter()
+                .filter(|u| {
+                    u["sessionUpdate"]
+                        .as_str()
+                        .is_some_and(|k| k.starts_with("tool_call"))
+                })
+                .collect()),
         }
-        Ok(Some(tickets))
     }
+
+    pub(crate) fn retain_complete_receipt(
+        &self,
+        token: Option<EventWriteToken>,
+        event: &SessionEvent,
+        tickets: &[WriteTicket],
+    ) {
+        let Some(token) = token else {
+            return;
+        };
+        let mut pending = self.receipts.lock().expect("child receipts");
+        if pending.iter().any(|r| r.token == token) {
+            return;
+        }
+        let mut receipts = Vec::new();
+        let mut envelope = event;
+        while let SessionEvent::SubagentTranscript { written, event, .. } = envelope {
+            if let Some(receipt) = written {
+                receipts.push(receipt.clone());
+            }
+            envelope = event;
+        }
+        pending.push(ChildReceipt {
+            token,
+            receipts,
+            tickets: Some(tickets.to_vec()),
+            emitted: !tickets.is_empty(),
+        });
+    }
+
+    pub(crate) async fn confirm_receipt(&self, token: Option<EventWriteToken>) {
+        let mut children = self.children.lock().await;
+        for child in children.values_mut() {
+            if child
+                .transaction
+                .as_ref()
+                .is_some_and(|t| Some(t.token) == token && t.committed)
+            {
+                child.transaction.take();
+            }
+        }
+        let mut receipts = self.receipts.lock().expect("child receipts");
+        if let Some(index) = receipts
+            .iter()
+            .position(|r| Some(r.token) == token && r.tickets.is_some())
+        {
+            let receipt = receipts.remove(index);
+            for r in receipt.receipts {
+                r.confirm(if receipt.emitted {
+                    shell::SubagentWriteStatus::Written
+                } else {
+                    shell::SubagentWriteStatus::Discarded
+                });
+            }
+        }
+    }
+
+    pub(crate) async fn settle_receipts(&self, terminated: bool) -> AcpResult<()> {
+        let tickets = {
+            let receipts = self.receipts.lock().expect("child receipts");
+            if !terminated && receipts.iter().any(|r| r.tickets.is_none()) {
+                return Err(failure());
+            }
+            receipts
+                .iter()
+                .flat_map(|r| r.tickets.iter().flatten().copied())
+                .collect::<Vec<_>>()
+        };
+        if !terminated {
+            self.peer.barrier(&tickets).await?;
+        }
+        let receipts = std::mem::take(&mut *self.receipts.lock().expect("child receipts"));
+        for receipt in receipts {
+            let written = receipt.emitted
+                && receipt.tickets.as_ref().is_some_and(|tickets| {
+                    tickets
+                        .iter()
+                        .all(|ticket| self.peer.ticket_written(*ticket))
+                });
+            for r in receipt.receipts {
+                r.confirm(if written {
+                    shell::SubagentWriteStatus::Written
+                } else {
+                    shell::SubagentWriteStatus::Discarded
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Every replay branch admits through the same bounded batch. Tickets and
     /// source holds are retained on partial admission or write failure so close
     /// can retry confirmation before retiring this owner.
@@ -769,6 +1111,43 @@ impl SubagentProjection {
         Ok(true)
     }
 }
+/// Count debug representation without allocating it; the structural overhead
+/// and escaping multiplier conservatively cover cached typed/JSON translation.
+fn event_allocation_bound(event: &SessionEvent, limit: usize) -> usize {
+    struct Counter {
+        bytes: usize,
+        limit: usize,
+    }
+    impl std::fmt::Write for Counter {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.bytes = self
+                .bytes
+                .saturating_add(text.len().saturating_mul(8))
+                .saturating_add(
+                    text.bytes()
+                        .filter(|b| matches!(b, b'{' | b'[' | b',' | b':'))
+                        .count()
+                        .saturating_mul(128),
+                );
+            if self.bytes > self.limit {
+                Err(std::fmt::Error)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    use std::fmt::Write;
+    let mut counter = Counter {
+        bytes: 16384,
+        limit,
+    };
+    if write!(&mut counter, "{event:?}").is_err() {
+        usize::MAX
+    } else {
+        counter.bytes
+    }
+}
+
 fn failure() -> ProtocolError {
     ProtocolError::internal("child projection unavailable")
 }

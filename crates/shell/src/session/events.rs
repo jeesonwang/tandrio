@@ -28,7 +28,7 @@ pub struct SubagentWriteReceipt {
     sender: Arc<Mutex<Option<tokio::sync::oneshot::Sender<SubagentWriteStatus>>>>,
 }
 impl SubagentWriteReceipt {
-    pub(crate) fn channel() -> (Self, tokio::sync::oneshot::Receiver<SubagentWriteStatus>) {
+    pub fn channel() -> (Self, tokio::sync::oneshot::Receiver<SubagentWriteStatus>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (
             Self {
@@ -847,7 +847,8 @@ impl SessionEventReceiver {
     }
 
     fn detach_content(&mut self, event: &SessionEvent) {
-        self.last_write_token = None;
+        let token = EventWriteToken(NEXT_EVENT_WRITE_TOKEN.fetch_add(1, Ordering::Relaxed));
+        self.last_write_token = Some(token);
         let _delivery = self
             .shared
             .closed
@@ -871,8 +872,6 @@ impl SessionEventReceiver {
         self.last_source = inflight.source;
         outbox.items = outbox.items.saturating_sub(inflight.outbox_items);
         outbox.bytes = outbox.bytes.saturating_sub(inflight.outbox_bytes);
-        let token = EventWriteToken(NEXT_EVENT_WRITE_TOKEN.fetch_add(1, Ordering::Relaxed));
-        self.last_write_token = Some(token);
         self.pending_content
             .push_back((token, inflight.reservations));
     }

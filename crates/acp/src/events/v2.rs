@@ -166,6 +166,41 @@ pub(crate) struct V2Events {
 }
 
 impl V2Events {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let strings = self
+            .foreground
+            .pending
+            .iter()
+            .chain(self.foreground.elicitations.iter())
+            .map(String::capacity)
+            .sum::<usize>()
+            .saturating_add(
+                self.terminals
+                    .iter()
+                    .map(|(key, value)| key.capacity().saturating_add(value.capacity()))
+                    .sum::<usize>(),
+            );
+        std::mem::size_of::<Self>()
+            .saturating_add(self.cwd.as_os_str().len())
+            .saturating_add(self.assistant.as_ref().map_or(0, |s| s.id.capacity()))
+            .saturating_add(self.thought.as_ref().map_or(0, |s| s.id.capacity()))
+            .saturating_add(strings)
+            .saturating_add(self.compaction.retained_bytes())
+            .saturating_add(
+                (self.foreground.pending.capacity()
+                    + self.foreground.elicitations.capacity()
+                    + self.terminals.capacity()
+                    + self.logs.capacity())
+                .saturating_mul(128),
+            )
+            .saturating_add(
+                self.logs
+                    .iter()
+                    .map(|(key, value)| key.capacity().saturating_add(value.retained_bytes()))
+                    .sum::<usize>(),
+            )
+    }
+
     pub(crate) fn set_cwd(&mut self, cwd: PathBuf) {
         self.cwd = cwd;
     }

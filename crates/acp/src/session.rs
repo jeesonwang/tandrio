@@ -301,6 +301,7 @@ impl SessionCell {
     async fn project_child(
         &self,
         event: &SessionEvent,
+        token: Option<EventWriteToken>,
     ) -> AcpResult<Option<(Vec<WriteTicket>, bool)>> {
         let projection = self
             .inner
@@ -309,8 +310,13 @@ impl SessionCell {
             .expect("subagent projection")
             .clone();
         match projection {
-            Some(p) => match p.event(event).await {
-                Ok(Some(emitted)) => Ok(Some((p.take_pending(), !emitted.is_empty()))),
+            Some(p) => match p.event(event, token).await {
+                Ok(Some(emitted)) => {
+                    p.take_pending();
+                    p.retain_complete_receipt(token, event, &emitted);
+                    let any = !emitted.is_empty();
+                    Ok(Some((emitted, any)))
+                }
                 Ok(None) => Ok(None),
                 Err(error) => Err(error),
             },
@@ -353,7 +359,9 @@ impl SessionCell {
         self.inner.pump_stop.is_cancelled()
     }
     pub(crate) fn activate_live(&self) {
-        if self.inner.closed.load(Ordering::SeqCst) { return; }
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return;
+        }
         self.inner.live_ready.store(true, Ordering::SeqCst);
         self.inner.live_notify.notify_waiters();
     }
@@ -482,8 +490,64 @@ impl SessionCell {
         self.inner.closed.store(true, Ordering::SeqCst);
         self.inner.cancel.cancel();
         self.inner.turn_cancel.lock().expect("turn cancel").cancel();
-        self.inner.handle.shutdown_subagents().await.map_err(|error| ProtocolError::internal(error.to_string()))?;
-        self.inner.handle.shutdown().await.map_err(ProtocolError::internal)
+        self.inner
+            .handle
+            .shutdown_subagents()
+            .await
+            .map_err(|error| ProtocolError::internal(error.to_string()))?;
+        self.inner
+            .handle
+            .shutdown()
+            .await
+            .map_err(ProtocolError::internal)?;
+        self.stop_event_pump().await;
+        self.settle_terminated_children().await
+    }
+
+    async fn stop_event_pump(&self) {
+        self.inner.pump_stop.cancel();
+        if self.inner.pump.lock().expect("event pump").is_some() {
+            loop {
+                let done = self.inner.pump_done.notified();
+                if self.inner.pump_finished.load(Ordering::SeqCst) {
+                    break;
+                }
+                done.await;
+            }
+        }
+    }
+
+    /// Called only after actual actor and consumer exit. Transport termination
+    /// settles child waiters even if journal persistence still needs a retry.
+    async fn settle_terminated_children(&self) -> AcpResult<()> {
+        if self.inner.links.outbox.control().termination().is_none() {
+            return Ok(());
+        }
+        let projection = self
+            .inner
+            .subagents
+            .lock()
+            .expect("subagent projection")
+            .clone();
+        if let Some(projection) = projection {
+            projection.settle_receipts(true).await?;
+        }
+        let mut failed = self.inner.failed_consumer.lock().await;
+        if let Some((rx, _, held)) = failed.as_mut() {
+            if let Some(held) = held {
+                for item in held.drain(..) {
+                    confirm_child_write(item.event, false);
+                }
+            }
+            while let Ok(event) = rx.try_recv() {
+                confirm_child_write(event, false);
+            }
+        }
+        failed.take();
+        self.inner
+            .consumer_transport_pending
+            .store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     pub async fn close(&self) -> AcpResult<crate::CleanupReport> {
@@ -501,16 +565,8 @@ impl SessionCell {
             .shutdown()
             .await
             .map_err(ProtocolError::internal)?;
-        self.inner.pump_stop.cancel();
-        if self.inner.pump.lock().expect("event pump").is_some() {
-            loop {
-                let done = self.inner.pump_done.notified();
-                if self.inner.pump_finished.load(Ordering::SeqCst) {
-                    break;
-                }
-                done.await;
-            }
-        }
+        self.stop_event_pump().await;
+        self.settle_terminated_children().await?;
         if !flush_pending_journal(&self.inner) {
             return Err(ProtocolError::internal(
                 "history projection append not confirmed; retry close",
@@ -524,7 +580,9 @@ impl SessionCell {
                 // The actor and physical writer are both finished. Discarding
                 // the retained source is now failure cleanup, never Written.
                 failed.take();
-                self.inner.consumer_transport_pending.store(false, Ordering::SeqCst);
+                self.inner
+                    .consumer_transport_pending
+                    .store(false, Ordering::SeqCst);
             } else if let Some((rx, tickets, held)) = failed.as_mut() {
                 if let Some(held) = held {
                     // The actor sender is already stopped, so this scan cannot race
@@ -552,6 +610,11 @@ impl SessionCell {
                             "event consumer write shutdown not confirmed; retry close",
                         )
                     })?;
+                if !flush_pending_journal(&self.inner) {
+                    return Err(ProtocolError::internal(
+                        "history projection append not confirmed; retry close",
+                    ));
+                }
                 failed.take();
             }
         }
@@ -572,6 +635,9 @@ impl SessionCell {
             .expect("subagent projection")
             .clone();
         if let Some(projection) = projection {
+            projection
+                .settle_receipts(self.inner.links.outbox.control().termination().is_some())
+                .await?;
             projection.finish_replay().await?;
             projection.retire().await;
         }
@@ -758,6 +824,9 @@ impl SessionCell {
         links: SessionLinks,
     ) -> Self {
         let owner = ResourceOwner::new(links.connection, handle.session_id());
+        let pending_journal = Arc::new(crate::projection::JournalQueue::new(
+            links.content_budget.clone(),
+        ));
         Self {
             inner: Arc::new(SessionInner {
                 subagents: Mutex::new(None),
@@ -795,7 +864,7 @@ impl SessionCell {
                 config_delivered: Mutex::new((0, Vec::new())),
                 config_emit_at: Mutex::new((0, 0)),
                 failed_config_tickets: Mutex::new(Vec::new()),
-                pending_journal: Arc::new(crate::projection::JournalQueue::new()),
+                pending_journal,
                 protocol_v2: AtomicBool::new(false),
                 pump: Mutex::new(None),
                 messages: AtomicU64::new(0),
@@ -850,12 +919,23 @@ impl SessionCell {
     }
 
     fn receipt_service(&self) -> AcpResult<crate::SessionLifecycleService> {
-        self.inner.service.lock().expect("service").as_ref().and_then(|link| link.upgrade())
+        self.inner
+            .service
+            .lock()
+            .expect("service")
+            .as_ref()
+            .and_then(|link| link.upgrade())
             .ok_or_else(|| ProtocolError::internal("session receipt owner unavailable"))
     }
 
     pub(crate) fn fail_reply(&self, rpc: RpcToken, error: ProtocolError) {
-        if self.inner.replies.lock().expect("replies").contains_key(&rpc.raw()) {
+        if self
+            .inner
+            .replies
+            .lock()
+            .expect("replies")
+            .contains_key(&rpc.raw())
+        {
             let _ = self.submit_reply(rpc, Err(error), Vec::new());
         }
     }
@@ -999,7 +1079,11 @@ impl SessionCell {
                 });
             },
         );
-        self.receipt_service()?.retain_receipt(rpc, &self.inner.handle.session_id(), crate::session_lifecycle::ReceiptOwner::lease(lease));
+        self.receipt_service()?.retain_receipt(
+            rpc,
+            &self.inner.handle.session_id(),
+            crate::session_lifecycle::ReceiptOwner::lease(lease),
+        );
         match accepted_rx.await {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
@@ -1230,7 +1314,13 @@ impl SessionCell {
         self.inner.busy.store(true, Ordering::SeqCst);
         drop(gate);
         let rpc = RpcToken::fresh();
-        service.retain_receipt(rpc, &self.inner.handle.session_id(), crate::session_lifecycle::ReceiptOwner::foreground(ForegroundOwner { inner: Arc::clone(&self.inner) }));
+        service.retain_receipt(
+            rpc,
+            &self.inner.handle.session_id(),
+            crate::session_lifecycle::ReceiptOwner::foreground(ForegroundOwner {
+                inner: Arc::clone(&self.inner),
+            }),
+        );
         Ok(ForegroundShare {
             inner: Arc::clone(&self.inner),
             service: service.link(),
@@ -1334,10 +1424,24 @@ impl SessionCell {
                     finish_token(&mut rx, token);
                     continue;
                 }
-                match cell.project_child(&event).await {
+                match cell.project_child(&event, token).await {
                     Ok(Some((tickets, emitted))) => {
+                        if !flush_pending_journal(&inner) {
+                            consumer_fault(
+                                &inner,
+                                ProtocolError::internal("child journal append not confirmed"),
+                            );
+                            returned.push_back(DequeuedEvent { event, token });
+                            merge_tickets(&mut unconfirmed, tickets);
+                            break;
+                        }
                         match inner.links.outbox.barrier(&tickets).await {
                             Ok(()) => {
+                                let projection =
+                                    inner.subagents.lock().expect("subagent projection").clone();
+                                if let Some(p) = projection {
+                                    p.confirm_receipt(token).await;
+                                }
                                 confirm_child_write(event, emitted);
                                 finish_token(&mut rx, token)
                             }
@@ -1447,7 +1551,6 @@ impl SessionCell {
                         &inner,
                         ProtocolError::internal("history projection persistence failed"),
                     );
-                    (inner.links.close_connection)();
                     if unconfirmed.is_none() {
                         unconfirmed = Some(std::mem::take(&mut tickets));
                     }
@@ -1624,14 +1727,28 @@ impl SessionCell {
                 match (SessionCell {
                     inner: inner.clone(),
                 })
-                .project_child(&event)
+                .project_child(&event, token)
                 .await
                 {
                     Ok(Some((child_tickets, emitted))) => {
+                        if !flush_pending_journal(&inner) {
+                            consumer_fault(
+                                &inner,
+                                ProtocolError::internal("child journal append not confirmed"),
+                            );
+                            child_held.push_back(DequeuedEvent { event, token });
+                            merge_tickets(&mut child_unconfirmed, child_tickets);
+                            break;
+                        }
                         if let Err(error) = inner.links.outbox.barrier(&child_tickets).await {
                             consumer_fault(&inner, error);
                             child_unconfirmed = Some(child_tickets);
                             break;
+                        }
+                        let projection =
+                            inner.subagents.lock().expect("subagent projection").clone();
+                        if let Some(p) = projection {
+                            p.confirm_receipt(token).await;
                         }
                         confirm_child_write(event, emitted);
                         finish_token(&mut rx, token);
@@ -1751,6 +1868,14 @@ impl SessionCell {
                 if let Err(error) = commit_pending_fallbacks(&inner, &mut tickets).await {
                     projection_failed = true;
                     consumer_fault(&inner, error);
+                }
+                if !flush_pending_journal(&inner) {
+                    consumer_fault(
+                        &inner,
+                        ProtocolError::internal("history projection persistence failed"),
+                    );
+                    child_unconfirmed = Some(std::mem::take(&mut tickets));
+                    break;
                 }
                 if ended {
                     if let SessionEvent::TurnEnded {
@@ -2035,11 +2160,17 @@ impl SessionCell {
                             }
                         }
                     }
+                    if !flush_pending_journal(&self.inner) {
+                        let error = ProtocolError::internal("history projection persistence failed");
+                        consumer_fault(&self.inner, error.clone());
+                        return self.finish(rpc, Err(error), Some(events), tickets).await;
+                    }
                     if let Err(error) = commit_pending_fallbacks(&self.inner, &mut tickets).await {
                         return self
                             .finish(rpc, Err(error), Some(events), tickets)
                             .await;
                     }
+
                 }
                 _ = sleep_deadline(deadline), if deadline.is_some() => break,
             }
@@ -2063,9 +2194,7 @@ impl SessionCell {
         );
         let response = classify_stop(&outcome, cause.as_ref(), turn_cancel.is_cancelled())
             .map(v1::PromptResponse::new);
-        let finished = self
-            .finish(rpc, response, Some(events), tickets)
-            .await;
+        let finished = self.finish(rpc, response, Some(events), tickets).await;
         if undelivered_terminal {
             (self.inner.links.close_connection)();
         }
@@ -2100,15 +2229,16 @@ impl SessionCell {
                 _ => None,
             }
         };
-        let ticket = (self.inner.links.notify)("session/update", params.clone())?;
-        // The ticket is already on the wire. Retry a missed journal row as an
-        // append only; returning Err would notify this update again.
-        remember_public_journal(
+        let row = prepare_public_journal(
             &self.inner,
             crate::ProtocolFlavor::V1,
             display_id.as_deref(),
             &params["update"],
-        );
+        )?;
+        let ticket = (self.inner.links.notify)("session/update", params)?;
+        if let Some(row) = row {
+            self.inner.pending_journal.commit(row);
+        }
         Ok(Some(ticket))
     }
 
@@ -2133,7 +2263,15 @@ impl SessionCell {
         events: Option<&mut EventHold<'_>>,
         tickets: Vec<WriteTicket>,
     ) -> AcpResult<()> {
-        let barrier = self.inner.links.outbox.barrier(&tickets).await;
+        let barrier = if let Some(error) = self.consumer_failure() {
+            Err(error)
+        } else if !flush_pending_journal(&self.inner) {
+            let error = ProtocolError::internal("history projection persistence failed");
+            consumer_fault(&self.inner, error.clone());
+            Err(error)
+        } else {
+            self.inner.links.outbox.barrier(&tickets).await
+        };
         if let Some(events) = events {
             if barrier.is_ok() {
                 events.finish_all();
@@ -2474,7 +2612,9 @@ impl SessionCell {
     ) -> AcpResult<()> {
         match done_rx.await {
             Ok(TurnDone::Finished(done)) => {
-                if let Some(share) = share { share.submitted(&done.tickets); }
+                if let Some(share) = share {
+                    share.submitted(&done.tickets);
+                }
                 let barrier = self.inner.links.outbox.barrier(&done.tickets).await;
                 let _ = done.ack.send(barrier.is_ok());
                 barrier.map_err(|_| ProtocolError::internal(failure.to_string()))
@@ -2672,6 +2812,12 @@ impl SessionCell {
                 if failed.is_none() {
                     failed = Some(error);
                 }
+            }
+            if !flush_pending_journal(&self.inner) {
+                let error = ProtocolError::internal("history projection persistence failed");
+                consumer_fault(&self.inner, error.clone());
+                failed = Some(error);
+                break;
             }
             if ended {
                 break;
@@ -3034,7 +3180,11 @@ impl ForegroundShare {
     fn hold_lease(&self, lease: TurnLease) {
         self.started.store(true, Ordering::SeqCst);
         if let Some(service) = self.service.upgrade() {
-            service.retain_receipt(self.rpc, &self.inner.handle.session_id(), crate::session_lifecycle::ReceiptOwner::lease(lease));
+            service.retain_receipt(
+                self.rpc,
+                &self.inner.handle.session_id(),
+                crate::session_lifecycle::ReceiptOwner::lease(lease),
+            );
         }
     }
 
@@ -3166,7 +3316,7 @@ async fn admit_held_batch(
     let mut made_room = false;
     while let Some(item) = held.pop_front() {
         let token = item.token;
-        let admitted = admit_held_root(cell, inner, item.event).await;
+        let admitted = admit_held_root(cell, inner, item.event, token).await;
         if admitted.blocked {
             if let Some(event) = admitted.keep {
                 held.push_front(DequeuedEvent { event, token });
@@ -3202,6 +3352,7 @@ async fn admit_held_root(
     cell: &SessionCell,
     inner: &SessionInner,
     event: SessionEvent,
+    token: Option<EventWriteToken>,
 ) -> HeldAdmit {
     if let SessionEvent::ForkBarrier { done } = &event {
         if let Some(done) = done.lock().expect("fork barrier").take() {
@@ -3209,8 +3360,17 @@ async fn admit_held_root(
         }
         return held_ok(Vec::new());
     }
-    match cell.project_child(&event).await {
-        Ok(Some((tickets, _emitted))) => return held_ok(tickets),
+    match cell.project_child(&event, token).await {
+        Ok(Some((tickets, _emitted))) => {
+            if !flush_pending_journal(inner) {
+                consumer_fault(
+                    inner,
+                    ProtocolError::internal("child journal append not confirmed"),
+                );
+                return held_blocked(tickets, event);
+            }
+            return held_ok(tickets);
+        }
         Err(error) => {
             consumer_fault(inner, error);
             return held_blocked(cell.take_child_writes(), event);
@@ -3333,14 +3493,17 @@ fn emit_v2(
             inner.history_epoch.load(Ordering::SeqCst)
         )?);
     }
-    let ticket = (inner.links.notify)("session/update", params.clone())?;
     let display_id = params["update"]["messageId"].as_str().map(str::to_string);
-    remember_public_journal(
+    let row = prepare_public_journal(
         inner,
         crate::ProtocolFlavor::V2,
         display_id.as_deref(),
         &params["update"],
-    );
+    )?;
+    let ticket = (inner.links.notify)("session/update", params)?;
+    if let Some(row) = row {
+        inner.pending_journal.commit(row);
+    }
     Ok(Some(ticket))
 }
 
@@ -3436,32 +3599,34 @@ fn consumer_fault(inner: &SessionInner, error: ProtocolError) {
 
 /// Queue one public row that was already notified. Flush retries the append
 /// only; it never calls notify.
-fn remember_public_journal(
+fn prepare_public_journal(
     inner: &SessionInner,
     flavor: crate::ProtocolFlavor,
     display_id: Option<&str>,
     update: &serde_json::Value,
-) {
+) -> AcpResult<Option<crate::projection::PreparedRow>> {
     if crate::observability::is_compaction_update(update) {
-        return;
+        return Ok(None);
     }
     if matches!(
         update["sessionUpdate"].as_str(),
         Some("agent_message" | "agent_message_chunk")
     ) && inner.skip_agent_journal.swap(false, Ordering::SeqCst)
     {
-        return;
+        return Ok(None);
     }
     let turn_id = inner.history_turn.lock().expect("history turn").clone();
-    inner.pending_journal.remember_public(
-        &inner.handle.session_path(),
-        inner.history_epoch.load(Ordering::SeqCst),
-        flavor,
-        &turn_id,
-        display_id,
+    inner.pending_journal.prepare_public(
+        crate::projection::PublicRowContext {
+            session: &inner.handle.session_path(),
+            epoch: inner.history_epoch.load(Ordering::SeqCst),
+            flavor,
+            turn_id: &turn_id,
+            display_id,
+            before_assistant: Some(inner.history_before_assistant.load(Ordering::SeqCst)),
+        },
         update,
-        Some(inner.history_before_assistant.load(Ordering::SeqCst)),
-    );
+    )
 }
 
 fn forward_update(inner: &SessionInner, update: &serde_json::Value) -> bool {

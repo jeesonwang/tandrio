@@ -85,6 +85,13 @@ pub struct CompactionProjection {
 }
 
 impl CompactionProjection {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.ops
+            .capacity()
+            .saturating_mul(128)
+            .saturating_add(self.ops.keys().map(String::capacity).sum::<usize>())
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
