@@ -31,7 +31,7 @@ struct Sessions {
 
 #[path = "session_receipts.rs"]
 mod receipts;
-pub(crate) use receipts::ReceiptOwner;
+pub(crate) use receipts::{ReceiptOwner, SetupResponse};
 
 struct LifecycleInner {
     receipts: receipts::PendingReceipts,
@@ -190,17 +190,57 @@ impl SessionLifecycleService {
         self.create_prepared(start, bindings).await
     }
 
+    pub(crate) async fn create_for_response(
+        &self,
+        start: SessionStart,
+        bindings: SessionBindings,
+        response: &SetupResponse,
+    ) -> AcpResult<SessionSetup> {
+        self.recover_once().await?;
+        self.inner.factory.prepare(&start, &bindings).await?;
+        self.create_prepared_with_response(start, bindings, Some(response)).await
+    }
+
+    pub(crate) async fn fork_for_response(
+        &self,
+        source: &str,
+        start: SessionStart,
+        bindings: SessionBindings,
+        response: &SetupResponse,
+    ) -> AcpResult<SessionSetup> {
+        let setup = self.fork(source, start, bindings).await?;
+        self.retain_setup(setup, response)
+    }
+
     async fn create_prepared(
         &self,
         start: SessionStart,
         bindings: SessionBindings,
     ) -> AcpResult<SessionSetup> {
+        self.create_prepared_with_response(start, bindings, None).await
+    }
+
+    async fn create_prepared_with_response(
+        &self,
+        start: SessionStart,
+        bindings: SessionBindings,
+        response: Option<&SetupResponse>,
+    ) -> AcpResult<SessionSetup> {
         let mut slot = self.reserve_slot()?;
-        let (id, live, setup) = self
+        let (id, live, mut setup) = self
             .create_reserved(start, bindings, false, &mut slot.residency)
             .await?;
+        if response.is_some() {
+            // Take authority before publishing a new identity to other handlers.
+            // The registry must contain the cell before its receipt watcher starts.
+            setup.lifecycle_guard = Some(Arc::new(self.operation(&id).try_lock_owned()
+                .map_err(|_| ProtocolError::invalid_request("session lifecycle operation in progress"))?));
+        }
         slot.publish(id, live);
-        Ok(setup)
+        match response {
+            Some(response) => self.retain_setup(setup, response),
+            None => Ok(setup),
+        }
     }
 
     fn reserve_slot(&self) -> AcpResult<ResidentSlot> {
@@ -432,6 +472,7 @@ impl SessionLifecycleService {
                 session: Arc::new(runtime),
                 new_response,
                 lifecycle_guard: None,
+                receipt: None,
             },
         ))
     }
@@ -743,7 +784,21 @@ impl SessionLifecycleService {
         start: SessionStart,
         bindings: SessionBindings,
     ) -> AcpResult<SessionSetup> {
+        self.load_with_response(id, start, bindings, None).await
+    }
+
+    pub(crate) async fn load_with_response(
+        &self,
+        id: &str,
+        start: SessionStart,
+        bindings: SessionBindings,
+        response: Option<&SetupResponse>,
+    ) -> AcpResult<SessionSetup> {
         let setup = self.restore(id, start, bindings).await?;
+        let setup = match response {
+            Some(response) => self.retain_setup(setup, response)?,
+            None => setup,
+        };
         let cell = self
             .session(id)
             .ok_or_else(|| ProtocolError::internal("restored session disappeared"))?;
@@ -762,7 +817,21 @@ impl SessionLifecycleService {
         start: SessionStart,
         bindings: SessionBindings,
     ) -> AcpResult<SessionSetup> {
+        self.resume_with_response(id, start, bindings, None).await
+    }
+
+    pub(crate) async fn resume_with_response(
+        &self,
+        id: &str,
+        start: SessionStart,
+        bindings: SessionBindings,
+        response: Option<&SetupResponse>,
+    ) -> AcpResult<SessionSetup> {
         let setup = self.restore(id, start, bindings).await?;
+        let setup = match response {
+            Some(response) => self.retain_setup(setup, response)?,
+            None => setup,
+        };
         if let Some(cell) = self.session(id) {
             cell.publish_session_info().await?;
         }

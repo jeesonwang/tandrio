@@ -63,6 +63,14 @@ pub(super) struct PendingReceipts {
     stop: tokio_util::sync::CancellationToken,
 }
 
+/// Request scope carries only identity and a weak operation-completion handle.
+/// Its Drop never confirms the terminal write or removes the retained setup.
+pub(crate) struct SetupResponse {
+    rpc: RpcToken,
+    batch: Option<agent_client_protocol::ResponseBatchId>,
+    _operation: ReceiptOperation,
+}
+
 pub(crate) struct ReceiptOperation {
     service: ServiceLink,
     id: RpcToken,
@@ -83,6 +91,35 @@ impl Drop for PendingReceipts {
 }
 
 impl SessionLifecycleService {
+    pub(crate) fn setup_response(
+        &self,
+        batch: Option<agent_client_protocol::ResponseBatchId>,
+    ) -> SetupResponse {
+        let rpc = RpcToken::fresh();
+        SetupResponse {
+            rpc,
+            batch,
+            _operation: self.receipt_operation(rpc),
+        }
+    }
+
+    pub(crate) fn retain_setup(
+        &self,
+        mut setup: SessionSetup,
+        response: &SetupResponse,
+    ) -> AcpResult<SessionSetup> {
+        let id = setup.session.handle.session_id();
+        if setup.lifecycle_guard.is_none() {
+            setup.lifecycle_guard = Some(Arc::new(self.operation(&id).try_lock_owned().map_err(
+                |_| ProtocolError::invalid_request("session lifecycle operation in progress"),
+            )?));
+        }
+        setup.receipt = Some(response.rpc);
+        self.retain_receipt(response.rpc, &id, ReceiptOwner::setup(setup.clone()));
+        self.bind_receipt_batch(response.rpc, response.batch);
+        Ok(setup)
+    }
+
     pub(crate) fn receipt_operation(&self, id: RpcToken) -> ReceiptOperation {
         ReceiptOperation {
             service: self.link(),
@@ -92,7 +129,8 @@ impl SessionLifecycleService {
 
     /// Register real ownership before the first cancellation point.
     pub(crate) fn retain_receipt(&self, id: RpcToken, session: &str, owner: ReceiptOwner) {
-        let operation_active = owner._foreground.is_some() || owner._turn.is_some();
+        let operation_active =
+            owner._foreground.is_some() || owner._turn.is_some() || owner.setup.is_some();
         let mut entries = self
             .inner
             .receipts
@@ -438,7 +476,7 @@ impl ReceiptEntry {
                         .iter()
                         .any(|ticket| control.ticket_flush(*ticket).is_none())
             }
-            None => same_batch && (state.operation_active || setup_pending),
+            None => (same_batch || setup_pending) && state.operation_active,
         };
         if control.termination().is_none() && unconfirmed {
             // A close in the same batch must submit its own response immediately.

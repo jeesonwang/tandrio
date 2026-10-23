@@ -166,6 +166,7 @@ pub struct SessionSetup {
     pub session: Arc<RuntimeSession>,
     pub new_response: Value,
     pub(crate) lifecycle_guard: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
+    pub(crate) receipt: Option<crate::RpcToken>,
 }
 
 #[async_trait]

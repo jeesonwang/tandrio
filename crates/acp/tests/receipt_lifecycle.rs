@@ -432,7 +432,7 @@ async fn setup_response_deadline_keeps_target_authority_and_close_is_retryable()
     };
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
     for version in [1, 2] {
-        for method in ["session/fork", "session/resume"] {
+        for method in ["session/new", "session/fork", "session/resume"] {
             let home = tempfile::tempdir().unwrap();
             let storage = acp::SessionStorageLayout {
                 root: home.path().to_path_buf(),
@@ -543,7 +543,7 @@ async fn setup_response_deadline_keeps_target_authority_and_close_is_retryable()
             gate.waker.wake();
             let setup = peer.wait_id("held-final", Duration::from_secs(3)).await;
             assert!(setup["result"].is_object(), "{method} v{version}: {setup}");
-            if method == "session/fork" {
+            if method != "session/resume" {
                 assert_eq!(
                     setup["result"]["sessionId"], target,
                     "{method} v{version}: {setup}"

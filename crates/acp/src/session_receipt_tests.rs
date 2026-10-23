@@ -8,6 +8,16 @@ async fn fixture() -> (
     tokio::task::JoinHandle<crate::AcpResult<()>>,
     tokio::io::BufReader<tokio::io::DuplexStream>,
 ) {
+    fixture_for(2).await
+}
+
+async fn fixture_for(version: u64) -> (
+    tempfile::TempDir,
+    crate::Gateway,
+    SessionCell,
+    tokio::task::JoinHandle<crate::AcpResult<()>>,
+    tokio::io::BufReader<tokio::io::DuplexStream>,
+) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
     let home = tempfile::tempdir().unwrap();
@@ -51,7 +61,7 @@ async fn fixture() -> (
         (
             "init",
             "initialize",
-            serde_json::json!({"protocolVersion":2,"info":{"name":"receipt-phases","version":"1"},"capabilities":{}}),
+            if version == 1 { serde_json::json!({"protocolVersion":1,"clientCapabilities":{}}) } else { serde_json::json!({"protocolVersion":2,"info":{"name":"receipt-phases","version":"1"},"capabilities":{}}) },
         ),
         (
             "new",
@@ -186,3 +196,6 @@ async fn admission_settles_exact_written_owner_before_watcher_runs() {
     gateway.lifecycle().close(&cell.native_id()).await.unwrap();
     driver.abort();
 }
+
+#[path = "session_setup_receipt_tests.rs"]
+mod setup_tests;
