@@ -25,7 +25,7 @@ pub enum TurnSampling {
 
 /// Absolute endpoint replacement. Omitted model windows are already resolved to
 /// the built-in defaults with their override flags cleared.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EndpointUpdate {
     pub base_url: String,
     pub api_key: Option<String>,
@@ -43,6 +43,12 @@ pub struct EndpointUpdate {
     pub models_inherit_request_config: bool,
     pub include_stream_options: bool,
     pub accepts_images: bool,
+}
+
+impl std::fmt::Debug for EndpointUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EndpointUpdate(<redacted>)")
+    }
 }
 
 impl EndpointUpdate {

@@ -9,6 +9,7 @@ mod handle;
 mod image_prepare;
 mod models;
 mod provider_error;
+mod redact;
 mod retry;
 mod stream;
 

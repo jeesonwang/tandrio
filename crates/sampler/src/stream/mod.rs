@@ -63,10 +63,19 @@ pub enum Delta {
 /// In-band stream failure captured before the terminal `[DONE]` or stop event.
 /// `fatal` policy stops never retry. Payload errors stay retryable until
 /// overflow classification and the already-produced-output guard.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StreamFault {
     pub body: String,
     pub fatal: bool,
+}
+
+impl std::fmt::Debug for StreamFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamFault")
+            .field("body", &"<redacted>")
+            .field("fatal", &self.fatal)
+            .finish()
+    }
 }
 
 /// Prefer a nested provider `error` object so normalization sees its code and

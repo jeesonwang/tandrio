@@ -255,6 +255,148 @@ fn shutdown_report(stderr: &str) -> ShutdownReport {
     }
 }
 
+/// The provider echoes the credentials it actually received, through the real
+/// SDK-backed stdio agent, shell turn events, and on-disk session journals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_errors_never_publish_or_persist_request_secrets() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_nanobuild"));
+    for version in [1, 2] {
+        for mode in ["http", "stream", "retry"] {
+            let state = tempfile::tempdir().unwrap();
+            let cwd = state.path().join("workspace");
+            std::fs::create_dir_all(&cwd).unwrap();
+            let scripts = if mode == "retry" {
+                vec![
+                    Script::ProviderError {
+                        stream: true,
+                        retry: true,
+                    },
+                    Script::ProviderError {
+                        stream: true,
+                        retry: false,
+                    },
+                ]
+            } else {
+                vec![Script::ProviderError {
+                    stream: mode == "stream",
+                    retry: false,
+                }]
+            };
+            let mock = Mock::spawn_with(scripts).await;
+            let key = "K7";
+            let header = "fixture-header-private-731";
+            let query = "fixture-query-private-728";
+            write_config(state.path(), &mock.url, key);
+            let config_file = state.path().join(".nanobuild/config.toml");
+            let mut config = std::fs::read_to_string(&config_file).unwrap();
+            config.push_str(&format!("\n[extra_headers]\nx-fixture-private = \"{header}\"\n[query_params]\ncredential = \"{query}\"\n"));
+            std::fs::write(&config_file, config).unwrap();
+            let mut agent = Agent::spawn(&bin, state.path());
+            let params = if version == 1 {
+                json!({"protocolVersion": 1, "clientCapabilities": {}})
+            } else {
+                json!({"protocolVersion": 2, "info": {"name": "credential-canary", "version": "0"}, "capabilities": {}})
+            };
+            assert!(agent
+                .call("initialize", params)
+                .await
+                .get("result")
+                .is_some());
+            let login = if version == 1 {
+                "authenticate"
+            } else {
+                "auth/login"
+            };
+            assert!(agent
+                .call(login, json!({"methodId": "configured_credentials"}))
+                .await
+                .get("result")
+                .is_some());
+            let session = open_session(&mut agent, &cwd).await;
+            let prompt = agent
+                .call(
+                    "session/prompt",
+                    json!({"sessionId": session,
+                "prompt": [{"type": "text", "text": "provider failure canary"}]}),
+                )
+                .await;
+            if version == 1 {
+                assert_eq!(prompt["error"]["code"], -32603, "missing provider error");
+                assert!(prompt["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("rejected")));
+            } else {
+                assert!(prompt.get("result").is_some());
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    while !agent.seen.iter().any(|frame| {
+                        frame["params"]["update"]["state"] == "idle"
+                            && frame["params"]["update"].get("stopReason").is_some()
+                    }) {
+                        let frame = agent
+                            .incoming
+                            .recv()
+                            .await
+                            .expect("agent closed before idle");
+                        agent.push(frame);
+                    }
+                })
+                .await
+                .expect("provider error never reached idle");
+                assert!(
+                    agent.seen.iter().any(|frame| {
+                        frame["params"]["update"]["error"]["message"]
+                            .as_str()
+                            .is_some_and(|message| message.contains("rejected"))
+                    }),
+                    "missing v2 error stop diagnostic"
+                );
+            }
+            let (stdout, stderr, status) = agent.close().await;
+            assert!(status.success(), "agent did not close cleanly");
+            assert_eq!(
+                mock.chat.load(Ordering::SeqCst),
+                if mode == "retry" { 2 } else { 1 }
+            );
+            let mut persisted = Vec::new();
+            collect_canary_state(state.path(), &config_file, &mut persisted);
+            assert!(
+                persisted.iter().any(|(path, _)| path
+                    .extension()
+                    .is_some_and(|extension| extension == "jsonl")),
+                "no durable session history was exercised"
+            );
+            for secret in [key, header, query] {
+                assert!(
+                    stdout.iter().all(|line| !line.contains(secret)),
+                    "v{version}/{mode} stdout exposed credential"
+                );
+                assert!(
+                    !stderr.contains(secret),
+                    "v{version}/{mode} stderr exposed credential"
+                );
+                assert!(
+                    persisted.iter().all(|(_, bytes)| !bytes
+                        .windows(secret.len())
+                        .any(|window| window == secret.as_bytes())),
+                    "v{version}/{mode} persisted credential"
+                );
+            }
+            println!("provider-error canary v{version}/{mode}: actual_http_requests={} wire+stderr+history safe", mock.chat.load(Ordering::SeqCst));
+        }
+    }
+}
+
+fn collect_canary_state(root: &Path, config_file: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_canary_state(&path, config_file, files);
+        } else if path != config_file {
+            files.push((path.clone(), std::fs::read(path).unwrap()));
+        }
+    }
+}
+
 struct Agent {
     child: Option<Child>,
     stdin: Option<std::process::ChildStdin>,
@@ -447,6 +589,7 @@ enum Script {
     Raw(String),
     Text(String),
     Hang,
+    ProviderError { stream: bool, retry: bool },
 }
 
 struct Mock {
@@ -546,6 +689,37 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
     mock.chat.fetch_add(1, Ordering::SeqCst);
     let script = mock.scripts.lock().unwrap().pop_front();
     match script {
+        Some(Script::ProviderError { stream, retry }) => {
+            let credential = |name: &str| {
+                headers
+                    .iter()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case(name)
+                            .then(|| value.trim().to_string())
+                    })
+                    .unwrap_or_default()
+            };
+            let auth = credential("authorization");
+            let private = credential("x-fixture-private");
+            assert_eq!(
+                auth, "Bearer K7",
+                "fixture must echo the actual request key"
+            );
+            assert_eq!(private, "fixture-header-private-731");
+            assert!(request.contains("credential=fixture-query-private-728"));
+            let error = json!({"error": {
+                "code": if retry { "server_error" } else { "authentication_error" },
+                "message": format!("rejected {auth} {private} {request}")
+            }});
+            if stream {
+                write_bytes(&mut socket, &sse_response(&sse(&[&error.to_string()]))).await
+            } else {
+                let body = error.to_string();
+                let response = format!("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                write_bytes(&mut socket, response.as_bytes()).await
+            }
+        }
         Some(Script::Hang) => {
             let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut [0; 16]).await;
             Ok(())

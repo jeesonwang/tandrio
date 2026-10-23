@@ -20,6 +20,7 @@ use crate::handle::{
     SamplerRuntimeConfig,
 };
 use crate::provider_error::{normalize_provider_error, truncate_provider_error_body};
+use crate::redact::ErrorRedactor;
 use crate::retry::{
     backoff_ms, classify_stream_payload, classify_with_retry_hint, to_error, RetryClass,
     MAX_RETRIES,
@@ -729,20 +730,17 @@ fn header_text(headers: &reqwest::header::HeaderMap, name: &str) -> Option<Strin
         .map(str::to_string)
 }
 
-/// Keep normalized overflow text when it fits, then cap what the shell shows.
-fn display_provider_body(
-    body: &str,
-    normalized_message: Option<&str>,
-    error_code: Option<&str>,
-) -> String {
-    let truncated = truncate_provider_error_body(body);
-    let phrase_survived = is_context_overflow_hint(&truncated, error_code);
-    if is_context_overflow_hint(body, error_code) && !phrase_survived {
-        if let Some(message) = normalized_message.filter(|message| !message.is_empty()) {
-            return truncate_provider_error_body(&format!("{message}\n{truncated}"));
+// Preserve a concise normalized overflow explanation ahead of a large echo.
+// This is still attempt-local raw text; redaction precedes the actual display cap.
+fn diagnostic_provider_body(body: &str, message: Option<&str>, code: Option<&str>) -> String {
+    if is_context_overflow_hint(body, code)
+        && !is_context_overflow_hint(&truncate_provider_error_body(body), code)
+    {
+        if let Some(message) = message.filter(|message| !message.is_empty()) {
+            return format!("{message}\n{body}");
         }
     }
-    truncated
+    body.to_string()
 }
 
 fn header_bool(headers: &reqwest::header::HeaderMap, name: &str) -> Option<bool> {
@@ -788,8 +786,11 @@ async fn run_request(
         return;
     }
 
+    let redactor = ErrorRedactor::from_config(&config);
     for attempt in 0..=MAX_RETRIES {
-        match do_attempt(&config, &client, &request_id, &request, &cancel, &event_tx).await {
+        // No provider error or retry text crosses the event boundary raw.
+        let outcome = do_attempt(&config, &client, &request_id, &request, &cancel, &event_tx).await;
+        match outcome {
             AttemptOutcome::Success(response) => {
                 terminal.complete(response);
                 return;
@@ -799,7 +800,7 @@ async fn run_request(
                 return;
             }
             AttemptOutcome::Fatal(error) => {
-                terminal.error(error);
+                terminal.error(redactor.error(error));
                 return;
             }
             AttemptOutcome::Retry {
@@ -807,6 +808,7 @@ async fn run_request(
                 retry_after_ms,
                 final_error,
             } => {
+                let final_error = redactor.error(final_error);
                 if attempt == MAX_RETRIES {
                     terminal.error(final_error);
                     return;
@@ -814,7 +816,9 @@ async fn run_request(
                 let _ = event_tx.send(SamplingEvent::Retrying {
                     request_id: request_id.clone(),
                     attempt: attempt + 1,
-                    reason,
+                    reason: crate::provider_error::truncate_provider_error_body(
+                        &redactor.text(&reason),
+                    ),
                 });
                 let delay = Duration::from_millis(backoff_ms(attempt, retry_after_ms));
                 tokio::select! {
@@ -921,15 +925,13 @@ async fn do_attempt(
             retry_after.as_deref(),
             should_retry,
         );
-        let stored =
-            display_provider_body(&body, normalized.message.as_deref(), error_code.as_deref());
+        // Classify the full raw body, then redact before the display cap at
+        // the request's event boundary. These values never leave the attempt.
+        let diagnostic =
+            diagnostic_provider_body(&body, normalized.message.as_deref(), error_code.as_deref());
         let error = || {
-            let error = to_error(class, status, &stored, error_code.clone(), should_retry);
-            // Display truncation must not change the shell's compact decision.
-            if context_overflow
-                && matches!(&error, SamplingError::Api { .. })
-                && !error.is_context_overflow_hint()
-            {
+            let error = to_error(class, status, &diagnostic, error_code.clone(), should_retry);
+            if context_overflow && !error.is_context_overflow_hint() {
                 SamplingError::ContextOverflow(Box::new(error))
             } else {
                 error

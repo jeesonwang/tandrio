@@ -1,5 +1,4 @@
 use crate::events::{is_context_overflow_hint, SamplingError};
-use crate::provider_error::truncate_provider_error_body;
 
 /// Provider-requested waits longer than this fail the attempt instead of sleeping.
 pub const MAX_SERVER_RETRY_DELAY_MS: u64 = 60_000;
@@ -208,9 +207,9 @@ pub fn to_error(
             let max_seconds = MAX_SERVER_RETRY_DELAY_MS.div_ceil(1000);
             SamplingError::Api {
                 status,
-                message: truncate_provider_error_body(&format!(
+                message: format!(
                     "Server requested {seconds}s retry delay (max: {max_seconds}s). {body}"
-                )),
+                ),
                 error_code,
                 should_retry: Some(false),
             }

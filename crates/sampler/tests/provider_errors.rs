@@ -38,7 +38,12 @@ fn cfg(server: &MockServer, backend: ApiBackend) -> SamplerConfig {
 }
 
 async fn sample(server: &MockServer, backend: ApiBackend) -> Vec<SamplingEvent> {
-    let handle = SamplerHandle::spawn(cfg(server, backend));
+    sample_config(cfg(server, backend)).await
+}
+
+async fn sample_config(config: SamplerConfig) -> Vec<SamplingEvent> {
+    let backend = config.api_backend;
+    let handle = SamplerHandle::spawn(config);
     let mut rx = handle.subscribe();
     handle.submit(
         "provider-error".into(),
@@ -285,4 +290,320 @@ async fn transient_stream_errors_never_replay_after_output_across_backends() {
             matches!(events.last(), Some(SamplingEvent::Error { error, .. }) if error.to_string().contains("upstream failed"))
         );
     }
+}
+
+#[tokio::test]
+async fn provider_http_errors_redact_actual_credentials_before_events() {
+    for backend in BACKENDS {
+        let server = MockServer::start().await;
+        let mut config = cfg(&server, backend);
+        config.api_key = Some("K7".into());
+        config.headers = vec![("x-private".into(), "Bearer hdr-private-728".into())];
+        config.query_params = vec![("token".into(), "query-private-913".into())];
+        config.base_url = format!("{}?old=base-private-614", server.uri());
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "error": {"message": "rejected K7 Bearer hdr-private-728 query-private-913 base-private-614"}
+            })))
+            .expect(1).mount(&server).await;
+        let events = sample_config(config).await;
+        assert_eq!(retries(&events), 0);
+        assert!(matches!(
+            events.last(),
+            Some(SamplingEvent::Error {
+                error: SamplingError::Auth { status: 401, .. },
+                ..
+            })
+        ));
+        let debug = format!("{events:?}");
+        for secret in [
+            "K7",
+            "hdr-private-728",
+            "query-private-913",
+            "base-private-614",
+        ] {
+            assert!(
+                !debug.contains(secret),
+                "provider error exposed a request credential"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn provider_stream_errors_redact_message_code_and_retry_reason() {
+    for backend in BACKENDS {
+        let server = MockServer::start().await;
+        let config = cfg(&server, backend);
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(stream_error(
+                        backend,
+                        "test-key",
+                        "temporarily unavailable test-key",
+                    )),
+            )
+            .expect(1)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(stream_error(
+                        backend,
+                        "authentication_error",
+                        "rejected test-key",
+                    )),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let events = sample_config(config).await;
+        assert_eq!(retries(&events), 1);
+        assert!(
+            !format!("{events:?}").contains("test-key"),
+            "stream event exposed a request credential"
+        );
+        let Some(SamplingEvent::Error { error, .. }) = events.last() else {
+            panic!("missing error")
+        };
+        assert!(!error.to_string().contains("test-key"));
+    }
+}
+
+#[tokio::test]
+async fn provider_error_redaction_preserves_overflow_classification() {
+    let server = MockServer::start().await;
+    let mut config = cfg(&server, ApiBackend::ChatCompletions);
+    config.api_key = Some("context_length_exceeded".into());
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"error": {
+            "code": "context_length_exceeded", "message": "rejected context_length_exceeded"
+        }})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let events = sample_config(config).await;
+    assert_eq!(retries(&events), 0);
+    let Some(SamplingEvent::Error { error, .. }) = events.last() else {
+        panic!("missing error")
+    };
+    assert!(error.is_context_overflow_hint());
+    assert!(error.to_string().starts_with("api 500:"));
+    assert!(!format!("{error:?}").contains("context_length_exceeded"));
+}
+
+#[tokio::test]
+async fn provider_transport_retry_errors_hide_credentials_in_url() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let server = MockServer::start().await;
+    let mut config = cfg(&server, ApiBackend::ChatCompletions);
+    config.base_url =
+        format!("http://url-user:url-password@{address}/private-url-token?secret=url-query");
+    let handle = SamplerHandle::spawn(config);
+    let mut rx = handle.subscribe();
+    handle.submit(
+        "transport".into(),
+        ConversationRequest::new(
+            ProviderScope::new(ApiBackend::ChatCompletions, "test", "test-model"),
+            vec![ConversationItem::user("hi")],
+            vec![],
+        ),
+    );
+    let event = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let SamplingEvent::Retrying { ref reason, .. } = event else {
+        panic!("expected retry")
+    };
+    assert!(reason.contains("error sending request"));
+    for secret in ["url-user", "url-password", "url-query", "private-url-token"] {
+        assert!(
+            !format!("{event:?}").contains(secret),
+            "transport event exposed request URL"
+        );
+    }
+    handle.cancel("transport");
+}
+
+#[tokio::test]
+async fn provider_configuration_debug_never_expands_credentials() {
+    let server = MockServer::start().await;
+    let mut config = cfg(&server, ApiBackend::ChatCompletions);
+    config.base_url =
+        "https://url-user:url-password@example.test/private-url-token?api_key=url-query".into();
+    config.headers = vec![("Authorization".into(), "Bearer header-credential".into())];
+    config.query_params = vec![("secret".into(), "query-credential".into())];
+    config.models_url = Some("https://example.test/models?key=models-credential".into());
+    let update = sampler::EndpointUpdate {
+        base_url: config.base_url.clone(),
+        api_key: config.api_key.clone(),
+        api_backend: config.api_backend,
+        auth_scheme: config.auth_scheme,
+        headers: config.headers.clone(),
+        query_params: config.query_params.clone(),
+        model: config.model.clone(),
+        context_window: config.context_window,
+        max_completion_tokens: config.max_completion_tokens,
+        context_window_overridden: true,
+        max_completion_tokens_overridden: true,
+        model_discovery: false,
+        models_url: config.models_url.clone(),
+        models_inherit_request_config: false,
+        include_stream_options: true,
+        accepts_images: true,
+    };
+    for debug in [format!("{config:?}"), format!("{update:?}")] {
+        for secret in [
+            "test-key",
+            "url-user",
+            "url-password",
+            "private-url-token",
+            "url-query",
+            "header-credential",
+            "query-credential",
+            "models-credential",
+        ] {
+            assert!(
+                !debug.contains(secret),
+                "configuration Debug exposed credential"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn provider_error_redacts_encoded_and_truncated_credentials() {
+    for backend in BACKENDS {
+        let server = MockServer::start().await;
+        let mut config = cfg(&server, backend);
+        let key = "private-quoted-\"-slash-\\-token";
+        let query = "private/query +value=secret";
+        config.api_key = Some(key.into());
+        config.query_params = vec![("token".into(), query.into())];
+        let quoted = serde_json::to_string(key).unwrap();
+        let quoted = serde_json::to_string(&quoted).unwrap();
+        let encoded = "private%2Fquery+%2Bvalue%3Dsecret";
+        let mut message = format!("credential {key} {quoted} {encoded}; ");
+        message.push_str(&"padding ".repeat(600));
+        message.push_str(key);
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_json(json!({"error": {"message": message}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let events = sample_config(config).await;
+        let Some(SamplingEvent::Error { error, .. }) = events.last() else {
+            panic!("missing error")
+        };
+        let debug = format!("{events:?}");
+        for secret in ["private-quoted-", encoded] {
+            assert!(!debug.contains(secret), "encoded secret survived redaction");
+        }
+        assert!(error.to_string().contains("[truncated"));
+    }
+}
+
+#[test]
+fn provider_stream_fault_debug_does_not_expose_raw_body() {
+    let mut acc = sampler::ChatCompletionsAccumulator::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "test-model",
+    ));
+    acc.apply_chunk(&json!({"error": {"message": "raw-provider-credential"}}));
+    assert!(acc.fault.is_some());
+    assert!(!format!("{:?}", acc.fault).contains("raw-provider-credential"));
+}
+
+#[tokio::test]
+async fn provider_error_redaction_leaves_normal_model_output_intact() {
+    let server = MockServer::start().await;
+    let backend = ApiBackend::ChatCompletions;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(completed_text(backend).replace("text", "test-key")),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let events = sample(&server, backend).await;
+    assert!(
+        matches!(events.last(), Some(SamplingEvent::Completed {response, ..}) if response.text() == "test-key")
+    );
+}
+
+#[tokio::test]
+async fn provider_error_redacts_secret_crossing_the_display_cap() {
+    let server = MockServer::start().await;
+    let mut config = cfg(&server, ApiBackend::ChatCompletions);
+    config.api_key = Some("partial-secret-crossing-the-cap".into());
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401).set_body_string(format!(
+            "{}partial-secret-crossing-the-cap",
+            "p".repeat(3990)
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let events = sample_config(config).await;
+    assert!(
+        !format!("{events:?}").contains("partial-"),
+        "credential prefix survived the display cap"
+    );
+}
+
+#[tokio::test]
+async fn provider_error_redacts_unicode_json_and_mixed_percent_escapes() {
+    for (credential, echo) in [("A/B=C", "A%2fB%3DC"), ("中密钥", r"\u4e2d\u5bc6\u94a5")] {
+        let server = MockServer::start().await;
+        let mut config = cfg(&server, ApiBackend::ChatCompletions);
+        config.query_params = vec![("token".into(), credential.into())];
+        let body = format!(r#"{{"error":{{"message":"rejected {echo}"}}}}"#);
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401).set_body_string(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let events = sample_config(config).await;
+        let Some(SamplingEvent::Error { error, .. }) = events.last() else {
+            panic!("missing error")
+        };
+        assert!(
+            !error.to_string().contains(echo),
+            "encoded request secret survived redaction"
+        );
+    }
+}
+
+#[tokio::test]
+async fn provider_http_errors_redact_one_character_credentials() {
+    let server = MockServer::start().await;
+    let mut config = cfg(&server, ApiBackend::ChatCompletions);
+    config.api_key = Some("$".into());
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("rejected $"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let events = sample_config(config).await;
+    assert!(matches!(
+        events.last(),
+        Some(SamplingEvent::Error {
+            error: SamplingError::Auth { status: 401, .. },
+            ..
+        })
+    ));
+    assert!(!format!("{events:?}").contains('$'));
 }

@@ -69,7 +69,7 @@ pub fn derive_provider_scope(
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SamplerConfig {
     pub base_url: String,
     pub api_key: Option<String>,
@@ -98,6 +98,12 @@ pub struct SamplerConfig {
     pub generation: u64,
     /// Read-only runtime fact. Must match `api_backend` and `model`.
     pub provider_scope: ProviderScope,
+}
+
+impl std::fmt::Debug for SamplerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SamplerConfig(<redacted>)")
+    }
 }
 
 impl SamplerConfig {
