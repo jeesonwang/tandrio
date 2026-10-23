@@ -27,8 +27,8 @@
 |---|---|
 |1|sampler actor/events/retry/stream 错误边界、对应回归；必要 protocol neutral 错误 DTO |
 |2|nanobuild config/acp_factory/acp_auth/acp_login/main、ACP auth_wire/auth、进程/PTY测试 |
-|3|acp session/agent/subagents/projection/resources/session_lifecycle 及受影响 shell 中立回执接口、对应测试 |
-|4|vendor SDK incoming/outgoing/batch、acp sdk_transport/transport/gateway/limits 及预算测试 |
+|3|acp session/agent/subagents/projection/resources/session_lifecycle，SDK/gateway 最小真实终止确认接口及受影响 shell 中立回执接口、对应测试 |
+|4|vendor SDK incoming/outgoing/batch、acp sdk_transport/transport/gateway/limits、protocol 共享预算、typed handler 所有权接缝及 sampler HTTP 缓冲边界和预算测试 |
 |5|acp client_terminal/resources、必要 tools/mcp helper 生命周期接口、terminal测试 |
 |6|tools backends、acp client_fs/gateway/factory、mcp workspace transport、nanobuild config/acp_factory/service、后端测试 |
 |7|tools interaction/pattern/ask_user、acp interaction、mcp interaction/scope/client/transport，真实反向交互测试 |
@@ -37,32 +37,32 @@
 
 ## Task 1: provider 错误去密（ACP-01）
 
-- [ ] 复核 401 合成 key 复现与 sampler→shell→ACP 错误路径，确认 HTTP/stream/retry/transport/error_code/Debug 的公开与内部边界。
-- [ ] 在自然错误边界增加 RED 回归：v1/v2、短key/headers/query/URL、in-band stream、retry、持久化与高日志等级均不泄漏；保留 status、retry、context overflow 语义。
-- [ ] 实现 protocol-neutral 去密，避免只修 v1 RPC 或仅过滤单一固定 canary；不让完整原错误进入 durable state 后才脱敏显示。
-- [ ] 跑受影响 sampler/shell/acp 测试及实际 fixture canary，审核后提交。
+- [x] 复核 401 合成 key 复现与 sampler→shell→ACP 错误路径，确认 HTTP/stream/retry/transport/error_code/Debug 的公开与内部边界。
+- [x] 在自然错误边界增加 RED 回归：v1/v2、短key/headers/query/URL、in-band stream、retry、持久化与高日志等级均不泄漏；保留 status、retry、context overflow 语义。
+- [x] 实现 protocol-neutral 去密，避免只修 v1 RPC 或仅过滤单一固定 canary；不让完整原错误进入 durable state 后才脱敏显示。
+- [x] 跑受影响 sampler/shell/acp 测试及实际 fixture canary，审核后提交。
 
 ## Task 2: 可启动、可认证的实际入口（ACP-02/03/15）
 
 - [ ] 无key的空HOME及缺key配置 initialize v1/v2 成功且零HTTP；login准确报 AuthRequired，不建sampler假成功。
-- [ ] AppCredentialSource 的 NotFound 与启动 loader 一致，保留其他I/O错误；真实纯环境凭据登录成功，不写入假配置。
+- [ ] AppCredentialSource 的 NotFound 与启动 loader 一致，保留其他I/O错误；真实纯环境凭据登录成功，不写入假配置。ACP启动前解析错误/非法URL/TOML源片段不得回显API key等秘密，诊断保留安全类别。
 - [ ] 生产广告 terminal args 与原 `--acp --acp-state-dir` 等支持参数组合原样可用；严格规范化、隐私、显式save和原CLI互斥保持。
-- [ ] 用实际 initialize 返回参数执行PTY，覆盖 Unicode/backspace/EOF/cancel、配置并发保存；审核后提交。
+- [ ] 用实际 initialize 返回参数执行PTY，覆盖 Unicode/backspace/EOF/cancel、配置并发保存；在session/new/list副作用前提供真实AuthRequired门，让现有IDE触发标准authenticate，再允许操作；不得自动login绕过连接撤销。审核后提交。
 
 ## Task 3: 写出回执、batch、子会话与 journal（ACP-04/06/12/13/14）
 
 - [ ] 同batch两session /help/prompt 不依赖10秒超时推进；gate仅保护精确response绑定/提交，不持锁等batchflush。
 - [ ] 最终response及fork/resume写出超时保留 TurnLease/lifecycle guard/tickets/source credit，实际写出或确认关闭才清理并释放；close可重试。
-- [ ] SourceCursor 开始/终态提交与出站 admission 事务一致，失败重试不丢开始、正文、终态、不重复journal。
-- [ ] child journal 持续失败时 payload 保额/背压/停止，绝不无账本增长；修复串行失败的关联回归并加确定性writer gates。
-- [ ] 实际SDK v1/v2故障/重试/batch测试与真实stdio probe，审核后提交。
+- [ ] SourceCursor 开始/终态提交与出站 admission 事务一致，按现有exact EventWriteToken重入且缓存译码/后缀，失败重试不丢开始、正文、终态、不重复journal；child receipt随实际tickets保留至Written或真实终止。
+- [ ] child/public journal在notify前预留payload；成功通知后入队不可再失败，append失败保额并停止消费；不能靠归还source credit制造免费副本。消除ForegroundShare mem::forget，以Weak service边界的可释放pending owner同时持TurnGuard/TurnLease/setup，close重入不互锁。
+- [ ] 最小增加由物理writer完成所有者发布的TransportTermination/receipt确认；取消请求、incoming EOF、Future Drop均不等于writer终止，physical poll_close Pending时必须保额。实际SDK v1/v2故障/重试/batch测试与真实stdio probe，审核后提交。
 
 ## Task 4: SDK 全路径内容预算（ACP-05、D04/D31等报告关联项）
 
 - [ ] 为真实raw读取、解析Value/batch、内部排队、自动错误、响应聚合、编码副本建立同一预算所有权，分配前预留；扫描/解析成本有界。
 - [ ] 不用脱离生产hook的手动charge单测，不把128MiB frame替代512MiB总预算；确认取消/控制流不会被满额正文饿死。
 - [ ] 小限额确定性RED/GREEN与最大合法图片实际SDK帧、密集batch、慢writer、取消/EOF、短写、关闭重试和内存峰值证据。
-- [ ] 修复本任务涉及的泄漏、无界map/queue、虚假refund/flush；审核后提交。
+- [ ] 修复本任务涉及的泄漏、无界map/queue、虚假refund/flush；实际 receipt owner 可退休的完成metadata、控制解析额度都纳入同一总账。sampler 非200/请求编码副本同样在实际分配前预算，保持Task1分类与去密。审核后提交。
 
 ## Task 5: 终端命令时限与确认清理（ACP-07/08）
 
@@ -94,6 +94,6 @@
 
 - [ ] 使用隔离IDE profile真实UI发prompt，完成v1文本/工具/4权限/取消/未保存文件/终端/模型/思考/load-resume；v2官方SDK全生命周期，不伪造IDE支持。
 - [ ] 读取已有配置凭据仅在受控进程内实际provider验证文本/工具/图片/thinking，证据不含密钥/payload；客户端不支持的能力实际验证fallback。
-- [ ] 共享terminal-only及远端helper真实临时部署/收发/断线/清理，记录客户端版本与实际caps。
+- [ ] 共享terminal-only及非共享namespace的helper真实临时部署/收发/断线/清理，记录客户端版本与实际caps。用户已指定使用本机Docker Linux容器替代144外部主机；Agent不得靠本机同名路径证明容器权限，service/helper在容器内真实执行。
 - [ ] 更新全部24组逐条方法/字段/caps/运行时/测试/interop矩阵，补齐Task1-8引入或遗留缺口；重复原全workspace质量门。
 - [ ] 最后独立整分支审核，修复确认问题后精确重验；全部完成才更新原计划完成状态，保留工作树，不推送/合并。
