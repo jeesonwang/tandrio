@@ -220,13 +220,14 @@ async fn authentication_and_provider_isolation() {
     let empty = Arc::new(MemSource(Mutex::new(BTreeMap::new())));
     let (mut missing, _) = connected(empty, "named", None).await;
     missing.initialize().await;
-    let missing_credentials = missing
+    let invalid_provider = missing
         .call(
             "authenticate",
             serde_json::json!({"methodId": "configured_credentials"}),
         )
         .await;
-    assert_eq!(missing_credentials["error"]["code"], -32000);
+    // This source explicitly reports InvalidProvider, not missing credentials.
+    assert_eq!(invalid_provider["error"]["code"], -32602);
     let bad_method = missing
         .call("authenticate", serde_json::json!({"methodId": "terminal"}))
         .await;
@@ -545,4 +546,48 @@ async fn absent_file_id_logs_in_from_current_discovery_missing_key_does_not() {
     let stale = task.await.unwrap();
     assert_eq!(stale, Err(WireAuthError::AuthRequired));
     assert!(!late.has_grant("late"));
+}
+
+#[tokio::test]
+async fn prepare_login_preserves_source_errors_after_discovery() {
+    struct ChangingSource {
+        reloads: AtomicUsize,
+        after_discovery: AuthError,
+    }
+    impl CredentialSource for ChangingSource {
+        fn reload(&self, id: &str) -> Result<CredentialState, AuthError> {
+            if id == "startup" {
+                return Err(AuthError::AuthRequired);
+            }
+            assert_eq!(id, "fresh");
+            if self.reloads.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(AuthError::AuthRequired)
+            } else {
+                Err(self.after_discovery)
+            }
+        }
+    }
+    let mut mismatches = Vec::new();
+    for error in [AuthError::InvalidConfiguration, AuthError::Unavailable] {
+        let source = Arc::new(ChangingSource {
+            reloads: AtomicUsize::new(0),
+            after_discovery: error,
+        });
+        let auth = ConnectionAuth::new(
+            source.clone(),
+            "startup",
+            Arc::new(CatalogAccess::default()),
+        )
+        .unwrap();
+        let url = models_server(r#"{"data":[{"id":"discovered-model"}]}"#.into(), None).await;
+        auth.replace_provider("fresh", "chat_completions", &url, vec![])
+            .unwrap();
+        let result = auth.prepare_login(CONFIGURED_CREDENTIALS).await;
+        assert_eq!(source.reloads.load(Ordering::SeqCst), 2);
+        assert!(!auth.has_any_grant());
+        if result != Err(error) {
+            mismatches.push(format!("expected {error:?}, got {result:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

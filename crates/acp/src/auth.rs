@@ -174,15 +174,14 @@ impl ConnectionAuth {
     /// Explicit login prepare. Discovery may run; this does not grant.
     pub async fn prepare_login(&self, method: &str) -> Result<String, AuthError> {
         let provider = self.select_login_target(method)?;
-        if self.peek_load(&provider).is_ok() {
-            return Ok(provider);
+        match self.peek_load(&provider) {
+            Ok(()) => return Ok(provider),
+            Err(AuthError::AuthRequired) => {}
+            Err(error) => return Err(error),
         }
         self.discover_provider(&provider).await?;
-        if self.peek_load(&provider).is_ok() {
-            Ok(provider)
-        } else {
-            Err(AuthError::AuthRequired)
-        }
+        self.peek_load(&provider)?;
+        Ok(provider)
     }
     pub fn commit_login(&self, provider: &str) -> Result<(), AuthError> {
         let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;

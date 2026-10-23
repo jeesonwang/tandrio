@@ -239,3 +239,52 @@ fn invalid_mcp_configuration_diagnostic_does_not_disclose_secret_values() {
     assert!(!stderr.contains("MCP_STARTUP_SECRET"), "{stderr}");
     assert!(stderr.contains("MCP") || stderr.contains("mcp"));
 }
+
+#[test]
+fn login_reload_preserves_configuration_and_io_errors_without_http() {
+    let mut mismatches = Vec::new();
+    for v in [1, 2] {
+        for (case, expected) in [
+            ("toml", -32602),
+            ("url", -32602),
+            ("directory", -32603),
+            ("missing", -32000),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+            config(home.path(), &format!("base_url={endpoint:?}\n"));
+            let mut agent = Agent::spawn(home.path(), None);
+            let init = agent.init(v);
+            assert!(init.get("result").is_some(), "v{v} {case}: {init}");
+            let path = home.path().join(".nanobuild/config.toml");
+            match case {
+                "toml" => config(home.path(), "api_key=\"RELOAD_SECRET_CANARY\" invalid"),
+                "url" => config(home.path(), "api_key=\"RELOAD_SECRET_CANARY\"\nbase_url=\"ftp://user:RELOAD_SECRET_CANARY@example.invalid/v1\""),
+                "directory" => {
+                    std::fs::remove_file(&path).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                }
+                "missing" => std::fs::remove_file(&path).unwrap(),
+                _ => unreachable!(),
+            }
+            let response = agent.call(login(v), json!({"methodId":"configured_credentials"}));
+            let stderr = agent.close();
+            assert!(
+                !response.to_string().contains("RELOAD_SECRET_CANARY"),
+                "{response}"
+            );
+            assert!(!stderr.contains("RELOAD_SECRET_CANARY"), "{stderr}");
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "v{v} {case}: initialize/login must not request a model or discovery"
+            );
+            if response["error"]["code"] != expected {
+                mismatches.push(format!("v{v} {case}: expected {expected}, got {response}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
