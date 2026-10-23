@@ -787,3 +787,77 @@ async fn provider_error_redacts_backslashes_at_json_string_boundaries() {
         }
     }
 }
+
+#[tokio::test]
+async fn provider_error_omits_json_numbers_before_they_can_reveal_credentials() {
+    for backend in BACKENDS {
+        for key in [
+            "7312345678901234.00",
+            "7312345678901234",
+            "-7312345678901234",
+            "7.312345678901234e15",
+            "-7.312345678901234E+15",
+            "0.7312345678901234",
+            "-0.7312345678901234",
+            "18446744073709551615",
+            "18446744073709551616",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "7.312345678901234e307",
+            "7.312345678901234e400",
+        ] {
+            let server = MockServer::start().await;
+            let mut config = cfg(&server, backend);
+            config.api_key = Some(key.into());
+            Mock::given(method("POST"))
+                .respond_with(move |request: &wiremock::Request| {
+                    let expected = format!("Bearer {key}");
+                    assert_eq!(request.headers.get("authorization").unwrap(), expected.as_str());
+                    let received = request.headers.get("authorization").unwrap().to_str().unwrap().strip_prefix("Bearer ").unwrap();
+                    let body = format!(r#"{{"error":{{"message":"rejected","credential":{received},"diagnosticCount":19,"enabled":true,"missing":null}}}}"#);
+                    ResponseTemplate::new(401).set_body_string(body)
+                })
+                .expect(1).mount(&server).await;
+            let events = sample_config(config).await;
+            assert_eq!(retries(&events), 0);
+            let Some(SamplingEvent::Error {
+                error:
+                    SamplingError::Auth {
+                        status: 401,
+                        message,
+                    },
+                ..
+            }) = events.last()
+            else {
+                panic!("missing typed auth error")
+            };
+            // Finite parsed numbers are all omitted, including non-credential
+            // numeric diagnostics. Unrepresentable JSON numbers fail closed.
+            if let Ok(projected) = serde_json::from_str::<serde_json::Value>(message) {
+                for field in ["credential", "diagnosticCount"] {
+                    assert!(
+                        projected["error"][field]
+                            .as_str()
+                            .is_some_and(|text| text.contains("omitted")),
+                        "numeric diagnostic was published after lossy parsing"
+                    );
+                }
+                assert_eq!(projected["error"]["enabled"], true);
+                assert!(projected["error"]["missing"].is_null());
+            } else {
+                assert!(message.contains("diagnostic omitted"));
+            }
+            for prefix in [
+                "7312345678901234",
+                "7.312345678901234",
+                "1844674407370955",
+                "922337203685477",
+            ] {
+                assert!(
+                    !message.contains(prefix),
+                    "numeric credential prefix survived projection"
+                );
+            }
+        }
+    }
+}

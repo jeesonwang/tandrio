@@ -273,6 +273,7 @@ async fn provider_errors_never_publish_or_persist_request_secrets() {
             "slash_internal",
             "slash_unicode",
             "slash_nested",
+            "numeric_scalar",
         ] {
             let state = tempfile::tempdir().unwrap();
             let cwd = state.path().join("workspace");
@@ -282,9 +283,12 @@ async fn provider_errors_never_publish_or_persist_request_secrets() {
                 "slash_leading" => r"\boundary-private-903",
                 "slash_internal" => r"boundary-\n-private-903",
                 "slash_unicode" => r"boundary-\u0037-private-903\",
+                "numeric_scalar" => "7312345678901234.00",
                 _ => "K7",
             };
-            let scripts = if mode.starts_with("slash_") {
+            let scripts = if mode == "numeric_scalar" {
+                vec![Script::NumericProviderError { key: key.into() }]
+            } else if mode.starts_with("slash_") {
                 vec![Script::BoundaryProviderError {
                     key: key.into(),
                     nested: mode == "slash_nested",
@@ -405,6 +409,7 @@ async fn provider_errors_never_publish_or_persist_request_secrets() {
                 r"K\\u0037",
                 "private%7E*token%2Bvalue",
                 "private-903",
+                "7312345678901234",
             ] {
                 assert!(
                     stdout.iter().all(|line| !line.contains(secret)),
@@ -641,6 +646,9 @@ enum Script {
         nested: bool,
         unicode: bool,
     },
+    NumericProviderError {
+        key: String,
+    },
 }
 
 struct Mock {
@@ -740,6 +748,21 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
     mock.chat.fetch_add(1, Ordering::SeqCst);
     let script = mock.scripts.lock().unwrap().pop_front();
     match script {
+        Some(Script::NumericProviderError { key }) => {
+            let auth = headers
+                .iter()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim())
+                })
+                .expect("actual authorization");
+            assert_eq!(auth, format!("Bearer {key}"));
+            let received = auth.strip_prefix("Bearer ").unwrap();
+            let body = format!(r#"{{"error":{{"message":"rejected","credential":{received}}}}}"#);
+            let response = format!("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            write_bytes(&mut socket, response.as_bytes()).await
+        }
         Some(Script::BoundaryProviderError {
             key,
             nested,

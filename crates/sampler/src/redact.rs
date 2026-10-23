@@ -192,6 +192,12 @@ impl ErrorRedactor {
         }
         match value {
             Value::String(text) => self.project_text(&text, depth + 1).map(Value::String),
+            // Value has already discarded the numeric token's exact spelling
+            // and possibly precision. Never publish a lossy credential prefix
+            // or guess equivalents; typed HTTP/retry fields live elsewhere.
+            Value::Number(_) => Ok(Value::String(
+                "[provider numeric diagnostic omitted]".into(),
+            )),
             Value::Array(values) => values
                 .into_iter()
                 .map(|value| self.project_json(value, depth + 1))
