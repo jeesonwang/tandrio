@@ -33,10 +33,10 @@ use tracing::{Id, Metadata, Subscriber};
 use crate::acp_auth::AppCredentialSource;
 use crate::cli::{acp_conflict, Cli};
 use crate::config::{
-    load_acp_config, print_config_error, session_policy_from_app_config, AppConfig, EnvSnapshot,
-    HelperBinding, WorkspaceProfileConfig,
+    load_acp_config, session_policy_from_app_config, AppConfig, EnvSnapshot, HelperBinding,
+    WorkspaceProfileConfig,
 };
-use crate::{load_startup_config, print_mcp_diagnostics};
+use crate::load_startup_config;
 
 pub struct NanobuildSessionFactory {
     cfg: AppConfig,
@@ -552,7 +552,7 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
     let cfg = match load_startup_config(&cli, &env, Some(&state_dir)) {
         Ok(cfg) => cfg,
         Err(error) => {
-            print_config_error(&error);
+            print_acp_config_error(&error);
             return 2;
         }
     };
@@ -561,18 +561,24 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
     let acp_cfg = match load_acp_config(text.as_deref(), &state_dir, config_file.parent()) {
         Ok(cfg) => cfg,
         Err(error) => {
-            print_config_error(&error);
+            print_acp_config_error(&error);
             return 2;
         }
     };
     let profile = match acp_cfg.active() {
         Ok(profile) => profile.clone(),
         Err(error) => {
-            print_config_error(&error);
+            print_acp_config_error(&error);
             return 2;
         }
     };
-    print_mcp_diagnostics(&cfg.mcp_diagnostics);
+    if !cfg.mcp_diagnostics.is_empty() {
+        // Typed MCP parser diagnostics can include unparsed env/header values.
+        eprintln!(
+            "ACP configuration: ignored {} invalid MCP server configurations",
+            cfg.mcp_diagnostics.len()
+        );
+    }
     let secrets = secret_values(&cfg);
     let _tracing = install_stderr_tracing(secrets.clone());
     let permission_mode = if cli.bypass {
@@ -615,7 +621,7 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
         },
     );
     let auth = match gateway.install_auth(
-        Arc::new(AppCredentialSource::new(Some(config_file), cli)),
+        Arc::new(AppCredentialSource::new(Some(config_file.clone()), cli)),
         &cfg.route_name,
     ) {
         Ok(auth) => auth,
@@ -625,6 +631,7 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
         }
     };
     factory.install_sampling_access(auth);
+    gateway.set_terminal_login_config(config_file);
     gateway.set_terminal_login_ready(true);
     let helper = if let Some(binding) = &acp_cfg.helper {
         if let Some(root) = &binding.shared_root {
@@ -861,4 +868,26 @@ fn process_alive(pid: u32) -> bool {
 #[cfg(not(unix))]
 fn process_alive(_pid: u32) -> bool {
     false
+}
+
+// Startup has no parsed secret inventory yet: emit categories, never parser sources.
+fn print_acp_config_error(error: &crate::config::ConfigError) {
+    use crate::config::ConfigError;
+    let category = match error {
+        ConfigError::InvalidToml => "invalid TOML",
+        ConfigError::BadBaseUrl(_) => "invalid base_url",
+        ConfigError::BadModelsUrl(_) => "invalid models_url",
+        ConfigError::BadApi(_) => "invalid API backend",
+        ConfigError::BadAuthScheme(_) => "invalid authentication scheme",
+        ConfigError::BadHeader(_) => "invalid header",
+        ConfigError::MissingApiKey | ConfigError::MissingEnvVar { .. } => "missing credentials",
+        ConfigError::BadPermissionRule(_) => "invalid permission rule",
+        ConfigError::BadWritableRoot(_) => "invalid writable root",
+        ConfigError::UnknownModel(_) | ConfigError::AmbiguousModel { .. } => {
+            "invalid model selection"
+        }
+        ConfigError::BadAcp(_) => "invalid ACP settings",
+        ConfigError::StartupFailed(_) => "configuration unavailable",
+    };
+    eprintln!("invalid ACP configuration: {category}");
 }

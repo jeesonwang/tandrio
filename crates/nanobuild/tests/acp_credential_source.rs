@@ -806,3 +806,65 @@ fn fix1_implicit_default_without_explicit_models_keeps_model_synthesis() {
 fn fix1_selected_typed_model_drop_cannot_silently_reduce_authorized_models() {
     fix1_rejects_selected("providers=[{id='alpha',base_url='https://alpha.invalid/v1',api_key='KEY_CANARY',models=[{id='m'},{id='other',reasoning='INVALID_TYPE_CANARY'}]}]");
 }
+
+#[test]
+fn missing_file_is_an_empty_source_but_other_io_errors_remain_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing.toml");
+    let source = loader(&path, Some("ENV_ONLY"));
+    assert_eq!(source.known_providers().unwrap(), vec!["default"]);
+    assert!(source.reload("default").is_ok());
+    assert!(!path.exists());
+    assert_eq!(
+        loader(&path, None).reload("default").unwrap_err(),
+        AuthError::AuthRequired
+    );
+    assert_eq!(
+        loader(dir.path(), Some("ENV_ONLY"))
+            .reload("default")
+            .unwrap_err(),
+        AuthError::Unavailable
+    );
+}
+#[test]
+fn known_providers_preserves_metadata_without_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[[providers]]\nid=\"alpha\"\nbase_url=\"https://example.invalid/v1\"\nauth_scheme=\"bearer\"\napi_key_env=\"NANOBUILD_TASK2_ABSENT\"\nmodels=[{id=\"m\"}]\n").unwrap();
+    let source = loader(&path, None);
+    assert_eq!(source.known_providers().unwrap(), vec!["alpha"]);
+    assert_eq!(source.reload("alpha").unwrap_err(), AuthError::AuthRequired);
+}
+
+#[test]
+fn acp_startup_defers_credentials_without_changing_auth_or_metadata_and_tui_stays_strict() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".nanobuild/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "provider=\"alpha\"\n[[providers]]\nid=\"alpha\"\napi=\"messages\"\nbase_url=\"https://example.invalid/v1\"\napi_key_env=\"NANOBUILD_TASK2_ABSENT\"\nenv_http_headers={X-Auth=\"NANOBUILD_TASK2_HEADER_ABSENT\"}\nmodels=[{id=\"m\",context_window=12345,max_completion_tokens=456}]\n").unwrap();
+    let acp_cli = Cli::try_parse_from(["nanobuild", "--acp"]).unwrap();
+    let cfg = nanobuild::load_startup_config(&acp_cli, &EnvSnapshot::default(), Some(home.path()))
+        .unwrap();
+    assert_eq!(cfg.auth, protocol::AuthScheme::XApiKey);
+    assert!(cfg.api_key.is_none());
+    assert_eq!(cfg.route_name, "alpha");
+    assert_eq!(cfg.context_window, 12345);
+    assert_eq!(cfg.max_completion_tokens, 456);
+    assert_eq!(
+        loader(&path, None).known_providers().unwrap(),
+        vec!["alpha"]
+    );
+    assert_eq!(
+        loader(&path, None).reload("alpha").unwrap_err(),
+        AuthError::AuthRequired
+    );
+    assert!(
+        nanobuild::load_startup_config(&cli(), &EnvSnapshot::default(), Some(home.path())).is_err()
+    );
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(
+        nanobuild::load_startup_config(&acp_cli, &EnvSnapshot::default(), Some(home.path()))
+            .is_err()
+    );
+}

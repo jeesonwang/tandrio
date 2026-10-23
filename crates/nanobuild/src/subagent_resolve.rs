@@ -14,8 +14,7 @@ use toml_edit::{ImDocument, InlineTable, Item, Table, Value};
 
 use crate::cli::Cli;
 use crate::config::{
-    config_path, load_config_with_dir, resolve_header_maps, AppConfig, ConfigError, EnvSnapshot,
-    ProviderCatalog,
+    config_path, resolve_header_maps, AppConfig, ConfigError, EnvSnapshot, ProviderCatalog,
 };
 
 /// Load config the way `run` does. A file that was actually read keeps its path
@@ -31,7 +30,12 @@ pub fn load_startup_config(
             let parent = path.parent().map(PathBuf::from);
             match std::fs::read_to_string(&path) {
                 Ok(text) => (Some(text), parent, Some(path)),
-                Err(_) => (None, parent, None),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, parent, None),
+                Err(_) => {
+                    return Err(ConfigError::StartupFailed(
+                        "configuration file is unavailable".into(),
+                    ))
+                }
             }
         }
         None => (None, None, None),
@@ -62,7 +66,13 @@ fn load_with_source(
     config_dir: Option<&Path>,
     source_path: Option<&Path>,
 ) -> Result<AppConfig, ConfigError> {
-    let mut cfg = load_config_with_dir(cli, env, text, config_dir)?;
+    let policy = if cli.acp {
+        crate::config::CredentialPolicy::AllowMissingCredentials
+    } else {
+        crate::config::CredentialPolicy::RequireCredentials
+    };
+    let mut cfg =
+        crate::config::load_config_with_dir_with_policy(cli, env, text, config_dir, policy)?;
     if let Some(text) = text {
         if let Some(path) = source_path {
             cfg.subagent_origins = file_origins(text, path, &cfg, env, cli);

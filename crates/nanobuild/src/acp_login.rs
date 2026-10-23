@@ -33,67 +33,104 @@ pub fn run_public_login(cli: &Cli) -> i32 {
 }
 
 pub fn normalize_terminal_args(args: &[OsString]) -> Result<LoginRequest, String> {
-    let mut config = None;
-    let mut provider = None;
+    use clap::Parser;
+    let rejected = || "terminal login rejected a conflicting or unknown argument".to_string();
+    let mut values = std::collections::BTreeMap::<String, OsString>::new();
+    let mut flags = std::collections::BTreeSet::<String>::new();
+    let mut worker = 0;
     let mut index = 1;
     while index < args.len() {
-        let arg = args[index].to_string_lossy();
-        if arg == "--pattern-worker"
-            || arg == "--acp-login"
-            || arg == "-p"
-            || arg == "--print"
-            || arg == "--resume"
-            || arg.starts_with("--resume=")
-        {
-            return Err("terminal login rejected a conflicting argument".into());
-        }
-        if arg == "--acp" || arg == TERMINAL_LOGIN_ARG {
+        let arg = args[index].to_str().ok_or_else(rejected)?;
+        if arg == TERMINAL_LOGIN_ARG {
+            worker += 1;
             index += 1;
             continue;
         }
-        let (name, inline) = if let Some((name, value)) = arg.split_once('=') {
-            (name.to_string(), Some(value.to_string()))
-        } else {
-            (arg.to_string(), None)
+        let (name, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        let name = match name {
+            "--yolo" | "--always-approve" => "--bypass",
+            other => other,
         };
+        if matches!(name, "--acp" | "--bypass" | "--accept-edits") {
+            if inline.is_some() {
+                return Err(rejected());
+            }
+            flags.insert(name.into());
+            index += 1;
+            continue;
+        }
+        if !matches!(
+            name,
+            "--config"
+                | "--provider"
+                | "--acp-state-dir"
+                | "--api"
+                | "--base-url"
+                | "--model"
+                | "--context-window"
+                | "--max-completion-tokens"
+                | "--auto-compact-threshold"
+                | "--max-turns"
+        ) {
+            return Err(rejected());
+        }
         let value = match inline {
-            Some(value) => value,
+            Some(value) => OsString::from(value),
             None => {
                 index += 1;
-                args.get(index)
-                    .ok_or_else(|| "terminal login is missing a value".to_string())?
-                    .to_string_lossy()
-                    .into_owned()
+                args.get(index).cloned().ok_or_else(rejected)?
             }
         };
-        match name.as_str() {
-            "--config" => assign(&mut config, value)?,
-            "--provider" => assign(&mut provider, value)?,
-            "--api" | "--base-url" | "--model" => {}
-            _ => return Err("terminal login rejected an unknown argument".into()),
+        if let Some(existing) = values.get(name) {
+            if existing != &value {
+                return Err(rejected());
+            }
+        } else {
+            values.insert(name.into(), value);
         }
         index += 1;
     }
-    let provider = provider.ok_or_else(|| "terminal login requires one provider".to_string())?;
-    let config = config.ok_or_else(|| "terminal login requires --config".to_string())?;
-    if provider.trim().is_empty() || provider != provider.trim() {
-        return Err("invalid provider".into());
+    if worker != 1 {
+        return Err(rejected());
     }
-    Ok(LoginRequest {
-        provider,
-        config: PathBuf::from(config),
-    })
-}
-
-fn assign(slot: &mut Option<String>, value: String) -> Result<(), String> {
-    match slot {
-        Some(existing) if existing == &value => Ok(()),
-        Some(_) => Err("terminal login rejected a conflicting argument".into()),
-        None => {
-            *slot = Some(value);
-            Ok(())
+    let mut normalized = vec![OsString::from("nanobuild")];
+    normalized.extend(flags.into_iter().map(OsString::from));
+    for (key, value) in values {
+        normalized.push(key.into());
+        normalized.push(value);
+    }
+    // Use the real CLI validators for numeric ranges and option arity. Never
+    // print clap diagnostics here: they may include credential-bearing argv.
+    let cli = Cli::try_parse_from(normalized).map_err(|_| rejected())?;
+    if crate::cli::acp_conflict(&cli).is_some() {
+        return Err(rejected());
+    }
+    let provider = cli.provider.ok_or_else(rejected)?;
+    if provider.trim().is_empty()
+        || provider != provider.trim()
+        || provider.chars().any(char::is_control)
+    {
+        return Err(rejected());
+    }
+    let config = if cli.acp {
+        let state = cli
+            .acp_state_dir
+            .or_else(dirs::home_dir)
+            .ok_or_else(rejected)?;
+        if !state.is_absolute() {
+            return Err(rejected());
         }
-    }
+        let actual = crate::config::config_path(&state);
+        if cli.config.as_ref().is_some_and(|path| path != &actual) {
+            return Err(rejected());
+        }
+        actual
+    } else {
+        cli.config.ok_or_else(rejected)?
+    };
+    Ok(LoginRequest { provider, config })
 }
 
 pub fn run_masked_login(request: &LoginRequest) -> i32 {
@@ -145,6 +182,7 @@ pub fn save_provider_key(path: &Path, provider: &str, key: &str) -> Result<bool,
     if key.is_empty() || key.chars().any(char::is_control) {
         return Err("refusing to save an empty credential".into());
     }
+    let _lock = lock_credentials(path)?;
     let original = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
@@ -162,11 +200,58 @@ pub fn save_provider_key(path: &Path, provider: &str, key: &str) -> Result<bool,
     Ok(true)
 }
 
+// A stable sidecar inode covers read-modify-rename across independent workers.
+// Locking the replaced config inode would permit lost updates after rename.
+fn lock_credentials(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let unavailable = || "credential file is unavailable".to_string();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|_| unavailable())?;
+    let mut name = OsString::from(".");
+    name.push(path.file_name().ok_or_else(unavailable)?);
+    name.push(".lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(parent.join(name))
+        .map_err(|_| unavailable())?;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err(unavailable());
+        }
+    }
+}
+
 fn set_named_key(
     document: &mut toml_edit::DocumentMut,
     provider: &str,
     key: &str,
 ) -> Result<(), String> {
+    if let Some(array) = document
+        .get_mut("providers")
+        .and_then(toml_edit::Item::as_array_mut)
+    {
+        for entry in array.iter_mut() {
+            let table = entry
+                .as_inline_table_mut()
+                .ok_or_else(|| "credential file is unavailable".to_string())?;
+            if table.get("id").and_then(toml_edit::Value::as_str) == Some(provider) {
+                table.insert("api_key", toml_edit::Value::from(key));
+                return Ok(());
+            }
+        }
+        return Err("credential provider is unavailable".into());
+    }
     let providers = document
         .entry("providers")
         .or_insert(toml_edit::Item::ArrayOfTables(
@@ -189,7 +274,7 @@ fn set_named_key(
 }
 
 fn write_private(path: &Path, contents: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|_| "credential file is unavailable".to_string())?;
     }
@@ -207,9 +292,14 @@ fn write_private(path: &Path, contents: &str) -> Result<(), String> {
             .map_err(|_| "credential file is unavailable".to_string())?
     };
     let mut file = file;
-    file.write_all(contents.as_bytes())
+    if file
+        .write_all(contents.as_bytes())
         .and_then(|_| file.sync_all())
-        .map_err(|_| "credential file is unavailable".to_string())?;
+        .is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("credential file is unavailable".into());
+    }
     drop(file);
     std::fs::rename(&tmp, path).map_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -246,14 +336,10 @@ fn read_secret(input: &mut impl Read) -> Result<String, String> {
 }
 
 fn pop_scalar(bytes: &mut Vec<u8>) {
-    if bytes.pop().is_none() {
-        return;
-    }
-    while bytes
-        .last()
-        .is_some_and(|byte| byte & 0b1100_0000 == 0b1000_0000)
-    {
-        bytes.pop();
+    while let Some(byte) = bytes.pop() {
+        if byte & 0b1100_0000 != 0b1000_0000 {
+            break;
+        }
     }
 }
 

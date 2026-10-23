@@ -72,6 +72,10 @@ fn v1_agent(
                 async move |request: v1::NewSessionRequest,
                             responder: Responder<v1::NewSessionResponse>,
                             connection| {
+                    inner.ensure_ready()?;
+                    if let Err(error) = crate::auth_wire::prompt_authorized(&inner, None) {
+                        return responder.respond_with_error(error);
+                    }
                     let bytes = message_bytes(&request);
                     let inner = Arc::clone(&inner);
                     connection.spawn(async move {
@@ -297,6 +301,9 @@ fn v1_agent(
                 let inner = Arc::clone(&inner);
                 async move |request: v1::ListSessionsRequest, responder: Responder<v1::ListSessionsResponse>, connection| {
                     inner.ensure_ready()?;
+                    if let Err(error) = crate::auth_wire::prompt_authorized(&inner, None) {
+                        return responder.respond_with_error(error);
+                    }
                     let guard=inner.admit_inbound(message_bytes(&request))?;
                     let inner=Arc::clone(&inner);
                     connection.spawn(async move {
@@ -520,6 +527,10 @@ fn v2_agent(
                 async move |request: v2::NewSessionRequest,
                             responder: Responder<v2::NewSessionResponse>,
                             connection| {
+                    inner.ensure_ready()?;
+                    if let Err(error) = crate::auth_wire::prompt_authorized(&inner, None) {
+                        return responder.respond_with_error(error);
+                    }
                     let bytes = message_bytes(&request);
                     let inner = Arc::clone(&inner);
                     connection.spawn(async move {
@@ -682,6 +693,9 @@ fn v2_agent(
                 let inner = Arc::clone(&inner);
                 async move |request: v2::ListSessionsRequest, responder: Responder<v2::ListSessionsResponse>, connection| {
                     inner.ensure_ready()?;
+                    if let Err(error) = crate::auth_wire::prompt_authorized(&inner, None) {
+                        return responder.respond_with_error(error);
+                    }
                     let guard=inner.admit_inbound(message_bytes(&request))?;
                     let inner=Arc::clone(&inner);
                     connection.spawn(async move {

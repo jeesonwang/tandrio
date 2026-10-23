@@ -4,7 +4,9 @@
 //! Usage: reference_client --protocol 1 --workspace /isolated/workspace
 //! --state-root /isolated/state-parent --script /isolated/steps.json -- /abs/agent --acp
 //! Child args may contain the exact placeholder {STATE_DIR}. No shell is involved.
-//! Script: [{"method":"session/new","params":{}}]. Subsequent params may use
+//! Script: [{"method":"authenticate","params":{"methodId":"configured_credentials"}},
+//! {"method":"session/new","params":{}}]. The auth step maps to auth/login in v2.
+//! Subsequent params may use
 //! "sessionId":"$session" for the latest new/resume session. cwd is always pinned
 //! to workspace; MCP servers and additional directories outside it are rejected.
 //! v2 uses resume instead of load. fs/terminal callbacks are explicitly refused

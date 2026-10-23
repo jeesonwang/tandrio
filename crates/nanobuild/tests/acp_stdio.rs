@@ -41,6 +41,14 @@ async fn stdio_binary_and_cli_conflicts() {
     assert!(init.get("result").is_some(), "{init}");
     assert_eq!(init["result"]["protocolVersion"], 1, "{init}");
 
+    let auth = agent
+        .call(
+            "authenticate",
+            json!({"methodId": "configured_credentials"}),
+        )
+        .await;
+    assert!(auth.get("result").is_some(), "{auth}");
+
     let first = open_session(&mut agent, &left).await;
     let second = open_session(&mut agent, &right).await;
     assert_ne!(first, second);
@@ -60,14 +68,6 @@ async fn stdio_binary_and_cli_conflicts() {
     } else {
         assert!(rejected.get("error").is_some(), "{rejected}");
     }
-
-    let auth = agent
-        .call(
-            "authenticate",
-            json!({"methodId": "configured_credentials"}),
-        )
-        .await;
-    assert!(auth.get("result").is_some(), "{auth}");
 
     let listed = agent
         .call(
@@ -957,9 +957,6 @@ async fn configured_writable_root_is_writable_and_outside_root_is_rejected() {
         )
         .await;
     assert!(init.get("result").is_some(), "{init}");
-    let session = open_session(&mut agent, &cwd).await;
-    let roots = manifest_roots(state.path(), &session);
-    assert_eq!(roots, vec![cwd.canonicalize().unwrap()]);
     let auth = agent
         .call(
             "authenticate",
@@ -967,6 +964,10 @@ async fn configured_writable_root_is_writable_and_outside_root_is_rejected() {
         )
         .await;
     assert!(auth.get("result").is_some(), "{auth}");
+    let session = open_session(&mut agent, &cwd).await;
+    let roots = manifest_roots(state.path(), &session);
+    assert_eq!(roots, vec![cwd.canonicalize().unwrap()]);
+
     for (path, text) in [
         (from_file.join("ok.txt"), "alpha"),
         (from_profile.join("ok.txt"), "beta"),

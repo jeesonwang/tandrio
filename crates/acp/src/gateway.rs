@@ -87,6 +87,7 @@ pub(crate) struct GatewayInner {
     pub catalog: Arc<crate::factory::CatalogAccess>,
     pub auth: Mutex<Option<Arc<crate::ConnectionAuth>>>,
     pub terminal_login_ready: AtomicBool,
+    pub terminal_login_config: Mutex<Option<PathBuf>>,
     pub pending_reverse: Arc<AtomicUsize>,
     pub cancels: AtomicUsize,
     pub capabilities: Arc<Mutex<Value>>,
@@ -178,6 +179,7 @@ impl Gateway {
             catalog: Arc::new(crate::factory::CatalogAccess::default()),
             auth: Mutex::new(None),
             terminal_login_ready: AtomicBool::new(false),
+            terminal_login_config: Mutex::new(None),
             pending_reverse,
             cancels: AtomicUsize::new(0),
             capabilities,
@@ -278,6 +280,15 @@ impl Gateway {
 
     pub fn auth(&self) -> Option<Arc<crate::ConnectionAuth>> {
         self.inner.auth.lock().expect("connection auth").clone()
+    }
+
+    /// Trusted startup config identity used by the separate masked-login process.
+    pub fn set_terminal_login_config(&self, path: PathBuf) {
+        *self
+            .inner
+            .terminal_login_config
+            .lock()
+            .expect("terminal login config") = Some(path);
     }
 
     pub fn set_terminal_login_ready(&self, ready: bool) {

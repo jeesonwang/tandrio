@@ -99,12 +99,21 @@ pub(crate) fn prompt_authorized(inner: &GatewayInner, provider: Option<&str>) ->
     }
 }
 
-fn terminal_args(provider: &str) -> Vec<String> {
-    vec![
+fn terminal_args(inner: &GatewayInner, provider: &str) -> Vec<String> {
+    let mut args = vec![
         TERMINAL_LOGIN_ARG.to_string(),
         "--provider".into(),
         provider.to_string(),
-    ]
+    ];
+    if let Some(path) = inner
+        .terminal_login_config
+        .lock()
+        .expect("terminal login config")
+        .as_ref()
+    {
+        args.extend(["--config".into(), path.to_string_lossy().into_owned()]);
+    }
+    args
 }
 
 pub(crate) fn v1_auth_methods(inner: &GatewayInner, terminal: bool) -> Vec<v1::AuthMethod> {
@@ -121,7 +130,7 @@ pub(crate) fn v1_auth_methods(inner: &GatewayInner, terminal: bool) -> Vec<v1::A
             methods.push(v1::AuthMethod::Terminal(
                 v1::AuthMethodTerminal::new(TERMINAL_METHOD_ID, "Terminal login")
                     .description("Open a masked terminal login for this provider")
-                    .args(terminal_args(auth.target())),
+                    .args(terminal_args(inner, auth.target())),
             ));
         }
     }
@@ -142,7 +151,7 @@ pub(crate) fn v2_auth_methods(inner: &GatewayInner, terminal: bool) -> Vec<v2::A
             methods.push(v2::AuthMethod::Terminal(
                 v2::AuthMethodTerminal::new(TERMINAL_METHOD_ID, "Terminal login")
                     .description("Open a masked terminal login for this provider")
-                    .args(terminal_args(auth.target())),
+                    .args(terminal_args(inner, auth.target())),
             ));
         }
     }

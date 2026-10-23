@@ -937,6 +937,18 @@ const CONNECTION_KEYS: &[&str] = &[
     "max_completion_tokens",
 ];
 
+/// Parsing metadata may defer credentials; all execution paths remain strict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CredentialPolicy {
+    RequireCredentials,
+    AllowMissingCredentials,
+}
+impl CredentialPolicy {
+    fn requires_credentials(self) -> bool {
+        self == Self::RequireCredentials
+    }
+}
+
 /// Parse `[[providers]]` plus the implicit `default` provider.
 /// An empty `providers` list is success. Invalid TOML fails the file.
 pub fn load_provider_catalog(
@@ -947,6 +959,7 @@ pub fn load_provider_catalog(
         file_text,
         implicit_model_id,
         env_nonempty("NANOBUILD_API_KEY"),
+        CredentialPolicy::RequireCredentials,
     )
 }
 
@@ -956,6 +969,15 @@ pub fn load_process_catalog(
     file_text: Option<&str>,
     cli: &Cli,
     env: &EnvSnapshot,
+) -> Result<ProviderCatalog, ConfigError> {
+    load_process_catalog_with_policy(file_text, cli, env, CredentialPolicy::RequireCredentials)
+}
+
+pub(crate) fn load_process_catalog_with_policy(
+    file_text: Option<&str>,
+    cli: &Cli,
+    env: &EnvSnapshot,
+    policy: CredentialPolicy,
 ) -> Result<ProviderCatalog, ConfigError> {
     let doc = match file_text {
         Some(text) => Some(
@@ -992,7 +1014,7 @@ pub fn load_process_catalog(
     }
     let implicit_model_id = synthesis_model_id(cli, env, &file, &route_names);
     let mut catalog =
-        load_provider_catalog_with_key(file_text, &implicit_model_id, env.api_key.clone())?;
+        load_provider_catalog_with_key(file_text, &implicit_model_id, env.api_key.clone(), policy)?;
     apply_process_endpoint(
         &mut catalog,
         &file,
@@ -1000,6 +1022,7 @@ pub fn load_process_catalog(
         env,
         has_providers,
         &implicit_model_id,
+        policy,
     )?;
     if catalog.providers.is_empty() {
         return Err(empty_catalog_error(&catalog.warnings));
@@ -1011,6 +1034,7 @@ fn load_provider_catalog_with_key(
     file_text: Option<&str>,
     implicit_model_id: &str,
     implicit_env_key: Option<String>,
+    policy: CredentialPolicy,
 ) -> Result<ProviderCatalog, ConfigError> {
     let (file, synthesize_default, mut parse_warnings) = match file_text {
         None => (CatalogFile::default(), true, Vec::new()),
@@ -1026,6 +1050,7 @@ fn load_provider_catalog_with_key(
         synthesize_default,
         implicit_model_id,
         implicit_env_key.as_deref(),
+        policy,
     );
     catalog.warnings.append(&mut parse_warnings);
     Ok(catalog)
@@ -1160,6 +1185,7 @@ fn assemble_catalog(
     synthesize_default: bool,
     implicit_model_id: &str,
     implicit_env_key: Option<&str>,
+    policy: CredentialPolicy,
 ) -> ProviderCatalog {
     let mut warnings = Vec::new();
     let default_thinking_level =
@@ -1183,9 +1209,13 @@ fn assemble_catalog(
             include_stream_options: file.include_stream_options,
             models: file.models,
         };
-        if let Some(provider) =
-            assemble_provider(parts, implicit_model_id, implicit_env_key, &mut warnings)
-        {
+        if let Some(provider) = assemble_provider(
+            parts,
+            implicit_model_id,
+            implicit_env_key,
+            &mut warnings,
+            policy,
+        ) {
             providers.push(provider);
         }
     }
@@ -1212,7 +1242,9 @@ fn assemble_catalog(
             include_stream_options: provider.include_stream_options,
             models: provider.models,
         };
-        if let Some(built) = assemble_provider(parts, implicit_model_id, None, &mut warnings) {
+        if let Some(built) =
+            assemble_provider(parts, implicit_model_id, None, &mut warnings, policy)
+        {
             providers.push(built);
         }
     }
@@ -1289,6 +1321,7 @@ fn assemble_provider(
     implicit_model_id: &str,
     implicit_env_key: Option<&str>,
     warnings: &mut Vec<String>,
+    policy: CredentialPolicy,
 ) -> Option<ProviderDefinition> {
     let route_name = parts.route_name;
     let api = match parts.api.as_deref().and_then(|raw| nonempty(Some(raw))) {
@@ -1348,11 +1381,15 @@ fn assemble_provider(
             None
         },
     );
-    if auth != AuthScheme::None && api_key.is_none() {
+    if policy.requires_credentials() && auth != AuthScheme::None && api_key.is_none() {
         warnings.push(format!("missing api key for provider {route_name}"));
         return None;
     }
-    let headers = match resolve_header_maps(&parts.extra_headers, &parts.env_http_headers) {
+    let headers = match resolve_header_maps_with_policy(
+        &parts.extra_headers,
+        &parts.env_http_headers,
+        policy,
+    ) {
         Ok(headers) => headers,
         Err(ConfigError::MissingEnvVar { header, var }) => {
             warnings.push(format!(
@@ -2397,17 +2434,25 @@ fn apply_process_endpoint(
     env: &EnvSnapshot,
     has_providers: bool,
     implicit_model_id: &str,
+    policy: CredentialPolicy,
 ) -> Result<bool, ConfigError> {
     if has_providers {
-        return apply_provider_endpoint_overrides(catalog, file, cli, env, implicit_model_id);
+        return apply_provider_endpoint_overrides(
+            catalog,
+            file,
+            cli,
+            env,
+            implicit_model_id,
+            policy,
+        );
     }
-    let legacy = resolve_legacy_endpoint(cli, env, file)?;
+    let legacy = resolve_legacy_endpoint(cli, env, file, policy)?;
     let has_default = catalog
         .providers
         .iter()
         .any(|provider| provider.route_name == "default");
     if !has_default {
-        rebuild_legacy_default(catalog, file, &legacy, implicit_model_id)?;
+        rebuild_legacy_default(catalog, file, &legacy, implicit_model_id, policy)?;
     }
     align_legacy_default(catalog, &legacy)?;
     Ok(false)
@@ -2417,6 +2462,7 @@ fn resolve_legacy_endpoint(
     cli: &Cli,
     env: &EnvSnapshot,
     file: &FileConfig,
+    policy: CredentialPolicy,
 ) -> Result<LegacyEndpoint, ConfigError> {
     let api_raw = first_nonempty([cli.api.as_deref(), file.api.as_deref()]);
     let api = match api_raw {
@@ -2441,10 +2487,11 @@ fn resolve_legacy_endpoint(
         return Err(ConfigError::BadBaseUrl(base_url));
     }
     let api_key = first_nonempty([env.api_key.as_deref(), file.api_key.as_deref()]);
-    if auth != AuthScheme::None && api_key.is_none() {
+    if policy.requires_credentials() && auth != AuthScheme::None && api_key.is_none() {
         return Err(ConfigError::MissingApiKey);
     }
-    let _headers = resolve_headers(file)?;
+    let _headers =
+        resolve_header_maps_with_policy(&file.extra_headers, &file.env_http_headers, policy)?;
     if let Some(models_url) = file
         .models_url
         .as_deref()
@@ -2489,6 +2536,7 @@ fn rebuild_legacy_default(
     file: &FileConfig,
     legacy: &LegacyEndpoint,
     implicit_model_id: &str,
+    policy: CredentialPolicy,
 ) -> Result<(), ConfigError> {
     let parts = ProviderParts {
         route_name: "default".to_string(),
@@ -2513,6 +2561,7 @@ fn rebuild_legacy_default(
         implicit_model_id,
         legacy.api_key.as_deref(),
         &mut rebuild_warnings,
+        policy,
     );
     for warning in rebuild_warnings.iter() {
         if !catalog.warnings.contains(warning) {
@@ -2532,6 +2581,7 @@ fn apply_provider_endpoint_overrides(
     cli: &Cli,
     env: &EnvSnapshot,
     implicit_model_id: &str,
+    policy: CredentialPolicy,
 ) -> Result<bool, ConfigError> {
     let api_override = match nonempty(cli.api.as_deref()) {
         Some(raw) => {
@@ -2570,7 +2620,9 @@ fn apply_provider_endpoint_overrides(
                     provider.api_key = Some(key);
                 }
             }
-            provider.auth != AuthScheme::None && provider.api_key.is_none()
+            policy.requires_credentials()
+                && provider.auth != AuthScheme::None
+                && provider.api_key.is_none()
         };
         if unusable {
             catalog.providers.remove(index);
@@ -2607,7 +2659,13 @@ fn apply_provider_endpoint_overrides(
     };
     let env_key = nonempty(env.api_key.as_deref());
     let mut warnings = std::mem::take(&mut catalog.warnings);
-    let built = assemble_provider(parts, implicit_model_id, env_key.as_deref(), &mut warnings);
+    let built = assemble_provider(
+        parts,
+        implicit_model_id,
+        env_key.as_deref(),
+        &mut warnings,
+        policy,
+    );
     catalog.warnings = warnings;
     if let Some(provider) = built {
         catalog.providers.insert(0, provider);
@@ -2631,6 +2689,22 @@ pub fn load_config_with_dir(
     env: &EnvSnapshot,
     file: Option<&str>,
     config_dir: Option<&Path>,
+) -> Result<AppConfig, ConfigError> {
+    load_config_with_dir_with_policy(
+        cli,
+        env,
+        file,
+        config_dir,
+        CredentialPolicy::RequireCredentials,
+    )
+}
+
+pub(crate) fn load_config_with_dir_with_policy(
+    cli: &Cli,
+    env: &EnvSnapshot,
+    file: Option<&str>,
+    config_dir: Option<&Path>,
+    policy: CredentialPolicy,
 ) -> Result<AppConfig, ConfigError> {
     let file_text = file;
     let file = parse_file(file_text)?;
@@ -2658,7 +2732,7 @@ pub fn load_config_with_dir(
     let implicit_model_id = synthesis_model_id(cli, env, &file, &route_names);
 
     let mut catalog =
-        load_provider_catalog_with_key(file_text, &implicit_model_id, env.api_key.clone())?;
+        load_provider_catalog_with_key(file_text, &implicit_model_id, env.api_key.clone(), policy)?;
     let applied = apply_process_endpoint(
         &mut catalog,
         &file,
@@ -2666,6 +2740,7 @@ pub fn load_config_with_dir(
         env,
         has_providers,
         &implicit_model_id,
+        policy,
     )?;
     if catalog.providers.is_empty() {
         return Err(empty_catalog_error(&catalog.warnings));
@@ -2846,13 +2921,21 @@ fn resolve_writable_roots(cwd: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>,
 
 /// Merge `extra_headers` with `env_http_headers` (header name -> env var
 /// name), validating every name and value. Nothing is silently dropped.
-fn resolve_headers(file: &FileConfig) -> Result<Vec<(String, String)>, ConfigError> {
-    resolve_header_maps(&file.extra_headers, &file.env_http_headers)
-}
-
 pub(crate) fn resolve_header_maps(
     extra_headers: &BTreeMap<String, String>,
     env_http_headers: &BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, ConfigError> {
+    resolve_header_maps_with_policy(
+        extra_headers,
+        env_http_headers,
+        CredentialPolicy::RequireCredentials,
+    )
+}
+
+pub(crate) fn resolve_header_maps_with_policy(
+    extra_headers: &BTreeMap<String, String>,
+    env_http_headers: &BTreeMap<String, String>,
+    policy: CredentialPolicy,
 ) -> Result<Vec<(String, String)>, ConfigError> {
     let mut headers = Vec::new();
     for (name, value) in extra_headers {
@@ -2860,13 +2943,20 @@ pub(crate) fn resolve_header_maps(
         upsert_header(&mut headers, name.clone(), value.clone());
     }
     for (name, env_var) in env_http_headers {
+        // Validate the name even when the secret environment value is absent.
+        validate_header(name, "").map_err(ConfigError::BadHeader)?;
         let value = std::env::var(env_var)
             .ok()
-            .and_then(|value| nonempty(Some(&value)))
-            .ok_or_else(|| ConfigError::MissingEnvVar {
+            .and_then(|value| nonempty(Some(&value)));
+        let Some(value) = value else {
+            if !policy.requires_credentials() {
+                continue;
+            }
+            return Err(ConfigError::MissingEnvVar {
                 header: name.clone(),
                 var: env_var.clone(),
-            })?;
+            });
+        };
         validate_header(name, &value).map_err(ConfigError::BadHeader)?;
         upsert_header(&mut headers, name.clone(), value);
     }
@@ -3214,7 +3304,7 @@ fn parse_show_timestamps(value: Option<&toml::Value>) -> ShowTimestamps {
 fn parse_file(file: Option<&str>) -> Result<FileConfig, ConfigError> {
     match file {
         None => Ok(FileConfig::default()),
-        Some(raw) => toml::from_str(raw).map_err(|e| ConfigError::BadApi(e.to_string())),
+        Some(raw) => toml::from_str(raw).map_err(|_| ConfigError::InvalidToml),
     }
 }
 

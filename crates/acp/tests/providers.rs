@@ -356,7 +356,6 @@ async fn set_installs_discovered_models_and_disable_blocks_the_next_turn() {
         .unwrap();
     factory.install_sampling_access(auth.clone());
     rig.initialize().await;
-    let session = rig.open_session().await;
     let logged = rig
         .call(
             "authenticate",
@@ -364,6 +363,7 @@ async fn set_installs_discovered_models_and_disable_blocks_the_next_turn() {
         )
         .await;
     assert!(logged.get("result").is_some(), "{logged}");
+    let session = rig.open_session().await;
     let set = rig
         .call(
             "providers/set",
@@ -581,7 +581,6 @@ async fn selecting_a_discovered_model_samples_that_provider_and_model() {
         .unwrap();
     factory.install_sampling_access(auth.clone());
     rig.initialize().await;
-    let session = rig.open_session().await;
     let logged = rig
         .call(
             "authenticate",
@@ -589,6 +588,7 @@ async fn selecting_a_discovered_model_samples_that_provider_and_model() {
         )
         .await;
     assert!(logged.get("result").is_some(), "{logged}");
+    let session = rig.open_session().await;
     let set = rig
         .call(
             "providers/set",

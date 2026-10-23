@@ -30,15 +30,15 @@ impl AppCredentialSource {
 }
 impl CredentialSource for AppCredentialSource {
     fn known_providers(&self) -> Result<Vec<String>, AuthError> {
-        let text = self
-            .path
-            .as_ref()
-            .map(std::fs::read_to_string)
-            .transpose()
-            .map_err(|_| AuthError::Unavailable)?;
+        let text = read_source(self.path.as_deref())?;
         let env = (self.env)();
-        let catalog = crate::config::load_process_catalog(text.as_deref(), &self.cli, &env)
-            .map_err(config_error)?;
+        let catalog = crate::config::load_process_catalog_with_policy(
+            text.as_deref(),
+            &self.cli,
+            &env,
+            crate::config::CredentialPolicy::AllowMissingCredentials,
+        )
+        .map_err(config_error)?;
         Ok(catalog
             .providers
             .iter()
@@ -57,12 +57,7 @@ impl CredentialSource for AppCredentialSource {
             return Err(AuthError::InvalidProvider);
         }
         // Neither parser diagnostics nor warnings cross this secret-bearing boundary.
-        let mut text = self
-            .path
-            .as_ref()
-            .map(std::fs::read_to_string)
-            .transpose()
-            .map_err(|_| AuthError::Unavailable)?;
+        let mut text = read_source(self.path.as_deref())?;
         let mut env = (self.env)();
         let mut startup = self.cli.clone();
         // Inspect the selected raw identity before the CLI's lenient catalog
@@ -308,5 +303,14 @@ fn config_error(error: crate::config::ConfigError) -> AuthError {
         crate::config::ConfigError::MissingApiKey
         | crate::config::ConfigError::MissingEnvVar { .. } => AuthError::AuthRequired,
         _ => AuthError::InvalidConfiguration,
+    }
+}
+
+fn read_source(path: Option<&std::path::Path>) -> Result<Option<String>, AuthError> {
+    match path.map(std::fs::read_to_string) {
+        None => Ok(None),
+        Some(Ok(text)) => Ok(Some(text)),
+        Some(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Some(Err(_)) => Err(AuthError::Unavailable),
     }
 }

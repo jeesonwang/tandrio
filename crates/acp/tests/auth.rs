@@ -257,7 +257,16 @@ async fn authentication_and_provider_isolation() {
     )]))));
     let (mut rig, auth) = connected(source.clone(), "named", Some(live_route(&url))).await;
     rig.initialize().await;
+    let initial_login = rig
+        .call(
+            "authenticate",
+            serde_json::json!({"methodId": "configured_credentials"}),
+        )
+        .await;
+    assert!(initial_login.get("result").is_some(), "{initial_login}");
     let session = rig.open_session().await;
+    let revoked = rig.call("logout", serde_json::json!({})).await;
+    assert!(revoked.get("result").is_some(), "{revoked}");
     let before_login = rig
         .call(
             "session/prompt",
