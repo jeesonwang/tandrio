@@ -120,6 +120,10 @@ impl EventIdentity {
         self.active_turn = turn_id.to_string();
     }
 
+    pub(crate) fn source_bytes(&self) -> usize {
+        self.session_id.len().saturating_add(self.executor_id.len()).saturating_add(self.active_turn.len())
+    }
+    pub(crate) fn session_id(&self) -> &str { &self.session_id }
     pub fn source(&self) -> DisplaySource {
         DisplaySource {
             owner: ExecutionOwner {

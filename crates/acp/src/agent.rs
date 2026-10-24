@@ -1321,8 +1321,12 @@ async fn drive_peer<C, T, F, N>(
             method,
             params,
             ticket,
+            workspace,
+            content,
         } => {
-            if notify(connection, &method, &params).is_err() {
+            let sent = protocol::with_content_workspace_sync(workspace.as_ref(), || notify(connection, &method, &params));
+            drop(content);
+            if sent.is_err() {
                 outbox.release_unsent(ticket);
             }
         }

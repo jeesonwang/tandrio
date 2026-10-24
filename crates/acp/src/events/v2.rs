@@ -132,6 +132,33 @@ impl V2ForegroundState {
     }
 }
 
+
+/// New owned allocations in the translator, excluding output SDK objects.
+/// The current retained footprint separately covers capacity growth of old data.
+pub(crate) fn retained_growth(event: &SessionEvent) -> Option<usize> {
+    let hash_entry = 3usize * 128; // initial HashMap/HashSet capacity
+    let local_id = "assistant-".len() + 20; // u64 local counter
+    Some(match event {
+        SessionEvent::TextDelta { .. } | SessionEvent::ReasoningDelta { .. } => local_id,
+        SessionEvent::DisplayStarted { id, .. } => id.len(),
+        SessionEvent::ToolPhaseChanged { call_id, .. } => hash_entry.saturating_add(call_id.len()),
+        SessionEvent::InteractionOpened { key } => hash_entry.saturating_add("elicitation:".len()).saturating_add(key.len()),
+        SessionEvent::ToolCallPrepared { call_id, display: Some(ToolDisplayData::Execute(_)), .. }
+        | SessionEvent::ToolStarted { call_id, display: Some(ToolDisplayData::Execute(_)), .. } => hash_entry.saturating_add(call_id.len().saturating_mul(2)).saturating_add("agent-owned:".len()),
+        SessionEvent::ToolOutputDelta { call_id, text, .. } => {
+            // terminals key/value, logs key/display id; private log and chunk
+            // each own the new text, with a new Vec slot for the chunk.
+            hash_entry.saturating_mul(2).saturating_add(call_id.len().saturating_mul(4))
+                .saturating_add("agent-owned:".len().saturating_mul(2))
+                .saturating_add(text.len().max(8).saturating_mul(2))
+                .saturating_add(4 * std::mem::size_of::<Vec<u8>>())
+                .saturating_add(std::mem::size_of::<crate::client_terminal::TerminalDisplay>())
+        }
+        SessionEvent::CompactionStarted { id, .. } | SessionEvent::CompactionSummary { id, .. } => hash_entry.saturating_add(id.len()),
+        _ => return None,
+    })
+}
+
 fn state_update(phase: Phase) -> v2::SessionUpdate {
     let state = match phase {
         Phase::Idle => v2::StateUpdate::Idle(v2::IdleStateUpdate::new()),
@@ -187,19 +214,27 @@ impl V2Events {
             .saturating_add(self.thought.as_ref().map_or(0, |s| s.id.capacity()))
             .saturating_add(strings)
             .saturating_add(self.compaction.retained_bytes())
-            .saturating_add(
-                (self.foreground.pending.capacity()
-                    + self.foreground.elicitations.capacity()
-                    + self.terminals.capacity()
-                    + self.logs.capacity())
-                .saturating_mul(128),
-            )
+            .saturating_add(crate::observability::hash_storage::<String, ()>(self.foreground.pending.capacity()))
+            .saturating_add(crate::observability::hash_storage::<String, ()>(self.foreground.elicitations.capacity()))
+            .saturating_add(crate::observability::hash_storage::<String, String>(self.terminals.capacity()))
+            .saturating_add(crate::observability::hash_storage::<String, crate::client_terminal::TerminalDisplay>(self.logs.capacity()))
             .saturating_add(
                 self.logs
                     .iter()
                     .map(|(key, value)| key.capacity().saturating_add(value.retained_bytes()))
                     .sum::<usize>(),
             )
+    }
+
+    /// Existing state actually copied into this event's output. Finishing a
+    /// turn or a tool never repeats the terminal log.
+    pub(crate) fn retained_output_bound(&self, event: &SessionEvent) -> usize {
+        match event {
+            SessionEvent::ToolOutputDelta { call_id, .. } => self.logs.get(call_id)
+                .map_or(0, |log| crate::processing::retained_json_bound(log.snapshot_bytes().len())),
+            SessionEvent::CompactionFinished { .. } => crate::processing::retained_json_bound(self.compaction.retained_bytes()),
+            _ => 0,
+        }
     }
 
     pub(crate) fn set_cwd(&mut self, cwd: PathBuf) {
@@ -215,6 +250,13 @@ impl V2Events {
     }
 
     pub(crate) fn translate(&mut self, event: &SessionEvent) -> AcpResult<Vec<v2::SessionUpdate>> {
+        if let Some(growth) = retained_growth(event) {
+            // Existing hash/vector capacity can double once for this insertion;
+            // strings/chunks and initial three hash slots are counted below.
+            let bound = self.retained_bytes().saturating_mul(2).saturating_add(growth);
+            self.processing_retained.prepare_storage(bound)
+                .map_err(|_| ProtocolError::internal("retained projection budget exhausted"))?;
+        }
         let translated = self.translate_inner(event);
         // Publish even on a partially applied translation error. The source
         // growth claim is retired only after this actual owner was updated.
@@ -319,16 +361,12 @@ impl V2Events {
                         crate::client_terminal::TerminalDisplay::agent_owned(terminal_id.clone())
                     });
                     if let Some(chunk) = display.append_private(text.as_bytes()) {
-                        let replay = display.v2_replay();
                         updates.push(v2::SessionUpdate::TerminalOutputChunk(
-                            v2::TerminalOutputChunk::new(
-                                replay.reference_id.clone(),
-                                encode_bytes(&chunk),
-                            ),
+                            v2::TerminalOutputChunk::new(terminal_id.clone(), encode_bytes(&chunk)),
                         ));
                         updates.push(v2::SessionUpdate::TerminalUpdate(
-                            v2::TerminalUpdate::new(replay.reference_id)
-                                .output(v2::TerminalOutput::new(encode_bytes(&replay.snapshot))),
+                            v2::TerminalUpdate::new(terminal_id)
+                                .output(v2::TerminalOutput::new(encode_bytes(display.snapshot_bytes()))),
                         ));
                     }
                 }
@@ -518,6 +556,7 @@ impl V2Events {
             | SessionEvent::ExtensionOperationUpdated { .. }
             | SessionEvent::McpServersUpdated { .. }
             | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::SubagentStatusChanged { .. }
             | SessionEvent::PromptCompletedBeforeStart { .. }
             | SessionEvent::ForkBarrier { .. }
             | SessionEvent::HistoryPosition { .. }
@@ -1022,6 +1061,41 @@ fn error_stop(message: &str) -> v2::StopReason {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn retained_terminal_storage_outlives_source_and_releases_with_translator() {
+        use std::sync::Arc;
+        let budget = protocol::ContentBudget::new(64, 256 * 1024);
+        let admission = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate {
+            workspace_bytes: 64 * 1024, retained_growth: 16 * 1024,
+        }).unwrap();
+        let (sender, mut receiver) = shell::session_event_channel();
+        let sender = sender.with_policy(shell::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        let mut translator = V2Events::default();
+        translator.bind_processing(Some(admission.clone()));
+        let baseline = budget.snapshot().bytes;
+        for _ in 0..2 {
+            sender.send(SessionEvent::ToolOutputDelta { call_id: "call".into(), name: "bash".into(), text: "x".repeat(1024) }).unwrap();
+            let event = receiver.recv().await.unwrap();
+            let token = receiver.last_write_token().unwrap();
+            let workspace = receiver.processing_workspace(Some(token)).unwrap();
+            let before = budget.snapshot();
+            let pressure = budget.try_reserve(0, before.max_bytes - before.bytes).unwrap();
+            protocol::with_content_workspace(Some(Arc::clone(&workspace)), async {
+                let updates = translator.translate(&event).unwrap();
+                assert_eq!(updates.len(), 3);
+            }).await;
+            drop(pressure);
+            receiver.finish_write_token(token);
+            drop((workspace, event));
+            assert!(budget.snapshot().bytes >= baseline + translator.retained_bytes(), "actual retained logs remain paid after source retirement");
+        }
+        assert_eq!(translator.logs["call"].v2_replay().snapshot.len(), 2048);
+        drop(translator);
+        assert_eq!(budget.snapshot().bytes, baseline);
+        drop((receiver, sender, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
     use super::*;
 
     #[test]

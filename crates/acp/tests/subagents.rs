@@ -635,7 +635,7 @@ async fn catalog_disable_rechecks_reused_child_and_queued_turn_without_changing_
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let rows = c.snapshots().await.unwrap();
-            let frames = r.collect().await;
+            r.collect().await;
             if rows
                 .iter()
                 .any(|s| s.agent_id == child.agent_id && s.status == tools::SubagentStatus::Failed)
@@ -3413,7 +3413,10 @@ async fn holding_root_with_writer(
             json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
         )
         .await;
-    root_started.notified().await;
+    if tokio::time::timeout(std::time::Duration::from_secs(3), root_started.notified()).await.is_err() {
+        rig.collect().await;
+        panic!("root sampler did not start; bytes={}, replies={:?}", rig.content_bytes(), rig.trace().frames.iter().filter(|frame| frame.get("error").is_some()).collect::<Vec<_>>());
+    }
     let handle = factory.handles.lock().unwrap()[0].clone();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while rig.outbox_queued_bytes() != 0 {
@@ -4313,6 +4316,8 @@ async fn task3b_retains_large_committed_source_metadata_until_child_retirement()
         .unwrap();
     let (mut source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
     child_discard_checkpoint(&handle, &source, generation, &child.agent_id).await;
+    pump_checkpoint(&handle).await;
+    rig.collect().await;
     let before = rig.content_bytes();
     let turn = "long-turn-".repeat(8192);
     source.owner.turn_id = Some(turn.clone());
@@ -4340,6 +4345,8 @@ async fn task3b_retains_large_committed_source_metadata_until_child_retirement()
         shell::SubagentWriteStatus::Written
     );
     child_discard_checkpoint(&handle, &source, generation + 1, &child.agent_id).await;
+    pump_checkpoint(&handle).await;
+    rig.collect().await;
     assert!(rig.content_bytes() >= before + 2 * turn.len(), "committed source and turn remain allocated after transaction retirement: before={before}, after={}", rig.content_bytes());
     rig.gateway()
         .lifecycle()
@@ -4361,7 +4368,7 @@ async fn task3b_first_announcement_rejection_recovers_same_envelope() {
     ] {
         let (mut rig, handle, root) =
             holding_root(flavor, native, acp::ServerLimits::default()).await;
-        acp::script_child_notify_faults(&handle.session_path(), vec![true]);
+        let rejected = acp::script_child_notify_faults(&handle.session_path(), vec![true]);
         let _child = handle
             .subagent_control()
             .unwrap()
@@ -4383,25 +4390,22 @@ async fn task3b_first_announcement_rejection_recovers_same_envelope() {
         assert_eq!(count_wire(&rig.trace().frames, "FIRST_ANNOUNCEMENT"), 0);
         cell.close().await.unwrap();
         rig.collect().await;
-        let declarations: Vec<_> = rig
-            .trace()
-            .frames
-            .iter()
-            .filter(|f| f["params"]["update"]["title"] == "FIRST_ANNOUNCEMENT")
-            .collect();
-        assert!(
-            !declarations.is_empty(),
-            "rejected first announcement must recover"
-        );
+        let expected = rejected.lock().unwrap();
+        assert_eq!(expected.len(), 1, "exactly the scripted first announcement was rejected");
+        let expected = &expected[0];
+        assert_eq!(expected["sessionUpdate"], if native { "subagent_update" } else { "tool_call" });
+        assert!(expected[if native { "sessionId" } else { "toolCallId" }].as_str().is_some_and(|id| !id.is_empty()));
+        let recovered = rig.trace().frames.iter().filter(|frame| &frame["params"]["update"] == expected).count();
+        assert_eq!(recovered, 1, "recover the exact accepted immutable announcement once, flavor={flavor:?} native={native}");
         let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
         let (rows, _hold) =
             chat::ProjectionJournal::snapshot_reserved(&handle.session_path(), &budget).unwrap();
         assert_eq!(
             rows.iter()
                 .filter(|r| r.payload["acpChild"] == 1
-                    && r.payload["update"]["title"] == "FIRST_ANNOUNCEMENT")
+                    && &r.payload["update"] == expected)
                 .count(),
-            declarations.len()
+            recovered
         );
         assert_eq!(rig.content_bytes(), 0);
     }
@@ -4650,25 +4654,36 @@ async fn task3b_config_translation_preflights_redacted_endpoint_copies() {
         content_resource_bytes: 1024 * 1024,
         ..Default::default()
     };
-    let (mut rig, handle, root) = native_holding_root(ProtocolFlavor::V2, limits).await;
-    let child = handle
+    let (mut rig, handle, root) = tokio::time::timeout(std::time::Duration::from_secs(5), native_holding_root(ProtocolFlavor::V2, limits)).await.expect("small-budget root startup must make progress");
+    let child = tokio::time::timeout(std::time::Duration::from_secs(5), handle
         .subagent_control()
         .unwrap()
         .spawn(
             "config allocation".into(),
             &tokio_util::sync::CancellationToken::new(),
-        )
+        ))
         .await
+        .expect("small-budget child acceptance must make progress")
         .unwrap();
-    let (source, generation, wire) = child_turn_source(&handle, &child.agent_id).await;
+    let (source, generation, wire) = match tokio::time::timeout(std::time::Duration::from_secs(2), child_turn_source(&handle, &child.agent_id)).await {
+        Ok(source) => source,
+        Err(_) => {
+            rig.collect().await;
+            panic!("small-budget child association: consumer={:?}, snapshots={:?}, bytes={}, updates={:?}",
+                rig.gateway().lifecycle().session(&root).unwrap().consumer_failure(),
+                handle.subagent_control().unwrap().snapshots().await,
+                rig.content_bytes(),
+                rig.trace().frames.iter().filter_map(|frame| frame.get("params").and_then(|p| p.get("update"))).collect::<Vec<_>>());
+        }
+    };
     pump_checkpoint(&handle).await;
-    let mut config = handle.config_snapshot().await.unwrap();
+    let mut config = tokio::time::timeout(std::time::Duration::from_secs(5), handle.config_snapshot()).await.expect("config snapshot").unwrap();
     // LegacyModelState builds its temporary routes by cloning EndpointUpdate;
     // Debug intentionally redacts these bytes, so Debug cannot size this work.
     config.route.endpoint.api_key = Some("x".repeat(2 * 1024 * 1024));
     config.routes = vec![config.route.clone()];
-    let (receipt, mut rx) = shell::SubagentWriteReceipt::channel();
-    handle
+    let (receipt, rx) = shell::SubagentWriteReceipt::channel();
+    let sent = handle
         .frozen_event_sender_for_test()
         .unwrap()
         .send(shell::SessionEvent::SubagentTranscript {
@@ -4679,13 +4694,11 @@ async fn task3b_config_translation_preflights_redacted_endpoint_copies() {
             event: Box::new(shell::SessionEvent::ConfigCommitted {
                 config: Box::new(config),
             }),
-        })
-        .unwrap();
-    let cell = rig.gateway().lifecycle().session(&root).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async { while cell.consumer_failure().is_none() {
-        assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)), "oversized hidden endpoint was copied and configuration notified without prepayment");
-        tokio::task::yield_now().await;
-    } }).await.unwrap();
+        });
+    assert!(matches!(sent, Err(shell::session::SessionSendError::Budget(_))), "private endpoint bytes must be rejected before source acceptance");
+    drop(sent);
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(3), rx).await.expect("rejected source receipt releases").is_err(), "a rejected source creates no Written receipt");
+    pump_checkpoint(&handle).await;
     rig.collect().await;
     assert!(!rig
         .trace()
@@ -4949,6 +4962,43 @@ async fn task3b_dropped_close_keeps_exact_pending_envelope_and_tickets() {
             count_wire(&rig.trace().frames, "CLOSE_DROP_BODY"),
             usize::from(!failed)
         );
+        assert_eq!(rig.content_bytes(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_partial_terminal_preserves_wire_title_and_full_updates() {
+    for (flavor, native) in [(ProtocolFlavor::V1, true), (ProtocolFlavor::V1, false), (ProtocolFlavor::V2, true)] {
+        let (mut rig, handle, root) = holding_root(flavor, native, acp::ServerLimits::default()).await;
+        let control = handle.subagent_control().unwrap();
+        let child = control.spawn("PRESERVED_CHILD_TITLE".into(), &tokio_util::sync::CancellationToken::new()).await.unwrap();
+        let (_, _, wire) = child_turn_source(&handle, &child.agent_id).await;
+        pump_checkpoint(&handle).await;
+        rig.collect().await;
+        assert!(rig.trace().frames.iter().any(|f| f["params"]["update"]["title"].as_str().is_some_and(|title| title.contains("PRESERVED_CHILD_TITLE"))));
+        let sender = handle.frozen_event_sender_for_test().unwrap();
+        sender.send(shell::SessionEvent::SubagentStatusChanged { patch: tools::SubagentStatusPatch {
+            agent_id: child.agent_id.clone(), submission_id: Some(child.submission_id.clone()),
+            status: tools::SubagentStatus::Completed, resident: true, reloadable: true,
+            message: Some("PARTIAL_TERMINAL_RESULT".into()), result_truncated: false, cancellable: false,
+        }}).unwrap();
+        pump_checkpoint(&handle).await;
+        rig.collect().await;
+        let patches: Vec<_> = rig.trace().frames.iter().filter(|f| f.to_string().contains("PARTIAL_TERMINAL_RESULT")).cloned().collect();
+        assert_eq!(patches.len(), 1);
+        let update = &patches[0]["params"]["update"];
+        assert!(update.get("title").is_none(), "omitted title preserves the previous title: {update}");
+        assert_eq!(update[if native {"sessionId"}else{"toolCallId"}], wire);
+        if native { assert_eq!(update["state"]["state"], "idle"); }
+        else { assert_eq!(update["status"], "completed"); }
+        let snapshot = control.snapshots().await.unwrap().into_iter().find(|s| s.agent_id == child.agent_id).unwrap();
+        sender.send(shell::SessionEvent::SubagentUpdated { snapshot }).unwrap();
+        pump_checkpoint(&handle).await;
+        rig.collect().await;
+        if native {
+            assert!(rig.trace().frames.iter().filter(|f| f["params"]["update"]["title"].as_str().is_some_and(|title| title.contains("PRESERVED_CHILD_TITLE"))).count() >= 2);
+        }
+        rig.gateway().lifecycle().session(&root).unwrap().close().await.unwrap();
         assert_eq!(rig.content_bytes(), 0);
     }
 }

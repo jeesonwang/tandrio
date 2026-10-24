@@ -53,9 +53,7 @@ impl SubagentStore {
 
     pub(crate) fn write_record(&self, record: &SubagentRecord) -> Result<(), SubagentError> {
         let path = self.meta_path(&record.snapshot.agent_id)?;
-        let bytes = serde_json::to_vec(record)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        write_private_atomic(&path, &bytes)
+        write_private_atomic(&path, record)
             .map_err(|err| SubagentError::Persistence(err.to_string()))
     }
 
@@ -122,7 +120,7 @@ pub(crate) fn valid_agent_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private_atomic(path: &Path, record: &SubagentRecord) -> std::io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".atomic-{}.tmp", uuid::Uuid::now_v7()));
     let tmp = path.with_file_name(name);
@@ -135,7 +133,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
-        file.write_all(bytes)?;
+        serde_json::to_writer(&mut file, record).map_err(std::io::Error::other)?;
         file.flush()?;
         file.sync_all()?;
         tighten_mode(&tmp)?;

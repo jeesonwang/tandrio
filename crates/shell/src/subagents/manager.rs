@@ -421,6 +421,7 @@ struct ChildView {
     last_started: Mutex<Option<String>>,
     terminal_seq: AtomicU64,
     status_notify: Notify,
+    presentation: Arc<crate::session::PresentationCache>,
 }
 
 impl ChildView {
@@ -435,6 +436,7 @@ impl ChildView {
             last_started: Mutex::new(None),
             terminal_seq: AtomicU64::new(0),
             status_notify: Notify::new(),
+            presentation: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -639,6 +641,16 @@ impl SubagentManager {
             }),
             wait_hooks: Mutex::new(None),
         });
+        if shared.parent.events.has_processing() {
+            let weak = Arc::downgrade(&shared);
+            let budget = shared.parent.events.budget().expect("prepared delivery budget");
+            let identity_ready = shared.parent.events.set_presentation_root(&shared.parent.parent_path, &shared.parent.session_id).is_ok();
+            shared.parent.events.set_presentation_provider(move |event, inherited| {
+                if !identity_ready { return Err(()); }
+                let shared = weak.upgrade().ok_or(())?;
+                prepare_presentation(&shared, event, &budget, inherited)
+            });
+        }
         install_parent_hooks(&shared);
         Self {
             shared,
@@ -1644,8 +1656,218 @@ impl SubagentManager {
     }
 }
 
+fn targeted_association(shared: &Shared, parent: &Path, id: &str, minimal: bool,
+    budget: Arc<protocol::ContentBudget>) -> Result<tools::SubagentAssociations, SubagentError> {
+        if !valid_agent_id(id) { return Err(SubagentError::NotFound); }
+        let root = &shared.parent.parent_path;
+        if parent != root && !parent.starts_with(child_history_dir(root).map_err(SubagentError::Persistence)?) {
+            return Err(SubagentError::NotFound);
+        }
+        let mut reservations = Vec::new();
+        let record = if parent == root {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(record) = state.records.get(id) {
+                let live = state.runtimes.get(id);
+                let live_id = live.map(|r| r.view.live_submission.lock().unwrap_or_else(|e| e.into_inner()));
+                let bytes = record.snapshot.projection_bytes(minimal)
+                    + record.parent_session_id.len()
+                    + live_id.as_ref().and_then(|s| s.as_ref()).map_or(0, String::len);
+                reservations.push(budget.try_reserve(0, bytes).map_err(|e| SubagentError::Runtime(e.to_string()))?);
+                let mut snapshot = record.snapshot.clone_for_projection(minimal);
+                if let Some(id) = live_id.as_ref().and_then(|s| s.as_ref()) { snapshot.submission_id = Some(id.clone()); }
+                if let Some(live) = live {
+                    if let Some(status) = *live.view.live_status.lock().unwrap_or_else(|e| e.into_inner()) { snapshot.status = status; }
+                }
+                Some(super::live_metadata::LiveRecord { version: record.version,
+                    parent_session_id: record.parent_session_id.clone(), history_only: record.history_only, snapshot })
+            } else { None }
+        } else { None };
+        let record = match record {
+            Some(record) => record,
+            None => {
+                let dir = child_history_dir(parent).map_err(SubagentError::Persistence)?;
+                for path in [dir.parent().ok_or(SubagentError::NotFound)?, dir.as_path()] {
+                    let metadata = std::fs::symlink_metadata(path).map_err(|_| SubagentError::NotFound)?;
+                    if !metadata.is_dir() || metadata.file_type().is_symlink() { return Err(SubagentError::NotFound); }
+                }
+                let (record, hold) = super::live_metadata::read(&dir.join(format!("{id}.meta.json")), minimal, &budget)
+                    .map_err(SubagentError::Persistence)?;
+                reservations.push(hold); record
+            }
+        };
+        if record.version != 1 || record.snapshot.agent_id != id
+            || parent.file_stem().and_then(|s| s.to_str()) != Some(record.parent_session_id.as_str()) {
+            return Err(SubagentError::NotFound);
+        }
+        let bytes = std::mem::size_of::<tools::SubagentAssociation>() + id.len()
+            + parent.as_os_str().len() + record.snapshot.session_path.as_ref().map_or(0, |p| p.len().saturating_mul(2));
+        reservations.push(budget.try_reserve(0, bytes).map_err(|e| SubagentError::Runtime(e.to_string()))?);
+        let history_path = record.snapshot.session_path.as_deref()
+            .map(|path| checked_child_snapshot_path(parent, path)).transpose().map_err(SubagentError::Persistence)?;
+        let native_id = history_path.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).map(str::to_owned);
+        let (cancellable, active_turn_id) = if parent == root {
+            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            let live = state.runtimes.get(id);
+            let active = if let Some(live) = live {
+                live.view.admission.inspect_running_prompt_id(|active| {
+                    reservations.push(budget.try_reserve(0, active.map_or(0, str::len))
+                        .map_err(|e| SubagentError::Runtime(e.to_string()))?);
+                    Ok::<_, SubagentError>(active.map(str::to_owned))
+                })?
+            } else { None };
+            let cancellable = !record.history_only && live.is_some_and(|r| r.handle.is_some()
+                && r.stop_rx.is_none() && r.stop_failed.is_none()) && active.is_some();
+            (cancellable, active)
+        } else { (false, None) };
+        Ok(tools::SubagentAssociations { entries: vec![tools::SubagentAssociation {
+            parent_history_path: parent.to_path_buf(), parent_native_id: record.parent_session_id,
+            agent_id: id.to_owned(), native_id, history_path, history_only: record.history_only,
+            cancellable, active_turn_id, snapshot: record.snapshot }], reservations })
+    }
+
+#[derive(Clone)]
+pub(crate) struct PreparedPresentationCache {
+    shared: std::sync::Weak<Shared>,
+    cache: std::sync::Weak<crate::session::PresentationCache>,
+    entry: Arc<crate::PresentationAssociation>,
+    expected: Option<Arc<crate::PresentationAssociation>>,
+}
+impl PreparedPresentationCache {
+    pub(crate) fn commit(&self) {
+        let (Some(shared), Some(cache)) = (self.shared.upgrade(), self.cache.upgrade()) else { return; };
+        // Publication runs outside delivery locks. State -> cache is the sole
+        // combined order, and neither path awaits or performs disk I/O here.
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.records.get(&self.entry.association.agent_id)
+            .is_some_and(|record| record.snapshot == self.entry.association.snapshot) { return; }
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let unchanged = match (&*cache, &self.expected) {
+            (Some(current), Some(expected)) => Arc::ptr_eq(current, expected),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged { *cache = Some(self.entry.clone()); }
+    }
+}
+
+fn prepare_presentation(shared: &Arc<Shared>, event: &SessionEvent, budget: &Arc<protocol::ContentBudget>, inherited: Option<&crate::EventPresentation>)
+    -> Result<Option<Arc<crate::EventPresentation>>, ()> {
+    if !matches!(event, SessionEvent::SubagentUpdated { .. } | SessionEvent::SubagentStatusChanged { .. } | SessionEvent::SubagentTranscript { .. }) {
+        return Ok(None);
+    }
+    let mut count = 1usize;
+    let mut inner = event;
+    while let SessionEvent::SubagentTranscript { event, .. } = inner { count = count.checked_add(1).ok_or(())?; inner = event; }
+    if count > 128 { return Err(()); }
+    let metadata = budget.try_reserve(0, std::mem::size_of::<crate::EventPresentation>()
+        + count * (std::mem::size_of::<Arc<crate::PresentationAssociation>>() + std::mem::size_of::<Arc<()>>() + std::mem::size_of::<bool>() + std::mem::size_of::<PreparedPresentationCache>()) + 2 * std::mem::size_of::<usize>()).map_err(|_| ())?;
+    let mut associations = Vec::with_capacity(count);
+    let mut metadata_changed = Vec::with_capacity(count);
+    let mut pending_caches = Vec::with_capacity(count);
+    if let Some(inherited) = inherited { pending_caches.extend(inherited.pending_caches.iter().cloned()); }
+    collect_presentation(shared, &shared.parent.parent_path, event, budget, inherited, &mut associations, &mut metadata_changed, &mut pending_caches)?;
+    Ok(Some(Arc::new(crate::EventPresentation { associations, sources: Vec::new(), metadata_changed, pending_caches, _metadata: metadata })))
+}
+
+fn collect_presentation(shared: &Arc<Shared>, parent: &Path, event: &SessionEvent,
+    budget: &Arc<protocol::ContentBudget>, inherited: Option<&crate::EventPresentation>, output: &mut Vec<Arc<crate::PresentationAssociation>>,
+    changed: &mut Vec<bool>, pending: &mut Vec<PreparedPresentationCache>) -> Result<(), ()> {
+    let (id, minimal, refresh, inner) = match event {
+        SessionEvent::SubagentUpdated { snapshot } => (snapshot.agent_id.as_str(), false, true, None),
+        SessionEvent::SubagentStatusChanged { patch } => (patch.agent_id.as_str(), true, false, None),
+        SessionEvent::SubagentTranscript { agent_id, event, .. } => {
+            let mut leaf = event.as_ref();
+            while let SessionEvent::SubagentTranscript { event, .. } = leaf { leaf = event; }
+            let terminal = matches!(leaf, SessionEvent::TurnEnded { .. } | SessionEvent::PromptCompletedBeforeStart { .. } | SessionEvent::SubagentStatusChanged { .. });
+            (agent_id.as_str(), terminal, false, Some(event.as_ref()))
+        },
+        _ => return Ok(()),
+    };
+    if let Some((index, entry)) = inherited.and_then(|p| p.associations.iter().enumerate()
+        .find(|(_, entry)| entry.association.parent_history_path == parent && entry.association.agent_id == id)) {
+        // The ancestor selected above supplies the parent path; the nested
+        // snapshot was paid and validated by that child's own manager.
+        if let SessionEvent::SubagentTranscript { source: Some(source), .. } = event {
+            if entry.association.native_id.as_deref() != Some(source.owner.session_id.as_str()) { return Err(()); }
+        }
+        output.push(entry.clone());
+        changed.push(inherited.and_then(|p| p.metadata_changed.get(index)).copied().unwrap_or(false));
+        if let Some(inner) = inner { collect_presentation(shared, entry.association.history_path.as_deref().ok_or(())?, inner, budget, inherited, output, changed, pending)?; }
+        return Ok(());
+    }
+    // Provider reads release state before cache. Publication alone uses the
+    // state -> cache order; neither path reacquires the transition lock.
+    let view = if parent == shared.parent.parent_path {
+        shared.state.lock().unwrap_or_else(|e| e.into_inner()).runtimes.get(id).map(|r| r.view.clone())
+    } else { None };
+    let cached = view.as_ref().and_then(|view| view.presentation.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let reusable = !refresh && cached.as_ref().is_some_and(|entry| minimal || entry.complete);
+    let entry = if reusable { cached.as_ref().expect("reusable presentation").clone() } else {
+        let snapshot = match event { SessionEvent::SubagentUpdated { snapshot } => Some(snapshot), _ => None };
+        let entry = prepare_association(shared, parent, id, minimal, snapshot, budget,
+            cached.as_ref().map(|entry| entry.projection_id.as_str()))?;
+        entry
+    };
+    changed.push(!reusable && !minimal);
+    if !reusable && entry.association.history_path.is_some() {
+        if let Some(view) = &view {
+            pending.push(PreparedPresentationCache { shared: Arc::downgrade(shared),
+                cache: Arc::downgrade(&view.presentation), entry: entry.clone(), expected: cached });
+        }
+    }
+    output.push(entry.clone());
+    if let Some(inner) = inner {
+        if matches!(inner, SessionEvent::SubagentUpdated { .. } | SessionEvent::SubagentStatusChanged { .. } | SessionEvent::SubagentTranscript { .. }) {
+            collect_presentation(shared, entry.association.history_path.as_deref().ok_or(())?, inner, budget, inherited, output, changed, pending)?;
+        }
+    }
+    Ok(())
+}
+
+fn prepare_association(shared: &Shared, parent: &Path, id: &str, minimal: bool,
+    snapshot: Option<&tools::SubagentSnapshot>, budget: &Arc<protocol::ContentBudget>,
+    frozen_identity: Option<&str>) -> Result<Arc<crate::PresentationAssociation>, ()> {
+    let metadata = budget.try_reserve(0, std::mem::size_of::<crate::PresentationAssociation>()
+        + 2 * std::mem::size_of::<usize>()).map_err(|_| ())?;
+    let mut tree = targeted_association(shared, parent, id, minimal, budget.clone()).map_err(|_| ())?;
+    let mut association = tree.entries.pop().ok_or(())?;
+    tree.reservations.push(metadata);
+    if let Some(snapshot) = snapshot {
+        tree.reservations.push(budget.try_reserve(0, snapshot.projection_bytes(false)).map_err(|_| ())?);
+        association.snapshot = snapshot.clone();
+    }
+    let root_identity = shared.parent.events.presentation_root();
+    let journal_path = root_identity.as_ref().map_or(shared.parent.parent_path.as_path(), |root| root.path.as_path());
+    let root_native = root_identity.as_ref().map_or(shared.parent.session_id.as_str(), |root| root.native.as_str());
+    let projection_id = if let Some(identity) = frozen_identity {
+        tree.reservations.push(budget.try_reserve(0, identity.len()).map_err(|_| ())?);
+        identity.to_owned()
+    } else {
+        let (identity, guard) = chat::ProjectionJournal::association_identity(
+            journal_path, parent, id, budget).map_err(|_| ())?;
+        tree.reservations.push(guard);
+        match identity {
+            Some(identity) => identity,
+            None => {
+                let key_guard = budget.try_reserve(0, chat::projection_allocation_bound(&(parent, id), budget.snapshot().max_bytes)).map_err(|_| ())?;
+                let bytes = "child-".len().saturating_add(root_native.len()).saturating_add(1 + 64);
+                tree.reservations.push(budget.try_reserve(0, bytes).map_err(|_| ())?);
+                let key = serde_json::to_string(&(parent, id)).map_err(|_| ())?;
+                let identity = format!("child-{}-{}", root_native, chat::ProjectionJournal::public_association_id(&key));
+                drop(key_guard);
+                identity
+            }
+        }
+    };
+    Ok(Arc::new(crate::PresentationAssociation { association, projection_id, complete: !minimal, _holds: tree.reservations }))
+}
+
 #[async_trait]
 impl SubagentControl for SubagentManager {
+    async fn association(&self, parent: &Path, id: &str, minimal: bool,
+        budget: Arc<protocol::ContentBudget>) -> Result<tools::SubagentAssociations, SubagentError> {
+        targeted_association(&self.shared, parent, id, minimal, budget)
+    }
     async fn associations(
         &self,
         budget: Option<Arc<protocol::ContentBudget>>,
@@ -2443,6 +2665,15 @@ impl Attempt {
             .agent_id
             .clone()
             .ok_or_else(|| SubagentError::Runtime("subagent id missing".into()))?;
+        if self.shared.parent.events.has_processing() {
+            let budget = self.shared.parent.events.budget().expect("prepared delivery budget");
+            // Before any prompt is accepted, freeze the small necessary mapping.
+            // Full metadata replaces this Arc at the ordinary source update.
+            let minimal = prepare_association(&self.shared, &self.shared.parent.parent_path,
+                &agent_id, true, None, &budget, None)
+                .map_err(|_| SubagentError::Runtime("child presentation budget exhausted".into()))?;
+            *view.presentation.lock().unwrap_or_else(|e| e.into_inner()) = Some(minimal);
+        }
         let hook_view = Arc::clone(&view);
         let hook_shared = Arc::clone(&self.shared);
         let hook_agent = agent_id.clone();
@@ -3085,10 +3316,15 @@ fn notice_from_outcome<'a>(
             format!("The turn reached the maximum of {limit} steps.").into(),
         )),
         TurnOutcome::Steered { .. } => None,
-        TurnOutcome::WaitingUser { message, .. } => Some((
-            SubagentNoticeStatus::Completed,
-            format!("waiting for your reply: {message}").into(),
-        )),
+        TurnOutcome::WaitingUser { message, .. } => {
+            const PREFIX: &str = "waiting for your reply: ";
+            // Keep precisely the prefix cap_notice can retain, plus one scalar
+            // to preserve its truncation flag, before allocating the wrapper.
+            let mut end = message.len().min(MAX_NOTICE_BYTES.saturating_sub(PREFIX.len()));
+            while !message.is_char_boundary(end) { end -= 1; }
+            if end < message.len() { end += message[end..].chars().next().expect("suffix").len_utf8(); }
+            Some((SubagentNoticeStatus::Completed, format!("{PREFIX}{}", &message[..end]).into()))
+        },
         TurnOutcome::RejectedInteraction { message, .. } => Some((
             SubagentNoticeStatus::Failed,
             std::borrow::Cow::Borrowed(message),
@@ -3111,6 +3347,7 @@ fn settle_segment_status(
     prompt_id: &str,
     status: SubagentNoticeStatus,
     summary: Option<(String, bool)>,
+    workspace: Option<&Arc<protocol::ContentWorkspace>>,
 ) {
     // Keep the freshness check and publication together. A newer actor
     // start must either precede this check or publish after this settlement.
@@ -3132,10 +3369,10 @@ fn settle_segment_status(
             Some(prompt_id.to_string()),
             summary,
         );
+        emit_subagent_terminal(shared, agent_id, workspace);
     }
     view.terminal_seq.fetch_add(1, Ordering::SeqCst);
     view.status_notify.notify_waiters();
-    emit_subagent_updated(shared, agent_id);
 }
 
 fn segment_still_current(view: &ChildView, prompt_id: &str) -> bool {
@@ -3190,7 +3427,7 @@ fn write_child_status(
     submission_id: Option<String>,
     summary: Option<(String, bool)>,
 ) {
-    let record = {
+    {
         let mut state = shared
             .state
             .lock()
@@ -3210,7 +3447,7 @@ fn write_child_status(
             }
             record.snapshot.submission_id = Some(submission_id);
             record.updated_at = utc_now();
-            record.clone()
+            let _ = shared.store.write_record(record);
         } else {
             let Some(record) = state.records.get_mut(agent_id) else {
                 view.set_live(status, submission_id);
@@ -3239,10 +3476,9 @@ fn write_child_status(
             record.snapshot.resident = true;
             record.snapshot.reloadable = true;
             record.updated_at = utc_now();
-            record.clone()
+            let _ = shared.store.write_record(record);
         }
-    };
-    let _ = shared.store.write_record(&record);
+    }
 }
 
 fn settle_before_start_status(
@@ -3252,6 +3488,7 @@ fn settle_before_start_status(
     prompt_id: &str,
     status: SubagentNoticeStatus,
     summary: Option<(String, bool)>,
+    workspace: Option<&Arc<protocol::ContentWorkspace>>,
 ) {
     let _transition = view.transition.lock().unwrap_or_else(|e| e.into_inner());
     // Only the latest accepted segment can replace an older completed segment.
@@ -3277,10 +3514,10 @@ fn settle_before_start_status(
             Some(prompt_id.to_owned()),
             summary,
         );
+        emit_subagent_terminal(shared, agent_id, workspace);
     }
     view.terminal_seq.fetch_add(1, Ordering::SeqCst);
     view.status_notify.notify_waiters();
-    emit_subagent_updated(shared, agent_id);
 }
 
 async fn publish_parent_notice_kind(
@@ -3288,6 +3525,7 @@ async fn publish_parent_notice_kind(
     view: Arc<ChildView>,
     draft: SubagentNoticeDraft,
     before_start: bool,
+    workspace: Option<Arc<protocol::ContentWorkspace>>,
 ) -> Result<(), NoticeSend> {
     let status = draft.status;
     let prompt_id = draft.submission_id.clone();
@@ -3314,6 +3552,7 @@ async fn publish_parent_notice_kind(
                     &prompt_id,
                     status,
                     Some(summary),
+                    workspace.as_ref(),
                 );
             })),
             respond_to: tx,
@@ -3352,7 +3591,7 @@ async fn supervise_child(
             _ = stop.cancelled() => break,
             event = events.recv() => {
                 match event {
-                    Some(event) => buffered.push((event, events.last_source(), events.processing_workspace(events.last_write_token()))),
+                    Some(event) => buffered.push((event, events.last_source(), events.processing_workspace(events.last_write_token()), events.processing_presentation(events.last_write_token()))),
                     None => return,
                 }
             }
@@ -3361,7 +3600,7 @@ async fn supervise_child(
     }
     let mut partial = String::new();
     let mut noticed = BTreeSet::new();
-    for (event, source, workspace) in buffered {
+    for (event, source, workspace, presentation) in buffered {
         if !apply_child_event_with_workspace(
             &shared,
             &agent_id,
@@ -3371,6 +3610,7 @@ async fn supervise_child(
             event,
             source,
             workspace,
+            presentation,
         )
         .await
         {
@@ -3383,7 +3623,7 @@ async fn supervise_child(
             biased;
             _ = stop.cancelled() => {
                 while let Ok(event) = events.try_recv() {
-                    if !apply_child_event_with_workspace(&shared, &agent_id, &view, &mut partial, &mut noticed, event, events.last_source(), events.processing_workspace(events.last_write_token())).await { return; } events.finish_write();
+                    if !apply_child_event_with_workspace(&shared, &agent_id, &view, &mut partial, &mut noticed, event, events.last_source(), events.processing_workspace(events.last_write_token()), events.processing_presentation(events.last_write_token())).await { return; } events.finish_write();
                 }
                 return;
             }
@@ -3399,6 +3639,7 @@ async fn supervise_child(
                             event,
                             events.last_source(),
                             events.processing_workspace(events.last_write_token()),
+                            events.processing_presentation(events.last_write_token()),
                         )
                         .await;
                         if !written{return}events.finish_write();
@@ -3421,7 +3662,7 @@ async fn apply_child_event(
     source: Option<(protocol::DisplaySource, u64)>,
 ) -> bool {
     apply_child_event_with_workspace(
-        shared, agent_id, view, partial, noticed, event, source, None,
+        shared, agent_id, view, partial, noticed, event, source, None, None,
     )
     .await
 }
@@ -3435,6 +3676,7 @@ async fn apply_child_event_with_workspace(
     event: SessionEvent,
     source: Option<(protocol::DisplaySource, u64)>,
     workspace: Option<Arc<protocol::ContentWorkspace>>,
+    presentation: Option<Arc<crate::EventPresentation>>,
 ) -> bool {
     if let SessionEvent::ForkBarrier { done } = &event {
         if let Some(done) = done.lock().expect("fork barrier").take() {
@@ -3443,7 +3685,7 @@ async fn apply_child_event_with_workspace(
         return true;
     }
     // The snapshot gate below can drop a tool. The mirror is the child stream.
-    if !mirror_child_display(shared, agent_id, &event, source.as_ref(), workspace).await {
+    if !mirror_child_display(shared, agent_id, &event, source.as_ref(), workspace.clone(), presentation).await {
         return false;
     }
     let before_start = matches!(&event, SessionEvent::PromptCompletedBeforeStart { .. });
@@ -3511,6 +3753,7 @@ async fn apply_child_event_with_workspace(
                     Arc::clone(view),
                     draft.clone(),
                     before_start,
+                    workspace.clone(),
                 )
                 .await
                 {
@@ -3569,6 +3812,7 @@ async fn mirror_child_display(
     event: &SessionEvent,
     source: Option<&(protocol::DisplaySource, u64)>,
     workspace: Option<Arc<protocol::ContentWorkspace>>,
+    presentation: Option<Arc<crate::EventPresentation>>,
 ) -> bool {
     if !mirrored_child_event(event) {
         return true;
@@ -3608,7 +3852,7 @@ async fn mirror_child_display(
     };
     let sent = match (workspace, outer_charge) {
         (Some(workspace), Some(guard)) => {
-            shared.parent.events.send_prepaid(outer, workspace, guard)
+            shared.parent.events.send_prepaid_with_presentation(outer, workspace, guard, presentation)
         }
         _ => shared.parent.events.send(outer),
     };
@@ -3655,13 +3899,14 @@ fn fail_child_content_budget(shared: &Shared, agent_id: &str) {
     });
 }
 
-fn mirrored_child_event(event: &SessionEvent) -> bool {
+pub(crate) fn mirrored_child_event(event: &SessionEvent) -> bool {
     matches!(
         event,
         SessionEvent::DisplayStarted { .. }
             | SessionEvent::ToolOutputDelta { .. }
             | SessionEvent::ToolPhaseChanged { .. }
             | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::SubagentStatusChanged { .. }
             | SessionEvent::SubagentTranscript { .. }
             | SessionEvent::PromptStarted { .. }
             | SessionEvent::TextDelta { .. }
@@ -4404,6 +4649,51 @@ fn sweep_unfinished_records(shared: &Shared) {
     }
 }
 
+fn emit_subagent_terminal(
+    shared: &Shared,
+    agent_id: &str,
+    workspace: Option<&Arc<protocol::ContentWorkspace>>,
+) {
+    let Some(workspace) = workspace else {
+        emit_subagent_updated(shared, agent_id);
+        return;
+    };
+    // The transition lock is held by settlement. Borrow only changed fields,
+    // reserve before cloning, then transfer their actual source owner.
+    let prepared = {
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(record) = state.records.get(agent_id) else { return; };
+        let snapshot = &record.snapshot;
+        let bytes = std::mem::size_of::<SessionEvent>()
+            + snapshot.agent_id.len()
+            + snapshot.submission_id.as_ref().map_or(0, String::len)
+            + snapshot.message.as_ref().map_or(0, String::len);
+        workspace.take(1, bytes).map(|guard| {
+            let patch = tools::SubagentStatusPatch {
+                agent_id: snapshot.agent_id.clone(),
+                submission_id: snapshot.submission_id.clone(),
+                status: snapshot.status,
+                resident: snapshot.resident,
+                reloadable: snapshot.reloadable,
+                message: snapshot.message.clone(),
+                result_truncated: snapshot.result_truncated,
+                cancellable: !record.history_only && state.runtimes.get(agent_id).is_some_and(|r| {
+                    r.handle.is_some() && r.stop_rx.is_none() && r.stop_failed.is_none()
+                        && r.view.admission.running_prompt_id().is_some()
+                }),
+            };
+            (SessionEvent::SubagentStatusChanged { patch }, guard)
+        })
+    };
+    let result = match prepared {
+        Ok((event, guard)) => shared.parent.events.send_prepaid(event, workspace.clone(), guard),
+        Err(_) => { fail_child_content_budget(shared, agent_id); return; }
+    };
+    if matches!(result, Err(SessionSendError::Budget(_))) {
+        fail_child_content_budget(shared, agent_id);
+    }
+}
+
 fn emit_subagent_updated(shared: &Shared, agent_id: &str) {
     let snapshot = {
         let state = shared
@@ -4419,13 +4709,8 @@ fn emit_subagent_updated(shared: &Shared, agent_id: &str) {
         }
         snapshot
     };
-    if let Err(SessionSendError::Budget(_)) = shared
-        .parent
-        .events
-        .send(SessionEvent::SubagentUpdated { snapshot })
-    {
-        fail_child_content_budget(shared, agent_id);
-    }
+    let sent = shared.parent.events.send(SessionEvent::SubagentUpdated { snapshot });
+    if matches!(sent, Err(SessionSendError::Budget(_))) { fail_child_content_budget(shared, agent_id); }
 }
 
 async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {
@@ -4789,13 +5074,11 @@ fn read_fork_records(
     Ok((records, holds))
 }
 fn checked_child_path(parent: &Path, record: &SubagentRecord) -> Result<PathBuf, String> {
-    let path = PathBuf::from(
-        record
-            .snapshot
-            .session_path
-            .as_ref()
-            .ok_or_else(|| "child has no committed history".to_string())?,
-    );
+    checked_child_snapshot_path(parent, record.snapshot.session_path.as_deref()
+        .ok_or_else(|| "child has no committed history".to_owned())?)
+}
+fn checked_child_snapshot_path(parent: &Path, path: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(path);
     let directory = child_history_dir(parent)?;
     if path.parent() != Some(directory.as_path())
         || path.extension().is_none_or(|s| s != "jsonl")

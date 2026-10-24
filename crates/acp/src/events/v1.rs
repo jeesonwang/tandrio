@@ -40,6 +40,13 @@ impl V1Events {
     }
 
     pub(crate) fn translate(&mut self, event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
+        if matches!(event, SessionEvent::CompactionStarted { .. } | SessionEvent::CompactionSummary { .. }) {
+            let id = match event { SessionEvent::CompactionStarted { id, .. } | SessionEvent::CompactionSummary { id, .. } => id, _ => unreachable!() };
+            let bound = self.retained_bytes().saturating_mul(2)
+                .saturating_add(id.len()).saturating_add(3 * 128);
+            self.processing_retained.prepare_storage(bound)
+                .map_err(|_| crate::ProtocolError::internal("retained projection budget exhausted"))?;
+        }
         let translated = self.translate_inner(event);
         // Publish even on a partially applied translation error. The source
         // growth claim is retired only after this actual owner was updated.
@@ -239,6 +246,14 @@ impl V1Events {
                     error.as_deref(),
                 ))]
             }
+            SessionEvent::SubagentStatusChanged { patch } => {
+                let state = if matches!(patch.status, tools::SubagentStatus::Pending | tools::SubagentStatus::Running) {
+                    v1::StateUpdate::Running(v1::RunningStateUpdate::new())
+                } else { v1::StateUpdate::Idle(v1::IdleStateUpdate::new()) };
+                let mut update = v1::SubagentUpdate::new(patch.agent_id.clone()).state(state);
+                if let Some(message) = &patch.message { update = update.description(message.clone()); }
+                vec![v1::SessionUpdate::SubagentUpdate(update)]
+            }
             SessionEvent::SubagentUpdated { snapshot } => {
                 let state = match snapshot.status {
                     tools::SubagentStatus::Pending | tools::SubagentStatus::Running => {
@@ -255,7 +270,7 @@ impl V1Events {
                 if let Some(title) = snapshot
                     .task_line
                     .clone()
-                    .or(snapshot.activity_summary.clone())
+                    .or_else(|| snapshot.activity_summary.clone())
                 {
                     update = update.title(title);
                 }

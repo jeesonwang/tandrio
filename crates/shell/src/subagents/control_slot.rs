@@ -46,6 +46,10 @@ impl SubagentControlSlot {
 
 #[async_trait]
 impl SubagentControl for SubagentControlSlot {
+    async fn association(&self, parent: &std::path::Path, agent_id: &str, minimal: bool,
+        budget: Arc<protocol::ContentBudget>) -> Result<tools::SubagentAssociations, SubagentError> {
+        self.bound()?.association(parent, agent_id, minimal, budget).await
+    }
     async fn associations(
         &self,
         budget: Option<Arc<protocol::ContentBudget>>,

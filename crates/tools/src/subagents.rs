@@ -106,6 +106,48 @@ pub struct SubagentSnapshot {
     pub follow_up: Option<SubagentDelivery>,
 }
 
+impl SubagentSnapshot {
+    /// Actual in-memory clone footprint, including non-serialized live fields.
+    pub fn projection_bytes(&self, minimal: bool) -> usize {
+        let bytes = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+        std::mem::size_of::<Self>() + self.agent_id.len() + bytes(&self.submission_id)
+            + bytes(&self.message) + bytes(&self.session_path) + bytes(&self.reload_failure)
+            + if minimal { 0 } else { bytes(&self.task_line) + bytes(&self.activity_name)
+                + bytes(&self.activity_summary) + bytes(&self.segment_started_at) }
+    }
+    pub fn clone_for_projection(&self, minimal: bool) -> Self {
+        if !minimal { return self.clone(); }
+        Self { agent_id: self.agent_id.clone(), submission_id: self.submission_id.clone(),
+            status: self.status, resident: self.resident, reloadable: self.reloadable,
+            message: self.message.clone(), result_truncated: self.result_truncated,
+            session_path: self.session_path.clone(), reload_failure: self.reload_failure.clone(),
+            task_line: None, activity_name: None, activity_summary: None,
+            segment_started_at: None, follow_up: None }
+    }
+}
+
+/// A committed status change. Absent presentation fields are deliberately not
+/// represented: applying this patch must preserve the known task and activity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentStatusPatch {
+    pub agent_id: String,
+    pub submission_id: Option<String>,
+    pub status: SubagentStatus,
+    pub resident: bool,
+    pub reloadable: bool,
+    pub message: Option<String>,
+    pub result_truncated: bool,
+    pub cancellable: bool,
+}
+
+impl SubagentStatusPatch {
+    pub fn allocation_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.agent_id.len()
+            + self.submission_id.as_ref().map_or(0, String::len)
+            + self.message.as_ref().map_or(0, String::len)
+    }
+}
+
 /// Authoritative read-only association; presentation snapshots do not confer authority.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentAssociation {
@@ -150,6 +192,17 @@ pub enum SubagentError {
 
 #[async_trait]
 pub trait SubagentControl: Send + Sync {
+    /// The parent is the root or an already verified ancestor history. This
+    /// returns only the target; it must never fall back to a complete tree read.
+    async fn association(
+        &self,
+        _parent: &std::path::Path,
+        _agent_id: &str,
+        _minimal: bool,
+        _budget: Arc<protocol::ContentBudget>,
+    ) -> Result<SubagentAssociations, SubagentError> {
+        Err(SubagentError::NotFound)
+    }
     async fn associations(
         &self,
         _budget: Option<Arc<protocol::ContentBudget>>,

@@ -67,6 +67,73 @@ pub fn projection_allocation_bound<T: serde::Serialize + ?Sized>(value: &T, limi
     allocation_bound(value, limit)
 }
 
+/// One newly allocated JSON value (including geometric container storage),
+/// without also charging the append scanner's raw and parser scratch buffers.
+/// Escaped serialization is at least as large as every owned string payload.
+pub fn projection_value_bound<T: serde::Serialize + ?Sized>(value: &T, limit: usize) -> usize {
+    let mut counter = ValueCounter { bytes: std::mem::size_of::<serde_json::Value>(), limit, ..Default::default() };
+    if serde_json::to_writer(&mut counter, value).is_err() { usize::MAX } else { counter.bytes }
+}
+
+/// Encoded bytes plus node storage, for a raw JSON/encoding owner.
+pub fn projection_wire_bound<T: serde::Serialize + ?Sized>(value: &T, limit: usize) -> usize {
+    let mut counter = AllocationCounter::new(limit);
+    counter.copies = 1;
+    if serde_json::to_writer(&mut counter, value).is_err() { usize::MAX } else { counter.bound() }
+}
+
+/// Count a trusted, fixed JSON schema shape without constructing a DOM.
+/// Dynamic fields must be counted separately before allocation.
+pub fn projection_shape_bounds(json: &str, limit: usize) -> (usize, usize) {
+    use std::io::Write;
+    let mut value = ValueCounter { bytes: std::mem::size_of::<serde_json::Value>(), limit, ..Default::default() };
+    let mut wire = AllocationCounter::new(limit);
+    wire.copies = 1;
+    let owned = if value.write_all(json.as_bytes()).is_ok() { value.bytes } else { usize::MAX };
+    let encoded = if wire.write_all(json.as_bytes()).is_ok() { wire.bound() } else { usize::MAX };
+    (owned, encoded)
+}
+
+#[derive(Default)]
+struct ValueCounter {
+    bytes: usize,
+    limit: usize,
+    quoted: bool,
+    escaped: bool,
+    unicode_left: u8,
+    unicode: u16,
+}
+impl std::io::Write for ValueCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        for &byte in bytes {
+            if self.unicode_left > 0 {
+                let nibble = match byte { b'0'..=b'9' => byte - b'0', b'a'..=b'f' => byte - b'a' + 10, b'A'..=b'F' => byte - b'A' + 10, _ => return Err(std::io::Error::other("invalid JSON escape")) };
+                self.unicode = self.unicode * 16 + u16::from(nibble);
+                self.unicode_left -= 1;
+                if self.unicode_left == 0 {
+                    // A surrogate pair costs six here, conservatively covering
+                    // the four UTF-8 bytes in the owned string.
+                    self.bytes = self.bytes.saturating_add(if self.unicode < 0x80 { 1 } else if self.unicode < 0x800 { 2 } else { 3 });
+                }
+            } else if self.quoted {
+                if self.escaped {
+                    self.escaped = false;
+                    if byte == b'u' { self.unicode_left = 4; self.unicode = 0; }
+                    else { self.bytes = self.bytes.saturating_add(1); }
+                } else if byte == b'\\' { self.escaped = true; }
+                else if byte == b'"' { self.quoted = false; }
+                else { self.bytes = self.bytes.saturating_add(1); }
+            } else if byte == b'"' { self.quoted = true; }
+            else {
+                self.bytes = self.bytes.saturating_add(if matches!(byte, b'{' | b'[' | b',' | b':') { 128 } else { 1 });
+            }
+            if self.bytes > self.limit { return Err(std::io::Error::other("allocation bound exceeded")); }
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
 /// One queue's scanner and parse space. All rows share this owner, and the
 /// last row releases it. Growth is charged before allocating or publishing a
 /// larger journal row; it never borrows the control reserve.
@@ -561,6 +628,15 @@ impl ProjectionJournal {
 
     /// Reserve and read a live journal under the same writer mutex. Preflight
     /// and snapshot cannot observe two different lengths while an actor emits.
+    /// Freeze the first matching public association identity before source
+    /// acceptance without loading unrelated journal payloads.
+    pub fn association_identity(session: &Path, parent: &Path, agent: &str,
+        budget: &std::sync::Arc<protocol::ContentBudget>)
+        -> ChatResult<(Option<String>, protocol::ContentReservation)> {
+        let _io = JOURNAL_IO.lock().unwrap_or_else(|e| e.into_inner());
+        crate::projection_identity::read(&projection_path(session), parent, agent, budget)
+    }
+
     pub fn snapshot_reserved(
         session: &Path,
         budget: &std::sync::Arc<protocol::ContentBudget>,
@@ -953,6 +1029,24 @@ fn write_lines_with_header(path: &Path, header: &Value, lines: &[JournalLine]) -
 #[cfg(test)]
 mod once_tests {
     use super::*;
+    #[test]
+    fn value_counter_distinguishes_owned_utf8_from_wire_escapes_across_writes() {
+        use std::io::Write;
+        for text in ["\0".repeat(8192), "\"\\\n\t中文🙂".repeat(128)] {
+            let encoded = serde_json::to_vec(&text).unwrap();
+            let mut value = ValueCounter { bytes: std::mem::size_of::<Value>(), limit: usize::MAX, ..Default::default() };
+            for byte in &encoded { value.write_all(std::slice::from_ref(byte)).unwrap(); }
+            assert_eq!(value.bytes, std::mem::size_of::<Value>() + text.len());
+            assert_eq!(projection_value_bound(&text, usize::MAX), value.bytes);
+            assert_eq!(projection_wire_bound(&text, usize::MAX), encoded.len());
+            assert_eq!(projection_shape_bounds(std::str::from_utf8(&encoded).unwrap(), usize::MAX), (value.bytes, encoded.len()));
+            assert_eq!(projection_value_bound(&text, text.len() - 1), usize::MAX);
+        }
+        let mut surrogate = ValueCounter { limit: usize::MAX, ..Default::default() };
+        for byte in br#""\ud83d\ude00""# { surrogate.write_all(std::slice::from_ref(byte)).unwrap(); }
+        assert!(surrogate.bytes >= "🙂".len());
+    }
+
     #[test]
     fn once_prepaid_workspace_grows_before_other_producers_and_reclaims_last_owner() {
         let dir = tempfile::tempdir().unwrap();

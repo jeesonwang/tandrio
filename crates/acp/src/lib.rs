@@ -1,5 +1,7 @@
 //! ACP agent adapter.
 
+mod processing;
+
 mod agent;
 mod observability;
 pub use observability::{

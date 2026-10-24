@@ -13,7 +13,7 @@ mod events;
 pub(crate) use events::event_payload_bytes;
 mod processing;
 pub use processing::{
-    ChildCompletionAdmission, EventProcessingAdmission, EventProcessingEstimate, EventRetainedOwner,
+    ChildCompletionAdmission, EventPresentation, PresentationAssociation, EventProcessingAdmission, EventProcessingEstimate, EventRetainedOwner,
 };
 mod handle;
 mod mentions;
@@ -307,6 +307,11 @@ impl AdmissionMirror {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    pub(crate) fn inspect_running_prompt_id<T>(&self, inspect: impl FnOnce(Option<&str>) -> T) -> T {
+        let prompt = self.running_prompt_id.lock().unwrap_or_else(|e| e.into_inner());
+        inspect(prompt.as_deref())
     }
 
     pub(crate) fn running_prompt_id(&self) -> Option<String> {
@@ -1340,3 +1345,5 @@ mod tests {
         assert!(disabled.is_empty(), "{disabled:?}");
     }
 }
+
+pub(crate) use processing::PresentationCache;

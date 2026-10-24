@@ -278,6 +278,10 @@ pub enum SessionEvent {
     SubagentUpdated {
         snapshot: SubagentSnapshot,
     },
+    /// A terminal aggregate patch, paid by the accepted child completion.
+    SubagentStatusChanged {
+        patch: tools::SubagentStatusPatch,
+    },
     /// One child display event. The inner event is boxed so it cannot nest directly.
     SubagentTranscript {
         written: Option<SubagentWriteReceipt>,
@@ -411,6 +415,7 @@ impl PreparedSessionEvent {
         match self.sender.tx.send(event) {
             Ok(()) => {
                 let mut inflight = self.inflight.take().expect("prepared source");
+                let presentation = inflight.processing.as_ref().and_then(|claim| claim.presentation.clone());
                 if let Some(lease) = inflight
                     .processing
                     .as_mut()
@@ -424,6 +429,8 @@ impl PreparedSessionEvent {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push_back(inflight);
+                drop(closed);
+                if let Some(presentation) = presentation { presentation.commit(); }
                 Ok(())
             }
             Err(error) => Err(SessionSendError::Closed(error.0)),
@@ -450,6 +457,7 @@ struct CompletionEntry {
     epoch: u64,
     generation: Option<u64>,
     workspace: Arc<protocol::ContentWorkspace>,
+    presentation: Option<Arc<super::EventPresentation>>,
     _metadata: ContentReservation,
     next: Option<Box<CompletionEntry>>,
 }
@@ -547,6 +555,17 @@ pub(crate) struct WeakSessionEventSender {
 pub struct EventWriteToken(u64);
 static NEXT_EVENT_WRITE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone)]
+pub(crate) struct EventSourceAccess(std::sync::Weak<DeliveryShared>);
+impl EventSourceAccess {
+    pub(crate) fn snapshot(&self, budget: &Arc<ContentBudget>) -> Result<Arc<super::processing::PresentationSource>, ()> {
+        let shared = self.0.upgrade().ok_or(())?;
+        let identity = shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+        let hold = budget.try_reserve(0, identity.source_bytes().saturating_add(std::mem::size_of::<super::processing::PresentationSource>() + 2 * std::mem::size_of::<usize>())).map_err(|_| ())?;
+        Ok(Arc::new(super::processing::PresentationSource { source: identity.source(), generation: shared.generation.load(Ordering::SeqCst), _hold: hold }))
+    }
+}
+
 pub struct SessionEventReceiver {
     last_write_token: Option<EventWriteToken>,
     last_source: Option<(DisplaySource, u64)>,
@@ -620,7 +639,7 @@ impl SessionEventSender {
                 .map_err(|_| ());
         }
         let clipped = match outcome {
-            TurnOutcome::Completed { final_text } => {
+            TurnOutcome::Completed { final_text } | TurnOutcome::WaitingUser { message: final_text, .. } => {
                 let mut end = final_text
                     .len()
                     .min(super::processing::COMPLETION_NOTICE_BYTES);
@@ -642,7 +661,7 @@ impl SessionEventSender {
             TurnOutcome::WaitingUser {
                 question_id,
                 message,
-            } => question_id.len().saturating_add(message.len()),
+            } => question_id.len().saturating_add(clipped.unwrap_or(message).len()),
             _ => 0,
         });
         let (epoch, generation) = if let Some((source, generation)) = &self.source {
@@ -682,6 +701,10 @@ impl SessionEventSender {
             TurnOutcome::Completed { .. } if can_copy => TurnOutcome::Completed {
                 final_text: clipped.expect("completed prefix").to_owned(),
             },
+            TurnOutcome::WaitingUser { question_id, .. } if can_copy => TurnOutcome::WaitingUser {
+                question_id: question_id.clone(),
+                message: clipped.expect("waiting prefix").to_owned(),
+            },
             TurnOutcome::Error { .. } if !can_copy => TurnOutcome::Error {
                 message: super::processing::COMPLETION_RESOURCE_ERROR.to_owned(),
             },
@@ -702,67 +725,32 @@ impl SessionEventSender {
     }
 
     pub(crate) fn prepare_completion(&self, prompt_id: &str) -> Result<PreparedCompletion, ()> {
-        let closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
-        if *closed {
-            return Err(());
-        }
-        let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner());
-        let budget = match &*policy {
-            EventDeliveryPolicy::ReliablePrepared(budget, _)
-            | EventDeliveryPolicy::ReliableCompletion(budget, _) => budget,
-            _ => {
-                return Ok(PreparedCompletion {
-                    shared: Arc::downgrade(&self.shared),
-                    id: None,
-                })
-            }
+        let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let budget = match &policy {
+            EventDeliveryPolicy::ReliablePrepared(budget, _) | EventDeliveryPolicy::ReliableCompletion(budget, _) => budget,
+            _ => return Ok(PreparedCompletion { shared: Arc::downgrade(&self.shared), id: None }),
         };
-        let epoch = self
-            .shared
-            .identity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .history_epoch();
-        let mut entries = self
-            .shared
-            .completions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let epoch = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner()).history_epoch();
+        let metadata = budget.try_reserve(0, std::mem::size_of::<CompletionEntry>() + prompt_id.len()).map_err(|_| ())?;
+        // Metadata/provider IO runs outside all delivery and completion locks.
+        let (workspace, presentation) = match &policy {
+            EventDeliveryPolicy::ReliablePrepared(_, admission) => (admission.prepare_completion(prompt_id).map_err(|_| ())?, None),
+            EventDeliveryPolicy::ReliableCompletion(_, admission) => admission.prepare_completion(prompt_id, epoch)?,
+            _ => unreachable!("completion policy"),
+        };
+        let closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *closed || self.shared.identity.lock().unwrap_or_else(|e| e.into_inner()).history_epoch() != epoch { return Err(()); }
+        let mut entries = self.shared.completions.lock().unwrap_or_else(|e| e.into_inner());
         let mut cursor = entries.as_deref();
         while let Some(entry) = cursor {
-            if entry.prompt_id == prompt_id && entry.epoch == epoch {
-                return Err(());
-            }
+            if entry.prompt_id == prompt_id && entry.epoch == epoch { return Err(()); }
             cursor = entry.next.as_deref();
         }
-        let metadata = budget
-            .try_reserve(0, std::mem::size_of::<CompletionEntry>() + prompt_id.len())
-            .map_err(|_| ())?;
-        let workspace = match &*policy {
-            EventDeliveryPolicy::ReliablePrepared(_, admission) => {
-                admission.prepare_completion(prompt_id)
-            }
-            EventDeliveryPolicy::ReliableCompletion(_, admission) => {
-                admission.prepare_completion(prompt_id, epoch)
-            }
-            _ => unreachable!("completion policy"),
-        }
-        .map_err(|_| ())?;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        *entries = Some(Box::new(CompletionEntry {
-            id,
-            prompt_id: prompt_id.to_owned(),
-            epoch,
-            generation: None,
-            workspace,
-            _metadata: metadata,
-            next: entries.take(),
-        }));
-        Ok(PreparedCompletion {
-            shared: Arc::downgrade(&self.shared),
-            id: Some(id),
-        })
+        *entries = Some(Box::new(CompletionEntry { id, prompt_id: prompt_id.to_owned(), epoch, generation: None,
+            workspace, presentation, _metadata: metadata, next: entries.take() }));
+        Ok(PreparedCompletion { shared: Arc::downgrade(&self.shared), id: Some(id) })
     }
     pub(crate) fn finish_before_start(&self, prompt_id: &str) {
         let _closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
@@ -832,6 +820,9 @@ impl SessionEventSender {
     }
 
     pub fn with_policy(self, policy: EventDeliveryPolicy) -> Self {
+        if let EventDeliveryPolicy::ReliableCompletion(_, admission) = &policy {
+            admission.bind_source(EventSourceAccess(Arc::downgrade(&self.shared)));
+        }
         *self
             .shared
             .policy
@@ -1022,7 +1013,7 @@ impl SessionEventSender {
         event: SessionEvent,
         carried: Vec<ContentReservation>,
     ) -> Result<(), SessionSendError> {
-        self.prepare_reliable(event, carried, None)?.send()
+        self.prepare_reliable(event, carried, None, None)?.send()
     }
 
     /// Reserve a notification before the operation's durable commit. Its Drop
@@ -1032,7 +1023,7 @@ impl SessionEventSender {
         event: SessionEvent,
     ) -> Result<PreparedSessionEvent, SessionSendError> {
         if self.is_reliable() {
-            self.prepare_reliable(event, Vec::new(), None)
+            self.prepare_reliable(event, Vec::new(), None, None)
         } else {
             Ok(PreparedSessionEvent {
                 sender: self.clone(),
@@ -1048,7 +1039,7 @@ impl SessionEventSender {
         source: Option<ContentReservation>,
     ) -> Result<PreparedSessionEvent, SessionSendError> {
         if self.is_reliable() {
-            self.prepare_reliable(event, source.into_iter().collect(), None)
+            self.prepare_reliable(event, source.into_iter().collect(), None, None)
         } else {
             self.prepare_event(event)
         }
@@ -1059,7 +1050,37 @@ impl SessionEventSender {
         mut event: SessionEvent,
         carried: Vec<ContentReservation>,
         inherited_workspace: Option<Arc<protocol::ContentWorkspace>>,
+        inherited_presentation: Option<Arc<super::EventPresentation>>,
     ) -> Result<PreparedSessionEvent, SessionSendError> {
+        // The provider can borrow manager state or read one bounded metadata
+        // file. It runs before every delivery/retained/completion lock.
+        let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut prepared_child = None;
+        let mut captured_source = None;
+        if inherited_workspace.is_none() && !matches!(event, SessionEvent::TurnEnded { .. } | SessionEvent::PromptCompletedBeforeStart { .. }) {
+            if let EventDeliveryPolicy::ReliableCompletion(budget, admission) = &policy {
+                if crate::subagents::manager::mirrored_child_event(&event) {
+                    let snapshot = match &self.source {
+                        Some((source, generation)) => super::processing::PresentationSource::copy(source, *generation, budget).map_err(|_| ()),
+                        None => EventSourceAccess(Arc::downgrade(&self.shared)).snapshot(budget),
+                    };
+                    let Ok(snapshot) = snapshot else { return Err(SessionSendError::Budget(event)); };
+                    prepared_child = match admission.prepare(&event, &snapshot.source, snapshot.generation) {
+                        Ok(claim) => claim,
+                        Err(()) => return Err(SessionSendError::Budget(event)),
+                    };
+                    captured_source = Some(snapshot);
+                }
+            }
+        }
+        let mut presentation = if inherited_presentation.is_some() { inherited_presentation }
+            else if let Some(claim) = &prepared_child { claim.presentation.clone() }
+            else if let EventDeliveryPolicy::ReliablePrepared(_, admission) = &policy {
+                match protocol::with_content_workspace_sync(inherited_workspace.as_ref(), || admission.prepare_presentation(&event)) {
+                    Ok(presentation) => presentation,
+                    Err(()) => return Err(SessionSendError::Budget(event)),
+                }
+            } else { None };
         // Sending and charging one event are one operation relative to recv/drop.
         let closed = self
             .shared
@@ -1077,16 +1098,16 @@ impl SessionEventSender {
             return Err(SessionSendError::Budget(event));
         }
         let control = event_is_control(&event);
-        let source = self.source.clone().unwrap_or_else(|| {
-            (
-                self.shared
-                    .identity
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .source(),
-                self.shared.generation.load(Ordering::SeqCst),
-            )
+        let inherited_source = presentation.as_ref().and_then(|presentation| {
+            let identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+            presentation.sources.iter().find(|source| source.source.owner.session_id == identity.session_id()).cloned()
         });
+        let source = if let Some(snapshot) = inherited_source.as_ref().or(captured_source.as_ref()) {
+            (snapshot.source.clone(), snapshot.generation)
+        } else { self.source.clone().unwrap_or_else(|| (
+            self.shared.identity.lock().unwrap_or_else(|e| e.into_inner()).source(),
+            self.shared.generation.load(Ordering::SeqCst),
+        )) };
         let completion = if let SessionEvent::TurnEnded { prompt_id, .. }
         | SessionEvent::PromptCompletedBeforeStart { prompt_id, .. } = &event
         {
@@ -1134,14 +1155,16 @@ impl SessionEventSender {
             return Err(SessionSendError::Budget(event));
         }
         if let Some(lease) = &completion {
-            let workspace = &lease.entry.as_ref().expect("completion owner").workspace;
+            let entry = lease.entry.as_ref().expect("completion owner");
+            let workspace = &entry.workspace;
+            if entry.presentation.is_some() { presentation = entry.presentation.clone(); }
             let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner());
             let terminal_bytes = |event: &SessionEvent| match &*policy {
                 EventDeliveryPolicy::ReliablePrepared(_, admission) => {
                     Ok(admission.terminal_bytes(event))
                 }
                 EventDeliveryPolicy::ReliableCompletion(_, admission) => {
-                    admission.terminal_bytes(event, source.0.history_epoch, workspace)
+                    admission.terminal_bytes(event, workspace, entry.presentation.as_deref().expect("child completion presentation"))
                 }
                 _ => Ok(0),
             };
@@ -1175,7 +1198,9 @@ impl SessionEventSender {
                 }
             }
         }
-        let bytes = event_payload_bytes(&event);
+        let bytes = if matches!(*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()), EventDeliveryPolicy::Reliable(_)) {
+            legacy_event_payload_bytes(&event)
+        } else { event_payload_bytes(&event) };
         let reservations = if !carried.is_empty() {
             carried
         } else if let Some(lease) = &completion {
@@ -1199,13 +1224,16 @@ impl SessionEventSender {
         } else {
             Vec::new()
         };
-        let processing = if let Some(workspace) = inherited_workspace {
+        let processing = if let Some(claim) = prepared_child {
+            Some(claim)
+        } else if let Some(workspace) = inherited_workspace {
             Some(super::processing::ProcessingClaim {
                 admission: None,
                 growth: 0,
                 workspace,
                 _metadata: None,
                 completion: None,
+                presentation,
             })
         } else if let Some(completion) = completion {
             Some(super::processing::ProcessingClaim {
@@ -1219,6 +1247,7 @@ impl SessionEventSender {
                     .clone(),
                 _metadata: None,
                 completion: Some(completion),
+                presentation,
             })
         } else if matches!(
             event,
@@ -1232,7 +1261,7 @@ impl SessionEventSender {
             let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner());
             match &*policy {
                 EventDeliveryPolicy::ReliablePrepared(_, admission) => {
-                    match admission.prepare(&event) {
+                    match admission.prepare(&event, presentation) {
                         Ok(claim) => claim,
                         Err(_) => return Err(SessionSendError::Budget(event)),
                     }
@@ -1338,6 +1367,34 @@ impl WeakSessionEventSender {
         })
     }
 
+    pub(crate) fn budget(&self) -> Option<EventBudget> {
+        self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()).budget().cloned()
+    }
+
+    pub(crate) fn set_presentation_root(&self, path: &std::path::Path, native: &str) -> Result<(), ()> {
+        let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match policy { EventDeliveryPolicy::ReliablePrepared(_, admission) => admission.set_presentation_root(path, native), _ => Ok(()) }
+    }
+    pub(crate) fn presentation_root(&self) -> Option<Arc<super::processing::PresentationRoot>> {
+        let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match policy {
+            EventDeliveryPolicy::ReliablePrepared(_, admission) => admission.presentation_root(),
+            EventDeliveryPolicy::ReliableCompletion(_, admission) => admission.presentation_root(),
+            _ => None,
+        }
+    }
+    pub(crate) fn set_presentation_provider<F>(&self, provider: F)
+    where F: Fn(&SessionEvent, Option<&super::EventPresentation>) -> Result<Option<Arc<super::EventPresentation>>, ()> + Send + Sync + 'static {
+        let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match policy {
+            EventDeliveryPolicy::ReliablePrepared(_, admission) => admission.set_presentation_provider(provider),
+            EventDeliveryPolicy::ReliableCompletion(_, admission) => admission.set_presentation_provider(provider),
+            _ => {}
+        }
+    }
+    pub(crate) fn has_processing(&self) -> bool {
+        matches!(&*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()), EventDeliveryPolicy::ReliablePrepared(_, _) | EventDeliveryPolicy::ReliableCompletion(_, _))
+    }
     pub(crate) fn processing_admission(&self) -> Option<Arc<super::EventProcessingAdmission>> {
         match &*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()) {
             EventDeliveryPolicy::ReliablePrepared(_, admission) => Some(admission.clone()),
@@ -1353,6 +1410,11 @@ impl WeakSessionEventSender {
         workspace: Arc<protocol::ContentWorkspace>,
         source: ContentReservation,
     ) -> Result<(), SessionSendError> {
+        self.send_prepaid_with_presentation(event, workspace, source, None)
+    }
+    pub(crate) fn send_prepaid_with_presentation(&self, event: SessionEvent,
+        workspace: Arc<protocol::ContentWorkspace>, source: ContentReservation,
+        presentation: Option<Arc<super::EventPresentation>>) -> Result<(), SessionSendError> {
         let Some(tx) = self.tx.upgrade() else {
             return Err(SessionSendError::Closed(event));
         };
@@ -1364,7 +1426,7 @@ impl WeakSessionEventSender {
             shared: self.shared.clone(),
         };
         sender
-            .prepare_reliable(event, vec![source], Some(workspace))?
+            .prepare_reliable(event, vec![source], Some(workspace), presentation)?
             .send()
     }
 
@@ -1438,6 +1500,11 @@ impl SessionEventReceiver {
             .2
             .as_ref()
             .map(|claim| claim.workspace.clone())
+    }
+
+    pub fn processing_presentation(&self, token: Option<EventWriteToken>) -> Option<Arc<super::EventPresentation>> {
+        let token = token?;
+        self.pending_content.iter().find(|entry| entry.0 == token)?.2.as_ref()?.presentation.clone()
     }
 
     pub fn processing_admission(&self) -> Option<Arc<super::EventProcessingAdmission>> {
@@ -1586,7 +1653,8 @@ fn event_is_control(event: &SessionEvent) -> bool {
         | SessionEvent::TurnPreparing { .. }
         | SessionEvent::ToolPhaseChanged { .. }
         | SessionEvent::InteractionOpened { .. }
-        | SessionEvent::InteractionClosed { .. } => true,
+        | SessionEvent::InteractionClosed { .. }
+        | SessionEvent::SubagentStatusChanged { .. } => true,
         // Prompt text, queue bodies, and subagent status carry payload. They
         // are not exempted by labeling them control events.
         SessionEvent::TextDelta { .. }
@@ -1606,7 +1674,90 @@ fn event_is_control(event: &SessionEvent) -> bool {
     }
 }
 
+// Heap owned by the queued event. Capacity matters here: these values are moved,
+// not serialized or cloned. ConfigCommitted carries its precommit superset guard.
 pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
+    fn strings<'a>(values: impl IntoIterator<Item = &'a String>) -> usize {
+        values.into_iter().fold(0usize, |n, s| n.saturating_add(s.capacity()))
+    }
+    fn optional(s: &Option<String>) -> usize { s.as_ref().map_or(0, String::capacity) }
+    fn source(s: &DisplaySource) -> usize {
+        s.owner.session_id.capacity().saturating_add(optional(&s.owner.executor_id)).saturating_add(optional(&s.owner.turn_id))
+    }
+    let heap = match event {
+        SessionEvent::TextDelta { text } | SessionEvent::ReasoningDelta { text }
+        | SessionEvent::Notice { text } | SessionEvent::Error { message: text } => text.capacity(),
+        SessionEvent::ToolCallWriting { name, .. } => optional(name),
+        SessionEvent::ToolCallPrepared { call_id, name, summary, display }
+        | SessionEvent::ToolStarted { call_id, name, summary, display } => strings([call_id, name, summary]).saturating_add(display.as_ref().map_or(0, display_heap_bytes)),
+        SessionEvent::ToolFinished { call_id, name, summary, preview, display, .. } => strings([call_id, name, summary, preview]).saturating_add(display.as_ref().map_or(0, display_heap_bytes)),
+        SessionEvent::ToolOutputDelta { call_id, name, text } => strings([call_id, name, text]),
+        SessionEvent::ToolPhaseChanged { call_id, .. } => call_id.capacity(),
+        SessionEvent::PromptStarted { prompt_id, text, skill_name } => strings([prompt_id, text]).saturating_add(optional(skill_name)),
+        SessionEvent::PromptSteered { prompt_id, text } => strings([prompt_id, text]),
+        SessionEvent::PromptQueued { prompt_id, preview } => strings([prompt_id, preview]),
+        SessionEvent::PromptQueueState { running_prompt_id, running_key, queued } => queued.iter().fold(
+            optional(running_prompt_id).saturating_add(running_key.as_ref().map_or(0, |key| key.prompt_id.capacity()))
+                .saturating_add(queued.capacity().saturating_mul(std::mem::size_of::<QueuedPromptView>())),
+            |n, row| row.image_spans.iter().fold(n.saturating_add(strings([&row.prompt_id, &row.text, &row.preview]))
+                .saturating_add(row.image_spans.capacity().saturating_mul(std::mem::size_of::<ImageSpan>())),
+                |n, image| n.saturating_add(strings([&image.id, &image.placeholder])).saturating_add(match &image.image {
+                    protocol::ImageRef::Path { path } => path.capacity(), protocol::ImageRef::Url { url } => url.capacity(),
+                }))),
+        SessionEvent::TurnEnded { prompt_id, outcome } | SessionEvent::PromptCompletedBeforeStart { prompt_id, outcome } => prompt_id.capacity().saturating_add(match outcome {
+            TurnOutcome::Completed { final_text } => final_text.capacity(),
+            TurnOutcome::Error { message } | TurnOutcome::RejectedInteraction { message, .. } => message.capacity(),
+            TurnOutcome::WaitingUser { question_id, message } => strings([question_id, message]),
+            TurnOutcome::Steered { target_prompt_id } => target_prompt_id.capacity(),
+            TurnOutcome::Cancelled | TurnOutcome::Empty | TurnOutcome::StationarityEnded | TurnOutcome::MaxTurnsReached { .. } => 0,
+        }),
+        SessionEvent::TodosUpdated { items, prompt_text, .. } => items.iter().fold(prompt_text.capacity().saturating_add(items.capacity().saturating_mul(std::mem::size_of::<tools::TodoItem>())), |n, item| n.saturating_add(strings([&item.id, &item.content]))),
+        SessionEvent::SkillInvocationUpdated { prompt_id, display, error, .. } => prompt_id.capacity().saturating_add(optional(error)).saturating_add(display.as_ref().map_or(0, |d| strings([&d.name, &d.source, &d.base_directory, &d.original_input, &d.args_preview, &d.body_preview]))),
+        SessionEvent::ExtensionOperationUpdated { operation_id, error, .. } => operation_id.capacity().saturating_add(optional(error)),
+        SessionEvent::McpServersUpdated { operation_id, servers, .. } => servers.iter().fold(operation_id.capacity().saturating_add(servers.capacity().saturating_mul(std::mem::size_of::<mcp::McpServerInfo>())), |n, server| n.saturating_add(server.name.capacity()).saturating_add(optional(&server.last_error))),
+        SessionEvent::DisplayStarted { id, source: owner, .. } | SessionEvent::CompactionStarted { id, source: owner, .. } => id.capacity().saturating_add(source(owner)),
+        SessionEvent::CompactionSummary { id, text, .. } => strings([id, text]),
+        SessionEvent::CompactionFinished { id, error, .. } => id.capacity().saturating_add(optional(error)),
+        SessionEvent::CommandTerminal { id, name, .. } => strings([id, name]),
+        SessionEvent::InteractionOpened { key } | SessionEvent::InteractionClosed { key } => key.capacity(),
+        SessionEvent::SubagentUpdated { snapshot: d } => d.agent_id.capacity().saturating_add(
+            [&d.submission_id, &d.session_path, &d.message, &d.task_line, &d.activity_name, &d.activity_summary, &d.reload_failure, &d.segment_started_at].into_iter().fold(0usize, |n, s| n.saturating_add(optional(s)))),
+        SessionEvent::SubagentStatusChanged { patch: d } => d.agent_id.capacity().saturating_add(optional(&d.submission_id)).saturating_add(optional(&d.message)),
+        SessionEvent::SubagentTranscript { agent_id, source: owner, event, .. } => agent_id.capacity().saturating_add(owner.as_ref().map_or(0, source)).saturating_add(event_payload_bytes(event)),
+        // These have no content output; their operation/lifecycle owner already
+        // exists. They must remain deliverable under content pressure.
+        SessionEvent::ConfigCommitted { .. } | SessionEvent::Stopped { .. }
+        | SessionEvent::TurnPreparing { .. } | SessionEvent::ForkBarrier { .. }
+        | SessionEvent::HistoryPosition { .. } | SessionEvent::StreamStarted
+        | SessionEvent::Retrying { .. } | SessionEvent::Usage { .. }
+        | SessionEvent::ModelWindows { .. } | SessionEvent::OperationStarted { .. }
+        | SessionEvent::OperationFinished { .. } | SessionEvent::CompactionCompleted { .. }
+        | SessionEvent::ImagesOmitted => return 0,
+    };
+    std::mem::size_of::<SessionEvent>().saturating_add(heap)
+}
+
+fn display_heap_bytes(display: &ToolDisplayData) -> usize {
+    fn strings<'a>(values: impl IntoIterator<Item = &'a String>) -> usize {
+        values.into_iter().fold(0usize, |n, s| n.saturating_add(s.capacity()))
+    }
+    fn vector<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }
+    match display {
+        ToolDisplayData::Execute(d) => d.command.capacity().saturating_add(d.task_id.as_ref().map_or(0, String::capacity)).saturating_add(d.terminal_id.as_ref().map_or(0, String::capacity)),
+        ToolDisplayData::Edit(d) => d.hunks.iter().fold(d.path.capacity().saturating_add(d.preview.as_ref().map_or(0, String::capacity)).saturating_add(vector(&d.hunks)), |n, h| h.lines.iter().fold(n.saturating_add(h.header.capacity()).saturating_add(vector(&h.lines)), |n, l| n.saturating_add(l.text.capacity()))),
+        ToolDisplayData::Read(d) => strings([&d.path, &d.content]),
+        ToolDisplayData::Search(d) => d.groups.iter().fold(strings([&d.pattern, &d.scope]).saturating_add(vector(&d.groups)), |n, g| g.lines.iter().fold(n.saturating_add(g.path.capacity()).saturating_add(vector(&g.lines)), |n, l| n.saturating_add(l.text.capacity()).saturating_add(vector(&l.matched_ranges)))),
+        ToolDisplayData::List(d) => d.rows.iter().fold(d.root.capacity().saturating_add(vector(&d.rows)), |n, row| n.saturating_add(match row {
+            tools::ListRow::File { path, .. } | tools::ListRow::Directory { path, .. } => path.capacity(),
+            tools::ListRow::Summary { text, .. } | tools::ListRow::Notice { text } => text.capacity(),
+        })),
+        ToolDisplayData::Task(d) => d.tasks.iter().fold(vector(&d.tasks), |n, t| n.saturating_add(strings([&t.id, &t.output]))),
+        ToolDisplayData::Mcp(d) => strings([&d.server, &d.tool, &d.arguments_preview, &d.result_preview]),
+        ToolDisplayData::Skill(d) => strings([&d.name, &d.source, &d.base_directory, &d.args_preview, &d.body_preview]),
+    }
+}
+
+fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
     match event {
         SessionEvent::TurnEnded { prompt_id, outcome }
         | SessionEvent::PromptCompletedBeforeStart { prompt_id, outcome } => {
@@ -1671,8 +1822,9 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
         SessionEvent::CompactionFinished { id, error, .. } => {
             id.len() + error.as_ref().map(String::len).unwrap_or(0)
         }
+        SessionEvent::SubagentStatusChanged { patch } => patch.allocation_bytes(),
         SessionEvent::SubagentUpdated { snapshot } => subagent_snapshot_bytes(snapshot),
-        SessionEvent::SubagentTranscript { event, .. } => event_payload_bytes(event),
+        SessionEvent::SubagentTranscript { event, .. } => legacy_event_payload_bytes(event),
         SessionEvent::StreamStarted
         | SessionEvent::Retrying { .. }
         | SessionEvent::ToolPhaseChanged { .. }
@@ -1736,6 +1888,27 @@ pub enum SubscribeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_source_rejects_hidden_display_and_image_storage_before_enqueue() {
+        let budget = ContentBudget::new(16, 4096);
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| super::super::EventProcessingEstimate { workspace_bytes: 0, retained_growth: 0 }).unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        let baseline = budget.snapshot().bytes;
+        let display = SessionEvent::ToolStarted { call_id: "call".into(), name: "read_file".into(), summary: "read".into(),
+            display: Some(ToolDisplayData::Read(tools::ReadDisplay { path: "file".into(), start_line: 0, total_lines: 1, content: "private body".repeat(2048), truncated: false })) };
+        assert!(matches!(sender.send(display), Err(SessionSendError::Budget(_))), "full display storage must be admitted before enqueue");
+        let queue = SessionEvent::PromptQueueState { running_prompt_id: None, running_key: None, queued: vec![QueuedPromptView {
+            prompt_id: "queued".into(), preview: "image".into(), text: "image".into(), kind: QueuedKind::Prompt, inject: false, leased: false,
+            image_spans: vec![ImageSpan { id: "image".into(), start: 0, end: 5, placeholder: "image".into(), image: protocol::ImageRef::Url { url: "https://host/".repeat(2048) } }],
+        }] };
+        assert!(matches!(sender.send(queue), Err(SessionSendError::Budget(_))), "queued image storage must be admitted before enqueue");
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(budget.snapshot().bytes, baseline);
+        drop((receiver, sender, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
 
     #[tokio::test]
     async fn weak_observer_does_not_keep_the_event_stream_open() {

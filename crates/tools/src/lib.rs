@@ -93,7 +93,7 @@ pub use shell_state::{private_state_file, OwnedStateDump, ShellState, ShellState
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
 pub use subagents::{
     SubagentAssociation, SubagentAssociations, SubagentControl, SubagentDelivery, SubagentError,
-    SubagentInterruptResult, SubagentListResult, SubagentListRow, SubagentSnapshot,
+    SubagentInterruptResult, SubagentListResult, SubagentListRow, SubagentSnapshot, SubagentStatusPatch,
     SubagentSpawnResult, SubagentStatus, SubagentUpdate, SubagentWaitResult,
 };
 pub use tasks::{

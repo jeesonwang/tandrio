@@ -1,3 +1,4 @@
+mod projection_identity;
 mod actor;
 mod catalog;
 mod changes;
@@ -67,7 +68,7 @@ pub use usage::{
 use std::sync::Arc;
 
 pub use projection::assistant_projection_digest;
-pub use projection::{projection_allocation_bound, ProjectionAppendWorkspace};
+pub use projection::{projection_allocation_bound, projection_value_bound, projection_wire_bound, projection_shape_bounds, ProjectionAppendWorkspace};
 use protocol::ConversationItem;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

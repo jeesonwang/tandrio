@@ -1,6 +1,7 @@
 mod config;
 mod control_slot;
 mod factory;
+mod live_metadata;
 pub(crate) mod manager;
 mod permission;
 mod store;

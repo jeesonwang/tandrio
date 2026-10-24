@@ -123,10 +123,43 @@ pub(crate) struct SessionLinks {
     pub client_capabilities: Arc<Mutex<serde_json::Value>>,
 }
 
+struct PaidBuffer<T> {
+    value: T,
+    _owner: shell::EventRetainedOwner,
+}
+impl<T> std::ops::Deref for PaidBuffer<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.value }
+}
+fn root_buffer_owner(inner: &SessionInner, bytes: usize) -> AcpResult<shell::EventRetainedOwner> {
+    let mut owner = shell::EventRetainedOwner::new(inner.handle.processing_admission());
+    owner.prepare_storage(bytes).map_err(|_| ProtocolError::internal("root projection buffer budget exhausted"))?;
+    Ok(owner)
+}
+fn root_buffer<T>(value: T, mut owner: shell::EventRetainedOwner, bytes: usize) -> PaidBuffer<T> {
+    owner.replace(bytes);
+    PaidBuffer { value, _owner: owner }
+}
+fn json_storage(value: &serde_json::Value) -> usize {
+    let payload = match value {
+        serde_json::Value::String(s) => s.capacity(),
+        serde_json::Value::Array(values) => values.iter().fold(values.capacity().saturating_mul(std::mem::size_of::<serde_json::Value>()),
+            |sum, value| sum.saturating_add(json_storage(value))),
+        serde_json::Value::Object(values) => values.iter().fold(0usize,
+            |sum, (key, value)| sum.saturating_add(128).saturating_add(key.capacity()).saturating_add(json_storage(value))),
+        _ => 0,
+    };
+    std::mem::size_of::<serde_json::Value>().saturating_add(payload)
+}
+pub(crate) fn root_buffer_slot() -> usize {
+    // One map key and up to two Vec/HashMap slots during geometric growth.
+    2 * (std::mem::size_of::<PaidBuffer<serde_json::Value>>() + std::mem::size_of::<PendingNeutral>() + 128)
+}
+
 #[derive(Default)]
 struct PendingNeutral {
-    start: Option<serde_json::Value>,
-    parts: Vec<serde_json::Value>,
+    start: Option<PaidBuffer<serde_json::Value>>,
+    parts: Vec<PaidBuffer<serde_json::Value>>,
 }
 
 struct SessionInner {
@@ -185,8 +218,8 @@ struct SessionInner {
     lifecycle_hold: AtomicBool,
     service: Mutex<Option<crate::session_lifecycle::ServiceLink>>,
     /// Assistant text that must be committed because v1 cannot show a notice or compaction.
-    pending_fallback: Mutex<Vec<String>>,
-    fallback_summary: Mutex<Option<String>>,
+    pending_fallback: Mutex<Vec<PaidBuffer<String>>>,
+    fallback_summary: Mutex<Option<PaidBuffer<String>>>,
     pending_neutral: Mutex<HashMap<String, PendingNeutral>>,
     skip_agent_journal: AtomicBool,
 }
@@ -302,6 +335,7 @@ impl SessionCell {
         &self,
         event: &SessionEvent,
         token: Option<EventWriteToken>,
+        presentation: Option<&shell::EventPresentation>,
     ) -> AcpResult<Option<(Vec<WriteTicket>, bool)>> {
         let projection = self
             .inner
@@ -310,7 +344,7 @@ impl SessionCell {
             .expect("subagent projection")
             .clone();
         match projection {
-            Some(p) => match p.event(event, token).await {
+            Some(p) => match p.event(event, token, presentation).await {
                 Ok(Some(emitted)) => {
                     p.take_pending();
                     p.retain_complete_receipt(token, event, &emitted)?;
@@ -592,6 +626,7 @@ impl SessionCell {
                             event,
                             rx.last_write_token(),
                             rx.processing_workspace(rx.last_write_token()),
+                            rx.processing_presentation(rx.last_write_token()),
                         ));
                     }
                     admit_held_batch(self, &self.inner, rx, tickets, held).await;
@@ -1398,6 +1433,7 @@ impl SessionCell {
                         event,
                         rx.last_write_token(),
                         rx.processing_workspace(rx.last_write_token()),
+                            rx.processing_presentation(rx.last_write_token()),
                     ))
                 } else {
                     idle_pump.idle.store(true, Ordering::SeqCst);
@@ -1405,7 +1441,7 @@ impl SessionCell {
                     tokio::select! {biased;
                         command=commands.recv()=>{match command{Some(V1PumpCommand::Finished(tokens))=>{if unconfirmed.is_none(){for token in tokens{rx.finish_write_token(token);}}},Some(V1PumpCommand::Unconfirmed{tickets,pending})=>{merge_tickets(&mut unconfirmed,tickets);returned.extend(pending);break;},Some(V1PumpCommand::Returned(events))=>returned.extend(events),None=>break,}continue;},
                         _=inner.pump_stop.cancelled(),if inner.v1_active.lock().expect("v1 active").is_none()=>break,
-                        event=rx.recv(),if !stream_closed=>{if event.is_none(){stream_closed=true;inner.v1_active.lock().expect("v1 active").take();}event.map(|event|DequeuedEvent::new(event, rx.last_write_token(), rx.processing_workspace(rx.last_write_token())))},
+                        event=rx.recv(),if !stream_closed=>{if event.is_none(){stream_closed=true;inner.v1_active.lock().expect("v1 active").take();}event.map(|event|DequeuedEvent::new(event, rx.last_write_token(), rx.processing_workspace(rx.last_write_token()), rx.processing_presentation(rx.last_write_token())))},
                     }
                 };
                 if event.is_some() {
@@ -1434,7 +1470,7 @@ impl SessionCell {
                                 finish_token(&mut rx, token);
                                 break 'event false;
                             }
-                            match cell.project_child(&event, token).await {
+                            match cell.project_child(&event, token, rx.processing_presentation(token).as_deref()).await {
                                 Ok(Some((tickets, emitted))) => {
                                     if !flush_pending_journal(&inner) {
                                         consumer_fault(
@@ -1447,6 +1483,7 @@ impl SessionCell {
                                             event,
                                             token,
                                             rx.processing_workspace(token),
+                                        rx.processing_presentation(token),
                                         ));
                                         merge_tickets(&mut unconfirmed, tickets);
                                         break 'event true;
@@ -1484,6 +1521,7 @@ impl SessionCell {
                                         event,
                                         token,
                                         rx.processing_workspace(token),
+                                        rx.processing_presentation(token),
                                     ));
                                     merge_tickets(&mut unconfirmed, pending);
                                     break 'event true;
@@ -1496,6 +1534,7 @@ impl SessionCell {
                                     event,
                                     token,
                                     rx.processing_workspace(token),
+                                        rx.processing_presentation(token),
                                 )) {
                                     Ok(()) => break 'event false,
                                     Err(error) => event = error.0.event,
@@ -1536,6 +1575,7 @@ impl SessionCell {
                                     event,
                                     token,
                                     rx.processing_workspace(token),
+                                        rx.processing_presentation(token),
                                 ));
                                 break 'event true;
                             }
@@ -1628,6 +1668,7 @@ impl SessionCell {
                                     event,
                                     token,
                                     rx.processing_workspace(token),
+                                        rx.processing_presentation(token),
                                 ));
                                 if unconfirmed.is_none() {
                                     unconfirmed = Some(std::mem::take(&mut tickets));
@@ -1682,6 +1723,7 @@ impl SessionCell {
                             event,
                             rx.last_write_token(),
                             rx.processing_workspace(rx.last_write_token()),
+                            rx.processing_presentation(rx.last_write_token()),
                         ));
                     }
                 }
@@ -1786,7 +1828,7 @@ impl SessionCell {
                 match (SessionCell {
                     inner: inner.clone(),
                 })
-                .project_child(&event, token)
+                .project_child(&event, token, rx.processing_presentation(token).as_deref())
                 .await
                 {
                     Ok(Some((child_tickets, emitted))) => {
@@ -1795,7 +1837,7 @@ impl SessionCell {
                                 &inner,
                                 ProtocolError::internal("child journal append not confirmed"),
                             );
-                            child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token)));
+                            child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token)));
                             merge_tickets(&mut child_unconfirmed, child_tickets);
                             break 'event true;
                         }
@@ -1824,7 +1866,7 @@ impl SessionCell {
                         }
                         // Same as the v1 Err arm: keep the envelope until the
                         // suffix has a ticket. Do not Discard or finish early.
-                        child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token)));
+                        child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token)));
                         merge_tickets(&mut child_unconfirmed, pending);
                         break 'event true;
                     }
@@ -3125,6 +3167,7 @@ struct DequeuedEvent {
     event: SessionEvent,
     token: Option<EventWriteToken>,
     workspace: Option<Arc<protocol::ContentWorkspace>>,
+    presentation: Option<Arc<shell::EventPresentation>>,
     /// Exact admitted prefix, owned here across cancellation of close.
     writes: Vec<WriteTicket>,
     admitted: bool,
@@ -3134,11 +3177,13 @@ impl DequeuedEvent {
         event: SessionEvent,
         token: Option<EventWriteToken>,
         workspace: Option<Arc<protocol::ContentWorkspace>>,
+        presentation: Option<Arc<shell::EventPresentation>>,
     ) -> Self {
         Self {
             event,
             token,
             workspace,
+            presentation,
             writes: Vec::new(),
             admitted: false,
         }
@@ -3380,7 +3425,7 @@ async fn admit_held_batch(
         if !item.admitted {
             item.admitted = protocol::with_content_workspace(
                 item.workspace.clone(),
-                admit_held_root(cell, inner, &item.event, token, &mut item.writes),
+                admit_held_root(cell, inner, &item.event, token, item.presentation.as_deref(), &mut item.writes),
             )
             .await;
         }
@@ -3425,6 +3470,7 @@ async fn admit_held_root(
     inner: &SessionInner,
     event: &SessionEvent,
     token: Option<EventWriteToken>,
+    presentation: Option<&shell::EventPresentation>,
     tickets: &mut Vec<WriteTicket>,
 ) -> bool {
     if let SessionEvent::ForkBarrier { done } = &event {
@@ -3433,7 +3479,7 @@ async fn admit_held_root(
         }
         return true;
     }
-    match cell.project_child(&event, token).await {
+    match cell.project_child(&event, token, presentation).await {
         Ok(Some((writes, _emitted))) => {
             *tickets = writes;
             if !flush_pending_journal(inner) {
@@ -3745,10 +3791,14 @@ fn client_observability(inner: &SessionInner) -> crate::observability::ClientObs
 }
 
 fn prepare_root_event(inner: &SessionInner, event: &SessionEvent) -> AcpResult<()> {
-    let Some((epoch, body)) = neutral_body(event) else {
-        queue_notice_fallback(inner, event);
-        return Ok(());
-    };
+    if !matches!(event, SessionEvent::CompactionStarted { .. } | SessionEvent::CompactionSummary { .. } | SessionEvent::CompactionFinished { .. }) {
+        return queue_notice_fallback(inner, event);
+    }
+    let slot = root_buffer_slot();
+    let owner = root_buffer_owner(inner, crate::subagents::event_allocation_bound(event, inner.links.content_budget.snapshot().max_bytes).saturating_add(slot))?;
+    let (epoch, body) = neutral_body(event).expect("compaction event");
+    let bytes = json_storage(&body).saturating_add(slot);
+    let body = root_buffer(body, owner, bytes);
     inner.history_epoch.fetch_max(epoch, Ordering::SeqCst);
     let op = body.get("op").and_then(|op| op.as_str()).unwrap_or("");
     let id = body
@@ -3768,7 +3818,7 @@ fn prepare_root_event(inner: &SessionInner, event: &SessionEvent) -> AcpResult<(
                 entry.parts.push(body);
             }
         }
-        queue_compaction_fallback(inner, event);
+        queue_compaction_fallback(inner, event)?;
         return Ok(());
     }
     let buffered = if id.is_empty() {
@@ -3789,9 +3839,9 @@ fn prepare_root_event(inner: &SessionInner, event: &SessionEvent) -> AcpResult<(
     }
     rows.push(body);
     for row in rows {
-        write_neutral(inner, epoch, row)?;
+        write_neutral(inner, epoch, row.value.clone())?;
     }
-    queue_compaction_fallback(inner, event);
+    queue_compaction_fallback(inner, event)?;
     Ok(())
 }
 
@@ -3855,55 +3905,46 @@ fn neutral_body(event: &SessionEvent) -> Option<(u64, serde_json::Value)> {
     }
 }
 
-fn queue_compaction_fallback(inner: &SessionInner, event: &SessionEvent) {
-    if client_observability(inner).compaction {
-        return;
-    }
+fn queue_compaction_fallback(inner: &SessionInner, event: &SessionEvent) -> AcpResult<()> {
+    if client_observability(inner).compaction { return Ok(()); }
     match event {
-        SessionEvent::CompactionSummary {
-            text,
-            op: shell::CompactionSummaryOp::Replace,
-            ..
-        } => {
-            *inner.fallback_summary.lock().expect("fallback summary") = Some(text.clone());
+        SessionEvent::CompactionSummary { text, op: shell::CompactionSummaryOp::Replace, .. } => {
+            let bytes = text.len().saturating_add(root_buffer_slot());
+            let owner = root_buffer_owner(inner, bytes)?;
+            *inner.fallback_summary.lock().expect("fallback summary") = Some(root_buffer(text.clone(), owner, bytes));
         }
         SessionEvent::CompactionFinished { status, error, .. } => {
-            let summary = inner
-                .fallback_summary
-                .lock()
-                .expect("fallback summary")
-                .take();
+            let mut summary = inner.fallback_summary.lock().expect("fallback summary");
             let word = match status {
                 shell::CompactionTerminal::Completed => "completed",
                 shell::CompactionTerminal::Failed => "failed",
                 shell::CompactionTerminal::Cancelled => "cancelled",
             };
-            let mut text = format!("Compaction {word}.");
-            if let Some(error) = error.as_ref().filter(|error| !error.is_empty()) {
-                text.push(' ');
-                text.push_str(error);
-            }
-            if let Some(summary) = summary.filter(|summary| !summary.is_empty()) {
-                text.push_str("\n\n");
-                text.push_str(&summary);
-            }
-            inner.pending_fallback.lock().expect("fallback").push(text);
+            let length = "Compaction ".len().saturating_add(word.len()).saturating_add(1)
+                .saturating_add(error.as_ref().map_or(0, |s| s.len().saturating_add(1)))
+                .saturating_add(summary.as_ref().map_or(0, |s| s.len().saturating_add(2)));
+            let bytes = length.saturating_add(root_buffer_slot());
+            let owner = root_buffer_owner(inner, bytes)?;
+            let mut text = String::with_capacity(length);
+            text.push_str("Compaction "); text.push_str(word); text.push('.');
+            if let Some(error) = error.as_ref().filter(|error| !error.is_empty()) { text.push(' '); text.push_str(error); }
+            if let Some(summary) = summary.as_ref().filter(|summary| !summary.is_empty()) { text.push_str("\n\n"); text.push_str(summary); }
+            summary.take();
+            inner.pending_fallback.lock().expect("fallback").push(root_buffer(text, owner, bytes));
         }
         _ => {}
     }
+    Ok(())
 }
 
-fn queue_notice_fallback(inner: &SessionInner, event: &SessionEvent) {
-    if client_observability(inner).notices {
-        return;
+fn queue_notice_fallback(inner: &SessionInner, event: &SessionEvent) -> AcpResult<()> {
+    if !client_observability(inner).notices && matches!(event, SessionEvent::ImagesOmitted) {
+        const TEXT: &str = "Images omitted for this model.";
+        let bytes = TEXT.len().saturating_add(root_buffer_slot());
+        let owner = root_buffer_owner(inner, bytes)?;
+        inner.pending_fallback.lock().expect("fallback").push(root_buffer(TEXT.to_owned(), owner, bytes));
     }
-    if matches!(event, SessionEvent::ImagesOmitted) {
-        inner
-            .pending_fallback
-            .lock()
-            .expect("fallback")
-            .push("Images omitted for this model.".into());
-    }
+    Ok(())
 }
 
 async fn commit_pending_fallbacks(
@@ -3911,7 +3952,8 @@ async fn commit_pending_fallbacks(
     tickets: &mut Vec<WriteTicket>,
 ) -> AcpResult<()> {
     let pending = std::mem::take(&mut *inner.pending_fallback.lock().expect("fallback"));
-    for text in pending {
+    for buffered in pending {
+        let text = &buffered.value;
         let session = inner.handle.session_path();
         let pushed = if crate::projection::consume_fallback_commit_fault(&session) {
             Err(())
@@ -3932,14 +3974,14 @@ async fn commit_pending_fallbacks(
         inner.skip_agent_journal.store(true, Ordering::SeqCst);
         let ticket = if inner.protocol_v2.load(Ordering::SeqCst) {
             let chunk =
-                v2::ContentChunk::new(v2::ContentBlock::Text(v2::TextContent::new(text)), id);
+                v2::ContentChunk::new(v2::ContentBlock::Text(v2::TextContent::new(text.clone())), id);
             emit_v2(
                 inner,
                 &inner.handle.session_id(),
                 v2::SessionUpdate::AgentMessageChunk(chunk),
             )
         } else {
-            let chunk = v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(text)))
+            let chunk = v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(text.clone())))
                 .message_id(v1::MessageId::new(id));
             SessionCell {
                 inner: Arc::clone(inner),

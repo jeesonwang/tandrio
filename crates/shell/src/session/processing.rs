@@ -13,20 +13,102 @@ pub struct EventProcessingEstimate {
 pub(crate) const COMPLETION_NOTICE_BYTES: usize = 8192;
 // One complete UTF-8 scalar past the notice cap preserves truncation truth.
 pub(crate) const COMPLETION_SOURCE_TEXT_BYTES: usize = COMPLETION_NOTICE_BYTES + 4;
+// ask_user creates a hyphenated UUID before accepting a waiting outcome.
+pub(crate) const COMPLETION_QUESTION_ID_BYTES: usize = 36;
 
 pub(crate) const COMPLETION_RESOURCE_ERROR: &str = "content budget exceeded";
 
-type Estimate = dyn Fn(&SessionEvent, usize) -> EventProcessingEstimate + Send + Sync;
+/// Evaluate every terminal family that the actor can actually emit. Only one
+/// bounded sample exists at a time, under the caller's sample reservation.
+/// Steered is deliberately absent: it is a queue response, never TurnEnded.
+fn completion_peak(prompt_id: &str, mut estimate: impl FnMut(SessionEvent) -> usize) -> usize {
+    let mut peak = 0;
+    for before_start in [false, true] {
+        for family in 0..8 {
+            let outcome = match family {
+                0 => super::TurnOutcome::Completed { final_text: "\0".repeat(COMPLETION_SOURCE_TEXT_BYTES) },
+                1 => super::TurnOutcome::WaitingUser { question_id: "q".repeat(COMPLETION_QUESTION_ID_BYTES), message: "\0".repeat(COMPLETION_SOURCE_TEXT_BYTES) },
+                2 => super::TurnOutcome::Error { message: COMPLETION_RESOURCE_ERROR.to_owned() },
+                3 => super::TurnOutcome::RejectedInteraction { code: i32::MIN, message: COMPLETION_RESOURCE_ERROR.to_owned() },
+                4 => super::TurnOutcome::Cancelled,
+                5 => super::TurnOutcome::Empty,
+                6 => super::TurnOutcome::StationarityEnded,
+                _ => super::TurnOutcome::MaxTurnsReached { limit: u32::MAX },
+            };
+            let event = if before_start {
+                SessionEvent::PromptCompletedBeforeStart { prompt_id: prompt_id.to_owned(), outcome }
+            } else {
+                SessionEvent::TurnEnded { prompt_id: prompt_id.to_owned(), outcome }
+            };
+            peak = peak.max(estimate(event));
+        }
+    }
+    peak
+}
+
+/// An immutable, prepaid presentation snapshot. It never grants execution or
+/// cancellation authority and never retains its manager or session handle.
+pub struct PresentationAssociation {
+    pub association: tools::SubagentAssociation,
+    /// Frozen public journal mapping; never execution authority.
+    pub projection_id: String,
+    pub complete: bool,
+    pub(crate) _holds: Vec<ContentReservation>,
+}
+pub(crate) type PresentationCache = Mutex<Option<Arc<PresentationAssociation>>>;
+pub(crate) struct PresentationSource {
+    pub(crate) source: protocol::DisplaySource,
+    pub(crate) generation: u64,
+    pub(crate) _hold: ContentReservation,
+}
+impl PresentationSource {
+    pub(crate) fn bytes(source: &protocol::DisplaySource) -> usize {
+        source.owner.session_id.len().saturating_add(source.owner.executor_id.as_ref().map_or(0, String::len))
+            .saturating_add(source.owner.turn_id.as_ref().map_or(0, String::len))
+    }
+    pub(crate) fn copy(source: &protocol::DisplaySource, generation: u64, budget: &Arc<ContentBudget>) -> Result<Arc<Self>, BudgetExceeded> {
+        let hold = budget.try_reserve(0, Self::bytes(source).saturating_add(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>()))?;
+        Ok(Arc::new(Self { source: source.clone(), generation, _hold: hold }))
+    }
+}
+pub struct EventPresentation {
+    pub associations: Vec<Arc<PresentationAssociation>>,
+    pub(crate) sources: Vec<Arc<PresentationSource>>,
+    /// Source acceptance order, not a wire receipt: a newly prepared complete
+    /// snapshot must fund first metadata before any subsequent cached source.
+    pub metadata_changed: Vec<bool>,
+    pub(crate) pending_caches: Vec<crate::subagents::manager::PreparedPresentationCache>,
+    pub(crate) _metadata: ContentReservation,
+}
+impl EventPresentation {
+    pub(crate) fn commit(&self) {
+        for cache in &self.pending_caches { cache.commit(); }
+    }
+}
+type PresentationProvider = dyn Fn(&SessionEvent, Option<&EventPresentation>) -> Result<Option<Arc<EventPresentation>>, ()> + Send + Sync;
+enum PresentationProviderState {
+    Disabled,
+    Unavailable,
+    Ready(Arc<PresentationProvider>, ContentReservation),
+}
+type Estimate = dyn Fn(&SessionEvent, usize, Option<&EventPresentation>) -> EventProcessingEstimate + Send + Sync;
 #[derive(Default)]
 struct Retained {
     live: usize,
     pending: usize,
 }
 
+pub(crate) struct PresentationRoot {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) native: String,
+    _hold: ContentReservation,
+}
 pub struct EventProcessingAdmission {
     budget: Arc<ContentBudget>,
     retained: Mutex<Retained>,
     estimate: Box<Estimate>,
+    root: Mutex<Option<Arc<PresentationRoot>>>,
+    presentation: Mutex<PresentationProviderState>,
     _metadata: ContentReservation,
 }
 impl std::fmt::Debug for EventProcessingAdmission {
@@ -40,6 +122,10 @@ impl EventProcessingAdmission {
     where
         F: Fn(&SessionEvent, usize) -> EventProcessingEstimate + Send + Sync + 'static,
     {
+        Self::new_with_presentation(budget, move |event, retained, _| estimate(event, retained))
+    }
+    pub fn new_with_presentation<F>(budget: Arc<ContentBudget>, estimate: F) -> Result<Arc<Self>, BudgetExceeded>
+    where F: Fn(&SessionEvent, usize, Option<&EventPresentation>) -> EventProcessingEstimate + Send + Sync + 'static {
         let metadata = budget.try_reserve(
             0,
             std::mem::size_of::<Self>()
@@ -50,38 +136,59 @@ impl EventProcessingAdmission {
             budget,
             retained: Mutex::new(Retained::default()),
             estimate: Box::new(estimate),
+            root: Mutex::new(None),
+            presentation: Mutex::new(PresentationProviderState::Disabled),
             _metadata: metadata,
         }))
     }
+    pub(crate) fn set_presentation_root(&self, path: &std::path::Path, native: &str) -> Result<(), ()> {
+        let hold = self.budget.try_reserve(0, std::mem::size_of::<PresentationRoot>() + 2 * std::mem::size_of::<usize>() + path.as_os_str().len() + native.len()).map_err(|_| ())?;
+        *self.root.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(PresentationRoot { path: path.to_path_buf(), native: native.to_owned(), _hold: hold }));
+        Ok(())
+    }
+    pub(crate) fn presentation_root(&self) -> Option<Arc<PresentationRoot>> {
+        self.root.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub(crate) fn set_presentation_provider<F>(&self, provider: F)
+    where F: Fn(&SessionEvent, Option<&EventPresentation>) -> Result<Option<Arc<EventPresentation>>, ()> + Send + Sync + 'static {
+        let bytes = std::mem::size_of::<F>().saturating_add(2 * std::mem::size_of::<usize>());
+        let state = match self.budget.try_reserve(0, bytes) {
+            Ok(hold) => PresentationProviderState::Ready(Arc::new(provider), hold),
+            Err(_) => PresentationProviderState::Unavailable,
+        };
+        *self.presentation.lock().unwrap_or_else(|e| e.into_inner()) = state;
+    }
+    pub(crate) fn prepare_presentation(&self, event: &SessionEvent) -> Result<Option<Arc<EventPresentation>>, ()> {
+        if !matches!(event, SessionEvent::SubagentUpdated { .. } | SessionEvent::SubagentStatusChanged { .. } | SessionEvent::SubagentTranscript { .. }) { return Ok(None); }
+        let provider = match &*self.presentation.lock().unwrap_or_else(|e| e.into_inner()) {
+            PresentationProviderState::Disabled => return Ok(None),
+            PresentationProviderState::Unavailable => return Err(()),
+            PresentationProviderState::Ready(provider, hold) => { let _ = hold.bytes(); provider.clone() },
+        };
+        provider(event, None)
+    }
+    fn combine_presentation(&self, event: &SessionEvent, inherited: Option<&EventPresentation>) -> Result<Option<Arc<EventPresentation>>, ()> {
+        let provider = match &*self.presentation.lock().unwrap_or_else(|e| e.into_inner()) {
+            PresentationProviderState::Disabled => return Ok(None),
+            PresentationProviderState::Unavailable => return Err(()),
+            PresentationProviderState::Ready(provider, _) => provider.clone(),
+        };
+        provider(event, inherited)
+    }
     pub(crate) fn terminal_bytes(&self, event: &SessionEvent) -> usize {
-        (self.estimate)(event, 0).workspace_bytes
+        (self.estimate)(event, 0, None).workspace_bytes
     }
     pub(crate) fn prepare_completion(
         &self,
         prompt_id: &str,
     ) -> Result<Arc<ContentWorkspace>, BudgetExceeded> {
-        // Temporary schema sample is paid before copying the known prompt id.
-        let _sample = self.budget.try_reserve(
-            0,
-            std::mem::size_of::<SessionEvent>() + prompt_id.len() + COMPLETION_RESOURCE_ERROR.len(),
-        )?;
-        let event = SessionEvent::TurnEnded {
-            prompt_id: prompt_id.to_owned(),
-            outcome: super::TurnOutcome::Error {
-                message: COMPLETION_RESOURCE_ERROR.to_owned(),
-            },
-        };
-        let estimate = (self.estimate)(&event, 0);
-        ContentWorkspace::reserve_with_items(
-            &self.budget,
-            1,
-            estimate
-                .workspace_bytes
-                .saturating_add(prompt_id.len())
-                .saturating_add(COMPLETION_RESOURCE_ERROR.len())
-                .saturating_add(std::mem::size_of::<SessionEvent>())
-                .saturating_add(COMPLETION_SOURCE_TEXT_BYTES),
-        )
+        let source_bytes = std::mem::size_of::<SessionEvent>().saturating_add(prompt_id.len())
+            .saturating_add(COMPLETION_SOURCE_TEXT_BYTES).saturating_add(COMPLETION_QUESTION_ID_BYTES);
+        let sample = self.budget.try_reserve(0, source_bytes)?;
+        let processing = completion_peak(prompt_id, |event| (self.estimate)(&event, 0, None).workspace_bytes);
+        drop(sample);
+        ContentWorkspace::reserve_with_items(&self.budget, 1,
+            processing.saturating_add(source_bytes))
     }
     /// Publish actual state replacement before retiring its source token. Each
     /// consumer supplies its own previous value; there is no keyed side table.
@@ -96,10 +203,15 @@ impl EventProcessingAdmission {
     pub(crate) fn prepare(
         self: &Arc<Self>,
         event: &SessionEvent,
+        presentation: Option<Arc<EventPresentation>>,
     ) -> Result<Option<ProcessingClaim>, BudgetExceeded> {
+        self.prepare_fanout(event, presentation, 0)
+    }
+    fn prepare_fanout(self: &Arc<Self>, event: &SessionEvent, presentation: Option<Arc<EventPresentation>>, fanout_bytes: usize) -> Result<Option<ProcessingClaim>, BudgetExceeded> {
         let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
-        let estimate = (self.estimate)(event, retained.live.saturating_add(retained.pending));
-        if estimate.workspace_bytes == 0 && estimate.retained_growth == 0 {
+        let mut estimate = (self.estimate)(event, retained.live.saturating_add(retained.pending), presentation.as_deref());
+        estimate.workspace_bytes = estimate.workspace_bytes.saturating_add(fanout_bytes);
+        if estimate.workspace_bytes == 0 && estimate.retained_growth == 0 && presentation.is_none() {
             return Ok(None);
         }
         let metadata = self
@@ -113,6 +225,7 @@ impl EventProcessingAdmission {
             workspace,
             _metadata: Some(metadata),
             completion: None,
+            presentation,
         }))
     }
 }
@@ -123,6 +236,9 @@ pub struct ChildCompletionAdmission {
     processing: Arc<EventProcessingAdmission>,
     agent_id: String,
     native_id: String,
+    parent: Option<Arc<ChildCompletionAdmission>>,
+    source: Mutex<Option<super::events::EventSourceAccess>>,
+    presentation: Mutex<PresentationProviderState>,
     _metadata: ContentReservation,
 }
 impl std::fmt::Debug for ChildCompletionAdmission {
@@ -148,8 +264,85 @@ impl ChildCompletionAdmission {
             processing,
             agent_id: agent_id.to_owned(),
             native_id: native_id.to_owned(),
+            parent: None,
+            source: Mutex::new(None),
+            presentation: Mutex::new(PresentationProviderState::Disabled),
             _metadata: metadata,
         }))
+    }
+    pub(crate) fn presentation_root(&self) -> Option<Arc<PresentationRoot>> { self.processing.presentation_root() }
+    pub(crate) fn nested(parent: Arc<Self>, agent_id: &str, native_id: &str) -> Result<Arc<Self>, BudgetExceeded> {
+        let mut child = Self::new(parent.processing.clone(), agent_id, native_id)?;
+        Arc::get_mut(&mut child).expect("new child admission").parent = Some(parent);
+        Ok(child)
+    }
+    pub(crate) fn bind_source(&self, source: super::events::EventSourceAccess) {
+        *self.source.lock().unwrap_or_else(|e| e.into_inner()) = Some(source);
+    }
+    pub(crate) fn set_presentation_provider<F>(&self, provider: F)
+    where F: Fn(&SessionEvent, Option<&EventPresentation>) -> Result<Option<Arc<EventPresentation>>, ()> + Send + Sync + 'static {
+        let bytes = std::mem::size_of::<F>().saturating_add(2 * std::mem::size_of::<usize>());
+        *self.presentation.lock().unwrap_or_else(|e| e.into_inner()) = match self.processing.budget.try_reserve(0, bytes) {
+            Ok(hold) => PresentationProviderState::Ready(Arc::new(provider), hold),
+            Err(_) => PresentationProviderState::Unavailable,
+        };
+    }
+    fn local_presentation(&self, event: &SessionEvent, inherited: Option<&EventPresentation>) -> Result<Option<Arc<EventPresentation>>, ()> {
+        if !matches!(event, SessionEvent::SubagentUpdated { .. } | SessionEvent::SubagentStatusChanged { .. } | SessionEvent::SubagentTranscript { .. }) { return Ok(None); }
+        let provider = match &*self.presentation.lock().unwrap_or_else(|e| e.into_inner()) {
+            PresentationProviderState::Disabled => return Ok(None),
+            PresentationProviderState::Unavailable => return Err(()),
+            PresentationProviderState::Ready(provider, _) => provider.clone(),
+        };
+        provider(event, inherited)
+    }
+    fn depth(&self) -> usize { self.parent.as_ref().map_or(1, |p| p.depth().saturating_add(1)) }
+    fn wrap_source(&self, event: SessionEvent, source: &PresentationSource) -> SessionEvent {
+        SessionEvent::SubagentTranscript { agent_id: self.agent_id.clone(), generation: source.generation,
+            written: None, source: Some(source.source.clone()), event: Box::new(event) }
+    }
+    /// Build the actual ancestor chain while source admission can still fail.
+    /// Every source snapshot is read now; no construction-time epoch is reused.
+    fn sample(&self, event: &SessionEvent, source: &protocol::DisplaySource, generation: u64)
+        -> Result<(SessionEvent, Option<Arc<EventPresentation>>, usize, Vec<ContentReservation>), ()> {
+        let budget = &self.processing.budget;
+        let depth = self.depth();
+        if depth > 128 { return Err(()); }
+        let meta = budget.try_reserve(0, depth.saturating_mul(std::mem::size_of::<Arc<PresentationSource>>() + 2 * std::mem::size_of::<ContentReservation>())).map_err(|_| ())?;
+        let mut guards = Vec::with_capacity(depth + 2); guards.push(meta);
+        guards.push(budget.try_reserve(0, super::events::event_payload_bytes(event)).map_err(|_| ())?);
+        let mut event = event.clone();
+        let mut sources = Vec::with_capacity(depth);
+        let mut inherited: Option<Arc<EventPresentation>> = None;
+        let mut current = Some(self);
+        let mut fanout = 0usize;
+        while let Some(context) = current {
+            let presentation = context.local_presentation(&event, inherited.as_deref())?;
+            if presentation.is_some() { inherited = presentation; }
+            let snapshot = if sources.is_empty() { PresentationSource::copy(source, generation, budget).map_err(|_| ())? }
+                else { context.source.lock().unwrap_or_else(|e| e.into_inner()).as_ref().ok_or(())?.snapshot(budget)? };
+            let wrapper = std::mem::size_of::<SessionEvent>().saturating_add(context.agent_id.len()).saturating_add(PresentationSource::bytes(&snapshot.source));
+            guards.push(budget.try_reserve(0, wrapper).map_err(|_| ())?);
+            event = context.wrap_source(event, &snapshot);
+            // Each supervisor owns its own clone until the parent's real receipt.
+            fanout = fanout.saturating_add(super::events::event_payload_bytes(&event))
+                .saturating_add(PresentationSource::bytes(&snapshot.source));
+            sources.push(snapshot);
+            current = context.parent.as_deref();
+        }
+        let mut presentation = self.processing.combine_presentation(&event, inherited.as_deref())?;
+        if presentation.is_none() {
+            let metadata = budget.try_reserve(0, std::mem::size_of::<EventPresentation>() + 2 * std::mem::size_of::<usize>() + depth * std::mem::size_of::<Arc<PresentationSource>>()).map_err(|_| ())?;
+            presentation = Some(Arc::new(EventPresentation { associations: Vec::new(), sources: Vec::new(), metadata_changed: Vec::new(), pending_caches: Vec::new(), _metadata: metadata }));
+        }
+        Arc::get_mut(presentation.as_mut().expect("presentation")).ok_or(())?.sources = sources;
+        Ok((event, presentation, fanout, guards))
+    }
+    pub(crate) fn prepare(&self, event: &SessionEvent, source: &protocol::DisplaySource, generation: u64)
+        -> Result<Option<ProcessingClaim>, ()> {
+        if !crate::subagents::manager::mirrored_child_event(event) { return Ok(None); }
+        let (sample, presentation, fanout, _guards) = self.sample(event, source, generation)?;
+        self.processing.prepare_fanout(&sample, presentation, fanout).map_err(|_| ())
     }
     fn wrapper_bytes(&self, prompt_id: &str) -> usize {
         std::mem::size_of::<SessionEvent>()
@@ -157,94 +350,103 @@ impl ChildCompletionAdmission {
             .saturating_add(self.native_id.len().saturating_mul(2))
             .saturating_add(prompt_id.len())
     }
-    fn wrap(&self, event: SessionEvent, prompt_id: &str, epoch: u64) -> SessionEvent {
-        SessionEvent::SubagentTranscript {
-            agent_id: self.agent_id.clone(),
-            generation: 0,
-            written: None,
-            source: Some(protocol::DisplaySource {
-                owner: protocol::ExecutionOwner {
-                    session_id: self.native_id.clone(),
-                    executor_id: Some(self.native_id.clone()),
-                    turn_id: Some(prompt_id.to_owned()),
-                },
-                history_epoch: epoch,
-            }),
-            event: Box::new(event),
+    fn wrap_chain(&self, mut event: SessionEvent, presentation: &EventPresentation) -> SessionEvent {
+        let mut current = Some(self);
+        for source in &presentation.sources {
+            let context = current.expect("validated source chain");
+            event = context.wrap_source(event, source);
+            current = context.parent.as_deref();
         }
+        debug_assert!(current.is_none());
+        event
     }
-    pub(crate) fn prepare_completion(
-        &self,
-        prompt_id: &str,
-        epoch: u64,
-    ) -> Result<Arc<ContentWorkspace>, BudgetExceeded> {
-        let source_bytes = prompt_id.len().saturating_add(COMPLETION_SOURCE_TEXT_BYTES);
-        let sample_bytes = self.wrapper_bytes(prompt_id).saturating_add(source_bytes);
-        // The finite maximum notice sample is paid before any owned strings or
-        // outer Box are built. No private configuration enters this sample.
-        let sample_guard = self.processing.budget.try_reserve(0, sample_bytes)?;
-        let event = self.wrap(
-            SessionEvent::TurnEnded {
-                prompt_id: prompt_id.to_owned(),
-                outcome: super::TurnOutcome::Completed {
-                    final_text: "x".repeat(COMPLETION_SOURCE_TEXT_BYTES),
-                },
-            },
-            prompt_id,
-            epoch,
-        );
-        let processing = self.processing.terminal_bytes(&event);
-        drop(event);
-        drop(sample_guard);
-        // Two live source payloads: the child event and its parent envelope.
-        // The outer envelope owns one Box and its own stable source IDs.
-        ContentWorkspace::reserve_with_items(
-            &self.processing.budget,
-            2,
-            processing
-                .saturating_add(source_bytes)
-                .saturating_add(sample_bytes),
-        )
+    fn chain_wrapper_bytes(&self, presentation: &EventPresentation) -> usize {
+        let mut current = Some(self);
+        presentation.sources.iter().fold(0usize, |bytes, source| {
+            let context = current.expect("validated source chain");
+            current = context.parent.as_deref();
+            bytes.saturating_add(std::mem::size_of::<SessionEvent>()).saturating_add(context.agent_id.len()).saturating_add(PresentationSource::bytes(&source.source))
+        })
     }
-    pub(crate) fn terminal_bytes(
-        &self,
-        event: &SessionEvent,
-        epoch: u64,
-        workspace: &Arc<ContentWorkspace>,
-    ) -> Result<usize, BudgetExceeded> {
-        let prompt_id = match event {
-            SessionEvent::TurnEnded { prompt_id, .. }
-            | SessionEvent::PromptCompletedBeforeStart { prompt_id, .. } => prompt_id,
-            _ => unreachable!("completion event"),
-        };
+    fn fanout_bytes(&self, source_bytes: usize, presentation: &EventPresentation) -> usize {
+        let mut current = Some(self);
+        let mut payload = source_bytes;
+        presentation.sources.iter().fold(0usize, |total, source| {
+            let context = current.expect("validated source chain"); current = context.parent.as_deref();
+            payload = payload.saturating_add(std::mem::size_of::<SessionEvent>()).saturating_add(context.agent_id.len()).saturating_add(PresentationSource::bytes(&source.source));
+            total.saturating_add(payload).saturating_add(PresentationSource::bytes(&source.source))
+        })
+    }
+    pub(crate) fn prepare_completion(&self, prompt_id: &str, epoch: u64)
+        -> Result<(Arc<ContentWorkspace>, Option<Arc<EventPresentation>>), ()> {
+        let source_bytes = std::mem::size_of::<SessionEvent>().saturating_add(prompt_id.len()).saturating_add(COMPLETION_SOURCE_TEXT_BYTES).saturating_add(COMPLETION_QUESTION_ID_BYTES);
+        let source_guard = self.processing.budget.try_reserve(0, source_bytes.saturating_add(self.wrapper_bytes(prompt_id))).map_err(|_| ())?;
+        let source = protocol::DisplaySource { owner: protocol::ExecutionOwner { session_id: self.native_id.clone(), executor_id: Some(self.native_id.clone()), turn_id: Some(prompt_id.to_owned()) }, history_epoch: epoch };
+        let event = SessionEvent::TurnEnded { prompt_id: prompt_id.to_owned(), outcome: super::TurnOutcome::WaitingUser {
+            question_id: "q".repeat(COMPLETION_QUESTION_ID_BYTES), message: "\0".repeat(COMPLETION_SOURCE_TEXT_BYTES) } };
+        let (sample, presentation, fanout, guards) = self.sample(&event, &source, 0)?;
+        drop(sample);
+        let presentation = presentation.expect("source chain");
+        let processing = completion_peak(prompt_id, |event| {
+            (self.processing.estimate)(&self.wrap_chain(event, &presentation), 0, Some(&presentation)).workspace_bytes
+        });
+        drop((event, source, source_guard, guards));
+        let workspace = ContentWorkspace::reserve_with_items(&self.processing.budget, self.depth().saturating_add(1),
+            processing.saturating_add(source_bytes).saturating_add(fanout)).map_err(|_| ())?;
+        Ok((workspace, Some(presentation)))
+    }
+    pub(crate) fn terminal_bytes(&self, event: &SessionEvent,
+        workspace: &Arc<ContentWorkspace>, presentation: &EventPresentation) -> Result<usize, BudgetExceeded> {
         let source_bytes = super::events::event_payload_bytes(event);
-        let sample_bytes = self.wrapper_bytes(prompt_id).saturating_add(source_bytes);
+        let sample_bytes = self.chain_wrapper_bytes(presentation).saturating_add(source_bytes);
         workspace.ensure_available(sample_bytes)?;
         let sample_guard = workspace.take(0, sample_bytes)?;
-        let sample = self.wrap(event.clone(), prompt_id, epoch);
-        let processing = self.processing.terminal_bytes(&sample);
-        drop(sample);
-        drop(sample_guard);
-        // prepare_reliable adds the child's own source bytes separately.
-        Ok(processing.saturating_add(sample_bytes))
+        let sample = self.wrap_chain(event.clone(), presentation);
+        let processing = (self.processing.estimate)(&sample, 0, Some(presentation)).workspace_bytes;
+        drop((sample, sample_guard));
+        Ok(processing.saturating_add(self.fanout_bytes(source_bytes, presentation)))
     }
+
 }
 
 /// One actual translator/state owner. Replacement removes its old footprint;
 /// completed compaction summaries do not become permanent historical claims.
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub struct EventRetainedOwner {
     admission: std::sync::Weak<EventProcessingAdmission>,
     bytes: usize,
+    storage: Option<ContentReservation>,
+    prepared_storage: Option<ContentReservation>,
+}
+impl std::fmt::Debug for EventRetainedOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventRetainedOwner").field("bytes", &self.bytes).finish_non_exhaustive()
+    }
 }
 impl EventRetainedOwner {
     pub fn new(admission: Option<Arc<EventProcessingAdmission>>) -> Self {
         Self {
             admission: admission.as_ref().map(Arc::downgrade).unwrap_or_default(),
             bytes: 0,
+            storage: None,
+            prepared_storage: None,
         }
     }
+    pub fn prepare_storage(&mut self, bound: usize) -> Result<(), BudgetExceeded> {
+        let Some(admission) = self.admission.upgrade() else { return Ok(()); };
+        if self.storage.as_ref().is_some_and(|hold| hold.bytes() >= bound) { return Ok(()); }
+        // Keep the old state paid while its replacement is prepared. The new
+        // guard is retained here even when translation subsequently fails.
+        self.prepared_storage = Some(admission.budget.try_reserve(0, bound)?);
+        Ok(())
+    }
     pub fn replace(&mut self, bytes: usize) {
+        if let Some(mut guard) = self.prepared_storage.take().or_else(|| self.storage.take()) {
+            let actual = guard.split(0, bytes).expect("preflight covers actual retained storage");
+            // Dropping the old storage follows actual state replacement. Both
+            // guards carry at most a Weak return path to their source workspace.
+            self.storage = Some(actual);
+        }
         if let Some(admission) = self.admission.upgrade() {
             admission.replace_retained(self.bytes, bytes);
         }
@@ -263,6 +465,7 @@ pub(crate) struct ProcessingClaim {
     pub(crate) workspace: Arc<ContentWorkspace>,
     pub(crate) _metadata: Option<ContentReservation>,
     pub(crate) completion: Option<super::events::CompletionLease>,
+    pub(crate) presentation: Option<Arc<EventPresentation>>,
 }
 impl Drop for ProcessingClaim {
     fn drop(&mut self) {
@@ -280,6 +483,30 @@ impl Drop for ProcessingClaim {
 mod tests {
     use super::*;
     use crate::{session_event_channel, EventDeliveryPolicy};
+    #[tokio::test]
+    async fn waiting_completion_keeps_question_identity_and_full_reply_under_pressure() {
+        let budget = ContentBudget::new(8, 64 * 1024);
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_bytes: 1024, retained_growth: 0 }).unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        sender.prepare_completion("waiting").unwrap().commit();
+        sender.set_turn_generation("waiting", 7);
+        let before = budget.snapshot();
+        let pressure = budget.try_reserve(before.max_items - before.items, before.max_bytes - before.bytes).unwrap();
+        let question_id = uuid::Uuid::now_v7().to_string();
+        let message = "question界".repeat(20_000);
+        let outcome = crate::TurnOutcome::WaitingUser { question_id: question_id.clone(), message: message.clone() };
+        assert!(sender.send_turn_ended("waiting", &outcome).is_ok(), "accepted waiting terminal must use its completion owner");
+        let SessionEvent::TurnEnded { outcome: crate::TurnOutcome::WaitingUser { question_id: actual_id, message: actual }, .. } = receiver.recv().await.unwrap() else { panic!("waiting class"); };
+        assert_eq!(actual_id, question_id);
+        assert!(actual.len() <= COMPLETION_SOURCE_TEXT_BYTES);
+        assert!(message.starts_with(&actual));
+        assert_eq!(outcome, crate::TurnOutcome::WaitingUser { question_id, message });
+        receiver.finish_write();
+        drop((pressure, receiver, sender, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
     #[tokio::test]
     async fn prepared_notification_is_owned_before_commit_and_needs_no_new_quota() {
         let budget = ContentBudget::new(100, 32768);

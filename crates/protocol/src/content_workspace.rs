@@ -108,6 +108,20 @@ pub(crate) fn reserve_current(
     Arc::ptr_eq(budget, &workspace.budget).then(|| workspace.take(items, bytes))
 }
 
+/// Capture an existing exact-token scope for an explicit, same-ledger handoff.
+/// This does not install a scope or implicitly propagate into spawned tasks.
+pub fn capture_content_workspace(budget: &Arc<ContentBudget>) -> Option<Arc<ContentWorkspace>> {
+    CURRENT.with(|current| current.borrow().as_ref()
+        .filter(|workspace| workspace.belongs_to(budget)).cloned())
+}
+
+/// Enter explicit prepaid ownership for a synchronous handoff. No context
+/// escapes the call, including when the callback unwinds.
+pub fn with_content_workspace_sync<T>(workspace: Option<&Arc<ContentWorkspace>>, apply: impl FnOnce() -> T) -> T {
+    let _entered = workspace.map(|workspace| Entered::enter(Some(workspace.clone())));
+    apply()
+}
+
 /// Install credits for exactly one poll, restoring the previous context even
 /// on Pending, Ready, or unwind. No borrowed thread state crosses an await;
 /// subsequent polls can run on any thread. Spawned tasks do not inherit this.

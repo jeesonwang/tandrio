@@ -65,6 +65,8 @@ pub(crate) enum PeerCmd {
         method: String,
         params: Value,
         ticket: WriteTicket,
+        workspace: Option<Arc<protocol::ContentWorkspace>>,
+        content: Option<protocol::ContentReservation>,
     },
 }
 
@@ -136,6 +138,7 @@ impl Gateway {
             session_permissions: Arc::new(Mutex::new(HashMap::new())),
             outbox: outbox.clone(),
             connection: connection_id,
+            content: Arc::clone(&content),
         };
         let mcp_registry = crate::AcpMcpRegistry::new(connection_id, Arc::new(peer.clone()));
         let notify_peer = peer.clone();
@@ -444,6 +447,7 @@ pub struct ClientPeer {
     session_permissions: Arc<Mutex<HashMap<String, usize>>>,
     outbox: OrderedOutbox,
     connection: ConnectionId,
+    content: Arc<ContentBudget>,
 }
 
 impl ClientPeer {
@@ -515,6 +519,12 @@ impl ClientPeer {
     }
 
     pub fn notify(&self, method: &str, params: Value) -> AcpResult<WriteTicket> {
+        let workspace = protocol::capture_content_workspace(&self.content);
+        let content = if let Some(workspace) = &workspace {
+            Some(workspace.take(0, chat::projection_value_bound(&(method, &params), self.content.snapshot().max_bytes).saturating_mul(2)
+                .saturating_add(std::mem::size_of::<PeerCmd>()))
+                .map_err(|_| ProtocolError::internal("notification handoff content budget exhausted"))?)
+        } else { None };
         let ticket = self
             .outbox
             .enqueue(OutboundAction::notification(method, params.clone()))?;
@@ -524,6 +534,8 @@ impl ClientPeer {
                 method: method.to_string(),
                 params,
                 ticket,
+                workspace,
+                content,
             })
             .is_err()
         {
@@ -738,7 +750,13 @@ impl GatewayInner {
             tools_interaction: Some(interaction),
             mcp_bindings: Vec::new(),
             mcp_tunnel_leases: Vec::new(),
-            delivery: EventDeliveryPolicy::Reliable(Arc::clone(&self.content)),
+            delivery: EventDeliveryPolicy::ReliablePrepared(Arc::clone(&self.content), {
+                let limit = self.content.snapshot().max_bytes;
+                let cwd_bytes = terminal_cwd.as_os_str().len();
+                shell::EventProcessingAdmission::new_with_presentation(self.content.clone(), move |event, retained, presentation| {
+                    crate::processing::estimate(event, retained, presentation, flavor, native, cwd_bytes, limit)
+                }).map_err(|_| ProtocolError::internal("source processing admission budget exhausted"))?
+            }),
             content_budget: Arc::clone(&self.content),
             cancel: self.shutdown.child_token(),
             fs_caps,
@@ -1023,3 +1041,5 @@ mod receipt_tests {
         );
     }
 }
+
+pub(crate) fn peer_notify_storage_bytes() -> usize { std::mem::size_of::<PeerCmd>() }

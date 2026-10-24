@@ -408,6 +408,12 @@ impl SessionTransactions {
         }
         Ok(guards)
     }
+    /// Open one regular owned artifact without following links or waiting on
+    /// special files. Callers must bound and reserve their own reads/decoding.
+    pub fn open_owned_regular(path: &Path) -> ChatResult<std::fs::File> {
+        open_regular(path)
+    }
+
     /// Scan and reserve before allocation, then read the same no-follow fd with
     /// an exact byte ceiling. Growth after preflight cannot exceed its credit.
     pub fn read_owned_file_reserved(

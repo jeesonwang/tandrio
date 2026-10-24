@@ -133,7 +133,7 @@ impl JournalQueue {
         self.budget
             .try_reserve(
                 1,
-                chat::projection_allocation_bound(value, self.budget.snapshot().max_bytes)
+                chat::projection_value_bound(value, self.budget.snapshot().max_bytes)
                     .saturating_add(2048),
             )
             .map_err(|_| {

@@ -182,6 +182,7 @@ impl TurnStatus {
             | SessionEvent::McpServersUpdated { .. }
             | SessionEvent::TurnPreparing { .. }
             | SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::SubagentStatusChanged { .. }
             | SessionEvent::SubagentTranscript { .. }
             | SessionEvent::Notice { .. }
             | SessionEvent::TodosUpdated { .. }

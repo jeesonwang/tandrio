@@ -94,6 +94,35 @@ impl Drop for ReturnToSlot {
     }
 }
 
+/// A dormant factory borrows its live channel's admission. The receiver and
+/// exact source claims own it; keeping a factory after shutdown must not pin it.
+#[derive(Clone)]
+enum FactoryDelivery {
+    Native,
+    Reliable(Arc<protocol::ContentBudget>),
+    Prepared(Arc<protocol::ContentBudget>, std::sync::Weak<crate::EventProcessingAdmission>),
+    Completion(Arc<protocol::ContentBudget>, std::sync::Weak<crate::ChildCompletionAdmission>),
+}
+impl FactoryDelivery {
+    fn from_policy(policy: crate::EventDeliveryPolicy) -> Self {
+        match policy {
+            crate::EventDeliveryPolicy::Native => Self::Native,
+            crate::EventDeliveryPolicy::Reliable(budget) => Self::Reliable(budget),
+            crate::EventDeliveryPolicy::ReliablePrepared(budget, admission) => Self::Prepared(budget, Arc::downgrade(&admission)),
+            crate::EventDeliveryPolicy::ReliableCompletion(budget, admission) => Self::Completion(budget, Arc::downgrade(&admission)),
+        }
+    }
+    fn policy(&self) -> Result<crate::EventDeliveryPolicy, HostError> {
+        let closed = || HostError::Resume("parent event processing is closed".into());
+        Ok(match self {
+            Self::Native => crate::EventDeliveryPolicy::Native,
+            Self::Reliable(budget) => crate::EventDeliveryPolicy::Reliable(budget.clone()),
+            Self::Prepared(budget, admission) => crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.upgrade().ok_or_else(closed)?),
+            Self::Completion(budget, admission) => crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), admission.upgrade().ok_or_else(closed)?),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct ChildSessionFactory {
     turn_admission:
@@ -105,7 +134,7 @@ pub struct ChildSessionFactory {
     hooks: Arc<FactoryHooks>,
     changes: Option<Arc<crate::ChangesLedger>>,
     inherited: Option<crate::SessionInheritance>,
-    delivery: crate::EventDeliveryPolicy,
+    delivery: FactoryDelivery,
     sampling_access: Option<Arc<dyn sampler::SamplingAccess>>,
     disabled_providers: Option<Arc<crate::session::DisabledProviderReader>>,
 }
@@ -130,7 +159,7 @@ impl ChildSessionFactory {
             hooks: Arc::new(FactoryHooks::new()),
             changes: None,
             inherited: None,
-            delivery: crate::EventDeliveryPolicy::Native,
+            delivery: FactoryDelivery::Native,
             sampling_access: None,
             disabled_providers: None,
         }
@@ -155,7 +184,7 @@ impl ChildSessionFactory {
     }
 
     pub fn with_delivery(mut self, delivery: crate::EventDeliveryPolicy) -> Self {
-        self.delivery = delivery;
+        self.delivery = FactoryDelivery::from_policy(delivery);
         self
     }
 
@@ -360,7 +389,8 @@ impl ChildSessionFactory {
         if let Some(check) = &self.turn_admission {
             check(&provider_scope).map_err(HostError::Resume)?;
         }
-        let delivery = match (&self.delivery, agent_id.as_deref()) {
+        let parent_delivery = self.delivery.policy()?;
+        let delivery = match (&parent_delivery, agent_id.as_deref()) {
             (crate::EventDeliveryPolicy::ReliablePrepared(budget, admission), Some(agent_id)) => {
                 if self
                     .inherited
@@ -379,7 +409,14 @@ impl ChildSessionFactory {
                         .map_err(|error| HostError::Resume(error.to_string()))?;
                 crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), completion)
             }
-            _ => self.delivery.clone(),
+            (crate::EventDeliveryPolicy::ReliableCompletion(budget, parent), Some(agent_id)) => {
+                let native = session_path.file_stem().and_then(|name| name.to_str())
+                    .ok_or_else(|| HostError::Resume("invalid child native identity".into()))?;
+                let child = crate::ChildCompletionAdmission::nested(parent.clone(), agent_id, native)
+                    .map_err(|error| HostError::Resume(error.to_string()))?;
+                crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), child)
+            }
+            _ => parent_delivery.clone(),
         };
         let permission = match agent_id {
             Some(agent_id) => Arc::new(ChildPermissionHandle::new(
