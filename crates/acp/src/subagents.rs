@@ -1384,6 +1384,8 @@ impl ProjectionBound for WireBound {
 fn event_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize {
     let dynamic =
         match event {
+            SessionEvent::CommandsChanged { commands } => commands.iter().fold(0usize, |n, command|
+                n.saturating_add(B::fields(&(&command.name, &command.description, &command.hint), limit))),
             SessionEvent::TextDelta { text }
             | SessionEvent::ReasoningDelta { text }
             | SessionEvent::Notice { text }
@@ -1523,6 +1525,10 @@ const PLAN_ENTRY_SHAPE: &str = r#"{"content":"","priority":"high","status":"in_p
 fn event_shape_bound<B: ProjectionBound>(event: &SessionEvent, limit: usize) -> usize {
     let shape = |s| B::shape(s, limit);
     match event {
+        SessionEvent::CommandsChanged { commands } => shape(r#"{"sessionUpdate":"available_commands_update","availableCommands":[]}"#)
+            .saturating_add(commands.iter().map(|command| if command.hint.is_some() {
+                shape(r#"{"name":"","description":"","input":{"type":"text","hint":""}}"#)
+            } else { shape(r#"{"name":"","description":""}"#) }).fold(0usize, usize::saturating_add)),
         SessionEvent::TextDelta { .. } | SessionEvent::ReasoningDelta { .. } => shape(MESSAGE_SHAPE).max(shape(TOOL_SHAPE)),
         SessionEvent::PromptStarted { .. } => shape(MESSAGE_SHAPE).saturating_add(shape(IDLE_SHAPE)),
         SessionEvent::ToolCallPrepared { .. } | SessionEvent::ToolStarted { .. } | SessionEvent::ToolFinished { .. }

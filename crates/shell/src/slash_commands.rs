@@ -261,6 +261,88 @@ fn parse_skills_command<'a>(line: &str, mut parts: impl Iterator<Item = &'a str>
     }
 }
 
+/// Protocol-neutral command catalog entry. The event producer freezes these
+/// fields before changing skill configuration; ACP owns schema conversion.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AvailableCommand {
+    pub name: String,
+    pub description: String,
+    pub hint: Option<String>,
+}
+impl AvailableCommand {
+    pub fn from_fields((name, description, hint): (&str, &str, Option<&str>)) -> Self {
+        Self { name: name.to_owned(), description: description.to_owned(), hint: hint.map(str::to_owned) }
+    }
+    pub fn allocation_bytes(&self) -> usize {
+        self.name.capacity().saturating_add(self.description.capacity()).saturating_add(self.hint.as_ref().map_or(0, String::capacity))
+    }
+}
+/// Borrow the exact next catalog without first cloning the skills or fields.
+pub fn command_fields<'a>(skills: impl Iterator<Item = &'a crate::SkillInfo> + 'a, change: Option<(&'a str, bool)>) -> impl Iterator<Item = (&'a str, &'a str, Option<&'a str>)> {
+    BUILTIN_COMMANDS.iter().copied().chain(skills.filter(move |skill| {
+        let enabled = change.filter(|(name, _)| *name == skill.name).map_or(skill.enabled, |(_, enabled)| enabled);
+        enabled && skill.user_invocable && !BUILTIN_SLASH_NAMES.contains(&skill.name.as_str())
+    }).map(|skill| (skill.name.as_str(), skill.description.as_str(), Some(skill.argument_hint.as_deref().unwrap_or("[args]")))))
+}
+pub fn command_catalog_bytes<'a>(fields: impl Iterator<Item = (&'a str, &'a str, Option<&'a str>)>) -> usize {
+    fields.fold(0usize, |n, (name, description, hint)| n.saturating_add(std::mem::size_of::<AvailableCommand>())
+        .saturating_add(name.len()).saturating_add(description.len()).saturating_add(hint.map_or(0, str::len)))
+}
+
+pub const BUILTIN_COMMANDS: &[(&str, &str, Option<&str>)] = &[
+    ("help", "Show commands and parser usage", None),
+    (
+        "exit",
+        "Close the session after this reply is written",
+        None,
+    ),
+    (
+        "quit",
+        "Close the session after this reply is written",
+        None,
+    ),
+    ("always-approve", "Toggle bypass permission mode", None),
+    ("accept-edits", "Toggle accept-edits permission mode", None),
+    ("new", "Create a new session", None),
+    ("clear", "Create a new session", None),
+    (
+        "delete",
+        "Delete the session after this reply is written",
+        None,
+    ),
+    ("compact", "Compact the conversation", Some("[focus]")),
+    ("rewind", "Choose a prompt and rewind to it", None),
+    ("resume", "List resumable sessions", None),
+    ("mcp", "List MCP servers", Some("[reconnect <server>]")),
+    ("mcps", "List MCP servers", Some("[reconnect <server>]")),
+    (
+        "skills",
+        "List, reload, or invoke a skill",
+        Some("[reload | <name> [args]]"),
+    ),
+    ("copy", "Show the latest assistant text", Some("[last]")),
+    ("status", "Show session status", None),
+    (
+        "model",
+        "Show or set the model route",
+        Some("[provider/id]"),
+    ),
+    ("effort", "Show or set reasoning effort", Some("[level]")),
+    (
+        "rename",
+        "Show, set, or reset the session title",
+        Some("[title | --reset]"),
+    ),
+    ("queue", "Show the follow-up queue", None),
+    (
+        "steer",
+        "Steer the current turn through the negotiated extension",
+        None,
+    ),
+    ("settings", "Show the committed configuration", None),
+    ("agents", "Show live and retained subagents", None),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

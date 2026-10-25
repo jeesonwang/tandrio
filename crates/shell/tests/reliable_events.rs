@@ -2219,3 +2219,47 @@ async fn completion_summary_preserves_full_body_and_reply_across_delivery_modes(
         assert_eq!(budget.snapshot().bytes, 0);
     }
 }
+
+#[tokio::test]
+async fn skill_catalog_budget_rejection_preserves_configuration_and_releases_owners() {
+    for (full_items, full_bytes) in [(false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join(".agents/skills/ship");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: ship\ndescription: Ship a release\n---\nRelease instructions.\n").unwrap();
+        let budget = ContentBudget::new(128, 2 * 1024 * 1024);
+        let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate {
+            workspace_bytes: 1024, retained_growth: 0,
+        }).unwrap();
+        let (sampler, _) = scripted_handle(Vec::new());
+        let chat = ChatStateHandle::spawn(dir.path().join("history.jsonl"), "sys".into()).await.unwrap();
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(), AgentDefinition::builtin(), sampler, chat,
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(budget.clone()).with_delivery_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), processing.clone())),
+        );
+        let mut events = handle.subscribe().unwrap();
+        let roots = skills::DiscoveryRoots { cwd: dir.path().to_path_buf(), ..Default::default() };
+        let config = skills::SkillsConfig::default();
+        let catalog = skills::discover(&roots, &config).unwrap();
+        assert!(catalog.get("ship").unwrap().enabled);
+        handle.extensions().configure_skills(config, roots, Arc::new(catalog));
+        // ReadConfig is handled after run() has published its initial usage and
+        // model windows, so their real owners are drained before pressure.
+        drop(handle.config_snapshot().await.unwrap());
+        while events.try_recv().is_ok() { events.finish_write(); }
+        let state = budget.snapshot();
+        let pressure = budget.try_reserve(if full_items { state.max_items - state.items } else { 0 }, if full_bytes { state.max_bytes - state.bytes } else { 0 }).unwrap();
+        let full = budget.snapshot();
+        let result = timeout(Duration::from_secs(2), handle.submit_set_skill_enabled("ship".into(), false).completion).await.unwrap().unwrap();
+        assert!(result.is_err(), "a failed catalog admission must not report a committed skill toggle: {result:?}");
+        assert!(handle.skills_status().iter().find(|skill| skill.name == "ship").unwrap().enabled);
+        assert_eq!(budget.snapshot().bytes, full.bytes, "rejected preparation leaves no ghost reservation");
+        assert_eq!(budget.snapshot().items, full.items);
+        drop(pressure);
+        handle.shutdown().await.unwrap();
+        drop((events, handle, processing));
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
+    }
+}

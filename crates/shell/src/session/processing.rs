@@ -865,12 +865,49 @@ mod completion_tests {
         assert!(tx.set_turn_generation("turn", 9));
         let scoped = tx.scoped_turn("turn", 9);
         tx.set_history_epoch(5);
-        let (id, source, reservation) = scoped.display_id(protocol::DisplayKind::Thought)
+        let super::super::events::DisplayAllocation { id, source, reservation, sender } = scoped.display_id(protocol::DisplayKind::Thought)
             .expect("same running generation can produce a new display in rewritten history");
         assert_eq!(source.history_epoch, 5);
         assert_eq!(source.owner.executor_id.as_deref(), Some("executor"));
-        drop((id, source, reservation, scoped, tx, rx, admission));
+        drop((id, source, reservation, sender, scoped, tx, rx, admission));
         assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn display_envelope_keeps_allocated_epoch_across_intervening_rewrite() {
+        for kind in [protocol::DisplayKind::Thought, protocol::DisplayKind::Assistant, protocol::DisplayKind::Compaction] {
+            let dir = tempfile::tempdir().unwrap();
+            let budget = ContentBudget::new(32, 128 * 1024);
+            let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+                workspace_bytes: 1024, retained_growth: 0,
+            }).unwrap();
+            let (tx, mut rx) = session_event_channel();
+            tx.bind_identity("session", "executor", &dir.path().join("identity"), 4);
+            let tx = tx.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+            tx.prepare_completion("turn").unwrap().commit();
+            assert!(tx.set_turn_generation("turn", 9));
+            let scoped = tx.scoped_turn("turn", 9);
+            tx.set_history_epoch(5);
+            let super::super::events::DisplayAllocation { id, source, reservation, sender } = scoped.display_id(kind).unwrap();
+            tx.set_history_epoch(6);
+            let event = if kind == protocol::DisplayKind::Compaction {
+                SessionEvent::CompactionStarted { id, epoch: source.history_epoch, source }
+            } else { SessionEvent::DisplayStarted { id, kind, source } };
+            sender.send_with_reservations(event, reservation.into_iter().collect()).unwrap();
+            let event = rx.recv().await.unwrap();
+            let source = match event {
+                SessionEvent::DisplayStarted { source, .. } | SessionEvent::CompactionStarted { source, .. } => source,
+                _ => panic!("display event"),
+            };
+            let token = rx.last_write_token().unwrap();
+            let envelope = rx.processing_source(Some(token)).unwrap();
+            assert_eq!(envelope.display_source(), &source, "the exact token must describe its allocated DTO, not the latest global epoch");
+            assert_eq!(envelope.generation(), 9);
+            assert_eq!(source.history_epoch, 5);
+            rx.finish_write_token(token);
+            drop((envelope, sender, scoped, tx, rx, admission));
+            assert_eq!(budget.snapshot().bytes, 0);
+        }
     }
 
     #[tokio::test]

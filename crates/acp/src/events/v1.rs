@@ -56,6 +56,8 @@ impl V1Events {
 
     fn translate_inner(&mut self, event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
         Ok(match event {
+            SessionEvent::CommandsChanged { commands } => vec![v1::SessionUpdate::AvailableCommandsUpdate(
+                v1::AvailableCommandsUpdate::new(crate::commands::v1_catalog_commands(commands)))],
             SessionEvent::TextDelta { text } => {
                 vec![v1::SessionUpdate::AgentMessageChunk(chunk(text, "agent"))]
             }

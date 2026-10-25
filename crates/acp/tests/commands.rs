@@ -752,7 +752,19 @@ async fn exit_keeps_the_sampler_gate_until_close_finishes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn skill_enable_publishes_the_command_catalog() {
-    let (mut rig, _) = start(ProtocolFlavor::V2, false).await;
+    skill_enable_catalog(ProtocolFlavor::V2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skill_enable_publishes_the_command_catalog_v1() {
+    skill_enable_catalog(ProtocolFlavor::V1).await;
+}
+
+async fn skill_enable_catalog(flavor: ProtocolFlavor) {
+    let (mut rig, _) = start(flavor, false).await;
+    let skill_dir = rig.cwd().join(".agents/skills/ship");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "---\nname: ship\ndescription: Ship a reviewed release\nargument-hint: '[tag]'\n---\nRelease instructions.\n").unwrap();
     let session = rig
         .call(
             "session/new",
@@ -774,12 +786,16 @@ async fn skill_enable_publishes_the_command_catalog() {
         .lifecycle()
         .session(&session)
         .expect("session");
-    let submitted = cell.handle().submit_set_skill_enabled("ship".into(), false);
+    assert!(cell.handle().skills_status().iter().any(|skill| skill.name == "ship" && skill.enabled));
+    rig.gate().pause();
+    let submitted = cell.handle().submit_set_skill_enabled("Ship".into(), false);
     submitted
         .completion
         .await
         .expect("skill enable closed")
         .expect("skill enable");
+    cell.handle().submit_set_skill_enabled("ship".into(), true).completion.await.unwrap().unwrap();
+    rig.gate().resume();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let _ = rig.collect().await;
@@ -787,7 +803,16 @@ async fn skill_enable_publishes_the_command_catalog() {
             .iter()
             .filter(|update| update["sessionUpdate"] == "available_commands_update")
             .count();
-        if after > before {
+        if after >= before + 2 {
+            let catalogs: Vec<_> = updates(&rig).into_iter().filter(|update| update["sessionUpdate"] == "available_commands_update").collect();
+            assert_eq!(after, before + 2, "one frozen catalog per accepted change");
+            let disabled = catalogs[before]["availableCommands"].as_array().unwrap();
+            assert!(!disabled.iter().any(|command| command["name"] == "ship"), "the first event must not query the re-enabled catalog");
+            let enabled = catalogs[before + 1]["availableCommands"].as_array().unwrap();
+            let ship = enabled.iter().find(|command| command["name"] == "ship").unwrap();
+            assert_eq!(ship["description"], "Ship a reviewed release");
+            assert_eq!(ship["input"]["hint"], "[tag]");
+            assert!(enabled.iter().any(|command| command["name"] == "compact" && command["input"]["hint"] == "[focus]"));
             break;
         }
         if Instant::now() > deadline {

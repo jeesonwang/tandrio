@@ -3916,6 +3916,24 @@ impl SessionActor {
         self.finish_skills_reload(op, result);
     }
 
+    fn prepare_commands_change(
+        &self,
+        catalog: &SkillCatalog,
+        change: Option<(&str, bool)>,
+    ) -> Result<super::events::PreparedSessionEvent, String> {
+        use crate::slash_commands::{command_catalog_bytes, command_fields, AvailableCommand};
+        let bytes = std::mem::size_of::<SessionEvent>().saturating_add(command_catalog_bytes(command_fields(catalog.skills(), change)));
+        let reservation = self.turn_ctx.events.reserve_content(1, bytes).map_err(|_| "content budget exceeded".to_owned())?;
+        let count = command_fields(catalog.skills(), change).count();
+        let mut commands = Vec::with_capacity(count);
+        commands.extend(command_fields(catalog.skills(), change).map(AvailableCommand::from_fields));
+        self.turn_ctx.events.prepare_event_reserved(SessionEvent::CommandsChanged { commands }, reservation)
+            .map_err(|error| match error {
+                SessionSendError::Budget(_) => "content budget exceeded".to_owned(),
+                SessionSendError::Closed(_) => "session event channel closed".to_owned(),
+            })
+    }
+
     fn finish_skills_reload(
         &mut self,
         op: InFlightSkillsReload,
@@ -3927,11 +3945,16 @@ impl SessionActor {
         }
         match result {
             Ok(catalog) => {
+                let notification = match self.prepare_commands_change(&catalog, None) {
+                    Ok(notification) => notification,
+                    Err(error) => { let _ = op.respond_to.send(Err(error)); return; }
+                };
                 self.turn_ctx.extensions.replace_skills(catalog);
                 self.turn_ctx
                     .extensions
                     .publish_skills(&self.turn_ctx.bridge);
-                let _ = op.respond_to.send(Ok(()));
+                let result = notification.send().map_err(|_| "command catalog delivery failed".to_owned());
+                let _ = op.respond_to.send(result);
             }
             Err(error) => {
                 let _ = op.respond_to.send(Err(error));
@@ -4965,14 +4988,24 @@ impl SessionActor {
                         let _ = respond_to.send(Err(EXTENSION_BUSY.into()));
                         continue;
                     }
+                    // normalize_skill_name keeps its capacity-sized buffer and
+                    // trimmed result alive together before returning.
+                    let _normalized_name_owner = match self.turn_ctx.events.reserve_content(0, name.len().saturating_mul(2)) {
+                        Ok(owner) => owner,
+                        Err(()) => { let _ = respond_to.send(Err("content budget exceeded".into())); continue; }
+                    };
+                    let normalized_name = skills::normalize_skill_name(&name);
+                    let catalog = self.turn_ctx.extensions.skills();
+                    let notification = match self.prepare_commands_change(&catalog, Some((&normalized_name, enabled))) {
+                        Ok(notification) => notification,
+                        Err(error) => { let _ = respond_to.send(Err(error)); continue; }
+                    };
                     self.turn_ctx.extensions.set_skill_enabled(&name, enabled);
                     self.turn_ctx
                         .extensions
                         .publish_skills(&self.turn_ctx.bridge);
-                    let _ = self.turn_ctx.events.send(SessionEvent::Notice {
-                        text: "skills catalog changed".into(),
-                    });
-                    let _ = respond_to.send(Ok(()));
+                    let result = notification.send().map_err(|_| "command catalog delivery failed".to_owned());
+                    let _ = respond_to.send(result);
                 }
                 Some(SessionCommand::SubmitConfig {
                     change,

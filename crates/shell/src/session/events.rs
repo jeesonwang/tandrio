@@ -128,6 +128,15 @@ pub enum SessionOperation {
     Rewinding,
 }
 
+/// One display allocation and its exact immutable envelope source. Keeping the
+/// sender with the DTO prevents a later history rewrite from restamping it.
+pub struct DisplayAllocation {
+    pub id: String,
+    pub source: DisplaySource,
+    pub reservation: Option<ContentReservation>,
+    pub sender: SessionEventSender,
+}
+
 /// Terminal compaction states. `in_progress` is not a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompactionTerminal {
@@ -217,6 +226,9 @@ pub enum SessionEvent {
     },
     Error {
         message: String,
+    },
+    CommandsChanged {
+        commands: Vec<crate::slash_commands::AvailableCommand>,
     },
     Notice {
         text: String,
@@ -956,7 +968,7 @@ impl SessionEventSender {
 
     /// Return an independent event DTO only after its source strings have a
     /// real owner. The caller carries this reservation into the event channel.
-    pub fn display_id(&self, kind: DisplayKind) -> Result<(String, DisplaySource, Option<ContentReservation>), String> {
+    pub fn display_id(&self, kind: DisplayKind) -> Result<DisplayAllocation, String> {
         let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
         if self.invalid_scope || self.source.as_ref().is_some_and(|source|
@@ -967,7 +979,7 @@ impl SessionEventSender {
             return Err("stale display source".into());
         }
         let id = identity.display_id(kind)?;
-        let reservation = match policy {
+        let reservation = match &policy {
             EventDeliveryPolicy::ReliablePrepared(budget, _) | EventDeliveryPolicy::ReliableCompletion(budget, _) => {
                 let bytes = std::mem::size_of::<SessionEvent>().saturating_add(id.capacity()).saturating_add(identity.source_bytes());
                 Some(budget.try_reserve(1, bytes).map_err(|_| {
@@ -977,8 +989,29 @@ impl SessionEventSender {
             }
             _ => None,
         };
+        let generation = self.shared.generation.load(Ordering::SeqCst);
+        let captured = identity.presentation_source.as_ref().filter(|source|
+            source.source.history_epoch == identity.history_epoch() && source.generation == generation).cloned();
+        let captured = match captured {
+            Some(source) => source,
+            None => {
+                let hold = match &policy {
+                    EventDeliveryPolicy::ReliablePrepared(budget, _) | EventDeliveryPolicy::ReliableCompletion(budget, _) => {
+                        let bytes = identity.source_bytes().saturating_add(std::mem::size_of::<PresentationSource>() + 2 * std::mem::size_of::<usize>());
+                        Some(budget.try_reserve(0, bytes).map_err(|_| {
+                            self.note_budget_failure();
+                            "content budget exceeded".to_owned()
+                        })?)
+                    }
+                    _ => None,
+                };
+                Arc::new(PresentationSource { source: identity.source(), generation, _hold: hold })
+            }
+        };
         let source = identity.source();
-        Ok((id, source, reservation))
+        let mut sender = self.clone();
+        sender.source = Some(captured);
+        Ok(DisplayAllocation { id, source, reservation, sender })
     }
 
     pub(crate) fn bind_native_assistant(
@@ -1150,7 +1183,11 @@ impl SessionEventSender {
             // displays, never its already accepted completion slot. A worker
             // from another generation keeps its original frozen source.
             let identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
-            if source.source.history_epoch != identity.history_epoch()
+            let allocated_display = match &event {
+                SessionEvent::DisplayStarted { source: dto, .. } | SessionEvent::CompactionStarted { source: dto, .. } => dto == &source.source,
+                _ => false,
+            };
+            if !allocated_display && source.source.history_epoch != identity.history_epoch()
                 && source.source.owner.session_id == identity.session_id()
                 && source.source.owner.executor_id.as_deref() == Some(identity.executor_id())
                 && source.source.owner.turn_id.as_deref() == Some(identity.active_turn())
@@ -1830,6 +1867,7 @@ fn event_is_control(event: &SessionEvent) -> bool {
         | SessionEvent::CompactionFinished { .. }
         | SessionEvent::CommandTerminal { .. }
         | SessionEvent::Notice { .. }
+        | SessionEvent::CommandsChanged { .. }
         | SessionEvent::ImagesOmitted
         | SessionEvent::SkillInvocationUpdated { .. }
         | SessionEvent::ExtensionOperationUpdated { .. }
@@ -1869,6 +1907,7 @@ pub(crate) fn event_payload_bytes(event: &SessionEvent) -> usize {
         s.owner.session_id.capacity().saturating_add(optional(&s.owner.executor_id)).saturating_add(optional(&s.owner.turn_id))
     }
     let heap = match event {
+        SessionEvent::CommandsChanged { commands } => commands.iter().fold(commands.capacity().saturating_mul(std::mem::size_of::<crate::slash_commands::AvailableCommand>()), |n, command| n.saturating_add(command.allocation_bytes())),
         SessionEvent::TextDelta { text } | SessionEvent::ReasoningDelta { text }
         | SessionEvent::Notice { text } | SessionEvent::Error { message: text } => text.capacity(),
         SessionEvent::ToolCallWriting { name, .. } => optional(name),
@@ -1943,6 +1982,7 @@ fn display_heap_bytes(display: &ToolDisplayData) -> usize {
 
 fn legacy_event_payload_bytes(event: &SessionEvent) -> usize {
     match event {
+        SessionEvent::CommandsChanged { .. } => event_payload_bytes(event),
         SessionEvent::TurnEnded { prompt_id, outcome }
         | SessionEvent::PromptCompletedBeforeStart { prompt_id, outcome } => {
             prompt_id.len().saturating_add(match outcome {

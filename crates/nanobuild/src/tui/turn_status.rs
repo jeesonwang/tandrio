@@ -185,6 +185,7 @@ impl TurnStatus {
             | SessionEvent::SubagentUpdated { .. }
             | SessionEvent::SubagentStatusChanged { .. }
             | SessionEvent::SubagentTranscript { .. }
+            | SessionEvent::CommandsChanged { .. }
             | SessionEvent::Notice { .. }
             | SessionEvent::TodosUpdated { .. }
             | SessionEvent::ImagesOmitted

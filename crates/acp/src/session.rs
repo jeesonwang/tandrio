@@ -1456,13 +1456,6 @@ impl SessionCell {
                 let stop =
                     protocol::with_content_workspace(rx.processing_workspace(token), async {
                         'event: {
-                            if let SessionEvent::Notice { text } = &event {
-                                if text == "skills catalog changed" {
-                                    let _ = cell.publish_commands().await;
-                                    finish_token(&mut rx, token);
-                                    break 'event false;
-                                }
-                            }
                             if let SessionEvent::ForkBarrier { done } = &event {
                                 if let Some(done) = done.lock().expect("fork barrier").take() {
                                     let _ = done.send(());
@@ -1808,17 +1801,6 @@ impl SessionCell {
                 let _source = rx.processing_source(token);
                 let stop = protocol::with_content_workspace(rx.processing_workspace(token), async {
                     'event: {
-                if let SessionEvent::Notice { text } = &event {
-                    if text == "skills catalog changed" {
-                        let _ = (SessionCell {
-                            inner: inner.clone(),
-                        })
-                        .publish_commands()
-                        .await;
-                        finish_token(&mut rx, token);
-                        break 'event false;
-                    }
-                }
                 if let SessionEvent::ForkBarrier { done } = &event {
                     if let Some(done) = done.lock().expect("fork barrier").take() {
                         let _ = done.send(());
@@ -1936,8 +1918,14 @@ impl SessionCell {
                                     tickets.push(ticket);
                                 }
                                 Ok(None) => {}
-                                Err(_) => {
+                                Err(error) => {
                                     projection_failed = true;
+                                    if matches!(event, SessionEvent::CommandsChanged { .. }) {
+                                        consumer_fault(&inner, error);
+                                        child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token), rx.processing_source(token)));
+                                        child_unconfirmed = Some(std::mem::take(&mut tickets));
+                                        break 'event true;
+                                    }
                                 }
                             }
                         }
@@ -1964,6 +1952,12 @@ impl SessionCell {
                         (inner.links.close_connection)();
                         break 'event true;
                     }
+                    Err(error) if matches!(event, SessionEvent::CommandsChanged { .. }) => {
+                        consumer_fault(&inner, error);
+                        child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token), rx.processing_source(token)));
+                        child_unconfirmed = Some(std::mem::take(&mut tickets));
+                        break 'event true;
+                    }
                     Err(_) if ended => idle_required = true,
                     Err(_) => {}
                 }
@@ -1978,6 +1972,14 @@ impl SessionCell {
                     );
                     child_unconfirmed = Some(std::mem::take(&mut tickets));
                     break 'event true;
+                }
+                if matches!(event, SessionEvent::CommandsChanged { .. }) {
+                    if let Err(error) = release_written(&inner, &mut rx, &mut tickets, &mut reads).await {
+                        consumer_fault(&inner, error);
+                        child_unconfirmed = Some(std::mem::take(&mut tickets));
+                        break 'event true;
+                    }
+                    break 'event false;
                 }
                 if ended {
                     if let SessionEvent::TurnEnded {
@@ -2584,15 +2586,21 @@ impl SessionCell {
     }
 
     pub(crate) async fn publish_commands(&self) -> AcpResult<WriteTicket> {
-        let commands = crate::commands::catalog_for(self);
+        let catalog = self.inner.handle.extensions().skills();
+        let bytes = shell::slash_commands::command_catalog_bytes(shell::slash_commands::command_fields(catalog.skills(), None));
+        let _source = self.inner.links.content_budget.try_reserve(0, bytes)
+            .map_err(|_| ProtocolError::internal("command catalog budget exhausted"))?;
+        let count = shell::slash_commands::command_fields(catalog.skills(), None).count();
+        let mut commands = Vec::with_capacity(count);
+        commands.extend(shell::slash_commands::command_fields(catalog.skills(), None).map(shell::slash_commands::AvailableCommand::from_fields));
         let ticket = if self.inner.protocol_v2.load(Ordering::SeqCst) {
             let update = v2::SessionUpdate::AvailableCommandsUpdate(
-                v2::AvailableCommandsUpdate::new(crate::commands::v2_commands(&commands)),
+                v2::AvailableCommandsUpdate::new(crate::commands::v2_catalog_commands(&commands)),
             );
             emit_v2(&self.inner, &self.inner.handle.session_id(), update)?
         } else {
             let update = v1::SessionUpdate::AvailableCommandsUpdate(
-                v1::AvailableCommandsUpdate::new(crate::commands::v1_commands(&commands)),
+                v1::AvailableCommandsUpdate::new(crate::commands::v1_catalog_commands(&commands)),
             );
             self.emit(&v1::SessionId::new(self.inner.handle.session_id()), update)?
         };

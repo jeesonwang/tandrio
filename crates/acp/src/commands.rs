@@ -13,128 +13,50 @@ use crate::factory::SessionSetup;
 use crate::session::SessionCell;
 use crate::session_lifecycle::{SessionLifecycleService, SessionOrigin};
 
+use shell::slash_commands::BUILTIN_COMMANDS as BUILTINS;
+
 pub struct AvailableCommand {
     pub name: String,
     pub description: String,
     pub hint: Option<String>,
 }
-
 impl AvailableCommand {
-    pub fn v1(&self) -> v1::AvailableCommand {
-        let mut command = v1::AvailableCommand::new(&self.name, &self.description);
-        if let Some(hint) = &self.hint {
-            command = command.input(v1::AvailableCommandInput::Unstructured(
-                v1::UnstructuredCommandInput::new(hint.clone()),
-            ));
-        }
-        command
+    pub fn v1(&self) -> v1::AvailableCommand { command_v1(&self.name, &self.description, self.hint.as_deref()) }
+    pub fn v2(&self) -> v2::AvailableCommand { command_v2(&self.name, &self.description, self.hint.as_deref()) }
+}
+fn command_v1(name: &str, description: &str, hint: Option<&str>) -> v1::AvailableCommand {
+    let mut command = v1::AvailableCommand::new(name, description);
+    if let Some(hint) = hint {
+        command = command.input(v1::AvailableCommandInput::Unstructured(v1::UnstructuredCommandInput::new(hint)));
     }
-
-    pub fn v2(&self) -> v2::AvailableCommand {
-        let mut command = v2::AvailableCommand::new(&self.name, &self.description);
-        if let Some(hint) = &self.hint {
-            command = command.input(v2::AvailableCommandInput::Text(v2::TextCommandInput::new(
-                hint.clone(),
-            )));
-        }
-        command
+    command
+}
+fn command_v2(name: &str, description: &str, hint: Option<&str>) -> v2::AvailableCommand {
+    let mut command = v2::AvailableCommand::new(name, description);
+    if let Some(hint) = hint {
+        command = command.input(v2::AvailableCommandInput::Text(v2::TextCommandInput::new(hint)));
     }
+    command
+}
+pub(crate) fn v1_catalog_commands(commands: &[shell::slash_commands::AvailableCommand]) -> Vec<v1::AvailableCommand> {
+    commands.iter().map(|command| command_v1(&command.name, &command.description, command.hint.as_deref())).collect()
+}
+pub(crate) fn v2_catalog_commands(commands: &[shell::slash_commands::AvailableCommand]) -> Vec<v2::AvailableCommand> {
+    commands.iter().map(|command| command_v2(&command.name, &command.description, command.hint.as_deref())).collect()
 }
 
 pub struct CommandCatalog;
-
 impl CommandCatalog {
-    pub fn build(runtime: &SessionHandle, skills: &[SkillInfo]) -> Vec<AvailableCommand> {
-        let _ = runtime;
-        commands_from_skills(skills)
+    pub fn build(_runtime: &SessionHandle, skills: &[SkillInfo]) -> Vec<AvailableCommand> {
+        Self::from_skills(skills)
     }
-
     pub fn from_skills(skills: &[SkillInfo]) -> Vec<AvailableCommand> {
-        commands_from_skills(skills)
+        shell::slash_commands::command_fields(skills.iter(), None).map(|(name, description, hint)| AvailableCommand { name: name.to_owned(), description: description.to_owned(), hint: hint.map(str::to_owned) }).collect()
     }
 }
-
 fn commands_from_skills(skills: &[SkillInfo]) -> Vec<AvailableCommand> {
-    let mut commands: Vec<_> = BUILTINS
-        .iter()
-        .map(|(name, description, hint)| AvailableCommand {
-            name: (*name).to_string(),
-            description: (*description).to_string(),
-            hint: hint.map(str::to_string),
-        })
-        .collect();
-    for skill in skills {
-        if !skill.enabled || !skill.user_invocable {
-            continue;
-        }
-        if BUILTIN_SLASH_NAMES.contains(&skill.name.as_str()) {
-            continue;
-        }
-        commands.push(AvailableCommand {
-            name: skill.name.clone(),
-            description: skill.description.clone(),
-            hint: skill
-                .argument_hint
-                .clone()
-                .or_else(|| Some("[args]".into())),
-        });
-    }
-    commands
+    CommandCatalog::from_skills(skills)
 }
-
-const BUILTINS: &[(&str, &str, Option<&str>)] = &[
-    ("help", "Show commands and parser usage", None),
-    (
-        "exit",
-        "Close the session after this reply is written",
-        None,
-    ),
-    (
-        "quit",
-        "Close the session after this reply is written",
-        None,
-    ),
-    ("always-approve", "Toggle bypass permission mode", None),
-    ("accept-edits", "Toggle accept-edits permission mode", None),
-    ("new", "Create a new session", None),
-    ("clear", "Create a new session", None),
-    (
-        "delete",
-        "Delete the session after this reply is written",
-        None,
-    ),
-    ("compact", "Compact the conversation", Some("[focus]")),
-    ("rewind", "Choose a prompt and rewind to it", None),
-    ("resume", "List resumable sessions", None),
-    ("mcp", "List MCP servers", Some("[reconnect <server>]")),
-    ("mcps", "List MCP servers", Some("[reconnect <server>]")),
-    (
-        "skills",
-        "List, reload, or invoke a skill",
-        Some("[reload | <name> [args]]"),
-    ),
-    ("copy", "Show the latest assistant text", Some("[last]")),
-    ("status", "Show session status", None),
-    (
-        "model",
-        "Show or set the model route",
-        Some("[provider/id]"),
-    ),
-    ("effort", "Show or set reasoning effort", Some("[level]")),
-    (
-        "rename",
-        "Show, set, or reset the session title",
-        Some("[title | --reset]"),
-    ),
-    ("queue", "Show the follow-up queue", None),
-    (
-        "steer",
-        "Steer the current turn through the negotiated extension",
-        None,
-    ),
-    ("settings", "Show the committed configuration", None),
-    ("agents", "Show live and retained subagents", None),
-];
 
 pub enum DeferredCommandAction {
     Close,
@@ -501,10 +423,7 @@ impl CommandExecutor {
     async fn reload_skills(&self, cell: &SessionCell) -> AcpResult<CommandResult> {
         let submitted = cell.handle().submit_skills_reload();
         match submitted.completion.await {
-            Ok(Ok(())) => {
-                cell.publish_commands().await?;
-                Ok(done("skills reloaded".into()))
-            }
+            Ok(Ok(())) => Ok(done("skills reloaded".into())),
             Ok(Err(error)) => Err(ProtocolError::invalid_request(error)),
             Err(_) => Err(ProtocolError::internal("session actor closed")),
         }
@@ -806,16 +725,8 @@ pub fn parse_rewind_choice(text: &str) -> Option<(String, u64)> {
     Some((token, index))
 }
 
-pub fn v1_commands(commands: &[AvailableCommand]) -> Vec<v1::AvailableCommand> {
-    commands.iter().map(AvailableCommand::v1).collect()
-}
-
 pub fn v2_commands(commands: &[AvailableCommand]) -> Vec<v2::AvailableCommand> {
     commands.iter().map(AvailableCommand::v2).collect()
-}
-
-pub fn catalog_for(cell: &SessionCell) -> Vec<AvailableCommand> {
-    catalog_for_handle(cell.handle())
 }
 
 pub fn catalog_for_handle(handle: &SessionHandle) -> Vec<AvailableCommand> {

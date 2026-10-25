@@ -1217,10 +1217,10 @@ pub(crate) async fn drain_sample(
                         }
                     }
                     if matches!(event, SamplingEvent::ReasoningDelta { .. }) && !opened_thought {
-                        if let Ok((id, source, reservation)) = events.display_id(protocol::DisplayKind::Thought)
+                        if let Ok(super::events::DisplayAllocation { id, source, reservation, sender }) = events.display_id(protocol::DisplayKind::Thought)
                         {
                             if let Some(out) = deliver_session(
-                                events,
+                                &sender,
                                 &sampler,
                                 cancel,
                                 request_id,
@@ -1316,9 +1316,9 @@ fn flush_text(
 ) -> Option<SampleOut> {
     let held = pending_text.take()?;
     if !*opened_text && events.is_reliable() {
-        if let Ok((id, source, reservation)) = events.display_id(protocol::DisplayKind::Assistant) {
+        if let Ok(super::events::DisplayAllocation { id, source, reservation, sender }) = events.display_id(protocol::DisplayKind::Assistant) {
             if let Some(out) = deliver_session(
-                events,
+                &sender,
                 sampler,
                 cancel,
                 request_id,

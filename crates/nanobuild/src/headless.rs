@@ -179,6 +179,7 @@ fn write_headless_event(
         SessionEvent::Error { message } => {
             writeln!(stderr, "{message}")?;
         }
+        SessionEvent::CommandsChanged { .. } => {},
         SessionEvent::Notice { text } => {
             writeln!(stderr, "{text}")?;
         }

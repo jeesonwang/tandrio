@@ -438,6 +438,10 @@ impl V2Events {
             SessionEvent::ModelWindows { context_window, .. } => {
                 updates.extend(self.usage_update_window(*context_window));
             }
+            SessionEvent::CommandsChanged { commands } => {
+                updates.push(v2::SessionUpdate::AvailableCommandsUpdate(
+                    v2::AvailableCommandsUpdate::new(crate::commands::v2_catalog_commands(commands))));
+            }
             SessionEvent::Notice { text } => {
                 updates.extend(notice(v2::NoticeSeverity::Info, text, None))
             }
