@@ -17,7 +17,7 @@ pub fn fail_next_journal_appends(session: &Path, count: usize) {
     neutral_journal_faults()
         .lock()
         .expect("neutral journal faults")
-        .insert(session.to_path_buf(), count);
+        .insert(session.to_path_buf(), (0, count));
 }
 
 /// Fault only the prepared row carrying this text; unrelated startup rows drain.
@@ -57,13 +57,25 @@ fn take_text_journal_fault(session: &Path, payload: &Value) -> bool {
     true
 }
 
-fn neutral_journal_faults() -> &'static Mutex<HashMap<PathBuf, usize>> {
-    static FAULTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+fn neutral_journal_faults() -> &'static Mutex<HashMap<PathBuf, (usize, usize)>> {
+    static FAULTS: OnceLock<Mutex<HashMap<PathBuf, (usize, usize)>>> = OnceLock::new();
     FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(crate) fn consume_neutral_journal_fault(session: &Path) -> bool {
-    take_fault(neutral_journal_faults(), session)
+    let mut faults = neutral_journal_faults().lock().expect("neutral journal faults");
+    let Some((skip, left)) = faults.get_mut(session) else { return false; };
+    if *skip > 0 { *skip -= 1; return false; }
+    if *left == 0 { faults.remove(session); return false; }
+    *left -= 1;
+    if *left == 0 { faults.remove(session); }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn fail_neutral_append_after(session: &Path, successful: usize) {
+    neutral_journal_faults().lock().expect("neutral journal faults")
+        .insert(session.to_path_buf(), (successful, 1));
 }
 
 /// Test seam. The next fallback assistant commits fail instead of being skipped.
@@ -194,6 +206,27 @@ impl JournalQueue {
             _hold: hold,
             workspace,
         })
+    }
+
+    pub(crate) fn prepare_neutral(
+        &self,
+        session: &Path,
+        epoch: u64,
+        body: &Value,
+    ) -> crate::AcpResult<PreparedRow> {
+        // This is an independent retained JSON allocation, paid before cloning.
+        let hold = self.reserve(body)?;
+        let id = chat::ProjectionJournal::public_append_id();
+        let kind = protocol::DisplayKind::Compaction;
+        let source = protocol::DisplaySource {
+            owner: crate::factory::execution_owner(
+                session.file_stem().and_then(|s| s.to_str()).unwrap_or_default(),
+            ),
+            history_epoch: epoch,
+        };
+        let payload = json!({"neutralCompaction": body});
+        let workspace = self.prepare_workspace(session, &id, kind, &source, &payload)?;
+        Ok(PreparedRow { id, kind, source, payload, _hold: hold, workspace })
     }
 
     pub(crate) fn prepare_public(

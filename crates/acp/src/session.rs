@@ -125,19 +125,25 @@ pub(crate) struct SessionLinks {
 
 struct PaidBuffer<T> {
     value: T,
-    _owner: shell::EventRetainedOwner,
+    _owner: RootBufferOwner,
 }
 impl<T> std::ops::Deref for PaidBuffer<T> {
     type Target = T;
     fn deref(&self) -> &T { &self.value }
 }
-fn root_buffer_owner(inner: &SessionInner, bytes: usize) -> AcpResult<shell::EventRetainedOwner> {
+struct RootBufferOwner {
+    retained: shell::EventRetainedOwner,
+    _item: protocol::ContentReservation,
+}
+fn root_buffer_owner(inner: &SessionInner, bytes: usize) -> AcpResult<RootBufferOwner> {
+    let item = inner.links.content_budget.try_reserve(1, 0)
+        .map_err(|_| ProtocolError::internal("root projection item budget exhausted"))?;
     let mut owner = shell::EventRetainedOwner::new(inner.handle.processing_admission());
     owner.prepare_storage(bytes).map_err(|_| ProtocolError::internal("root projection buffer budget exhausted"))?;
-    Ok(owner)
+    Ok(RootBufferOwner { retained: owner, _item: item })
 }
-fn root_buffer<T>(value: T, mut owner: shell::EventRetainedOwner, bytes: usize) -> PaidBuffer<T> {
-    owner.replace(bytes);
+fn root_buffer<T>(value: T, mut owner: RootBufferOwner, bytes: usize) -> PaidBuffer<T> {
+    owner.retained.replace(bytes);
     PaidBuffer { value, _owner: owner }
 }
 fn json_storage(value: &serde_json::Value) -> usize {
@@ -158,8 +164,29 @@ pub(crate) fn root_buffer_slot() -> usize {
 
 #[derive(Default)]
 struct PendingNeutral {
+    _key_owner: Option<RootBufferOwner>,
+    epoch: Option<u64>,
     start: Option<PaidBuffer<serde_json::Value>>,
     parts: Vec<PaidBuffer<serde_json::Value>>,
+    /// The terminal seals the group. Successful rows are removed individually;
+    /// the exact failed row (including unknown-commit identity) stays at front.
+    rows: Option<VecDeque<PendingNeutralRow>>,
+}
+struct PendingNeutralRow {
+    body: PaidBuffer<serde_json::Value>,
+    prepared: Option<crate::projection::PreparedRow>,
+}
+
+struct PendingFallback {
+    text: PaidBuffer<String>,
+    id: String,
+    history: FallbackHistory,
+}
+enum FallbackHistory {
+    Unstarted,
+    /// The original request/oneshot stays here when its poller is cancelled.
+    InFlight(std::pin::Pin<Box<dyn std::future::Future<Output = AcpResult<()>> + Send>>),
+    Complete(AcpResult<()>),
 }
 
 struct SessionInner {
@@ -177,9 +204,9 @@ struct SessionInner {
     live_notify: Notify,
     v1_active: Mutex<Option<mpsc::UnboundedSender<DequeuedEvent>>>,
     v1_pump_tx: Mutex<Option<mpsc::UnboundedSender<V1PumpCommand>>>,
-    history_displays: Mutex<(Option<String>, Option<String>)>,
+    history_displays: Mutex<(Option<Arc<PaidBuffer<String>>>, Option<Arc<PaidBuffer<String>>>)>,
     history_before_assistant: AtomicU64,
-    history_turn: Mutex<String>,
+    history_turn: Mutex<Option<Arc<PaidBuffer<String>>>>,
     pump_stop: CancellationToken,
     pump_finished: AtomicBool,
     pump_done: Notify,
@@ -218,7 +245,7 @@ struct SessionInner {
     lifecycle_hold: AtomicBool,
     service: Mutex<Option<crate::session_lifecycle::ServiceLink>>,
     /// Assistant text that must be committed because v1 cannot show a notice or compaction.
-    pending_fallback: Mutex<Vec<PaidBuffer<String>>>,
+    pending_fallback: Mutex<VecDeque<PendingFallback>>,
     fallback_summary: Mutex<Option<PaidBuffer<String>>>,
     pending_neutral: Mutex<HashMap<String, PendingNeutral>>,
     skip_agent_journal: AtomicBool,
@@ -677,6 +704,8 @@ impl SessionCell {
             projection.finish_replay().await?;
             projection.retire().await;
         }
+        *self.inner.history_displays.lock().expect("history displays") = (None, None);
+        self.inner.history_turn.lock().expect("history turn").take();
         Ok(crate::CleanupReport {
             confirmed: 1,
             ..Default::default()
@@ -877,7 +906,7 @@ impl SessionCell {
                 v1_pump_tx: Mutex::new(None),
                 history_displays: Mutex::new((None, None)),
                 history_before_assistant: AtomicU64::new(0),
-                history_turn: Mutex::new(String::new()),
+                history_turn: Mutex::new(None),
                 pump_stop: CancellationToken::new(),
                 pump_finished: AtomicBool::new(false),
                 pump_done: Notify::new(),
@@ -912,7 +941,7 @@ impl SessionCell {
                 cancelled_rewinds: Mutex::new(Vec::new()),
                 lifecycle_hold: AtomicBool::new(false),
                 service: Mutex::new(None),
-                pending_fallback: Mutex::new(Vec::new()),
+                pending_fallback: Mutex::new(VecDeque::new()),
                 fallback_summary: Mutex::new(None),
                 pending_neutral: Mutex::new(HashMap::new()),
                 skip_agent_journal: AtomicBool::new(false),
@@ -1533,35 +1562,6 @@ impl SessionCell {
                                     Err(error) => event = error.0.event,
                                 }
                             }
-                            if let SessionEvent::DisplayStarted { source, .. } = &event {
-                                inner
-                                    .history_epoch
-                                    .store(source.history_epoch, Ordering::SeqCst);
-                            }
-                            if let SessionEvent::DisplayStarted { id, kind, .. } = &event {
-                                let mut displays =
-                                    inner.history_displays.lock().expect("history displays");
-                                match kind {
-                                    protocol::DisplayKind::Assistant => {
-                                        displays.0 = Some(id.clone())
-                                    }
-                                    protocol::DisplayKind::Thought => displays.1 = Some(id.clone()),
-                                    _ => {}
-                                }
-                            }
-                            if let SessionEvent::HistoryPosition {
-                                before_assistant_ordinal,
-                            } = &event
-                            {
-                                inner
-                                    .history_before_assistant
-                                    .store(*before_assistant_ordinal, Ordering::SeqCst);
-                            }
-                            if let SessionEvent::PromptStarted { prompt_id, .. } = &event {
-                                inner.history_before_assistant.store(0, Ordering::SeqCst);
-                                *inner.history_turn.lock().expect("history turn") =
-                                    prompt_id.clone();
-                            }
                             if let Err(error) = prepare_root_event(&inner, &event) {
                                 consumer_fault(&inner, error);
                                 returned.push_back(DequeuedEvent::new(
@@ -1854,23 +1854,6 @@ impl SessionCell {
                         break 'event true;
                     }
                     Ok(None) => {}
-                }
-                if let SessionEvent::DisplayStarted { source, .. } = &event {
-                    inner
-                        .history_epoch
-                        .store(source.history_epoch, Ordering::SeqCst);
-                }
-                if let SessionEvent::HistoryPosition {
-                    before_assistant_ordinal,
-                } = &event
-                {
-                    inner
-                        .history_before_assistant
-                        .store(*before_assistant_ordinal, Ordering::SeqCst);
-                }
-                if let SessionEvent::PromptStarted { prompt_id, .. } = &event {
-                    inner.history_before_assistant.store(0, Ordering::SeqCst);
-                    *inner.history_turn.lock().expect("history turn") = prompt_id.clone();
                 }
                 if matches!(event, SessionEvent::PromptStarted { .. }) {
                     after_idle = false;
@@ -2214,10 +2197,6 @@ impl SessionCell {
                     };
 
                     let result = protocol::with_content_workspace(events.workspace.clone(), async {
-                    if let SessionEvent::DisplayStarted { source, .. } = &event { self.inner.history_epoch.store(source.history_epoch,Ordering::SeqCst); }
-                    if let SessionEvent::DisplayStarted{id,kind,..}=&event {let mut displays=self.inner.history_displays.lock().expect("history displays");match kind {protocol::DisplayKind::Assistant=>displays.0=Some(id.clone()),protocol::DisplayKind::Thought=>displays.1=Some(id.clone()),_=>{}}}
-                    if let SessionEvent::HistoryPosition{before_assistant_ordinal}=&event{self.inner.history_before_assistant.store(*before_assistant_ordinal,Ordering::SeqCst);}
-                if let SessionEvent::PromptStarted{prompt_id,..}=&event{self.inner.history_before_assistant.store(0,Ordering::SeqCst);*self.inner.history_turn.lock().expect("history turn")=prompt_id.clone();}
                     match &event {
                         SessionEvent::Stopped { prompt_id: id, cause: stopped }
                             if id == prompt_id =>
@@ -2315,29 +2294,21 @@ impl SessionCell {
         if !forward_update(&self.inner, &params["update"]) {
             return Ok(None);
         }
-        let display_id = if params["update"]["sessionUpdate"] == "plan" {
+        let plan_id = if params["update"]["sessionUpdate"] == "plan" {
             Some(crate::projection::plan_identity(
-                &self.inner.handle.session_path(),
-                self.inner.history_epoch.load(Ordering::SeqCst),
+                &self.inner.handle.session_path(), self.inner.history_epoch.load(Ordering::SeqCst),
             )?)
-        } else {
-            let displays = self
-                .inner
-                .history_displays
-                .lock()
-                .expect("history displays");
-            match params["update"]["sessionUpdate"].as_str() {
-                Some("agent_message_chunk") => displays.0.clone(),
-                Some("agent_thought_chunk") => displays.1.clone(),
-                _ => None,
-            }
-        };
+        } else { None };
+        let displays = self.inner.history_displays.lock().expect("history displays");
+        let display_id = plan_id.as_deref().or_else(|| match params["update"]["sessionUpdate"].as_str() {
+            Some("agent_message_chunk") => displays.0.as_ref().map(|id| id.value.as_str()),
+            Some("agent_thought_chunk") => displays.1.as_ref().map(|id| id.value.as_str()),
+            _ => None,
+        });
         let row = prepare_public_journal(
-            &self.inner,
-            crate::ProtocolFlavor::V1,
-            display_id.as_deref(),
-            &params["update"],
+            &self.inner, crate::ProtocolFlavor::V1, display_id, &params["update"],
         )?;
+        drop(displays);
         let ticket = (self.inner.links.notify)("session/update", params)?;
         row.commit(&self.inner);
         Ok(Some(ticket))
@@ -2899,11 +2870,6 @@ impl SessionCell {
                 if failed.is_none() {
                     failed = Some(error);
                 }
-            }
-            if let SessionEvent::DisplayStarted { source, .. } = &event {
-                self.inner
-                    .history_epoch
-                    .store(source.history_epoch, Ordering::SeqCst);
             }
             let updates = self
                 .inner
@@ -3518,31 +3484,6 @@ async fn admit_held_root(
             }
         }
     }
-    if let SessionEvent::DisplayStarted { source, .. } = &event {
-        inner
-            .history_epoch
-            .store(source.history_epoch, Ordering::SeqCst);
-    }
-    if let SessionEvent::DisplayStarted { id, kind, .. } = &event {
-        let mut displays = inner.history_displays.lock().expect("history displays");
-        match kind {
-            protocol::DisplayKind::Assistant => displays.0 = Some(id.clone()),
-            protocol::DisplayKind::Thought => displays.1 = Some(id.clone()),
-            _ => {}
-        }
-    }
-    if let SessionEvent::HistoryPosition {
-        before_assistant_ordinal,
-    } = &event
-    {
-        inner
-            .history_before_assistant
-            .store(*before_assistant_ordinal, Ordering::SeqCst);
-    }
-    if let SessionEvent::PromptStarted { prompt_id, .. } = &event {
-        inner.history_before_assistant.store(0, Ordering::SeqCst);
-        *inner.history_turn.lock().expect("history turn") = prompt_id.clone();
-    }
     if let Err(error) = prepare_root_event(inner, &event) {
         consumer_fault(inner, error);
         return false;
@@ -3772,7 +3713,7 @@ fn prepare_public_journal(
                 session: &inner.handle.session_path(),
                 epoch: inner.history_epoch.load(Ordering::SeqCst),
                 flavor,
-                turn_id: &turn_id,
+                turn_id: turn_id.as_ref().map_or("", |id| id.value.as_str()),
                 display_id,
                 before_assistant: Some(inner.history_before_assistant.load(Ordering::SeqCst)),
             },
@@ -3806,81 +3747,117 @@ fn client_observability(inner: &SessionInner) -> crate::observability::ClientObs
     )
 }
 
+fn retained_identity(inner: &SessionInner, id: &str) -> AcpResult<Arc<PaidBuffer<String>>> {
+    let bytes = id.len().saturating_add(std::mem::size_of::<PaidBuffer<String>>() + 2 * std::mem::size_of::<usize>());
+    let owner = root_buffer_owner(inner, bytes)?;
+    Ok(Arc::new(root_buffer(id.to_owned(), owner, bytes)))
+}
+
+fn retain_root_history(inner: &SessionInner, event: &SessionEvent) -> AcpResult<()> {
+    match event {
+        SessionEvent::DisplayStarted { id, kind, source } => {
+            let mut displays = inner.history_displays.lock().expect("history displays");
+            let slot = match kind {
+                protocol::DisplayKind::Assistant => Some(&mut displays.0),
+                protocol::DisplayKind::Thought => Some(&mut displays.1),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                if slot.as_ref().is_none_or(|old| old.value != *id) {
+                    *slot = Some(retained_identity(inner, id)?);
+                }
+            }
+            inner.history_epoch.store(source.history_epoch, Ordering::SeqCst);
+        }
+        SessionEvent::PromptStarted { prompt_id, .. } => {
+            let mut turn = inner.history_turn.lock().expect("history turn");
+            if turn.as_ref().is_none_or(|old| old.value != *prompt_id) {
+                *turn = Some(retained_identity(inner, prompt_id)?);
+            }
+            inner.history_before_assistant.store(0, Ordering::SeqCst);
+        }
+        SessionEvent::HistoryPosition { before_assistant_ordinal } => {
+            inner.history_before_assistant.store(*before_assistant_ordinal, Ordering::SeqCst);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn prepare_root_event(inner: &SessionInner, event: &SessionEvent) -> AcpResult<()> {
+    retain_root_history(inner, event)?;
     if !matches!(event, SessionEvent::CompactionStarted { .. } | SessionEvent::CompactionSummary { .. } | SessionEvent::CompactionFinished { .. }) {
         return queue_notice_fallback(inner, event);
     }
+    if let SessionEvent::CompactionFinished { id, epoch, .. } = event {
+        let mut pending = inner.pending_neutral.lock().expect("neutral compaction");
+        let entry = pending_neutral_entry(inner, &mut pending, id)?;
+        if entry.rows.is_none() {
+            let terminal = prepare_neutral_body(inner, event)?;
+            let mut rows = VecDeque::new();
+            if let Some(start) = entry.start.take() {
+                rows.push_back(PendingNeutralRow { body: start, prepared: None });
+            }
+            rows.extend(entry.parts.drain(..).map(|body| PendingNeutralRow { body, prepared: None }));
+            rows.push_back(PendingNeutralRow { body: terminal, prepared: None });
+            entry.rows = Some(rows);
+            entry.epoch = Some(*epoch);
+        }
+        if entry.epoch != Some(*epoch) {
+            return Err(ProtocolError::internal("compaction recovery epoch mismatch"));
+        }
+        let session = inner.handle.session_path();
+        let rows = entry.rows.as_mut().expect("sealed neutral group");
+        while let Some(row) = rows.front_mut() {
+            if row.prepared.is_none() {
+                row.prepared = Some(inner.pending_journal.prepare_neutral(&session, *epoch, &row.body)?);
+            }
+            if crate::projection::consume_neutral_journal_fault(&session) {
+                return Err(ProtocolError::internal("injected history projection failure"));
+            }
+            inner.pending_journal.append_prepared(&session, row.prepared.as_ref().unwrap())?;
+            rows.pop_front();
+        }
+        queue_compaction_fallback(inner, event)?;
+        pending.remove(id);
+        return Ok(());
+    }
+    let body = prepare_neutral_body(inner, event)?;
+    let id = body["id"].as_str().unwrap_or_default();
+    let mut pending = inner.pending_neutral.lock().expect("neutral compaction");
+    let entry = pending_neutral_entry(inner, &mut pending, id)?;
+    if entry.rows.is_some() {
+        return Err(ProtocolError::internal("compaction group already sealed"));
+    }
+    if matches!(event, SessionEvent::CompactionStarted { .. }) {
+        entry.start = Some(body);
+    } else {
+        entry.parts.push(body);
+    }
+    queue_compaction_fallback(inner, event)
+}
+
+fn pending_neutral_entry<'a>(
+    inner: &SessionInner,
+    pending: &'a mut HashMap<String, PendingNeutral>,
+    id: &str,
+) -> AcpResult<&'a mut PendingNeutral> {
+    if !pending.contains_key(id) {
+        let bytes = id.len().saturating_add(root_buffer_slot());
+        let mut owner = root_buffer_owner(inner, bytes)?;
+        owner.retained.replace(bytes);
+        pending.insert(id.to_owned(), PendingNeutral { _key_owner: Some(owner), ..Default::default() });
+    }
+    Ok(pending.get_mut(id).expect("prepared neutral key"))
+}
+
+fn prepare_neutral_body(inner: &SessionInner, event: &SessionEvent) -> AcpResult<PaidBuffer<serde_json::Value>> {
     let slot = root_buffer_slot();
     let owner = root_buffer_owner(inner, crate::subagents::event_allocation_bound(event, inner.links.content_budget.snapshot().max_bytes).saturating_add(slot))?;
     let (epoch, body) = neutral_body(event).expect("compaction event");
     let bytes = json_storage(&body).saturating_add(slot);
-    let body = root_buffer(body, owner, bytes);
     inner.history_epoch.fetch_max(epoch, Ordering::SeqCst);
-    let op = body.get("op").and_then(|op| op.as_str()).unwrap_or("");
-    let id = body
-        .get("id")
-        .and_then(|id| id.as_str())
-        .unwrap_or_default()
-        .to_string();
-    // Start and summary stay buffered until the terminal so replay sees one epoch.
-    // A pre-commit start must not become the only row on the old epoch.
-    if op != "finish" {
-        if !id.is_empty() {
-            let mut pending = inner.pending_neutral.lock().expect("neutral compaction");
-            let entry = pending.entry(id).or_default();
-            if op == "start" {
-                entry.start = Some(body);
-            } else {
-                entry.parts.push(body);
-            }
-        }
-        queue_compaction_fallback(inner, event)?;
-        return Ok(());
-    }
-    let buffered = if id.is_empty() {
-        None
-    } else {
-        inner
-            .pending_neutral
-            .lock()
-            .expect("neutral compaction")
-            .remove(&id)
-    };
-    let mut rows = Vec::new();
-    if let Some(buffered) = buffered {
-        if let Some(start) = buffered.start {
-            rows.push(start);
-        }
-        rows.extend(buffered.parts);
-    }
-    rows.push(body);
-    for row in rows {
-        write_neutral(inner, epoch, row.value.clone())?;
-    }
-    queue_compaction_fallback(inner, event)?;
-    Ok(())
-}
-
-fn write_neutral(inner: &SessionInner, epoch: u64, body: serde_json::Value) -> AcpResult<()> {
-    let session = inner.handle.session_path();
-    if crate::projection::consume_neutral_journal_fault(&session) {
-        return Err(ProtocolError::internal(
-            "injected history projection failure",
-        ));
-    }
-    let journal = chat::ProjectionJournal::open(&session)
-        .map_err(|_| ProtocolError::internal("history projection unavailable"))?;
-    journal
-        .append_public(
-            protocol::DisplayKind::Compaction,
-            protocol::DisplaySource {
-                owner: crate::factory::execution_owner(&inner.handle.session_id()),
-                history_epoch: epoch,
-            },
-            serde_json::json!({"neutralCompaction": body}),
-        )
-        .map(|_| ())
-        .map_err(|_| ProtocolError::internal("history projection persistence failed"))
+    Ok(root_buffer(body, owner, bytes))
 }
 
 fn neutral_body(event: &SessionEvent) -> Option<(u64, serde_json::Value)> {
@@ -3946,7 +3923,7 @@ fn queue_compaction_fallback(inner: &SessionInner, event: &SessionEvent) -> AcpR
             if let Some(error) = error.as_ref().filter(|error| !error.is_empty()) { text.push(' '); text.push_str(error); }
             if let Some(summary) = summary.as_ref().filter(|summary| !summary.is_empty()) { text.push_str("\n\n"); text.push_str(summary); }
             summary.take();
-            inner.pending_fallback.lock().expect("fallback").push(root_buffer(text, owner, bytes));
+            queue_fallback(inner, root_buffer(text, owner, bytes));
         }
         _ => {}
     }
@@ -3958,62 +3935,78 @@ fn queue_notice_fallback(inner: &SessionInner, event: &SessionEvent) -> AcpResul
         const TEXT: &str = "Images omitted for this model.";
         let bytes = TEXT.len().saturating_add(root_buffer_slot());
         let owner = root_buffer_owner(inner, bytes)?;
-        inner.pending_fallback.lock().expect("fallback").push(root_buffer(TEXT.to_owned(), owner, bytes));
+        queue_fallback(inner, root_buffer(TEXT.to_owned(), owner, bytes));
     }
     Ok(())
+}
+
+fn queue_fallback(inner: &SessionInner, text: PaidBuffer<String>) {
+    // Its fixed-size identifier and entry slots are included in root_buffer_slot.
+    let id = format!("fallback-{}", inner.messages.fetch_add(1, Ordering::SeqCst) + 1);
+    inner.pending_fallback.lock().expect("fallback").push_back(PendingFallback {
+        text, id, history: FallbackHistory::Unstarted,
+    });
 }
 
 async fn commit_pending_fallbacks(
     inner: &Arc<SessionInner>,
     tickets: &mut Vec<WriteTicket>,
 ) -> AcpResult<()> {
-    let pending = std::mem::take(&mut *inner.pending_fallback.lock().expect("fallback"));
-    for buffered in pending {
-        let text = &buffered.value;
-        let session = inner.handle.session_path();
-        let pushed = if crate::projection::consume_fallback_commit_fault(&session) {
-            Err(())
-        } else {
-            inner
-                .handle
-                .push_item(protocol::ConversationItem::assistant(text.clone(), vec![]))
-                .await
-                .map_err(|_| ())
-        };
-        if pushed.is_err() {
-            return Err(ProtocolError::internal("compaction fallback commit failed"));
-        }
-        let id = format!(
-            "fallback-{}",
-            inner.messages.fetch_add(1, Ordering::SeqCst) + 1
-        );
+    loop {
+        let available = std::future::poll_fn(|cx| {
+            let mut pending = inner.pending_fallback.lock().expect("fallback");
+            let Some(entry) = pending.front_mut() else { return std::task::Poll::Ready(Ok(false)); };
+            if matches!(entry.history, FallbackHistory::Unstarted) {
+                if crate::projection::consume_fallback_commit_fault(&inner.handle.session_path()) {
+                    return std::task::Poll::Ready(Err(ProtocolError::internal("compaction fallback commit failed")));
+                }
+                // Native request data is independent from the retained wire suffix.
+                // Capture only SessionHandle, never SessionInner or this entry.
+                let bytes = entry.text.len().saturating_add(root_buffer_slot());
+                let owner = match root_buffer_owner(inner, bytes) {
+                    Ok(owner) => owner,
+                    Err(error) => return std::task::Poll::Ready(Err(error)),
+                };
+                let text = root_buffer(entry.text.value.clone(), owner, bytes);
+                let handle = Arc::clone(&inner.handle);
+                entry.history = FallbackHistory::InFlight(Box::pin(async move {
+                    let PaidBuffer { value, _owner } = text;
+                    let result = handle.push_item(protocol::ConversationItem::assistant(value, vec![])).await
+                        .map_err(|_| ProtocolError::internal("compaction fallback commit failed"));
+                    drop(_owner);
+                    result
+                }));
+            }
+            if let FallbackHistory::InFlight(future) = &mut entry.history {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(result) => entry.history = FallbackHistory::Complete(result),
+                }
+            }
+            let FallbackHistory::Complete(result) = &entry.history else { unreachable!() };
+            std::task::Poll::Ready(result.clone().map(|()| true))
+        }).await?;
+        if !available { return Ok(()); }
+        let mut pending = inner.pending_fallback.lock().expect("fallback");
+        let Some(entry) = pending.front() else { continue; };
+        // SDK chunk and encoded notification are simultaneous independent copies.
+        let bytes = entry.text.len().saturating_mul(8).saturating_add(root_buffer_slot());
+        let _wire_owner = root_buffer_owner(inner, bytes)?;
         inner.skip_agent_journal.store(true, Ordering::SeqCst);
         let ticket = if inner.protocol_v2.load(Ordering::SeqCst) {
-            let chunk =
-                v2::ContentChunk::new(v2::ContentBlock::Text(v2::TextContent::new(text.clone())), id);
-            emit_v2(
-                inner,
-                &inner.handle.session_id(),
-                v2::SessionUpdate::AgentMessageChunk(chunk),
-            )
+            let chunk = v2::ContentChunk::new(
+                v2::ContentBlock::Text(v2::TextContent::new(entry.text.value.clone())), entry.id.clone());
+            emit_v2(inner, &inner.handle.session_id(), v2::SessionUpdate::AgentMessageChunk(chunk))
         } else {
-            let chunk = v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(text.clone())))
-                .message_id(v1::MessageId::new(id));
-            SessionCell {
-                inner: Arc::clone(inner),
-            }
-            .emit(
-                &v1::SessionId::new(inner.handle.session_id()),
-                v1::SessionUpdate::AgentMessageChunk(chunk),
-            )
-        };
-        match ticket {
-            Ok(Some(ticket)) => tickets.push(ticket),
-            Ok(None) => {}
-            Err(error) => return Err(error),
-        }
+            let chunk = v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(entry.text.value.clone())))
+                .message_id(v1::MessageId::new(entry.id.clone()));
+            SessionCell { inner: Arc::clone(inner) }.emit(
+                &v1::SessionId::new(inner.handle.session_id()), v1::SessionUpdate::AgentMessageChunk(chunk))
+        }?;
+        if let Some(ticket) = ticket { tickets.push(ticket); }
+        // No await separates successful admission from transferring its receipt.
+        pending.pop_front();
     }
-    Ok(())
 }
 
 fn flush_pending_journal(inner: &SessionInner) -> bool {

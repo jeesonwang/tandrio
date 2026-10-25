@@ -331,3 +331,177 @@ async fn task3b_public_prepare_budget_and_rejected_notify_reclaim_hold() {
         driver.abort();
     }
 }
+
+
+#[tokio::test]
+async fn root_neutral_partial_append_resumes_exact_suffix() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(1).await;
+    let path = cell.inner.handle.session_path();
+    let source = protocol::DisplaySource {
+        owner: crate::factory::execution_owner(&cell.native_id()), history_epoch: 0,
+    };
+    prepare_root_event(&cell.inner, &SessionEvent::CompactionStarted {
+        id: "recovery".into(), source, epoch: 0,
+    }).unwrap();
+    for text in ["first retained summary", "second retained summary"] {
+        prepare_root_event(&cell.inner, &SessionEvent::CompactionSummary {
+            id: "recovery".into(), text: text.repeat(1024),
+            op: shell::CompactionSummaryOp::Append, epoch: 0,
+        }).unwrap();
+    }
+    let end = SessionEvent::CompactionFinished {
+        id: "recovery".into(), status: shell::CompactionTerminal::Completed,
+        error: None, epoch: 0,
+    };
+    crate::projection::fail_neutral_append_after(&path, 1);
+    assert!(prepare_root_event(&cell.inner, &end).is_err());
+    let journal = chat::ProjectionJournal::open(&path).unwrap();
+    let first = journal.snapshot().await.unwrap();
+    let first: Vec<_> = first.iter().filter(|row| row.payload.get("neutralCompaction").is_some()).collect();
+    assert_eq!(first.len(), 1, "the first real append must be committed");
+    let id = first[0].id.clone();
+    assert!(cell.inner.pending_neutral.lock().unwrap().contains_key("recovery"),
+        "a failed append must retain the actual unwritten suffix");
+    assert!(cell.inner.links.content_budget.snapshot().bytes >= 40_000,
+        "the retained suffix must still own its actual allocation");
+    prepare_root_event(&cell.inner, &end).unwrap();
+    let rows = journal.snapshot().await.unwrap();
+    let rows: Vec<_> = rows.iter().filter(|row| row.payload.get("neutralCompaction").is_some()).collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].id, id, "the committed prefix must not be appended again");
+    assert_eq!(rows.iter().map(|row| row.payload["neutralCompaction"]["op"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["start", "chunk", "chunk", "finish"]);
+    assert_eq!(rows[1].payload["neutralCompaction"]["text"], "first retained summary".repeat(1024));
+    assert_eq!(rows[2].payload["neutralCompaction"]["text"], "second retained summary".repeat(1024));
+    assert!(cell.inner.pending_neutral.lock().unwrap().is_empty());
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_fallback_precommit_failure_keeps_pending_text() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(1).await;
+    queue_notice_fallback(&cell.inner, &SessionEvent::ImagesOmitted).unwrap();
+    let path = cell.inner.handle.session_path();
+    crate::projection::fail_next_fallback_commits(&path, 1);
+    let mut tickets = Vec::new();
+    assert!(commit_pending_fallbacks(&cell.inner, &mut tickets).await.is_err());
+    assert_eq!(cell.inner.pending_fallback.lock().unwrap().len(), 1,
+        "precommit failure may not discard the pending history/wire responsibility");
+    commit_pending_fallbacks(&cell.inner, &mut tickets).await.unwrap();
+    assert_eq!(tickets.len(), 1);
+    assert!(cell.inner.pending_fallback.lock().unwrap().is_empty());
+    gateway.outbox().barrier(&tickets).await.unwrap();
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+
+fn fallback_history_count(path: &std::path::Path) -> usize {
+    std::fs::read_to_string(path).unwrap().matches("Images omitted for this model.").count()
+}
+
+#[tokio::test]
+async fn root_fallback_wire_rejection_does_not_repeat_native_history() {
+    let (_home, gateway, cell, driver, mut client) = fixture_for(1).await;
+    queue_notice_fallback(&cell.inner, &SessionEvent::ImagesOmitted).unwrap();
+    let mut reserved = Vec::new();
+    while let Ok(ticket) = gateway.outbox().enqueue(crate::OutboundAction::notification(
+        "session/update", serde_json::json!({"update":{"sessionUpdate":"agent_message_chunk"}}),
+    )) { reserved.push(ticket); }
+    let mut tickets = Vec::new();
+    assert!(commit_pending_fallbacks(&cell.inner, &mut tickets).await.is_err());
+    let path = cell.handle().session_path();
+    assert_eq!(fallback_history_count(&path), 1, "history committed before the wire rejection");
+    assert_eq!(cell.inner.pending_fallback.lock().unwrap().len(), 1,
+        "wire failure must preserve the stable message and history committed state");
+    let stable_id = cell.inner.pending_fallback.lock().unwrap().front().unwrap().id.clone();
+    for _ in 0..4 {
+        assert!(commit_pending_fallbacks(&cell.inner, &mut tickets).await.is_err());
+        assert_eq!(cell.inner.pending_fallback.lock().unwrap().front().unwrap().id, stable_id);
+        assert_eq!(fallback_history_count(&path), 1);
+    }
+    for ticket in reserved { gateway.outbox().release_unsent(ticket); }
+    commit_pending_fallbacks(&cell.inner, &mut tickets).await.unwrap();
+    assert_eq!(fallback_history_count(&path), 1, "only wire may be retried");
+    assert_eq!(tickets.len(), 1);
+    gateway.outbox().barrier(&tickets).await.unwrap();
+    use tokio::io::AsyncBufReadExt;
+    let mut line = String::new();
+    client.read_line(&mut line).await.unwrap();
+    let frame: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(frame["params"]["update"]["messageId"], stable_id);
+    assert_eq!(frame["params"]["update"]["content"]["text"], "Images omitted for this model.");
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_fallback_dropped_pending_append_resumes_original_request() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(1).await;
+    for _ in 0..2 { queue_notice_fallback(&cell.inner, &SessionEvent::ImagesOmitted).unwrap(); }
+    let mut tickets = Vec::new();
+    {
+        let mut operation = Box::pin(commit_pending_fallbacks(&cell.inner, &mut tickets));
+        assert!(futures::poll!(operation.as_mut()).is_pending(), "real native history request awaits its actor");
+    }
+    // This actor barrier establishes the original Push has actually committed.
+    cell.handle().history_epoch().await.unwrap();
+    let path = cell.handle().session_path();
+    assert_eq!(fallback_history_count(&path), 1);
+    assert_eq!(cell.inner.pending_fallback.lock().unwrap().len(), 2,
+        "dropping the caller cannot drop the original pending request or its suffix");
+    commit_pending_fallbacks(&cell.inner, &mut tickets).await.unwrap();
+    assert_eq!(fallback_history_count(&path), 2);
+    assert_eq!(tickets.len(), 2);
+    gateway.outbox().barrier(&tickets).await.unwrap();
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_history_identity_keeps_actual_reader_owner_after_replacement() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(1).await;
+    let budget = Arc::clone(&cell.inner.links.content_budget);
+    let before = budget.snapshot();
+    let source = protocol::DisplaySource {
+        owner: crate::factory::execution_owner(&cell.native_id()), history_epoch: 0,
+    };
+    let first = SessionEvent::DisplayStarted {
+        id: "a".repeat(128 * 1024), kind: protocol::DisplayKind::Assistant, source: source.clone(),
+    };
+    let mut tickets = Vec::new();
+    assert!(admit_held_root(&cell, &cell.inner, &first, None, None, &mut tickets).await);
+    assert!(budget.snapshot().bytes >= before.bytes + 128 * 1024,
+        "history_displays is an independent live copy after the envelope retires");
+    let reader = cell.inner.history_displays.lock().unwrap().0.clone().unwrap();
+    let second = SessionEvent::DisplayStarted {
+        id: "b".repeat(64 * 1024), kind: protocol::DisplayKind::Assistant, source,
+    };
+    assert!(admit_held_root(&cell, &cell.inner, &second, None, None, &mut tickets).await);
+    assert!(budget.snapshot().bytes >= before.bytes + 192 * 1024,
+        "replacement cannot retire the actual previous reader");
+    drop(reader);
+    assert!(budget.snapshot().bytes < before.bytes + 192 * 1024);
+    let current = cell.inner.history_displays.lock().unwrap().0.clone().unwrap();
+    for (bytes_full, items_full) in [(true, false), (false, true), (true, true)] {
+        let snapshot = budget.snapshot();
+        let pressure = budget.try_reserve(
+            if items_full { snapshot.max_items - snapshot.items } else { 0 },
+            if bytes_full { snapshot.max_bytes - snapshot.bytes } else { 0 },
+        ).unwrap();
+        let full = budget.snapshot();
+        assert!(retain_root_history(&cell.inner, &first).is_err(), "replacement preflight honors bytes/items");
+        assert_eq!(budget.snapshot(), full, "failed preflight leaves no unpaid copy or extra claim");
+        assert!(Arc::ptr_eq(cell.inner.history_displays.lock().unwrap().0.as_ref().unwrap(), &current));
+        drop(pressure);
+    }
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    drop(cell);
+    assert_eq!(budget.snapshot().items, 1, "only the actual external identity reader remains");
+    assert!(budget.snapshot().bytes >= 64 * 1024);
+    drop(current);
+    assert_eq!(budget.snapshot().bytes, 0);
+    assert_eq!(budget.snapshot().items, 0);
+    driver.abort();
+}
