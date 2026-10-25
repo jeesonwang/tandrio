@@ -266,8 +266,20 @@ impl NoticeBoard {
 }
 
 /// Admission the child actor publishes before the turn worker is scheduled.
+/// An immutable queue-preview snapshot. Readers share its allocation and its
+/// content guard; replacing the actor's snapshot never refunds a live reader.
+pub struct QueuePreviews {
+    rows: Vec<String>,
+    _funding: Option<protocol::ContentReservation>,
+}
+impl std::ops::Deref for QueuePreviews {
+    type Target = [String];
+    fn deref(&self) -> &Self::Target { &self.rows }
+}
+
 pub(crate) struct AdmissionMirror {
     running_key: Mutex<Option<TurnKey>>,
+    queue_hold: Mutex<Option<protocol::ContentReservation>>,
     running_prompt_id: Mutex<Option<String>>,
     queued_pending: AtomicBool,
     any_queued: AtomicBool,
@@ -277,6 +289,7 @@ impl AdmissionMirror {
     fn new() -> Self {
         Self {
             running_key: Mutex::new(None),
+            queue_hold: Mutex::new(None),
             running_prompt_id: Mutex::new(None),
             queued_pending: AtomicBool::new(false),
             any_queued: AtomicBool::new(false),
@@ -289,6 +302,7 @@ impl AdmissionMirror {
         running_key: Option<TurnKey>,
         queued_pending: bool,
         any_queued: bool,
+        hold: Option<protocol::ContentReservation>,
     ) {
         *self
             .running_prompt_id
@@ -298,6 +312,7 @@ impl AdmissionMirror {
             .running_key
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = running_key;
+        *self.queue_hold.lock().unwrap_or_else(|e| e.into_inner()) = hold;
         self.queued_pending.store(queued_pending, Ordering::SeqCst);
         self.any_queued.store(any_queued, Ordering::SeqCst);
     }
@@ -329,11 +344,12 @@ impl AdmissionMirror {
         self.any_queued.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn note_prompt_started(&self, prompt_id: &str) {
+    pub(crate) fn note_prompt_started(&self, prompt_id: &str, hold: Option<protocol::ContentReservation>) {
         *self
             .running_prompt_id
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(prompt_id.to_string());
+        *self.queue_hold.lock().unwrap_or_else(|e| e.into_inner()) = hold;
     }
 }
 
@@ -350,7 +366,7 @@ pub(crate) struct SessionHub {
     pub announce_hold: Arc<Mutex<Option<NoticeAnnounceHold>>>,
     pub last_accepted: Arc<Mutex<Option<String>>>,
     pub admission: Arc<AdmissionMirror>,
-    pub queue_preview: Arc<Mutex<Vec<String>>>,
+    pub queue_preview: Arc<Mutex<Arc<QueuePreviews>>>,
     pub prompt_started: Arc<Mutex<Option<PromptStartedHook>>>,
     pub turn_admission:
         Arc<Mutex<Option<Arc<dyn Fn(&ProviderScope) -> Result<(), String> + Send + Sync>>>>,
@@ -369,7 +385,7 @@ impl SessionHub {
             announce_hold: Arc::new(Mutex::new(None)),
             last_accepted: Arc::new(Mutex::new(None)),
             admission: Arc::new(AdmissionMirror::new()),
-            queue_preview: Arc::new(Mutex::new(Vec::new())),
+            queue_preview: Arc::new(Mutex::new(Arc::new(QueuePreviews { rows: Vec::new(), _funding: None }))),
             prompt_started: Arc::new(Mutex::new(None)),
             turn_admission: Arc::new(Mutex::new(None)),
             disabled_providers: Arc::new(Mutex::new(Arc::new(|visit| visit(&BTreeSet::new())))),

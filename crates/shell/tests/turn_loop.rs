@@ -4403,7 +4403,7 @@ async fn queue_edit_send_now_non_head_does_not_start_head_first() {
 async fn queue_send_now_other_row_while_held_starts_that_row() {
     let started_c = Arc::new(Notify::new());
     let started_b = Arc::new(Notify::new());
-    let (h, _, _) = spawn_session(vec![
+    let (h, probe, _) = spawn_session(vec![
         ScriptedResponse::Gated {
             started: started_c.clone(),
             release: Arc::new(Notify::new()),
@@ -4469,6 +4469,14 @@ async fn queue_send_now_other_row_while_held_starts_that_row() {
     .await;
     assert_eq!(running.as_deref(), Some("B"));
     assert!(queued.iter().any(|row| row.prompt_id == "A"));
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel { drop_queue: false, quiet_drop: false, respond_to: cancel_tx });
+    timeout(Duration::from_secs(2), cancel_rx).await.unwrap().unwrap();
+    drop(h.config_snapshot().await.unwrap());
+    assert!(h.running_turn().is_none());
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2, "SendNow bypasses A's edit hold only for B; A must not auto-start afterward");
+    assert_eq!(h.queued_previews().iter().map(String::as_str).collect::<Vec<_>>(), vec!["first-queued"]);
+    h.shutdown().await.unwrap();
 }
 
 #[tokio::test]

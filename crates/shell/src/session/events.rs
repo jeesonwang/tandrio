@@ -393,12 +393,54 @@ struct Inflight {
     outbox_bytes: usize,
 }
 
+/// Future queue snapshots own ordinary outbox and content reservations. This
+/// belongs to the actor, not the terminal ledger; no sender keeps the actor alive.
+pub(crate) struct QueueFunding {
+    pub(crate) workspace: Arc<protocol::ContentWorkspace>,
+    outbox: QueueOutbox,
+}
+struct QueueOutbox {
+    shared: std::sync::Weak<DeliveryShared>,
+    items: usize,
+    bytes: usize,
+}
+impl Drop for QueueOutbox {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            let mut outbox = shared.outbox.lock().unwrap_or_else(|e| e.into_inner());
+            // Receiver Drop retires transport capacity before these future
+            // actor obligations drop; content guards still follow real owners.
+            outbox.items = outbox.items.saturating_sub(self.items);
+            outbox.bytes = outbox.bytes.saturating_sub(self.bytes);
+        }
+    }
+}
+pub(crate) struct PreparedQueueFunding {
+    workspace: Arc<protocol::ContentWorkspace>,
+    extra: ContentReservation,
+    outbox: QueueOutbox,
+}
+impl PreparedQueueFunding {
+    pub(crate) fn commit(mut self, slot: &mut Option<QueueFunding>) {
+        self.workspace.supply(self.extra);
+        if let Some(funding) = slot {
+            funding.outbox.items += std::mem::take(&mut self.outbox.items);
+            funding.outbox.bytes += std::mem::take(&mut self.outbox.bytes);
+        } else {
+            *slot = Some(QueueFunding { workspace: self.workspace, outbox: self.outbox });
+        }
+    }
+}
+
 pub(crate) struct PreparedSessionEvent {
     sender: SessionEventSender,
     event: Option<SessionEvent>,
     inflight: Option<Inflight>,
 }
 impl PreparedSessionEvent {
+    pub(crate) fn steered_prompt_id(&self) -> Option<&str> {
+        match self.event.as_ref() { Some(SessionEvent::PromptSteered { prompt_id, .. }) => Some(prompt_id), _ => None }
+    }
     pub(crate) fn fill_committed_config(
         &mut self,
         fill: impl FnOnce(std::collections::BTreeSet<String>) -> super::CommittedConfig,
@@ -1120,7 +1162,7 @@ impl SessionEventSender {
         event: SessionEvent,
         carried: Vec<ContentReservation>,
     ) -> Result<(), SessionSendError> {
-        self.prepare_reliable(event, carried, None, None)?.send()
+        self.prepare_reliable(event, carried, None, None, false)?.send()
     }
 
     /// Reserve a notification before the operation's durable commit. Its Drop
@@ -1130,7 +1172,7 @@ impl SessionEventSender {
         event: SessionEvent,
     ) -> Result<PreparedSessionEvent, SessionSendError> {
         if self.is_reliable() {
-            self.prepare_reliable(event, Vec::new(), None, None)
+            self.prepare_reliable(event, Vec::new(), None, None, false)
         } else {
             Ok(PreparedSessionEvent {
                 sender: self.clone(),
@@ -1146,7 +1188,7 @@ impl SessionEventSender {
         source: Option<ContentReservation>,
     ) -> Result<PreparedSessionEvent, SessionSendError> {
         if self.is_reliable() {
-            self.prepare_reliable(event, source.into_iter().collect(), None, None)
+            self.prepare_reliable(event, source.into_iter().collect(), None, None, false)
         } else {
             self.prepare_event(event)
         }
@@ -1158,6 +1200,7 @@ impl SessionEventSender {
         carried: Vec<ContentReservation>,
         inherited_workspace: Option<Arc<protocol::ContentWorkspace>>,
         inherited_presentation: Option<Arc<super::EventPresentation>>,
+        prepaid_outbox: bool,
     ) -> Result<PreparedSessionEvent, SessionSendError> {
         // The provider can borrow manager state or read one bounded metadata
         // file. It runs before every delivery/retained/completion lock.
@@ -1431,7 +1474,7 @@ impl SessionEventSender {
                 _ => None,
             }
         };
-        if !self.acquire_outbox(control, 1, bytes) {
+        if !prepaid_outbox && !self.acquire_outbox(control, 1, bytes) {
             return Err(SessionSendError::Budget(event));
         }
         Ok(PreparedSessionEvent {
@@ -1445,6 +1488,48 @@ impl SessionEventSender {
                 outbox_bytes: bytes,
             }),
         })
+    }
+
+    pub(crate) fn is_closed(&self) -> bool { self.tx.is_closed() }
+
+    pub(crate) fn queue_budget(&self) -> Option<EventBudget> {
+        match &*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()) {
+            EventDeliveryPolicy::ReliablePrepared(b, _) | EventDeliveryPolicy::ReliableCompletion(b, _) => Some(b.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn prepare_queue_funding(&self, current: Option<&QueueFunding>, sample: &SessionEvent, slots: usize, owner_bytes: usize) -> Result<Option<PreparedQueueFunding>, ()> {
+        if *self.shared.closed.lock().unwrap_or_else(|e| e.into_inner()) { return Err(()); }
+        let Some(budget) = self.queue_budget() else { return Ok(None); };
+        let bytes = event_payload_bytes(sample);
+        let processing = match &*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()) {
+            EventDeliveryPolicy::ReliablePrepared(_, admission) => admission.queue_allocation_bytes(sample),
+            _ => 0,
+        };
+        let identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+        let source = match sample { SessionEvent::PromptQueueState { running_prompt_id: Some(id), .. } => identity.source_bytes_for_turn(id).max(identity.source_bytes()), _ => identity.source_bytes() }.saturating_add(std::mem::size_of::<PresentationSource>() + 2 * std::mem::size_of::<usize>());
+        drop(identity);
+        let workspace = match current {
+            Some(current) => current.workspace.clone(),
+            None => protocol::ContentWorkspace::reserve(&budget, 0).map_err(|_| ())?,
+        };
+        let extra = workspace.prepare_capacity(slots, slots.saturating_mul(bytes.saturating_add(processing).saturating_add(source)).saturating_add(owner_bytes)).map_err(|_| ())?;
+        let extra_items = slots.saturating_sub(current.map_or(0, |f| f.outbox.items));
+        let extra_bytes = slots.saturating_mul(bytes).saturating_sub(current.map_or(0, |f| f.outbox.bytes));
+        if !self.acquire_outbox(false, extra_items, extra_bytes) { return Err(()); }
+        Ok(Some(PreparedQueueFunding { workspace, extra, outbox: QueueOutbox { shared: Arc::downgrade(&self.shared), items: extra_items, bytes: extra_bytes } }))
+    }
+
+    pub(crate) fn send_queue_prepaid(&self, event: SessionEvent, source: ContentReservation, funding: &mut QueueFunding) -> Result<(), SessionSendError> {
+        let bytes = event_payload_bytes(&event);
+        if funding.outbox.items == 0 || funding.outbox.bytes < bytes { return Err(SessionSendError::Budget(event)); }
+        // The prepared event owns this slot after success; rollback leaves the
+        // actor's future obligation intact when preparation fails.
+        let prepared = protocol::with_content_workspace_sync(Some(&funding.workspace), || self.prepare_reliable(event, vec![source], None, None, true))?;
+        funding.outbox.items -= 1;
+        funding.outbox.bytes -= bytes;
+        prepared.send()
     }
 
     pub(crate) fn budget(&self) -> Option<EventBudget> {
@@ -1604,7 +1689,7 @@ impl WeakSessionEventSender {
             shared: self.shared.clone(),
         };
         sender
-            .prepare_reliable(event, vec![source], Some(workspace), presentation)?
+            .prepare_reliable(event, vec![source], Some(workspace), presentation, false)?
             .send()
     }
 
@@ -2112,6 +2197,38 @@ pub enum SubscribeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepaid_queue_drop_retains_content_owner_without_written_receipt() {
+        let budget = ContentBudget::new(32, 65536);
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| super::super::EventProcessingEstimate { workspace_bytes: 0, retained_growth: 0 }).unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        let event = SessionEvent::PromptQueueState { running_prompt_id: Some("accepted".into()), running_key: None, queued: vec![] };
+        let mut funding = None;
+        sender.prepare_queue_funding(None, &event, 2, event_payload_bytes(&event)).unwrap().unwrap().commit(&mut funding);
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 2);
+        let current = funding.as_mut().unwrap();
+        let source = current.workspace.take(1, event_payload_bytes(&event)).unwrap();
+        sender.send_queue_prepaid(event.clone(), source, current).unwrap();
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 2, "funding transfers to inflight without another charge");
+        drop(receiver.try_recv().unwrap());
+        receiver.finish_write();
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 1, "recv retires only the sent slot, preserving the future obligation");
+        let before = budget.snapshot();
+        let pending = sender.prepare_queue_funding(None, &event, 1, 0).unwrap().unwrap();
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 2);
+        drop(pending);
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 1, "abandoned preparation refunds exactly its own open slot");
+        assert_eq!(budget.snapshot(), before);
+        drop(receiver);
+        assert!(sender.prepare_queue_funding(None, &event, 2, 0).is_err());
+        assert!(budget.snapshot().bytes > 0, "transport Drop cannot refund the actor's actual future-state owner");
+        drop(funding);
+        drop((sender, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
+    }
 
     #[test]
     fn prepared_source_rejects_hidden_display_and_image_storage_before_enqueue() {

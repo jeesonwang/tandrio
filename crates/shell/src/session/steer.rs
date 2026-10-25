@@ -111,7 +111,7 @@ pub(crate) async fn inject_pending_steers(
         .map_err(|_| TurnOutcome::Error {
             message: "session actor closed".into(),
         })?;
-    let Some(lease) = rx.await.map_err(|_| TurnOutcome::Error {
+    let Some(mut lease) = rx.await.map_err(|_| TurnOutcome::Error {
         message: "session actor closed".into(),
     })?
     else {
@@ -123,6 +123,9 @@ pub(crate) async fn inject_pending_steers(
     }
 
     let mut guard = SteerLeaseGuard::new(ctx.cmd_tx.clone(), lease.lease_id);
+    // No await separates receiving the grant and installing the execution
+    // guard. After this transfer only that guard resolves success/error/cancel.
+    lease.handoff_to_execution_guard();
     await_inject_pause(ctx, |pause| pause.after_lease.clone()).await;
 
     for item in lease.items {

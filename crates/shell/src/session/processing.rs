@@ -237,6 +237,13 @@ impl EventProcessingAdmission {
         };
         provider(event, inherited)
     }
+    pub(crate) fn queue_allocation_bytes(&self, event: &SessionEvent) -> usize {
+        let retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+        let estimate = (self.estimate)(event, retained.live.saturating_add(retained.pending), None);
+        if estimate.workspace_bytes == 0 && estimate.retained_growth == 0 { return 0; }
+        estimate.workspace_bytes.saturating_add(std::mem::size_of::<ProcessingClaim>())
+            .saturating_add(std::mem::size_of::<ContentWorkspace>() + 2 * std::mem::size_of::<usize>())
+    }
     pub(crate) fn terminal_bytes(&self, event: &SessionEvent) -> usize {
         (self.estimate)(event, 0, None).workspace_bytes
     }

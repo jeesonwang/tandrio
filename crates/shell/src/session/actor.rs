@@ -57,6 +57,12 @@ struct QueuedPrompt {
     release_to_turn: bool,
 }
 
+struct ActiveSteerLease {
+    target: TurnKey,
+    prepared: Vec<super::events::PreparedSessionEvent>,
+    _funding: Option<protocol::ContentReservation>,
+}
+
 struct CancelEpisode {
     quiet: bool,
     drained: bool,
@@ -93,6 +99,8 @@ pub(crate) struct SessionActor {
     running: Option<RunningTurn>,
     // Prompts submitted while a turn is already running.
     queued: VecDeque<QueuedPrompt>,
+    queue_funding: Option<super::events::QueueFunding>,
+    last_queue_state: Option<(SessionEvent, protocol::ContentReservation)>,
     config_queue: VecDeque<super::config_commit::PendingConfig>,
     config_revision: u64,
     committing_prompt: Option<String>,
@@ -116,7 +124,7 @@ pub(crate) struct SessionActor {
     skills_reload: Option<InFlightSkillsReload>,
     next_turn_generation: u64,
     next_lease_id: u64,
-    active_leases: HashMap<u64, TurnKey>,
+    active_leases: HashMap<u64, ActiveSteerLease>,
     delete_reply: Option<oneshot::Sender<Result<(), String>>>,
     exit_after_transition: bool,
     mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -138,6 +146,9 @@ pub(crate) struct SessionActor {
     local_hold: Option<String>,
     /// When the held turn is released, start the queue only if the worker end asked to.
     release_starts_queue: bool,
+    /// The explicit SendNow target transfers from the completed transition.
+    /// Only that row may bypass an unrelated edit hold at the write barrier.
+    release_selected: Option<String>,
     released_turns: HashSet<String>,
     /// Pauses automatic queue drain until the next real user prompt.
     waiting_user: bool,
@@ -173,6 +184,8 @@ impl SessionActor {
             turn_ctx,
             running: None,
             queued: VecDeque::new(),
+            queue_funding: None,
+            last_queue_state: None,
             config_queue: VecDeque::new(),
             config_revision: 0,
             committing_prompt: None,
@@ -208,6 +221,7 @@ impl SessionActor {
             phase: CoreTurnPhase::Idle,
             holding_release: None,
             release_starts_queue: false,
+            release_selected: None,
             released_turns: HashSet::new(),
             waiting_user,
             local_hold: None,
@@ -217,38 +231,127 @@ impl SessionActor {
         actor
     }
 
+    /// Admission pays for the finite lifecycle already being accepted. A row
+    /// can leave the queue once, then its worker closes admission and retires.
+    /// A deferred local echo adds one replacement by its `-run` row. Each live
+    /// lease has one resolution. Repeated external edits/leases prepare anew.
+    fn prepare_queue_change(&self, extra: Option<(&str, &TurnRequest, bool, bool)>, new_lease: bool) -> Result<Option<super::events::PreparedQueueFunding>, ()> {
+        if self.turn_ctx.events.is_closed() { return Err(()); }
+        let Some(budget) = self.turn_ctx.events.queue_budget() else { return Ok(None); };
+        let mut bytes = std::mem::size_of::<SessionEvent>();
+        let mut longest_id = self.running.as_ref().map_or("", |r| r.prompt_id.as_str());
+        let mut future = self.running.as_ref().map_or(0, |r| 1 + usize::from(r.admission_open));
+        for row in &self.queued {
+            bytes = bytes.saturating_add(queue_row_bytes(&row.prompt_id, &row.request));
+            if row.prompt_id.len() > longest_id.len() { longest_id = &row.prompt_id; }
+            future += 1 + usize::from(!row.local_only || row.release_to_turn) * 2 + usize::from(row.release_to_turn);
+        }
+        if let Some((id, request, local, deferred)) = extra {
+            bytes = bytes.saturating_add(queue_row_bytes(id, request));
+            if id.len() > longest_id.len() { longest_id = id; }
+            future += 1 + usize::from(!local || deferred) * 2 + usize::from(deferred);
+        }
+        // A deferred echo's future id is exactly the current id plus "-run".
+        let deferred_rows = self.queued.iter().filter(|r| r.release_to_turn).count() + usize::from(extra.is_some_and(|e| e.3));
+        let suffix = usize::from(deferred_rows != 0) * "-run".len();
+        let max_id_bytes = longest_id.len().saturating_add(suffix);
+        bytes = bytes.saturating_add(max_id_bytes.saturating_mul(2)).saturating_add(deferred_rows * "-run".len());
+        let sample_hold = budget.try_reserve(0, bytes.saturating_add(if deferred_rows == 0 { 0 } else { max_id_bytes })).map_err(|_| ())?;
+        let mut queued = Vec::with_capacity(self.queued.len() + usize::from(extra.is_some()));
+        for row in &self.queued {
+            let mut view = queued_prompt_view(row);
+            if row.release_to_turn { view.prompt_id = deferred_queue_id(&row.prompt_id); }
+            queued.push(view);
+        }
+        if let Some((id, request, _, deferred)) = extra {
+            let mut view = queue_request_view(id, request, false, false);
+            if deferred { view.prompt_id = deferred_queue_id(id); }
+            queued.push(view);
+        }
+        let mut id = String::with_capacity(max_id_bytes);
+        id.push_str(longest_id);
+        if suffix != 0 { id.push_str("-run"); }
+        let sample = SessionEvent::PromptQueueState { running_prompt_id: Some(id.clone()), running_key: Some(TurnKey { prompt_id: id, generation: u64::MAX }), queued };
+        // One immediate snapshot and a prospective row's PromptQueued notice,
+        // plus exactly the remaining lifecycle edges.
+        let slots = 1 + future + self.active_leases.len() + usize::from(new_lease) + usize::from(extra.is_some());
+        let payload = super::events::event_payload_bytes(&sample);
+        let SessionEvent::PromptQueueState { queued, .. } = &sample else { unreachable!() };
+        let mirror_bytes = max_id_bytes.saturating_mul(2);
+        let preview_bytes = std::mem::size_of::<super::QueuePreviews>() + 2 * std::mem::size_of::<usize>()
+            + queued.iter().map(|row| std::mem::size_of::<String>() + row.preview.len()).sum::<usize>();
+        let owners = payload.saturating_add(mirror_bytes).saturating_add(preview_bytes);
+        let prepared = self.turn_ctx.events.prepare_queue_funding(self.queue_funding.as_ref(), &sample, slots, owners);
+        drop((sample, sample_hold));
+        prepared
+    }
+
+    fn commit_queue_change(&mut self, prepared: Option<super::events::PreparedQueueFunding>) {
+        if let Some(prepared) = prepared { prepared.commit(&mut self.queue_funding); }
+    }
+
+    fn queue_unchanged(&self) -> bool {
+        let Some((SessionEvent::PromptQueueState { running_prompt_id, running_key, queued }, _)) = &self.last_queue_state else { return false; };
+        running_prompt_id.as_deref() == self.running.as_ref().map(|r| r.prompt_id.as_str())
+            && running_key.as_ref() == self.running.as_ref().filter(|r| r.admission_open).map(|r| &r.key)
+            && queued.len() == self.queued.len()
+            && queued.iter().zip(&self.queued).all(|(view, row)| {
+                let (text, images) = queue_request_parts(&row.request);
+                view.prompt_id == row.prompt_id && view.text == text && view.image_spans == images
+                    && view.inject == row.inject_target.is_some() && view.leased == row.lease_id.is_some()
+                    && view.kind == if matches!(row.request, TurnRequest::Prompt { .. }) { QueuedKind::Prompt } else { QueuedKind::Skill }
+            })
+    }
+
     fn publish_queue_state(&mut self) {
-        let running_key = self
-            .running
-            .as_ref()
-            .filter(|run| run.admission_open)
-            .map(|run| run.key.clone());
+        if self.turn_ctx.events.queue_budget().is_some() && self.queue_unchanged() {
+            if self.running.is_none() && self.queued.is_empty() && self.active_leases.is_empty() { self.queue_funding = None; }
+            return;
+        }
+        let bytes = std::mem::size_of::<SessionEvent>()
+            + self.running.as_ref().map_or(0, |r| r.prompt_id.len() + if r.admission_open { r.key.prompt_id.len() } else { 0 })
+            + self.queued.iter().map(|r| queue_row_bytes(&r.prompt_id, &r.request)).sum::<usize>();
+        // Empty initial state has no accepted obligation yet. It still follows
+        // ordinary admission; accepted lifecycle paths never replenish here.
+        if self.queue_funding.is_none() && self.turn_ctx.events.queue_budget().is_some() {
+            match self.prepare_queue_change(None, false) {
+                Ok(prepared) => self.commit_queue_change(prepared),
+                Err(()) => { self.fail_queue_budget(); return; }
+            }
+        }
+        let mirror_bytes = self.running.as_ref().map_or(0, |r| r.prompt_id.len() + if r.admission_open { r.key.prompt_id.len() } else { 0 });
+        let preview_bytes = std::mem::size_of::<super::QueuePreviews>() + 2 * std::mem::size_of::<usize>()
+            + self.queued.iter().map(|r| std::mem::size_of::<String>() + preview_line(queue_request_parts(&r.request).0, 80).len()).sum::<usize>();
+        let source_and_cache = self.queue_funding.as_ref().map(|f| {
+            let source = f.workspace.take(1, bytes)?;
+            let cache = f.workspace.take(0, bytes)?;
+            let mirror = f.workspace.take(0, mirror_bytes)?;
+            let previews = f.workspace.take(0, preview_bytes)?;
+            Ok::<_, protocol::BudgetExceeded>((source, cache, mirror, previews))
+        }).transpose();
+        let owners = match source_and_cache { Ok(owners) => owners, Err(_) => { self.fail_queue_budget(); return; } };
+        let running_key = self.running.as_ref().filter(|run| run.admission_open).map(|run| run.key.clone());
         let running_prompt_id = self.running.as_ref().map(|run| run.prompt_id.clone());
         let queued: Vec<_> = self.queued.iter().map(queued_prompt_view).collect();
         let parent_input_pending = queued.iter().any(|row| !row.leased);
-        let any_queued = !self.queued.is_empty();
+        let event = SessionEvent::PromptQueueState { running_prompt_id, running_key, queued };
+        let (source_cache, mirror, preview_hold) = if let Some((source, cache, mirror, previews)) = owners {
+            (Some((source, cache)), Some(mirror), Some(previews))
+        } else { (None, None, None) };
+        let SessionEvent::PromptQueueState { running_prompt_id, running_key, queued } = &event else { unreachable!() };
         self.hub.parent_input.set_pending(parent_input_pending);
-        self.hub.admission.set_queue(
-            running_prompt_id.clone(),
-            running_key.clone(),
-            parent_input_pending,
-            any_queued,
-        );
-        *self
-            .hub
-            .queue_preview
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            queued.iter().map(|row| row.preview.clone()).collect();
-        if matches!(
-            self.turn_ctx.events.send(SessionEvent::PromptQueueState {
-                running_prompt_id,
-                running_key,
-                queued,
-            }),
-            Err(SessionSendError::Budget(_))
-        ) {
-            self.fail_queue_budget();
+        self.hub.admission.set_queue(running_prompt_id.clone(), running_key.clone(), parent_input_pending, !self.queued.is_empty(), mirror);
+        let previews = queued.iter().map(|row| row.preview.clone()).collect();
+        *self.hub.queue_preview.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(super::QueuePreviews { rows: previews, _funding: preview_hold });
+        let result = if let Some((source, cache)) = source_cache {
+            let cached = event.clone();
+            let result = self.turn_ctx.events.send_queue_prepaid(event, source, self.queue_funding.as_mut().expect("paid queue"));
+            if result.is_ok() { self.last_queue_state = Some((cached, cache)); }
+            result
+        } else { self.turn_ctx.events.send(event) };
+        if matches!(result, Err(SessionSendError::Budget(_))) { self.fail_queue_budget(); }
+        if self.running.is_none() && self.queued.is_empty() && self.active_leases.is_empty() {
+            self.queue_funding = None;
         }
     }
 
@@ -302,7 +405,7 @@ impl SessionActor {
     }
 
     fn has_active_lease_for_key(&self, key: &TurnKey) -> bool {
-        self.active_leases.values().any(|target| target == key)
+        self.active_leases.values().any(|lease| &lease.target == key)
             || self.queued.iter().any(|prompt| {
                 prompt.lease_id.is_some() && prompt.inject_target.as_ref() == Some(key)
             })
@@ -375,7 +478,7 @@ impl SessionActor {
             return;
         }
         self.local_hold = Some(queued.prompt_id.clone());
-        self.insert_client_and_start(queued).await;
+        self.insert_client_and_start(queued, false).await;
     }
 
     fn finish_local(
@@ -470,6 +573,16 @@ impl SessionActor {
                 return;
             }
         };
+        let request = TurnRequest::Skill { name, args, original_input, image_spans };
+        let queue_prepared = match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
+            Ok(prepared) => prepared,
+            Err(()) => {
+                client_submission.reclaim();
+                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                let _ = respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
+                return;
+            }
+        };
         let completion = match self.turn_ctx.events.prepare_completion(&prompt_id) {
             Ok(prepared) => prepared,
             Err(()) => {
@@ -495,7 +608,7 @@ impl SessionActor {
         let (prepared, meta) = client_submission.into_parts();
         let item = protocol::UserItem {
             content: input.content,
-            images: super::commands::image_refs_in_span_order(&image_spans),
+            images: super::commands::image_refs_in_span_order(queue_request_parts(&request).1),
             prompt_index: Some(index),
             skill_invocation: input.skill_invocation,
             created_at: None,
@@ -518,15 +631,11 @@ impl SessionActor {
                     });
                     return;
                 }
+                self.commit_queue_change(queue_prepared);
                 if self.start_turn_input(
                     prompt_id,
                     TurnStart {
-                        request: TurnRequest::Skill {
-                            name,
-                            args,
-                            original_input,
-                            image_spans,
-                        },
+                        request,
                         persisted_prompt_index: Some(index),
                     },
                     respond_to,
@@ -616,17 +725,25 @@ impl SessionActor {
                 if self.local_hold.is_none() {
                     self.local_hold = Some(queued.prompt_id.clone());
                 }
-                self.insert_client_and_start(queued).await;
+                self.insert_client_and_start(queued, false).await;
                 return;
             }
             if self.sampler_gate_closed() || !start_if_idle {
                 self.enqueue_queued(queued);
                 return;
             }
-            self.insert_client_and_start(queued).await;
+            self.insert_client_and_start(queued, false).await;
             return;
         }
-        let completion = if inject_target.is_none() {
+        let queue_prepared = match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
+            Ok(prepared) => prepared,
+            Err(()) => {
+                if let Some(accepted) = accepted_to { let _ = accepted.send(Err(chat::PromptInsertError::NotInserted)); }
+                let _ = respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
+                return;
+            }
+        };
+        let completion = {
             match self.turn_ctx.events.prepare_completion(&prompt_id) {
                 Ok(prepared) => Some(prepared),
                 Err(()) => {
@@ -639,16 +756,20 @@ impl SessionActor {
                     return;
                 }
             }
-        } else {
-            None
         };
+        if accepted_to.is_some() && !strict_steer {
+            let _ = accepted_to.expect("checked reply").send(Err(chat::PromptInsertError::NotInserted));
+            let _ = respond_to.send(TurnOutcome::Error { message: "prompt was not inserted".into() });
+            return;
+        }
         if let Some(accepted_to) = accepted_to {
             if strict_steer {
-                let _ = accepted_to.send(Ok(chat::PromptAccepted {
-                    message_id: prompt_id.clone(),
-                    prompt_id: prompt_id.clone(),
-                    history_epoch: 0,
-                }));
+                if accepted_to.send(Ok(chat::PromptAccepted {
+                    message_id: prompt_id.clone(), prompt_id: prompt_id.clone(), history_epoch: 0,
+                })).is_err() {
+                    let _ = respond_to.send(TurnOutcome::Error { message: "prompt was not inserted".into() });
+                    return;
+                }
             } else {
                 let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
                 let _ = respond_to.send(TurnOutcome::Error {
@@ -657,6 +778,7 @@ impl SessionActor {
                 return;
             }
         }
+        self.commit_queue_change(queue_prepared);
         if let Some(completion) = completion {
             completion.commit();
         }
@@ -683,9 +805,11 @@ impl SessionActor {
         if next.client_submission.is_some() && next.persisted_prompt_index.is_none() {
             if matches!(next.request, TurnRequest::Skill { .. }) {
                 self.start_queued_skill_client(next).await;
+                self.publish_queue_state();
                 return;
             }
-            self.insert_client_and_start(next).await;
+            self.insert_client_and_start(next, true).await;
+            self.publish_queue_state();
             return;
         }
         self.queued.push_front(next);
@@ -739,13 +863,14 @@ impl SessionActor {
         .await;
     }
 
-    async fn insert_client_and_start(&mut self, mut queued: QueuedPrompt) {
+    async fn insert_client_and_start(&mut self, mut queued: QueuedPrompt, already_queued: bool) {
         let Some(submission) = queued.client_submission.take() else {
             self.queued.push_front(queued);
             self.start_next_queued();
             return;
         };
         if self.turn_ctx.sampling_blocked && self.running.is_none() {
+            if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) { self.local_hold = None; }
             submission.reclaim();
             if let Some(accepted_to) = queued.accepted_to.take() {
                 let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
@@ -756,6 +881,7 @@ impl SessionActor {
             return;
         }
         if !turn_request_spans_ok(&queued.request) {
+            if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) { self.local_hold = None; }
             submission.reclaim();
             if let Some(accepted_to) = queued.accepted_to.take() {
                 let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
@@ -766,6 +892,7 @@ impl SessionActor {
             return;
         }
         let TurnRequest::Prompt { text, image_spans } = &queued.request else {
+            if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) { self.local_hold = None; }
             submission.reclaim();
             if let Some(accepted_to) = queued.accepted_to.take() {
                 let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
@@ -775,9 +902,20 @@ impl SessionActor {
             });
             return;
         };
+        let queue_prepared = match if already_queued { Ok(None) } else { self.prepare_queue_change(Some((&queued.prompt_id, &queued.request, queued.local_only, queued.release_to_turn)), false) } {
+            Ok(prepared) => prepared,
+            Err(()) => {
+                if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) { self.local_hold = None; }
+                submission.reclaim();
+                if let Some(accepted) = queued.accepted_to.take() { let _ = accepted.send(Err(chat::PromptInsertError::NotInserted)); }
+                let _ = queued.respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
+                return;
+            }
+        };
         let completion = match self.turn_ctx.events.prepare_completion(&queued.prompt_id) {
             Ok(prepared) => prepared,
             Err(()) => {
+                if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) { self.local_hold = None; }
                 submission.reclaim();
                 if let Some(accepted) = queued.accepted_to.take() {
                     let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
@@ -796,6 +934,7 @@ impl SessionActor {
             {
                 Ok(prepared) => Some(prepared),
                 Err(()) => {
+                    if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) { self.local_hold = None; }
                     submission.reclaim();
                     if let Some(accepted) = queued.accepted_to.take() {
                         let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
@@ -852,6 +991,7 @@ impl SessionActor {
                         return;
                     }
                 }
+                self.commit_queue_change(queue_prepared);
                 if self.waiting_user && !queued.local_only {
                     let _ = self.consume_waiting_question().await;
                 }
@@ -899,6 +1039,7 @@ impl SessionActor {
                             .events
                             .send_turn_ended(&prompt_id, &TurnOutcome::Empty);
                     }
+                    self.publish_queue_state();
                     return;
                 }
                 if self.sampler_gate_closed() {
@@ -937,17 +1078,10 @@ impl SessionActor {
         if !self.admit_steer_target(&expected_target) {
             return;
         }
-        let Some(row) = self
-            .queued
-            .iter_mut()
-            .find(|prompt| prompt.prompt_id == prompt_id)
-        else {
-            return;
-        };
-        if row.lease_id.is_some() || row.inject_target.is_some() {
-            return;
-        }
-        row.inject_target = Some(expected_target);
+        let Some(index) = self.queued.iter().position(|row| row.prompt_id == prompt_id && row.lease_id.is_none() && row.inject_target.is_none()) else { return; };
+        let Ok(prepared) = self.prepare_queue_change(None, false) else { return; };
+        self.commit_queue_change(prepared);
+        self.queued[index].inject_target = Some(expected_target);
         self.publish_queue_state();
     }
 
@@ -958,6 +1092,7 @@ impl SessionActor {
         allow: bool,
         close_if_empty: bool,
     ) {
+        if respond_to.is_closed() { return; }
         if !allow || !self.admit_steer_target(&target) {
             if close_if_empty {
                 self.close_injection(&target);
@@ -965,44 +1100,70 @@ impl SessionActor {
             let _ = respond_to.send(None);
             return;
         }
+        let matches_row = |row: &&QueuedPrompt| row.client_submission.is_none()
+            && row.inject_target.as_ref() == Some(&target) && row.lease_id.is_none()
+            && self.queue_edit_hold.as_deref() != Some(row.prompt_id.as_str());
+        let count = self.queued.iter().filter(matches_row).count();
+        let payload_bytes = std::mem::size_of::<SteerLease>() + target.prompt_id.len()
+            + self.queued.iter().filter(matches_row).map(|row| {
+                queue_row_bytes(&row.prompt_id, &row.request) - std::mem::size_of::<QueuedPromptView>()
+                    - preview_line(queue_request_parts(&row.request).0, 80).len() + std::mem::size_of::<SteerPayload>()
+            }).sum::<usize>();
+        let budget = self.turn_ctx.events.queue_budget();
+        let funding = match budget.as_ref().map(|b| b.try_reserve(0, payload_bytes)).transpose() {
+            Ok(hold) => hold,
+            Err(_) => {
+                if count == 0 && close_if_empty { self.close_injection(&target); }
+                let _ = respond_to.send(None);
+                return;
+            }
+        };
         let lease_id = self.next_lease_id;
-        self.next_lease_id = self.next_lease_id.saturating_add(1);
-        let mut items = Vec::new();
-        for row in &mut self.queued {
-            // Still holding a client submission: no receipt yet, and dropping the
-            // row would release the sidecar guard. Leave it queued.
-            if row.client_submission.is_some() {
-                continue;
-            }
-            if row.inject_target.as_ref() == Some(&target)
-                && row.lease_id.is_none()
-                && self.queue_edit_hold.as_deref() != Some(row.prompt_id.as_str())
-            {
-                row.lease_id = Some(lease_id);
-                items.push(SteerPayload {
-                    prompt_id: row.prompt_id.clone(),
-                    text: queued_text(row),
-                    image_spans: queued_image_spans(row),
-                });
-            }
-        }
-        if items.is_empty() {
-            if close_if_empty {
-                self.close_injection(&target);
-            }
-            let _ = respond_to.send(Some(SteerLease {
-                lease_id,
-                target,
-                items,
-            }));
+        if count == 0 {
+            self.next_lease_id = self.next_lease_id.saturating_add(1);
+            if close_if_empty { self.close_injection(&target); }
+            let _ = respond_to.send(Some(SteerLease { lease_id, target, items: Vec::new(), _funding: funding, return_lease: None }));
             return;
         }
-        self.active_leases.insert(lease_id, target.clone());
+        let queue_prepared = match self.prepare_queue_change(None, true) {
+            Ok(prepared) => prepared,
+            Err(()) => { let _ = respond_to.send(None); return; }
+        };
+        // The successful resolution event is prepared before granting the
+        // lease, alongside the cancel/drain queue-state obligations.
+        let map_funding = match budget.as_ref().map(|b| b.try_reserve(0, std::mem::size_of::<ActiveSteerLease>() + target.prompt_id.len() + count * std::mem::size_of::<super::events::PreparedSessionEvent>())).transpose() {
+            Ok(hold) => hold, Err(_) => { let _ = respond_to.send(None); return; }
+        };
+        let mut prepared = Vec::with_capacity(if budget.is_some() { count } else { 0 });
+        if let Some(budget) = &budget {
+            for row in self.queued.iter().filter(matches_row) {
+                let source = match budget.try_reserve(1, std::mem::size_of::<SessionEvent>() + row.prompt_id.len() + queue_request_parts(&row.request).0.len()) {
+                    Ok(source) => source, Err(_) => { let _ = respond_to.send(None); return; }
+                };
+                let event = SessionEvent::PromptSteered { prompt_id: row.prompt_id.clone(), text: queued_text(row) };
+                match self.turn_ctx.events.prepare_event_reserved(event, Some(source)) {
+                    Ok(event) => prepared.push(event), Err(_) => { let _ = respond_to.send(None); return; }
+                }
+            }
+        }
+        self.commit_queue_change(queue_prepared);
+        self.next_lease_id = self.next_lease_id.saturating_add(1);
+        let mut items = Vec::with_capacity(count);
+        for row in &mut self.queued {
+            if row.client_submission.is_none() && row.inject_target.as_ref() == Some(&target)
+                && row.lease_id.is_none() && self.queue_edit_hold.as_deref() != Some(row.prompt_id.as_str()) {
+                row.lease_id = Some(lease_id);
+                items.push(SteerPayload { prompt_id: row.prompt_id.clone(), text: queued_text(row), image_spans: queued_image_spans(row) });
+            }
+        }
+        self.active_leases.insert(lease_id, ActiveSteerLease { target: target.clone(), prepared, _funding: map_funding });
         self.publish_queue_state();
         let _ = respond_to.send(Some(SteerLease {
             lease_id,
             target,
             items,
+            _funding: funding,
+            return_lease: Some(super::commands::SteerLeaseReturn { sender: self.cmd_tx.downgrade(), lease_id, armed: true }),
         }));
     }
 
@@ -1012,9 +1173,10 @@ impl SessionActor {
         persisted_prompt_ids: Vec<String>,
         _reason: SteerResolveReason,
     ) -> bool {
-        let Some(target) = self.active_leases.remove(&lease_id) else {
+        let Some(mut lease) = self.active_leases.remove(&lease_id) else {
             return false;
         };
+        let target = &lease.target;
         let persisted: std::collections::HashSet<String> =
             persisted_prompt_ids.into_iter().collect();
         let target_prompt_id = target.prompt_id.clone();
@@ -1026,14 +1188,16 @@ impl SessionActor {
                 if self.queue_edit_hold.as_deref() == Some(row.prompt_id.as_str()) {
                     self.queue_edit_hold = None;
                 }
-                let text = queued_text(&row);
-                if matches!(
-                    self.turn_ctx.events.send(SessionEvent::PromptSteered {
-                        prompt_id: row.prompt_id.clone(),
-                        text,
-                    }),
-                    Err(SessionSendError::Budget(_))
-                ) {
+                let result = if self.turn_ctx.events.queue_budget().is_some() {
+                    match lease.prepared.iter().position(|event| event.steered_prompt_id() == Some(row.prompt_id.as_str())) {
+                        Some(index) => lease.prepared.remove(index).send(),
+                        None => Err(SessionSendError::Budget(SessionEvent::PromptSteered { prompt_id: String::new(), text: String::new() })),
+                    }
+                } else {
+                    self.turn_ctx.events.send(SessionEvent::PromptSteered { prompt_id: row.prompt_id.clone(), text: queued_text(&row) })
+                };
+                self.turn_ctx.events.finish_before_start(&row.prompt_id);
+                if matches!(result, Err(SessionSendError::Budget(_))) {
                     self.turn_ctx.events.note_budget_failure();
                     self.signal_cancel_worker();
                     let _ = row.respond_to.send(TurnOutcome::Error {
@@ -1051,7 +1215,7 @@ impl SessionActor {
         let pending = self
             .running
             .as_ref()
-            .filter(|run| run.key == target)
+            .filter(|run| &run.key == target)
             .and_then(|run| run.pending.clone());
         for row in &mut self.queued {
             if row.lease_id == Some(lease_id) {
@@ -1061,11 +1225,11 @@ impl SessionActor {
                 }
             }
         }
-        if self.has_active_lease_for_key(&target) {
+        if self.has_active_lease_for_key(target) {
             self.publish_queue_state();
             return false;
         }
-        self.apply_resolved_target(&target);
+        self.apply_resolved_target(target);
         self.publish_queue_state();
         self.complete_running_if_ready().await
     }
@@ -1434,7 +1598,16 @@ impl SessionActor {
             let _ = respond_to.send(outcome);
             return false;
         }
-        self.hub.admission.note_prompt_started(&prompt_id);
+        let mirror_hold = match self.queue_funding.as_ref().map(|funding| funding.workspace.take(0, prompt_id.len())).transpose() {
+            Ok(hold) => hold,
+            Err(_) => {
+                let outcome = TurnOutcome::Error { message: "content budget exceeded".into() };
+                let _ = self.turn_ctx.events.send_turn_ended(&prompt_id, &outcome);
+                let _ = respond_to.send(outcome);
+                return false;
+            }
+        };
+        self.hub.admission.note_prompt_started(&prompt_id, mirror_hold);
         if let Some(hook) = self
             .hub
             .prompt_started
@@ -1497,6 +1670,16 @@ impl SessionActor {
         true
     }
 
+    fn start_released_queue(&mut self, start: bool) {
+        let selected = self.release_selected.take();
+        if !start { return; }
+        if let Some(selected) = selected {
+            if self.move_queued_to_front(&selected) { self.start_next_queued(); }
+        } else {
+            self.maybe_start_next();
+        }
+    }
+
     /// Every worker end, including cancel, walks the same phase. Native has no
     /// commit queue, so CommittingConfig advances immediately and may start the
     /// next turn. Reliable mode holds that start until ReleaseTurn.
@@ -1511,9 +1694,7 @@ impl SessionActor {
         }
         self.release_starts_queue = false;
         self.phase = CoreTurnPhase::Idle;
-        if start_next {
-            self.maybe_start_next();
-        }
+        self.start_released_queue(start_next);
     }
 
     fn release_turn(&mut self, prompt_id: String) {
@@ -1522,9 +1703,7 @@ impl SessionActor {
             self.holding_release = None;
             self.release_starts_queue = false;
             self.phase = CoreTurnPhase::Idle;
-            if start {
-                self.maybe_start_next();
-            }
+            self.start_released_queue(start);
             self.publish_queue_state();
             return;
         }
@@ -1626,6 +1805,13 @@ impl SessionActor {
         respond_to: oneshot::Sender<TurnOutcome>,
         start_if_idle: bool,
     ) {
+        let queue_prepared = match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
+            Ok(prepared) => prepared,
+            Err(()) => {
+                let _ = respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
+                return;
+            }
+        };
         let completion = match self.turn_ctx.events.prepare_completion(&prompt_id) {
             Ok(prepared) => prepared,
             Err(()) => {
@@ -1635,11 +1821,27 @@ impl SessionActor {
                 return;
             }
         };
+        self.commit_queue_change(queue_prepared);
         completion.commit();
         if self.sampler_gate_closed() || !start_if_idle {
             self.enqueue_prompt(prompt_id, request, respond_to, None);
         } else if self.start_turn(prompt_id, request, respond_to) {
             self.publish_queue_state();
+        }
+    }
+
+    fn publish_queued_notice(&mut self, prompt_id: &str, request: &TurnRequest) -> bool {
+        let text = queue_request_parts(request).0;
+        let bytes = std::mem::size_of::<SessionEvent>() + prompt_id.len() + preview_line(text, 80).len();
+        let source = match self.queue_funding.as_ref().map(|funding| funding.workspace.take(1, bytes)).transpose() {
+            Ok(source) => source, Err(_) => return false,
+        };
+        let event = SessionEvent::PromptQueued { prompt_id: prompt_id.to_owned(), preview: first_line_truncated(text, 80) };
+        if let Some(source) = source {
+            self.turn_ctx.events.send_queue_prepaid(event, source, self.queue_funding.as_mut().expect("queue admission")).is_ok()
+        } else {
+            let _ = self.turn_ctx.events.send(event);
+            true
         }
     }
 
@@ -1656,14 +1858,12 @@ impl SessionActor {
             });
             return false;
         }
-        let preview = match &request {
-            TurnRequest::Prompt { text, .. } => first_line_truncated(text, 80),
-            TurnRequest::Skill { original_input, .. } => first_line_truncated(original_input, 80),
-        };
-        let _ = self.turn_ctx.events.send(SessionEvent::PromptQueued {
-            prompt_id: prompt_id.clone(),
-            preview,
-        });
+        if !self.publish_queued_notice(&prompt_id, &request) {
+            let outcome = TurnOutcome::Error { message: "content budget exceeded".into() };
+            self.complete_before_start(&prompt_id, &outcome);
+            let _ = respond_to.send(outcome);
+            return false;
+        }
         let prompt = QueuedPrompt {
             prompt_id,
             request,
@@ -1686,16 +1886,23 @@ impl SessionActor {
         true
     }
 
-    fn enqueue_queued(&mut self, prompt: QueuedPrompt) {
-        let prompt_id = prompt.prompt_id.clone();
-        let preview = match &prompt.request {
-            TurnRequest::Prompt { text, .. } => first_line_truncated(text, 80),
-            TurnRequest::Skill { original_input, .. } => first_line_truncated(original_input, 80),
+    fn enqueue_queued(&mut self, mut prompt: QueuedPrompt) {
+        let prepared = match self.prepare_queue_change(Some((&prompt.prompt_id, &prompt.request, prompt.local_only, prompt.release_to_turn)), false) {
+            Ok(prepared) => prepared,
+            Err(()) => {
+                if let Some(submission) = prompt.client_submission.take() { submission.reclaim(); }
+                if let Some(accepted) = prompt.accepted_to.take() { let _ = accepted.send(Err(chat::PromptInsertError::NotInserted)); }
+                let _ = prompt.respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
+                return;
+            }
         };
-        let _ = self
-            .turn_ctx
-            .events
-            .send(SessionEvent::PromptQueued { prompt_id, preview });
+        self.commit_queue_change(prepared);
+        if !self.publish_queued_notice(&prompt.prompt_id, &prompt.request) {
+            if let Some(submission) = prompt.client_submission.take() { submission.reclaim(); }
+            if let Some(accepted) = prompt.accepted_to.take() { let _ = accepted.send(Err(chat::PromptInsertError::NotInserted)); }
+            let _ = prompt.respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
+            return;
+        }
         if prompt.inject_target.is_some() {
             let index = self.steer_insert_index();
             self.queued.insert(index, prompt);
@@ -1771,6 +1978,8 @@ impl SessionActor {
         if target < 0 || target >= self.queued.len() as i32 {
             return;
         }
+        let Ok(prepared) = self.prepare_queue_change(None, false) else { return; };
+        self.commit_queue_change(prepared);
         self.queued.swap(idx, target as usize);
         self.publish_queue_state();
     }
@@ -1805,6 +2014,8 @@ impl SessionActor {
         {
             return;
         }
+        let Ok(prepared) = self.prepare_queue_change(None, false) else { return; };
+        self.commit_queue_change(prepared);
         if self.running.is_some() {
             self.close_admission();
             self.merge_running_pending(PendingTurnTransition::QueueSendNow {
@@ -1867,6 +2078,13 @@ impl SessionActor {
             self.publish_queue_state();
             return;
         }
+        let candidate = TurnRequest::Prompt { text, image_spans };
+        let prepared = match self.prepare_queue_change(Some((&prompt_id, &candidate, false, false)), false) {
+            Ok(prepared) => prepared,
+            Err(()) => { return; }
+        };
+        let TurnRequest::Prompt { text, image_spans } = candidate else { unreachable!() };
+        self.commit_queue_change(prepared);
         let Some(row) = self
             .queued
             .iter_mut()
@@ -2128,7 +2346,8 @@ impl SessionActor {
         }
         self.flush_pending_skills_reload();
         match pending {
-            PendingTurnTransition::QueueSendNow { .. } => {
+            PendingTurnTransition::QueueSendNow { prompt_id } => {
+                self.release_selected = Some(prompt_id);
                 self.finish_worker(run.prompt_id.clone(), true);
             }
             PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => {
@@ -2190,7 +2409,7 @@ impl SessionActor {
             }
         }
         self.turn_ctx.bridge.kill_foreground_bash();
-        let defer_abort = self.active_leases.values().any(|target| *target == run.key);
+        let defer_abort = self.active_leases.values().any(|lease| lease.target == run.key);
         if !defer_abort {
             run.worker_abort.abort();
             run.supervisor_join.abort();
@@ -2425,7 +2644,15 @@ impl SessionActor {
             Self::finish_cancelled_subagent_submit(accept, respond_to);
             return;
         }
-        let completion = if inject_target.is_none() {
+        let queue_prepared = match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
+            Ok(prepared) => prepared,
+            Err(()) => {
+                let _ = accept.send(Err("content budget exceeded".into()));
+                let _ = respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
+                return;
+            }
+        };
+        let completion = {
             match self.turn_ctx.events.prepare_completion(&prompt_id) {
                 Ok(prepared) => Some(prepared),
                 Err(()) => {
@@ -2436,8 +2663,6 @@ impl SessionActor {
                     return;
                 }
             }
-        } else {
-            None
         };
         // Only idle input can be appended without changing queue/steer ordering.
         // New and reloaded children enter through this path before MCP preparation.
@@ -2505,6 +2730,7 @@ impl SessionActor {
             let _ = respond_to.send(outcome);
             return;
         }
+        self.commit_queue_change(queue_prepared);
         if let Some(completion) = completion {
             completion.commit();
         }
@@ -5412,29 +5638,40 @@ fn edited_skill_args(name: &str, input: &str) -> String {
     }
 }
 
-fn queued_prompt_view(prompt: &QueuedPrompt) -> QueuedPromptView {
-    let text = queued_text(prompt);
-    let kind = match &prompt.request {
-        TurnRequest::Prompt { .. } => QueuedKind::Prompt,
-        TurnRequest::Skill { .. } => QueuedKind::Skill,
-    };
-    QueuedPromptView {
-        prompt_id: prompt.prompt_id.clone(),
-        preview: first_line_truncated(&text, 80),
-        text,
-        image_spans: queued_image_spans(prompt),
-        kind,
-        inject: prompt.inject_target.is_some(),
-        leased: prompt.lease_id.is_some(),
+fn deferred_queue_id(id: &str) -> String {
+    let mut value = String::with_capacity(id.len() + "-run".len());
+    value.push_str(id);
+    value.push_str("-run");
+    value
+}
+fn queue_request_parts(request: &TurnRequest) -> (&str, &[ImageSpan]) {
+    match request {
+        TurnRequest::Prompt { text, image_spans } => (text, image_spans),
+        TurnRequest::Skill { original_input, image_spans, .. } => (original_input, image_spans),
     }
 }
-
+fn queue_row_bytes(id: &str, request: &TurnRequest) -> usize {
+    let (text, images) = queue_request_parts(request);
+    std::mem::size_of::<QueuedPromptView>() + id.len() + text.len() + preview_line(text, 80).len()
+        + images.iter().map(|image| std::mem::size_of::<ImageSpan>() + image.id.len() + image.placeholder.len() + match &image.image {
+            protocol::ImageRef::Path { path } => path.len(), protocol::ImageRef::Url { url } => url.len(),
+        }).sum::<usize>()
+}
+fn queue_request_view(id: &str, request: &TurnRequest, inject: bool, leased: bool) -> QueuedPromptView {
+    let (text, images) = queue_request_parts(request);
+    QueuedPromptView { prompt_id: id.to_owned(), preview: first_line_truncated(text, 80), text: text.to_owned(), image_spans: images.to_vec(),
+        kind: if matches!(request, TurnRequest::Prompt { .. }) { QueuedKind::Prompt } else { QueuedKind::Skill }, inject, leased }
+}
+fn queued_prompt_view(prompt: &QueuedPrompt) -> QueuedPromptView {
+    queue_request_view(&prompt.prompt_id, &prompt.request, prompt.inject_target.is_some(), prompt.lease_id.is_some())
+}
+fn preview_line(text: &str, max_chars: usize) -> &str {
+    let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+    let end = line.char_indices().nth(max_chars).map_or(line.len(), |(index, _)| index);
+    &line[..end]
+}
 fn first_line_truncated(text: &str, max_chars: usize) -> String {
-    let line = text
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("");
-    line.chars().take(max_chars).collect()
+    preview_line(text, max_chars).to_owned()
 }
 
 #[cfg(test)]

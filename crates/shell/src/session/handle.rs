@@ -614,7 +614,7 @@ impl SessionHandle {
         self.hub.admission.running_key()
     }
 
-    pub fn queued_previews(&self) -> Vec<String> {
+    pub fn queued_previews(&self) -> Arc<super::QueuePreviews> {
         self.hub
             .queue_preview
             .lock()

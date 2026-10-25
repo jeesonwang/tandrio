@@ -18,7 +18,7 @@ pub use session::{
     EventDeliveryPolicy, EventPresentation, PresentationAssociation, PresentationSource, EventProcessingAdmission, EventProcessingEstimate, EventRetainedOwner,
     EventWriteToken, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus,
     ExtensionSnapshot, FollowUpRoute, InjectTestPause, NoticeAnnounceHold, NoticePublishHold,
-    PendingTurnTransition, PermissionMode, QueuedKind, QueuedPromptView, RestoredQueueItem,
+    PendingTurnTransition, PermissionMode, QueuedKind, QueuedPromptView, QueuePreviews, RestoredQueueItem,
     RewindRecheckHold, RewindReport, RewindState, RewindTestHold, RouteSnapshot, RunningTurn,
     SessionCommand, SessionConfigChange, SessionEvent, SessionEventReceiver, SessionEventSender,
     SessionHandle, SessionOperation, SharedSamplerEvents, SteerLease, SteerPayload,

@@ -13,8 +13,8 @@ pub struct ContentWorkspace {
 }
 
 impl ContentWorkspace {
-    /// Admission must call this before enqueue. The root guards deliberately
-    /// have no return-to target: the workspace cannot keep itself alive.
+    /// Admission must call this before enqueue. An explicit existing scope may
+    /// fund a child workspace; return-to links are weak, never ownership cycles.
     pub fn reserve(budget: &Arc<ContentBudget>, bytes: usize) -> Result<Arc<Self>, BudgetExceeded> {
         Self::reserve_with_items(budget, 0, bytes)
     }
@@ -27,13 +27,24 @@ impl ContentWorkspace {
         bytes: usize,
     ) -> Result<Arc<Self>, BudgetExceeded> {
         let metadata_bytes = std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>();
-        let mut guard = budget.reserve_direct(items, bytes.saturating_add(metadata_bytes))?;
+        let mut guard = budget.try_reserve(items, bytes.saturating_add(metadata_bytes))?;
         let metadata = guard.split(0, metadata_bytes)?;
         Ok(Arc::new(Self {
             budget: Arc::clone(budget),
             available: Mutex::new(guard),
             _metadata: metadata,
         }))
+    }
+
+    /// Prepare only the missing capacity. The caller commits with `supply`;
+    /// dropping this guard rolls admission back without changing this workspace.
+    pub fn prepare_capacity(&self, items: usize, bytes: usize) -> Result<ContentReservation, BudgetExceeded> {
+        let available = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        self.budget.reserve_direct(items.saturating_sub(available.items()), bytes.saturating_sub(available.bytes()))
+    }
+
+    pub fn supply(&self, guard: ContentReservation) {
+        self.recycle(guard);
     }
 
     /// A producer may extend its exact workspace before enqueue, never by
@@ -152,6 +163,22 @@ mod tests {
         let waker = Waker::from(Arc::new(Noop));
         future.poll(&mut Context::from_waker(&waker))
     }
+    #[test]
+    fn nested_workspace_uses_prepaid_parent_at_full_quota() {
+        let budget = ContentBudget::new(4, 4096);
+        let parent = ContentWorkspace::reserve_with_items(&budget, 2, 2048).unwrap();
+        let state = budget.snapshot();
+        let pressure = budget.try_reserve(state.max_items - state.items, state.max_bytes - state.bytes).unwrap();
+        let child = with_content_workspace_sync(Some(&parent), || ContentWorkspace::reserve_with_items(&budget, 1, 512)).expect("the explicit parent already paid for its child workspace");
+        let owner = child.take(1, 512).unwrap();
+        drop((pressure, parent, child));
+        assert_eq!(budget.snapshot().bytes, 512);
+        assert_eq!(budget.snapshot().items, 1);
+        drop(owner);
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
+    }
+
     #[test]
     fn token_workspace_recycles_temporary_guards_and_releases_only_actual_owners() {
         let budget = ContentBudget::new(100, 4096);

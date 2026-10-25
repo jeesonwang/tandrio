@@ -72,12 +72,47 @@ pub struct SteerPayload {
     pub image_spans: Vec<ImageSpan>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SteerLease {
     pub lease_id: u64,
     pub target: TurnKey,
     pub items: Vec<SteerPayload>,
+    // A lease transfers its independently allocated payload exactly once.
+    pub(crate) _funding: Option<protocol::ContentReservation>,
+    pub(crate) return_lease: Option<SteerLeaseReturn>,
 }
+/// Before the worker installs its execution guard, a dropped grant must return
+/// the existing lease obligation. A weak mailbox cannot keep the actor alive.
+pub(crate) struct SteerLeaseReturn {
+    pub(crate) sender: tokio::sync::mpsc::WeakUnboundedSender<SessionCommand>,
+    pub(crate) lease_id: u64,
+    pub(crate) armed: bool,
+}
+impl Drop for SteerLeaseReturn {
+    fn drop(&mut self) {
+        if !self.armed { return; }
+        if let Some(sender) = self.sender.upgrade() {
+            // The existing unbounded control mailbox cannot lose this to Full.
+            // A closed actor has already terminated; Drop is never Written.
+            let _ = sender.send(SessionCommand::ResolveSteerLease {
+                lease_id: self.lease_id, persisted_prompt_ids: Vec::new(), reason: SteerResolveReason::Cancelled,
+            });
+        }
+    }
+}
+impl SteerLease {
+    pub(crate) fn handoff_to_execution_guard(&mut self) {
+        if let Some(return_lease) = &mut self.return_lease { return_lease.armed = false; }
+    }
+}
+impl std::fmt::Debug for SteerLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SteerLease").field("lease_id", &self.lease_id).field("target", &self.target).field("items", &self.items).finish_non_exhaustive()
+    }
+}
+impl PartialEq for SteerLease {
+    fn eq(&self, other: &Self) -> bool { self.lease_id == other.lease_id && self.target == other.target && self.items == other.items }
+}
+impl Eq for SteerLease {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SteerResolveReason {

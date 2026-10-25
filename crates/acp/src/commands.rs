@@ -677,7 +677,7 @@ fn queue_text(cell: &SessionCell) -> String {
         "queue empty".into()
     } else {
         queued
-            .into_iter()
+            .iter()
             .enumerate()
             .map(|(index, preview)| format!("{}. {preview}", index + 1))
             .collect::<Vec<_>>()

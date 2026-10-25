@@ -103,7 +103,7 @@ async fn replayed_start_does_not_resurrect_an_actor_finished_turn() {
     fixture
         .view
         .set_live(SubagentStatus::Running, Some("b".into()));
-    fixture.view.admission.set_queue(None, None, false, false);
+    fixture.view.admission.set_queue(None, None, false, false, None);
     let mut partial = "old partial output".to_string();
     apply_child_event(
         &fixture.manager.shared,
@@ -141,7 +141,7 @@ async fn terminal_notice_does_not_clear_actor_admission() {
     fixture
         .view
         .admission
-        .set_queue(Some("a".into()), Some(key.clone()), false, false);
+        .set_queue(Some("a".into()), Some(key.clone()), false, false, None);
     fixture
         .view
         .set_live(SubagentStatus::Running, Some("a".into()));
@@ -301,7 +301,7 @@ async fn stop_keeps_the_submission_id_of_a_turn_already_queued() {
     fixture
         .view
         .admission
-        .set_queue(Some("new".into()), None, false, false);
+        .set_queue(Some("new".into()), None, false, false, None);
     settle_segment_status(
         &fixture.manager.shared,
         &fixture.view,
@@ -570,7 +570,7 @@ async fn terminal_summary_follows_the_current_segment() {
     fixture
         .view
         .admission
-        .set_queue(Some("seg".into()), None, false, false);
+        .set_queue(Some("seg".into()), None, false, false, None);
     fixture
         .view
         .set_live(SubagentStatus::Running, Some("seg".into()));
@@ -589,7 +589,7 @@ async fn terminal_summary_follows_the_current_segment() {
     fixture
         .view
         .admission
-        .set_queue(Some("next".into()), None, false, false);
+        .set_queue(Some("next".into()), None, false, false, None);
     fixture
         .view
         .set_live(SubagentStatus::Running, Some("next".into()));
@@ -2250,7 +2250,7 @@ async fn completion_before_start_settles_queued_identity_without_touching_runnin
         fixture
             .view
             .admission
-            .set_queue(Some("a".into()), Some(key.clone()), false, false);
+            .set_queue(Some("a".into()), Some(key.clone()), false, false, None);
         fixture
             .view
             .set_live(SubagentStatus::Running, Some("a".into()));
@@ -2286,7 +2286,7 @@ async fn completion_before_start_settles_queued_identity_without_touching_runnin
         assert!(items.iter().any(|item| matches!(item, protocol::ConversationItem::SubagentNotice(notice) if notice.submission_id == "b" && notice.message != "still running a")));
         // A later accepted queued operation fails before start after A has
         // actually ended. Its terminal status must replace the old live A.
-        fixture.view.admission.set_queue(None, None, false, false);
+        fixture.view.admission.set_queue(None, None, false, false, None);
         *fixture.view.shown_segment.lock().unwrap() = Some("c".into());
         assert!(
             apply_child_event(
@@ -2556,7 +2556,7 @@ async fn stale_terminal_does_not_publish_the_new_running_snapshot() {
         install_resident(&fixture, "aa", "new").await;
         let mut events = fixture.handle.subscribe().unwrap();
         while events.try_recv().is_ok() {}
-        fixture.view.admission.set_queue(Some("new".into()), None, false, false);
+        fixture.view.admission.set_queue(Some("new".into()), None, false, false, None);
         fixture.view.set_live(SubagentStatus::Running, Some("new".into()));
         *fixture.view.shown_segment.lock().unwrap() = Some("old".into());
         let settle = if before_start { settle_before_start_status } else { settle_segment_status };
