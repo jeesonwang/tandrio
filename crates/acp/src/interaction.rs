@@ -109,18 +109,15 @@ impl AcpInteraction {
         )
     }
 
-    fn open_key(&self) -> String {
+    fn open_key(&self) -> (String, Option<Arc<dyn InteractionNotifier>>) {
         let key = format!("elicitation:{}", self.fresh_id());
-        if let Some(notifier) = self.notifier.lock().expect("interaction notifier").clone() {
-            notifier.opened(&key);
-        }
-        key
+        let notifier = self.notifier.lock().expect("interaction notifier").clone();
+        if let Some(notifier) = &notifier { notifier.opened(&key); }
+        (key, notifier)
     }
 
-    fn close_key(&self, key: &str) {
-        if let Some(notifier) = self.notifier.lock().expect("interaction notifier").clone() {
-            notifier.closed(key);
-        }
+    fn close_key(&self, key: &str, notifier: Option<Arc<dyn InteractionNotifier>>) {
+        if let Some(notifier) = notifier { notifier.closed(key); }
     }
 
     async fn request(
@@ -174,7 +171,7 @@ impl AcpInteraction {
             });
         }
         let snapshot = self.snapshot_turns();
-        let key = self.open_key();
+        let (key, notifier) = self.open_key();
         let params = json!({
             "mode": "form",
             "message": message,
@@ -183,7 +180,7 @@ impl AcpInteraction {
         });
         let validate_cancel = cancel.clone();
         let result = self.request(params, cancel).await;
-        self.close_key(&key);
+        self.close_key(&key, notifier);
         let value = result?;
         if !self.turns_live(&snapshot) || self.shutdown.is_cancelled() {
             return Err(InteractionError::Cancelled);
@@ -229,7 +226,7 @@ impl AcpInteraction {
             });
         }
         let snapshot = self.snapshot_turns();
-        let key = self.open_key();
+        let (key, notifier) = self.open_key();
         let params = json!({
             "mode": "url",
             "message": message,
@@ -238,7 +235,7 @@ impl AcpInteraction {
             "url": url,
         });
         let result = self.request(params, cancel).await;
-        self.close_key(&key);
+        self.close_key(&key, notifier);
         let value = match result {
             Ok(value) => value,
             Err(error) => {
@@ -409,6 +406,11 @@ impl InteractionHandle for AcpInteraction {
             .is_some_and(|turn| turn.generation == generation)
         {
             turns.remove(&key);
+            if turns.is_empty() {
+                // No later request can borrow this finished turn. Requests
+                // already open retain their own exact notifier until close.
+                self.notifier.lock().expect("interaction notifier").take();
+            }
         }
     }
 
@@ -565,5 +567,79 @@ fn map_error(error: InteractionError) -> McpInteractionError {
     match error {
         InteractionError::Cancelled => McpInteractionError::Cancelled,
         _ => McpInteractionError::Failed("interaction failed".into()),
+    }
+}
+
+#[cfg(test)]
+mod source_owner_tests {
+    use super::*;
+
+    struct RecordingNotifier {
+        source: Arc<shell::PresentationSource>,
+        calls: Arc<Mutex<Vec<(String, bool)>>>,
+    }
+    impl InteractionNotifier for RecordingNotifier {
+        fn opened(&self, _: &str) {
+            self.calls.lock().unwrap().push((self.source.display_source().owner.turn_id.clone().unwrap(), true));
+        }
+        fn closed(&self, _: &str) {
+            self.calls.lock().unwrap().push((self.source.display_source().owner.turn_id.clone().unwrap(), false));
+        }
+    }
+
+    #[tokio::test]
+    async fn paid_source_interaction_request_keeps_its_notifier_across_new_turn_and_clear() {
+        let home = tempfile::tempdir().unwrap();
+        let storage = crate::SessionStorageLayout { root: home.path().to_path_buf() };
+        let shutdown = CancellationToken::new();
+        let gateway = crate::Gateway::new(Arc::new(crate::ShellSessionFactory::new(storage.clone())), crate::AcpServerOptions {
+            limits: crate::ServerLimits::default(), storage,
+            workspace: crate::WorkspaceProfile { namespace: "source-notifier".into(), writable_roots: vec![] },
+            shutdown: shutdown.clone(),
+        });
+        let budget = ContentBudget::new(32, 64 * 1024);
+        let admission = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate {
+            workspace_bytes: 0, retained_growth: 0,
+        }).unwrap();
+        let (sender, mut receiver) = shell::session_event_channel();
+        sender.bind_identity("session", "executor", &home.path().join("identity"), 7);
+        let sender = sender.with_policy(shell::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        let interaction = AcpInteraction::new(Arc::new(SessionPermit::default()), gateway.peer(), gateway.connection_id(),
+            Value::Null, shutdown.clone(), budget.clone());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let owner = |turn: &str| ExecutionOwner { session_id: "session".into(), executor_id: Some("executor".into()), turn_id: Some(turn.into()) };
+        sender.set_turn("A");
+        sender.send(shell::SessionEvent::Notice { text: "A".into() }).unwrap();
+        receiver.recv().await.unwrap();
+        let a = receiver.last_source().unwrap();
+        let weak_a = Arc::downgrade(&a);
+        receiver.finish_write();
+        interaction.bind_turn(&owner("A"), 1, &CancellationToken::new());
+        interaction.attach_notifier(Arc::new(RecordingNotifier { source: a, calls: calls.clone() }));
+        let (key_a, request_a) = interaction.open_key();
+        sender.set_turn("B");
+        sender.send(shell::SessionEvent::Notice { text: "B".into() }).unwrap();
+        receiver.recv().await.unwrap();
+        let b = receiver.last_source().unwrap();
+        let weak_b = Arc::downgrade(&b);
+        receiver.finish_write();
+        interaction.bind_turn(&owner("B"), 2, &CancellationToken::new());
+        interaction.attach_notifier(Arc::new(RecordingNotifier { source: b, calls: calls.clone() }));
+        interaction.clear_turn(&owner("A"), 1);
+        assert!(weak_a.upgrade().is_some(), "old request remains a real source owner after its cache is replaced");
+        let (key_b, request_b) = interaction.open_key();
+        interaction.close_key(&key_a, request_a);
+        assert!(weak_a.upgrade().is_none(), "old source retires only when its actual request owner closes");
+        interaction.clear_turn(&owner("B"), 1);
+        assert!(interaction.notifier.lock().unwrap().is_some(), "stale clear cannot remove B's callback");
+        interaction.clear_turn(&owner("B"), 2);
+        assert!(interaction.notifier.lock().unwrap().is_none());
+        assert!(weak_b.upgrade().is_some(), "B request still owns its source after cache retirement");
+        interaction.close_key(&key_b, request_b);
+        assert!(weak_b.upgrade().is_none());
+        assert_eq!(*calls.lock().unwrap(), vec![("A".into(), true), ("B".into(), true), ("A".into(), false), ("B".into(), false)]);
+        drop((interaction, sender, receiver, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+        shutdown.cancel();
     }
 }

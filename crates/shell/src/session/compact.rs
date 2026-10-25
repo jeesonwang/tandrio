@@ -181,7 +181,7 @@ pub async fn compact_chat(
             kind: CompactFailKind::Transient,
         });
     }
-    let (id, source) = match ctx.events.display_id(protocol::DisplayKind::Compaction) {
+    let (id, source, reservation) = match ctx.events.display_id(protocol::DisplayKind::Compaction) {
         Ok(pair) => pair,
         Err(message) => {
             return Ok(CompactOutcome::Failed {
@@ -191,7 +191,7 @@ pub async fn compact_chat(
         }
     };
     let epoch = ctx.events.history_epoch();
-    if let Err(fault) = deliver_compaction(
+    if let Err(fault) = deliver_compaction_reserved(
         ctx,
         cancel,
         SessionEvent::CompactionStarted {
@@ -199,6 +199,7 @@ pub async fn compact_chat(
             source,
             epoch,
         },
+        reservation,
     ) {
         return Ok(CompactOutcome::Failed {
             message: notify_message(fault).into(),
@@ -404,13 +405,26 @@ fn deliver_compaction(
     cancel: &CancellationToken,
     event: SessionEvent,
 ) -> Result<(), CompactionNotifyFault> {
+    deliver_compaction_reserved(ctx, cancel, event, None)
+}
+
+fn deliver_compaction_reserved(
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    event: SessionEvent,
+    reservation: Option<protocol::ContentReservation>,
+) -> Result<(), CompactionNotifyFault> {
     if let Err(fault) = scripted_notify_fault(&ctx.executor_session_id) {
         if fault == CompactionNotifyFault::Budget {
             fail_content_budget(ctx, cancel);
         }
         return Err(fault);
     }
-    match ctx.events.send(event) {
+    let sent = match reservation {
+        Some(hold) => ctx.events.send_with_reservations(event, vec![hold]),
+        None => ctx.events.send(event),
+    };
+    match sent {
         Ok(()) => Ok(()),
         Err(SessionSendError::Budget(_)) => {
             fail_content_budget(ctx, cancel);

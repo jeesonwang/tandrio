@@ -13,7 +13,7 @@ mod events;
 pub(crate) use events::event_payload_bytes;
 mod processing;
 pub use processing::{
-    ChildCompletionAdmission, EventPresentation, PresentationAssociation, EventProcessingAdmission, EventProcessingEstimate, EventRetainedOwner,
+    ChildCompletionAdmission, EventPresentation, PresentationAssociation, PresentationSource, EventProcessingAdmission, EventProcessingEstimate, EventRetainedOwner,
 };
 mod handle;
 mod mentions;

@@ -154,6 +154,11 @@ pub struct ContentReservation {
 }
 
 impl ContentReservation {
+    /// Identity check for transferring an already paid owner between consumers.
+    pub fn belongs_to(&self, budget: &Arc<ContentBudget>) -> bool {
+        Arc::ptr_eq(&self.budget, budget)
+    }
+
     pub fn items(&self) -> usize {
         self.items
     }

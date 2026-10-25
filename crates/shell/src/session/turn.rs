@@ -1217,7 +1217,7 @@ pub(crate) async fn drain_sample(
                         }
                     }
                     if matches!(event, SamplingEvent::ReasoningDelta { .. }) && !opened_thought {
-                        if let Ok((id, source)) = events.display_id(protocol::DisplayKind::Thought)
+                        if let Ok((id, source, reservation)) = events.display_id(protocol::DisplayKind::Thought)
                         {
                             if let Some(out) = deliver_session(
                                 events,
@@ -1229,10 +1229,15 @@ pub(crate) async fn drain_sample(
                                     kind: protocol::DisplayKind::Thought,
                                     source,
                                 },
-                                Vec::new(),
+                                reservation.into_iter().collect(),
                             ) {
                                 return out;
                             }
+                        }
+                        if events.budget_failed() {
+                            sampler.cancel(request_id);
+                            cancel.cancel();
+                            return SampleOut::Outcome(TurnOutcome::Error { message: "content budget exceeded".into() });
                         }
                         opened_thought = true;
                     } else if !matches!(
@@ -1311,7 +1316,7 @@ fn flush_text(
 ) -> Option<SampleOut> {
     let held = pending_text.take()?;
     if !*opened_text && events.is_reliable() {
-        if let Ok((id, source)) = events.display_id(protocol::DisplayKind::Assistant) {
+        if let Ok((id, source, reservation)) = events.display_id(protocol::DisplayKind::Assistant) {
             if let Some(out) = deliver_session(
                 events,
                 sampler,
@@ -1322,10 +1327,15 @@ fn flush_text(
                     kind: protocol::DisplayKind::Assistant,
                     source,
                 },
-                Vec::new(),
+                reservation.into_iter().collect(),
             ) {
                 return Some(out);
             }
+        }
+        if events.budget_failed() {
+            sampler.cancel(request_id);
+            cancel.cancel();
+            return Some(SampleOut::Outcome(TurnOutcome::Error { message: "content budget exceeded".into() }));
         }
         *opened_text = true;
     }

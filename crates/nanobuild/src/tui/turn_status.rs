@@ -173,6 +173,7 @@ impl TurnStatus {
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptStarted { .. }
             | SessionEvent::PromptSteered { .. }
+            | SessionEvent::PromptCompletedBeforeStart { .. }
             | SessionEvent::PromptQueueState { .. }
             | SessionEvent::Usage { .. }
             | SessionEvent::CompactionCompleted { .. }
@@ -645,6 +646,19 @@ fn rgb(c: (u8, u8, u8)) -> Color {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paid_source_before_start_terminal_keeps_running_status() {
+        let started = Instant::now();
+        let mut status = TurnStatus::default();
+        status.begin_turn(started);
+        status.apply_event(&SessionEvent::TextDelta { text: "current".into() }, started);
+        status.apply_event(&SessionEvent::PromptCompletedBeforeStart {
+            prompt_id: "queued".into(), outcome: shell::TurnOutcome::Cancelled,
+        }, started);
+        assert_eq!(status.turn_started_at, Some(started));
+        assert_eq!(status.activity.as_ref().unwrap().kind, ActivityKind::Responding);
+    }
+
     use std::time::Duration;
 
     use shell::{SessionEvent, SessionOperation, TurnOutcome};

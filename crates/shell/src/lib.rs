@@ -15,7 +15,7 @@ pub use session::{
     sampler_config_from_route, script_compaction_notify_faults, session_event_channel,
     ChangesError, ChangesLedger, ChildCompletionAdmission, ClientSubmission, CommittedConfig,
     CompactPolicy, CompactionNotifyFault, CompactionSummaryOp, CompactionTerminal,
-    EventDeliveryPolicy, EventPresentation, PresentationAssociation, EventProcessingAdmission, EventProcessingEstimate, EventRetainedOwner,
+    EventDeliveryPolicy, EventPresentation, PresentationAssociation, PresentationSource, EventProcessingAdmission, EventProcessingEstimate, EventRetainedOwner,
     EventWriteToken, ExtensionOperationKind, ExtensionOps, ExtensionServerStatus,
     ExtensionSnapshot, FollowUpRoute, InjectTestPause, NoticeAnnounceHold, NoticePublishHold,
     PendingTurnTransition, PermissionMode, QueuedKind, QueuedPromptView, RestoredQueueItem,

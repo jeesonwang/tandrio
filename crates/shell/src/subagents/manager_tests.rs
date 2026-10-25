@@ -151,7 +151,8 @@ async fn terminal_notice_does_not_clear_actor_admission() {
         "aa",
         "a",
         SubagentNoticeStatus::Completed,
-        None, None);
+        None, SettlementFunding { workspace: None, source: None },
+    );
 
     let actor_key = fixture.view.admission.running_key();
     let status = *fixture.view.live_status.lock().unwrap();
@@ -184,7 +185,8 @@ async fn terminal_publication_waits_for_snapshot_readers() {
                 "aa",
                 "a",
                 SubagentNoticeStatus::Completed,
-                None, None);
+                None, SettlementFunding { workspace: None, source: None },
+    );
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         // lookup/list hold this state lock while reading the live id and status.
@@ -306,7 +308,8 @@ async fn stop_keeps_the_submission_id_of_a_turn_already_queued() {
         "aa",
         "new",
         SubagentNoticeStatus::Completed,
-        None, None);
+        None, SettlementFunding { workspace: None, source: None },
+    );
     fixture
         .manager
         .shared
@@ -577,7 +580,8 @@ async fn terminal_summary_follows_the_current_segment() {
         "aa",
         "seg",
         SubagentNoticeStatus::Completed,
-        Some(("finished segment".into(), false)), None);
+        Some(("finished segment".into(), false)), SettlementFunding { workspace: None, source: None },
+    );
     let current = fixture.manager.lookup("aa").expect("current");
     assert_eq!(current.message.as_deref(), Some("finished segment"));
     assert!(!current.result_truncated);
@@ -595,7 +599,8 @@ async fn terminal_summary_follows_the_current_segment() {
         "aa",
         "seg",
         SubagentNoticeStatus::Failed,
-        Some(("stale failure".into(), true)), None);
+        Some(("stale failure".into(), true)), SettlementFunding { workspace: None, source: None },
+    );
     let kept = fixture.manager.lookup("aa").expect("newer segment");
     fixture.stop().await;
     assert_eq!(kept.submission_id.as_deref(), Some("next"));
@@ -2401,6 +2406,8 @@ async fn child_terminal_reuses_exact_workspace_through_supervisor_receipt() {
                 budget.clone(),
                 admission.clone(),
             ));
+        parent_sender.bind_identity(&fixture.handle.session_id(), &fixture.handle.session_id(),
+            &fixture._dir.path().join("parent.jsonl"), 0);
         let mut parent_events = fixture.handle.subscribe().unwrap();
         let context =
             crate::ChildCompletionAdmission::new(admission.clone(), "aa", "child-native").unwrap();
@@ -2476,6 +2483,11 @@ async fn child_terminal_reuses_exact_workspace_through_supervisor_receipt() {
                     ..
                 }
             ));
+            let source_owner = parent_events.last_source().expect("root source owner");
+            let presentation = parent_events.processing_presentation(parent_events.last_write_token()).unwrap();
+            assert!(Arc::ptr_eq(&source_owner, presentation.root_source.as_ref().unwrap()),
+                "normal, buffered and stop-drain keep the preaccepted root Arc");
+            assert_eq!(source_owner.display_source().owner.session_id, fixture.handle.session_id());
             let token = parent_events.last_write_token().unwrap();
             let workspace = parent_events
                 .processing_workspace(Some(token))
@@ -2549,7 +2561,7 @@ async fn stale_terminal_does_not_publish_the_new_running_snapshot() {
         *fixture.view.shown_segment.lock().unwrap() = Some("old".into());
         let settle = if before_start { settle_before_start_status } else { settle_segment_status };
         settle(&fixture.manager.shared, &fixture.view, "aa", "old",
-            SubagentNoticeStatus::Completed, Some(("old result".into(), false)), None);
+            SubagentNoticeStatus::Completed, Some(("old result".into(), false)), SettlementFunding { workspace: None, source: None });
         let mut updates = Vec::new();
         while let Ok(event) = events.try_recv() {
             if matches!(event, SessionEvent::SubagentUpdated { .. }) { updates.push(event); }
@@ -2664,6 +2676,7 @@ async fn accepted_source_keeps_paid_presentation_after_live_metadata_grows() {
     let first = events.recv().await.unwrap();
     let token = events.last_write_token().unwrap();
     let presentation = events.processing_presentation(Some(token)).unwrap();
+    let accepted_source = events.last_source();
     let accepted = presentation.associations[0].clone();
     let workspace = events.processing_workspace(Some(token)).unwrap();
     {
@@ -2681,7 +2694,7 @@ async fn accepted_source_keeps_paid_presentation_after_live_metadata_grows() {
         resident: true, reloadable: true, message: Some("done".into()), result_truncated: false, cancellable: false,
     }};
     let source = workspace.take(1, crate::session::event_payload_bytes(&terminal)).unwrap();
-    fixture.manager.shared.parent.events.send_prepaid(terminal, workspace.clone(), source).unwrap();
+    fixture.manager.shared.parent.events.send_prepaid(terminal, workspace.clone(), source, accepted_source).unwrap();
     assert!(matches!(events.recv().await, Some(SessionEvent::SubagentStatusChanged { .. })));
     let terminal_presentation = events.processing_presentation(events.last_write_token()).unwrap();
     assert!(Arc::ptr_eq(&accepted, &terminal_presentation.associations[0]));

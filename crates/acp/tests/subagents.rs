@@ -2216,6 +2216,8 @@ async fn fix1_child_discard_case(flavor: ProtocolFlavor, native: bool, fail_writ
             .get("result")
             .is_some());
     }
+    assert!(r.content_bytes() > 0, "the explicit frozen sender still owns paid source identity after close");
+    drop(sender);
     assert_eq!(r.content_bytes(), 0);
 }
 
@@ -2421,6 +2423,8 @@ async fn fix1_v1_unread_root_survives_failure_exit() {
     })
     .await
     .expect("close refunded an already-dequeued root body that was never written");
+    assert!(r.content_bytes() > 0, "frozen sender retains the actual source until its final use ends");
+    drop(sender);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while r.content_bytes() != 0 {
             tokio::task::yield_now().await;
@@ -2645,6 +2649,8 @@ async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
     })
     .await
     .expect("close dropped already-dequeued root bodies after outbound budget rejection");
+    assert!(r.content_bytes() > 0, "frozen sender retains the actual source until its final use ends");
+    drop(sender);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while r.content_bytes() != 0 {
             tokio::task::yield_now().await;
@@ -4822,6 +4828,8 @@ async fn task3b_small_budget_persistent_append_stops_input_and_recovers_once() {
     rig.collect().await;
     assert_eq!(count_wire(&rig.trace().frames, &marker), 1);
     assert_eq!(count_journal(&handle.session_path(), &marker), 1);
+    assert!(rig.content_bytes() > 0, "the explicit frozen sender still owns paid source identity after close");
+    drop(sender);
     assert_eq!(rig.content_bytes(), 0);
 }
 
@@ -4965,7 +4973,9 @@ async fn task3b_dropped_close_keeps_exact_pending_envelope_and_tickets() {
             count_wire(&rig.trace().frames, "CLOSE_DROP_BODY"),
             usize::from(!failed)
         );
-        assert_eq!(rig.content_bytes(), 0);
+        assert!(rig.content_bytes() > 0, "the explicit frozen sender still owns paid source identity after close");
+    drop(sender);
+    assert_eq!(rig.content_bytes(), 0);
     }
 }
 
@@ -5002,6 +5012,8 @@ async fn task3b_partial_terminal_preserves_wire_title_and_full_updates() {
             assert!(rig.trace().frames.iter().filter(|f| f["params"]["update"]["title"].as_str().is_some_and(|title| title.contains("PRESERVED_CHILD_TITLE"))).count() >= 2);
         }
         rig.gateway().lifecycle().session(&root).unwrap().close().await.unwrap();
-        assert_eq!(rig.content_bytes(), 0);
+        assert!(rig.content_bytes() > 0, "the explicit frozen sender still owns paid source identity after close");
+    drop(sender);
+    assert_eq!(rig.content_bytes(), 0);
     }
 }

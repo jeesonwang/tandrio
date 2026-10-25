@@ -842,9 +842,6 @@ impl SessionActor {
         {
             Ok(mut accepted) => {
                 completion.commit();
-                if let Some(run_completion) = run_completion {
-                    run_completion.commit();
-                }
                 accepted.prompt_id = queued.prompt_id.clone();
                 if let Some(accepted_to) = queued.accepted_to.take() {
                     if accepted_to.send(Ok(accepted)).is_err() {
@@ -864,16 +861,27 @@ impl SessionActor {
                         TurnRequest::Skill { original_input, .. } => original_input.clone(),
                     };
                     let prompt_id = queued.prompt_id.clone();
+                    if !self.turn_ctx.events.bind_local_completion(&prompt_id) {
+                        if self.local_hold.as_deref() == Some(prompt_id.as_str()) {
+                            self.local_hold = None;
+                        }
+                        let outcome = TurnOutcome::Error { message: "completion source unavailable".into() };
+                        self.complete_before_start(&prompt_id, &outcome);
+                        let _ = queued.respond_to.send(outcome);
+                        return;
+                    }
                     if self.local_hold.is_none() {
                         self.local_hold = Some(prompt_id.clone());
                     }
-                    self.turn_ctx.events.bind_local_completion(&prompt_id);
                     let _ = self.turn_ctx.events.send(SessionEvent::PromptStarted {
                         prompt_id: prompt_id.clone(),
                         text: echo,
                         skill_name: None,
                     });
                     if queued.release_to_turn {
+                        if let Some(run_completion) = run_completion {
+                            run_completion.commit();
+                        }
                         self.queued.push_back(QueuedPrompt {
                             prompt_id: format!("{prompt_id}-run"),
                             request: queued.request,
@@ -1390,10 +1398,13 @@ impl SessionActor {
             self.next_turn_generation = self.next_turn_generation.saturating_add(1);
             value
         };
-        if self.turn_ctx.events.is_reliable() {
-            self.turn_ctx
-                .events
-                .set_turn_generation(&prompt_id, generation);
+        if self.turn_ctx.events.is_reliable()
+            && !self.turn_ctx.events.set_turn_generation(&prompt_id, generation)
+        {
+            let outcome = TurnOutcome::Error { message: "completion source unavailable".into() };
+            self.complete_before_start(&prompt_id, &outcome);
+            let _ = respond_to.send(outcome);
+            return false;
         }
         let (text, skill_name) = match request {
             TurnRequest::Prompt { text, .. } => (text.clone(), None),

@@ -626,7 +626,7 @@ impl SessionCell {
                             event,
                             rx.last_write_token(),
                             rx.processing_workspace(rx.last_write_token()),
-                            rx.processing_presentation(rx.last_write_token()),
+                            rx.processing_presentation(rx.last_write_token()), rx.processing_source(rx.last_write_token()),
                         ));
                     }
                     admit_held_batch(self, &self.inner, rx, tickets, held).await;
@@ -1433,7 +1433,7 @@ impl SessionCell {
                         event,
                         rx.last_write_token(),
                         rx.processing_workspace(rx.last_write_token()),
-                            rx.processing_presentation(rx.last_write_token()),
+                            rx.processing_presentation(rx.last_write_token()), rx.processing_source(rx.last_write_token()),
                     ))
                 } else {
                     idle_pump.idle.store(true, Ordering::SeqCst);
@@ -1441,14 +1441,14 @@ impl SessionCell {
                     tokio::select! {biased;
                         command=commands.recv()=>{match command{Some(V1PumpCommand::Finished(tokens))=>{if unconfirmed.is_none(){for token in tokens{rx.finish_write_token(token);}}},Some(V1PumpCommand::Unconfirmed{tickets,pending})=>{merge_tickets(&mut unconfirmed,tickets);returned.extend(pending);break;},Some(V1PumpCommand::Returned(events))=>returned.extend(events),None=>break,}continue;},
                         _=inner.pump_stop.cancelled(),if inner.v1_active.lock().expect("v1 active").is_none()=>break,
-                        event=rx.recv(),if !stream_closed=>{if event.is_none(){stream_closed=true;inner.v1_active.lock().expect("v1 active").take();}event.map(|event|DequeuedEvent::new(event, rx.last_write_token(), rx.processing_workspace(rx.last_write_token()), rx.processing_presentation(rx.last_write_token())))},
+                        event=rx.recv(),if !stream_closed=>{if event.is_none(){stream_closed=true;inner.v1_active.lock().expect("v1 active").take();}event.map(|event|DequeuedEvent::new(event, rx.last_write_token(), rx.processing_workspace(rx.last_write_token()), rx.processing_presentation(rx.last_write_token()), rx.processing_source(rx.last_write_token())))},
                     }
                 };
                 if event.is_some() {
                     idle_pump.idle.store(false, Ordering::SeqCst);
                 }
                 let Some(DequeuedEvent {
-                    mut event, token, ..
+                    mut event, token, source: _source, ..
                 }) = event
                 else {
                     continue;
@@ -1483,7 +1483,7 @@ impl SessionCell {
                                             event,
                                             token,
                                             rx.processing_workspace(token),
-                                        rx.processing_presentation(token),
+                                        rx.processing_presentation(token), rx.processing_source(token),
                                         ));
                                         merge_tickets(&mut unconfirmed, tickets);
                                         break 'event true;
@@ -1521,7 +1521,7 @@ impl SessionCell {
                                         event,
                                         token,
                                         rx.processing_workspace(token),
-                                        rx.processing_presentation(token),
+                                        rx.processing_presentation(token), rx.processing_source(token),
                                     ));
                                     merge_tickets(&mut unconfirmed, pending);
                                     break 'event true;
@@ -1534,7 +1534,7 @@ impl SessionCell {
                                     event,
                                     token,
                                     rx.processing_workspace(token),
-                                        rx.processing_presentation(token),
+                                        rx.processing_presentation(token), rx.processing_source(token),
                                 )) {
                                     Ok(()) => break 'event false,
                                     Err(error) => event = error.0.event,
@@ -1575,7 +1575,7 @@ impl SessionCell {
                                     event,
                                     token,
                                     rx.processing_workspace(token),
-                                        rx.processing_presentation(token),
+                                        rx.processing_presentation(token), rx.processing_source(token),
                                 ));
                                 break 'event true;
                             }
@@ -1668,7 +1668,7 @@ impl SessionCell {
                                     event,
                                     token,
                                     rx.processing_workspace(token),
-                                        rx.processing_presentation(token),
+                                        rx.processing_presentation(token), rx.processing_source(token),
                                 ));
                                 if unconfirmed.is_none() {
                                     unconfirmed = Some(std::mem::take(&mut tickets));
@@ -1723,7 +1723,7 @@ impl SessionCell {
                             event,
                             rx.last_write_token(),
                             rx.processing_workspace(rx.last_write_token()),
-                            rx.processing_presentation(rx.last_write_token()),
+                            rx.processing_presentation(rx.last_write_token()), rx.processing_source(rx.last_write_token()),
                         ));
                     }
                 }
@@ -1805,6 +1805,7 @@ impl SessionCell {
                     break;
                 };
                 let token = rx.last_write_token();
+                let _source = rx.processing_source(token);
                 let stop = protocol::with_content_workspace(rx.processing_workspace(token), async {
                     'event: {
                 if let SessionEvent::Notice { text } = &event {
@@ -1837,7 +1838,7 @@ impl SessionCell {
                                 &inner,
                                 ProtocolError::internal("child journal append not confirmed"),
                             );
-                            child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token)));
+                            child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token), rx.processing_source(token)));
                             merge_tickets(&mut child_unconfirmed, child_tickets);
                             break 'event true;
                         }
@@ -1866,7 +1867,7 @@ impl SessionCell {
                         }
                         // Same as the v1 Err arm: keep the envelope until the
                         // suffix has a ticket. Do not Discard or finish early.
-                        child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token)));
+                        child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token), rx.processing_source(token)));
                         merge_tickets(&mut child_unconfirmed, pending);
                         break 'event true;
                     }
@@ -3168,6 +3169,7 @@ struct DequeuedEvent {
     token: Option<EventWriteToken>,
     workspace: Option<Arc<protocol::ContentWorkspace>>,
     presentation: Option<Arc<shell::EventPresentation>>,
+    source: Option<Arc<shell::PresentationSource>>,
     /// Exact admitted prefix, owned here across cancellation of close.
     writes: Vec<WriteTicket>,
     admitted: bool,
@@ -3178,12 +3180,14 @@ impl DequeuedEvent {
         token: Option<EventWriteToken>,
         workspace: Option<Arc<protocol::ContentWorkspace>>,
         presentation: Option<Arc<shell::EventPresentation>>,
+        source: Option<Arc<shell::PresentationSource>>,
     ) -> Self {
         Self {
             event,
             token,
             workspace,
             presentation,
+            source,
             writes: Vec::new(),
             admitted: false,
         }
@@ -3196,6 +3200,7 @@ struct EventHold<'a> {
     pump: mpsc::UnboundedSender<V1PumpCommand>,
     reads: Vec<EventWriteToken>,
     workspace: Option<Arc<protocol::ContentWorkspace>>,
+    source: Option<Arc<shell::PresentationSource>>,
     failed: Option<Vec<WriteTicket>>,
 }
 
@@ -3233,6 +3238,7 @@ impl<'a> EventHold<'a> {
             pump,
             reads: Vec::new(),
             workspace: None,
+            source: None,
             failed: None,
         })
     }
@@ -3688,9 +3694,11 @@ async fn recv_event(events: &mut EventHold<'_>) -> Option<SessionEvent> {
                 event,
                 token,
                 workspace,
+                source,
                 ..
             } = rx.recv().await?;
             events.workspace = workspace;
+            events.source = source;
             if let Some(token) = token {
                 events.reads.push(token);
             }

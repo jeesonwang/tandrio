@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use tools::{SubagentSnapshot, ToolDisplayData};
 
 use super::event_identity::EventIdentity;
+use super::processing::PresentationSource;
 
 use super::commands::{ExtensionOperationKind, TurnKey, TurnPreparation};
 use super::TurnOutcome;
@@ -373,7 +374,7 @@ struct Outbox {
 }
 
 struct Inflight {
-    source: Option<(DisplaySource, u64)>,
+    source: Option<Arc<PresentationSource>>,
     reservations: Vec<ContentReservation>,
     processing: Option<super::processing::ProcessingClaim>,
     outbox_items: usize,
@@ -434,6 +435,7 @@ impl PreparedSessionEvent {
                     .and_then(|claim| claim.completion.as_mut())
                 {
                     lease.committed = true;
+                    if let Some(entry) = lease.entry.as_mut() { entry.start_source = None; }
                 }
                 self.sender
                     .shared
@@ -468,6 +470,10 @@ struct CompletionEntry {
     prompt_id: String,
     epoch: u64,
     generation: Option<u64>,
+    source: Arc<PresentationSource>,
+    /// A separately paid, unpublished slot. Only actual start binds its epoch
+    /// and generation; it is never shared before that one mutation.
+    start_source: Option<Arc<PresentationSource>>,
     workspace: Arc<protocol::ContentWorkspace>,
     presentation: Option<Arc<super::EventPresentation>>,
     _metadata: ContentReservation,
@@ -545,7 +551,8 @@ struct DeliveryShared {
 
 #[derive(Clone)]
 pub struct SessionEventSender {
-    source: Option<(DisplaySource, u64)>,
+    source: Option<Arc<PresentationSource>>,
+    invalid_scope: bool,
     tx: mpsc::UnboundedSender<SessionEvent>,
     pending_tool_output_cost: Arc<AtomicUsize>,
     max_pending_tool_output_cost: usize,
@@ -570,27 +577,49 @@ static NEXT_EVENT_WRITE_TOKEN: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 pub(crate) struct EventSourceAccess(std::sync::Weak<DeliveryShared>);
 impl EventSourceAccess {
-    pub(crate) fn snapshot(&self, budget: &Arc<ContentBudget>) -> Result<Arc<super::processing::PresentationSource>, ()> {
-        let shared = self.0.upgrade().ok_or(())?;
-        let identity = shared.identity.lock().unwrap_or_else(|e| e.into_inner());
-        let hold = budget.try_reserve(0, identity.source_bytes().saturating_add(std::mem::size_of::<super::processing::PresentationSource>() + 2 * std::mem::size_of::<usize>())).map_err(|_| ())?;
-        Ok(Arc::new(super::processing::PresentationSource { source: identity.source(), generation: shared.generation.load(Ordering::SeqCst), _hold: hold }))
+    pub(crate) fn same_channel(&self, other: &Self) -> bool { std::sync::Weak::ptr_eq(&self.0, &other.0) }
+
+    pub(crate) fn snapshot(&self, budget: &Arc<ContentBudget>) -> Result<Arc<PresentationSource>, ()> {
+        self.snapshot_owned(budget, false)
     }
+    pub(crate) fn root_snapshot(&self, budget: &Arc<ContentBudget>) -> Result<Arc<PresentationSource>, ()> {
+        self.snapshot_owned(budget, true)
+    }
+    fn snapshot_owned(&self, budget: &Arc<ContentBudget>, resident: bool) -> Result<Arc<PresentationSource>, ()> {
+        let shared = self.0.upgrade().ok_or(())?;
+        let closed = shared.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *closed { return Err(()); }
+        let mut identity = shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = shared.generation.load(Ordering::SeqCst);
+        if let Some(source) = &identity.presentation_source {
+            if source.source.history_epoch == identity.history_epoch() && source.generation == generation && source.belongs_to(budget) {
+                return Ok(source.clone());
+            }
+        }
+        let hold = budget.try_reserve(0, identity.source_bytes().saturating_add(std::mem::size_of::<PresentationSource>() + 2 * std::mem::size_of::<usize>())).map_err(|_| ())?;
+        let snapshot = Arc::new(PresentationSource { source: identity.source(), generation, _hold: Some(hold) });
+        if resident { identity.activate_source(snapshot.clone()); }
+        Ok(snapshot)
+    }
+
 }
+
+type PendingContent = (
+    EventWriteToken,
+    Vec<ContentReservation>,
+    Option<super::processing::ProcessingClaim>,
+    Option<Arc<PresentationSource>>,
+);
 
 pub struct SessionEventReceiver {
     last_write_token: Option<EventWriteToken>,
-    last_source: Option<(DisplaySource, u64)>,
+    last_source: Option<Arc<PresentationSource>>,
     rx: mpsc::UnboundedReceiver<SessionEvent>,
     pending_tool_output_cost: Arc<AtomicUsize>,
     shared: Arc<DeliveryShared>,
     /// Content reservations for events already dequeued. They stay charged until
     /// [`Self::finish_write`] after the bytes have been written.
-    pending_content: VecDeque<(
-        EventWriteToken,
-        Vec<ContentReservation>,
-        Option<super::processing::ProcessingClaim>,
-    )>,
+    pending_content: VecDeque<PendingContent>,
 }
 
 pub fn session_event_channel() -> (SessionEventSender, SessionEventReceiver) {
@@ -617,6 +646,7 @@ fn session_event_channel_with_limit(
     (
         SessionEventSender {
             source: None,
+            invalid_scope: false,
             tx,
             pending_tool_output_cost: pending_tool_output_cost.clone(),
             max_pending_tool_output_cost,
@@ -676,21 +706,11 @@ impl SessionEventSender {
             } => question_id.len().saturating_add(clipped.unwrap_or(message).len()),
             _ => 0,
         });
-        let (epoch, generation) = if let Some((source, generation)) = &self.source {
-            if source.owner.turn_id.as_deref() != Some(prompt_id) {
-                return Err(());
-            }
-            (source.history_epoch, *generation)
-        } else {
-            (
-                self.shared
-                    .identity
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .history_epoch(),
-                self.shared.generation.load(Ordering::SeqCst),
-            )
-        };
+        if self.invalid_scope { return Err(()); }
+        let generation = if let Some(snapshot) = &self.source {
+            if snapshot.source.owner.turn_id.as_deref() != Some(prompt_id) { return Err(()); }
+            snapshot.generation
+        } else { self.shared.generation.load(Ordering::SeqCst) };
         let entries = self
             .shared
             .completions
@@ -700,7 +720,6 @@ impl SessionEventSender {
         let workspace = loop {
             let entry = cursor.ok_or(())?;
             if entry.prompt_id == prompt_id
-                && entry.epoch == epoch
                 && entry.generation == Some(generation)
             {
                 break entry.workspace.clone();
@@ -742,12 +761,20 @@ impl SessionEventSender {
             EventDeliveryPolicy::ReliablePrepared(budget, _) | EventDeliveryPolicy::ReliableCompletion(budget, _) => budget,
             _ => return Ok(PreparedCompletion { shared: Arc::downgrade(&self.shared), id: None }),
         };
-        let epoch = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner()).history_epoch();
+        let (source, start_source) = {
+            let identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+            let bytes = identity.source_bytes_for_turn(prompt_id).saturating_add(std::mem::size_of::<PresentationSource>() + 2 * std::mem::size_of::<usize>());
+            let before_hold = budget.try_reserve(0, bytes).map_err(|_| ())?;
+            let start_hold = budget.try_reserve(0, bytes).map_err(|_| ())?;
+            (Arc::new(PresentationSource { source: identity.source_for_turn(prompt_id), generation: self.shared.generation.load(Ordering::SeqCst), _hold: Some(before_hold) }),
+             Arc::new(PresentationSource { source: identity.source_for_turn(prompt_id), generation: 0, _hold: Some(start_hold) }))
+        };
+        let epoch = source.source.history_epoch;
         let metadata = budget.try_reserve(0, std::mem::size_of::<CompletionEntry>() + prompt_id.len()).map_err(|_| ())?;
         // Metadata/provider IO runs outside all delivery and completion locks.
         let (workspace, presentation) = match &policy {
             EventDeliveryPolicy::ReliablePrepared(_, admission) => (admission.prepare_completion(prompt_id).map_err(|_| ())?, None),
-            EventDeliveryPolicy::ReliableCompletion(_, admission) => admission.prepare_completion(prompt_id, epoch)?,
+            EventDeliveryPolicy::ReliableCompletion(_, admission) => admission.prepare_completion(prompt_id, &source)?,
             _ => unreachable!("completion policy"),
         };
         let closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
@@ -761,17 +788,11 @@ impl SessionEventSender {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         *entries = Some(Box::new(CompletionEntry { id, prompt_id: prompt_id.to_owned(), epoch, generation: None,
-            workspace, presentation, _metadata: metadata, next: entries.take() }));
+            source, start_source: Some(start_source), workspace, presentation, _metadata: metadata, next: entries.take() }));
         Ok(PreparedCompletion { shared: Arc::downgrade(&self.shared), id: Some(id) })
     }
     pub(crate) fn finish_before_start(&self, prompt_id: &str) {
         let _closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
-        let epoch = self
-            .shared
-            .identity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .history_epoch();
         let mut entries = self
             .shared
             .completions
@@ -780,7 +801,7 @@ impl SessionEventSender {
         let mut cursor = entries.as_deref();
         let mut id = None;
         while let Some(entry) = cursor {
-            if entry.prompt_id == prompt_id && entry.epoch == epoch && entry.generation.is_none() {
+            if entry.prompt_id == prompt_id && entry.generation.is_none() {
                 id = Some(entry.id);
                 break;
             }
@@ -790,50 +811,75 @@ impl SessionEventSender {
             remove_completion(&mut entries, id);
         }
     }
-    pub(crate) fn bind_local_completion(&self, turn: &str) {
-        self.set_turn_generation(turn, self.shared.generation.load(Ordering::SeqCst));
+    pub(crate) fn bind_local_completion(&self, turn: &str) -> bool {
+        self.set_turn_generation(turn, self.shared.generation.load(Ordering::SeqCst))
     }
-    pub fn set_turn_generation(&self, turn: &str, generation: u64) {
-        let _closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
-        let epoch = self
-            .shared
-            .identity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .history_epoch();
-        let mut entries = self
-            .shared
-            .completions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    pub fn set_turn_generation(&self, turn: &str, generation: u64) -> bool {
+        let prepared = matches!(*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()), EventDeliveryPolicy::ReliablePrepared(_, _) | EventDeliveryPolicy::ReliableCompletion(_, _));
+        let closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *closed { return false; }
+        let mut identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.shared.completions.lock().unwrap_or_else(|e| e.into_inner());
         let mut cursor = entries.as_deref_mut();
         while let Some(entry) = cursor {
-            if entry.prompt_id == turn && entry.epoch == epoch && entry.generation.is_none() {
+            if entry.prompt_id == turn && entry.generation == Some(generation) {
+                return self.shared.generation.load(Ordering::SeqCst) == generation
+                    && identity.active_turn() == turn;
+            }
+            if entry.prompt_id == turn && entry.generation.is_none() {
+                // No slot is consumed until all unpublished-owner invariants
+                // hold. Failure cannot clone a new source or rewrite running.
+                if entry.source.source.owner.session_id != identity.session_id()
+                    || entry.source.source.owner.executor_id.as_deref() != Some(identity.executor_id())
+                    || entry.start_source.as_ref().is_none_or(|source| Arc::strong_count(source) != 1 || Arc::weak_count(source) != 0)
+                    || entry.presentation.as_ref().is_some_and(|presentation|
+                        Arc::strong_count(presentation) != 1 || Arc::weak_count(presentation) != 0
+                            || presentation.sources.first().is_none_or(|source| !Arc::ptr_eq(source, &entry.source))) {
+                    return false;
+                }
+                let mut source = entry.start_source.take().expect("unstarted source slot");
+                let unpublished = Arc::get_mut(&mut source).expect("source not published before start");
+                unpublished.source.history_epoch = identity.history_epoch();
+                unpublished.generation = generation;
+                entry.epoch = identity.history_epoch();
                 entry.generation = Some(generation);
-                break;
+                if let Some(presentation) = &mut entry.presentation {
+                    Arc::get_mut(presentation).expect("unpublished completion presentation").sources[0] = source.clone();
+                }
+                entry.source = source.clone();
+                identity.activate_source(source);
+                self.shared.generation.store(generation, Ordering::SeqCst);
+                return true;
             }
             cursor = entry.next.as_deref_mut();
         }
-        drop(entries);
-        self.set_turn(turn);
+        if prepared { return false; }
+        // Native and legacy callers do not accept completion ownership.
+        identity.set_turn(turn);
         self.shared.generation.store(generation, Ordering::SeqCst);
+        true
     }
     pub fn scoped_turn(&self, turn: &str, generation: u64) -> Self {
         let mut sender = self.clone();
-        let mut source = self
-            .shared
-            .identity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .source();
-        source.owner.turn_id = Some(turn.into());
-        sender.source = Some((source, generation));
+        let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(policy, EventDeliveryPolicy::ReliablePrepared(_, _) | EventDeliveryPolicy::ReliableCompletion(_, _)) {
+            sender.source = identity.presentation_source.clone();
+            sender.invalid_scope = sender.source.as_ref().is_none_or(|source|
+                source.source.owner.turn_id.as_deref() != Some(turn) || source.generation != generation);
+        } else {
+            sender.source = Some(Arc::new(PresentationSource {
+                source: identity.source_for_turn(turn), generation, _hold: None,
+            }));
+        }
         sender
     }
 
     pub fn with_policy(self, policy: EventDeliveryPolicy) -> Self {
-        if let EventDeliveryPolicy::ReliableCompletion(_, admission) = &policy {
-            admission.bind_source(EventSourceAccess(Arc::downgrade(&self.shared)));
+        match &policy {
+            EventDeliveryPolicy::ReliableCompletion(_, admission) => admission.bind_source(EventSourceAccess(Arc::downgrade(&self.shared))),
+            EventDeliveryPolicy::ReliablePrepared(budget, admission) => admission.bind_root_source(EventSourceAccess(Arc::downgrade(&self.shared)), budget),
+            _ => {}
         }
         *self
             .shared
@@ -908,15 +954,31 @@ impl SessionEventSender {
             .alloc_tool_display_id(provider_call_id)
     }
 
-    pub fn display_id(&self, kind: DisplayKind) -> Result<(String, DisplaySource), String> {
-        let mut identity = self
-            .shared
-            .identity
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    /// Return an independent event DTO only after its source strings have a
+    /// real owner. The caller carries this reservation into the event channel.
+    pub fn display_id(&self, kind: DisplayKind) -> Result<(String, DisplaySource, Option<ContentReservation>), String> {
+        let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+        if self.invalid_scope || self.source.as_ref().is_some_and(|source|
+            source.source.owner.session_id != identity.session_id()
+                || source.source.owner.executor_id.as_deref() != Some(identity.executor_id())
+                || source.source.owner.turn_id.as_deref() != Some(identity.active_turn())
+                || source.generation != self.shared.generation.load(Ordering::SeqCst)) {
+            return Err("stale display source".into());
+        }
         let id = identity.display_id(kind)?;
+        let reservation = match policy {
+            EventDeliveryPolicy::ReliablePrepared(budget, _) | EventDeliveryPolicy::ReliableCompletion(budget, _) => {
+                let bytes = std::mem::size_of::<SessionEvent>().saturating_add(id.capacity()).saturating_add(identity.source_bytes());
+                Some(budget.try_reserve(1, bytes).map_err(|_| {
+                    self.note_budget_failure();
+                    "content budget exceeded".to_owned()
+                })?)
+            }
+            _ => None,
+        };
         let source = identity.source();
-        Ok((id, source))
+        Ok((id, source, reservation))
     }
 
     pub(crate) fn bind_native_assistant(
@@ -1067,21 +1129,81 @@ impl SessionEventSender {
         // The provider can borrow manager state or read one bounded metadata
         // file. It runs before every delivery/retained/completion lock.
         let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut prepared_child = None;
-        let mut captured_source = None;
-        if inherited_workspace.is_none() && !matches!(event, SessionEvent::TurnEnded { .. } | SessionEvent::PromptCompletedBeforeStart { .. }) {
-            if let EventDeliveryPolicy::ReliableCompletion(budget, admission) = &policy {
-                if crate::subagents::manager::mirrored_child_event(&event) {
-                    let snapshot = match &self.source {
-                        Some((source, generation)) => super::processing::PresentationSource::copy(source, *generation, budget).map_err(|_| ()),
-                        None => EventSourceAccess(Arc::downgrade(&self.shared)).snapshot(budget),
+        if self.invalid_scope { return Err(SessionSendError::Budget(event)); }
+        let mut captured_source = self.source.clone();
+        if let SessionEvent::TurnEnded { prompt_id, .. } | SessionEvent::PromptCompletedBeforeStart { prompt_id, .. } = &event {
+            let before_start = matches!(event, SessionEvent::PromptCompletedBeforeStart { .. });
+            let generation = self.source.as_ref().map_or_else(|| self.shared.generation.load(Ordering::SeqCst), |source| source.generation);
+            let entries = self.shared.completions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cursor = entries.as_deref();
+            while let Some(entry) = cursor {
+                if entry.prompt_id == *prompt_id
+                    && entry.generation == if before_start { None } else { Some(generation) }
+                    && (before_start || self.source.as_ref().is_none_or(|source| source.source.owner.turn_id.as_deref() == Some(prompt_id))) {
+                    captured_source = Some(entry.source.clone());
+                    break;
+                }
+                cursor = entry.next.as_deref();
+            }
+        } else if let Some(source) = &captured_source {
+            // A rewrite within this same running operation changes future
+            // displays, never its already accepted completion slot. A worker
+            // from another generation keeps its original frozen source.
+            let identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+            if source.source.history_epoch != identity.history_epoch()
+                && source.source.owner.session_id == identity.session_id()
+                && source.source.owner.executor_id.as_deref() == Some(identity.executor_id())
+                && source.source.owner.turn_id.as_deref() == Some(identity.active_turn())
+                && source.generation == self.shared.generation.load(Ordering::SeqCst) {
+                captured_source = None;
+            }
+        }
+        let inherited_source = inherited_presentation.as_ref().and_then(|presentation| {
+            let identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+            presentation.sources.iter().chain(presentation.root_source.iter()).find(|source| source.source.owner.session_id == identity.session_id()
+                && source.source.owner.executor_id.as_deref() == Some(identity.executor_id())).cloned()
+        });
+        if inherited_source.is_some() { captured_source = inherited_source; }
+        if captured_source.is_none() {
+            let identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+            captured_source = identity.presentation_source.as_ref().filter(|source|
+                source.source.history_epoch == identity.history_epoch()
+                    && source.generation == self.shared.generation.load(Ordering::SeqCst)).cloned();
+        }
+        if captured_source.is_none() {
+            match &policy {
+                EventDeliveryPolicy::ReliablePrepared(budget, _) | EventDeliveryPolicy::ReliableCompletion(budget, _)
+                    if !(event_is_control(&event) && event_payload_bytes(&event) == 0) => {
+                    captured_source = match EventSourceAccess(Arc::downgrade(&self.shared)).snapshot(budget) {
+                        Ok(source) => Some(source),
+                        Err(()) => return Err(SessionSendError::Budget(event)),
                     };
-                    let Ok(snapshot) = snapshot else { return Err(SessionSendError::Budget(event)); };
-                    prepared_child = match admission.prepare(&event, &snapshot.source, snapshot.generation) {
+                }
+                EventDeliveryPolicy::Reliable(_) => {
+                    let identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+                    captured_source = Some(Arc::new(PresentationSource { source: identity.source(),
+                        generation: self.shared.generation.load(Ordering::SeqCst), _hold: None }));
+                }
+                _ => {}
+            }
+        }
+        if let (Some(source), EventDeliveryPolicy::ReliablePrepared(budget, _) | EventDeliveryPolicy::ReliableCompletion(budget, _)) = (&captured_source, &policy) {
+            if !source.belongs_to(budget) {
+                if source._hold.is_some() { return Err(SessionSendError::Budget(event)); }
+                let bytes = PresentationSource::bytes(&source.source).saturating_add(std::mem::size_of::<PresentationSource>() + 2 * std::mem::size_of::<usize>());
+                let Ok(hold) = budget.try_reserve(0, bytes) else { return Err(SessionSendError::Budget(event)); };
+                captured_source = Some(Arc::new(PresentationSource { source: source.source.clone(), generation: source.generation, _hold: Some(hold) }));
+            }
+        }
+        let mut prepared_child = None;
+        if inherited_workspace.is_none() && !matches!(event, SessionEvent::TurnEnded { .. } | SessionEvent::PromptCompletedBeforeStart { .. }) {
+            if let EventDeliveryPolicy::ReliableCompletion(_, admission) = &policy {
+                if crate::subagents::manager::mirrored_child_event(&event) {
+                    let Some(snapshot) = &captured_source else { return Err(SessionSendError::Budget(event)); };
+                    prepared_child = match admission.prepare(&event, snapshot) {
                         Ok(claim) => claim,
                         Err(()) => return Err(SessionSendError::Budget(event)),
                     };
-                    captured_source = Some(snapshot);
                 }
             }
         }
@@ -1110,16 +1232,7 @@ impl SessionEventSender {
             return Err(SessionSendError::Budget(event));
         }
         let control = event_is_control(&event);
-        let inherited_source = presentation.as_ref().and_then(|presentation| {
-            let identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
-            presentation.sources.iter().find(|source| source.source.owner.session_id == identity.session_id()).cloned()
-        });
-        let source = if let Some(snapshot) = inherited_source.as_ref().or(captured_source.as_ref()) {
-            (snapshot.source.clone(), snapshot.generation)
-        } else { self.source.clone().unwrap_or_else(|| (
-            self.shared.identity.lock().unwrap_or_else(|e| e.into_inner()).source(),
-            self.shared.generation.load(Ordering::SeqCst),
-        )) };
+        let source = captured_source;
         let completion = if let SessionEvent::TurnEnded { prompt_id, .. }
         | SessionEvent::PromptCompletedBeforeStart { prompt_id, .. } = &event
         {
@@ -1132,15 +1245,15 @@ impl SessionEventSender {
             let mut id = None;
             while let Some(entry) = cursor {
                 if entry.prompt_id == *prompt_id
-                    && entry.epoch == source.0.history_epoch
+                    && source.as_ref().is_some_and(|source| entry.epoch == source.source.history_epoch)
                     && entry.generation
                         == if matches!(event, SessionEvent::PromptCompletedBeforeStart { .. }) {
                             None
                         } else {
-                            Some(source.1)
+                            source.as_ref().map(|source| source.generation)
                         }
                     && (matches!(event, SessionEvent::PromptCompletedBeforeStart { .. })
-                        || source.0.owner.turn_id.as_deref() == Some(prompt_id.as_str()))
+                        || source.as_ref().is_some_and(|source| source.source.owner.turn_id.as_deref() == Some(prompt_id.as_str())))
                 {
                     id = Some(entry.id);
                     break;
@@ -1284,7 +1397,6 @@ impl SessionEventSender {
         if !self.acquire_outbox(control, 1, bytes) {
             return Err(SessionSendError::Budget(event));
         }
-        let source = Some(source);
         Ok(PreparedSessionEvent {
             sender: self.clone(),
             event: Some(event),
@@ -1363,15 +1475,18 @@ impl SessionEventSender {
 
 impl WeakSessionEventSender {
     pub(crate) fn frozen_test_sender(&self) -> Option<SessionEventSender> {
+        let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let source = match policy {
+            EventDeliveryPolicy::ReliablePrepared(budget, _) | EventDeliveryPolicy::ReliableCompletion(budget, _) =>
+                EventSourceAccess(Arc::downgrade(&self.shared)).snapshot(&budget).ok()?,
+            _ => Arc::new(PresentationSource {
+                source: self.shared.identity.lock().unwrap_or_else(|e| e.into_inner()).source(),
+                generation: self.shared.generation.load(Ordering::SeqCst), _hold: None,
+            }),
+        };
         Some(SessionEventSender {
-            source: Some((
-                self.shared
-                    .identity
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .source(),
-                self.shared.generation.load(Ordering::SeqCst),
-            )),
+            source: Some(source),
+            invalid_scope: false,
             tx: self.tx.upgrade()?,
             pending_tool_output_cost: self.pending_tool_output_cost.clone(),
             max_pending_tool_output_cost: self.max_pending_tool_output_cost,
@@ -1414,6 +1529,17 @@ impl WeakSessionEventSender {
         }
     }
 
+    pub(crate) fn prepare_notice_source(&self, workspace: Option<&Arc<protocol::ContentWorkspace>>) -> Result<Option<Arc<PresentationSource>>, ()> {
+        let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match policy {
+            EventDeliveryPolicy::ReliablePrepared(budget, _) | EventDeliveryPolicy::ReliableCompletion(budget, _) => {
+                if workspace.is_some_and(|workspace| !workspace.belongs_to(&budget)) { return Err(()); }
+                protocol::with_content_workspace_sync(workspace, || EventSourceAccess(Arc::downgrade(&self.shared)).snapshot(&budget)).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// The caller has paid the independent outer clone before constructing it.
     /// Its exact source token carries the same processing workspace onward.
     pub(crate) fn send_prepaid(
@@ -1421,17 +1547,20 @@ impl WeakSessionEventSender {
         event: SessionEvent,
         workspace: Arc<protocol::ContentWorkspace>,
         source: ContentReservation,
+        source_snapshot: Option<Arc<PresentationSource>>,
     ) -> Result<(), SessionSendError> {
-        self.send_prepaid_with_presentation(event, workspace, source, None)
+        self.send_prepaid_with_presentation(event, workspace, source, None, source_snapshot)
     }
     pub(crate) fn send_prepaid_with_presentation(&self, event: SessionEvent,
         workspace: Arc<protocol::ContentWorkspace>, source: ContentReservation,
-        presentation: Option<Arc<super::EventPresentation>>) -> Result<(), SessionSendError> {
+        presentation: Option<Arc<super::EventPresentation>>,
+        source_snapshot: Option<Arc<PresentationSource>>) -> Result<(), SessionSendError> {
         let Some(tx) = self.tx.upgrade() else {
             return Err(SessionSendError::Closed(event));
         };
         let sender = SessionEventSender {
-            source: None,
+            source: source_snapshot,
+            invalid_scope: false,
             tx,
             pending_tool_output_cost: self.pending_tool_output_cost.clone(),
             max_pending_tool_output_cost: self.max_pending_tool_output_cost,
@@ -1473,6 +1602,7 @@ impl WeakSessionEventSender {
         };
         SessionEventSender {
             source: None,
+            invalid_scope: false,
             tx,
             pending_tool_output_cost: self.pending_tool_output_cost.clone(),
             max_pending_tool_output_cost: self.max_pending_tool_output_cost,
@@ -1493,6 +1623,7 @@ impl WeakSessionEventSender {
         };
         SessionEventSender {
             source: None,
+            invalid_scope: false,
             tx,
             pending_tool_output_cost: self.pending_tool_output_cost.clone(),
             max_pending_tool_output_cost: self.max_pending_tool_output_cost,
@@ -1503,7 +1634,12 @@ impl WeakSessionEventSender {
 }
 
 impl SessionEventReceiver {
-    pub fn last_source(&self) -> Option<(DisplaySource, u64)> {
+    pub fn processing_source(&self, token: Option<EventWriteToken>) -> Option<Arc<PresentationSource>> {
+        let token = token?;
+        self.pending_content.iter().find(|entry| entry.0 == token)?.3.clone()
+    }
+
+    pub fn last_source(&self) -> Option<Arc<PresentationSource>> {
         self.last_source.clone()
     }
 
@@ -1523,7 +1659,12 @@ impl SessionEventReceiver {
     /// Native/child consumers retain this API. Consumers that acknowledge out of
     /// dequeue order must use `finish_write_token` instead.
     pub fn finish_write(&mut self) {
-        self.pending_content.pop_front();
+        if let Some((token, _, _, _)) = self.pending_content.pop_front() {
+            if self.last_write_token == Some(token) && matches!(
+                *self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()),
+                EventDeliveryPolicy::ReliablePrepared(_, _) | EventDeliveryPolicy::ReliableCompletion(_, _)
+            ) { self.last_source = None; }
+        }
     }
 
     pub fn processing_workspace(
@@ -1564,6 +1705,10 @@ impl SessionEventReceiver {
             .position(|entry| entry.0 == token)
         {
             self.pending_content.remove(index);
+            if self.last_write_token == Some(token) && matches!(
+                *self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()),
+                EventDeliveryPolicy::ReliablePrepared(_, _) | EventDeliveryPolicy::ReliableCompletion(_, _)
+            ) { self.last_source = None; }
         }
     }
 
@@ -1590,11 +1735,11 @@ impl SessionEventReceiver {
             .outbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.last_source = inflight.source;
+        self.last_source = inflight.source.clone();
         outbox.items = outbox.items.saturating_sub(inflight.outbox_items);
         outbox.bytes = outbox.bytes.saturating_sub(inflight.outbox_bytes);
         self.pending_content
-            .push_back((token, inflight.reservations, inflight.processing));
+            .push_back((token, inflight.reservations, inflight.processing, inflight.source));
     }
 
     fn release_tool_output(&self, event: &SessionEvent) {
@@ -1642,6 +1787,8 @@ impl Drop for SessionEventReceiver {
         outbox.items = 0;
         outbox.bytes = 0;
         self.pending_content.clear();
+        self.last_source = None;
+        self.shared.identity.lock().unwrap_or_else(|e| e.into_inner()).presentation_source = None;
         // A dead receiver no longer needs the estimator or its retained index.
         // Outstanding prepared/source claims keep their own actual owners.
         self.shared.receiver_dropped.store(true, Ordering::Release);

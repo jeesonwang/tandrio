@@ -1967,14 +1967,15 @@ async fn frozen_child_sender_preserves_actual_old_turn_and_generation_after_new_
     .unwrap();
     rx.recv().await.unwrap();
     let current = rx.last_source().unwrap();
-    assert_eq!(current.0.owner.turn_id.as_deref(), Some("new"));
-    assert_eq!(current.1, 8);
+    assert_eq!(current.display_source().owner.turn_id.as_deref(), Some("new"));
+    assert_eq!(current.generation(), 8);
     rx.finish_write();
     rx.recv().await.unwrap();
     let late = rx.last_source().unwrap();
-    assert_eq!(late.0.owner.turn_id.as_deref(), Some("old"));
-    assert_eq!(late.1, 7);
+    assert_eq!(late.display_source().owner.turn_id.as_deref(), Some("old"));
+    assert_eq!(late.generation(), 7);
     rx.finish_write();
+    assert!(Arc::ptr_eq(&late, &rx.last_source().unwrap()), "legacy last_source remains observable after finish_write");
 }
 
 #[test]

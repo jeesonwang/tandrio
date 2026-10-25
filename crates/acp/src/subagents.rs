@@ -1699,9 +1699,9 @@ mod tests {
         .unwrap();
         for accepted in [true, true, false, false] {
             let event = receiver.recv().await.unwrap();
-            let (source, generation) = receiver.last_source().unwrap();
+            let source = receiver.last_source().unwrap();
             assert_eq!(
-                cursor.accept("child", &source, generation, &event),
+                cursor.accept("child", source.display_source(), source.generation(), &event),
                 accepted
             );
             receiver.finish_write();

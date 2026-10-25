@@ -56,24 +56,34 @@ pub struct PresentationAssociation {
     pub(crate) _holds: Vec<ContentReservation>,
 }
 pub(crate) type PresentationCache = Mutex<Option<Arc<PresentationAssociation>>>;
-pub(crate) struct PresentationSource {
+pub struct PresentationSource {
     pub(crate) source: protocol::DisplaySource,
     pub(crate) generation: u64,
-    pub(crate) _hold: ContentReservation,
+    pub(crate) _hold: Option<ContentReservation>,
+}
+impl std::fmt::Debug for PresentationSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PresentationSource").field("source", &self.source)
+            .field("generation", &self.generation).finish_non_exhaustive()
+    }
 }
 impl PresentationSource {
+    pub fn display_source(&self) -> &protocol::DisplaySource { &self.source }
+    pub fn generation(&self) -> u64 { self.generation }
+    pub(crate) fn belongs_to(&self, budget: &Arc<ContentBudget>) -> bool {
+        self._hold.as_ref().is_some_and(|hold| hold.belongs_to(budget))
+    }
+
     pub(crate) fn bytes(source: &protocol::DisplaySource) -> usize {
         source.owner.session_id.len().saturating_add(source.owner.executor_id.as_ref().map_or(0, String::len))
             .saturating_add(source.owner.turn_id.as_ref().map_or(0, String::len))
     }
-    pub(crate) fn copy(source: &protocol::DisplaySource, generation: u64, budget: &Arc<ContentBudget>) -> Result<Arc<Self>, BudgetExceeded> {
-        let hold = budget.try_reserve(0, Self::bytes(source).saturating_add(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>()))?;
-        Ok(Arc::new(Self { source: source.clone(), generation, _hold: hold }))
-    }
+
 }
 pub struct EventPresentation {
     pub associations: Vec<Arc<PresentationAssociation>>,
     pub(crate) sources: Vec<Arc<PresentationSource>>,
+    pub(crate) root_source: Option<Arc<PresentationSource>>,
     /// Source acceptance order, not a wire receipt: a newly prepared complete
     /// snapshot must fund first metadata before any subsequent cached source.
     pub metadata_changed: Vec<bool>,
@@ -114,6 +124,7 @@ pub struct EventProcessingAdmission {
     retained: Mutex<Retained>,
     estimate: Box<Estimate>,
     root: Mutex<PresentationRootState>,
+    root_source: Mutex<Result<Option<super::events::EventSourceAccess>, ()>>,
     presentation: Mutex<PresentationProviderState>,
     _metadata: ContentReservation,
 }
@@ -143,9 +154,26 @@ impl EventProcessingAdmission {
             retained: Mutex::new(Retained::default()),
             estimate: Box::new(estimate),
             root: Mutex::new(PresentationRootState::Unbound),
+            root_source: Mutex::new(Ok(None)),
             presentation: Mutex::new(PresentationProviderState::Disabled),
             _metadata: metadata,
         }))
+    }
+    pub(crate) fn bind_root_source(&self, source: super::events::EventSourceAccess, budget: &Arc<ContentBudget>) {
+        let mut slot = self.root_source.lock().unwrap_or_else(|e| e.into_inner());
+        if !Arc::ptr_eq(&self.budget, budget) {
+            *slot = Err(());
+            return;
+        }
+        match &*slot {
+            Ok(None) => *slot = Ok(Some(source)),
+            Ok(Some(existing)) if existing.same_channel(&source) => {}
+            _ => *slot = Err(()),
+        }
+    }
+    fn root_source(&self) -> Result<Option<Arc<PresentationSource>>, ()> {
+        let source = self.root_source.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        source.map(|source| source.root_snapshot(&self.budget)).transpose()
     }
     pub(crate) fn set_presentation_root(&self, path: &std::path::Path, native: &str) -> Result<(), ()> {
         let mut root = self.root.lock().unwrap_or_else(|e| e.into_inner());
@@ -177,7 +205,8 @@ impl EventProcessingAdmission {
         }
     }
     fn require_root_dependency(&self) -> Result<(), BudgetExceeded> {
-        if !matches!(*self.root.lock().unwrap_or_else(|e| e.into_inner()), PresentationRootState::Unavailable(_)) { return Ok(()); }
+        if self.root_source.lock().unwrap_or_else(|e| e.into_inner()).is_ok()
+            && !matches!(*self.root.lock().unwrap_or_else(|e| e.into_inner()), PresentationRootState::Unavailable(_)) { return Ok(()); }
         let state = self.budget.snapshot();
         Err(BudgetExceeded { requested_items: 0, requested_bytes: 0,
             items: state.items, bytes: state.bytes, max_items: state.max_items, max_bytes: state.max_bytes })
@@ -338,7 +367,7 @@ impl ChildCompletionAdmission {
     }
     /// Build the actual ancestor chain while source admission can still fail.
     /// Every source snapshot is read now; no construction-time epoch is reused.
-    fn sample(&self, event: &SessionEvent, source: &protocol::DisplaySource, generation: u64)
+    fn sample(&self, event: &SessionEvent, source: &Arc<PresentationSource>)
         -> Result<(SessionEvent, Option<Arc<EventPresentation>>, usize, Vec<ContentReservation>), ()> {
         let budget = &self.processing.budget;
         let depth = self.depth();
@@ -354,36 +383,33 @@ impl ChildCompletionAdmission {
         while let Some(context) = current {
             let presentation = context.local_presentation(&event, inherited.as_deref())?;
             if presentation.is_some() { inherited = presentation; }
-            let snapshot = if sources.is_empty() { PresentationSource::copy(source, generation, budget).map_err(|_| ())? }
+            let snapshot = if sources.is_empty() { source.clone() }
                 else { context.source.lock().unwrap_or_else(|e| e.into_inner()).as_ref().ok_or(())?.snapshot(budget)? };
             let wrapper = std::mem::size_of::<SessionEvent>().saturating_add(context.agent_id.len()).saturating_add(PresentationSource::bytes(&snapshot.source));
             guards.push(budget.try_reserve(0, wrapper).map_err(|_| ())?);
             event = context.wrap_source(event, &snapshot);
             // Each supervisor owns its own clone until the parent's real receipt.
-            fanout = fanout.saturating_add(super::events::event_payload_bytes(&event))
-                .saturating_add(PresentationSource::bytes(&snapshot.source));
+            fanout = fanout.saturating_add(super::events::event_payload_bytes(&event));
             sources.push(snapshot);
             current = context.parent.as_deref();
         }
+        let root_source = self.processing.root_source()?;
         let mut presentation = self.processing.combine_presentation(&event, inherited.as_deref())?;
         if presentation.is_none() {
             let metadata = budget.try_reserve(0, std::mem::size_of::<EventPresentation>() + 2 * std::mem::size_of::<usize>() + depth * std::mem::size_of::<Arc<PresentationSource>>()).map_err(|_| ())?;
-            presentation = Some(Arc::new(EventPresentation { associations: Vec::new(), sources: Vec::new(), metadata_changed: Vec::new(), pending_caches: Vec::new(), _metadata: metadata }));
+            presentation = Some(Arc::new(EventPresentation { associations: Vec::new(), sources: Vec::new(), root_source: None, metadata_changed: Vec::new(), pending_caches: Vec::new(), _metadata: metadata }));
         }
-        Arc::get_mut(presentation.as_mut().expect("presentation")).ok_or(())?.sources = sources;
+        let owned = Arc::get_mut(presentation.as_mut().expect("presentation")).ok_or(())?;
+        owned.sources = sources;
+        owned.root_source = root_source;
         Ok((event, presentation, fanout, guards))
     }
-    pub(crate) fn prepare(&self, event: &SessionEvent, source: &protocol::DisplaySource, generation: u64)
+    pub(crate) fn prepare(&self, event: &SessionEvent, source: &Arc<PresentationSource>)
         -> Result<Option<ProcessingClaim>, ()> {
+        if source.source.owner.session_id != self.native_id || !source.belongs_to(&self.processing.budget) { return Err(()); }
         if !crate::subagents::manager::mirrored_child_event(event) { return Ok(None); }
-        let (sample, presentation, fanout, _guards) = self.sample(event, source, generation)?;
+        let (sample, presentation, fanout, _guards) = self.sample(event, source)?;
         self.processing.prepare_fanout(&sample, presentation, fanout).map_err(|_| ())
-    }
-    fn wrapper_bytes(&self, prompt_id: &str) -> usize {
-        std::mem::size_of::<SessionEvent>()
-            .saturating_add(self.agent_id.len())
-            .saturating_add(self.native_id.len().saturating_mul(2))
-            .saturating_add(prompt_id.len())
     }
     fn wrap_chain(&self, mut event: SessionEvent, presentation: &EventPresentation) -> SessionEvent {
         let mut current = Some(self);
@@ -409,24 +435,24 @@ impl ChildCompletionAdmission {
         presentation.sources.iter().fold(0usize, |total, source| {
             let context = current.expect("validated source chain"); current = context.parent.as_deref();
             payload = payload.saturating_add(std::mem::size_of::<SessionEvent>()).saturating_add(context.agent_id.len()).saturating_add(PresentationSource::bytes(&source.source));
-            total.saturating_add(payload).saturating_add(PresentationSource::bytes(&source.source))
+            total.saturating_add(payload)
         })
     }
-    pub(crate) fn prepare_completion(&self, prompt_id: &str, epoch: u64)
+    pub(crate) fn prepare_completion(&self, prompt_id: &str, source: &Arc<PresentationSource>)
         -> Result<(Arc<ContentWorkspace>, Option<Arc<EventPresentation>>), ()> {
+        if source.source.owner.session_id != self.native_id || !source.belongs_to(&self.processing.budget) { return Err(()); }
         self.processing.require_root_dependency().map_err(|_| ())?;
         let source_bytes = std::mem::size_of::<SessionEvent>().saturating_add(prompt_id.len()).saturating_add(COMPLETION_SOURCE_TEXT_BYTES).saturating_add(COMPLETION_QUESTION_ID_BYTES);
-        let source_guard = self.processing.budget.try_reserve(0, source_bytes.saturating_add(self.wrapper_bytes(prompt_id))).map_err(|_| ())?;
-        let source = protocol::DisplaySource { owner: protocol::ExecutionOwner { session_id: self.native_id.clone(), executor_id: Some(self.native_id.clone()), turn_id: Some(prompt_id.to_owned()) }, history_epoch: epoch };
+        let source_guard = self.processing.budget.try_reserve(0, source_bytes).map_err(|_| ())?;
         let event = SessionEvent::TurnEnded { prompt_id: prompt_id.to_owned(), outcome: super::TurnOutcome::WaitingUser {
             question_id: "q".repeat(COMPLETION_QUESTION_ID_BYTES), message: "\0".repeat(COMPLETION_SOURCE_TEXT_BYTES) } };
-        let (sample, presentation, fanout, guards) = self.sample(&event, &source, 0)?;
+        let (sample, presentation, fanout, guards) = self.sample(&event, source)?;
         drop(sample);
         let presentation = presentation.expect("source chain");
         let processing = completion_peak(prompt_id, |event| {
             (self.processing.estimate)(&self.wrap_chain(event, &presentation), 0, Some(&presentation)).workspace_bytes
         });
-        drop((event, source, source_guard, guards));
+        drop((event, source_guard, guards));
         let workspace = ContentWorkspace::reserve_with_items(&self.processing.budget, self.depth().saturating_add(1),
             processing.saturating_add(source_bytes).saturating_add(fanout)).map_err(|_| ())?;
         Ok((workspace, Some(presentation)))
@@ -747,6 +773,309 @@ mod tests {
 mod completion_tests {
     use super::*;
     use crate::{session_event_channel, EventDeliveryPolicy, TurnOutcome};
+    #[test]
+    fn paid_source_root_binding_reuses_current_and_rejects_wrong_root_budget_or_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |budget| EventProcessingAdmission::new(budget, |_, _| EventProcessingEstimate {
+            workspace_bytes: 1024, retained_growth: 0,
+        }).unwrap();
+        let budget = ContentBudget::new(32, 128 * 1024);
+        let admission = make(budget.clone());
+        let (root, rx) = session_event_channel();
+        root.bind_identity("root-session", "root-executor", &dir.path().join("root"), 4);
+        let root = root.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        let root = root.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        let first = admission.root_source().unwrap().unwrap();
+        let before = budget.snapshot();
+        for _ in 0..20 {
+            assert!(Arc::ptr_eq(&first, &admission.root_source().unwrap().unwrap()));
+        }
+        assert_eq!(budget.snapshot(), before, "children reuse the same root snapshot instead of repeatedly deep cloning IDs");
+        assert_eq!(first.display_source().owner.executor_id.as_deref(), Some("root-executor"));
+        let foreign = ContentBudget::new(32, 128 * 1024);
+        let root = root.with_policy(EventDeliveryPolicy::ReliablePrepared(foreign.clone(), admission.clone()));
+        assert!(admission.root_source().is_err());
+        assert!(root.prepare_completion("invalid").is_err());
+        assert_eq!(budget.snapshot(), before, "wrong budget cannot retire a live root source");
+        drop((root, rx, admission));
+        assert!(budget.snapshot().bytes > 0);
+        drop(first);
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(foreign.snapshot().bytes, 0);
+
+        let budget = ContentBudget::new(32, 128 * 1024);
+        let admission = make(budget.clone());
+        let (root, rx) = session_event_channel();
+        let root = root.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        let (other, other_rx) = session_event_channel();
+        let other = other.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        assert!(admission.root_source().is_err(), "a different delivery root cannot overwrite the original weak binding");
+        assert!(other.prepare_completion("invalid").is_err());
+        drop((root, rx, other, other_rx, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+
+        let budget = ContentBudget::new(32, 128 * 1024);
+        let admission = make(budget.clone());
+        let (root, rx) = session_event_channel();
+        let root = root.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        drop(rx);
+        assert!(admission.root_source().is_err(), "a closed root cannot fund a new child source");
+        drop((root, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn paid_source_started_terminal_keeps_accepted_slot_after_history_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = ContentBudget::new(16, 128 * 1024);
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+            workspace_bytes: 1024, retained_growth: 0,
+        }).unwrap();
+        let (tx, mut rx) = session_event_channel();
+        tx.bind_identity("session", "executor", &dir.path().join("identity"), 4);
+        let tx = tx.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        tx.prepare_completion("rewind").unwrap().commit();
+        assert!(tx.set_turn_generation("rewind", 9));
+        tx.set_history_epoch(5);
+        assert!(tx.set_turn_generation("rewind", 9), "same binding is idempotent and does not restamp the published source");
+        let state = budget.snapshot();
+        let pressure = budget.try_reserve(state.max_items - state.items, state.max_bytes - state.bytes).unwrap();
+        tx.send_turn_ended("rewind", &TurnOutcome::Completed { final_text: "rewound".into() })
+            .expect("the accepted started operation retains its terminal obligation after rewriting history");
+        rx.recv().await.unwrap();
+        let source = rx.last_source().unwrap();
+        assert_eq!(source.display_source().history_epoch, 4);
+        assert_eq!(source.generation(), 9);
+        rx.finish_write();
+        drop((source, pressure, tx, rx, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn paid_source_display_dto_uses_rewritten_epoch_in_same_running_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = ContentBudget::new(16, 128 * 1024);
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+            workspace_bytes: 1024, retained_growth: 0,
+        }).unwrap();
+        let (tx, rx) = session_event_channel();
+        tx.bind_identity("session", "executor", &dir.path().join("identity"), 4);
+        let tx = tx.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        tx.prepare_completion("turn").unwrap().commit();
+        assert!(tx.set_turn_generation("turn", 9));
+        let scoped = tx.scoped_turn("turn", 9);
+        tx.set_history_epoch(5);
+        let (id, source, reservation) = scoped.display_id(protocol::DisplayKind::Thought)
+            .expect("same running generation can produce a new display in rewritten history");
+        assert_eq!(source.history_epoch, 5);
+        assert_eq!(source.owner.executor_id.as_deref(), Some("executor"));
+        drop((id, source, reservation, scoped, tx, rx, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn paid_source_actual_start_and_reads_need_no_new_quota_for_root_or_child() {
+        for child in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let budget = ContentBudget::new(32, 256 * 1024);
+            let admission = EventProcessingAdmission::new(budget.clone(), |event, _| EventProcessingEstimate {
+                workspace_bytes: if matches!(event, SessionEvent::HistoryPosition { .. }) { 0 } else { 1024 },
+                retained_growth: 0,
+            }).unwrap();
+            let session = "native-session".repeat(129);
+            let executor = "actual-executor".repeat(193);
+            let (tx, mut rx) = session_event_channel();
+            tx.bind_identity(&session, &executor, &dir.path().join("identity"), 41);
+            let tx = tx.with_policy(if child {
+                EventDeliveryPolicy::ReliableCompletion(budget.clone(), ChildCompletionAdmission::new(admission.clone(), "agent", &session).unwrap())
+            } else { EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()) });
+            tx.prepare_completion("old").unwrap().commit();
+            assert!(tx.set_turn_generation("old", 70));
+            let old = tx.scoped_turn("old", 70);
+            tx.prepare_completion("queued-new").unwrap().commit();
+            tx.set_history_epoch(42);
+            let state = budget.snapshot();
+            let pressure = budget.try_reserve(state.max_items - state.items, state.max_bytes - state.bytes).unwrap();
+            assert!(tx.set_turn_generation("queued-new", 71), "accepted start consumes its unique prepaid slot");
+            let state = budget.snapshot();
+            let returned_unused = budget.try_reserve(0, state.max_bytes - state.bytes).unwrap();
+            let full = budget.snapshot();
+            assert_eq!(full.bytes, full.max_bytes);
+            assert_eq!(full.items, full.max_items);
+            let new = tx.scoped_turn("queued-new", 71);
+            let clone = new.clone();
+            clone.send(SessionEvent::HistoryPosition { before_assistant_ordinal: 0 }).unwrap();
+            rx.recv().await.unwrap();
+            let first = rx.last_source().unwrap();
+            let token = rx.last_write_token();
+            assert!(Arc::ptr_eq(&first, &rx.processing_source(token).unwrap()));
+            assert!(Arc::ptr_eq(&first, &rx.last_source().unwrap()));
+            let cross_thread = std::thread::spawn({ let source = first.clone(); move || source }).join().unwrap();
+            assert!(Arc::ptr_eq(&first, &cross_thread));
+            assert_eq!(budget.snapshot(), full, "scope, clones, reads, cross-thread transfer and no-output controls allocate no budget");
+            assert_eq!(first.display_source().owner.session_id, session);
+            assert_eq!(first.display_source().owner.executor_id.as_deref(), Some(executor.as_str()));
+            assert_eq!(first.display_source().owner.turn_id.as_deref(), Some("queued-new"));
+            assert_eq!(first.display_source().history_epoch, 42);
+            assert_eq!(first.generation(), 71);
+            rx.finish_write();
+            new.send_turn_ended("queued-new", &TurnOutcome::Cancelled).unwrap();
+            rx.recv().await.unwrap();
+            let terminal = rx.last_source().unwrap();
+            assert!(Arc::ptr_eq(&first, &terminal));
+            if child {
+                let presentation = rx.processing_presentation(rx.last_write_token()).unwrap();
+                assert!(Arc::ptr_eq(&first, &presentation.sources[0]), "completion and actual consumer share the frozen source, including actual executor");
+            }
+            rx.finish_write();
+            old.send_turn_ended("old", &TurnOutcome::Cancelled).unwrap();
+            rx.recv().await.unwrap();
+            let old_source = rx.last_source().unwrap();
+            assert_eq!(old_source.display_source().history_epoch, 41);
+            assert_eq!(old_source.generation(), 70);
+            assert_eq!(old_source.display_source().owner.turn_id.as_deref(), Some("old"));
+            assert!(!Arc::ptr_eq(&first, &old_source));
+            rx.finish_write();
+            drop((pressure, returned_unused, new, clone, old, tx, rx, admission, terminal, old_source));
+            assert!(budget.snapshot().bytes >= session.len() + executor.len());
+            drop(first);
+            assert!(budget.snapshot().bytes >= session.len() + executor.len(), "cross-thread reader is a real last owner");
+            drop(cross_thread);
+            assert_eq!(budget.snapshot().bytes, 0);
+            assert_eq!(budget.snapshot().items, 0);
+        }
+    }
+
+    #[test]
+    fn paid_source_prepared_terminal_cannot_publish_or_mutate_a_started_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = ContentBudget::new(16, 128 * 1024);
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+            workspace_bytes: 1024, retained_growth: 0,
+        }).unwrap();
+        let child = ChildCompletionAdmission::new(admission.clone(), "child", "session").unwrap();
+        let (tx, rx) = session_event_channel();
+        tx.bind_identity("session", "executor", &dir.path().join("identity"), 4);
+        let tx = tx.with_policy(EventDeliveryPolicy::ReliableCompletion(budget.clone(), child));
+        tx.prepare_completion("running").unwrap().commit();
+        assert!(tx.set_turn_generation("running", 11));
+        let running = tx.scoped_turn("running", 11);
+        tx.prepare_completion("queued").unwrap().commit();
+        let before = budget.snapshot();
+        let prepared = tx.prepare_event(SessionEvent::PromptCompletedBeforeStart {
+            prompt_id: "queued".into(), outcome: TurnOutcome::Cancelled,
+        }).unwrap();
+        assert!(!tx.set_turn_generation("queued", 12), "a leased completion is not an unpublished start owner");
+        assert!(!tx.set_turn_generation("missing", 13));
+        drop(prepared);
+        assert_eq!(budget.snapshot(), before, "failed enqueue rollback restores the same ownership without a ghost");
+        assert!(tx.set_turn_generation("queued", 12), "rollback restores unique presentation and unpublished slot");
+        assert!(running.send_turn_ended("running", &TurnOutcome::Cancelled).is_ok(), "attempted starts cannot change old worker identity");
+        drop((running, tx, rx, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn paid_source_display_dto_refuses_copy_without_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = ContentBudget::new(16, 128 * 1024);
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+            workspace_bytes: 1024, retained_growth: 0,
+        }).unwrap();
+        let (tx, rx) = session_event_channel();
+        let tx = tx.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        tx.bind_identity("session", "executor", &dir.path().join("identity"), 4);
+        tx.prepare_completion("turn").unwrap().commit();
+        assert!(tx.set_turn_generation("turn", 7));
+        let state = budget.snapshot();
+        let pressure = budget.try_reserve(state.max_items - state.items, state.max_bytes - state.bytes).unwrap();
+        assert!(tx.display_id(protocol::DisplayKind::Thought).is_err(),
+            "an independently owned DisplaySource DTO must reserve before cloning its identity strings");
+        drop((pressure, tx, rx, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn paid_source_rejects_actual_long_identity_before_completion_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = ContentBudget::new(8, 64 * 1024);
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+            workspace_bytes: 1024, retained_growth: 0,
+        }).unwrap();
+        let (tx, rx) = session_event_channel();
+        let tx = tx.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        tx.bind_identity(&"session".repeat(16_000), &"executor".repeat(16_000), &dir.path().join("identity"), 4);
+        let baseline = budget.snapshot();
+        let denied = tx.prepare_completion("queued");
+        assert!(denied.is_err(), "actual source strings must be funded before acceptance, without assuming UUID length");
+        assert_eq!(budget.snapshot(), baseline, "failed admission leaves no ghost completion or source owner");
+        tx.bind_identity("session", "executor", &dir.path().join("identity"), 4);
+        drop(tx.prepare_completion("queued").unwrap());
+        assert_eq!(budget.snapshot(), baseline);
+        drop((tx, rx, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn paid_source_last_reader_keeps_identity_owner_after_token_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = ContentBudget::new(8, 128 * 1024);
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+            workspace_bytes: 1024, retained_growth: 0,
+        }).unwrap();
+        let (tx, mut rx) = session_event_channel();
+        let tx = tx.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        tx.bind_identity(&"s".repeat(4096), &"e".repeat(8192), &dir.path().join("identity"), 4);
+        tx.prepare_completion("accepted").unwrap().commit();
+        tx.set_turn_generation("accepted", 17);
+        let scoped = tx.scoped_turn("accepted", 17);
+        scoped.send_turn_ended("accepted", &TurnOutcome::Cancelled).unwrap();
+        rx.recv().await.unwrap();
+        let source = rx.last_source().unwrap();
+        rx.finish_write();
+        drop((rx, scoped, tx, admission));
+        assert!(budget.snapshot().bytes >= 4096 + 8192 + 8,
+            "last reader owns real source strings even after the exact write token retires");
+        drop(source);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn paid_source_before_start_uses_accepted_epoch_without_rewriting_running_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = ContentBudget::new(16, 128 * 1024);
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+            workspace_bytes: 1024, retained_growth: 0,
+        }).unwrap();
+        let (tx, mut rx) = session_event_channel();
+        let tx = tx.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        tx.bind_identity("session", "actual-executor", &dir.path().join("identity"), 4);
+        tx.prepare_completion("queued-old").unwrap().commit();
+        tx.set_history_epoch(5);
+        tx.prepare_completion("running").unwrap().commit();
+        tx.set_turn_generation("running", 23);
+        let running = tx.scoped_turn("running", 23);
+        let state = budget.snapshot();
+        let pressure = budget.try_reserve(state.max_items - state.items, state.max_bytes - state.bytes).unwrap();
+        tx.send(SessionEvent::PromptCompletedBeforeStart {
+            prompt_id: "queued-old".into(), outcome: TurnOutcome::Cancelled,
+        }).expect("accepted before-start terminal must progress at full bytes and items across epoch change");
+        assert!(matches!(rx.recv().await, Some(SessionEvent::PromptCompletedBeforeStart { .. })));
+        let queued = rx.last_source().unwrap();
+        assert_eq!(queued.display_source().owner.turn_id.as_deref(), Some("queued-old"));
+        assert_eq!(queued.display_source().history_epoch, 4);
+        rx.finish_write();
+        running.send_turn_ended("running", &TurnOutcome::Cancelled).unwrap();
+        rx.recv().await.unwrap();
+        let current = rx.last_source().unwrap();
+        assert_eq!(current.display_source().owner.turn_id.as_deref(), Some("running"));
+        assert_eq!(current.display_source().history_epoch, 5);
+        assert_eq!(current.generation(), 23);
+        rx.finish_write();
+        drop((pressure, queued, current, running, tx, rx, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
     #[tokio::test]
     async fn completion_detail_preserves_class_and_normal_text_before_resource_fallback() {
         for rejected in [false, true] {

@@ -1766,7 +1766,7 @@ fn prepare_presentation(shared: &Arc<Shared>, event: &SessionEvent, budget: &Arc
     let mut pending_caches = Vec::with_capacity(count);
     if let Some(inherited) = inherited { pending_caches.extend(inherited.pending_caches.iter().cloned()); }
     collect_presentation(shared, &shared.parent.parent_path, event, budget, inherited, &mut associations, &mut metadata_changed, &mut pending_caches)?;
-    Ok(Some(Arc::new(crate::EventPresentation { associations, sources: Vec::new(), metadata_changed, pending_caches, _metadata: metadata })))
+    Ok(Some(Arc::new(crate::EventPresentation { associations, sources: Vec::new(), root_source: None, metadata_changed, pending_caches, _metadata: metadata })))
 }
 
 fn collect_presentation(shared: &Arc<Shared>, parent: &Path, event: &SessionEvent,
@@ -3340,6 +3340,11 @@ fn aggregate_status(status: SubagentNoticeStatus) -> SubagentStatus {
     }
 }
 
+struct SettlementFunding<'a> {
+    workspace: Option<&'a Arc<protocol::ContentWorkspace>>,
+    source: Option<&'a Arc<crate::PresentationSource>>,
+}
+
 fn settle_segment_status(
     shared: &Shared,
     view: &ChildView,
@@ -3347,7 +3352,7 @@ fn settle_segment_status(
     prompt_id: &str,
     status: SubagentNoticeStatus,
     summary: Option<(String, bool)>,
-    workspace: Option<&Arc<protocol::ContentWorkspace>>,
+    funding: SettlementFunding<'_>,
 ) {
     // Keep the freshness check and publication together. A newer actor
     // start must either precede this check or publish after this settlement.
@@ -3369,7 +3374,7 @@ fn settle_segment_status(
             Some(prompt_id.to_string()),
             summary,
         );
-        emit_subagent_terminal(shared, agent_id, workspace);
+        emit_subagent_terminal(shared, agent_id, funding.workspace, funding.source);
     }
     view.terminal_seq.fetch_add(1, Ordering::SeqCst);
     view.status_notify.notify_waiters();
@@ -3488,7 +3493,7 @@ fn settle_before_start_status(
     prompt_id: &str,
     status: SubagentNoticeStatus,
     summary: Option<(String, bool)>,
-    workspace: Option<&Arc<protocol::ContentWorkspace>>,
+    funding: SettlementFunding<'_>,
 ) {
     let _transition = view.transition.lock().unwrap_or_else(|e| e.into_inner());
     // Only the latest accepted segment can replace an older completed segment.
@@ -3514,7 +3519,7 @@ fn settle_before_start_status(
             Some(prompt_id.to_owned()),
             summary,
         );
-        emit_subagent_terminal(shared, agent_id, workspace);
+        emit_subagent_terminal(shared, agent_id, funding.workspace, funding.source);
     }
     view.terminal_seq.fetch_add(1, Ordering::SeqCst);
     view.status_notify.notify_waiters();
@@ -3527,6 +3532,10 @@ async fn publish_parent_notice_kind(
     before_start: bool,
     workspace: Option<Arc<protocol::ContentWorkspace>>,
 ) -> Result<(), NoticeSend> {
+    // Freeze the callback's exact source while accepting the notice can still
+    // fail. The actor callback runs on another task and never borrows a new root.
+    let source = shared.parent.events.prepare_notice_source(workspace.as_ref())
+        .map_err(|_| NoticeSend::Rejected)?;
     let status = draft.status;
     let prompt_id = draft.submission_id.clone();
     let agent_id = draft.agent_id.clone();
@@ -3552,7 +3561,7 @@ async fn publish_parent_notice_kind(
                     &prompt_id,
                     status,
                     Some(summary),
-                    workspace.as_ref(),
+                    SettlementFunding { workspace: workspace.as_ref(), source: source.as_ref() },
                 );
             })),
             respond_to: tx,
@@ -3659,7 +3668,7 @@ async fn apply_child_event(
     partial: &mut String,
     noticed: &mut BTreeSet<String>,
     event: SessionEvent,
-    source: Option<(protocol::DisplaySource, u64)>,
+    source: Option<Arc<crate::PresentationSource>>,
 ) -> bool {
     apply_child_event_with_workspace(
         shared, agent_id, view, partial, noticed, event, source, None, None,
@@ -3674,7 +3683,7 @@ async fn apply_child_event_with_workspace(
     partial: &mut String,
     noticed: &mut BTreeSet<String>,
     event: SessionEvent,
-    source: Option<(protocol::DisplaySource, u64)>,
+    source: Option<Arc<crate::PresentationSource>>,
     workspace: Option<Arc<protocol::ContentWorkspace>>,
     presentation: Option<Arc<crate::EventPresentation>>,
 ) -> bool {
@@ -3810,7 +3819,7 @@ async fn mirror_child_display(
     shared: &Arc<Shared>,
     agent_id: &str,
     event: &SessionEvent,
-    source: Option<&(protocol::DisplaySource, u64)>,
+    source: Option<&Arc<crate::PresentationSource>>,
     workspace: Option<Arc<protocol::ContentWorkspace>>,
     presentation: Option<Arc<crate::EventPresentation>>,
 ) -> bool {
@@ -3818,7 +3827,8 @@ async fn mirror_child_display(
         return true;
     }
     let outer_charge = if let Some(workspace) = &workspace {
-        let source_ids = source.map_or(0, |(source, _)| {
+        let source_ids = source.map_or(0, |snapshot| {
+            let source = snapshot.display_source();
             source
                 .owner
                 .session_id
@@ -3845,14 +3855,14 @@ async fn mirror_child_display(
     };
     let outer = SessionEvent::SubagentTranscript {
         written,
-        source: source.map(|s| s.0.clone()),
-        generation: source.map_or(0, |s| s.1),
+        source: source.map(|s| s.display_source().clone()),
+        generation: source.map_or(0, |s| s.generation()),
         agent_id: agent_id.into(),
         event: Box::new(event.clone()),
     };
     let sent = match (workspace, outer_charge) {
         (Some(workspace), Some(guard)) => {
-            shared.parent.events.send_prepaid_with_presentation(outer, workspace, guard, presentation)
+            shared.parent.events.send_prepaid_with_presentation(outer, workspace, guard, presentation, None)
         }
         _ => shared.parent.events.send(outer),
     };
@@ -4653,6 +4663,7 @@ fn emit_subagent_terminal(
     shared: &Shared,
     agent_id: &str,
     workspace: Option<&Arc<protocol::ContentWorkspace>>,
+    source: Option<&Arc<crate::PresentationSource>>,
 ) {
     let Some(workspace) = workspace else {
         emit_subagent_updated(shared, agent_id);
@@ -4686,7 +4697,7 @@ fn emit_subagent_terminal(
         })
     };
     let result = match prepared {
-        Ok((event, guard)) => shared.parent.events.send_prepaid(event, workspace.clone(), guard),
+        Ok((event, guard)) => shared.parent.events.send_prepaid(event, workspace.clone(), guard, source.cloned()),
         Err(_) => { fail_child_content_budget(shared, agent_id); return; }
     };
     if matches!(result, Err(SessionSendError::Budget(_))) {
