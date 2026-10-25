@@ -96,7 +96,9 @@ pub(crate) fn estimate(
     let transaction = output.saturating_mul(2).saturating_add(existing_output).saturating_add(identities);
     let schema_conversion = output.saturating_mul(2);
     let journal_rows = output;
-    let append_scan = wire_output.saturating_mul(4).saturating_add(32768 + 2048); // ProjectionAppendWorkspace's fixed scanner owner
+    // The fixed scanner is already paid by PresentationRoot before source
+    // acceptance. This source only funds possible row-buffer growth.
+    let append_scan = wire_output.saturating_mul(4);
     let peer_command = output.saturating_mul(2).saturating_add(crate::gateway::peer_notify_storage_bytes());
     let sdk_raw = wire_output;
     let wire_encoding = wire_output;

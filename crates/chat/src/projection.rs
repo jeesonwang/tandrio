@@ -134,15 +134,17 @@ impl std::io::Write for ValueCounter {
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
-/// One queue's scanner and parse space. All rows share this owner, and the
-/// last row releases it. Growth is charged before allocating or publishing a
+/// One path's scanner and parse space. Accepted sources, rows and a prepared
+/// session root share this owner; its last actual owner releases it.
+/// Growth is charged before allocating or publishing a
 /// larger journal row; it never borrows the control reserve.
 pub struct ProjectionAppendWorkspace {
     path: PathBuf,
     budget: std::sync::Arc<protocol::ContentBudget>,
+    // Drop the actual line buffer before returning its funding.
+    line: Vec<u8>,
     holds: Vec<protocol::ContentReservation>,
     bound: usize,
-    line: Vec<u8>,
 }
 type AppendWorkspace = std::sync::Arc<Mutex<ProjectionAppendWorkspace>>;
 type WeakAppendWorkspace = std::sync::Weak<Mutex<ProjectionAppendWorkspace>>;
@@ -153,12 +155,30 @@ fn append_workspaces() -> &'static Mutex<std::collections::HashMap<PathBuf, Weak
     WORKSPACES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 impl ProjectionAppendWorkspace {
+    /// Content allowance retained by this scanner, including parse/write peak.
+    /// This is distinct from the actual raw allocation reported by line_capacity.
+    pub fn reserved_bytes(&self) -> usize {
+        self.holds.iter().map(protocol::ContentReservation::bytes).sum()
+    }
+
+    /// Retained encoded-line allocation. It is grown before source acceptance.
+    pub fn line_capacity(&self) -> usize {
+        self.line.capacity()
+    }
+
     fn grow(&mut self, bound: usize) -> ChatResult<()> {
         if bound > self.bound {
             // 128 also covers geometric growth of the reservation vector.
             let hold = self
                 .budget
                 .try_reserve(0, bound.saturating_sub(self.bound).saturating_add(128))
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+            // Four encoded copies plus JSON nodes were prepaid. Keep the raw
+            // line capacity now, including when the candidate row is rejected;
+            // later readers must not allocate it after source acceptance. The
+            // other three copies cover parser/serialization and realloc peak.
+            let capacity = bound.div_ceil(4);
+            self.line.try_reserve_exact(capacity.saturating_sub(self.line.len()))
                 .map_err(|_| ChatError::ContentBudgetExceeded)?;
             self.holds.push(hold);
             self.bound = bound;
@@ -210,11 +230,12 @@ fn prepare_append_readers<T: serde::Serialize + ?Sized>(path: &Path, value: &T) 
 }
 
 /// Fixed-buffer scan; no line or DOM allocation precedes admission.
-fn append_scan(file: &mut std::fs::File, limit: usize) -> ChatResult<(usize, usize, bool)> {
+fn append_scan(file: &mut std::fs::File, limit: usize) -> ChatResult<(usize, usize, bool, bool)> {
     use std::io::{Seek, SeekFrom, Write};
     let mut reader = std::io::BufReader::new(&mut *file);
     let (mut max_line, mut max_bound, mut current) = (0usize, 0usize, 0usize);
     let mut nonempty = false;
+    let mut final_newline = false;
     let mut counter = AllocationCounter::new(limit);
     loop {
         let bytes = reader.fill_buf()?;
@@ -222,6 +243,7 @@ fn append_scan(file: &mut std::fs::File, limit: usize) -> ChatResult<(usize, usi
             break;
         }
         nonempty = true;
+        final_newline = bytes.last() == Some(&b'\n');
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
             current = current
                 .checked_add(part.len())
@@ -243,7 +265,7 @@ fn append_scan(file: &mut std::fs::File, limit: usize) -> ChatResult<(usize, usi
     max_bound = max_bound.max(counter.bound());
     drop(reader);
     file.seek(SeekFrom::Start(0))?;
-    Ok((max_line, max_bound, nonempty))
+    Ok((max_line, max_bound, nonempty, final_newline))
 }
 fn append_reader(path: &Path) -> ChatResult<Option<std::fs::File>> {
     let mut options = std::fs::OpenOptions::new();
@@ -717,6 +739,52 @@ impl ProjectionJournal {
     }
 
     /// Prepare the shared append working set before notifying the client.
+    /// Hold the existing journal's scan dependency before accepting a source.
+    /// This uses the same path/budget owner as rows and all journal producers.
+    pub fn prepare_append_workspace(
+        &self,
+        budget: &std::sync::Arc<protocol::ContentBudget>,
+    ) -> ChatResult<AppendWorkspace> {
+        let _io = JOURNAL_IO.lock().unwrap_or_else(|e| e.into_inner());
+        self.prepare_append_workspace_locked(budget, None)
+    }
+
+    fn prepare_append_workspace_locked(
+        &self,
+        budget: &std::sync::Arc<protocol::ContentBudget>,
+        existing: Option<AppendWorkspace>,
+    ) -> ChatResult<AppendWorkspace> {
+        let registered = append_workspaces()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.path)
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(existing) = existing.or(registered) {
+            let work = existing.lock().unwrap_or_else(|e| e.into_inner());
+            if work.path != self.path || !std::sync::Arc::ptr_eq(&work.budget, budget) {
+                return Err(ChatError::ContentBudgetExceeded);
+            }
+            drop(work);
+            return Ok(existing);
+        }
+        let hold = budget.try_reserve(1, 32768 + 2048)
+            .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        let workspace = std::sync::Arc::new(Mutex::new(ProjectionAppendWorkspace {
+            path: self.path.clone(), budget: budget.clone(), holds: vec![hold],
+            bound: 0, line: Vec::new(),
+        }));
+        {
+            let mut work = workspace.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut file) = append_reader(&self.path)? {
+                let (_, bound, _, _) = append_scan(&mut file, budget.snapshot().max_bytes)?;
+                work.grow(bound)?;
+            }
+        }
+        append_workspaces().lock().unwrap_or_else(|e| e.into_inner())
+            .insert(self.path.clone(), std::sync::Arc::downgrade(&workspace));
+        Ok(workspace)
+    }
+
     pub fn prepare_public_append(
         &self,
         id: &str,
@@ -727,50 +795,10 @@ impl ProjectionJournal {
         existing: Option<AppendWorkspace>,
     ) -> ChatResult<AppendWorkspace> {
         let _io = JOURNAL_IO.lock().unwrap_or_else(|e| e.into_inner());
-        // One live workspace per path. Same-budget owners share it; a
-        // different budget must wait for the current owner to retire.
-        let registered = append_workspaces()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&self.path)
-            .and_then(std::sync::Weak::upgrade);
-        let workspace = if let Some(existing) = existing.or(registered) {
-            existing
-        } else {
-            let hold = budget
-                .try_reserve(1, 32768 + 2048)
-                .map_err(|_| ChatError::ContentBudgetExceeded)?;
-            let workspace = std::sync::Arc::new(Mutex::new(ProjectionAppendWorkspace {
-                path: self.path.clone(),
-                budget: budget.clone(),
-                holds: vec![hold],
-                bound: 0,
-                line: Vec::new(),
-            }));
-            let mut registry = append_workspaces()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            registry.insert(self.path.clone(), std::sync::Arc::downgrade(&workspace));
-            workspace
-        };
-        {
-            let mut work = workspace.lock().unwrap_or_else(|e| e.into_inner());
-            if work.path != self.path || !std::sync::Arc::ptr_eq(&work.budget, budget) {
-                return Err(ChatError::ContentBudgetExceeded);
-            }
-            let row = BorrowedLine {
-                ty: "record",
-                id,
-                kind,
-                source,
-                payload: Some(payload),
-            };
-            work.grow(allocation_bound(&row, budget.snapshot().max_bytes).saturating_add(4))?;
-            if let Some(mut file) = append_reader(&self.path)? {
-                let (_, bound, _) = append_scan(&mut file, budget.snapshot().max_bytes)?;
-                work.grow(bound)?;
-            }
-        }
+        let workspace = self.prepare_append_workspace_locked(budget, existing)?;
+        let row = BorrowedLine { ty: "record", id, kind, source, payload: Some(payload) };
+        workspace.lock().unwrap_or_else(|e| e.into_inner())
+            .grow(allocation_bound(&row, budget.snapshot().max_bytes).saturating_add(4))?;
         Ok(workspace)
     }
 
@@ -804,10 +832,12 @@ impl ProjectionJournal {
         let mut file = append_reader(&self.path)?;
         let mut existing = false;
         let mut nonempty = false;
+        let mut final_newline = false;
         if let Some(file) = file.as_mut() {
-            let (max_line, max_bound, has_bytes) =
+            let (max_line, max_bound, has_bytes, has_final_newline) =
                 append_scan(file, work.budget.snapshot().max_bytes)?;
             nonempty = has_bytes;
+            final_newline = has_final_newline;
             work.grow(max_bound)?;
             // reserve_exact avoids geometric line-buffer growth beyond its
             // prepaid encoded bound. The DOM is covered by the same bound.
@@ -852,7 +882,9 @@ impl ProjectionJournal {
                 if let Some(file) = file.as_mut() {
                     std::io::copy(file, output)?;
                 }
-                output.write_all(b"\n")?;
+                if !final_newline {
+                    output.write_all(b"\n")?;
+                }
             } else {
                 serde_json::to_writer(
                     &mut *output,
@@ -1045,6 +1077,72 @@ mod once_tests {
         let mut surrogate = ValueCounter { limit: usize::MAX, ..Default::default() };
         for byte in br#""\ud83d\ude00""# { surrogate.write_all(std::slice::from_ref(byte)).unwrap(); }
         assert!(surrogate.bytes >= "🙂".len());
+    }
+
+    #[test]
+    fn once_owner_allocates_line_storage_before_source_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = ProjectionJournal::open(&dir.path().join("owned.jsonl")).unwrap();
+        let budget = protocol::ContentBudget::new(32, 1024 * 1024);
+        let source = DisplaySource { owner: protocol::ExecutionOwner {
+            session_id: "owned".into(), executor_id: None, turn_id: None,
+        }, history_epoch: 0 };
+        let payload = serde_json::json!({"text": "x".repeat(16384)});
+        let work = journal.prepare_public_append("row", DisplayKind::Assistant,
+            &source, &payload, &budget, None).unwrap();
+        assert!(work.lock().unwrap().line.capacity() >= 16384,
+            "a retained scan bound must own its actual line buffer before the source is accepted");
+        let bytes = budget.snapshot().bytes;
+        for _ in 0..100 {
+            let same = journal.prepare_public_append("row", DisplayKind::Assistant,
+                &source, &payload, &budget, None).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&work, &same));
+            drop(same);
+            assert_eq!(budget.snapshot().bytes, bytes,
+                "abandoned same-sized candidates cannot accumulate scanner reservations");
+        }
+        let before_capacity = work.lock().unwrap().line_capacity();
+        let before_bound = work.lock().unwrap().bound;
+        let state = budget.snapshot();
+        let pressure = budget.try_reserve(0, state.max_bytes - state.bytes).unwrap();
+        assert!(journal.prepare_public_append("larger", DisplayKind::Assistant,
+            &source, &serde_json::json!({"text": "x".repeat(32768)}), &budget, None).is_err());
+        assert_eq!(work.lock().unwrap().line_capacity(), before_capacity);
+        assert_eq!(work.lock().unwrap().bound, before_bound);
+        drop(pressure);
+        assert_eq!(budget.snapshot().bytes, bytes, "failed growth publishes no partial owner");
+        assert!(!journal.path.exists(), "preparing abandoned candidates writes no history");
+        drop(work);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn once_owner_append_keeps_single_separator_and_unknown_bytes() {
+        for final_newline in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = ProjectionJournal::open(&dir.path().join("separators.jsonl")).unwrap();
+            let mut original = b"{\"schema_version\":1}\n{\"type\":\"future\",\"payload\":[1,2]}".to_vec();
+            if final_newline { original.push(b'\n'); }
+            std::fs::write(&journal.path, &original).unwrap();
+            let budget = protocol::ContentBudget::new(32, 1024 * 1024);
+            let source = DisplaySource { owner: protocol::ExecutionOwner {
+                session_id: "separators".into(), executor_id: None, turn_id: None,
+            }, history_epoch: 0 };
+            for id in ["first", "second"] {
+                journal.append_public_once(id, DisplayKind::Assistant, &source,
+                    &serde_json::json!({"text":id}), &budget).unwrap();
+            }
+            let written = std::fs::read(&journal.path).unwrap();
+            assert!(written.starts_with(&original), "all unknown existing bytes are retained");
+            let text = std::str::from_utf8(&written).unwrap();
+            let lines: Vec<_> = text.lines().collect();
+            assert_eq!(lines.len(), 6, "two original lines and exactly reserve/record per append");
+            for line in lines { serde_json::from_str::<Value>(line).expect("every physical JSONL row is JSON, never an inserted empty line"); }
+            journal.append_public_once("second", DisplayKind::Assistant, &source,
+                &serde_json::json!({"text":"second"}), &budget).unwrap();
+            assert_eq!(std::fs::read(&journal.path).unwrap(), written, "same ID retry remains byte-identical");
+            assert_eq!(budget.snapshot().bytes, 0);
+        }
     }
 
     #[test]

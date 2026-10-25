@@ -242,14 +242,14 @@ async fn exercise(version: ProtocolFlavor) {
     assert_eq!(bad["error"]["code"], -32602, "{bad}");
     assert_eq!(gateway.session_count(), 0);
 
+    assert_eq!(gateway.content_bytes(), 0, "initial RPCs leave no content owner");
     let session = gateway.open_session().await;
     assert!(!session.is_empty(), "{session}");
     assert_eq!(gateway.session_count(), 1);
     assert_eq!(gateway.pending_reverse_requests(), 0);
-    assert_eq!(
-        gateway.content_bytes(),
-        0,
-        "content quota is not the outbox"
+    assert!(
+        gateway.content_bytes() >= 32768 + 2048,
+        "the live root owns its prepaid journal scanner independently of the outbox"
     );
 
     let generation = gateway.generation();
@@ -336,6 +336,9 @@ async fn exercise(version: ProtocolFlavor) {
         gateway.queued_bytes() < queued_while_paused,
         "flush returns the outbox reservation"
     );
+    gateway.gateway().lifecycle().session(&session).unwrap().close().await.unwrap();
+    gateway.collect().await;
+    assert_eq!(gateway.content_bytes(), 0, "actual closed root releases its scanner");
 }
 
 async fn same_id_and_batch(gateway: &mut AcpTestRig, session: &str) {

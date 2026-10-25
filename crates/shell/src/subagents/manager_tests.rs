@@ -2657,7 +2657,7 @@ async fn accepted_source_keeps_paid_presentation_after_live_metadata_grows() {
     }).unwrap();
     let weak = Arc::downgrade(&fixture.manager.shared);
     let provider_budget = budget.clone();
-    admission.set_presentation_provider(move |event| { let shared = weak.upgrade().ok_or(())?; prepare_presentation(&shared, event, &provider_budget) });
+    admission.set_presentation_provider(move |event, inherited| { let shared = weak.upgrade().ok_or(())?; prepare_presentation(&shared, event, &provider_budget, inherited) });
     let sender = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
         .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
     sender.send(SessionEvent::SubagentUpdated { snapshot: fixture.manager.lookup("aa").unwrap() }).unwrap();
@@ -2690,6 +2690,57 @@ async fn accepted_source_keeps_paid_presentation_after_live_metadata_grows() {
     drop((first, pressure, presentation, terminal_presentation, accepted, workspace));
     fixture.manager.shared.state.lock().unwrap().runtimes.clear();
     fixture.view.presentation.lock().unwrap().take();
+    fixture.stop().await;
+    drop((events, sender, admission));
+    assert_eq!(budget.snapshot().bytes, 0);
+}
+
+
+#[tokio::test]
+async fn manager_snapshot_is_paid_before_presentation_preparation() {
+    let fixture = Fixture::new().await;
+    install_resident(&fixture, "aa", "seg").await;
+    fixture.view.set_live(SubagentStatus::Running, Some("live-submission".repeat(256)));
+    let expected = {
+        let mut state = fixture.manager.shared.state.lock().unwrap();
+        let snapshot = &mut state.records.get_mut("aa").unwrap().snapshot;
+        snapshot.task_line = Some("task".repeat(2048));
+        snapshot.activity_summary = Some("hidden-activity".repeat(2048));
+        snapshot.projection_bytes(false) + "live-submission".len() * 256
+    };
+    fixture.handle.items().await.unwrap();
+    let mut events = fixture.handle.subscribe().unwrap();
+    while events.try_recv().is_ok() { events.finish_write(); }
+    let budget = protocol::ContentBudget::new(32, 256 * 1024);
+    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| crate::EventProcessingEstimate {
+        workspace_bytes: 0, retained_growth: 0,
+    }).unwrap();
+    let before = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::new(AtomicUsize::new(0));
+    let provider_budget = budget.clone();
+    let provider_before = before.clone();
+    let provider_observed = observed.clone();
+    admission.set_presentation_provider(move |event, _| {
+        if matches!(event, SessionEvent::SubagentUpdated { .. }) {
+            provider_observed.store(provider_budget.snapshot().bytes.saturating_sub(provider_before.load(Ordering::SeqCst)), Ordering::SeqCst);
+        }
+        Ok(None)
+    });
+    let sender = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
+        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+    before.store(budget.snapshot().bytes, Ordering::SeqCst);
+    emit_subagent_updated(&fixture.manager.shared, "aa");
+    let snapshot = match events.recv().await.unwrap() {
+        SessionEvent::SubagentUpdated { snapshot } => snapshot,
+        event => panic!("expected actual snapshot source: {event:?}"),
+    };
+    assert_eq!(snapshot.submission_id.as_deref(), Some("live-submission".repeat(256).as_str()));
+    assert!(observed.load(Ordering::SeqCst) >= expected,
+        "independent full snapshot must be paid before provider reads: observed={} required={expected}", observed.load(Ordering::SeqCst));
+    drop(snapshot);
+    events.finish_write();
+    assert_eq!(budget.snapshot().bytes, before.load(Ordering::SeqCst));
+    fixture.manager.shared.state.lock().unwrap().runtimes.clear();
     fixture.stop().await;
     drop((events, sender, admission));
     assert_eq!(budget.snapshot().bytes, 0);

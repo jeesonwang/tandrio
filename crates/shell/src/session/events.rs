@@ -109,6 +109,18 @@ pub enum SessionSendError {
     Budget(SessionEvent),
 }
 
+/// A preallocated source is consumed on either failure; callers only need its
+/// classification, not another large owned event in the error value.
+pub(crate) enum ReservedSendError {
+    Closed,
+    Budget,
+}
+impl ReservedSendError {
+    pub(crate) fn is_budget(&self) -> bool {
+        matches!(self, Self::Budget)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionOperation {
     Compacting,
@@ -1447,6 +1459,31 @@ impl WeakSessionEventSender {
             .stop_cause
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(StopCause::Error);
+    }
+
+    /// Carry the caller's source reservation without inheriting a processing
+    /// workspace. Ordinary events still run their normal Prepared estimator.
+    pub(crate) fn send_reserved(
+        &self,
+        event: SessionEvent,
+        source: Option<ContentReservation>,
+    ) -> Result<(), ReservedSendError> {
+        let Some(tx) = self.tx.upgrade() else {
+            return Err(ReservedSendError::Closed);
+        };
+        SessionEventSender {
+            source: None,
+            tx,
+            pending_tool_output_cost: self.pending_tool_output_cost.clone(),
+            max_pending_tool_output_cost: self.max_pending_tool_output_cost,
+            shared: Arc::clone(&self.shared),
+        }
+        .prepare_event_reserved(event, source)
+        .and_then(PreparedSessionEvent::send)
+        .map_err(|error| match error {
+            SessionSendError::Closed(_) => ReservedSendError::Closed,
+            SessionSendError::Budget(_) => ReservedSendError::Budget,
+        })
     }
 
     #[allow(clippy::result_large_err)]

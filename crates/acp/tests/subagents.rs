@@ -4706,6 +4706,9 @@ async fn task3b_config_translation_preflights_redacted_endpoint_copies() {
         .iter()
         .any(|f| f["params"]["sessionId"] == wire
             && f["params"]["update"]["sessionUpdate"] == "config_option_update"));
+    rig.gateway().lifecycle().session(&root).unwrap().close().await.unwrap();
+    rig.collect().await;
+    assert_eq!(rig.content_bytes(), 0, "rejected private source and actual session owners retire");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

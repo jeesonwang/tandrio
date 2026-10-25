@@ -4695,22 +4695,46 @@ fn emit_subagent_terminal(
 }
 
 fn emit_subagent_updated(shared: &Shared, agent_id: &str) {
-    let snapshot = {
+    let prepared = (|| {
         let state = shared
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(record) = state.records.get(agent_id) else {
-            return;
+            return Ok(None);
+        };
+        let resident = state.runtimes.get(agent_id);
+        let live_submission = resident.map(|r| r.view.live_submission.lock().unwrap_or_else(|e| e.into_inner()));
+        let live_submission = live_submission.as_ref().and_then(|id| id.as_ref());
+        // The original snapshot and its replacement submission coexist during
+        // clone/overlay. Pay both before constructing this independent source.
+        let source = if shared.parent.events.has_processing() {
+            let bytes = std::mem::size_of::<SessionEvent>()
+                .saturating_add(record.snapshot.projection_bytes(false).saturating_sub(std::mem::size_of::<SubagentSnapshot>()))
+                .saturating_add(live_submission.map_or(0, String::len));
+            Some(shared.parent.events.budget().expect("prepared delivery budget")
+                .try_reserve(1, bytes).map_err(|_| ())?)
+        } else {
+            None
         };
         let mut snapshot = record.snapshot.clone();
-        if let Some(resident) = state.runtimes.get(agent_id) {
-            overlay_live(&mut snapshot, &resident.view);
+        if let Some(submission) = live_submission {
+            snapshot.submission_id = Some(submission.clone());
         }
-        snapshot
+        if let Some(resident) = resident {
+            if let Some(status) = *resident.view.live_status.lock().unwrap_or_else(|e| e.into_inner()) {
+                snapshot.status = status;
+            }
+        }
+        Ok(Some((snapshot, source)))
+    })();
+    let sent = match prepared {
+        Ok(Some((snapshot, source))) => shared.parent.events.send_reserved(
+            SessionEvent::SubagentUpdated { snapshot }, source),
+        Ok(None) => return,
+        Err(()) => { fail_child_content_budget(shared, agent_id); return; }
     };
-    let sent = shared.parent.events.send(SessionEvent::SubagentUpdated { snapshot });
-    if matches!(sent, Err(SessionSendError::Budget(_))) { fail_child_content_budget(shared, agent_id); }
+    if sent.is_err_and(|error| error.is_budget()) { fail_child_content_budget(shared, agent_id); }
 }
 
 async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {

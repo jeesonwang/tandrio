@@ -102,12 +102,18 @@ pub(crate) struct PresentationRoot {
     pub(crate) path: std::path::PathBuf,
     pub(crate) native: String,
     _hold: ContentReservation,
+    _append: Arc<Mutex<chat::ProjectionAppendWorkspace>>,
+}
+enum PresentationRootState {
+    Unbound,
+    Unavailable(Option<Arc<PresentationRoot>>),
+    Ready(Arc<PresentationRoot>),
 }
 pub struct EventProcessingAdmission {
     budget: Arc<ContentBudget>,
     retained: Mutex<Retained>,
     estimate: Box<Estimate>,
-    root: Mutex<Option<Arc<PresentationRoot>>>,
+    root: Mutex<PresentationRootState>,
     presentation: Mutex<PresentationProviderState>,
     _metadata: ContentReservation,
 }
@@ -136,18 +142,45 @@ impl EventProcessingAdmission {
             budget,
             retained: Mutex::new(Retained::default()),
             estimate: Box::new(estimate),
-            root: Mutex::new(None),
+            root: Mutex::new(PresentationRootState::Unbound),
             presentation: Mutex::new(PresentationProviderState::Disabled),
             _metadata: metadata,
         }))
     }
     pub(crate) fn set_presentation_root(&self, path: &std::path::Path, native: &str) -> Result<(), ()> {
+        let mut root = self.root.lock().unwrap_or_else(|e| e.into_inner());
+        match &*root {
+            PresentationRootState::Ready(existing) if existing.path == path && existing.native == native => return Ok(()),
+            PresentationRootState::Ready(existing) => {
+                // Preserve the previous actual scanner while rejecting reuse
+                // of its admission for a different root identity.
+                *root = PresentationRootState::Unavailable(Some(existing.clone()));
+                return Err(());
+            }
+            PresentationRootState::Unavailable(Some(_)) => return Err(()),
+            _ => {}
+        }
+        // A failed initial dependency prevents output/completion admission.
+        // Pure no-output controls can still retire the existing session.
+        *root = PresentationRootState::Unavailable(None);
         let hold = self.budget.try_reserve(0, std::mem::size_of::<PresentationRoot>() + 2 * std::mem::size_of::<usize>() + path.as_os_str().len() + native.len()).map_err(|_| ())?;
-        *self.root.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(PresentationRoot { path: path.to_path_buf(), native: native.to_owned(), _hold: hold }));
+        let append = chat::ProjectionJournal::open(path).and_then(|journal| journal.prepare_append_workspace(&self.budget)).map_err(|_| ())?;
+        *root = PresentationRootState::Ready(Arc::new(PresentationRoot {
+            path: path.to_path_buf(), native: native.to_owned(), _hold: hold, _append: append,
+        }));
         Ok(())
     }
     pub(crate) fn presentation_root(&self) -> Option<Arc<PresentationRoot>> {
-        self.root.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        match &*self.root.lock().unwrap_or_else(|e| e.into_inner()) {
+            PresentationRootState::Ready(root) => Some(root.clone()),
+            _ => None,
+        }
+    }
+    fn require_root_dependency(&self) -> Result<(), BudgetExceeded> {
+        if !matches!(*self.root.lock().unwrap_or_else(|e| e.into_inner()), PresentationRootState::Unavailable(_)) { return Ok(()); }
+        let state = self.budget.snapshot();
+        Err(BudgetExceeded { requested_items: 0, requested_bytes: 0,
+            items: state.items, bytes: state.bytes, max_items: state.max_items, max_bytes: state.max_bytes })
     }
     pub(crate) fn set_presentation_provider<F>(&self, provider: F)
     where F: Fn(&SessionEvent, Option<&EventPresentation>) -> Result<Option<Arc<EventPresentation>>, ()> + Send + Sync + 'static {
@@ -182,6 +215,7 @@ impl EventProcessingAdmission {
         &self,
         prompt_id: &str,
     ) -> Result<Arc<ContentWorkspace>, BudgetExceeded> {
+        self.require_root_dependency()?;
         let source_bytes = std::mem::size_of::<SessionEvent>().saturating_add(prompt_id.len())
             .saturating_add(COMPLETION_SOURCE_TEXT_BYTES).saturating_add(COMPLETION_QUESTION_ID_BYTES);
         let sample = self.budget.try_reserve(0, source_bytes)?;
@@ -214,6 +248,7 @@ impl EventProcessingAdmission {
         if estimate.workspace_bytes == 0 && estimate.retained_growth == 0 && presentation.is_none() {
             return Ok(None);
         }
+        self.require_root_dependency()?;
         let metadata = self
             .budget
             .try_reserve(0, std::mem::size_of::<ProcessingClaim>())?;
@@ -379,6 +414,7 @@ impl ChildCompletionAdmission {
     }
     pub(crate) fn prepare_completion(&self, prompt_id: &str, epoch: u64)
         -> Result<(Arc<ContentWorkspace>, Option<Arc<EventPresentation>>), ()> {
+        self.processing.require_root_dependency().map_err(|_| ())?;
         let source_bytes = std::mem::size_of::<SessionEvent>().saturating_add(prompt_id.len()).saturating_add(COMPLETION_SOURCE_TEXT_BYTES).saturating_add(COMPLETION_QUESTION_ID_BYTES);
         let source_guard = self.processing.budget.try_reserve(0, source_bytes.saturating_add(self.wrapper_bytes(prompt_id))).map_err(|_| ())?;
         let source = protocol::DisplaySource { owner: protocol::ExecutionOwner { session_id: self.native_id.clone(), executor_id: Some(self.native_id.clone()), turn_id: Some(prompt_id.to_owned()) }, history_epoch: epoch };
@@ -483,6 +519,93 @@ impl Drop for ProcessingClaim {
 mod tests {
     use super::*;
     use crate::{session_event_channel, EventDeliveryPolicy};
+    #[test]
+    fn root_append_dependency_is_owned_before_full_budget_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("root.jsonl");
+        let journal = chat::ProjectionJournal::open(&path).unwrap();
+        let source = protocol::DisplaySource { owner: protocol::ExecutionOwner {
+            session_id: "root".into(), executor_id: None, turn_id: None,
+        }, history_epoch: 0 };
+        journal.append_public(protocol::DisplayKind::Assistant, source.clone(),
+            serde_json::json!({"text": "old".repeat(32 * 1024)})).unwrap();
+        let budget = ContentBudget::new(32, 1024 * 1024);
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+            workspace_bytes: 64 * 1024, retained_growth: 0,
+        }).unwrap();
+        admission.set_presentation_root(&path, "root").unwrap();
+        let baseline = budget.snapshot().bytes;
+        admission.set_presentation_root(&path, "root").unwrap();
+        assert_eq!(budget.snapshot().bytes, baseline, "same root setup is idempotent");
+        let source_work = ContentWorkspace::reserve(&budget, 64 * 1024).unwrap();
+        let state = budget.snapshot();
+        let pressure = budget.try_reserve(0, state.max_bytes - state.bytes).unwrap();
+        let payload = serde_json::json!({"text": "new"});
+        let work = protocol::with_content_workspace_sync(Some(&source_work), || {
+            journal.prepare_public_append("new", protocol::DisplayKind::Assistant,
+                &source, &payload, &budget, None)
+        }).expect("accepted source must not need to fund existing history again");
+        journal.append_public_once_prepared("new", protocol::DisplayKind::Assistant,
+            &source, &payload, &work).unwrap();
+        drop((pressure, source_work, admission));
+        assert!(budget.snapshot().bytes > 0, "actual row retains the shared scanner");
+        drop(work);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn root_without_subagents_initializes_append_owner_before_actor_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.jsonl");
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into()).await.unwrap();
+        let budget = ContentBudget::new(128, 1024 * 1024);
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+            workspace_bytes: 65536, retained_growth: 0,
+        }).unwrap();
+        let wiring = crate::SessionWiring::new(protocol::ProviderScope::new(
+            protocol::ApiBackend::ChatCompletions, "test", "test"))
+            .with_subagents(false)
+            .with_delivery_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        let (sampler, _) = sampler::scripted_handle(Vec::new());
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(), agent::AgentDefinition::builtin(), sampler, chat,
+            Arc::new(tools::AtomicPermission::deny_by_default()), wiring);
+        let root = admission.presentation_root().expect("plain root initializes before any actor source");
+        assert_eq!(root.path, path);
+        assert!(budget.snapshot().bytes >= 32768 + 2048);
+        let receiver = handle.subscribe().unwrap();
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+        drop((receiver, handle, admission));
+        assert!(budget.snapshot().bytes >= 32768 + 2048, "last actual root retains scanner");
+        drop(root);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn root_append_initialization_rejects_foreign_budget_and_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("root.jsonl");
+        let budget = ContentBudget::new(32, 1024 * 1024);
+        let make = |budget| EventProcessingAdmission::new(budget, |_, _| EventProcessingEstimate {
+            workspace_bytes: 1, retained_growth: 0,
+        }).unwrap();
+        let admission = make(budget.clone());
+        admission.set_presentation_root(&path, "root").unwrap();
+        let baseline = budget.snapshot().bytes;
+        let other_budget = ContentBudget::new(32, 1024 * 1024);
+        let other = make(other_budget.clone());
+        assert!(other.set_presentation_root(&path, "root").is_err());
+        assert!(other.prepare(&SessionEvent::TextDelta { text: "no".into() }, None).is_err());
+        assert!(other.prepare_completion("no").is_err());
+        assert!(admission.set_presentation_root(&path, "different").is_err());
+        assert_eq!(budget.snapshot().bytes, baseline, "poisoned identity preserves original owner");
+        assert!(admission.prepare(&SessionEvent::TextDelta { text: "no".into() }, None).is_err());
+        drop((admission, other));
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(other_budget.snapshot().bytes, 0);
+    }
+
     #[tokio::test]
     async fn waiting_completion_keeps_question_identity_and_full_reply_under_pressure() {
         let budget = ContentBudget::new(8, 64 * 1024);

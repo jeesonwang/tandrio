@@ -266,6 +266,12 @@ async fn task3b_public_prepare_budget_and_rejected_notify_reclaim_hold() {
             }
         };
         let budget = &cell.inner.links.content_budget;
+        // Borrow the real existing scanner without preparing or warming any
+        // candidate row. Its capacity and reservation survive rejected rows.
+        let scanner = chat::ProjectionJournal::open(&cell.handle().session_path()).unwrap()
+            .prepare_append_workspace(budget).unwrap();
+        let initial_scanner = scanner.lock().unwrap().reserved_bytes();
+        let initial_capacity = scanner.lock().unwrap().line_capacity();
         let snapshot = budget.snapshot();
         let pressure = budget
             .try_reserve(1, snapshot.max_bytes - snapshot.bytes - 128)
@@ -289,11 +295,24 @@ async fn task3b_public_prepare_budget_and_rejected_notify_reclaim_hold() {
             send().is_err(),
             "actual notify admission rejects full outbox"
         );
-        assert_eq!(
-            budget.snapshot().bytes,
-            before,
-            "prepared row hold must drop after rejection"
-        );
+        let scanner_growth = scanner.lock().unwrap().reserved_bytes() - initial_scanner;
+        assert!(scanner.lock().unwrap().line_capacity() > initial_capacity,
+            "first rejected candidate still leaves its actual raw scanner allocation");
+        assert_eq!(budget.snapshot().bytes, before + scanner_growth,
+            "only the independently observed actual scanner survives rejection; row/encoding guards drop");
+        let retained = budget.snapshot().bytes;
+        for _ in 0..100 {
+            assert!(send().is_err());
+            assert_eq!(budget.snapshot().bytes, retained,
+                "repeated rejection must not accumulate phantom reservations");
+        }
+        let smaller = if version == 1 {
+            cell.emit(&v1::SessionId::new(cell.native_id()), serde_json::from_value(serde_json::json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}})).unwrap())
+        } else {
+            emit_v2(&cell.inner, &cell.native_id(), serde_json::from_value(serde_json::json!({"sessionUpdate":"agent_message","messageId":"prepared-budget","content":[{"type":"text","text":"x"}]})).unwrap())
+        };
+        assert!(smaller.is_err());
+        assert_eq!(budget.snapshot().bytes, retained, "smaller rejected row reuses the same capacity");
         for ticket in reserved {
             gateway.outbox().release_unsent(ticket);
         }
@@ -305,6 +324,10 @@ async fn task3b_public_prepare_budget_and_rejected_notify_reclaim_hold() {
         gateway.outbox().written(ticket).await.unwrap();
         assert!(flush_pending_journal(&cell.inner));
         gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+        assert_eq!(budget.snapshot().bytes, scanner.lock().unwrap().reserved_bytes(),
+            "after actual close only this explicit scanner owner remains");
+        drop(scanner);
+        assert_eq!(budget.snapshot().bytes, 0, "last actual scanner owner releases its buffer");
         driver.abort();
     }
 }

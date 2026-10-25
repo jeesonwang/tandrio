@@ -436,6 +436,9 @@ fn finish_session(
         sampler.set_content_budget(Some(Arc::clone(budget)));
         event_tx.bind_identity(&executor_session_id, &executor_session_id, &chat.path(), 0);
     }
+    if let EventDeliveryPolicy::ReliablePrepared(_, admission) = &wiring.delivery_policy {
+        let _ = admission.set_presentation_root(&chat.path(), &executor_session_id);
+    }
     let event_tx = event_tx.with_policy(wiring.delivery_policy.clone());
     for text in boot.notices {
         let _ = event_tx.send(SessionEvent::Notice { text });
@@ -637,6 +640,9 @@ pub(crate) fn finish_child_session(
     if delivery.budget().is_some() {
         let native = session_stem(&chat.path());
         event_tx.bind_identity(&native, &native, &chat.path(), 0);
+    }
+    if let EventDeliveryPolicy::ReliablePrepared(_, admission) = &delivery {
+        let _ = admission.set_presentation_root(&chat.path(), &session_stem(&chat.path()));
     }
     let event_tx = event_tx.with_policy(delivery.clone());
     let rewind = Arc::new(
