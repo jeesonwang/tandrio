@@ -308,6 +308,10 @@ pub(crate) async fn run(
 ) {
     let mut deleting = false;
     let mut failed: Option<String> = None;
+    // Conservative storage claims until writer close. Precise history slots
+    // and ordinary commit_sample clone peaks are a separate follow-up.
+    let mut native_history_owners: Vec<crate::native_append::NativeHistoryOwner> = Vec::new();
+    let mut pending_native: Option<Arc<tokio::sync::Mutex<crate::native_append::NativeAppendState>>> = None;
     let mut meta_dirty = false;
     let mut rewind_pause: Option<RewindPause> = None;
     let mut extension_context = String::new();
@@ -360,7 +364,7 @@ pub(crate) async fn run(
             }
             ChatCommand::PrepareDelete { reply } => {
                 let result = async {
-                    if rewind_pause.is_some() {
+                    if rewind_pause.is_some() || pending_native.is_some() {
                         return Err(ChatError::ConcurrentMutation);
                     }
                     let lease = _writer_lease.as_ref().ok_or_else(|| {
@@ -433,12 +437,64 @@ pub(crate) async fn run(
                 let _ = reply.send(result);
             }
             ChatCommand::CloseWriter { reply } => {
-                let result = persistence.flush_sync().await;
+                let result = if pending_native.is_some() {
+                    Err(ChatError::PersistenceFailed("original native append awaiting recovery".into()))
+                } else { persistence.flush_sync().await };
                 let stop = result.is_ok();
                 let _ = reply.send(result);
                 if stop {
                     break;
                 }
+            }
+            ChatCommand::ResumeNativeAppend { request, reply } => {
+                let mut original = request.lock().await;
+                let result = if let Some(receipt) = original.committed() {
+                    Ok(receipt)
+                } else if rewind_pause.is_some()
+                    || pending_native.as_ref().is_some_and(|pending| !Arc::ptr_eq(pending, &request))
+                    || (failed.is_some() && pending_native.is_none())
+                { Err(crate::NativeAppendError::Blocked) }
+                else {
+                    // Flush quiesces all existing Tokio file IO before a sync
+                    // descriptor examines or completes the original row.
+                    let result = match &mut persistence {
+                        ChatPersistence::File { path, writer, .. } => {
+                            use tokio::io::AsyncWriteExt;
+                            crate::lease::pause_if_armed(path, crate::lease::WriterPause::NativeAppend).await;
+                            match writer.flush().await {
+                                Ok(()) => match writer.metadata().await {
+                                    Ok(metadata) => original.attempt(path, &metadata, history_epoch, &items),
+                                    Err(error) => Err(crate::NativeAppendError::Io { phase: crate::NativeAppendPhase::Unknown, kind: error.kind() }),
+                                },
+                                Err(error) => Err(crate::NativeAppendError::Io { phase: crate::NativeAppendPhase::Unknown, kind: error.kind() }),
+                            }
+                        }
+                        ChatPersistence::Injected(_) => Err(crate::NativeAppendError::Unavailable),
+                    };
+                    match result {
+                        Ok(receipt) => {
+                            let (item, history_owner) = original.publish(receipt);
+                            native_history_owners.push(history_owner);
+                            if !is_provider_output_item(&item) {
+                                ledger.estimated_since_model = ledger.estimated_since_model
+                                    .saturating_add(estimate_items_tokens(std::slice::from_ref(&item)));
+                            }
+                            items.push(item);
+                            pending_native = None;
+                            failed = None;
+                            Ok(receipt)
+                        }
+                        Err(error) => {
+                            pending_native = Some(Arc::clone(&request));
+                            failed = Some("original native append awaiting recovery".into());
+                            Err(error)
+                        }
+                    }
+                };
+                if let Some(path) = persistence.session_path() {
+                    crate::lease::pause_if_armed(path, crate::lease::WriterPause::NativeAppendResult).await;
+                }
+                let _ = reply.send(result);
             }
             ChatCommand::Push { item, reply } => {
                 let _ = reply.send(
@@ -610,6 +666,10 @@ pub(crate) async fn run(
                 );
             }
             ChatCommand::Delete { reply } => {
+                if pending_native.is_some() {
+                    let _ = reply.send(Err(ChatError::ConcurrentMutation));
+                    continue;
+                }
                 let result = delete_session(&mut persistence, &rewind_pause).await;
                 let _ = reply.send(result);
                 break;
@@ -963,7 +1023,7 @@ async fn recover_committed_rewrite(
     }
 }
 
-fn stamp_created_at(item: &mut ConversationItem) {
+pub(crate) fn stamp_created_at(item: &mut ConversationItem) {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     match item {
         ConversationItem::User(u) if u.created_at.is_none() => u.created_at = Some(now),

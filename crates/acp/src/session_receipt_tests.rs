@@ -402,6 +402,32 @@ fn fallback_history_count(path: &std::path::Path) -> usize {
 }
 
 #[tokio::test]
+async fn root_fallback_real_short_append_recovers_original_native_request() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(1).await;
+    queue_notice_fallback(&cell.inner, &SessionEvent::ImagesOmitted).unwrap();
+    let path = cell.handle().session_path();
+    let prefix = std::fs::read(&path).unwrap();
+    chat::persist_fault::fail_short_append_for(path.clone());
+    let mut tickets = Vec::new();
+    assert!(commit_pending_fallbacks(&cell.inner, &mut tickets).await.is_err());
+    let partial = std::fs::read(&path).unwrap();
+    assert_eq!(&partial[..prefix.len()], &prefix);
+    assert_eq!(partial.len(), prefix.len() + 4, "the real native writer left four bytes");
+    assert!(tickets.is_empty());
+    let stable_id = cell.inner.pending_fallback.lock().unwrap().front().unwrap().id.clone();
+    assert!(matches!(chat::SessionWriteLease::acquire(&path), Err(chat::ChatError::WriterActive)));
+    commit_pending_fallbacks(&cell.inner, &mut tickets).await.expect("recover the retained original IO request");
+    assert_eq!(fallback_history_count(&path), 1);
+    assert_eq!(tickets.len(), 1);
+    assert!(cell.inner.pending_fallback.lock().unwrap().is_empty());
+    assert!(!stable_id.is_empty());
+    cell.handle().push_item(protocol::ConversationItem::assistant("ordinary after recovery", vec![])).await.unwrap();
+    gateway.outbox().barrier(&tickets).await.unwrap();
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
 async fn root_fallback_wire_rejection_does_not_repeat_native_history() {
     let (_home, gateway, cell, driver, mut client) = fixture_for(1).await;
     queue_notice_fallback(&cell.inner, &SessionEvent::ImagesOmitted).unwrap();
@@ -648,6 +674,90 @@ async fn root_read_drop_native_await_and_close_resume_same_packet_once() {
     *cell.inner.failed_consumer.lock().await = Some((source_rx, Vec::new(), Some(packets.into())));
     cell.inner.consumer_transport_pending.store(true, Ordering::SeqCst);
     assert!(cell.close().await.is_err(), "a wire rejection cannot retire the original source");
+    let pending = budget.snapshot();
+    for _ in 0..4 {
+        assert!(cell.close().await.is_err());
+        assert_eq!(fallback_history_count(&path), 1);
+        assert_eq!(cell.inner.pending_fallback.lock().unwrap().front().unwrap().id, stable_id);
+        assert_eq!(budget.snapshot(), pending, "persistent failure keeps the same paid suffix without new owners");
+        let failed = cell.inner.failed_consumer.lock().await;
+        let held = failed.as_ref().unwrap().2.as_ref().unwrap();
+        assert_eq!(held.front().unwrap().token, token);
+        assert!(held.front().unwrap().root_prepared);
+    }
+    for ticket in reserved { gateway.outbox().release_unsent(ticket); }
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    assert_eq!(fallback_history_count(&path), 1);
+    use tokio::io::AsyncBufReadExt;
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(3), client.read_line(&mut line)).await.unwrap().unwrap();
+    let frame: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(frame["params"]["update"]["messageId"], stable_id);
+    assert_eq!(frame["params"]["update"]["content"]["text"], "Images omitted for this model.");
+    assert!(cell.inner.failed_consumer.lock().await.is_none());
+    assert!(cell.inner.pending_fallback.lock().unwrap().is_empty());
+    assert_eq!(budget.snapshot().bytes, 0, "all actual root/cache/source owners retire through close while Cell remains alive");
+    assert_eq!(budget.snapshot().items, 0);
+    driver.abort();
+}
+
+
+#[tokio::test]
+async fn root_real_native_fault_drop_wire_pressure_and_close_resume_same_packet_once() {
+    let (_home, gateway, cell, driver, mut client) = fixture_for(1).await;
+    // Transfer consumer ownership deterministically before installing the
+    // exact returned packet; an unrelated startup pump must not replace it.
+    cell.stop_event_pump().await;
+    let budget = cell.inner.links.content_budget.clone();
+    let (sender, mut source_rx) = shell::session_event_channel();
+    sender.bind_identity(&cell.native_id(), &cell.native_id(), &cell.handle().session_path(), 0);
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(budget.clone()));
+    sender.send(SessionEvent::ImagesOmitted).unwrap();
+    let event = source_rx.recv().await.unwrap();
+    let token = source_rx.last_write_token();
+    let packet = DequeuedEvent::new(event, token, source_rx.processing_workspace(token),
+        source_rx.processing_presentation(token), source_rx.processing_source(token));
+    let (tx, rx) = mpsc::unbounded_channel();
+    tx.send(packet).unwrap();
+    let slot = Mutex::new(Some(tx));
+    let (pump, mut commands) = mpsc::unbounded_channel();
+    let mut hold = EventHold { slot: &slot, rx: Some(rx), pump,
+        reads: Vec::new(), packets: Vec::new(), workspace: None, source: None, failed: None };
+    let path = cell.handle().session_path();
+    let prefix = std::fs::read(&path).unwrap();
+    chat::persist_fault::fail_short_append_for(path.clone());
+    let before_io = chat::arm_writer_pause_for_test(&path, chat::WriterPause::NativeAppend);
+    let after_io = chat::arm_writer_pause_for_test(&path, chat::WriterPause::NativeAppendResult);
+    {
+        let packet = recv_event(&mut hold).await.unwrap();
+        let mut operation = Box::pin(admit_root_envelope(&cell.inner, packet));
+        assert!(futures::poll!(operation.as_mut()).is_pending(), "the real native request awaits its actor");
+    }
+    before_io.wait_entered().await;
+    before_io.release();
+    after_io.wait_entered().await;
+    assert_eq!(std::fs::read(&path).unwrap().len(), prefix.len() + 4);
+    assert!(matches!(chat::SessionWriteLease::acquire(&path), Err(chat::ChatError::WriterActive)));
+    drop(hold);
+    let V1PumpCommand::Returned(packets) = commands.try_recv().unwrap() else { panic!("Drop cannot finish an unwritten token") };
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].token, token);
+    assert!(packets[0].root_prepared);
+    after_io.release();
+    assert_eq!(fallback_history_count(&path), 0);
+    assert!(matches!(cell.inner.pending_fallback.lock().unwrap().front().unwrap().history,
+        FallbackHistory::Pending(_)));
+    let stable_id = cell.inner.pending_fallback.lock().unwrap().front().unwrap().id.clone();
+    let mut reserved = Vec::new();
+    while let Ok(ticket) = gateway.outbox().enqueue(crate::OutboundAction::notification(
+        "session/update", serde_json::json!({"update":{"sessionUpdate":"agent_message_chunk"}}),
+    )) { reserved.push(ticket); }
+    *cell.inner.failed_consumer.lock().await = Some((source_rx, Vec::new(), Some(packets.into())));
+    cell.inner.consumer_transport_pending.store(true, Ordering::SeqCst);
+    assert!(cell.close().await.is_err(), "original native IO error cannot retire the source");
+    assert!(cell.close().await.is_err(), "recovered native row still needs its rejected wire suffix");
+    assert_eq!(fallback_history_count(&path), 1);
+    assert_eq!(&std::fs::read(&path).unwrap()[..prefix.len()], &prefix);
     let pending = budget.snapshot();
     for _ in 0..4 {
         assert!(cell.close().await.is_err());

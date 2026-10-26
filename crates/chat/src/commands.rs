@@ -56,6 +56,10 @@ pub(crate) enum ChatCommand {
     CloseWriter {
         reply: oneshot::Sender<ChatResult<()>>,
     },
+    ResumeNativeAppend {
+        request: std::sync::Arc<tokio::sync::Mutex<crate::native_append::NativeAppendState>>,
+        reply: oneshot::Sender<crate::NativeAppendResult>,
+    },
     Push {
         item: ConversationItem,
         reply: oneshot::Sender<ChatResult<()>>,

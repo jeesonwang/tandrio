@@ -9,6 +9,7 @@ mod handle;
 mod images;
 mod lease;
 mod model_context;
+mod native_append;
 mod persist;
 mod projection;
 pub mod rewind;
@@ -161,3 +162,5 @@ pub use session_transactions::{
     session_deletion_pending, DeleteGuard, ForkIdentityKey, ForkIdentityKind, ForkIdentityManifest,
     ForkNativeIdentity, ForkedSession, SessionTransactions,
 };
+
+pub use native_append::{native_assistant_append_bound, NativeAppendError, NativeAppendPhase, NativeAppendReceipt, NativeAppendRequest, NativeAppendResult};

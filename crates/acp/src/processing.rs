@@ -104,8 +104,20 @@ pub(crate) fn estimate(
     let wire_encoding = wire_output;
     let state_replacement = if growth > 0 { retained.saturating_mul(2).saturating_add(growth) } else { 0 };
     let cursor_and_receipts = identities.saturating_add(1024).saturating_add(depth.saturating_mul(2 * std::mem::size_of::<shell::SubagentWriteReceipt>()));
+    // A root fallback is a real native assistant append. Prepay its original
+    // item, encoded row and fixed scanner on this exact source before enqueue.
+    let native_fallback = if !child {
+        match leaf {
+            SessionEvent::ImagesOmitted => chat::native_assistant_append_bound("Images omitted for this model.".len()),
+            SessionEvent::Notice { text } => chat::native_assistant_append_bound(text.len()),
+            SessionEvent::Error { message } => chat::native_assistant_append_bound(message.len().saturating_add("Error: ".len())),
+            SessionEvent::CompactionFinished { error, .. } => chat::native_assistant_append_bound(
+                retained.saturating_add(error.as_ref().map_or(0, String::len)).saturating_add("Compaction completed.\n\n".len())),
+            _ => 0,
+        }
+    } else { 0 };
     EventProcessingEstimate {
-        workspace_bytes: [transaction, schema_conversion, journal_rows, append_scan, peer_command, sdk_raw, wire_encoding, state_replacement, cursor_and_receipts, association_storage]
+        workspace_bytes: [transaction, schema_conversion, journal_rows, append_scan, peer_command, sdk_raw, wire_encoding, state_replacement, cursor_and_receipts, association_storage, native_fallback]
             .into_iter().fold(0usize, usize::saturating_add),
         retained_growth: growth,
     }

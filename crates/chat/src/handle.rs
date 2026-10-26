@@ -409,6 +409,11 @@ impl ChatStateHandle {
         self.push(ConversationItem::system_reminder(text)).await
     }
 
+    pub fn prepare_native_assistant(&self, text: &str, budget: &Arc<protocol::ContentBudget>) -> ChatResult<crate::NativeAppendRequest> {
+        if self.persistent_path.is_none() { return Err(ChatError::AtomicBatchUnsupported); }
+        crate::NativeAppendRequest::prepare(self.cmd_tx.clone(), text, budget)
+    }
+
     pub async fn push_item(&self, item: ConversationItem) -> ChatResult<()> {
         self.push(item).await
     }

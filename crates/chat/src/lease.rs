@@ -90,6 +90,8 @@ pub fn session_write_lock_path(session: &Path) -> PathBuf {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WriterPause {
+    NativeAppend,
+    NativeAppendResult,
     RecoveryRepair,
     Rewind,
     Rewrite,

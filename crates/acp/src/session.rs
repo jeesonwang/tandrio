@@ -188,10 +188,8 @@ struct PendingFallback {
     history: FallbackHistory,
 }
 enum FallbackHistory {
-    Unstarted,
-    /// The original request/oneshot stays here when its poller is cancelled.
-    InFlight(std::pin::Pin<Box<dyn std::future::Future<Output = AcpResult<()>> + Send>>),
-    Complete(AcpResult<()>),
+    Pending(chat::NativeAppendRequest),
+    Complete(chat::NativeAppendReceipt),
 }
 
 struct SessionInner {
@@ -3929,8 +3927,8 @@ fn queue_compaction_fallback_bound(inner: &SessionInner, event: &SessionEvent, b
             text.push_str("Compaction "); text.push_str(word); text.push('.');
             if let Some(error) = error.as_ref().filter(|error| !error.is_empty()) { text.push(' '); text.push_str(error); }
             if let Some(summary) = summary.as_ref().filter(|summary| !summary.text.is_empty()) { text.push_str("\n\n"); text.push_str(&summary.text); }
+            queue_fallback_bound(inner, root_buffer(text, owner, bytes), binding)?;
             summary.take();
-            queue_fallback_bound(inner, root_buffer(text, owner, bytes), binding);
         }
         _ => {}
     }
@@ -3955,16 +3953,21 @@ fn queue_notice_fallback_bound(inner: &SessionInner, event: &SessionEvent, bindi
     let mut fallback = String::with_capacity(length);
     fallback.push_str(prefix);
     fallback.push_str(text);
-    queue_fallback_bound(inner, root_buffer(fallback, owner, bytes), binding);
+    queue_fallback_bound(inner, root_buffer(fallback, owner, bytes), binding)?;
     Ok(())
 }
 
-fn queue_fallback_bound(inner: &SessionInner, text: PaidBuffer<String>, binding: &RootBinding) {
+fn queue_fallback_bound(inner: &SessionInner, text: PaidBuffer<String>, binding: &RootBinding) -> AcpResult<()> {
+    // Prepare and fund the native copy/encoded row/scanner before this entry
+    // accepts the fallback responsibility. Ownership moves into the same actor.
+    let request = inner.handle.prepare_native_assistant(&text, &inner.links.content_budget)
+        .map_err(|_| ProtocolError::internal("native fallback preparation failed"))?;
     // Its fixed-size identifier and entry slots are included in root_buffer_slot.
     let id = format!("fallback-{}", inner.messages.fetch_add(1, Ordering::SeqCst) + 1);
     inner.pending_fallback.lock().expect("fallback").push_back(PendingFallback {
-        binding: binding.clone(), text, id, history: FallbackHistory::Unstarted,
+        binding: binding.clone(), text, id, history: FallbackHistory::Pending(request),
     });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3978,35 +3981,19 @@ async fn commit_root_fallbacks(
         let available = std::future::poll_fn(|cx| {
             let mut pending = inner.pending_fallback.lock().expect("fallback");
             let Some(entry) = pending.iter_mut().find(|entry| entry.binding.matches(binding)) else { return std::task::Poll::Ready(Ok(false)); };
-            if matches!(entry.history, FallbackHistory::Unstarted) {
-                if crate::projection::consume_fallback_commit_fault(&inner.handle.session_path()) {
+            if let FallbackHistory::Pending(request) = &mut entry.history {
+                if request.phase() == chat::NativeAppendPhase::Prepared
+                    && crate::projection::consume_fallback_commit_fault(&inner.handle.session_path()) {
                     return std::task::Poll::Ready(Err(ProtocolError::internal("compaction fallback commit failed")));
                 }
-                // Native request data is independent from the retained wire suffix.
-                // Capture only SessionHandle, never SessionInner or this entry.
-                let bytes = entry.text.len().saturating_add(root_buffer_slot());
-                let owner = match root_buffer_owner(inner, bytes) {
-                    Ok(owner) => owner,
-                    Err(error) => return std::task::Poll::Ready(Err(error)),
-                };
-                let text = root_buffer(entry.text.value.clone(), owner, bytes);
-                let handle = Arc::clone(&inner.handle);
-                entry.history = FallbackHistory::InFlight(Box::pin(async move {
-                    let PaidBuffer { value, _owner } = text;
-                    let result = handle.push_item(protocol::ConversationItem::assistant(value, vec![])).await
-                        .map_err(|_| ProtocolError::internal("compaction fallback commit failed"));
-                    drop(_owner);
-                    result
-                }));
-            }
-            if let FallbackHistory::InFlight(future) = &mut entry.history {
-                match future.as_mut().poll(cx) {
+                match request.poll_resume(cx) {
                     std::task::Poll::Pending => return std::task::Poll::Pending,
-                    std::task::Poll::Ready(result) => entry.history = FallbackHistory::Complete(result),
+                    std::task::Poll::Ready(Err(_)) => return std::task::Poll::Ready(Err(ProtocolError::internal("compaction fallback commit failed"))),
+                    std::task::Poll::Ready(Ok(receipt)) => entry.history = FallbackHistory::Complete(receipt),
                 }
             }
-            let FallbackHistory::Complete(result) = &entry.history else { unreachable!() };
-            std::task::Poll::Ready(result.clone().map(|()| true))
+            let FallbackHistory::Complete(_receipt) = &entry.history else { unreachable!() };
+            std::task::Poll::Ready(Ok(true))
         }).await?;
         if !available { return Ok(()); }
         let mut pending = inner.pending_fallback.lock().expect("fallback");
