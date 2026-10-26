@@ -1655,6 +1655,7 @@ impl WeakSessionEventSender {
     pub(crate) fn processing_admission(&self) -> Option<Arc<super::EventProcessingAdmission>> {
         match &*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()) {
             EventDeliveryPolicy::ReliablePrepared(_, admission) => Some(admission.clone()),
+            EventDeliveryPolicy::ReliableCompletion(_, admission) => Some(admission.processing_admission()),
             _ => None,
         }
     }
@@ -1818,6 +1819,7 @@ impl SessionEventReceiver {
     pub fn processing_admission(&self) -> Option<Arc<super::EventProcessingAdmission>> {
         match &*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()) {
             EventDeliveryPolicy::ReliablePrepared(_, admission) => Some(admission.clone()),
+            EventDeliveryPolicy::ReliableCompletion(_, admission) => Some(admission.processing_admission()),
             _ => None,
         }
     }

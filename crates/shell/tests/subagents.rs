@@ -2531,13 +2531,22 @@ async fn capacity_admits_four_and_rolls_back() {
 }
 
 async fn admitted_child_is_owned_and_cannot_spawn() {
-    let fixture = ParentFixture::boot().await;
+    let child_started = Arc::new(Notify::new());
+    let release_child = Arc::new(Notify::new());
+    let fixture = ParentFixture::boot_with(1, vec![ScriptedResponse::Gated {
+        started: child_started.clone(), release: release_child.clone(),
+        events: vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("child-ok", Vec::<ToolCall>::new()),
+        }],
+    }]).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
     let spawned = manager
         .spawn("owned child".into(), &CancellationToken::new())
         .await
         .expect("spawn");
+    timeout(Duration::from_secs(3), child_started.notified()).await.expect("child sampler is gated");
     assert_eq!(spawned.status, SubagentStatus::Running);
     assert!(spawned.resident);
     assert!(spawned.reloadable);
@@ -2668,6 +2677,7 @@ async fn admitted_child_is_owned_and_cannot_spawn() {
         manager.lookup(".").unwrap_err(),
         SubagentError::NotFound
     ));
+    release_child.notify_one();
     fixture.release_turn.notify_waiters();
 }
 

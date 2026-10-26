@@ -3423,7 +3423,9 @@ async fn holding_root_with_writer(
         rig.collect().await;
         panic!("root sampler did not start; bytes={}, replies={:?}", rig.content_bytes(), rig.trace().frames.iter().filter(|frame| frame.get("error").is_some()).collect::<Vec<_>>());
     }
-    let handle = factory.handles.lock().unwrap()[0].clone();
+    // Transfer the fixture's actual root reader to the caller. Keeping a
+    // second inventory clone here would keep QueuePreviews paid after close.
+    let handle = factory.handles.lock().unwrap().remove(0);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while rig.outbox_queued_bytes() != 0 {
             let _ = rig.collect().await;
@@ -5011,9 +5013,13 @@ async fn task3b_partial_terminal_preserves_wire_title_and_full_updates() {
         if native {
             assert!(rig.trace().frames.iter().filter(|f| f["params"]["update"]["title"].as_str().is_some_and(|title| title.contains("PRESERVED_CHILD_TITLE"))).count() >= 2);
         }
-        rig.gateway().lifecycle().session(&root).unwrap().close().await.unwrap();
+        rig.gateway().lifecycle().close(&root).await.unwrap();
         assert!(rig.content_bytes() > 0, "the explicit frozen sender still owns paid source identity after close");
     drop(sender);
+    // These real external readers retain the closed queue-preview allocation.
+    // Its final reader must disappear before asserting the entire ledger is free.
+    drop(control);
+    drop(handle);
     assert_eq!(rig.content_bytes(), 0);
     }
 }

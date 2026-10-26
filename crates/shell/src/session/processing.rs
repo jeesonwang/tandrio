@@ -278,18 +278,19 @@ impl EventProcessingAdmission {
         event: &SessionEvent,
         presentation: Option<Arc<EventPresentation>>,
     ) -> Result<Option<ProcessingClaim>, BudgetExceeded> {
-        self.prepare_fanout(event, presentation, 0)
+        self.prepare_fanout(event, presentation, 0, 0)
     }
     pub(crate) fn prepare_source(self: &Arc<Self>, event: &SessionEvent, presentation: Option<Arc<EventPresentation>>, source: Option<&PresentationSource>) -> Result<Option<ProcessingClaim>, BudgetExceeded> {
         let extra = if matches!(event, SessionEvent::ImagesOmitted | SessionEvent::Notice { .. } | SessionEvent::Error { .. } | SessionEvent::CompactionFinished { .. }) {
             source.map_or(0, |source| chat::native_fallback_identity_bound(PresentationSource::bytes(&source.source)))
         } else { 0 };
-        self.prepare_fanout(event, presentation, extra)
+        self.prepare_fanout(event, presentation, extra, 0)
     }
-    fn prepare_fanout(self: &Arc<Self>, event: &SessionEvent, presentation: Option<Arc<EventPresentation>>, fanout_bytes: usize) -> Result<Option<ProcessingClaim>, BudgetExceeded> {
+    fn prepare_fanout(self: &Arc<Self>, event: &SessionEvent, presentation: Option<Arc<EventPresentation>>, fanout_bytes: usize, storage_growth: usize) -> Result<Option<ProcessingClaim>, BudgetExceeded> {
         let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
         let mut estimate = (self.estimate)(event, retained.live.saturating_add(retained.pending), presentation.as_deref());
         estimate.workspace_bytes = estimate.workspace_bytes.saturating_add(fanout_bytes);
+        estimate.retained_growth = estimate.retained_growth.saturating_add(storage_growth);
         if estimate.workspace_bytes == 0 && estimate.retained_growth == 0 && presentation.is_none() {
             return Ok(None);
         }
@@ -351,6 +352,7 @@ impl ChildCompletionAdmission {
         }))
     }
     pub(crate) fn presentation_root(&self) -> Option<Arc<PresentationRoot>> { self.processing.presentation_root() }
+    pub(crate) fn processing_admission(&self) -> Arc<EventProcessingAdmission> { self.processing.clone() }
     pub(crate) fn nested(parent: Arc<Self>, agent_id: &str, native_id: &str) -> Result<Arc<Self>, BudgetExceeded> {
         let mut child = Self::new(parent.processing.clone(), agent_id, native_id)?;
         Arc::get_mut(&mut child).expect("new child admission").parent = Some(parent);
@@ -425,7 +427,8 @@ impl ChildCompletionAdmission {
         if source.source.owner.session_id != self.native_id || !source.belongs_to(&self.processing.budget) { return Err(()); }
         if !crate::subagents::manager::mirrored_child_event(event) { return Ok(None); }
         let (sample, presentation, fanout, _guards) = self.sample(event, source)?;
-        self.processing.prepare_fanout(&sample, presentation, fanout).map_err(|_| ())
+        let storage = crate::subagents::manager::supervisor_storage_bound(event);
+        self.processing.prepare_fanout(&sample, presentation, fanout.saturating_add(storage), storage).map_err(|_| ())
     }
     fn wrap_chain(&self, mut event: SessionEvent, presentation: &EventPresentation) -> SessionEvent {
         let mut current = Some(self);
@@ -468,9 +471,11 @@ impl ChildCompletionAdmission {
         let processing = completion_peak(prompt_id, |event| {
             (self.processing.estimate)(&self.wrap_chain(event, &presentation), 0, Some(&presentation)).workspace_bytes
         });
+        let storage = crate::subagents::manager::supervisor_storage_bound(&event);
         drop((event, source_guard, guards));
         let workspace = ContentWorkspace::reserve_with_items(&self.processing.budget, self.depth().saturating_add(1),
-            processing.saturating_add(source_bytes).saturating_add(fanout)).map_err(|_| ())?;
+            processing.saturating_add(source_bytes).saturating_add(fanout)
+                .saturating_add(storage)).map_err(|_| ())?;
         Ok((workspace, Some(presentation)))
     }
     pub(crate) fn terminal_bytes(&self, event: &SessionEvent,
@@ -482,7 +487,8 @@ impl ChildCompletionAdmission {
         let sample = self.wrap_chain(event.clone(), presentation);
         let processing = (self.processing.estimate)(&sample, 0, Some(presentation)).workspace_bytes;
         drop((sample, sample_guard));
-        Ok(processing.saturating_add(self.fanout_bytes(source_bytes, presentation)))
+        Ok(processing.saturating_add(self.fanout_bytes(source_bytes, presentation))
+            .saturating_add(crate::subagents::manager::supervisor_storage_bound(event)))
     }
 
 }
@@ -511,11 +517,22 @@ impl EventRetainedOwner {
         }
     }
     pub fn prepare_storage(&mut self, bound: usize) -> Result<(), BudgetExceeded> {
+        self.prepare_storage_from(bound, None)
+    }
+    pub(crate) fn prepare_storage_from(&mut self, bound: usize, workspace: Option<&Arc<ContentWorkspace>>) -> Result<(), BudgetExceeded> {
         let Some(admission) = self.admission.upgrade() else { return Ok(()); };
         if self.storage.as_ref().is_some_and(|hold| hold.bytes() >= bound) { return Ok(()); }
         // Keep the old state paid while its replacement is prepared. The new
         // guard is retained here even when translation subsequently fails.
-        self.prepared_storage = Some(admission.budget.try_reserve(0, bound)?);
+        self.prepared_storage = Some(match workspace {
+            Some(workspace) if workspace.belongs_to(&admission.budget) => workspace.take(0, bound)?,
+            Some(_) => {
+                let state = admission.budget.snapshot();
+                return Err(BudgetExceeded { requested_items: 0, requested_bytes: bound,
+                    items: state.items, bytes: state.bytes, max_items: state.max_items, max_bytes: state.max_bytes });
+            }
+            None => admission.budget.try_reserve(0, bound)?,
+        });
         Ok(())
     }
     pub fn replace(&mut self, bytes: usize) {

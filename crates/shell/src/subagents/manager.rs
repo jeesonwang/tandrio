@@ -3580,6 +3580,116 @@ enum NoticeSend {
     Rejected,
 }
 
+// Each key has one fixed allocation. A BTreeSet's node capacity is not a
+// public bound; this membership-only list instead prepays the exact Box and
+// String before construction. Duplicate lookup borrows the original key.
+#[derive(Default)]
+struct NoticedPrompts {
+    head: Option<Box<NoticedPrompt>>,
+    admission: Option<Arc<crate::EventProcessingAdmission>>,
+}
+struct NoticedPrompt {
+    id: String,
+    settled: Option<NoticeProjection>,
+    next: Option<Box<NoticedPrompt>>,
+    _owner: crate::EventRetainedOwner,
+}
+struct NoticeProjection {
+    // Reuse the actual paid immutable source. This is an Arc clone, not another
+    // owner of independently copied identity strings.
+    source: Option<Arc<crate::PresentationSource>>,
+    before_start: bool,
+    outcome: std::mem::Discriminant<TurnOutcome>,
+}
+impl NoticeProjection {
+    fn matches(&self, other: &Self) -> bool {
+        self.before_start == other.before_start && self.outcome == other.outcome
+            && match (&self.source, &other.source) {
+                (Some(left), Some(right)) => left.display_source() == right.display_source()
+                    && left.generation() == right.generation(),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+impl NoticedPrompts {
+    fn find(&self, id: &str) -> Option<&NoticedPrompt> {
+        let mut node = self.head.as_deref();
+        while let Some(entry) = node {
+            if entry.id == id { return Some(entry); }
+            node = entry.next.as_deref();
+        }
+        None
+    }
+    fn insert(&mut self, id: &str, workspace: Option<&Arc<protocol::ContentWorkspace>>)
+        -> Result<bool, protocol::BudgetExceeded> {
+        if self.find(id).is_some() { return Ok(false); }
+        let bytes = std::mem::size_of::<NoticedPrompt>().saturating_add(id.len());
+        let mut owner = crate::EventRetainedOwner::new(self.admission.clone());
+        owner.prepare_storage_from(bytes, workspace)?;
+        let id = id.to_owned();
+        let bytes = std::mem::size_of::<NoticedPrompt>().saturating_add(id.capacity());
+        let entry = Box::new(NoticedPrompt { id, settled: None, next: self.head.take(), _owner: owner });
+        self.head = Some(entry);
+        self.head.as_mut().expect("inserted notice")._owner.replace(bytes);
+        Ok(true)
+    }
+    fn mark_settled(&mut self, id: &str, projection: NoticeProjection) {
+        let mut node = self.head.as_deref_mut();
+        while let Some(entry) = node {
+            if entry.id == id { entry.settled = Some(projection); return; }
+            node = entry.next.as_deref_mut();
+        }
+    }
+}
+impl Drop for NoticedPrompts {
+    fn drop(&mut self) {
+        // Do not recurse through an arbitrarily long session's noticed keys.
+        while let Some(mut entry) = self.head.take() {
+            self.head = entry.next.take();
+            let owner = std::mem::take(&mut entry._owner);
+            drop(entry);
+            drop(owner);
+        }
+    }
+}
+
+/// Independent supervisor storage created by this source, before any copy.
+/// Ancestors handle an outer SubagentTranscript and do not duplicate this state.
+pub(crate) fn supervisor_storage_bound(event: &SessionEvent) -> usize {
+    match event {
+        SessionEvent::TextDelta { text } if !text.is_empty() => MAX_NOTICE_BYTES + 4,
+        SessionEvent::TurnEnded { prompt_id, .. } | SessionEvent::PromptCompletedBeforeStart { prompt_id, .. } =>
+            std::mem::size_of::<NoticedPrompt>().saturating_add(prompt_id.len()),
+        _ => 0,
+    }
+}
+
+fn append_partial_notice(
+    partial: &mut String,
+    text: &str,
+    owner: &mut crate::EventRetainedOwner,
+    workspace: Option<&Arc<protocol::ContentWorkspace>>,
+) -> Result<(), protocol::BudgetExceeded> {
+    // Retain the exact visible prefix and at most one complete scalar past the
+    // cap. Full text has already been mirrored, with its real receipt above.
+    if partial.len() > MAX_NOTICE_BYTES || text.is_empty() { return Ok(()); }
+    let mut end = text.len().min(MAX_NOTICE_BYTES.saturating_sub(partial.len()));
+    while !text.is_char_boundary(end) { end -= 1; }
+    if end < text.len() { end += text[end..].chars().next().expect("suffix").len_utf8(); }
+    let target = partial.len().saturating_add(end);
+    if target > partial.capacity() {
+        // Both old and replacement storage are live until this swap completes.
+        owner.prepare_storage_from(target, workspace)?;
+        let mut replacement = String::with_capacity(target);
+        replacement.push_str(partial);
+        replacement.push_str(&text[..end]);
+        *partial = replacement;
+        owner.replace(partial.capacity());
+    } else { partial.push_str(&text[..end]); }
+    Ok(())
+}
+
 async fn supervise_child(
     shared: Arc<Shared>,
     agent_id: String,
@@ -3607,8 +3717,10 @@ async fn supervise_child(
             _ = &mut notified => {}
         }
     }
+    let admission = events.processing_admission();
+    let mut partial_owner = crate::EventRetainedOwner::new(admission.clone());
     let mut partial = String::new();
-    let mut noticed = BTreeSet::new();
+    let mut noticed = NoticedPrompts { admission, head: None };
     for (event, source, workspace, presentation) in buffered {
         if !apply_child_event_with_workspace(
             &shared,
@@ -3616,6 +3728,7 @@ async fn supervise_child(
             &view,
             &mut partial,
             &mut noticed,
+            &mut partial_owner,
             event,
             source,
             workspace,
@@ -3632,7 +3745,7 @@ async fn supervise_child(
             biased;
             _ = stop.cancelled() => {
                 while let Ok(event) = events.try_recv() {
-                    if !apply_child_event_with_workspace(&shared, &agent_id, &view, &mut partial, &mut noticed, event, events.last_source(), events.processing_workspace(events.last_write_token()), events.processing_presentation(events.last_write_token())).await { return; } events.finish_write();
+                    if !apply_child_event_with_workspace(&shared, &agent_id, &view, &mut partial, &mut noticed, &mut partial_owner, event, events.last_source(), events.processing_workspace(events.last_write_token()), events.processing_presentation(events.last_write_token())).await { return; } events.finish_write();
                 }
                 return;
             }
@@ -3645,6 +3758,7 @@ async fn supervise_child(
                             &view,
                             &mut partial,
                             &mut noticed,
+                            &mut partial_owner,
                             event,
                             events.last_source(),
                             events.processing_workspace(events.last_write_token()),
@@ -3666,12 +3780,12 @@ async fn apply_child_event(
     agent_id: &str,
     view: &Arc<ChildView>,
     partial: &mut String,
-    noticed: &mut BTreeSet<String>,
+    noticed: &mut NoticedPrompts,
     event: SessionEvent,
     source: Option<Arc<crate::PresentationSource>>,
 ) -> bool {
     apply_child_event_with_workspace(
-        shared, agent_id, view, partial, noticed, event, source, None, None,
+        shared, agent_id, view, partial, noticed, &mut crate::EventRetainedOwner::default(), event, source, None, None,
     )
     .await
 }
@@ -3681,7 +3795,8 @@ async fn apply_child_event_with_workspace(
     agent_id: &str,
     view: &Arc<ChildView>,
     partial: &mut String,
-    noticed: &mut BTreeSet<String>,
+    noticed: &mut NoticedPrompts,
+    partial_owner: &mut crate::EventRetainedOwner,
     event: SessionEvent,
     source: Option<Arc<crate::PresentationSource>>,
     workspace: Option<Arc<protocol::ContentWorkspace>>,
@@ -3693,6 +3808,25 @@ async fn apply_child_event_with_workspace(
         }
         return true;
     }
+    // Only an already settled terminal may skip another wire projection. The
+    // current receiver still retires this duplicate's own source token.
+    let projection = match &event {
+        SessionEvent::TurnEnded { prompt_id, outcome } | SessionEvent::PromptCompletedBeforeStart { prompt_id, outcome } => {
+            let projection = NoticeProjection { source: source.clone(),
+                before_start: matches!(&event, SessionEvent::PromptCompletedBeforeStart { .. }),
+                outcome: std::mem::discriminant(outcome) };
+            if noticed.find(prompt_id).and_then(|entry| entry.settled.as_ref())
+                .is_some_and(|settled| settled.matches(&projection)) {
+                // A separately accepted duplicate can carry a fresh, already
+                // paid Arc with the same immutable identity. Replace the old
+                // marker so it cannot keep a second obsolete source alive.
+                noticed.mark_settled(prompt_id, projection);
+                return true;
+            }
+            Some(projection)
+        }
+        _ => None,
+    };
     // The snapshot gate below can drop a tool. The mirror is the child stream.
     if !mirror_child_display(shared, agent_id, &event, source.as_ref(), workspace.clone(), presentation).await {
         return false;
@@ -3729,7 +3863,10 @@ async fn apply_child_event_with_workspace(
         }
         SessionEvent::PromptQueueState { .. } => {}
         SessionEvent::TextDelta { text } => {
-            partial.push_str(&text);
+            if append_partial_notice(partial, &text, partial_owner, workspace.as_ref()).is_err() {
+                fail_child_content_budget(shared, agent_id);
+                return false;
+            }
         }
         SessionEvent::TurnEnded { prompt_id, outcome }
         | SessionEvent::PromptCompletedBeforeStart { prompt_id, outcome } => {
@@ -3745,8 +3882,18 @@ async fn apply_child_event_with_workspace(
             else {
                 return true;
             };
-            if !noticed.insert(prompt_id.clone()) {
-                return true;
+            match noticed.insert(&prompt_id, workspace.as_ref()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // Native notices remain unique by prompt, as before. A new
+                    // source still gets its own confirmed mirror, then becomes
+                    // the existing node's latest settled projection marker.
+                    if noticed.find(&prompt_id).is_some_and(|entry| entry.settled.is_some()) {
+                        noticed.mark_settled(&prompt_id, projection.expect("terminal projection"));
+                    }
+                    return true;
+                }
+                Err(_) => { fail_child_content_budget(shared, agent_id); return false; }
             }
             let (message, result_truncated) = cap_notice(&message);
             let draft = SubagentNoticeDraft {
@@ -3773,6 +3920,7 @@ async fn apply_child_event_with_workspace(
                     }
                 }
             }
+            noticed.mark_settled(&prompt_id, projection.expect("terminal projection"));
             if !before_start {
                 partial.clear();
             }

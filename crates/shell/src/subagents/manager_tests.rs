@@ -110,7 +110,7 @@ async fn replayed_start_does_not_resurrect_an_actor_finished_turn() {
         "aa",
         &fixture.view,
         &mut partial,
-        &mut BTreeSet::new(),
+        &mut NoticedPrompts::default(),
         SessionEvent::PromptStarted {
             prompt_id: "a".into(),
             text: "old task".into(),
@@ -348,7 +348,7 @@ async fn shutdown_retries_a_rejected_terminal_notice() {
             "aa",
             &fixture.view,
             &mut partial,
-            &mut BTreeSet::new(),
+            &mut NoticedPrompts::default(),
             SessionEvent::TurnEnded {
                 prompt_id: "seg".into(),
                 outcome: TurnOutcome::Completed {
@@ -536,7 +536,7 @@ async fn internal_shutdown_does_not_make_a_running_turn_reloadable() {
         "aa",
         &fixture.view,
         &mut partial,
-        &mut BTreeSet::new(),
+        &mut NoticedPrompts::default(),
         SessionEvent::TurnEnded {
             prompt_id: "seg".into(),
             outcome: TurnOutcome::Error {
@@ -857,7 +857,7 @@ fn answer_child_prompts(
                         "aa",
                         &view,
                         &mut String::new(),
-                        &mut BTreeSet::new(),
+                        &mut NoticedPrompts::default(),
                         SessionEvent::PromptStarted {
                             prompt_id: returned.clone(),
                             text: String::new(),
@@ -879,7 +879,7 @@ async fn push_child(fixture: &Fixture, id: &str, event: SessionEvent) {
         id,
         &fixture.view,
         &mut String::new(),
-        &mut BTreeSet::new(),
+        &mut NoticedPrompts::default(),
         event,
         None,
     )
@@ -2256,7 +2256,7 @@ async fn completion_before_start_settles_queued_identity_without_touching_runnin
             .set_live(SubagentStatus::Running, Some("a".into()));
         *fixture.view.shown_segment.lock().unwrap() = Some("b".into());
         let mut partial = "still running a".to_owned();
-        let mut noticed = BTreeSet::new();
+        let mut noticed = NoticedPrompts::default();
         assert!(
             apply_child_event(
                 &fixture.manager.shared,
@@ -2926,4 +2926,235 @@ async fn native_request_actual_inherited_child_sampler_uses_same_ledger() {
     assert!(before.bytes >= body.len());
     drop(request);
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+
+async fn supervisor_storage_barrier(sender: &crate::SessionEventSender) {
+    let (done, received) = oneshot::channel();
+    sender.send(SessionEvent::ForkBarrier { done: Arc::new(Mutex::new(Some(done))) }).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), received).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn supervisor_storage_survives_source_retirement_and_clear() {
+    for (entry, queued_error) in [("normal", false), ("normal", true), ("buffered", false), ("buffered", true), ("stop-drain", false), ("stop-drain", true)] {
+        let fixture = Fixture::new().await;
+        let budget = protocol::ContentBudget::new(32, 256 * 1024);
+        let observed = Arc::new(AtomicUsize::new(0));
+        let observed_estimate = observed.clone();
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), move |_, retained| {
+            observed_estimate.store(retained, Ordering::SeqCst);
+            crate::EventProcessingEstimate { workspace_items: 2, workspace_bytes: 1024, retained_growth: 0 }
+        }).unwrap();
+        let parent = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
+            .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        parent.bind_identity(&fixture.handle.session_id(), &fixture.handle.session_id(),
+            &fixture._dir.path().join("parent.jsonl"), 0);
+        let mut parent_events = fixture.handle.subscribe().unwrap();
+        let full_text = "界".repeat(4000);
+        let expected_full = full_text.clone();
+        let pump = tokio::spawn(async move {
+            let mut mirrored = String::new();
+            while let Some(event) = parent_events.recv().await {
+                if let SessionEvent::SubagentTranscript { event, written, .. } = event {
+                    if let SessionEvent::TextDelta { text } = *event { mirrored.push_str(&text); }
+                    parent_events.finish_write();
+                    if let Some(written) = written { written.confirm(crate::SubagentWriteStatus::Written); }
+                } else { parent_events.finish_write(); }
+            }
+            mirrored
+        });
+        let context = crate::ChildCompletionAdmission::new(admission.clone(), "aa", "child").unwrap();
+        let (sender, events) = crate::session_event_channel();
+        sender.bind_identity("child", "child", &fixture._dir.path().join("child.jsonl"), 0);
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), context.clone()));
+        sender.send(SessionEvent::TextDelta { text: full_text }).unwrap();
+        sender.prepare_completion("queued").unwrap().commit();
+        sender.send(SessionEvent::PromptCompletedBeforeStart { prompt_id: "queued".into(), outcome: if queued_error {
+            TurnOutcome::Error { message: "queued failed".into() }
+        } else { TurnOutcome::Cancelled } }).unwrap();
+        sender.prepare_completion("seg").unwrap().commit();
+        sender.set_turn_generation("seg", 1);
+        sender.send_turn_ended("seg", &TurnOutcome::Cancelled).unwrap();
+        let hold = NoticePublishHold { persisted: Arc::new(Notify::new()), release: Arc::new(Notify::new()) };
+        let persisted = hold.persisted.notified();
+        fixture.manager.shared.parent.set_notice_publish_hold(Some(hold.clone()));
+        let gate = Arc::new(CommitGate::new());
+        let stop = CancellationToken::new();
+        if entry != "buffered" { gate.open(); }
+        if entry == "stop-drain" { stop.cancel(); }
+        let accepted = budget.snapshot();
+        let pressure = budget.try_reserve(accepted.max_items - accepted.items, accepted.max_bytes - accepted.bytes).unwrap();
+        let task = tokio::spawn(supervise_child(fixture.manager.shared.clone(), "aa".into(), events,
+            gate.clone(), fixture.view.clone(), stop.clone()));
+        if entry == "buffered" {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while sender.downgrade().pending_content_bytes() != 0 { tokio::task::yield_now().await; }
+            }).await.unwrap();
+            gate.open();
+        }
+        tokio::time::timeout(Duration::from_secs(2), persisted).await.unwrap();
+        // A queued operation's before-start notice cannot clear the running
+        // turn's partial, even when that queued operation failed or cancelled.
+        admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
+        assert_eq!(observed.load(Ordering::SeqCst), 8193 + std::mem::size_of::<NoticedPrompt>() + "queued".len());
+        let final_hold = NoticePublishHold { persisted: Arc::new(Notify::new()), release: Arc::new(Notify::new()) };
+        let final_persisted = final_hold.persisted.notified();
+        fixture.manager.shared.parent.set_notice_publish_hold(Some(final_hold.clone()));
+        hold.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), final_persisted).await.unwrap();
+        // Text and before-start sources are retired. The running cancellation
+        // has been durably appended, but its independent partial/key storage lives.
+        admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
+        let retained_before_clear = observed.load(Ordering::SeqCst);
+        drop(pressure);
+        assert_eq!(retained_before_clear, 8193 + 2 * std::mem::size_of::<NoticedPrompt>() + "queued".len() + "seg".len(),
+            "real String capacity and two actual noticed Boxes/Strings must each remain paid");
+        eprintln!("storage phase={entry}/queued-error={queued_error}/source-retired-before-callback retained={retained_before_clear} budget_bytes={}", budget.snapshot().bytes);
+        assert!(retained_before_clear >= 8193,
+            "{entry}: producer omitted actual partial/noticed storage after source retirement: {retained_before_clear}");
+        assert!(budget.snapshot().bytes >= retained_before_clear);
+        final_hold.release.notify_one();
+        if entry != "stop-drain" {
+            supervisor_storage_barrier(&sender).await;
+            admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
+            assert_eq!(observed.load(Ordering::SeqCst), retained_before_clear,
+                "clear keeps the partial String allocation alive");
+            stop.cancel();
+        }
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
+        assert_eq!(observed.load(Ordering::SeqCst), 0, "actual supervisor release retires storage");
+        let items = fixture.handle.items().await.unwrap();
+        assert!(items.iter().any(|item| matches!(item, ConversationItem::SubagentNotice(notice)
+            if notice.submission_id == "seg" && notice.message == "界".repeat(2730) && notice.result_truncated)));
+        assert!(items.iter().any(|item| matches!(item, ConversationItem::SubagentNotice(notice)
+            if notice.submission_id == "queued" && notice.message == if queued_error { "queued failed" } else { CANCELLED_BODY })));
+        drop(items);
+        drop((sender, context, parent));
+        fixture.stop().await;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), pump).await.unwrap().unwrap(), expected_full,
+            "partial notice storage must not truncate the actual child transcript");
+        drop(admission);
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
+    }
+}
+
+#[tokio::test]
+async fn supervisor_storage_duplicate_settled_terminal_does_not_repeat_native_or_wire() {
+    let fixture = Fixture::new().await;
+    let mut parent_events = fixture.handle.subscribe().unwrap();
+    let (sender, events) = crate::session_event_channel();
+    let gate = Arc::new(CommitGate::new()); gate.open();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(supervise_child(fixture.manager.shared.clone(), "aa".into(), events,
+        gate, fixture.view.clone(), stop.clone()));
+    for _ in 0..2 {
+        sender.send(SessionEvent::TurnEnded { prompt_id: "same".into(), outcome: TurnOutcome::Cancelled }).unwrap();
+        supervisor_storage_barrier(&sender).await;
+    }
+    let mut terminal_packets = 0;
+    while let Ok(event) = parent_events.try_recv() {
+        if matches!(event, SessionEvent::SubagentTranscript { event, .. }
+            if matches!(*event, SessionEvent::TurnEnded { .. })) { terminal_packets += 1; }
+    }
+    let items = fixture.handle.items().await.unwrap();
+    let native_notices = items.iter().filter(|item| matches!(item, ConversationItem::SubagentNotice(_))).count();
+    stop.cancel(); task.await.unwrap(); fixture.stop().await;
+    eprintln!("settled duplicate native={native_notices} wire={terminal_packets}");
+    assert_eq!(native_notices, 1);
+    assert_eq!(terminal_packets, 1, "an already settled identical terminal must not repeat its real wire projection");
+}
+
+
+#[tokio::test]
+async fn supervisor_storage_duplicate_key_needs_no_new_storage_credit() {
+    let fixture = Fixture::new().await;
+    let budget = protocol::ContentBudget::new(32, 128 * 1024);
+    let observed = Arc::new(AtomicUsize::new(0));
+    let observer = observed.clone();
+    let admission = crate::EventProcessingAdmission::new(budget.clone(), move |_, retained| {
+        observer.store(retained, Ordering::SeqCst);
+        crate::EventProcessingEstimate { workspace_items: 2, workspace_bytes: 1024, retained_growth: 0 }
+    }).unwrap();
+    let parent = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
+        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+    parent.bind_identity(&fixture.handle.session_id(), &fixture.handle.session_id(), &fixture._dir.path().join("parent.jsonl"), 0);
+    let mut parent_events = fixture.handle.subscribe().unwrap();
+    let pump = tokio::spawn(async move {
+        let mut terminals = 0;
+        while let Some(event) = parent_events.recv().await {
+            if let SessionEvent::SubagentTranscript { event, written, .. } = event {
+                if matches!(*event, SessionEvent::TurnEnded { .. }) { terminals += 1; }
+                parent_events.finish_write();
+                if let Some(written) = written { written.confirm(crate::SubagentWriteStatus::Written); }
+            } else { parent_events.finish_write(); }
+        }
+        terminals
+    });
+    let context = crate::ChildCompletionAdmission::new(admission.clone(), "aa", "child").unwrap();
+    let (sender, events) = crate::session_event_channel();
+    sender.bind_identity("child", "child", &fixture._dir.path().join("child.jsonl"), 0);
+    let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), context.clone()));
+    let gate = Arc::new(CommitGate::new()); gate.open();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(supervise_child(fixture.manager.shared.clone(), "aa".into(), events, gate, fixture.view.clone(), stop.clone()));
+    let mut resident_bytes = None;
+    for generation in [1, 1, 2, 2] {
+        sender.prepare_completion("same").unwrap().commit();
+        sender.set_turn_generation("same", generation);
+        sender.send_turn_ended("same", &TurnOutcome::Cancelled).unwrap();
+        let state = budget.snapshot();
+        let pressure = budget.try_reserve(state.max_items - state.items, state.max_bytes - state.bytes).unwrap();
+        supervisor_storage_barrier(&sender).await;
+        drop(pressure);
+        admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
+        assert_eq!(observed.load(Ordering::SeqCst), std::mem::size_of::<NoticedPrompt>() + "same".len());
+        let bytes = budget.snapshot().bytes;
+        if let Some(previous) = resident_bytes { assert_eq!(bytes, previous, "duplicate source retires without another key allocation"); }
+        resident_bytes = Some(bytes);
+    }
+    // Admission rejects a distinct key before allocating/inserting its storage,
+    // without consuming the settled key or another operation's terminal credit.
+    for (items_full, bytes_full) in [(true, false), (false, true), (true, true)] {
+        let state = budget.snapshot();
+        let pressure = budget.try_reserve(if items_full { state.max_items - state.items } else { 0 },
+            if bytes_full { state.max_bytes - state.bytes } else { 0 }).unwrap();
+        let occupied = budget.snapshot();
+        // Completion metadata uses bytes; an items-only pressure is checked on
+        // its prepaid source slot, while bytes-only fails before source copies.
+        assert!(sender.prepare_completion("must-not-exist").is_err());
+        assert_eq!(budget.snapshot(), occupied);
+        drop(pressure);
+        admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
+        assert_eq!(observed.load(Ordering::SeqCst), std::mem::size_of::<NoticedPrompt>() + "same".len());
+    }
+    let items = fixture.handle.items().await.unwrap();
+    assert_eq!(items.iter().filter(|item| matches!(item, ConversationItem::SubagentNotice(_))).count(), 1);
+    drop(items);
+    stop.cancel(); task.await.unwrap();
+    drop((sender, context, parent)); fixture.stop().await;
+    assert_eq!(pump.await.unwrap(), 2, "each distinct generation gets one confirmed parent mirror; retries do not repeat it");
+    drop(admission);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+
+#[test]
+fn supervisor_storage_unicode_partial_matches_original_notice_across_chunks() {
+    for scalar in ["x", "é", "界", "🦀"] {
+        for count in [0, MAX_NOTICE_BYTES / scalar.len(), MAX_NOTICE_BYTES / scalar.len() + 1, MAX_NOTICE_BYTES * 2] {
+            let full = scalar.repeat(count);
+            for chunk_scalars in [1, 17, 4096] {
+                let mut partial = String::new();
+                let mut owner = crate::EventRetainedOwner::default();
+                for chunk in full.as_bytes().chunks(scalar.len() * chunk_scalars) {
+                    append_partial_notice(&mut partial, std::str::from_utf8(chunk).unwrap(), &mut owner, None).unwrap();
+                }
+                assert_eq!(cap_notice(&partial), cap_notice(&full), "scalar={scalar} count={count} chunks={chunk_scalars}");
+                assert!(partial.len() <= MAX_NOTICE_BYTES + 4);
+            }
+        }
+    }
 }
