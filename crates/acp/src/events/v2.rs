@@ -253,7 +253,11 @@ impl V2Events {
         self.processing_retained.replace(self.retained_bytes());
     }
 
-    pub(crate) fn translate(&mut self, event: &SessionEvent) -> AcpResult<Vec<v2::SessionUpdate>> {
+    pub(crate) fn compaction_is_terminal(&self, id: &str) -> bool {
+        self.compaction.is_terminal(id)
+    }
+
+    pub(crate) fn prepare_translation(&mut self, event: &SessionEvent) -> AcpResult<()> {
         if let Some(growth) = retained_growth(event) {
             // Existing hash/vector capacity can double once for this insertion;
             // strings/chunks and initial three hash slots are counted below.
@@ -261,6 +265,14 @@ impl V2Events {
             self.processing_retained.prepare_storage(bound)
                 .map_err(|_| ProtocolError::internal("retained projection budget exhausted"))?;
         }
+        Ok(())
+    }
+    pub(crate) fn translate(&mut self, event: &SessionEvent) -> AcpResult<Vec<v2::SessionUpdate>> {
+        self.prepare_translation(event)?;
+        self.translate_prepared(event)
+    }
+    /// The successful preflight above is the only fallible step before mutation.
+    pub(crate) fn translate_prepared(&mut self, event: &SessionEvent) -> AcpResult<Vec<v2::SessionUpdate>> {
         let translated = self.translate_inner(event);
         // Publish even on a partially applied translation error. The source
         // growth claim is retired only after this actual owner was updated.

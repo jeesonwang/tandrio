@@ -614,6 +614,7 @@ async fn root_read_drop_native_await_and_close_resume_same_packet_once() {
     cell.stop_event_pump().await;
     let budget = cell.inner.links.content_budget.clone();
     let (sender, mut source_rx) = shell::session_event_channel();
+    sender.bind_identity(&cell.native_id(), &cell.native_id(), &cell.handle().session_path(), 0);
     let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(budget.clone()));
     sender.send(SessionEvent::ImagesOmitted).unwrap();
     let event = source_rx.recv().await.unwrap();
@@ -723,4 +724,613 @@ async fn root_v2_cache_pays_retained_display_identity_before_copy() {
     drop((display, text));
     gateway.lifecycle().close(&cell.native_id()).await.unwrap();
     driver.abort();
+}
+
+
+fn actual_root_channel(cell: &SessionCell, epoch: u64) -> (shell::SessionEventSender, SessionEventReceiver) {
+    let (sender, receiver) = shell::session_event_channel();
+    let native = cell.native_id();
+    sender.bind_identity(&native, &native, &cell.handle().session_path(), epoch);
+    let budget = cell.inner.links.content_budget.clone();
+    let limit = budget.snapshot().max_bytes;
+    let flavor = if cell.inner.protocol_v2.load(Ordering::SeqCst) { crate::ProtocolFlavor::V2 } else { crate::ProtocolFlavor::V1 };
+    let admission = shell::EventProcessingAdmission::new(budget.clone(), move |event, retained|
+        crate::processing::estimate(event, retained, None, flavor, false, 0, limit)).unwrap();
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::ReliablePrepared(budget, admission));
+    (sender, receiver)
+}
+async fn actual_root_packet(receiver: &mut SessionEventReceiver) -> DequeuedEvent {
+    let event = receiver.recv().await.unwrap();
+    let token = receiver.last_write_token();
+    assert!(token.is_some());
+    DequeuedEvent::new(event, token, receiver.processing_workspace(token),
+        receiver.processing_presentation(token), receiver.processing_source(token))
+}
+async fn admit_actual_root(cell: &SessionCell, packet: &mut DequeuedEvent) -> AcpResult<()> {
+    protocol::with_content_workspace(packet.workspace.clone(), admit_root_envelope(&cell.inner, packet)).await
+}
+
+#[tokio::test]
+async fn root_actual_source_filters_late_and_mismatched_envelopes() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(2).await;
+    let (sender, mut receiver) = actual_root_channel(&cell, 1);
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(cell.inner.links.content_budget.clone()));
+    assert!(sender.set_turn_generation("old", 10));
+    let old = sender.scoped_turn("old", 10);
+    sender.set_history_epoch(2);
+
+    assert!(sender.set_turn_generation("current", 11));
+    let current = sender.scoped_turn("current", 11);
+    current.send(SessionEvent::PromptStarted { prompt_id: "current".into(), text: "CURRENT".into(), skill_name: None }).unwrap();
+    let mut start = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut start).await.unwrap();
+    gateway.outbox().barrier(&start.writes).await.unwrap();
+    receiver.finish_write_token(start.token.unwrap());
+    drop(start);
+    for event in [
+        SessionEvent::PromptStarted { prompt_id: "old".into(), text: "LATE_START".into(), skill_name: None },
+        SessionEvent::TextDelta { text: "LATE_BODY".into() },
+        SessionEvent::TurnEnded { prompt_id: "old".into(), outcome: TurnOutcome::Cancelled },
+    ] {
+        old.send(event).unwrap();
+        let mut late = actual_root_packet(&mut receiver).await;
+        admit_actual_root(&cell, &mut late).await.unwrap();
+        assert!(late.writes.is_empty(), "late source cannot write or relabel the current foreground");
+        assert_eq!(cell.inner.history_turn.lock().unwrap().as_ref().unwrap().value, "current");
+        assert_eq!(cell.inner.history_epoch.load(Ordering::SeqCst), 2);
+        receiver.finish_write_token(late.token.unwrap());
+    }
+    let mut forged = current.display_id(protocol::DisplayKind::Assistant).unwrap();
+    forged.source.owner.turn_id = Some("other-turn".into());
+    forged.sender.send(SessionEvent::DisplayStarted {
+        id: forged.id, kind: protocol::DisplayKind::Assistant, source: forged.source,
+    }).unwrap();
+    drop(forged.reservation);
+    let mut forged = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut forged).await.unwrap();
+    assert!(cell.inner.history_displays.lock().unwrap().0.is_none(), "DTO and actual token source must agree before history mutation");
+    receiver.finish_write_token(forged.token.unwrap());
+    drop((forged, current, old, sender, receiver));
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_actual_prepare_retry_does_not_duplicate_neutral_summary() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(1).await;
+    let (sender, mut receiver) = actual_root_channel(&cell, 0);
+    let display = sender.display_id(protocol::DisplayKind::Compaction).unwrap();
+    let id = display.id.clone();
+    display.sender.send(SessionEvent::CompactionStarted {
+        id: display.id, source: display.source, epoch: 0,
+    }).unwrap();
+    drop(display.reservation);
+    let mut start = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut start).await.unwrap();
+    receiver.finish_write_token(start.token.unwrap());
+    drop(start);
+    sender.send(SessionEvent::CompactionSummary { id: id.clone(), text: "EXACT_SUMMARY".into(),
+        op: shell::CompactionSummaryOp::Replace, epoch: 0 }).unwrap();
+    let mut summary = actual_root_packet(&mut receiver).await;
+    sender.send(SessionEvent::CompactionSummary { id: id.clone(), text: "NEXT_SUMMARY".into(),
+        op: shell::CompactionSummaryOp::Replace, epoch: 0 }).unwrap();
+    let mut second_summary = actual_root_packet(&mut receiver).await;
+    let budget = cell.inner.links.content_budget.clone();
+    let state = budget.snapshot();
+    let pressure = budget.try_reserve(state.max_items - state.items - 1, 0).unwrap();
+    assert!(admit_actual_root(&cell, &mut summary).await.is_err(), "neutral body succeeds before independent fallback allocation fails");
+    assert_eq!(cell.inner.pending_neutral.lock().unwrap()[&id].parts.len(), 1);
+    drop(pressure);
+    assert!(admit_actual_root(&cell, &mut second_summary).await.is_err(),
+        "another actual token cannot mutate the group while the first prepare substage is pending");
+    assert_eq!(cell.inner.pending_neutral.lock().unwrap()[&id].parts.len(), 1);
+    admit_actual_root(&cell, &mut summary).await.unwrap();
+    assert_eq!(cell.inner.pending_neutral.lock().unwrap()[&id].parts.len(), 1,
+        "same actual token retry must not push its neutral body a second time");
+    receiver.finish_write_token(summary.token.unwrap());
+    admit_actual_root(&cell, &mut second_summary).await.unwrap();
+    assert_eq!(cell.inner.pending_neutral.lock().unwrap()[&id].parts.len(), 2);
+    receiver.finish_write_token(second_summary.token.unwrap());
+    // This private fixture has a separate admission from the root translator.
+    // Use a reliable, globally funded finish; production uses one shared admission.
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(budget.clone()));
+    sender.send(SessionEvent::CompactionFinished { id: id.clone(), status: shell::CompactionTerminal::Completed, error: None, epoch: 0 }).unwrap();
+    let mut finish = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut finish).await.unwrap();
+    gateway.outbox().barrier(&finish.writes).await.unwrap();
+    receiver.finish_write_token(finish.token.unwrap());
+    let journal = chat::ProjectionJournal::open(&cell.handle().session_path()).unwrap();
+    let rows = journal.snapshot().await.unwrap();
+    assert_eq!(rows.iter().filter(|row| row.payload["neutralCompaction"]["text"] == "EXACT_SUMMARY").count(), 1);
+    assert_eq!(rows.iter().filter(|row| row.payload["neutralCompaction"]["text"] == "NEXT_SUMMARY").count(), 1);
+    drop((finish, summary, second_summary, sender, receiver));
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_actual_fallback_drain_is_bound_to_exact_token() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(1).await;
+    let (sender, mut receiver) = actual_root_channel(&cell, 0);
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(cell.inner.links.content_budget.clone()));
+    let display = sender.display_id(protocol::DisplayKind::Assistant).unwrap();
+    let sender = display.sender;
+    drop(display.reservation);
+    sender.send(SessionEvent::ImagesOmitted).unwrap();
+    sender.send(SessionEvent::ImagesOmitted).unwrap();
+    let mut first = actual_root_packet(&mut receiver).await;
+    let mut second = actual_root_packet(&mut receiver).await;
+    assert_ne!(first.token, second.token);
+    assert_eq!(first.source.as_ref().unwrap().display_source(), second.source.as_ref().unwrap().display_source());
+    crate::projection::fail_next_fallback_commits(&cell.handle().session_path(), 1);
+    assert!(admit_actual_root(&cell, &mut first).await.is_err());
+    let first_id = cell.inner.pending_fallback.lock().unwrap().front().unwrap().id.clone();
+    admit_actual_root(&cell, &mut second).await.unwrap();
+    assert_eq!(second.writes.len(), 1, "a second same-kind/source token owns only its own fallback");
+    assert_eq!(cell.inner.pending_fallback.lock().unwrap().front().unwrap().id, first_id);
+    admit_actual_root(&cell, &mut first).await.unwrap();
+    assert_eq!(first.writes.len(), 1);
+    assert!(cell.inner.pending_fallback.lock().unwrap().is_empty());
+    let mut writes = first.writes.clone(); writes.extend_from_slice(&second.writes);
+    gateway.outbox().barrier(&writes).await.unwrap();
+    receiver.finish_write_token(first.token.unwrap()); receiver.finish_write_token(second.token.unwrap());
+    drop((first, second, sender, receiver));
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+
+#[tokio::test]
+async fn root_actual_cursor_commits_only_after_complete_outbound_admission() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(2).await;
+    let (sender, mut receiver) = actual_root_channel(&cell, 3);
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(cell.inner.links.content_budget.clone()));
+    assert!(sender.set_turn_generation("boundary", 20));
+    let scoped = sender.scoped_turn("boundary", 20);
+    scoped.send(SessionEvent::PromptStarted { prompt_id: "boundary".into(), text: "BOUNDARY".into(), skill_name: None }).unwrap();
+    let mut start = actual_root_packet(&mut receiver).await;
+    let mut reserved = Vec::new();
+    while let Ok(ticket) = gateway.outbox().enqueue(crate::OutboundAction::notification("session/update", serde_json::json!({"update":{"sessionUpdate":"agent_message_chunk"}}))) { reserved.push(ticket); }
+    gateway.outbox().release_unsent(reserved.pop().unwrap());
+    assert!(admit_actual_root(&cell, &mut start).await.is_err());
+    assert_eq!(start.writes.len(), 1);
+    assert!(cell.inner.root_cursor.lock().unwrap().started.is_none(), "a written prefix cannot commit the source start");
+    scoped.send(SessionEvent::PromptStarted { prompt_id: "boundary".into(), text: "OTHER_TOKEN".into(), skill_name: None }).unwrap();
+    let mut other = actual_root_packet(&mut receiver).await;
+    assert_ne!(start.token, other.token);
+    assert!(admit_actual_root(&cell, &mut other).await.is_err(), "same source/kind cannot borrow an unfinished token's boundary");
+    assert!(other.writes.is_empty());
+    for ticket in reserved { gateway.outbox().release_unsent(ticket); }
+    admit_actual_root(&cell, &mut start).await.unwrap();
+    assert_eq!(start.writes.len(), 2, "only the original state-update suffix resumes");
+    gateway.outbox().barrier(&start.writes).await.unwrap();
+    admit_actual_root(&cell, &mut other).await.unwrap();
+    assert!(other.writes.is_empty(), "a new token cannot replay the committed start");
+    receiver.finish_write_token(start.token.unwrap()); receiver.finish_write_token(other.token.unwrap());
+    let mut reserved = Vec::new();
+    while let Ok(ticket) = gateway.outbox().enqueue(crate::OutboundAction::notification("session/update", serde_json::json!({"update":{"sessionUpdate":"state_update","state":"idle"}}))) { reserved.push(ticket); }
+    scoped.send(SessionEvent::TurnEnded { prompt_id: "boundary".into(), outcome: TurnOutcome::Cancelled }).unwrap();
+    let mut terminal = actual_root_packet(&mut receiver).await;
+    assert!(admit_actual_root(&cell, &mut terminal).await.is_err());
+    assert!(!cell.inner.root_cursor.lock().unwrap().closed, "rejected terminal output cannot close its source");
+    for ticket in reserved { gateway.outbox().release_unsent(ticket); }
+    admit_actual_root(&cell, &mut terminal).await.unwrap();
+    assert_eq!(terminal.writes.len(), 1);
+    gateway.outbox().barrier(&terminal.writes).await.unwrap();
+    assert!(cell.inner.root_cursor.lock().unwrap().closed);
+    scoped.send(SessionEvent::TextDelta { text: "AFTER_CLOSED".into() }).unwrap();
+    let mut late = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut late).await.unwrap();
+    assert!(late.writes.is_empty());
+    scoped.send(SessionEvent::HistoryPosition { before_assistant_ordinal: 999 }).unwrap();
+    let mut position = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut position).await.unwrap();
+    assert_eq!(cell.inner.history_before_assistant.load(Ordering::SeqCst), 0,
+        "a closed source cannot change the identity of a future history row");
+    receiver.finish_write_token(position.token.unwrap());
+    receiver.finish_write_token(terminal.token.unwrap()); receiver.finish_write_token(late.token.unwrap());
+    drop((position, start, other, terminal, late, scoped, sender, receiver));
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_translation_preflight_failure_can_retry_without_retranslation() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(2).await;
+    let source = protocol::DisplaySource { owner: crate::factory::execution_owner(&cell.native_id()), history_epoch: 0 };
+    let mut old = DequeuedEvent::new(SessionEvent::DisplayStarted { id: "p".repeat(128 * 1024),
+        kind: protocol::DisplayKind::Assistant, source: source.clone() }, None, None, None, None);
+    admit_root_envelope(&cell.inner, &mut old).await.unwrap();
+    drop(old);
+    let mut next = DequeuedEvent::new(SessionEvent::DisplayStarted { id: "tiny-next".into(),
+        kind: protocol::DisplayKind::Assistant, source }, None, None, None, None);
+    let budget = cell.inner.links.content_budget.clone();
+    let state = budget.snapshot();
+    let pressure = budget.try_reserve(0, state.max_bytes - state.bytes - 16 * 1024).unwrap();
+    let error = admit_root_envelope(&cell.inner, &mut next).await.unwrap_err();
+    assert_eq!(error.message, "retained projection budget exhausted", "target a preflight failure before translator mutation");
+    drop(pressure);
+    admit_root_envelope(&cell.inner, &mut next).await.expect("released quota must permit the original safe preflight to retry");
+    let mut text = DequeuedEvent::new(SessionEvent::TextDelta { text: "AFTER_SAFE_PREFLIGHT".into() }, None, None, None, None);
+    admit_root_envelope(&cell.inner, &mut text).await.unwrap();
+    assert_eq!(text.writes.len(), 1);
+    gateway.outbox().barrier(&text.writes).await.unwrap();
+    drop((next, text));
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_actual_operation_epoch_advance_keeps_original_completion_source() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(2).await;
+    let (sender, mut receiver) = actual_root_channel(&cell, 0);
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(cell.inner.links.content_budget.clone()));
+    assert!(sender.set_turn_generation("rewrite", 30));
+    let original = sender.scoped_turn("rewrite", 30);
+    original.send(SessionEvent::PromptStarted { prompt_id: "rewrite".into(), text: "REWRITE".into(), skill_name: None }).unwrap();
+    let mut start = actual_root_packet(&mut receiver).await;
+    let completion_source = start.source.clone().unwrap();
+    admit_actual_root(&cell, &mut start).await.unwrap();
+    gateway.outbox().barrier(&start.writes).await.unwrap();
+    receiver.finish_write_token(start.token.unwrap());
+    drop(start);
+    let display = original.display_id(protocol::DisplayKind::Compaction).unwrap();
+    let id = display.id.clone();
+    display.sender.send(SessionEvent::CompactionStarted { id: display.id, source: display.source, epoch: 0 }).unwrap();
+    drop(display.reservation);
+    let mut compact = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut compact).await.unwrap();
+    receiver.finish_write_token(compact.token.unwrap());
+    drop(compact);
+    sender.set_history_epoch(1);
+    for event in [
+        SessionEvent::CompactionSummary { id: id.clone(), text: "AFTER_REWRITE".into(), op: shell::CompactionSummaryOp::Replace, epoch: 1 },
+        SessionEvent::CompactionFinished { id, status: shell::CompactionTerminal::Completed, error: None, epoch: 1 },
+    ] {
+        original.send(event).unwrap();
+        let mut packet = actual_root_packet(&mut receiver).await;
+        assert_eq!(packet.source.as_ref().unwrap().display_source().history_epoch, 1);
+        admit_actual_root(&cell, &mut packet).await.unwrap();
+        assert!(!packet.root_rejected, "same operation compaction crosses its actual rewrite epoch");
+        gateway.outbox().barrier(&packet.writes).await.unwrap();
+        receiver.finish_write_token(packet.token.unwrap());
+    }
+    let display = original.display_id(protocol::DisplayKind::Assistant).unwrap();
+    let display_id = display.id.clone();
+    assert_eq!(display.source.history_epoch, 1);
+    display.sender.send(SessionEvent::DisplayStarted { id: display.id, kind: protocol::DisplayKind::Assistant, source: display.source }).unwrap();
+    drop(display.reservation);
+    let mut display = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut display).await.unwrap();
+    receiver.finish_write_token(display.token.unwrap());
+    drop(display);
+    original.send(SessionEvent::TurnEnded { prompt_id: "rewrite".into(), outcome: TurnOutcome::Cancelled }).unwrap();
+    let mut terminal = actual_root_packet(&mut receiver).await;
+    assert_eq!(terminal.source.as_ref().unwrap().display_source(), completion_source.display_source());
+    assert_eq!(terminal.source.as_ref().unwrap().display_source().history_epoch, 0);
+    admit_actual_root(&cell, &mut terminal).await.unwrap();
+    assert!(!terminal.root_rejected, "accepted completion retains its original slot epoch");
+    assert_eq!(terminal.writes.len(), 1);
+    gateway.outbox().barrier(&terminal.writes).await.unwrap();
+    assert!(cell.inner.root_cursor.lock().unwrap().closed);
+    assert_eq!(cell.inner.history_epoch.load(Ordering::SeqCst), 1);
+    assert_eq!(cell.inner.history_displays.lock().unwrap().0.as_ref().unwrap().value, display_id);
+    receiver.finish_write_token(terminal.token.unwrap());
+    drop(terminal);
+    assert!(sender.set_turn_generation("new-running", 31));
+    let current = sender.scoped_turn("new-running", 31);
+    current.send(SessionEvent::PromptStarted { prompt_id: "new-running".into(), text: "NEW_RUNNING".into(), skill_name: None }).unwrap();
+    let mut new_start = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut new_start).await.unwrap();
+    gateway.outbox().barrier(&new_start.writes).await.unwrap();
+    receiver.finish_write_token(new_start.token.unwrap());
+    original.send(SessionEvent::TurnEnded { prompt_id: "rewrite".into(), outcome: TurnOutcome::Cancelled }).unwrap();
+    let mut old_terminal = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut old_terminal).await.unwrap();
+    assert!(old_terminal.writes.is_empty());
+    assert!(!cell.inner.root_cursor.lock().unwrap().closed);
+    assert_eq!(cell.inner.history_epoch.load(Ordering::SeqCst), 1);
+    assert_eq!(cell.inner.history_turn.lock().unwrap().as_ref().unwrap().value, "new-running");
+    receiver.finish_write_token(old_terminal.token.unwrap());
+    drop((completion_source, new_start, old_terminal, original, current, sender, receiver));
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_actual_before_start_and_controls_need_no_new_content_credit() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(2).await;
+    let (sender, mut receiver) = actual_root_channel(&cell, 0);
+    let budget = cell.inner.links.content_budget.clone();
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(budget.clone()));
+    assert!(sender.set_turn_generation("queued-before-start", 40));
+    let queued = sender.scoped_turn("queued-before-start", 40);
+    sender.set_history_epoch(1);
+    assert!(sender.set_turn_generation("running", 41));
+    let running = sender.scoped_turn("running", 41);
+    running.send(SessionEvent::PromptStarted { prompt_id: "running".into(), text: "RUNNING".into(), skill_name: None }).unwrap();
+    let mut start = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut start).await.unwrap();
+    gateway.outbox().barrier(&start.writes).await.unwrap();
+    receiver.finish_write_token(start.token.unwrap());
+    drop(start);
+    for (bytes_full, items_full) in [(true, false), (false, true), (true, true)] {
+        for outcome in [TurnOutcome::Error { message: "BEFORE_START_ERROR".into() }, TurnOutcome::Cancelled] {
+            queued.send(SessionEvent::PromptCompletedBeforeStart { prompt_id: "queued-before-start".into(), outcome }).unwrap();
+            let mut packet = actual_root_packet(&mut receiver).await;
+            let state = budget.snapshot();
+            let pressure = budget.try_reserve(if items_full { state.max_items - state.items } else { 0 },
+                if bytes_full { state.max_bytes - state.bytes } else { 0 }).unwrap();
+            let full = budget.snapshot();
+            admit_actual_root(&cell, &mut packet).await.unwrap();
+            assert!(!packet.root_rejected, "an accepted neutral before-start terminal still settles independently");
+            assert!(packet.writes.is_empty());
+            assert_eq!(budget.snapshot(), full);
+            assert_eq!(cell.inner.history_turn.lock().unwrap().as_ref().unwrap().value, "running");
+            assert_eq!(cell.inner.history_epoch.load(Ordering::SeqCst), 1);
+            assert!(!cell.inner.root_cursor.lock().unwrap().closed);
+            drop(pressure);
+            receiver.finish_write_token(packet.token.unwrap());
+        }
+        running.send(SessionEvent::HistoryPosition { before_assistant_ordinal: 17 }).unwrap();
+        let mut packet = actual_root_packet(&mut receiver).await;
+        let state = budget.snapshot();
+        let pressure = budget.try_reserve(if items_full { state.max_items - state.items } else { 0 },
+            if bytes_full { state.max_bytes - state.bytes } else { 0 }).unwrap();
+        let full = budget.snapshot();
+        admit_actual_root(&cell, &mut packet).await.unwrap();
+        assert_eq!(budget.snapshot(), full);
+        assert_eq!(cell.inner.history_before_assistant.load(Ordering::SeqCst), 17);
+        drop(pressure);
+        receiver.finish_write_token(packet.token.unwrap());
+    }
+    drop((queued, running, sender, receiver));
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_actual_body_transaction_prevents_new_turn_overtake() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(2).await;
+    let (sender, mut receiver) = actual_root_channel(&cell, 0);
+    let budget = cell.inner.links.content_budget.clone();
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(budget.clone()));
+    assert!(sender.set_turn_generation("first-body", 50));
+    let first = sender.scoped_turn("first-body", 50);
+    first.send(SessionEvent::PromptStarted { prompt_id: "first-body".into(), text: "FIRST_BODY".into(), skill_name: None }).unwrap();
+    let mut start = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut start).await.unwrap();
+    gateway.outbox().barrier(&start.writes).await.unwrap();
+    receiver.finish_write_token(start.token.unwrap());
+    drop(start);
+    first.send(SessionEvent::TextDelta { text: "ORIGINAL_BODY".into() }).unwrap();
+    let mut body = actual_root_packet(&mut receiver).await;
+    let state = budget.snapshot();
+    let pressure = budget.try_reserve(0, state.max_bytes - state.bytes).unwrap();
+    assert!(admit_actual_root(&cell, &mut body).await.is_err());
+    assert!(body.root_updates.is_none(), "the stateful translator has not run yet");
+    drop(pressure);
+    sender.set_history_epoch(1);
+    assert!(sender.set_turn_generation("next-body", 51));
+    let next = sender.scoped_turn("next-body", 51);
+    next.send(SessionEvent::PromptStarted { prompt_id: "next-body".into(), text: "NEXT_BODY".into(), skill_name: None }).unwrap();
+    let mut next_start = actual_root_packet(&mut receiver).await;
+    assert!(admit_actual_root(&cell, &mut next_start).await.is_err(),
+        "a newer start cannot overtake an exact foreground token waiting before stateful translation");
+    assert!(next_start.writes.is_empty());
+    admit_actual_root(&cell, &mut body).await.unwrap();
+    assert_eq!(body.writes.len(), 1);
+    gateway.outbox().barrier(&body.writes).await.unwrap();
+    admit_actual_root(&cell, &mut next_start).await.unwrap();
+    gateway.outbox().barrier(&next_start.writes).await.unwrap();
+    receiver.finish_write_token(body.token.unwrap()); receiver.finish_write_token(next_start.token.unwrap());
+    drop((body, next_start, first, next, sender, receiver));
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_actual_allocated_source_does_not_roll_back_live_history_epoch() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(2).await;
+    let (sender, mut receiver) = actual_root_channel(&cell, 0);
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(cell.inner.links.content_budget.clone()));
+    assert!(sender.set_turn_generation("allocated", 60));
+    let original = sender.scoped_turn("allocated", 60);
+    original.send(SessionEvent::PromptStarted { prompt_id: "allocated".into(), text: "ALLOCATED".into(), skill_name: None }).unwrap();
+    let mut start = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut start).await.unwrap();
+    gateway.outbox().barrier(&start.writes).await.unwrap();
+    receiver.finish_write_token(start.token.unwrap());
+    drop(start);
+    let display = original.display_id(protocol::DisplayKind::Assistant).unwrap();
+    let display_id = display.id.clone();
+    display.sender.send(SessionEvent::DisplayStarted { id: display.id, kind: protocol::DisplayKind::Assistant, source: display.source }).unwrap();
+    drop(display.reservation);
+    let mut display = actual_root_packet(&mut receiver).await;
+    cell.set_history_epoch(1); // Real native rewrite completion publishes its newer epoch.
+    admit_actual_root(&cell, &mut display).await.unwrap();
+    assert!(!display.root_rejected, "the allocated DTO keeps its real source");
+    assert_eq!(cell.inner.history_epoch.load(Ordering::SeqCst), 1, "accepting an original allocated source cannot roll back the live epoch");
+    receiver.finish_write_token(display.token.unwrap());
+    original.send(SessionEvent::TextDelta { text: "FROZEN_EPOCH_BODY".into() }).unwrap();
+    let mut body = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut body).await.unwrap();
+    gateway.outbox().barrier(&body.writes).await.unwrap();
+    let rows = chat::ProjectionJournal::open(&cell.handle().session_path()).unwrap().snapshot().await.unwrap();
+    let row = rows.iter().find(|row| row.payload.to_string().contains("FROZEN_EPOCH_BODY")).unwrap();
+    assert_eq!(row.source.history_epoch, 0, "journal the exact token source, not the latest mutable session epoch");
+    assert_eq!(row.source.owner.turn_id.as_deref(), Some("allocated"));
+    assert_eq!(row.payload["displayId"], display_id);
+    receiver.finish_write_token(body.token.unwrap());
+    drop((display, body, original, sender, receiver));
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_actual_sdk_local_commands_use_distinct_nonzero_generation() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let (_home, gateway, cell, driver, mut client) = fixture_for(2).await;
+    let mut previous_generation = 0;
+    for id in ["first-local", "second-local"] {
+        let request = serde_json::json!({"jsonrpc":"2.0","id":id,"method":"session/prompt",
+            "params":{"sessionId":cell.native_id(),"prompt":[{"type":"text","text":"/help"}]}});
+        client.get_mut().write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let mut line = String::new();
+                client.read_line(&mut line).await.unwrap();
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                if frame["params"]["update"]["state"] == "idle" { break; }
+            }
+        }).await.expect("actual local command must reach idle through its real token/source");
+        let cursor = cell.inner.root_cursor.lock().unwrap();
+        let started = cursor.started.as_ref().expect("actual started source");
+        assert!(started.generation() > previous_generation, "local command has its own actual generation, never zero or a prior turn's generation");
+        assert!(cursor.closed);
+        assert_eq!(started.display_source().owner.session_id, cell.native_id());
+        previous_generation = started.generation();
+    }
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_actual_idle_global_updates_survive_closed_foreground_source() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    for version in [1, 2] {
+        let (_home, gateway, cell, driver, mut client) = fixture_for(version).await;
+        let request = serde_json::json!({"jsonrpc":"2.0","id":"idle-source","method":"session/prompt",
+            "params":{"sessionId":cell.native_id(),"prompt":[{"type":"text","text":"/help"}]}});
+        client.get_mut().write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let mut line = String::new(); client.read_line(&mut line).await.unwrap();
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                if (version == 1 && frame["id"] == "idle-source")
+                    || (version == 2 && frame["params"]["update"]["state"] == "idle") { break; }
+            }
+        }).await.unwrap();
+        assert!(cell.inner.root_cursor.lock().unwrap().closed);
+        let sender = cell.handle().frozen_event_sender_for_test().unwrap();
+        let turn = cell.inner.root_cursor.lock().unwrap().started.as_ref().unwrap()
+            .display_source().owner.turn_id.clone().unwrap();
+        sender.send(SessionEvent::Notice { text: "IDLE_ROUTE_NOTICE".into() }).unwrap();
+        sender.send(SessionEvent::Error { message: "IDLE_ROUTE_ERROR".into() }).unwrap();
+        sender.send(SessionEvent::TextDelta { text: "ILLEGAL_CLOSED_BODY".into() }).unwrap();
+        assert!(matches!(sender.send(SessionEvent::TurnEnded { prompt_id: turn.clone(), outcome: TurnOutcome::Cancelled }),
+            Err(shell::session::SessionSendError::Budget(_))), "the real retired completion slot cannot publish another terminal");
+        // A last producer-ordered marker proves the earlier events were consumed.
+        sender.send(SessionEvent::Usage { used_tokens: 98765 }).unwrap();
+        let mut updates = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let mut line = String::new(); client.read_line(&mut line).await.unwrap();
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let update = frame["params"]["update"].clone();
+                let marker = update["sessionUpdate"] == "usage_update" && update["used"] == 98765;
+                updates.push(update);
+                if marker { break; }
+            }
+        }).await.expect("actual idle Notice/Error/Usage must survive the last closed foreground source");
+        let text = serde_json::to_string(&updates).unwrap();
+        assert!(text.contains("IDLE_ROUTE_NOTICE"), "{text}");
+        assert!(text.contains("IDLE_ROUTE_ERROR"), "{text}");
+        assert!(!text.contains("ILLEGAL_CLOSED_BODY"), "an old foreground body remains rejected: {text}");
+        assert!(cell.inner.root_cursor.lock().unwrap().closed);
+        assert_eq!(cell.inner.history_turn.lock().unwrap().as_ref().unwrap().value, turn);
+        if version == 1 {
+            let native = std::fs::read_to_string(cell.handle().session_path()).unwrap();
+            assert_eq!(native.matches("IDLE_ROUTE_NOTICE").count(), 1, "blind v1 notice fallback is committed once to native history");
+            assert_eq!(native.matches("IDLE_ROUTE_ERROR").count(), 1, "blind v1 error fallback is committed once to native history");
+            let ids: Vec<_> = updates.iter().filter(|update| update["sessionUpdate"] == "agent_message_chunk")
+                .map(|update| update["messageId"].clone()).collect();
+            assert_eq!(ids.len(), 2);
+            assert_ne!(ids[0], ids[1]);
+        }
+        drop(sender);
+        gateway.lifecycle().close(&cell.native_id()).await.unwrap(); driver.abort();
+    }
+}
+
+#[tokio::test]
+async fn root_actual_rejected_prepare_token_does_not_poison_original_group() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(1).await;
+    let (sender, mut receiver) = actual_root_channel(&cell, 0);
+    let display = sender.display_id(protocol::DisplayKind::Compaction).unwrap();
+    let id = display.id.clone();
+    let event = SessionEvent::CompactionStarted { id: display.id, source: display.source, epoch: 0 };
+    display.sender.send(event.clone()).unwrap(); drop(display.reservation);
+    let mut start = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut start).await.unwrap(); receiver.finish_write_token(start.token.unwrap());
+    sender.send(event).unwrap();
+    let mut rejected = actual_root_packet(&mut receiver).await;
+    assert!(admit_actual_root(&cell, &mut rejected).await.is_err(), "a different start token cannot reuse the same operation id");
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(cell.inner.links.content_budget.clone()));
+    sender.send(SessionEvent::CompactionFinished { id, status: shell::CompactionTerminal::Completed, error: None, epoch: 0 }).unwrap();
+    let mut terminal = actual_root_packet(&mut receiver).await;
+    admit_actual_root(&cell, &mut terminal).await.expect("rejecting another token cannot steal the original group's prepare ownership");
+    gateway.outbox().barrier(&terminal.writes).await.unwrap();
+    assert!(cell.inner.pending_neutral.lock().unwrap().is_empty());
+    receiver.finish_write_token(rejected.token.unwrap()); receiver.finish_write_token(terminal.token.unwrap());
+    drop((start, rejected, terminal, sender, receiver));
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap(); driver.abort();
+}
+
+#[tokio::test]
+async fn root_actual_duplicate_compaction_finish_cannot_repeat_journal_or_fallback() {
+    for version in [1, 2] {
+        let (_home, gateway, cell, driver, _client) = fixture_for(version).await;
+        let (sender, mut receiver) = actual_root_channel(&cell, 0);
+        let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(cell.inner.links.content_budget.clone()));
+        assert!(sender.set_turn_generation("active-compactions", 70));
+        let scoped = sender.scoped_turn("active-compactions", 70);
+        scoped.send(SessionEvent::PromptStarted { prompt_id: "active-compactions".into(), text: "ACTIVE_COMPACTIONS".into(), skill_name: None }).unwrap();
+        let mut start = actual_root_packet(&mut receiver).await;
+        admit_actual_root(&cell, &mut start).await.unwrap(); gateway.outbox().barrier(&start.writes).await.unwrap();
+        receiver.finish_write_token(start.token.unwrap()); drop(start);
+        for sequence in [1, 2] {
+            let display = scoped.display_id(protocol::DisplayKind::Compaction).unwrap();
+            let id = display.id.clone();
+            display.sender.send(SessionEvent::CompactionStarted { id: display.id, source: display.source, epoch: 0 }).unwrap();
+            drop(display.reservation);
+            let mut begin = actual_root_packet(&mut receiver).await;
+            admit_actual_root(&cell, &mut begin).await.unwrap();
+            assert!(!begin.root_rejected, "a different legitimate compaction id remains admissible");
+            gateway.outbox().barrier(&begin.writes).await.unwrap();
+            receiver.finish_write_token(begin.token.unwrap()); drop(begin);
+            let terminal = SessionEvent::CompactionFinished { id: id.clone(), status: shell::CompactionTerminal::Completed, error: None, epoch: 0 };
+            scoped.send(terminal.clone()).unwrap();
+            let mut finish = actual_root_packet(&mut receiver).await;
+            if sequence == 1 {
+                let mut reserved = Vec::new();
+                while let Ok(ticket) = gateway.outbox().enqueue(crate::OutboundAction::notification("session/update",
+                    serde_json::json!({"update":{"sessionUpdate":"agent_message_chunk"}}))) { reserved.push(ticket); }
+                assert!(admit_actual_root(&cell, &mut finish).await.is_err(), "save the same packet after its actual journal/history prefix and rejected wire suffix");
+                assert!(finish.root_prepared);
+                assert!(cell.inner.pending_neutral.lock().unwrap().contains_key(&id),
+                    "the original sealed group remains bound until its full envelope admission");
+                for ticket in reserved { gateway.outbox().release_unsent(ticket); }
+            }
+            admit_actual_root(&cell, &mut finish).await.unwrap(); gateway.outbox().barrier(&finish.writes).await.unwrap();
+            receiver.finish_write_token(finish.token.unwrap());
+            assert!(!cell.inner.root_cursor.lock().unwrap().closed, "the enclosing operation is still running");
+            let path = cell.handle().session_path();
+            let before_rows = chat::ProjectionJournal::open(&path).unwrap().snapshot().await.unwrap().len();
+            let native_before = std::fs::read_to_string(&path).unwrap().matches("Compaction completed.").count();
+            if version == 1 { assert_eq!(native_before, sequence); }
+            scoped.send(terminal).unwrap();
+            let mut duplicate = actual_root_packet(&mut receiver).await;
+            assert_ne!(finish.token, duplicate.token);
+            admit_actual_root(&cell, &mut duplicate).await.unwrap();
+            assert!(duplicate.writes.is_empty(), "another token for an already finished compaction cannot repeat fallback output");
+            assert_eq!(chat::ProjectionJournal::open(&path).unwrap().snapshot().await.unwrap().len(), before_rows);
+            assert_eq!(std::fs::read_to_string(&path).unwrap().matches("Compaction completed.").count(), native_before);
+            assert!(!cell.inner.root_cursor.lock().unwrap().closed);
+            assert!(cell.inner.pending_neutral.lock().unwrap().is_empty());
+            receiver.finish_write_token(duplicate.token.unwrap()); drop((finish, duplicate));
+        }
+        drop((scoped, sender, receiver));
+        gateway.lifecycle().close(&cell.native_id()).await.unwrap(); driver.abort();
+    }
 }

@@ -164,6 +164,10 @@ pub(crate) fn root_buffer_slot() -> usize {
 
 #[derive(Default)]
 struct PendingNeutral {
+    preparing: Option<RootBinding>,
+    source: Option<Arc<shell::PresentationSource>>,
+    start_token: Option<EventWriteToken>,
+    terminal_token: Option<EventWriteToken>,
     _key_owner: Option<RootBufferOwner>,
     epoch: Option<u64>,
     start: Option<PaidBuffer<serde_json::Value>>,
@@ -178,6 +182,7 @@ struct PendingNeutralRow {
 }
 
 struct PendingFallback {
+    binding: RootBinding,
     text: PaidBuffer<String>,
     id: String,
     history: FallbackHistory,
@@ -247,8 +252,9 @@ struct SessionInner {
     service: Mutex<Option<crate::session_lifecycle::ServiceLink>>,
     /// Assistant text that must be committed because v1 cannot show a notice or compaction.
     pending_fallback: Mutex<VecDeque<PendingFallback>>,
-    fallback_summary: Mutex<Option<PaidBuffer<String>>>,
+    fallback_summary: Mutex<Option<PendingSummary>>,
     pending_neutral: Mutex<HashMap<String, PendingNeutral>>,
+    root_cursor: Mutex<RootSourceCursor>,
     skip_agent_journal: AtomicBool,
 }
 
@@ -707,6 +713,7 @@ impl SessionCell {
         }
         *self.inner.history_displays.lock().expect("history displays") = (None, None);
         self.inner.history_turn.lock().expect("history turn").take();
+        *self.inner.root_cursor.lock().expect("root source cursor") = RootSourceCursor::default();
         *self.inner.usage_v2.lock().expect("v2 usage") = V2Events::default();
         Ok(crate::CleanupReport {
             confirmed: 1,
@@ -949,6 +956,7 @@ impl SessionCell {
                 pending_fallback: Mutex::new(VecDeque::new()),
                 fallback_summary: Mutex::new(None),
                 pending_neutral: Mutex::new(HashMap::new()),
+                root_cursor: Mutex::new(RootSourceCursor::default()),
                 skip_agent_journal: AtomicBool::new(false),
             }),
         }
@@ -1542,6 +1550,7 @@ impl SessionCell {
                         return true;
                     }
                     finish_token(&mut rx, token);
+                    if packet.root_rejected { return false; }
                     if let SessionEvent::TurnEnded { prompt_id, .. } = &packet.event {
                         if let Some(waiter) = take_waiter(&inner, prompt_id) {
                             let (ack_tx, ack_rx) = oneshot::channel();
@@ -1714,10 +1723,6 @@ impl SessionCell {
                     }
                     Ok(None) => {}
                 }
-                if matches!(event, SessionEvent::PromptStarted { .. }) {
-                    after_idle = false;
-                    projection_failed = false;
-                }
                 if let Some(token) = token {
                     reads.push(token);
                 }
@@ -1735,6 +1740,12 @@ impl SessionCell {
                     child_unconfirmed = Some(std::mem::take(&mut tickets));
                     break 'event true;
                 }
+                if packet.root_rejected {
+                    reads.retain(|read| Some(*read) != token);
+                    finish_token(&mut rx, token);
+                    break 'event false;
+                }
+                if matches!(packet.event, SessionEvent::PromptStarted { .. }) { after_idle = false; projection_failed = false; }
                 for ticket in &packet.writes { if !tickets.contains(ticket) { tickets.push(*ticket); } }
                 let event = &packet.event;
                 let idle_required = packet.root_idle;
@@ -1979,12 +1990,14 @@ impl SessionCell {
                     };
 
                     let result = protocol::with_content_workspace(packet.workspace.clone(), async {
-                        match &packet.event {
-                            SessionEvent::Stopped { prompt_id: id, cause: stopped } if id == prompt_id => cause = Some(stopped.clone()),
-                            SessionEvent::TurnEnded { prompt_id: id, outcome: turn } if id == prompt_id => ended = Some(turn.clone()),
-                            _ => {}
-                        }
                         let result = admit_root_envelope(&self.inner, packet).await;
+                        if result.is_ok() && !packet.root_rejected {
+                            match &packet.event {
+                                SessionEvent::Stopped { prompt_id: id, cause: stopped } if id == prompt_id => cause = Some(stopped.clone()),
+                                SessionEvent::TurnEnded { prompt_id: id, outcome: turn } if id == prompt_id => ended = Some(turn.clone()),
+                                _ => {}
+                            }
+                        }
                         for ticket in &packet.writes { if !tickets.contains(ticket) { tickets.push(*ticket); } }
                         result
                     }).await;
@@ -2605,7 +2618,7 @@ impl SessionCell {
             let result = protocol::with_content_workspace(packet.workspace.clone(), admit_root_envelope(&self.inner, packet)).await;
             for ticket in &packet.writes { if !tickets.contains(ticket) { tickets.push(*ticket); } }
             if let Err(error) = result { consumer_fault(&self.inner, error.clone()); failed = Some(error); break; }
-            if ended { break; }
+            if ended && !packet.root_rejected { break; }
         }
         let undelivered_terminal = failed.as_ref().is_some_and(compaction_terminal_undelivered);
         let response = self
@@ -2842,6 +2855,110 @@ fn uuid_suffix() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Exact source responsibility. Source equality alone never identifies a packet.
+#[derive(Clone, Default)]
+struct RootBinding {
+    token: Option<EventWriteToken>,
+    source: Option<Arc<shell::PresentationSource>>,
+}
+impl RootBinding {
+    fn matches(&self, other: &Self) -> bool {
+        self.token == other.token && match (&self.source, &other.source) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+struct PendingSummary {
+    id: String,
+    source: Option<Arc<shell::PresentationSource>>,
+    text: PaidBuffer<String>,
+}
+#[derive(Default)]
+struct RootSourceCursor {
+    /// The accepted start is also the source of its prepaid completion, even
+    /// when compaction advances the epoch of later displays in this turn.
+    started: Option<Arc<shell::PresentationSource>>,
+    current: Option<Arc<shell::PresentationSource>>,
+    closed: bool,
+    boundary: Option<RootBinding>,
+}
+fn same_root_operation(a: &shell::PresentationSource, b: &shell::PresentationSource) -> bool {
+    a.generation() == b.generation() && a.display_source().owner == b.display_source().owner
+}
+fn root_global_event(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::ConfigCommitted { .. } | SessionEvent::CommandsChanged { .. }
+        | SessionEvent::HistoryPosition { .. } | SessionEvent::PromptQueued { .. }
+        | SessionEvent::PromptQueueState { .. } | SessionEvent::PromptSteered { .. }
+        | SessionEvent::PromptCompletedBeforeStart { .. } | SessionEvent::TurnPreparing { .. }
+        | SessionEvent::OperationStarted { .. } | SessionEvent::OperationFinished { .. }
+        | SessionEvent::CompactionStarted { .. } | SessionEvent::CompactionSummary { .. }
+        | SessionEvent::CompactionFinished { .. } | SessionEvent::CompactionCompleted { .. }
+        | SessionEvent::ExtensionOperationUpdated { .. } | SessionEvent::McpServersUpdated { .. }
+        | SessionEvent::Notice { .. } | SessionEvent::Error { .. } | SessionEvent::ImagesOmitted
+        | SessionEvent::ModelWindows { .. } | SessionEvent::Usage { .. })
+}
+impl RootSourceCursor {
+    fn can_accept(&self, native: &str, source: &shell::PresentationSource, event: &SessionEvent) -> bool {
+        let dto = source.display_source();
+        if dto.owner.session_id != native || dto.owner.executor_id.as_deref() != Some(native) { return false; }
+        match event {
+            SessionEvent::DisplayStarted { source: embedded, .. } if embedded != dto => return false,
+            SessionEvent::CompactionStarted { source: embedded, epoch, .. }
+                if embedded != dto || *epoch != dto.history_epoch => return false,
+            SessionEvent::CompactionSummary { epoch, .. } | SessionEvent::CompactionFinished { epoch, .. }
+                if *epoch != dto.history_epoch => return false,
+            _ => {}
+        }
+        let turn = dto.owner.turn_id.as_deref().filter(|turn| !turn.is_empty());
+        if matches!(event, SessionEvent::Stopped { prompt_id, .. } if turn != Some(prompt_id.as_str())) { return false; }
+        if let SessionEvent::PromptCompletedBeforeStart { prompt_id, .. } = event {
+            // This accepted prompt has no running generation; settling it must
+            // neither close nor replace the running foreground.
+            return turn == Some(prompt_id.as_str());
+        }
+        if let SessionEvent::PromptStarted { prompt_id, .. } = event {
+            return turn == Some(prompt_id.as_str()) && source.generation() != 0
+                && self.current.as_ref().is_none_or(|previous|
+                    source.generation() > previous.generation()
+                        && dto.history_epoch >= previous.display_source().history_epoch);
+        }
+        let Some(previous) = self.current.as_ref() else { return turn.is_none() && root_global_event(event); };
+        if turn.is_none() {
+            return root_global_event(event) && dto.history_epoch >= previous.display_source().history_epoch
+                && source.generation() >= previous.generation();
+        }
+        if !same_root_operation(previous, source) { return false; }
+        if let SessionEvent::TurnEnded { prompt_id, .. } = event {
+            return !self.closed && turn == Some(prompt_id.as_str()) && self.started.as_ref().is_some_and(|start|
+                start.display_source() == dto && start.generation() == source.generation());
+        }
+        let after_close = matches!(event, SessionEvent::ConfigCommitted { .. } | SessionEvent::CommandsChanged { .. }
+            | SessionEvent::PromptQueued { .. } | SessionEvent::PromptQueueState { .. }
+            | SessionEvent::PromptSteered { .. } | SessionEvent::TurnPreparing { .. }
+            | SessionEvent::ExtensionOperationUpdated { .. } | SessionEvent::McpServersUpdated { .. }
+            | SessionEvent::ModelWindows { .. } | SessionEvent::Usage { .. }
+            | SessionEvent::Notice { .. } | SessionEvent::Error { .. });
+        (!self.closed || after_close) && dto.history_epoch >= previous.display_source().history_epoch
+    }
+    fn commit(&mut self, binding: &RootBinding, event: &SessionEvent) {
+        let Some(source) = binding.source.as_ref() else { return; };
+        match event {
+            SessionEvent::PromptStarted { .. } => {
+                self.started = Some(source.clone()); self.current = Some(source.clone()); self.closed = false;
+            }
+            SessionEvent::TurnEnded { .. } => self.closed = true,
+            SessionEvent::PromptCompletedBeforeStart { .. } => {}
+            _ if self.current.as_ref().is_some_and(|current| same_root_operation(current, source)) => {
+                self.current = Some(source.clone());
+            }
+            _ => {}
+        }
+        if self.boundary.as_ref().is_some_and(|pending| pending.matches(binding)) { self.boundary = None; }
+    }
+}
+
 struct DequeuedEvent {
     event: SessionEvent,
     token: Option<EventWriteToken>,
@@ -2852,6 +2969,11 @@ struct DequeuedEvent {
     writes: Vec<WriteTicket>,
     admitted: bool,
     root_prepared: bool,
+    root_history_prepared: bool,
+    root_before_assistant: u64,
+    root_neutral_prepared: bool,
+    root_checked: bool,
+    root_rejected: bool,
     root_updates: Option<PaidBuffer<VecDeque<RootUpdate>>>,
     root_translation_error: Option<ProtocolError>,
     root_idle: bool,
@@ -2873,6 +2995,11 @@ impl DequeuedEvent {
             writes: Vec::new(),
             admitted: false,
             root_prepared: false,
+            root_history_prepared: false,
+            root_before_assistant: 0,
+            root_neutral_prepared: false,
+            root_checked: false,
+            root_rejected: false,
             root_updates: None,
             root_translation_error: None,
             root_idle: false,
@@ -3195,8 +3322,55 @@ struct RootUpdate {
 /// admitted prefix and the original prepared suffix travel with that packet.
 async fn admit_root_envelope(inner: &Arc<SessionInner>, packet: &mut DequeuedEvent) -> AcpResult<()> {
     if packet.admitted { return Ok(()); }
+    let binding = RootBinding { token: packet.token, source: packet.source.clone() };
+    if !packet.root_checked {
+        // The existing, paid translator state already records terminal ids.
+        // Query it only for a new packet: the same original packet must resume
+        // its prepared suffix even after its stateful translation finished.
+        let finished_compaction = match &packet.event {
+            SessionEvent::CompactionStarted { id, .. } | SessionEvent::CompactionSummary { id, .. }
+            | SessionEvent::CompactionFinished { id, .. } => {
+                if inner.protocol_v2.load(Ordering::SeqCst) {
+                    inner.usage_v2.lock().expect("v2 usage").compaction_is_terminal(id)
+                } else { inner.usage.lock().expect("usage").compaction_is_terminal(id) }
+            }
+            _ => false,
+        };
+        let mut cursor = inner.root_cursor.lock().expect("root source cursor");
+        let lawful = match &packet.source {
+            Some(source) => cursor.can_accept(&inner.owner.execution.session_id, source, &packet.event),
+            // Zero-payload controls may legitimately have no source snapshot.
+            // Tokenless private adapters retain their existing test contract.
+            None => packet.token.is_none() || root_global_event(&packet.event)
+                || matches!(packet.event, SessionEvent::StreamStarted | SessionEvent::ToolCallWriting { .. }),
+        };
+        if !lawful || finished_compaction {
+            packet.root_rejected = true;
+            packet.admitted = true;
+            return Ok(());
+        }
+        if cursor.boundary.as_ref().is_some_and(|pending| !pending.matches(&binding)) {
+            return Err(ProtocolError::internal("root source boundary still pending"));
+        }
+        if packet.token.is_some() && packet.source.as_ref().is_some_and(|source|
+            source.display_source().owner.turn_id.as_deref().is_some_and(|turn| !turn.is_empty()))
+            && !matches!(packet.event, SessionEvent::PromptCompletedBeforeStart { .. }) {
+            // A future start cannot overtake a packet waiting even before its
+            // stateful translator ran. This is the same original token/source.
+            cursor.boundary = Some(binding.clone());
+        }
+        packet.root_checked = true;
+    }
+    if !packet.root_history_prepared {
+        retain_root_history(inner, &packet.event)?;
+        if matches!(packet.event, SessionEvent::PromptStarted { .. }) {
+            if let Some(source) = &packet.source { inner.history_epoch.fetch_max(source.display_source().history_epoch, Ordering::SeqCst); }
+        }
+        packet.root_before_assistant = inner.history_before_assistant.load(Ordering::SeqCst);
+        packet.root_history_prepared = true;
+    }
     if !packet.root_prepared {
-        prepare_root_event(inner, &packet.event)?;
+        prepare_root_event_stage(inner, &packet.event, &binding, &mut packet.root_neutral_prepared)?;
         packet.root_prepared = true;
     }
     if matches!(&packet.event,
@@ -3218,6 +3392,7 @@ async fn admit_root_envelope(inner: &Arc<SessionInner>, packet: &mut DequeuedEve
             let updates = inner.usage.lock().expect("usage").translate(&packet.event)?;
             debug_assert!(updates.is_empty());
         }
+        inner.root_cursor.lock().expect("root source cursor").commit(&binding, &packet.event);
         packet.admitted = true;
         return Ok(());
     }
@@ -3245,12 +3420,16 @@ async fn admit_root_envelope(inner: &Arc<SessionInner>, packet: &mut DequeuedEve
             // SDK DTOs, serialization and the retained JSON coexist at peak.
             let owner = root_buffer_owner(inner, bound)?;
             let translated = if v2 {
-                inner.usage_v2.lock().expect("v2 usage").translate(&packet.event).and_then(|updates| {
+                let mut translator = inner.usage_v2.lock().expect("v2 usage");
+                translator.prepare_translation(&packet.event)?;
+                translator.translate_prepared(&packet.event).and_then(|updates| {
                     updates.into_iter().map(|update| serde_json::to_value(v2::UpdateSessionNotification::new(inner.handle.session_id(), update))
                         .map_err(|error| ProtocolError::internal(error.to_string()))).collect::<AcpResult<Vec<_>>>()
                 })
             } else {
-                inner.usage.lock().expect("usage").translate(&packet.event).and_then(|updates| {
+                let mut translator = inner.usage.lock().expect("usage");
+                translator.prepare_translation(&packet.event)?;
+                translator.translate_prepared(&packet.event).and_then(|updates| {
                     updates.into_iter().map(|update| serde_json::to_value(v1::SessionNotification::new(v1::SessionId::new(inner.handle.session_id()), update))
                         .map_err(|error| ProtocolError::internal(error.to_string()))).collect::<AcpResult<Vec<_>>>()
                 })
@@ -3272,13 +3451,14 @@ async fn admit_root_envelope(inner: &Arc<SessionInner>, packet: &mut DequeuedEve
         let updates = packet.root_updates.as_mut().expect("prepared root updates");
         while let Some(update) = updates.value.front_mut() {
             if update.journal.is_none() {
+                let epoch = packet.source.as_ref().map_or_else(|| inner.history_epoch.load(Ordering::SeqCst), |source| source.display_source().history_epoch);
                 let v2 = inner.protocol_v2.load(Ordering::SeqCst);
                 if v2 && update.params["update"]["sessionUpdate"] == "plan_update" {
                     update.params["update"]["plan"]["planId"] = serde_json::json!(crate::projection::plan_identity(
-                        &inner.handle.session_path(), inner.history_epoch.load(Ordering::SeqCst))?);
+                        &inner.handle.session_path(), epoch)?);
                 }
                 let plan = if !v2 && update.params["update"]["sessionUpdate"] == "plan" {
-                    Some(crate::projection::plan_identity(&inner.handle.session_path(), inner.history_epoch.load(Ordering::SeqCst))?)
+                    Some(crate::projection::plan_identity(&inner.handle.session_path(), epoch)?)
                 } else { None };
                 let displays = inner.history_displays.lock().expect("history displays");
                 let display = if v2 { update.params["update"]["messageId"].as_str() } else {
@@ -3288,8 +3468,9 @@ async fn admit_root_envelope(inner: &Arc<SessionInner>, packet: &mut DequeuedEve
                         _ => None,
                     })
                 };
-                update.journal = Some(prepare_public_journal(inner,
-                    if v2 { crate::ProtocolFlavor::V2 } else { crate::ProtocolFlavor::V1 }, display, &update.params["update"])?);
+                update.journal = Some(prepare_public_journal_source(inner,
+                    if v2 { crate::ProtocolFlavor::V2 } else { crate::ProtocolFlavor::V1 }, display, &update.params["update"],
+                    packet.source.as_deref(), Some(packet.root_before_assistant))?);
             }
             // The outgoing value is independent of the immutable retry body.
             let _copy = root_buffer_owner(inner, json_storage(&update.params))?;
@@ -3302,10 +3483,14 @@ async fn admit_root_envelope(inner: &Arc<SessionInner>, packet: &mut DequeuedEve
             updates._owner.retained.replace(bytes);
         }
     }
-    commit_pending_fallbacks(inner, &mut packet.writes).await?;
+    commit_root_fallbacks(inner, &binding, &mut packet.writes).await?;
     if !flush_pending_journal(inner) {
         return Err(ProtocolError::internal("history projection persistence failed"));
     }
+    if let SessionEvent::CompactionFinished { id, .. } = &packet.event {
+        inner.pending_neutral.lock().expect("neutral compaction").remove(id);
+    }
+    inner.root_cursor.lock().expect("root source cursor").commit(&binding, &packet.event);
     packet.admitted = true;
     Ok(())
 }
@@ -3471,6 +3656,16 @@ fn prepare_public_journal(
     display_id: Option<&str>,
     update: &serde_json::Value,
 ) -> AcpResult<PublicJournalAdmission> {
+    prepare_public_journal_source(inner, flavor, display_id, update, None, None)
+}
+fn prepare_public_journal_source(
+    inner: &SessionInner,
+    flavor: crate::ProtocolFlavor,
+    display_id: Option<&str>,
+    update: &serde_json::Value,
+    source: Option<&shell::PresentationSource>,
+    before_assistant: Option<u64>,
+) -> AcpResult<PublicJournalAdmission> {
     let skip_agent = matches!(
         update["sessionUpdate"].as_str(),
         Some("agent_message" | "agent_message_chunk")
@@ -3482,11 +3677,12 @@ fn prepare_public_journal(
         inner.pending_journal.prepare_public(
             crate::projection::PublicRowContext {
                 session: &inner.handle.session_path(),
-                epoch: inner.history_epoch.load(Ordering::SeqCst),
+                epoch: source.map_or_else(|| inner.history_epoch.load(Ordering::SeqCst), |source| source.display_source().history_epoch),
                 flavor,
-                turn_id: turn_id.as_ref().map_or("", |id| id.value.as_str()),
+                turn_id: source.map_or_else(|| turn_id.as_ref().map_or("", |id| id.value.as_str()),
+                    |source| source.display_source().owner.turn_id.as_deref().unwrap_or_default()),
                 display_id,
-                before_assistant: Some(inner.history_before_assistant.load(Ordering::SeqCst)),
+                before_assistant: Some(before_assistant.unwrap_or_else(|| inner.history_before_assistant.load(Ordering::SeqCst))),
             },
             update,
         )?
@@ -3538,7 +3734,9 @@ fn retain_root_history(inner: &SessionInner, event: &SessionEvent) -> AcpResult<
                     *slot = Some(retained_identity(inner, id)?);
                 }
             }
-            inner.history_epoch.store(source.history_epoch, Ordering::SeqCst);
+            // The DTO can have been allocated before a native rewrite. Keep
+            // its own identity without rewinding the live session epoch.
+            inner.history_epoch.fetch_max(source.history_epoch, Ordering::SeqCst);
         }
         SessionEvent::PromptStarted { prompt_id, .. } => {
             let mut turn = inner.history_turn.lock().expect("history turn");
@@ -3555,57 +3753,90 @@ fn retain_root_history(inner: &SessionInner, event: &SessionEvent) -> AcpResult<
     Ok(())
 }
 
+#[cfg(test)]
 fn prepare_root_event(inner: &SessionInner, event: &SessionEvent) -> AcpResult<()> {
     retain_root_history(inner, event)?;
+    prepare_root_event_stage(inner, event, &RootBinding::default(), &mut false)?;
+    if let SessionEvent::CompactionFinished { id, .. } = event {
+        inner.pending_neutral.lock().expect("neutral compaction").remove(id);
+    }
+    Ok(())
+}
+fn bind_neutral(entry: &PendingNeutral, binding: &RootBinding) -> AcpResult<()> {
+    if entry.preparing.as_ref().is_some_and(|pending| !pending.matches(binding)) {
+        return Err(ProtocolError::internal("compaction prepare token mismatch"));
+    }
+    match (&entry.source, &binding.source) {
+        (Some(old), Some(source)) if same_root_operation(old, source)
+            && source.display_source().history_epoch >= old.display_source().history_epoch => {}
+        (None, None) => {}
+        (None, Some(_)) if entry.start.is_none() && entry.parts.is_empty() && entry.rows.is_none() => {}
+        _ => return Err(ProtocolError::internal("compaction recovery source mismatch")),
+    }
+    Ok(())
+}
+fn prepare_root_event_stage(inner: &SessionInner, event: &SessionEvent, binding: &RootBinding, neutral_done: &mut bool) -> AcpResult<()> {
     if !matches!(event, SessionEvent::CompactionStarted { .. } | SessionEvent::CompactionSummary { .. } | SessionEvent::CompactionFinished { .. }) {
-        return queue_notice_fallback(inner, event);
+        return queue_notice_fallback_bound(inner, event, binding);
     }
     if let SessionEvent::CompactionFinished { id, epoch, .. } = event {
         let mut pending = inner.pending_neutral.lock().expect("neutral compaction");
         let entry = pending_neutral_entry(inner, &mut pending, id)?;
-        if entry.rows.is_none() {
-            let terminal = prepare_neutral_body(inner, event)?;
-            let mut rows = VecDeque::new();
-            if let Some(start) = entry.start.take() {
-                rows.push_back(PendingNeutralRow { body: start, prepared: None });
-            }
-            rows.extend(entry.parts.drain(..).map(|body| PendingNeutralRow { body, prepared: None }));
-            rows.push_back(PendingNeutralRow { body: terminal, prepared: None });
-            entry.rows = Some(rows);
-            entry.epoch = Some(*epoch);
+        if entry.rows.is_some() && entry.terminal_token != binding.token {
+            return Err(ProtocolError::internal("compaction recovery token mismatch"));
         }
-        if entry.epoch != Some(*epoch) {
-            return Err(ProtocolError::internal("compaction recovery epoch mismatch"));
-        }
-        let session = inner.handle.session_path();
-        let rows = entry.rows.as_mut().expect("sealed neutral group");
-        while let Some(row) = rows.front_mut() {
-            if row.prepared.is_none() {
-                row.prepared = Some(inner.pending_journal.prepare_neutral(&session, *epoch, &row.body)?);
+        bind_neutral(entry, binding)?;
+        entry.preparing = Some(binding.clone());
+        if !*neutral_done {
+            if entry.rows.is_none() {
+                let terminal = prepare_neutral_body(inner, event)?;
+                let mut rows = VecDeque::new();
+                if let Some(start) = entry.start.take() { rows.push_back(PendingNeutralRow { body: start, prepared: None }); }
+                rows.extend(entry.parts.drain(..).map(|body| PendingNeutralRow { body, prepared: None }));
+                rows.push_back(PendingNeutralRow { body: terminal, prepared: None });
+                entry.rows = Some(rows);
+                entry.epoch = Some(*epoch);
+                entry.terminal_token = binding.token;
+                entry.source = binding.source.clone();
             }
-            if crate::projection::consume_neutral_journal_fault(&session) {
-                return Err(ProtocolError::internal("injected history projection failure"));
+            if entry.epoch != Some(*epoch) { return Err(ProtocolError::internal("compaction recovery epoch mismatch")); }
+            let session = inner.handle.session_path();
+            let rows = entry.rows.as_mut().expect("sealed neutral group");
+            while let Some(row) = rows.front_mut() {
+                if row.prepared.is_none() { row.prepared = Some(inner.pending_journal.prepare_neutral(&session, *epoch, &row.body)?); }
+                if crate::projection::consume_neutral_journal_fault(&session) { return Err(ProtocolError::internal("injected history projection failure")); }
+                inner.pending_journal.append_prepared(&session, row.prepared.as_ref().unwrap())?;
+                rows.pop_front();
             }
-            inner.pending_journal.append_prepared(&session, row.prepared.as_ref().unwrap())?;
-            rows.pop_front();
+            *neutral_done = true;
         }
-        queue_compaction_fallback(inner, event)?;
-        pending.remove(id);
+        queue_compaction_fallback_bound(inner, event, binding)?;
+        // Keep the sealed group and exact terminal token until the original
+        // packet completes translation, native fallback and outbound admission.
         return Ok(());
     }
-    let body = prepare_neutral_body(inner, event)?;
-    let id = body["id"].as_str().unwrap_or_default();
-    let mut pending = inner.pending_neutral.lock().expect("neutral compaction");
-    let entry = pending_neutral_entry(inner, &mut pending, id)?;
-    if entry.rows.is_some() {
-        return Err(ProtocolError::internal("compaction group already sealed"));
+    if !*neutral_done {
+        let body = prepare_neutral_body(inner, event)?;
+        let id = body["id"].as_str().unwrap_or_default();
+        let mut pending = inner.pending_neutral.lock().expect("neutral compaction");
+        let entry = pending_neutral_entry(inner, &mut pending, id)?;
+        bind_neutral(entry, binding)?;
+        if entry.rows.is_some() { return Err(ProtocolError::internal("compaction group already sealed")); }
+        if matches!(event, SessionEvent::CompactionStarted { .. }) && entry.start.is_some() && entry.start_token != binding.token {
+            return Err(ProtocolError::internal("compaction start token mismatch"));
+        }
+        entry.preparing = Some(binding.clone());
+        entry.source = binding.source.clone();
+        if matches!(event, SessionEvent::CompactionStarted { .. }) {
+            entry.start = Some(body);
+            entry.start_token = binding.token;
+        } else { entry.parts.push(body); }
+        *neutral_done = true;
     }
-    if matches!(event, SessionEvent::CompactionStarted { .. }) {
-        entry.start = Some(body);
-    } else {
-        entry.parts.push(body);
-    }
-    queue_compaction_fallback(inner, event)
+    queue_compaction_fallback_bound(inner, event, binding)?;
+    let id = match event { SessionEvent::CompactionStarted { id, .. } | SessionEvent::CompactionSummary { id, .. } => id, _ => unreachable!() };
+    if let Some(entry) = inner.pending_neutral.lock().expect("neutral compaction").get_mut(id) { entry.preparing = None; }
+    Ok(())
 }
 
 fn pending_neutral_entry<'a>(
@@ -3669,16 +3900,21 @@ fn neutral_body(event: &SessionEvent) -> Option<(u64, serde_json::Value)> {
     }
 }
 
-fn queue_compaction_fallback(inner: &SessionInner, event: &SessionEvent) -> AcpResult<()> {
+fn queue_compaction_fallback_bound(inner: &SessionInner, event: &SessionEvent, binding: &RootBinding) -> AcpResult<()> {
     if client_observability(inner).compaction { return Ok(()); }
     match event {
-        SessionEvent::CompactionSummary { text, op: shell::CompactionSummaryOp::Replace, .. } => {
-            let bytes = text.len().saturating_add(root_buffer_slot());
+        SessionEvent::CompactionSummary { id, text, op: shell::CompactionSummaryOp::Replace, .. } => {
+            let bytes = text.len().saturating_add(id.len()).saturating_add(root_buffer_slot());
             let owner = root_buffer_owner(inner, bytes)?;
-            *inner.fallback_summary.lock().expect("fallback summary") = Some(root_buffer(text.clone(), owner, bytes));
+            *inner.fallback_summary.lock().expect("fallback summary") = Some(PendingSummary { id: id.clone(), source: binding.source.clone(), text: root_buffer(text.clone(), owner, bytes) });
         }
-        SessionEvent::CompactionFinished { status, error, .. } => {
+        SessionEvent::CompactionFinished { id, status, error, .. } => {
             let mut summary = inner.fallback_summary.lock().expect("fallback summary");
+            if summary.as_ref().is_some_and(|summary| summary.id != *id || match (&summary.source, &binding.source) {
+                (Some(old), Some(source)) => !same_root_operation(old, source) || old.display_source().history_epoch > source.display_source().history_epoch,
+                (None, None) => false,
+                _ => true,
+            }) { return Err(ProtocolError::internal("compaction fallback source mismatch")); }
             let word = match status {
                 shell::CompactionTerminal::Completed => "completed",
                 shell::CompactionTerminal::Failed => "failed",
@@ -3686,47 +3922,62 @@ fn queue_compaction_fallback(inner: &SessionInner, event: &SessionEvent) -> AcpR
             };
             let length = "Compaction ".len().saturating_add(word.len()).saturating_add(1)
                 .saturating_add(error.as_ref().map_or(0, |s| s.len().saturating_add(1)))
-                .saturating_add(summary.as_ref().map_or(0, |s| s.len().saturating_add(2)));
+                .saturating_add(summary.as_ref().map_or(0, |s| s.text.len().saturating_add(2)));
             let bytes = length.saturating_add(root_buffer_slot());
             let owner = root_buffer_owner(inner, bytes)?;
             let mut text = String::with_capacity(length);
             text.push_str("Compaction "); text.push_str(word); text.push('.');
             if let Some(error) = error.as_ref().filter(|error| !error.is_empty()) { text.push(' '); text.push_str(error); }
-            if let Some(summary) = summary.as_ref().filter(|summary| !summary.is_empty()) { text.push_str("\n\n"); text.push_str(summary); }
+            if let Some(summary) = summary.as_ref().filter(|summary| !summary.text.is_empty()) { text.push_str("\n\n"); text.push_str(&summary.text); }
             summary.take();
-            queue_fallback(inner, root_buffer(text, owner, bytes));
+            queue_fallback_bound(inner, root_buffer(text, owner, bytes), binding);
         }
         _ => {}
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn queue_notice_fallback(inner: &SessionInner, event: &SessionEvent) -> AcpResult<()> {
-    if !client_observability(inner).notices && matches!(event, SessionEvent::ImagesOmitted) {
-        const TEXT: &str = "Images omitted for this model.";
-        let bytes = TEXT.len().saturating_add(root_buffer_slot());
-        let owner = root_buffer_owner(inner, bytes)?;
-        queue_fallback(inner, root_buffer(TEXT.to_owned(), owner, bytes));
-    }
+    queue_notice_fallback_bound(inner, event, &RootBinding::default())
+}
+fn queue_notice_fallback_bound(inner: &SessionInner, event: &SessionEvent, binding: &RootBinding) -> AcpResult<()> {
+    if client_observability(inner).notices { return Ok(()); }
+    let (prefix, text) = match event {
+        SessionEvent::ImagesOmitted => ("", "Images omitted for this model."),
+        SessionEvent::Notice { text } => ("", text.as_str()),
+        SessionEvent::Error { message } => ("Error: ", message.as_str()),
+        _ => return Ok(()),
+    };
+    let length = prefix.len().saturating_add(text.len());
+    let bytes = length.saturating_add(root_buffer_slot());
+    let owner = root_buffer_owner(inner, bytes)?;
+    let mut fallback = String::with_capacity(length);
+    fallback.push_str(prefix);
+    fallback.push_str(text);
+    queue_fallback_bound(inner, root_buffer(fallback, owner, bytes), binding);
     Ok(())
 }
 
-fn queue_fallback(inner: &SessionInner, text: PaidBuffer<String>) {
+fn queue_fallback_bound(inner: &SessionInner, text: PaidBuffer<String>, binding: &RootBinding) {
     // Its fixed-size identifier and entry slots are included in root_buffer_slot.
     let id = format!("fallback-{}", inner.messages.fetch_add(1, Ordering::SeqCst) + 1);
     inner.pending_fallback.lock().expect("fallback").push_back(PendingFallback {
-        text, id, history: FallbackHistory::Unstarted,
+        binding: binding.clone(), text, id, history: FallbackHistory::Unstarted,
     });
 }
 
-async fn commit_pending_fallbacks(
-    inner: &Arc<SessionInner>,
-    tickets: &mut Vec<WriteTicket>,
+#[cfg(test)]
+async fn commit_pending_fallbacks(inner: &Arc<SessionInner>, tickets: &mut Vec<WriteTicket>) -> AcpResult<()> {
+    commit_root_fallbacks(inner, &RootBinding::default(), tickets).await
+}
+async fn commit_root_fallbacks(
+    inner: &Arc<SessionInner>, binding: &RootBinding, tickets: &mut Vec<WriteTicket>,
 ) -> AcpResult<()> {
     loop {
         let available = std::future::poll_fn(|cx| {
             let mut pending = inner.pending_fallback.lock().expect("fallback");
-            let Some(entry) = pending.front_mut() else { return std::task::Poll::Ready(Ok(false)); };
+            let Some(entry) = pending.iter_mut().find(|entry| entry.binding.matches(binding)) else { return std::task::Poll::Ready(Ok(false)); };
             if matches!(entry.history, FallbackHistory::Unstarted) {
                 if crate::projection::consume_fallback_commit_fault(&inner.handle.session_path()) {
                     return std::task::Poll::Ready(Err(ProtocolError::internal("compaction fallback commit failed")));
@@ -3759,7 +4010,8 @@ async fn commit_pending_fallbacks(
         }).await?;
         if !available { return Ok(()); }
         let mut pending = inner.pending_fallback.lock().expect("fallback");
-        let Some(entry) = pending.front() else { continue; };
+        let Some(index) = pending.iter().position(|entry| entry.binding.matches(binding)) else { continue; };
+        let entry = &pending[index];
         // SDK chunk and encoded notification are simultaneous independent copies.
         let bytes = entry.text.len().saturating_mul(8).saturating_add(root_buffer_slot());
         let _wire_owner = root_buffer_owner(inner, bytes)?;
@@ -3776,7 +4028,7 @@ async fn commit_pending_fallbacks(
         }?;
         if let Some(ticket) = ticket { tickets.push(ticket); }
         // No await separates successful admission from transferring its receipt.
-        pending.pop_front();
+        pending.remove(index);
     }
 }
 

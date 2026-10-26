@@ -865,9 +865,6 @@ impl SessionEventSender {
             remove_completion(&mut entries, id);
         }
     }
-    pub(crate) fn bind_local_completion(&self, turn: &str) -> bool {
-        self.set_turn_generation(turn, self.shared.generation.load(Ordering::SeqCst))
-    }
     pub fn set_turn_generation(&self, turn: &str, generation: u64) -> bool {
         let prepared = matches!(*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()), EventDeliveryPolicy::ReliablePrepared(_, _) | EventDeliveryPolicy::ReliableCompletion(_, _));
         let closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());

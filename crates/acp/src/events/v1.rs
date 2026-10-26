@@ -39,7 +39,11 @@ impl V1Events {
         self.processing_retained.replace(self.retained_bytes());
     }
 
-    pub(crate) fn translate(&mut self, event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
+    pub(crate) fn compaction_is_terminal(&self, id: &str) -> bool {
+        self.compaction.is_terminal(id)
+    }
+
+    pub(crate) fn prepare_translation(&mut self, event: &SessionEvent) -> AcpResult<()> {
         if matches!(event, SessionEvent::CompactionStarted { .. } | SessionEvent::CompactionSummary { .. }) {
             let id = match event { SessionEvent::CompactionStarted { id, .. } | SessionEvent::CompactionSummary { id, .. } => id, _ => unreachable!() };
             let bound = self.retained_bytes().saturating_mul(2)
@@ -47,6 +51,14 @@ impl V1Events {
             self.processing_retained.prepare_storage(bound)
                 .map_err(|_| crate::ProtocolError::internal("retained projection budget exhausted"))?;
         }
+        Ok(())
+    }
+    pub(crate) fn translate(&mut self, event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
+        self.prepare_translation(event)?;
+        self.translate_prepared(event)
+    }
+    /// The successful preflight above is the only fallible step before mutation.
+    pub(crate) fn translate_prepared(&mut self, event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
         let translated = self.translate_inner(event);
         // Publish even on a partially applied translation error. The source
         // growth claim is retired only after this actual owner was updated.

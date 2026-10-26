@@ -96,6 +96,10 @@ pub(crate) fn hash_storage<K, V>(capacity: usize) -> usize {
 }
 
 impl CompactionProjection {
+    pub(crate) fn is_terminal(&self, id: &str) -> bool {
+        self.ops.get(id).is_some_and(|operation| operation.terminal)
+    }
+
     pub(crate) fn retained_bytes(&self) -> usize {
         hash_storage::<String, OpState>(self.ops.capacity())
             .saturating_add(self.ops.keys().fold(0usize, |n, key| n.saturating_add(key.capacity())))

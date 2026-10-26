@@ -1001,7 +1001,8 @@ impl SessionActor {
                         TurnRequest::Skill { original_input, .. } => original_input.clone(),
                     };
                     let prompt_id = queued.prompt_id.clone();
-                    if !self.turn_ctx.events.bind_local_completion(&prompt_id) {
+                    let generation = self.allocate_turn_generation();
+                    if !self.turn_ctx.events.set_turn_generation(&prompt_id, generation) {
                         if self.local_hold.as_deref() == Some(prompt_id.as_str()) {
                             self.local_hold = None;
                         }
@@ -1500,6 +1501,21 @@ impl SessionActor {
         true
     }
 
+    /// Native local commands and sampler turns are distinct operations. They
+    /// consume the same actual generation space before publishing their start.
+    fn allocate_turn_generation(&mut self) -> u64 {
+        // Reloaded children share a native id; reliable sources must also be
+        // newer than an incarnation previously observed by their supervisor.
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if self.turn_ctx.events.is_reliable() {
+            NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        } else {
+            let generation = self.next_turn_generation;
+            self.next_turn_generation = self.next_turn_generation.saturating_add(1);
+            generation
+        }
+    }
+
     fn start_turn(
         &mut self,
         prompt_id: String,
@@ -1552,16 +1568,7 @@ impl SessionActor {
             let _ = respond_to.send(outcome);
             return false;
         }
-        // Incarnations of a reloaded child share its native id. A process-wide
-        // generation prevents its previous supervisor from becoming current again.
-        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let generation = if self.turn_ctx.events.is_reliable() {
-            NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        } else {
-            let value = self.next_turn_generation;
-            self.next_turn_generation = self.next_turn_generation.saturating_add(1);
-            value
-        };
+        let generation = self.allocate_turn_generation();
         if self.turn_ctx.events.is_reliable()
             && !self.turn_ctx.events.set_turn_generation(&prompt_id, generation)
         {
