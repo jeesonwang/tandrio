@@ -2983,6 +2983,9 @@ impl SessionActor {
             SessionCommand::ConfirmShutdown { respond_to } => {
                 self.shutdown_replies.push(respond_to);
             }
+            SessionCommand::GetItemsOwned { respond_to } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
             SessionCommand::GetItems { respond_to } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
@@ -4472,6 +4475,10 @@ impl SessionActor {
                     Some(SessionCommand::Rewind { respond_to, .. }) => {
                         let _ = respond_to.send(RewindReport::error("rewind is already running"));
                     }
+                    Some(SessionCommand::GetItemsOwned { respond_to }) => {
+                        let result = self.turn_ctx.chat.items_owned().await.map_err(|err| err.to_string());
+                        let _ = respond_to.send(result);
+                    }
                     Some(SessionCommand::GetItems { respond_to }) => {
                         let result = self.turn_ctx.chat.items().await.map_err(|err| err.to_string());
                         let _ = respond_to.send(result);
@@ -4784,6 +4791,10 @@ impl SessionActor {
                     }
                     Some(SessionCommand::Rewind { respond_to, .. }) => {
                         let _ = respond_to.send(RewindReport::error("compact is already running"));
+                    }
+                    Some(SessionCommand::GetItemsOwned { respond_to }) => {
+                        let result = self.turn_ctx.chat.items_owned().await.map_err(|err| err.to_string());
+                        let _ = respond_to.send(result);
                     }
                     Some(SessionCommand::GetItems { respond_to }) => {
                         let result = self.turn_ctx.chat.items().await.map_err(|err| err.to_string());
@@ -5110,6 +5121,10 @@ impl SessionActor {
                     if stop_after {
                         stop = true;
                     }
+                }
+                Some(SessionCommand::GetItemsOwned { respond_to }) => {
+                    let result = self.turn_ctx.chat.items_owned().await.map_err(|err| err.to_string());
+                    let _ = respond_to.send(result);
                 }
                 Some(SessionCommand::GetItems { respond_to }) => {
                     let result = self

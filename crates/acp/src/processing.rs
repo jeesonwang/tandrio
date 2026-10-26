@@ -32,7 +32,7 @@ pub(crate) fn estimate(
         | SessionEvent::ExtensionOperationUpdated { .. } | SessionEvent::McpServersUpdated { .. }
         | SessionEvent::OperationStarted { .. } | SessionEvent::OperationFinished { .. } | SessionEvent::CompactionCompleted { .. }
     ) {
-        return EventProcessingEstimate { workspace_bytes: 0, retained_growth: 0 };
+        return EventProcessingEstimate { workspace_items: 0, workspace_bytes: 0, retained_growth: 0 };
     }
     let child = depth > 0 || matches!(leaf, SessionEvent::SubagentUpdated { .. } | SessionEvent::SubagentStatusChanged { .. });
     let generic_text = child && !native && matches!(leaf, SessionEvent::TextDelta { .. } | SessionEvent::ReasoningDelta { .. });
@@ -116,7 +116,12 @@ pub(crate) fn estimate(
             _ => 0,
         }
     } else { 0 };
-    EventProcessingEstimate {
+    // Root fallback stages: pending text + metadata scratch + native row =3;
+    // emission overlaps pending text + native row + SDK conversion scratch +
+    // the SDK raw frame =4. Capacity escrow uses bytes and zero item slots.
+    // Other root/child families retain their own existing admission contract.
+    let workspace_items = if !child && matches!(leaf, SessionEvent::ImagesOmitted | SessionEvent::Notice { .. } | SessionEvent::Error { .. }) { 4 } else { 0 };
+    EventProcessingEstimate { workspace_items,
         workspace_bytes: [transaction, schema_conversion, journal_rows, append_scan, peer_command, sdk_raw, wire_encoding, state_replacement, cursor_and_receipts, association_storage, native_fallback]
             .into_iter().fold(0usize, usize::saturating_add),
         retained_growth: growth,

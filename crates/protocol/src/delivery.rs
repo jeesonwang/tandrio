@@ -154,6 +154,9 @@ pub struct ContentReservation {
 }
 
 impl ContentReservation {
+    /// The existing ledger carried by this owner. No new budget is created.
+    pub fn budget(&self) -> &Arc<ContentBudget> { &self.budget }
+
     /// Identity check for transferring an already paid owner between consumers.
     pub fn belongs_to(&self, budget: &Arc<ContentBudget>) -> bool {
         Arc::ptr_eq(&self.budget, budget)
@@ -165,6 +168,25 @@ impl ContentReservation {
 
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Join credits into one actual long-lived allocation owner. Validation is
+    /// atomic: a foreign ledger or overflow leaves both reservations unchanged.
+    /// A successful join detaches weak processing-workspace return links; the
+    /// actual final owner releases directly to the original shared ledger.
+    pub fn merge_owned(&mut self, other: &mut Self) -> Result<(), BudgetExceeded> {
+        let items = self.items.checked_add(other.items);
+        let bytes = self.bytes.checked_add(other.bytes);
+        if !Arc::ptr_eq(&self.budget, &other.budget) || items.is_none() || bytes.is_none() {
+            return Err(self.budget.exceeded(other.items, other.bytes, self.items, self.bytes));
+        }
+        self.items = items.expect("checked above");
+        self.bytes = bytes.expect("checked above");
+        other.items = 0;
+        other.bytes = 0;
+        self.return_to = None;
+        other.return_to = None;
+        Ok(())
     }
 
     /// Move the guard. The source is empty, so its drop does not refund twice.
@@ -253,4 +275,49 @@ pub(crate) fn reserve_encode_copy(
 }
 pub(crate) fn keep_encode_copy(reservation: ContentReservation) {
     ENCODE_HELD.with(|held| held.borrow_mut().push(reservation));
+}
+
+#[cfg(test)]
+mod storage_owner_tests {
+    use super::*;
+
+    #[test]
+    fn native_storage_merge_moves_same_ledger_and_rejects_foreign_ledger_atomically() {
+        let first = ContentBudget::new(8, 4096);
+        let second = ContentBudget::new(8, 4096);
+        let mut a = first.try_reserve(1, 100).unwrap();
+        let mut b = first.try_reserve(2, 200).unwrap();
+        let mut foreign = second.try_reserve(1, 300).unwrap();
+        let before = (first.snapshot(), second.snapshot());
+        assert!(a.merge_owned(&mut foreign).is_err());
+        assert_eq!((first.snapshot(), second.snapshot()), before);
+        assert_eq!((a.items(), a.bytes(), foreign.items(), foreign.bytes()), (1, 100, 1, 300));
+        a.merge_owned(&mut b).unwrap();
+        assert_eq!((a.items(), a.bytes(), b.items(), b.bytes()), (3, 300, 0, 0));
+        drop(b);
+        assert_eq!(first.snapshot(), before.0);
+        drop(a);
+        assert_eq!((first.snapshot().items, first.snapshot().bytes), (0, 0));
+        assert_eq!(second.snapshot(), before.1);
+        drop(foreign);
+        assert_eq!(second.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn native_storage_merge_detaches_actual_storage_from_still_live_source_workspace() {
+        let budget = ContentBudget::new(8, 4096);
+        let workspace = crate::ContentWorkspace::reserve_with_items(&budget, 2, 1024).unwrap();
+        let mut storage = workspace.take(1, 512).unwrap();
+        let mut growth = workspace.take(1, 512).unwrap();
+        storage.merge_owned(&mut growth).unwrap();
+        drop(growth);
+        let state = budget.snapshot();
+        let pressure = budget.try_reserve(state.max_items-state.items, state.max_bytes-state.bytes).unwrap();
+        assert!(workspace.take(0, 1).is_err(), "merged actual storage is not available to its live source");
+        drop(storage);
+        assert_eq!(budget.snapshot().bytes, state.max_bytes - 1024, "final actual owner returns its quota directly to the shared ledger");
+        assert!(workspace.take(0, 1).is_err(), "released actual storage is not silently recycled into an unrelated later source operation");
+        drop((pressure, workspace));
+        assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+    }
 }

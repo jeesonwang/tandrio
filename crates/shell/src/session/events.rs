@@ -2209,7 +2209,7 @@ mod tests {
     #[test]
     fn prepaid_queue_drop_retains_content_owner_without_written_receipt() {
         let budget = ContentBudget::new(32, 65536);
-        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| super::super::EventProcessingEstimate { workspace_bytes: 0, retained_growth: 0 }).unwrap();
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| super::super::EventProcessingEstimate { workspace_items: 0, workspace_bytes: 0, retained_growth: 0 }).unwrap();
         let (sender, mut receiver) = session_event_channel();
         let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
         let event = SessionEvent::PromptQueueState { running_prompt_id: Some("accepted".into()), running_key: None, queued: vec![] };
@@ -2241,7 +2241,7 @@ mod tests {
     #[test]
     fn prepared_source_rejects_hidden_display_and_image_storage_before_enqueue() {
         let budget = ContentBudget::new(16, 4096);
-        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| super::super::EventProcessingEstimate { workspace_bytes: 0, retained_growth: 0 }).unwrap();
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| super::super::EventProcessingEstimate { workspace_items: 0, workspace_bytes: 0, retained_growth: 0 }).unwrap();
         let (sender, mut receiver) = session_event_channel();
         let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
         let baseline = budget.snapshot().bytes;

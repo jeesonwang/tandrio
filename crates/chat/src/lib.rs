@@ -6,6 +6,8 @@ mod client_content;
 mod commands;
 mod compact;
 mod handle;
+mod history_items;
+pub use history_items::{HistorySnapshot, native_history_growth_bytes};
 mod images;
 mod lease;
 mod model_context;

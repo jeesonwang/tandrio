@@ -263,6 +263,11 @@ impl ProviderRawItem {
         &self.json
     }
 
+    /// Capacity of the actual opaque JSON string, for storage ownership.
+    pub fn storage_capacity(&self) -> usize {
+        self.json.capacity()
+    }
+
     pub fn byte_len(&self) -> usize {
         self.json.len()
     }

@@ -5,6 +5,8 @@ use protocol::{BudgetExceeded, ContentBudget, ContentReservation, ContentWorkspa
 use std::sync::{Arc, Mutex};
 
 pub struct EventProcessingEstimate {
+    /// Simultaneously live content slots admitted on this exact source.
+    pub workspace_items: usize,
     pub workspace_bytes: usize,
     /// Maximum additional retained translator state this event can introduce.
     pub retained_growth: usize,
@@ -295,7 +297,7 @@ impl EventProcessingAdmission {
         let metadata = self
             .budget
             .try_reserve(0, std::mem::size_of::<ProcessingClaim>())?;
-        let workspace = ContentWorkspace::reserve(&self.budget, estimate.workspace_bytes)?;
+        let workspace = ContentWorkspace::reserve_with_items(&self.budget, estimate.workspace_items, estimate.workspace_bytes)?;
         retained.pending = retained.pending.saturating_add(estimate.retained_growth);
         Ok(Some(ProcessingClaim {
             admission: Some(self.clone()),
@@ -570,7 +572,7 @@ mod tests {
         journal.append_public(protocol::DisplayKind::Assistant, source.clone(),
             serde_json::json!({"text": "old".repeat(32 * 1024)})).unwrap();
         let budget = ContentBudget::new(32, 1024 * 1024);
-        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 64 * 1024, retained_growth: 0,
         }).unwrap();
         admission.set_presentation_root(&path, "root").unwrap();
@@ -599,7 +601,7 @@ mod tests {
         let path = dir.path().join("plain.jsonl");
         let chat = chat::ChatStateHandle::spawn(path.clone(), "sys".into()).await.unwrap();
         let budget = ContentBudget::new(128, 1024 * 1024);
-        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 65536, retained_growth: 0,
         }).unwrap();
         let wiring = crate::SessionWiring::new(protocol::ProviderScope::new(
@@ -627,7 +629,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("root.jsonl");
         let budget = ContentBudget::new(32, 1024 * 1024);
-        let make = |budget| EventProcessingAdmission::new(budget, |_, _| EventProcessingEstimate {
+        let make = |budget| EventProcessingAdmission::new(budget, |_, _| EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 1, retained_growth: 0,
         }).unwrap();
         let admission = make(budget.clone());
@@ -649,7 +651,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_completion_keeps_question_identity_and_full_reply_under_pressure() {
         let budget = ContentBudget::new(8, 64 * 1024);
-        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_bytes: 1024, retained_growth: 0 }).unwrap();
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0, workspace_bytes: 1024, retained_growth: 0 }).unwrap();
         let (sender, mut receiver) = session_event_channel();
         let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
         sender.prepare_completion("waiting").unwrap().commit();
@@ -674,7 +676,7 @@ mod tests {
     async fn prepared_notification_is_owned_before_commit_and_needs_no_new_quota() {
         let budget = ContentBudget::new(100, 32768);
         let admission =
-            EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+            EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
                 workspace_bytes: 256,
                 retained_growth: 32,
             })
@@ -721,7 +723,7 @@ mod tests {
     async fn claims_follow_exact_tokens_and_rejection_leaves_no_growth() {
         let budget = ContentBudget::new(100, 32768);
         let admission =
-            EventProcessingAdmission::new(budget.clone(), |_, retained| EventProcessingEstimate {
+            EventProcessingAdmission::new(budget.clone(), |_, retained| EventProcessingEstimate { workspace_items: 0,
                 workspace_bytes: 256 + retained,
                 retained_growth: 32,
             })
@@ -790,7 +792,7 @@ mod completion_tests {
     #[test]
     fn paid_source_root_binding_reuses_current_and_rejects_wrong_root_budget_or_closed() {
         let dir = tempfile::tempdir().unwrap();
-        let make = |budget| EventProcessingAdmission::new(budget, |_, _| EventProcessingEstimate {
+        let make = |budget| EventProcessingAdmission::new(budget, |_, _| EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 1024, retained_growth: 0,
         }).unwrap();
         let budget = ContentBudget::new(32, 128 * 1024);
@@ -842,7 +844,7 @@ mod completion_tests {
     async fn paid_source_started_terminal_keeps_accepted_slot_after_history_rewrite() {
         let dir = tempfile::tempdir().unwrap();
         let budget = ContentBudget::new(16, 128 * 1024);
-        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 1024, retained_growth: 0,
         }).unwrap();
         let (tx, mut rx) = session_event_channel();
@@ -869,7 +871,7 @@ mod completion_tests {
     fn paid_source_display_dto_uses_rewritten_epoch_in_same_running_operation() {
         let dir = tempfile::tempdir().unwrap();
         let budget = ContentBudget::new(16, 128 * 1024);
-        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 1024, retained_growth: 0,
         }).unwrap();
         let (tx, rx) = session_event_channel();
@@ -892,7 +894,7 @@ mod completion_tests {
         for kind in [protocol::DisplayKind::Thought, protocol::DisplayKind::Assistant, protocol::DisplayKind::Compaction] {
             let dir = tempfile::tempdir().unwrap();
             let budget = ContentBudget::new(32, 128 * 1024);
-            let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+            let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
                 workspace_bytes: 1024, retained_growth: 0,
             }).unwrap();
             let (tx, mut rx) = session_event_channel();
@@ -929,7 +931,7 @@ mod completion_tests {
         for child in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let budget = ContentBudget::new(32, 256 * 1024);
-            let admission = EventProcessingAdmission::new(budget.clone(), |event, _| EventProcessingEstimate {
+            let admission = EventProcessingAdmission::new(budget.clone(), |event, _| EventProcessingEstimate { workspace_items: 0,
                 workspace_bytes: if matches!(event, SessionEvent::HistoryPosition { .. }) { 0 } else { 1024 },
                 retained_growth: 0,
             }).unwrap();
@@ -1001,7 +1003,7 @@ mod completion_tests {
     fn paid_source_prepared_terminal_cannot_publish_or_mutate_a_started_slot() {
         let dir = tempfile::tempdir().unwrap();
         let budget = ContentBudget::new(16, 128 * 1024);
-        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 1024, retained_growth: 0,
         }).unwrap();
         let child = ChildCompletionAdmission::new(admission.clone(), "child", "session").unwrap();
@@ -1030,7 +1032,7 @@ mod completion_tests {
     fn paid_source_display_dto_refuses_copy_without_room() {
         let dir = tempfile::tempdir().unwrap();
         let budget = ContentBudget::new(16, 128 * 1024);
-        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 1024, retained_growth: 0,
         }).unwrap();
         let (tx, rx) = session_event_channel();
@@ -1050,7 +1052,7 @@ mod completion_tests {
     fn paid_source_rejects_actual_long_identity_before_completion_acceptance() {
         let dir = tempfile::tempdir().unwrap();
         let budget = ContentBudget::new(8, 64 * 1024);
-        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 1024, retained_growth: 0,
         }).unwrap();
         let (tx, rx) = session_event_channel();
@@ -1071,7 +1073,7 @@ mod completion_tests {
     async fn paid_source_last_reader_keeps_identity_owner_after_token_retirement() {
         let dir = tempfile::tempdir().unwrap();
         let budget = ContentBudget::new(8, 128 * 1024);
-        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 1024, retained_growth: 0,
         }).unwrap();
         let (tx, mut rx) = session_event_channel();
@@ -1095,7 +1097,7 @@ mod completion_tests {
     async fn paid_source_before_start_uses_accepted_epoch_without_rewriting_running_source() {
         let dir = tempfile::tempdir().unwrap();
         let budget = ContentBudget::new(16, 128 * 1024);
-        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+        let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 1024, retained_growth: 0,
         }).unwrap();
         let (tx, mut rx) = session_event_channel();
@@ -1133,7 +1135,7 @@ mod completion_tests {
             for oversized in [false, true] {
                 let budget = ContentBudget::new(8, 64 * 1024);
                 let admission =
-                    EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+                    EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
                         workspace_bytes: 1024,
                         retained_growth: 0,
                     })
@@ -1213,7 +1215,7 @@ mod completion_tests {
     async fn accepted_completion_keeps_its_source_item_when_items_are_full() {
         let budget = ContentBudget::new(4, 64 * 1024);
         let admission =
-            EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate {
+            EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
                 workspace_bytes: 1024,
                 retained_growth: 0,
             })
@@ -1256,7 +1258,7 @@ mod completion_tests {
     async fn completion_funding_rejects_stale_generation_and_holds_exact_written_token() {
         let budget = ContentBudget::new(100, 64 * 1024);
         let admission =
-            EventProcessingAdmission::new(budget.clone(), |event, _| EventProcessingEstimate {
+            EventProcessingAdmission::new(budget.clone(), |event, _| EventProcessingEstimate { workspace_items: 0,
                 workspace_bytes: if matches!(event, SessionEvent::TurnEnded { .. }) {
                     1024
                 } else {

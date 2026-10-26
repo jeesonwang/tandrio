@@ -81,6 +81,9 @@ pub(crate) enum ChatCommand {
     Items {
         reply: oneshot::Sender<ChatResult<Vec<ConversationItem>>>,
     },
+    ItemsOwned {
+        reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
+    },
     RewindHistory {
         reply: oneshot::Sender<ChatResult<Vec<ConversationItem>>>,
     },

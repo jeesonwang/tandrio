@@ -598,7 +598,7 @@ mod source_owner_tests {
             shutdown: shutdown.clone(),
         });
         let budget = ContentBudget::new(32, 64 * 1024);
-        let admission = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate {
+        let admission = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 0, retained_growth: 0,
         }).unwrap();
         let (sender, mut receiver) = shell::session_event_channel();

@@ -217,6 +217,15 @@ impl ChatStateHandle {
         initial_system: String,
         environment: Option<String>,
     ) -> ChatResult<Self> {
+        Self::spawn_with_environment_budget(path, initial_system, environment, None).await
+    }
+
+    pub async fn spawn_with_environment_budget(
+        path: PathBuf,
+        initial_system: String,
+        environment: Option<String>,
+        budget: Option<Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<Self> {
         let lease = SessionWriteLease::acquire(&path)?;
         crate::session_transactions::check_session_admission(&path)?;
         let mut file = persist::open_private_create(&path).await?;
@@ -247,6 +256,7 @@ impl ChatStateHandle {
             0,
             NoticeBook::default(),
             Some(lease),
+            budget,
         )
         .await
     }
@@ -259,6 +269,15 @@ impl ChatStateHandle {
         path: PathBuf,
         current_system: String,
         environment: Option<String>,
+    ) -> ChatResult<Self> {
+        Self::load_with_environment_budget(path, current_system, environment, None).await
+    }
+
+    pub async fn load_with_environment_budget(
+        path: PathBuf,
+        current_system: String,
+        environment: Option<String>,
+        budget: Option<Arc<protocol::ContentBudget>>,
     ) -> ChatResult<Self> {
         let lease = SessionWriteLease::acquire(&path)?;
         crate::session_transactions::check_session_admission(&path)?;
@@ -318,6 +337,7 @@ impl ChatStateHandle {
             history_epoch,
             notices,
             Some(lease),
+            budget,
         )
         .await
     }
@@ -343,6 +363,7 @@ impl ChatStateHandle {
             0,
             NoticeBook::default(),
             None,
+            None,
         )
         .await
     }
@@ -358,7 +379,13 @@ impl ChatStateHandle {
         history_epoch: u64,
         notices: NoticeBook,
         lease: Option<SessionWriteLease>,
+        budget: Option<Arc<protocol::ContentBudget>>,
     ) -> ChatResult<Self> {
+        // Initial DTO and sidecar decode allocations precede this admission;
+        // decoder preflight remains a separate explicitly tracked boundary.
+        let items = crate::history_items::HistoryItems::adopt(items, budget.as_ref())?;
+        let rewind = persistent_path.as_deref().map(persist::load_rewind_history).unwrap_or_default();
+        let rewind_history = crate::history_items::HistoryItems::adopt(rewind, budget.as_ref())?;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let supervisor = match lease {
             Some(lease) => Some(
@@ -366,6 +393,7 @@ impl ChatStateHandle {
                     lease,
                     persistence,
                     items,
+                    rewind_history,
                     ledger,
                     next_prompt_index,
                     history_epoch,
@@ -379,6 +407,7 @@ impl ChatStateHandle {
                     None,
                     persistence,
                     items,
+                    rewind_history,
                     ledger,
                     next_prompt_index,
                     history_epoch,
@@ -573,6 +602,13 @@ impl ChatStateHandle {
         self.cmd_tx
             .send(ChatCommand::Items { reply })
             .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Paid immutable snapshot; Clone shares its actual allocation.
+    pub async fn items_owned(&self) -> ChatResult<crate::HistorySnapshot> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx.send(ChatCommand::ItemsOwned { reply }).map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 

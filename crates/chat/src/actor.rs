@@ -15,6 +15,7 @@ use crate::client_content::{
 use crate::commands::{ChatCommand, ChatRequest, RewindPrepareInfo};
 use crate::compact::merge_rewind_history;
 use crate::lease::SessionWriteLease;
+use crate::history_items::HistoryItems;
 use crate::persist;
 use crate::usage::{
     attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
@@ -93,7 +94,8 @@ impl Drop for WriterSupervisor {
 pub(crate) async fn spawn_supervised(
     lease: SessionWriteLease,
     persistence: ChatPersistence,
-    items: Vec<ConversationItem>,
+    items: HistoryItems,
+    rewind_history: HistoryItems,
     ledger: TokenLedger,
     next_prompt_index: u64,
     history_epoch: u64,
@@ -146,6 +148,7 @@ pub(crate) async fn spawn_supervised(
                     Some(thread_lease),
                     persistence,
                     items,
+                    rewind_history,
                     ledger,
                     next_prompt_index,
                     history_epoch,
@@ -196,7 +199,7 @@ struct RewindPause {
     conversation_tmp: PathBuf,
     meta_tmp: PathBuf,
     history_tmp: PathBuf,
-    new_items: Vec<ConversationItem>,
+    new_items: HistoryItems,
     new_ledger: TokenLedger,
 }
 
@@ -299,7 +302,8 @@ pub(crate) async fn run(
     // Dropped after `persistence`, so the transcript fd closes before this lease clone.
     _writer_lease: Option<Arc<SessionWriteLease>>,
     mut persistence: ChatPersistence,
-    mut items: Vec<ConversationItem>,
+    mut items: HistoryItems,
+    mut rewind_history: HistoryItems,
     mut ledger: TokenLedger,
     mut next_prompt_index: u64,
     mut history_epoch: u64,
@@ -308,9 +312,6 @@ pub(crate) async fn run(
 ) {
     let mut deleting = false;
     let mut failed: Option<String> = None;
-    // Conservative storage claims until writer close. Precise history slots
-    // and ordinary commit_sample clone peaks are a separate follow-up.
-    let mut native_history_owners: Vec<crate::native_append::NativeHistoryOwner> = Vec::new();
     let mut pending_native: Option<Arc<tokio::sync::Mutex<crate::native_append::NativeAppendState>>> = None;
     let mut meta_dirty = false;
     let mut rewind_pause: Option<RewindPause> = None;
@@ -319,10 +320,6 @@ pub(crate) async fn run(
     let mut boundary = persistence
         .session_path()
         .map(crate::model_context::ModelContextBoundary::load)
-        .unwrap_or_default();
-    let mut rewind_history = persistence
-        .session_path()
-        .map(persist::load_rewind_history)
         .unwrap_or_default();
 
     while let Some(cmd) = cmd_rx.recv().await {
@@ -381,7 +378,7 @@ pub(crate) async fn run(
                 let _ = reply.send(result);
             }
             ChatCommand::ReplayAllocationBound { limit, reply } => {
-                let bound = crate::projection::allocation_bound(&(&items, &rewind_history), limit);
+                let bound = crate::projection::allocation_bound(&(&items[..], &rewind_history[..]), limit);
                 let _ = reply.send(bound);
             }
             ChatCommand::ClientSequence { reply } => {
@@ -454,6 +451,14 @@ pub(crate) async fn run(
                     || pending_native.as_ref().is_some_and(|pending| !Arc::ptr_eq(pending, &request))
                     || (failed.is_some() && pending_native.is_none())
                 { Err(crate::NativeAppendError::Blocked) }
+                else if items.attach_native_budget(original.budget()).and_then(|()| {
+                    if items.funded_capacity() {
+                        if let Some(credit) = original.take_history_credit() { items.supply_growth(credit)?; }
+                    }
+                    items.prepare_capacity(1)
+                }).is_err() {
+                    Err(crate::NativeAppendError::Blocked)
+                }
                 else {
                     // Flush quiesces all existing Tokio file IO before a sync
                     // descriptor examines or completes the original row.
@@ -474,12 +479,11 @@ pub(crate) async fn run(
                     match result {
                         Ok(receipt) => {
                             let (item, history_owner) = original.publish(receipt);
-                            native_history_owners.push(history_owner);
                             if !is_provider_output_item(&item) {
                                 ledger.estimated_since_model = ledger.estimated_since_model
                                     .saturating_add(estimate_items_tokens(std::slice::from_ref(&item)));
                             }
-                            items.push(item);
+                            items.push_native(item, history_owner);
                             pending_native = None;
                             failed = None;
                             Ok(receipt)
@@ -642,7 +646,10 @@ pub(crate) async fn run(
                 }));
             }
             ChatCommand::Items { reply } => {
-                let _ = reply.send(snapshot(&failed, || items.clone()));
+                let _ = reply.send(snapshot(&failed, || items.to_vec()));
+            }
+            ChatCommand::ItemsOwned { reply } => {
+                let _ = reply.send(snapshot(&failed, || ()) .and_then(|()| items.snapshot()));
             }
             ChatCommand::RewindHistory { reply } => {
                 let _ = reply.send(snapshot(&failed, || {
@@ -654,16 +661,18 @@ pub(crate) async fn run(
             }
             ChatCommand::CaptureRewindHistory { live, reply } => {
                 let history_path = persistence.session_path().map(persist::rewind_history_path);
-                let _ = reply.send(
-                    capture_rewind_history(
+                let admission = match items.budget() {
+                    Some(budget) => rewind_history.attach_native_budget(budget), None => Ok(()),
+                };
+                let result = match admission { Err(error) => Err(error), Ok(()) => capture_rewind_history(
                         history_path,
                         &mut rewind_history,
                         &mut failed,
                         &rewind_pause,
                         live,
                     )
-                    .await,
-                );
+                    .await };
+                let _ = reply.send(result);
             }
             ChatCommand::Delete { reply } => {
                 if pending_native.is_some() {
@@ -920,8 +929,11 @@ pub(crate) async fn run(
                 reply,
             } => {
                 extension_context = context.clone();
-                let display_bytes = crate::native_append::NativeHistoryOwner::display_storage_bytes(&response_items);
-                let result = commit_sample(
+                let admission = match display_content.as_ref() {
+                    Some(content) => items.attach_native_budget(content.budget()),
+                    None => Ok(()),
+                };
+                let result = match admission { Err(error) => Err(error), Ok(()) => commit_sample(
                         &mut persistence,
                         &mut items,
                         &mut ledger,
@@ -936,14 +948,10 @@ pub(crate) async fn run(
                         response_items,
                         usage,
                         &context,
-                        &native_history_owners,
-                    ).await;
-                // A failed meta/rollback may leave an uncertain committed row.
-                // Conservatively retain its prepaid metadata until close too.
-                if let Some(mut content) = display_content {
-                    let retained = if result.is_ok() { content.split(0, display_bytes).expect("native display storage was prepaid") } else { content };
-                    native_history_owners.push(crate::native_append::NativeHistoryOwner::display(retained));
-                }
+                    ).await };
+                // The incoming preparation pays its own response/scratch. Each
+                // independent installed/rollback/filtered copy owns a new claim.
+                drop(display_content);
                 let _ = reply.send(result);
             }
         }
@@ -962,14 +970,14 @@ async fn persist_rewind_history_sidecar(
 
 async fn capture_rewind_history(
     history_path: Option<PathBuf>,
-    rewind_history: &mut Vec<ConversationItem>,
+    rewind_history: &mut HistoryItems,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
     live: Vec<ConversationItem>,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    let merged = merge_rewind_history(rewind_history, &live);
+    let merged = HistoryItems::adopt(merge_rewind_history(rewind_history, &live), rewind_history.budget())?;
     persist_rewind_history_sidecar(history_path, &merged).await?;
     *rewind_history = merged;
     Ok(())
@@ -1031,21 +1039,23 @@ async fn recover_committed_rewrite(
 }
 
 pub(crate) fn stamp_created_at(item: &mut ConversationItem) {
+    if !matches!(&item, ConversationItem::User(u) if u.created_at.is_none())
+        && !matches!(&item, ConversationItem::Assistant(a) if a.created_at.is_none()) { return; }
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     match item {
-        ConversationItem::User(u) if u.created_at.is_none() => u.created_at = Some(now),
-        ConversationItem::Assistant(a) if a.created_at.is_none() => a.created_at = Some(now),
-        _ => {}
+        ConversationItem::User(u) => u.created_at = Some(now),
+        ConversationItem::Assistant(a) => a.created_at = Some(now),
+        _ => unreachable!(),
     }
 }
 
 async fn push_batch(
     persistence: &mut ChatPersistence,
-    items: &mut Vec<ConversationItem>,
+    items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
-    mut batch: Vec<ConversationItem>,
+    batch: Vec<ConversationItem>,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     if let Some(msg) = failed.as_ref() {
@@ -1057,12 +1067,10 @@ async fn push_batch(
     if matches!(persistence, ChatPersistence::Injected(_)) {
         return Err(ChatError::AtomicBatchUnsupported);
     }
-    for item in &mut batch {
-        stamp_created_at(item);
-    }
+    let batch = HistoryItems::adopt_stamped(batch, items.budget())?;
     persist::validate_jsonl_items(&batch)?;
-    let mut next = items.clone();
-    next.extend(batch.iter().cloned());
+    let mut next = items.try_clone()?;
+    next.try_extend(&batch)?;
     let rewrite = persistence.rewrite(&next).await;
     if recover_committed_rewrite(persistence, rewrite, failed).await? {
         for item in &batch {
@@ -1093,7 +1101,7 @@ fn route_file_needs_upgrade(persistence: &ChatPersistence) -> bool {
 
 async fn append_route(
     persistence: &mut ChatPersistence,
-    items: &mut Vec<ConversationItem>,
+    items: &mut HistoryItems,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
     item: RouteItem,
@@ -1110,17 +1118,18 @@ async fn append_route(
     }
     let route = ConversationItem::Route(item);
     if route_file_needs_upgrade(persistence) {
-        let mut next = items.clone();
-        next.push(route);
+        let mut next = items.try_clone()?;
+        next.try_push(route)?;
         let rewrite = persistence.rewrite(&next).await;
         if recover_committed_rewrite(persistence, rewrite, failed).await? {
             *items = next;
         }
         return Ok(());
     }
-    match persistence.append(&route).await {
+    let prepared_route = items.prepare_item(route, false)?;
+    match persistence.append(prepared_route.item()).await {
         Ok(()) => {
-            items.push(route);
+            items.push_prepared(prepared_route);
             Ok(())
         }
         Err(err @ ChatError::OversizedJsonlItem { .. }) => Err(err),
@@ -1171,7 +1180,7 @@ async fn short_append(writer: &mut tokio::fs::File, item: &ConversationItem) -> 
 #[allow(clippy::too_many_arguments)]
 async fn append_client_user(
     persistence: &mut ChatPersistence,
-    items: &mut Vec<ConversationItem>,
+    items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
@@ -1235,10 +1244,16 @@ async fn append_client_user(
     meta.history_epoch = history_epoch;
     let message_id = meta.message_id.clone();
     item.client_message = Some(meta);
-    let mut stored = ConversationItem::User(item);
-    stamp_created_at(&mut stored);
+    let stored = ConversationItem::User(item);
+    let stored_prepared = match items.prepare_item(stored, true) {
+        Ok(value) => value,
+        Err(_) => return Err(client_content::reject_uncommitted(prepared)),
+    };
     // Same interrupted-tool repair as `push`, before the client user is written.
-    let repaired = persist::fill_missing_tool_results(items);
+    let repaired = match items.repair(1) {
+        Ok(value) => value,
+        Err(_) => return Err(client_content::reject_uncommitted(prepared)),
+    };
     if repaired > 0 {
         let rewrite = persistence.rewrite(items).await;
         if let Err(err) = recover_committed_rewrite(persistence, rewrite, failed).await {
@@ -1251,7 +1266,7 @@ async fn append_client_user(
             return Err(client_content::reject_uncommitted(prepared));
         }
     }
-    if let Err(error) = persistence.append(&stored).await {
+    if let Err(error) = persistence.append(stored_prepared.item()).await {
         if matches!(error, ChatError::OversizedJsonlItem { .. }) {
             return Err(client_content::reject_uncommitted(prepared));
         }
@@ -1269,12 +1284,12 @@ async fn append_client_user(
         let _ = prepared.disarm();
         return Err(PromptInsertError::CommitUnknown);
     }
-    if !is_provider_output_item(&stored) {
+    if !is_provider_output_item(stored_prepared.item()) {
         ledger.estimated_since_model = ledger
             .estimated_since_model
-            .saturating_add(estimate_items_tokens(std::slice::from_ref(&stored)));
+            .saturating_add(estimate_items_tokens(std::slice::from_ref(stored_prepared.item())));
     }
-    items.push(stored);
+    items.push_prepared(stored_prepared);
     if client_fault::take(&session_path, client_fault::InsertPoint::Receipt) {
         *failed = Some("injected client content receipt failure".into());
         let _ = prepared.disarm();
@@ -1291,18 +1306,19 @@ async fn append_client_user(
 
 async fn push(
     persistence: &mut ChatPersistence,
-    items: &mut Vec<ConversationItem>,
+    items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
-    mut item: ConversationItem,
+    item: ConversationItem,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     if let Some(msg) = failed.as_ref() {
         return Err(ChatError::PersistenceFailed(msg.clone()));
     }
-    if starts_prompt_user(&item) {
-        let repaired = persist::fill_missing_tool_results(items);
+    let prepared_item = items.prepare_item(item, true)?;
+    if starts_prompt_user(prepared_item.item()) {
+        let repaired = items.repair(1)?;
         if repaired > 0 {
             let rewrite = persistence.rewrite(items).await;
             if let Err(err) = recover_committed_rewrite(persistence, rewrite, failed).await {
@@ -1314,15 +1330,14 @@ async fn push(
             }
         }
     }
-    stamp_created_at(&mut item);
-    match persistence.append(&item).await {
+    match persistence.append(prepared_item.item()).await {
         Ok(()) => {
-            if !is_provider_output_item(&item) {
+            if !is_provider_output_item(prepared_item.item()) {
                 ledger.estimated_since_model = ledger
                     .estimated_since_model
-                    .saturating_add(estimate_items_tokens(std::slice::from_ref(&item)));
+                    .saturating_add(estimate_items_tokens(std::slice::from_ref(prepared_item.item())));
             }
-            items.push(item);
+            items.push_prepared(prepared_item);
             Ok(())
         }
         Err(err @ ChatError::OversizedJsonlItem { .. }) => Err(err),
@@ -1336,7 +1351,7 @@ async fn push(
 #[allow(clippy::too_many_arguments)]
 async fn replace(
     persistence: &mut ChatPersistence,
-    items: &mut Vec<ConversationItem>,
+    items: &mut HistoryItems,
     ledger: &TokenLedger,
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
@@ -1348,6 +1363,7 @@ async fn replace(
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
+    let next = HistoryItems::adopt(next, items.budget())?;
     let rewrite = persistence.rewrite(&next).await;
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
@@ -1395,7 +1411,7 @@ fn snapshot<T>(failed: &Option<String>, build: impl FnOnce() -> T) -> ChatResult
 #[allow(clippy::too_many_arguments)]
 async fn repair_and_build(
     persistence: &mut ChatPersistence,
-    items: &mut Vec<ConversationItem>,
+    items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
@@ -1408,7 +1424,7 @@ async fn repair_and_build(
 ) -> ChatResult<ChatRequest> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    let repaired = persist::fill_missing_tool_results(items);
+    let repaired = items.repair(0)?;
     if repaired > 0 {
         let rewrite = persistence.rewrite(items).await;
         recover_committed_rewrite(persistence, rewrite, failed).await?;
@@ -1582,7 +1598,7 @@ fn reserve_prompt_index(
 #[allow(clippy::too_many_arguments)]
 async fn prepare_rewind(
     persistence: &mut ChatPersistence,
-    items: &[ConversationItem],
+    items: &HistoryItems,
     ledger: &TokenLedger,
     next_prompt_index: u64,
     failed: &mut Option<String>,
@@ -1600,6 +1616,7 @@ async fn prepare_rewind(
             "cannot rewind an injected append-only writer".into(),
         ));
     };
+    let new_items = HistoryItems::adopt(new_items, items.budget())?;
     crate::lease::pause_if_armed(&path, crate::lease::WriterPause::Rewind).await;
     persistence.flush_sync().await?;
     let conversation_tmp = sidecar_suffix(&path, &format!(".rewind-{txn_id}.tmp"));
@@ -1645,9 +1662,9 @@ async fn prepare_rewind(
 #[allow(clippy::too_many_arguments)]
 async fn commit_rewind(
     persistence: &mut ChatPersistence,
-    items: &mut Vec<ConversationItem>,
+    items: &mut HistoryItems,
     ledger: &mut TokenLedger,
-    rewind_history: &mut Vec<ConversationItem>,
+    rewind_history: &mut HistoryItems,
     failed: &mut Option<String>,
     rewind_pause: &mut Option<RewindPause>,
     history_epoch: &mut u64,
@@ -1670,6 +1687,7 @@ async fn commit_rewind(
             "injected conversation rename failure".into(),
         ));
     }
+    let archive = match pause.new_items.try_clone() { Ok(value) => value, Err(error) => { *rewind_pause = Some(pause); return Err(error); } };
     let ChatPersistence::File {
         path,
         writer,
@@ -1751,14 +1769,14 @@ async fn commit_rewind(
     *items = pause.new_items;
     *ledger = pause.new_ledger;
     *history_epoch = history_epoch.saturating_add(1);
-    *rewind_history = items.clone();
+    *rewind_history = archive;
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn restore_after_rewind_rollback(
     persistence: &mut ChatPersistence,
-    items: &mut Vec<ConversationItem>,
+    items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     next_prompt_index: &mut u64,
     history_epoch: &mut u64,
@@ -1791,6 +1809,7 @@ async fn restore_after_rewind_rollback(
             return Err(error);
         }
     };
+    let loaded = HistoryItems::adopt(loaded, items.budget())?;
     match persist::open_private_append(&session_path).await {
         Ok(new_writer) => {
             *writer = new_writer;
@@ -1916,7 +1935,7 @@ pub(crate) fn valid_native_display(item: &ConversationItem, path: &std::path::Pa
     turn.is_none_or(|turn| d.source.owner.turn_id.as_deref() == Some(turn))
 }
 
-fn anchor_matches(items: &[ConversationItem], anchor: &RequestAnchor, history_epoch: u64, native_owners: &[crate::native_append::NativeHistoryOwner]) -> bool {
+fn anchor_matches(items: &HistoryItems, anchor: &RequestAnchor, history_epoch: u64) -> bool {
     if anchor.history_epoch != history_epoch {
         return false;
     }
@@ -1927,7 +1946,7 @@ fn anchor_matches(items: &[ConversationItem], anchor: &RequestAnchor, history_ep
         return false;
     }
     items[count..].iter().enumerate().all(|(offset, item)| {
-        native_owners.iter().any(|owner| owner.proves(history_epoch, count + offset, item)) || matches!(
+        items.proves(history_epoch, count + offset, item) || matches!(
             item,
             ConversationItem::SubagentNotice(_)
                 | ConversationItem::Route(_)
@@ -2037,7 +2056,7 @@ fn snapshot_for_compact(
 #[allow(clippy::too_many_arguments)]
 async fn append_subagent_notice(
     persistence: &mut ChatPersistence,
-    items: &mut Vec<ConversationItem>,
+    items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
@@ -2088,7 +2107,7 @@ fn commit_persistence_error(error: ChatError) -> ChatError {
 #[allow(clippy::too_many_arguments)]
 async fn commit_sample(
     persistence: &mut ChatPersistence,
-    items: &mut Vec<ConversationItem>,
+    items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
@@ -2101,11 +2120,10 @@ async fn commit_sample(
     response_items: Vec<ConversationItem>,
     usage: TokenUsage,
     extension_context: &str,
-    native_owners: &[crate::native_append::NativeHistoryOwner],
 ) -> ChatResult<u64> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    if !anchor_matches(items, &anchor, history_epoch, native_owners) {
+    if !anchor_matches(items, &anchor, history_epoch) {
         return Err(ChatError::ConcurrentMutation);
     }
     if let Some(path) = persistence.session_path() {
@@ -2113,18 +2131,17 @@ async fn commit_sample(
     }
     let turn_start = items.iter().rposition(|item| matches!(item, ConversationItem::User(_))).map_or(0, |i| i + 1);
     let next_ordinal = items[turn_start..].iter().chain(response_items.iter()).filter(|item| matches!(item, ConversationItem::Assistant(_))).count() as u64;
-    let previous_items = items.clone();
+    let previous_items = items.try_clone()?;
     let previous_ledger = ledger.clone();
+    let mut filtered_copy = None;
     if !response_items.is_empty() {
-        let mut batch = response_items;
-        for item in &mut batch {
-            stamp_created_at(item);
-        }
+        let batch = HistoryItems::adopt_stamped(response_items, items.budget())?;
         if let Err(error) = persist::validate_jsonl_items(&batch) {
             return Err(commit_persistence_error(error));
         }
-        let mut next = items.clone();
-        next.extend(batch.iter().cloned());
+        let mut next = items.try_clone()?;
+        next.try_extend(&batch)?;
+        filtered_copy = Some(next.prepare_readonly_clone()?);
         let rewrite = persistence.rewrite(&next).await;
         match recover_committed_rewrite(persistence, rewrite, failed).await {
             Ok(true) => {
@@ -2151,7 +2168,8 @@ async fn commit_sample(
     {
         let delta = uncovered_notice_tokens(items, anchor.notice_seq);
         let indexes = boundary.applicable_indexes(items, history_epoch);
-        let filtered = crate::model_context::omit_excluded_turns(items, &indexes);
+        let permit = match filtered_copy { Some(permit) => permit, None => items.prepare_readonly_clone()? };
+        let filtered = items.filtered_prepaid(&indexes, permit)?;
         ledger.record_usage(
             &usage,
             estimate_items_tokens_with_extension_context(&filtered, extension_context),
@@ -2209,7 +2227,7 @@ fn compaction_receipt(epoch: u64, items: Vec<ConversationItem>) -> CommittedComp
 #[allow(clippy::too_many_arguments)]
 async fn commit_compact(
     persistence: &mut ChatPersistence,
-    items: &mut Vec<ConversationItem>,
+    items: &mut HistoryItems,
     ledger: &mut TokenLedger,
     failed: &mut Option<String>,
     meta_dirty: &mut bool,
@@ -2233,10 +2251,11 @@ async fn commit_compact(
     if (budget.estimate)(&merged) > budget.context_window {
         return Err(ChatError::SizeExceeded);
     }
+    let next = HistoryItems::copy_slice(&merged, items.budget())?;
     let rewrite = persistence.rewrite(&merged).await;
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
-            *items = merged.clone();
+            *items = next;
             *history_epoch = history_epoch.saturating_add(1);
             ledger.reseed_after_compaction(
                 estimate_items_tokens_with_extension_context(&merged, extension_context),
@@ -2254,7 +2273,7 @@ async fn commit_compact(
             );
             Ok(compaction_receipt(*history_epoch, merged))
         }
-        Ok(false) => Ok(compaction_receipt(*history_epoch, items.clone())),
+        Ok(false) => Ok(compaction_receipt(*history_epoch, items.to_vec())),
         Err(err) => Err(err),
     }
 }

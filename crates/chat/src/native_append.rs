@@ -88,43 +88,22 @@ pub(crate) struct NativeAppendState {
     // Explicit ownership crosses the dedicated native thread. No TLS funding
     // is consulted during scan, encoding, write, or recovery.
     _content: ContentReservation,
+    history_credit: Option<ContentReservation>,
 }
 
-/// Conservative storage owner until the existing writer actually closes.
-/// Precise ownership through arbitrary snapshot/rewind/replace remains a
-/// separate history-container migration; no fingerprint or retry map is used.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeOccurrenceProof(NativeAppendReceipt, [u8; 32]);
+impl NativeOccurrenceProof {
+    pub(crate) fn proves(self, epoch: u64, index: usize, item: &ConversationItem) -> bool {
+        self.0.history_epoch == epoch && self.0.item_index == index && native_item_digest(item) == self.1
+    }
+}
 pub(crate) struct NativeHistoryOwner {
     _content: ContentReservation,
-    occurrence: Option<(NativeAppendReceipt, [u8; 32])>,
+    occurrence: Option<NativeOccurrenceProof>,
 }
 impl NativeHistoryOwner {
-    pub(crate) fn display(content: ContentReservation) -> Self {
-        Self {
-            _content: content,
-            occurrence: None,
-        }
-    }
-    pub(crate) fn display_storage_bytes(items: &[ConversationItem]) -> usize {
-        items
-            .iter()
-            .filter_map(|item| {
-                if let ConversationItem::Assistant(a) = item {
-                    a.display.as_ref()
-                } else {
-                    None
-                }
-            })
-            .fold(0usize, |sum, d| {
-                sum.saturating_add(native_display_bytes(d))
-                    .saturating_add(std::mem::size_of::<protocol::NativeAssistantDisplay>())
-            })
-            .saturating_add(4 * std::mem::size_of::<Self>())
-    }
-    pub(crate) fn proves(&self, epoch: u64, index: usize, item: &ConversationItem) -> bool {
-        self.occurrence.is_some_and(|(r, digest)| {
-            r.history_epoch == epoch && r.item_index == index && native_item_digest(item) == digest
-        })
-    }
+    pub(crate) fn into_slot(self) -> (ContentReservation, Option<NativeOccurrenceProof>) { (self._content, self.occurrence) }
 }
 
 pub fn native_display_bytes(display: &protocol::NativeAssistantDisplay) -> usize {
@@ -230,6 +209,7 @@ pub fn native_assistant_append_bound(text_bytes: usize) -> usize {
         .saturating_add(std::mem::size_of::<ConversationItem>())
         // Vec starts with four slots and later grows geometrically.
         .saturating_add(4 * std::mem::size_of::<NativeHistoryOwner>())
+        .saturating_add(crate::native_history_growth_bytes())
 }
 
 fn assistant_row_base() -> usize {
@@ -245,13 +225,14 @@ impl NativeAppendRequest {
         budget: &Arc<ContentBudget>,
         display: Option<&protocol::NativeAssistantDisplay>,
     ) -> ChatResult<Self> {
-        let content = budget
+        let mut content = budget
             .try_reserve(
                 1,
                 native_assistant_append_bound(text.len())
                     .saturating_add(display.map_or(0, native_assistant_display_bound)),
             )
             .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        let history_credit = content.split(0, crate::native_history_growth_bytes()).expect("native growth credit was prepaid");
         let phase = Arc::new(AtomicU8::new(NativeAppendPhase::Prepared as u8));
         let mut item = ConversationItem::assistant(text.to_owned(), vec![]);
         if let ConversationItem::Assistant(a) = &mut item {
@@ -265,6 +246,7 @@ impl NativeAppendRequest {
                 receipt: None,
                 phase: phase.clone(),
                 _content: content,
+                history_credit: Some(history_credit),
             })),
             phase,
             sender,
@@ -317,6 +299,9 @@ impl NativeAppendRequest {
 }
 
 impl NativeAppendState {
+    pub(crate) fn budget(&self) -> &Arc<ContentBudget> { self._content.budget() }
+    pub(crate) fn take_history_credit(&mut self) -> Option<ContentReservation> { self.history_credit.take() }
+
     fn phase(&self, phase: NativeAppendPhase) {
         self.phase.store(phase as u8, Ordering::Release);
     }
@@ -505,25 +490,17 @@ impl NativeAppendState {
         self.receipt = Some(receipt);
         self.phase(NativeAppendPhase::Committed);
         let item = self.item.take().expect("native item published once");
-        let ConversationItem::Assistant(assistant) = &item else {
-            unreachable!()
-        };
-        let bytes = assistant
-            .content
-            .capacity()
-            .saturating_add(assistant.created_at.as_ref().map_or(0, String::capacity))
-            .saturating_add(std::mem::size_of::<ConversationItem>())
-            .saturating_add(4 * std::mem::size_of::<NativeHistoryOwner>());
-        let bytes = bytes.saturating_add(assistant.display.as_ref().map_or(0, |d| {
-            native_display_bytes(d)
-                .saturating_add(std::mem::size_of::<protocol::NativeAssistantDisplay>())
-        }));
+        let bytes = crate::history_items::heap_bytes(&item, false);
+        let mut content = self._content.split(1, bytes).expect("native item was prepaid");
+        // Ordinary None/TUI histories keep their legacy capacity behavior. A
+        // native item's original credit stays with its actual slot, never gets
+        // silently refunded by a later budget-less historical clone.
+        if let Some(mut credit) = self.history_credit.take() {
+            content.merge_owned(&mut credit).expect("same native ledger");
+        }
         let owner = NativeHistoryOwner {
-            occurrence: Some((receipt, native_item_digest(&item))),
-            _content: self
-                ._content
-                .split(1, bytes)
-                .expect("native item was prepaid"),
+            occurrence: Some(NativeOccurrenceProof(receipt, native_item_digest(&item))),
+            _content: content,
         };
         (item, owner)
     }

@@ -2320,7 +2320,7 @@ async fn inherited_child_prepares_completion_before_acceptance() {
     let fixture = Fixture::new().await;
     let budget = protocol::ContentBudget::new(64, 512 * 1024);
     let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
-        crate::EventProcessingEstimate {
+        crate::EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 1024,
             retained_growth: 0,
         }
@@ -2390,7 +2390,7 @@ async fn child_terminal_reuses_exact_workspace_through_supervisor_receipt() {
         let fixture = Fixture::new().await;
         let budget = protocol::ContentBudget::new(16, 128 * 1024);
         let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
-            crate::EventProcessingEstimate {
+            crate::EventProcessingEstimate { workspace_items: 0,
                 workspace_bytes: 1024,
                 retained_growth: 0,
             }
@@ -2585,7 +2585,7 @@ async fn terminal_notice_fanout_uses_original_workspace_without_copying_large_me
     }
     let budget = protocol::ContentBudget::new(32, 128 * 1024);
     let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
-        crate::EventProcessingEstimate { workspace_bytes: 0, retained_growth: 0 }
+        crate::EventProcessingEstimate { workspace_items: 0, workspace_bytes: 0, retained_growth: 0 }
     }).unwrap();
     fixture.handle.items().await.unwrap();
     let mut events = fixture.handle.subscribe().unwrap();
@@ -2664,7 +2664,7 @@ async fn accepted_source_keeps_paid_presentation_after_live_metadata_grows() {
     let mut events = fixture.handle.subscribe().unwrap();
     while events.try_recv().is_ok() { events.finish_write(); }
     let budget = protocol::ContentBudget::new(32, 128 * 1024);
-    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| crate::EventProcessingEstimate {
+    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| crate::EventProcessingEstimate { workspace_items: 0,
         workspace_bytes: 32 * 1024, retained_growth: 0,
     }).unwrap();
     let weak = Arc::downgrade(&fixture.manager.shared);
@@ -2725,7 +2725,7 @@ async fn manager_snapshot_is_paid_before_presentation_preparation() {
     let mut events = fixture.handle.subscribe().unwrap();
     while events.try_recv().is_ok() { events.finish_write(); }
     let budget = protocol::ContentBudget::new(32, 256 * 1024);
-    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| crate::EventProcessingEstimate {
+    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| crate::EventProcessingEstimate { workspace_items: 0,
         workspace_bytes: 0, retained_growth: 0,
     }).unwrap();
     let before = Arc::new(AtomicUsize::new(0));

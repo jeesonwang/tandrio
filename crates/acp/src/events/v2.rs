@@ -1085,7 +1085,7 @@ mod tests {
     async fn retained_terminal_storage_outlives_source_and_releases_with_translator() {
         use std::sync::Arc;
         let budget = protocol::ContentBudget::new(64, 256 * 1024);
-        let admission = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate {
+        let admission = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 64 * 1024, retained_growth: 16 * 1024,
         }).unwrap();
         let (sender, mut receiver) = shell::session_event_channel();

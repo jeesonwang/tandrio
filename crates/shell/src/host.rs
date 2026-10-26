@@ -588,17 +588,19 @@ pub(crate) async fn load_child_chat(
         bridge.set_interaction(interaction);
     }
     let chat = if reload {
-        ChatStateHandle::load_with_environment(
+        ChatStateHandle::load_with_environment_budget(
             session_path,
             agent.system_prompt.clone(),
             Some(agent.environment_context.clone()),
+            inherited.as_ref().and_then(|value| value.budget.clone()),
         )
         .await?
     } else {
-        ChatStateHandle::spawn_with_environment(
+        ChatStateHandle::spawn_with_environment_budget(
             session_path,
             agent.system_prompt.clone(),
             Some(agent.environment_context.clone()),
+            inherited.as_ref().and_then(|value| value.budget.clone()),
         )
         .await?
     };
@@ -857,10 +859,11 @@ impl AgentHost {
         }
         let resuming = resume_path.is_some();
         let chat = match resume_path {
-            Some(path) => ChatStateHandle::load_with_environment(
+            Some(path) => ChatStateHandle::load_with_environment_budget(
                 path,
                 built.agent.system_prompt.clone(),
                 Some(built.agent.environment_context.clone()),
+                wiring.delivery_policy.budget().cloned(),
             )
             .await
             .map_err(|error| HostError::Resume(error.to_string()))?,
@@ -878,10 +881,11 @@ impl AgentHost {
                     chat::ensure_private_session_dir(&dir)?;
                     chat::create_session_file(&dir)?.1
                 };
-                ChatStateHandle::spawn_with_environment(
+                ChatStateHandle::spawn_with_environment_budget(
                     path,
                     built.agent.system_prompt.clone(),
                     Some(built.agent.environment_context.clone()),
+                wiring.delivery_policy.budget().cloned(),
                 )
                 .await?
             }

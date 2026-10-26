@@ -160,12 +160,12 @@ pub fn estimate_items_tokens_with_extension_context(
     items: &[ConversationItem],
     extension_context: &str,
 ) -> u64 {
-    if extension_context.is_empty() {
-        return estimate_items_tokens(items);
+    let mut bytes = estimate_items_bytes(items);
+    if !extension_context.is_empty() {
+        if matches!(items.first(), Some(ConversationItem::System(system)) if !system.content.is_empty()) { bytes += 2; }
+        bytes += extension_context.len();
     }
-    let mut items = items.to_vec();
-    attach_extension_context(&mut items, extension_context);
-    estimate_items_tokens(&items)
+    bytes.div_ceil(4) as u64
 }
 
 pub fn attach_extension_context(items: &mut Vec<ConversationItem>, extension_context: &str) {
@@ -261,6 +261,10 @@ fn omitted_turn_positions(
 }
 
 pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
+    estimate_items_bytes(items).div_ceil(4) as u64
+}
+
+fn estimate_items_bytes(items: &[ConversationItem]) -> usize {
     let mut bytes = 0usize;
     for item in items {
         match item {
@@ -291,7 +295,7 @@ pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
             ConversationItem::SubagentNotice(notice) => bytes += notice.message.len(),
         }
     }
-    bytes.div_ceil(4) as u64
+    bytes
 }
 
 pub(crate) fn is_provider_output_item(item: &ConversationItem) -> bool {

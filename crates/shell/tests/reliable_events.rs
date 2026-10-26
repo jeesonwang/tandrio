@@ -2045,7 +2045,7 @@ async fn accepted_prompt_keeps_completion_funding_when_content_is_full() {
     let dir = tempfile::tempdir().unwrap();
     let budget = ContentBudget::new(4096, 2 * 1024 * 1024);
     let processing = shell::EventProcessingAdmission::new(budget.clone(), |event, _| {
-        shell::EventProcessingEstimate {
+        shell::EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: if matches!(
                 event,
                 SessionEvent::TurnEnded { .. } | SessionEvent::TextDelta { .. }
@@ -2162,7 +2162,7 @@ async fn check_queue_lease_full(persisted: bool, abandoned: bool) {
     for (full_items, full_bytes) in [(false, true), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let budget = ContentBudget::new(4096, 8 * 1024 * 1024);
-        let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate { workspace_bytes: 0, retained_growth: 0 }).unwrap();
+        let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate { workspace_items: 0, workspace_bytes: 0, retained_growth: 0 }).unwrap();
         let started = Arc::new(tokio::sync::Notify::new());
         let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
             started: started.clone(), release: Arc::new(tokio::sync::Notify::new()),
@@ -2294,7 +2294,7 @@ async fn completion_summary_preserves_full_body_and_reply_across_delivery_modes(
         let dir = tempfile::tempdir().unwrap();
         let budget = ContentBudget::new(4096, 2 * 1024 * 1024);
         let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| {
-            shell::EventProcessingEstimate {
+            shell::EventProcessingEstimate { workspace_items: 0,
                 workspace_bytes: 1024,
                 retained_growth: 0,
             }
@@ -2384,7 +2384,7 @@ async fn skill_catalog_budget_rejection_preserves_configuration_and_releases_own
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(skill_dir.join("SKILL.md"), "---\nname: ship\ndescription: Ship a release\n---\nRelease instructions.\n").unwrap();
         let budget = ContentBudget::new(128, 2 * 1024 * 1024);
-        let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate {
+        let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 1024, retained_growth: 0,
         }).unwrap();
         let (sampler, _) = scripted_handle(Vec::new());

@@ -1654,3 +1654,55 @@ async fn native_identity_durability_failure_then_real_load_resume_retains_id_and
     gateway.lifecycle().close(&cell.native_id()).await.unwrap();
     driver.abort();
 }
+
+#[tokio::test]
+async fn native_storage_actual_root_fallback_grows_at_full_byte_item_and_combined_budget() {
+    for (bytes_full, items_full) in [(true, false), (false, true), (true, true)] {
+        let (_home, gateway, cell, driver, mut client) = fixture_for(1).await;
+        cell.stop_event_pump().await;
+        let budget = cell.inner.links.content_budget.clone();
+        let before = cell.handle().items_owned().await.unwrap();
+        let mut len = before.len();
+        let (capacity, owner_capacity) = before.origin_capacity();
+        assert_eq!(capacity, owner_capacity);
+        assert!(capacity > 0);
+        drop(before);
+        // Observe actual source capacity before applying quota pressure.
+        while len < capacity {
+            cell.handle().push_item(protocol::ConversationItem::system_reminder("capacity boundary filler")).await.unwrap();
+            len += 1;
+        }
+        let boundary = cell.handle().items_owned().await.unwrap();
+        assert_eq!((boundary.len(), boundary.origin_capacity()), (capacity, (capacity, capacity)));
+        drop(boundary);
+        let path = cell.handle().session_path();
+        let prefix = std::fs::read(&path).unwrap();
+        let (sender, mut receiver) = actual_root_channel(&cell, 0);
+        sender.send(SessionEvent::ImagesOmitted).unwrap();
+        let mut packet = actual_root_packet(&mut receiver).await;
+        let source_token = packet.token.unwrap();
+        let state = budget.snapshot();
+        let pressure = budget.try_reserve(if items_full {state.max_items-state.items} else {0}, if bytes_full {state.max_bytes-state.bytes} else {0}).unwrap();
+        admit_actual_root(&cell, &mut packet).await.unwrap_or_else(|error| panic!("bytes_full={bytes_full}, items_full={items_full}: {error:?}"));
+        assert!(packet.root_prepared && !packet.root_rejected);
+        assert_eq!(packet.writes.len(), 1, "accepted original source emits its required fallback under quota pressure");
+        assert!(cell.inner.pending_fallback.lock().unwrap().is_empty());
+        assert_eq!(fallback_history_count(&path), 1);
+        assert_eq!(&std::fs::read(&path).unwrap()[..prefix.len()], &prefix);
+        gateway.outbox().barrier(&packet.writes).await.unwrap();
+        use tokio::io::AsyncBufReadExt;
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_line(&mut line)).await.unwrap().unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(frame["params"]["update"]["content"]["text"], "Images omitted for this model.");
+        receiver.finish_write_token(source_token);
+        drop((packet, sender, receiver, pressure));
+        let after = cell.handle().items_owned().await.unwrap();
+        assert_eq!(after.len(), len+1);
+        assert_eq!(after.origin_capacity(), (2*capacity, 2*capacity), "the real source buffers crossed C -> 2C under full quota");
+        drop(after);
+        gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+        assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+        driver.abort();
+    }
+}

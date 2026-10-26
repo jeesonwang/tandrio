@@ -823,6 +823,12 @@ impl SessionHandle {
         rx.await.map_err(|_| "session actor closed".to_string())?
     }
 
+    pub async fn items_owned(&self) -> Result<chat::HistorySnapshot, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(SessionCommand::GetItemsOwned { respond_to: tx });
+        rx.await.map_err(|_| "session actor closed".to_string())?
+    }
+
     pub async fn rewind_history(&self) -> Result<Vec<ConversationItem>, String> {
         if let Some(chat) = &self.chat {
             return chat.rewind_history().await.map_err(|err| err.to_string());

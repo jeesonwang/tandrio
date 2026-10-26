@@ -605,7 +605,7 @@ fn skills_text(cell: &SessionCell) -> String {
 async fn copy_text(cell: &SessionCell) -> AcpResult<String> {
     let items = cell
         .handle()
-        .items()
+        .items_owned()
         .await
         .map_err(ProtocolError::internal)?;
     let text = items.iter().rev().find_map(|item| match item {
@@ -686,7 +686,7 @@ fn queue_text(cell: &SessionCell) -> String {
 }
 
 async fn current_title(cell: &SessionCell) -> String {
-    let items = cell.handle().items().await.unwrap_or_default();
+    let items = cell.handle().items_owned().await.unwrap_or_default();
     items
         .iter()
         .rev()
