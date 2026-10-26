@@ -90,3 +90,70 @@ async fn native_snapshots_actual_shell_waiting_question_replaces_paid_payload() 
     drop(after);
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
 }
+
+#[tokio::test]
+async fn native_request_late_reliable_binding_pays_first_model_copy_on_same_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = ContentBudget::new(4096, protocol::CONNECTION_CONTENT_BYTES);
+    // This supported public composition starts a legacy chat, then supplies the
+    // connection ledger through the shell's actual reliable wiring.
+    let chat = ChatStateHandle::spawn(dir.path().join("late-request.jsonl"), "system".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(vec![ScriptedResponse::Events(vec![
+        SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("same ledger done", vec![]),
+        },
+    ])]);
+    let handle = AgentHost::new_session_with_handles(
+        dir.path().to_owned(),
+        agent::AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        Arc::new(tools::AtomicPermission::deny_by_default()),
+        SessionWiring::new(ProviderScope::new(ApiBackend::ChatCompletions, "test", "m"))
+            .with_delivery_policy(shell::EventDeliveryPolicy::Reliable(budget.clone())),
+    );
+    let mut events = handle.subscribe().unwrap();
+    let drain = tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            drop(event);
+            events.finish_write();
+        }
+    });
+    let body = "late reliable actual request".repeat(64);
+    let prompt = handle.submit_prompt(body.clone()).unwrap();
+    prompt.accepted.await.unwrap().unwrap();
+    let outcome = timeout(Duration::from_secs(3), prompt.completion)
+        .await
+        .unwrap()
+        .unwrap();
+    handle.shutdown().await.unwrap();
+    drop((handle, chat));
+    drain.await.unwrap();
+    assert_eq!(
+        outcome,
+        shell::TurnOutcome::Completed {
+            final_text: "same ledger done".into()
+        },
+        "late Some wiring must bind chat before its first independent request allocation"
+    );
+    let requests = probe.captured_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].belongs_to(&budget));
+    assert!(requests[0]
+        .items
+        .iter()
+        .any(|item| matches!(item,ConversationItem::User(u) if u.content==body)));
+    assert!(budget.snapshot().bytes >= body.len());
+    eprintln!(
+        "late reliable retained actual request only: {:?}; {} history rows, {} tools",
+        budget.snapshot(),
+        requests[0].items.len(),
+        requests[0].tools.len()
+    );
+    probe.requests.lock().unwrap().clear();
+    drop(requests);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}

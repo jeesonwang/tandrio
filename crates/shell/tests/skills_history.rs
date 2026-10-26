@@ -577,14 +577,14 @@ async fn skill_invocation_outcome_display_round_trip_and_provider_omits_ui() {
         encode_responses(&ConversationRequest {
             provider_scope: ProviderScope::new(ApiBackend::Responses, "openai", "gpt-test"),
             model: "gpt-test".into(),
-            ..req.clone()
+            ..(*req).clone()
         })
         .unwrap()
         .to_string(),
         encode_messages(&ConversationRequest {
             provider_scope: ProviderScope::new(ApiBackend::Messages, "anthropic", "claude-test"),
             model: "claude-test".into(),
-            ..req
+            ..(*req).clone()
         })
         .unwrap()
         .to_string(),

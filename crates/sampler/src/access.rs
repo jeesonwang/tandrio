@@ -67,6 +67,8 @@ pub enum SamplingAccessError {
     ExecutorMismatch,
     #[error("sampler unavailable")]
     Unavailable,
+    #[error("content budget exceeded")]
+    ContentBudgetExceeded,
 }
 
 pub trait SamplingAccess: Send + Sync {

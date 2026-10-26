@@ -1,0 +1,356 @@
+use super::*;
+use protocol::{ContentBudget, ConversationItem, RequestBuilder, RequestPayload};
+use tokio::sync::{broadcast, oneshot, watch};
+
+fn payload(budget: &Arc<ContentBudget>, scope: ProviderScope) -> RequestPayload {
+    RequestBuilder::adopt(
+        ConversationRequest::new(
+            scope,
+            vec![ConversationItem::user("actual request body".repeat(128))],
+            vec![],
+        ),
+        Some(budget),
+    )
+    .unwrap()
+    .freeze()
+}
+fn configuration() -> SamplerConfig {
+    super::tests::scoped("http://127.0.0.1:9", 0, 256000)
+}
+async fn mailbox_barrier(tx: &mpsc::UnboundedSender<SamplerCommand>) {
+    let mut update = EndpointUpdate::from_config(&configuration());
+    update.base_url = "invalid URL".into();
+    let (ack, rx) = oneshot::channel();
+    tx.send(SamplerCommand::UpdateEndpoint {
+        update,
+        scope: None,
+        ack,
+    })
+    .unwrap_or_else(|_| panic!("actor open"));
+    assert!(rx.await.unwrap().is_err());
+}
+#[tokio::test]
+async fn native_request_actual_pending_owner_survives_submitter_and_releases_on_cancel_or_stop() {
+    for cancel in [true, false] {
+        let budget = ContentBudget::new(256, 1024 * 1024);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (events, _) = broadcast::channel(16);
+        let sink = crate::delivery::SamplingSink::new(events);
+        let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig::default()));
+        let (windows, _) = watch::channel((256000, 8192));
+        let actor = tokio::spawn(run(
+            rx,
+            tx.clone(),
+            sink,
+            runtime,
+            windows,
+            crate::client::sampling_client(),
+            None,
+        ));
+        let request = payload(&budget, configuration().provider_scope);
+        let estimate = crate::estimate_request_token_budget(&request);
+        let submitted = tokio::spawn({
+            let tx = tx.clone();
+            async move {
+                tx.send(SamplerCommand::Submit {
+                    request_id: "pending".into(),
+                    request,
+                    token_estimate: estimate,
+                    permit: None,
+                })
+                .unwrap_or_else(|_| panic!("actor open"));
+            }
+        });
+        submitted.await.unwrap();
+        mailbox_barrier(&tx).await;
+        assert!(
+            budget.snapshot().bytes >= "actual request body".len() * 128,
+            "pending actual DTO remains paid after submitter completes"
+        );
+        if cancel {
+            tx.send(SamplerCommand::Cancel {
+                request_id: "pending".into(),
+            })
+            .unwrap_or_else(|_| panic!("actor open"));
+            mailbox_barrier(&tx).await;
+            assert_eq!(budget.snapshot().bytes, 0);
+        }
+        tx.send(SamplerCommand::Stop)
+            .unwrap_or_else(|_| panic!("actor open"));
+        actor.await.unwrap();
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_request_actual_blocking_owner_survives_cancel_and_caller_future_drop() {
+    for abort in [false, true] {
+        let budget = ContentBudget::new(256, 1024 * 1024);
+        let request = payload(&budget, configuration().provider_scope);
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel();
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            select_blocking(&task_cancel,move || {
+                let _=started_tx.send(());let _=release_rx.recv();
+                assert!(matches!(&request.items[0],ConversationItem::User(u) if u.content.starts_with("actual request body")));
+                drop(request);let _=done_tx.send(());Ok::<_,SamplingError>(())
+            }).await
+        });
+        tokio::time::timeout(Duration::from_secs(3), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        if abort {
+            task.abort();
+            assert!(matches!(task.await,Err(error) if error.is_cancelled()));
+        } else {
+            cancel.cancel();
+            assert!(matches!(
+                task.await.unwrap(),
+                Err(AttemptOutcome::Cancelled)
+            ));
+        }
+        assert!(
+            budget.snapshot().bytes >= "actual request body".len() * 128,
+            "real blocking owner remains after outer future ends"
+        );
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
+    }
+}
+
+#[tokio::test]
+async fn native_request_submit_rejects_unbound_foreign_and_closed_mailbox() {
+    let budget = ContentBudget::new(256, 1024 * 1024);
+    let foreign = ContentBudget::new(256, 1024 * 1024);
+    let (handle, _probe) = crate::scripted::scripted_handle(vec![]);
+    handle.set_content_budget(Some(budget.clone()));
+    let scope = configuration().provider_scope;
+    assert!(matches!(
+        handle.submit_for_turn(
+            "plain".into(),
+            ConversationRequest::new(scope.clone(), vec![], vec![]),
+            None,
+            None
+        ),
+        Err(crate::SamplingAccessError::ContentBudgetExceeded)
+    ));
+    assert!(matches!(
+        handle.submit_for_turn(
+            "foreign".into(),
+            payload(&foreign, scope.clone()),
+            None,
+            None
+        ),
+        Err(crate::SamplingAccessError::ContentBudgetExceeded)
+    ));
+    assert_eq!(foreign.snapshot().bytes, 0);
+    let (closed, rx) = mpsc::unbounded_channel();
+    drop(rx);
+    let mut handle = handle;
+    handle.cmd_tx = closed;
+    assert!(matches!(
+        handle.submit_for_turn("closed".into(), payload(&budget, scope), None, None),
+        Err(crate::SamplingAccessError::Unavailable)
+    ));
+    assert_eq!(budget.snapshot().bytes, 0);
+}
+
+struct Source {
+    authority: crate::SamplingAuthority,
+    config: SamplerConfig,
+}
+impl crate::SamplingAccess for Source {
+    fn owner(&self) -> crate::SamplingOwner {
+        self.authority.owner()
+    }
+    fn begin_turn(
+        &self,
+        _scope: &ProviderScope,
+    ) -> Result<crate::SamplingPermit, crate::SamplingAccessError> {
+        self.authority.issue(1, self.config.clone())
+    }
+    fn is_current(&self, _permit: &crate::SamplingPermit) -> bool {
+        true
+    }
+}
+#[tokio::test]
+async fn native_request_actual_guarded_ready_queue_keeps_same_allocation() {
+    let budget = ContentBudget::new(256, 1024 * 1024);
+    let mut config = configuration();
+    config.model_discovery = false;
+    let source = Arc::new(Source {
+        authority: crate::SamplingAuthority::new(),
+        config: config.clone(),
+    });
+    let access = Arc::new(GuardedAccess::new(source, config.provider_scope.clone()));
+    let permit = access.begin(&config.provider_scope).unwrap();
+    let request = payload(&budget, config.provider_scope.clone());
+    let ptr = request.items.as_ptr();
+    let estimate = crate::estimate_request_token_budget(&request);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (events, _) = broadcast::channel(16);
+    let sink = crate::delivery::SamplingSink::new(events);
+    spawn_guarded_resolution(
+        access,
+        permit.snapshot.clone(),
+        0,
+        &crate::client::sampling_client(),
+        "guarded".into(),
+        request,
+        estimate,
+        &mut HashMap::new(),
+        &mut HashSet::new(),
+        &tx,
+        &sink,
+    );
+    let command = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(budget.snapshot().bytes >= "actual request body".len() * 128);
+    let SamplerCommand::GuardedReady { request, .. } = command else {
+        panic!("guarded resolution must carry actual request");
+    };
+    assert_eq!(request.items.as_ptr(), ptr);
+    assert!(
+        matches!(&request.items[0],ConversationItem::User(u) if u.content.starts_with("actual request body"))
+    );
+    drop(request);
+    assert_eq!(budget.snapshot().bytes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_request_actual_guarded_resolution_await_keeps_owner_until_cancel() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = [0u8; 2048];
+        let n = socket.read(&mut bytes).await.unwrap();
+        assert!(std::str::from_utf8(&bytes[..n])
+            .unwrap()
+            .starts_with("GET /models"));
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
+        drop(socket);
+    });
+    let mut config = configuration();
+    config.base_url = base;
+    config.auth_scheme = protocol::AuthScheme::None;
+    config.model_discovery = true;
+    config.context_window_overridden = false;
+    config.max_completion_tokens_overridden = false;
+    let source = Arc::new(Source {
+        authority: crate::SamplingAuthority::new(),
+        config: config.clone(),
+    });
+    let access = Arc::new(GuardedAccess::new(source, config.provider_scope.clone()));
+    let permit = access.begin(&config.provider_scope).unwrap();
+    let budget = ContentBudget::new(256, 1024 * 1024);
+    let request = payload(&budget, config.provider_scope);
+    let estimate = crate::estimate_request_token_budget(&request);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (events, _) = broadcast::channel(16);
+    let sink = crate::delivery::SamplingSink::new(events);
+    let mut tokens = HashMap::new();
+    spawn_guarded_resolution(
+        access,
+        permit.snapshot.clone(),
+        0,
+        &crate::client::sampling_client(),
+        "resolve".into(),
+        request,
+        estimate,
+        &mut tokens,
+        &mut HashSet::new(),
+        &tx,
+        &sink,
+    );
+    tokio::time::timeout(Duration::from_secs(3), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        budget.snapshot().bytes >= "actual request body".len() * 128,
+        "real resolver owns actual request across HTTP await"
+    );
+    tokens["resolve"].cancel();
+    let finished = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(finished, SamplerCommand::RequestFinished { .. }));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while budget.snapshot().bytes != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let _ = release_tx.send(());
+    server.await.unwrap();
+    assert_eq!(budget.snapshot().items, 0);
+}
+
+#[test]
+fn native_request_image_preparation_shares_unchanged_and_rejects_copy_before_io() {
+    for image in [
+        None,
+        Some(protocol::ImageRef::Url {
+            url: "https://example.com/image.png".into(),
+        }),
+        Some(protocol::ImageRef::Path {
+            path: "/definitely/not/a/real/native-request-image.png".into(),
+        }),
+    ] {
+        let local = matches!(image, Some(protocol::ImageRef::Path { .. }));
+        let budget = ContentBudget::new(256, 1024 * 1024);
+        let mut user = ConversationItem::user("original image request");
+        if let (ConversationItem::User(user), Some(image)) = (&mut user, image) {
+            user.images.push(image);
+        }
+        let request = RequestBuilder::adopt(
+            ConversationRequest::new(configuration().provider_scope, vec![user], vec![]),
+            Some(&budget),
+        )
+        .unwrap()
+        .freeze();
+        let state = budget.snapshot();
+        let pressure = budget
+            .try_reserve(state.max_items - state.items, state.max_bytes - state.bytes)
+            .unwrap();
+        let prepared = crate::image_prepare::prepare_images_owned(&request);
+        if local {
+            assert!(
+                matches!(prepared,Err(ref error) if error=="content budget exceeded"),
+                "must fail admission before attempting invalid-path IO: {prepared:?}"
+            );
+            assert!(
+                matches!(&request.items[0],ConversationItem::User(u) if u.content=="original image request" && matches!(&u.images[0],protocol::ImageRef::Path{..}))
+            );
+        } else {
+            let prepared = prepared.unwrap();
+            assert!(std::ptr::eq(
+                prepared.items.as_ptr(),
+                request.items.as_ptr()
+            ));
+            assert_eq!(budget.snapshot().bytes, state.max_bytes);
+        }
+        drop(pressure);
+        drop(request);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+}

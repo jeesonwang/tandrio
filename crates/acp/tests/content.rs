@@ -523,3 +523,79 @@ async fn rejected_chat_insert_reclaims_its_new_images() {
         0
     );
 }
+
+#[tokio::test]
+async fn native_request_actual_acp_sampler_capture_owns_shared_connection_storage() {
+    for version in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let home = tempfile::tempdir().unwrap();
+        let probes = Arc::new(Mutex::new(Vec::<ScriptedProbe>::new()));
+        let capture = probes.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let script_started = started.clone();
+        let script_release = release.clone();
+        let factory = Arc::new(
+            ShellSessionFactory::new(SessionStorageLayout {
+                root: home.path().to_owned(),
+            })
+            .with_sampler_factory(move || {
+                let (handle, probe) = scripted_handle(vec![ScriptedResponse::Gated {
+                    started: script_started.clone(),
+                    release: script_release.clone(),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::assistant("done", vec![]),
+                    }],
+                }]);
+                capture.lock().unwrap().push(probe);
+                handle
+            }),
+        );
+        let mut rig =
+            AcpTestRig::start_with_factory(version, ServerLimits::default(), factory, home).await;
+        rig.initialize().await;
+        let id = rig.open_session().await;
+        let body = "actual ACP request body".repeat(128);
+        let call = rig
+            .begin_call(
+                "session/prompt",
+                json!({"sessionId":id,"prompt":[{"type":"text","text":body}]}),
+            )
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+            .await
+            .unwrap();
+        release.notify_one();
+        let response = rig.wait_id(&call).await;
+        assert!(response.get("result").is_some(), "{response}");
+        let captured = probes.lock().unwrap()[0].captured_requests();
+        assert_eq!(captured.len(), 1);
+        let request = captured[0].clone();
+        let budget = request
+            .budget()
+            .expect("actual ACP sampler request uses connection ledger")
+            .clone();
+        assert!(std::ptr::eq(
+            request.items.as_ptr(),
+            captured[0].items.as_ptr()
+        ));
+        assert!(request
+            .items
+            .iter()
+            .any(|item| matches!(item,ConversationItem::User(u) if u.content==body)));
+        let close = rig.call("session/close", json!({"sessionId":id})).await;
+        assert!(close.get("result").is_some(), "{close}");
+        drop(captured);
+        probes.lock().unwrap()[0].requests.lock().unwrap().clear();
+        let before = budget.snapshot();
+        assert!(
+            before.bytes >= body.len(),
+            "escaped actual request stays paid after real ACP close"
+        );
+        drop(request);
+        let after = budget.snapshot();
+        assert!(after.bytes<before.bytes,"last actual request owner must release its own allocation: before={before:?} after={after:?}");
+        assert!(after.items < before.items);
+        rig.close_client().await;
+    }
+}

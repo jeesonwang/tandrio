@@ -18,7 +18,7 @@ use crate::lease::SessionWriteLease;
 use crate::history_items::HistoryItems;
 use crate::persist;
 use crate::usage::{
-    attach_extension_context, estimate_items_tokens, estimate_items_tokens_with_extension_context,
+    estimate_items_tokens, estimate_items_tokens_with_extension_context,
     is_provider_output_item, meta_path_for, notice_key, read_meta, write_meta_atomic, NoticeBook,
     SessionMeta, TokenLedger,
 };
@@ -315,7 +315,7 @@ pub(crate) async fn run(
     let mut pending_native: Option<Arc<tokio::sync::Mutex<crate::native_append::NativeAppendState>>> = None;
     let mut meta_dirty = false;
     let mut rewind_pause: Option<RewindPause> = None;
-    let mut extension_context = String::new();
+    let mut extension_context = RequestExtension::default();
     let mut compact_revision = 0u64;
     let mut boundary = persistence
         .session_path()
@@ -575,9 +575,19 @@ pub(crate) async fn run(
                 tools,
                 provider_scope,
                 extension_context: context,
+                budget,
                 reply,
             } => {
-                extension_context = context.clone();
+                if let Some(budget) = budget.as_ref() {
+                    if let Err(error) = items.attach_native_budget(budget) {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                }
+                extension_context = match RequestExtension::copy(&context, items.budget()) {
+                    Ok(context) => context,
+                    Err(error) => { let _ = reply.send(Err(error)); continue; }
+                };
                 let _ = reply.send(
                     repair_and_build(
                         &mut persistence,
@@ -928,7 +938,10 @@ pub(crate) async fn run(
                 display_content,
                 reply,
             } => {
-                extension_context = context.clone();
+                extension_context = match RequestExtension::copy(&context, items.budget()) {
+                    Ok(context) => context,
+                    Err(error) => { let _ = reply.send(Err(error)); continue; }
+                };
                 let admission = match display_content.as_ref() {
                     Some(content) => items.attach_native_budget(content.budget()),
                     None => Ok(()),
@@ -1411,6 +1424,34 @@ fn snapshot<T>(failed: &Option<String>, build: impl FnOnce() -> T) -> ChatResult
     }
 }
 
+#[derive(Default)]
+struct RequestExtension {
+    text: String,
+    _claim: Option<protocol::ContentReservation>,
+}
+impl RequestExtension {
+    fn copy(source: &str, budget: Option<&Arc<protocol::ContentBudget>>) -> ChatResult<Self> {
+        let claim = if source.is_empty() {
+            None
+        } else {
+            budget
+                .map(|b| b.try_reserve(0, source.len()))
+                .transpose()
+                .map_err(|_| ChatError::ContentBudgetExceeded)?
+        };
+        Ok(Self {
+            text: source.to_owned(),
+            _claim: claim,
+        })
+    }
+}
+impl std::ops::Deref for RequestExtension {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn repair_and_build(
     persistence: &mut ChatPersistence,
@@ -1432,25 +1473,11 @@ async fn repair_and_build(
         let rewrite = persistence.rewrite(items).await;
         recover_committed_rewrite(persistence, rewrite, failed).await?;
     }
-    let mut request_items = crate::model_context::omit_excluded_turns(
-        items,
-        &boundary.applicable_indexes(items, history_epoch),
-    );
-    attach_extension_context(&mut request_items, &extension_context);
+    let request = protocol::RequestBuilder::copy_model_context(
+        items, &boundary.applicable_indexes(items, history_epoch), provider_scope, tools,
+        &extension_context, persistence.session_path(), items.budget(),
+    ).map_err(|_| ChatError::ContentBudgetExceeded)?.freeze();
     ledger.invalidate_if_generation_changed(extension_generation(&extension_context));
-    let mut request = protocol::ConversationRequest::new(provider_scope, request_items, tools);
-    if let Some(path) = persistence.session_path() {
-        if let Some(file_name) = path.file_name().and_then(|name| name.to_str()) {
-            request.image_root = Some(path.with_file_name(format!("{file_name}.images")));
-        }
-        if let Some(key) = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .filter(|stem| !stem.is_empty())
-        {
-            request.prompt_cache_key = Some(key.to_string());
-        }
-    }
     Ok(ChatRequest {
         request,
         ledger: ledger.clone(),

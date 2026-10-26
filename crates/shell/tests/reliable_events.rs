@@ -427,7 +427,7 @@ async fn reliable_events_preserve_identity_and_stop() {
     assert_ne!(same_turn_first_tool_id, "prov-same");
 
     let requests = probe.captured_requests();
-    let persisted_provider_ids: Vec<String> = requests.iter().flat_map(provider_tool_ids).collect();
+    let persisted_provider_ids: Vec<String> = requests.iter().flat_map(|request| provider_tool_ids(request)).collect();
     assert!(
         persisted_provider_ids.iter().any(|id| id == "prov-same"),
         "provider payload keeps the original call id, got {persisted_provider_ids:?}"

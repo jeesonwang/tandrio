@@ -781,7 +781,7 @@ async fn mcp_error_encodes_ok_false_across_providers() {
         let scoped = ConversationRequest {
             provider_scope: scope(backend),
             model: scope(backend).model,
-            ..req.clone()
+            ..(*req).clone()
         };
         let encoded = encode_request(&scoped).to_string();
         assert!(encoded.contains("fail"), "{encoded}");

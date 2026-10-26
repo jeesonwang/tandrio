@@ -19,6 +19,13 @@ async fn fixture() -> (
     (dir, chat, budget)
 }
 
+struct ReleaseRewriteOnDrop<'a>(&'a chat::WriterPauseGate);
+impl Drop for ReleaseRewriteOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 async fn append(chat: &ChatStateHandle, budget: &std::sync::Arc<ContentBudget>, body: &str) {
     let mut request = chat.prepare_native_assistant(body, budget).unwrap();
     request.resume().await.unwrap();
@@ -154,7 +161,9 @@ async fn native_storage_provider_previous_and_next_copies_live_at_real_rewrite_b
         .await
         .unwrap();
     let anchor = request.anchor;
+    drop(request.request);
     let gate = chat::arm_writer_pause_for_test(&chat.path(), chat::WriterPause::Rewrite);
+    let _release_on_drop = ReleaseRewriteOnDrop(&gate);
     let worker_chat = chat.clone();
     let worker = tokio::spawn(async move {
         worker_chat
@@ -198,12 +207,15 @@ async fn native_storage_provider_meta_failure_moves_paid_rollback_history_back()
         )
         .await
         .unwrap();
+    let anchor = request.anchor;
+    drop(request.request);
     let gate = chat::arm_writer_pause_for_test(&chat.path(), chat::WriterPause::Rewrite);
+    let _release_on_drop = ReleaseRewriteOnDrop(&gate);
     let worker_chat = chat.clone();
     let worker = tokio::spawn(async move {
         worker_chat
             .commit_sample(
-                request.anchor,
+                anchor,
                 vec![ConversationItem::assistant("not retained", vec![])],
                 TokenUsage::default(),
                 "extension",
@@ -248,6 +260,8 @@ async fn native_storage_independent_item_and_byte_pressure_rejects_owned_copy_an
             )
             .await
             .unwrap();
+        let anchor = request.anchor;
+        drop(request.request);
         let before = std::fs::read(chat.path()).unwrap();
         let state = budget.snapshot();
         let pressure = budget
@@ -276,7 +290,7 @@ async fn native_storage_independent_item_and_byte_pressure_rejects_owned_copy_an
         );
         assert!(matches!(
             chat.commit_sample(
-                request.anchor,
+                anchor,
                 vec![ConversationItem::assistant("unfunded", vec![])],
                 TokenUsage::default(),
                 ""

@@ -2835,3 +2835,95 @@ async fn native_snapshots_actual_inherited_child_reader_survives_mutation_and_cl
     drop(last);
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
 }
+
+#[tokio::test]
+async fn native_request_actual_inherited_child_sampler_uses_same_ledger() {
+    let fixture = Fixture::new().await;
+    let budget = protocol::ContentBudget::new(512, 8 * 1024 * 1024);
+    let workspace = protocol::WorkspaceIdentity::new(
+        "child-request".into(),
+        fixture._dir.path().to_owned(),
+        vec![],
+    )
+    .unwrap();
+    let files = Arc::new(tools::NativeFileBackend::new(
+        workspace.clone(),
+        tools::SessionPolicy::default(),
+        fixture.handle.file_op_lock().unwrap(),
+    ));
+    let inherited = crate::SessionInheritance {
+        workspace,
+        backends: crate::ToolBackends {
+            files: files.clone(),
+            discovery_files: files,
+            commands: Arc::new(tools::NativeCommandBackend::new()),
+        },
+        budget: Some(budget.clone()),
+        discovery: None,
+        interaction: None,
+    };
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let script_started = started.clone();
+    let script_release = release.clone();
+    let probe_slot = Arc::new(Mutex::new(None));
+    let capture = probe_slot.clone();
+    let factory = ChildSessionFactory::new(
+        fixture.handle.permission(),
+        fixture.handle.file_op_lock().unwrap(),
+        fixture.manager.shared.store.directory().to_owned(),
+    )
+    .with_delivery(crate::EventDeliveryPolicy::Reliable(budget.clone()))
+    .with_inherited(inherited)
+    .with_sampler_factory(move |_| {
+        let (sampler, probe) = scripted_handle(vec![sampler::ScriptedResponse::Gated {
+            started: script_started.clone(),
+            release: script_release.clone(),
+            events: vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("child done", vec![]),
+            }],
+        }]);
+        *capture.lock().unwrap() = Some(probe);
+        sampler
+    });
+    let config = fixture.manager.shared.parent.snapshot().await.unwrap();
+    let child = factory.create(config).await.unwrap();
+    let mut events = child.subscribe().unwrap();
+    let drain = tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            drop(event);
+            events.finish_write();
+        }
+    });
+    let body = "inherited actual request".repeat(64);
+    let prompt = child.submit_prompt(body.clone()).unwrap();
+    prompt.accepted.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    let probe = probe_slot.lock().unwrap().as_ref().unwrap().clone();
+    let requests = probe.captured_requests();
+    let request = requests[0].clone();
+    assert!(request.belongs_to(&budget));
+    assert!(request
+        .items
+        .iter()
+        .any(|item| matches!(item,protocol::ConversationItem::User(u) if u.content==body)));
+    release.notify_one();
+    let outcome = tokio::time::timeout(Duration::from_secs(3), prompt.completion)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, crate::TurnOutcome::Completed { .. }));
+    child.shutdown().await.unwrap();
+    drop((child, factory, requests));
+    drain.await.unwrap();
+    fixture.stop().await;
+    probe.requests.lock().unwrap().clear();
+    drop((probe, probe_slot));
+    let before = budget.snapshot();
+    assert!(before.bytes >= body.len());
+    drop(request);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}

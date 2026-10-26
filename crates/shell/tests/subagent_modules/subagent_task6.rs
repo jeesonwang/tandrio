@@ -1172,7 +1172,7 @@ fn assert_prompt_tools(request: &ConversationRequest, enabled: bool) {
     }
 }
 
-async fn capture_root_prompt(enabled: bool, with_resolver: bool) -> ConversationRequest {
+async fn capture_root_prompt(enabled: bool, with_resolver: bool) -> protocol::RequestPayload {
     let dir = tempfile::tempdir().expect("temp");
     let cwd = dir.path().to_path_buf();
     let origin = cwd.join("origin.txt");
@@ -1240,7 +1240,7 @@ async fn capture_existing_prompt(
     path: &Path,
     origin: &Path,
     revision: &str,
-) -> ConversationRequest {
+) -> protocol::RequestPayload {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let (sampler, probe) = scripted_handle(vec![gated_done(

@@ -1,0 +1,549 @@
+//! Actual immutable request allocation. Claims and DTO have one lifetime.
+use crate::{
+    BudgetExceeded, ContentBudget, ContentReservation, ConversationItem, ConversationRequest,
+    ProviderScope, ReasoningRequest, ToolChoice, ToolSpec,
+};
+use std::{collections::BTreeSet, mem::size_of, ops::Deref, path::Path, sync::Arc};
+
+struct RequestAllocation {
+    // Rust drops fields in declaration order: actual data before its claims.
+    request: ConversationRequest,
+    claim: Option<ContentReservation>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestPayload(Arc<RequestAllocation>);
+impl Deref for RequestPayload {
+    type Target = ConversationRequest;
+    fn deref(&self) -> &Self::Target {
+        &self.0.request
+    }
+}
+impl From<ConversationRequest> for RequestPayload {
+    /// Explicit legacy ingress. A budgeted sampler rejects this unbound carrier.
+    fn from(request: ConversationRequest) -> Self {
+        Self(Arc::new(RequestAllocation {
+            request,
+            claim: None,
+        }))
+    }
+}
+impl RequestPayload {
+    pub fn budget(&self) -> Option<&Arc<ContentBudget>> {
+        self.0.claim.as_ref().map(ContentReservation::budget)
+    }
+    pub fn belongs_to(&self, budget: &Arc<ContentBudget>) -> bool {
+        self.budget().is_some_and(|b| Arc::ptr_eq(b, budget))
+    }
+    /// An independent copy is admitted before Clone allocates any payload.
+    pub fn try_to_builder(&self) -> Result<RequestBuilder, BudgetExceeded> {
+        let claim = reserve(
+            self.budget(),
+            request_items(self),
+            request_bytes(self, true),
+        )?;
+        Ok(RequestBuilder {
+            allocation: RequestAllocation {
+                request: self.0.request.clone(),
+                claim,
+            },
+        })
+    }
+    /// Moving the unique actual allocation requires no independent copy.
+    pub fn into_builder(self) -> Result<RequestBuilder, BudgetExceeded> {
+        match Arc::try_unwrap(self.0) {
+            Ok(allocation) => Ok(RequestBuilder { allocation }),
+            Err(shared) => Self(shared).try_to_builder(),
+        }
+    }
+}
+
+/// Non-Clone mutable actual owner. Only concrete, prepaid edits are exposed.
+#[derive(Debug)]
+pub struct RequestBuilder {
+    allocation: RequestAllocation,
+}
+impl Deref for RequestBuilder {
+    type Target = ConversationRequest;
+    fn deref(&self) -> &Self::Target {
+        &self.allocation.request
+    }
+}
+impl RequestBuilder {
+    /// Compatibility adoption pays retained storage; earlier DTO production is
+    /// deliberately not a claim of preallocation admission.
+    pub fn adopt(
+        request: ConversationRequest,
+        budget: Option<&Arc<ContentBudget>>,
+    ) -> Result<Self, BudgetExceeded> {
+        let claim = reserve(
+            budget,
+            request_items(&request),
+            request_bytes(&request, false),
+        )?;
+        Ok(Self {
+            allocation: RequestAllocation { request, claim },
+        })
+    }
+    /// Native chat construction. Select and size borrowed source rows before the
+    /// first independent history/extension/model/path/cache allocation.
+    pub fn copy_model_context(
+        source: &[ConversationItem],
+        excluded: &BTreeSet<u64>,
+        provider_scope: ProviderScope,
+        tools: Vec<ToolSpec>,
+        extension: &str,
+        session: Option<&Path>,
+        budget: Option<&Arc<ContentBudget>>,
+    ) -> Result<Self, BudgetExceeded> {
+        let selected = || selected_items(source, excluded);
+        let count = selected().count();
+        let has_system = matches!(selected().next(), Some(ConversationItem::System(_)));
+        let insert = !extension.is_empty() && !has_system;
+        let count = count + usize::from(insert);
+        let mut bytes = allocation_bytes() + count.saturating_mul(size_of::<ConversationItem>());
+        for (index, item) in selected().enumerate() {
+            bytes = bytes.saturating_add(crate::item_heap_bytes(item, true));
+            if index == 0 && has_system && !extension.is_empty() {
+                if let ConversationItem::System(system) = item {
+                    bytes = bytes.saturating_add(
+                        extension.len() + if system.content.is_empty() { 0 } else { 2 },
+                    );
+                }
+            }
+        }
+        if insert {
+            bytes = bytes.saturating_add(extension.len());
+        }
+        bytes = bytes
+            .saturating_add(tools_bytes(&tools, tools.capacity(), false))
+            .saturating_add(scope_bytes(&provider_scope, false))
+            .saturating_add(provider_scope.model.len());
+        let cache = session
+            .and_then(Path::file_stem)
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty());
+        let image_path = session.filter(|p| p.file_name().and_then(|n| n.to_str()).is_some());
+        bytes = bytes
+            .saturating_add(cache.map_or(0, str::len))
+            .saturating_add(image_path.map_or(0, |p| p.as_os_str().len().saturating_add(7)));
+        let claim = reserve(budget, 1 + count + tools.len(), bytes)?;
+        let mut items = Vec::with_capacity(count);
+        if insert {
+            items.push(ConversationItem::system(extension.to_owned()));
+        }
+        for (index, item) in selected().enumerate() {
+            let mut item = if index == 0 && has_system && !extension.is_empty() {
+                let ConversationItem::System(system) = item else {
+                    unreachable!()
+                };
+                let mut content = String::with_capacity(
+                    system.content.len()
+                        + extension.len()
+                        + if system.content.is_empty() { 0 } else { 2 },
+                );
+                content.push_str(&system.content);
+                if !system.content.is_empty() {
+                    content.push_str("\n\n");
+                }
+                content.push_str(extension);
+                ConversationItem::system(content)
+            } else {
+                item.clone()
+            };
+            if let ConversationItem::Assistant(a) = &mut item {
+                a.display = None;
+            }
+            items.push(item);
+        }
+        let mut request = ConversationRequest::new(provider_scope, items, tools);
+        request.prompt_cache_key = cache.map(str::to_owned);
+        request.image_root = image_path.map(|p| {
+            let mut name = std::ffi::OsString::with_capacity(p.as_os_str().len() + 7);
+            name.push(p);
+            name.push(".images");
+            name.into()
+        });
+        Ok(Self {
+            allocation: RequestAllocation { request, claim },
+        })
+    }
+    pub fn freeze(self) -> RequestPayload {
+        RequestPayload(Arc::new(self.allocation))
+    }
+    fn admit(&mut self, items: usize, bytes: usize) -> Result<(), BudgetExceeded> {
+        if let Some(claim) = &mut self.allocation.claim {
+            let mut extra = claim.budget().try_reserve(items, bytes)?;
+            claim.merge_owned(&mut extra)?;
+        }
+        Ok(())
+    }
+    // Called only after the corresponding String/Vec has actually dropped.
+    // All allocating edits are private and their old capacity was admitted by
+    // copy/adopt or a preceding edit; this split cannot request new quota.
+    fn retire_bytes(&mut self, bytes: usize) {
+        if let Some(claim) = &mut self.allocation.claim {
+            drop(
+                claim
+                    .split(0, bytes)
+                    .expect("retired request storage was already paid"),
+            );
+        }
+    }
+    pub fn append_user_attachments(
+        &mut self,
+        prompt_index: u64,
+        blocks: &[String],
+    ) -> Result<(), BudgetExceeded> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let Some(index) = self.items.iter().position(|item| matches!(item, ConversationItem::User(u) if u.prompt_index == Some(prompt_index))) else { return Ok(()); };
+        let ConversationItem::User(user) = &self.items[index] else {
+            unreachable!()
+        };
+        let retired = user.content.capacity();
+        let bytes = blocks.iter().fold(
+            user.content
+                .len()
+                .saturating_add(2 + (blocks.len() - 1) * 2),
+            |n, b| n.saturating_add(b.len()),
+        );
+        self.admit(0, bytes)?;
+        let ConversationItem::User(user) = &mut self.allocation.request.items[index] else {
+            unreachable!()
+        };
+        let mut next = String::with_capacity(bytes);
+        next.push_str(&user.content);
+        next.push_str("\n\n");
+        for (i, block) in blocks.iter().enumerate() {
+            if i != 0 {
+                next.push_str("\n\n");
+            }
+            next.push_str(block);
+        }
+        user.content = next;
+        self.retire_bytes(retired);
+        Ok(())
+    }
+    pub fn filter_images(&mut self, accepts: bool) -> Result<bool, BudgetExceeded> {
+        if accepts {
+            return Ok(false);
+        }
+        let bytes = self
+            .items
+            .iter()
+            .filter_map(omission)
+            .fold(0usize, |n, (content, line)| {
+                n.saturating_add(content.len() + line.len() + usize::from(!content.is_empty()))
+            });
+        if bytes == 0 {
+            return Ok(false);
+        }
+        let retired = self
+            .items
+            .iter()
+            .filter(|item| omission(item).is_some())
+            .map(|item| match item {
+                ConversationItem::User(u) => u
+                    .content
+                    .capacity()
+                    .saturating_add(image_storage(&u.images)),
+                ConversationItem::ToolResult(t) => t
+                    .content
+                    .capacity()
+                    .saturating_add(image_storage(&t.images)),
+                _ => 0,
+            })
+            .sum();
+        self.admit(0, bytes)?;
+        for item in &mut self.allocation.request.items {
+            let Some((content, line)) = omission(item) else {
+                continue;
+            };
+            let mut next = String::with_capacity(
+                content.len() + line.len() + usize::from(!content.is_empty()),
+            );
+            next.push_str(content);
+            if !content.is_empty() {
+                next.push('\n');
+            }
+            next.push_str(line);
+            match item {
+                ConversationItem::User(u) => {
+                    u.content = next;
+                    u.images = vec![];
+                }
+                ConversationItem::ToolResult(t) => {
+                    t.content = next;
+                    t.images = vec![];
+                }
+                _ => unreachable!(),
+            }
+        }
+        self.retire_bytes(retired);
+        Ok(true)
+    }
+    pub fn set_route(&mut self, scope: &ProviderScope) -> Result<(), BudgetExceeded> {
+        if self.provider_scope == *scope && self.model == scope.model {
+            return Ok(());
+        }
+        let retired =
+            scope_bytes(&self.provider_scope, false).saturating_add(self.model.capacity());
+        self.admit(
+            0,
+            scope_bytes(scope, true).saturating_add(scope.model.len()),
+        )?;
+        self.allocation.request.provider_scope = scope.clone();
+        self.allocation.request.model = scope.model.clone();
+        self.retire_bytes(retired);
+        Ok(())
+    }
+    pub fn set_reasoning_effort(
+        &mut self,
+        effort: &str,
+        adaptive: bool,
+    ) -> Result<(), BudgetExceeded> {
+        if matches!((&self.reasoning,adaptive),(ReasoningRequest::Effort(current),false)|(ReasoningRequest::MessagesAdaptive{effort:current},true) if current==effort)
+        {
+            return Ok(());
+        }
+        let retired = reasoning_bytes(&self.reasoning, false);
+        self.admit(0, effort.len())?;
+        self.allocation.request.reasoning = if adaptive {
+            ReasoningRequest::MessagesAdaptive {
+                effort: effort.to_owned(),
+            }
+        } else {
+            ReasoningRequest::Effort(effort.to_owned())
+        };
+        self.retire_bytes(retired);
+        Ok(())
+    }
+    pub fn set_reasoning(&mut self, reasoning: &ReasoningRequest) -> Result<(), BudgetExceeded> {
+        if self.reasoning == *reasoning {
+            return Ok(());
+        }
+        let retired = reasoning_bytes(&self.reasoning, false);
+        self.admit(0, reasoning_bytes(reasoning, true))?;
+        self.allocation.request.reasoning = reasoning.clone();
+        self.retire_bytes(retired);
+        Ok(())
+    }
+    /// Exact data-URL storage is admitted before encoding into its final String.
+    /// Decoder/pixel scratch admission is a separate producer responsibility.
+    pub fn set_fitted_image(
+        &mut self,
+        item: usize,
+        image: usize,
+        fitted: &crate::FittedImage,
+    ) -> Result<(), BudgetExceeded> {
+        use base64::Engine as _;
+        let bytes = 5usize
+            .saturating_add(fitted.mime.len())
+            .saturating_add(8)
+            .saturating_add(fitted.bytes.len().div_ceil(3).saturating_mul(4));
+        self.admit(0, bytes)?;
+        let mut url = String::with_capacity(bytes);
+        url.push_str("data:");
+        url.push_str(&fitted.mime);
+        url.push_str(";base64,");
+        base64::engine::general_purpose::STANDARD.encode_string(&fitted.bytes, &mut url);
+        let images = match &mut self.allocation.request.items[item] {
+            ConversationItem::User(u) => &mut u.images,
+            ConversationItem::ToolResult(t) => &mut t.images,
+            _ => unreachable!("image position belongs to an image-bearing row"),
+        };
+        let retired = image_text_capacity(&images[image]);
+        images[image] = crate::ImageRef::Url { url };
+        self.retire_bytes(retired);
+        Ok(())
+    }
+    pub fn set_tool_choice(&mut self, choice: ToolChoice) {
+        self.allocation.request.tool_choice = choice;
+    }
+}
+fn image_text_capacity(image: &crate::ImageRef) -> usize {
+    match image {
+        crate::ImageRef::Path { path } => path.capacity(),
+        crate::ImageRef::Url { url } => url.capacity(),
+    }
+}
+fn image_storage(images: &Vec<crate::ImageRef>) -> usize {
+    images
+        .capacity()
+        .saturating_mul(size_of::<crate::ImageRef>())
+        .saturating_add(images.iter().map(image_text_capacity).sum::<usize>())
+}
+fn omission(item: &ConversationItem) -> Option<(&str, &'static str)> {
+    match item {
+        ConversationItem::User(u) if !u.images.is_empty() => {
+            Some((&u.content, "(image omitted: model does not support images)"))
+        }
+        ConversationItem::ToolResult(t) if !t.images.is_empty() => Some((
+            &t.content,
+            "(tool image omitted: model does not support images)",
+        )),
+        _ => None,
+    }
+}
+fn selected_items<'a>(
+    source: &'a [ConversationItem],
+    excluded: &'a BTreeSet<u64>,
+) -> impl Iterator<Item = &'a ConversationItem> {
+    let mut skipping = false;
+    source.iter().filter(move |item| {
+        if let ConversationItem::User(u) = item {
+            skipping = u.prompt_index.is_some_and(|i| excluded.contains(&i));
+        }
+        matches!(
+            item,
+            ConversationItem::System(_)
+                | ConversationItem::SessionMeta(_)
+                | ConversationItem::Route(_)
+        ) || !skipping
+    })
+}
+fn reserve(
+    budget: Option<&Arc<ContentBudget>>,
+    items: usize,
+    bytes: usize,
+) -> Result<Option<ContentReservation>, BudgetExceeded> {
+    budget.map(|b| b.try_reserve(items, bytes)).transpose()
+}
+fn allocation_bytes() -> usize {
+    size_of::<RequestAllocation>() + 2 * size_of::<usize>()
+}
+fn text(s: &String, copy: bool) -> usize {
+    if copy {
+        s.len()
+    } else {
+        s.capacity()
+    }
+}
+fn scope_bytes(s: &ProviderScope, copy: bool) -> usize {
+    text(&s.model, copy).saturating_add(text(&s.provider_id, copy))
+}
+fn reasoning_bytes(r: &ReasoningRequest, copy: bool) -> usize {
+    match r {
+        ReasoningRequest::Effort(s) | ReasoningRequest::MessagesAdaptive { effort: s } => {
+            text(s, copy)
+        }
+        _ => 0,
+    }
+}
+fn tools_bytes(tools: &[ToolSpec], capacity: usize, copy: bool) -> usize {
+    capacity
+        .saturating_mul(size_of::<ToolSpec>())
+        .saturating_add(
+            tools
+                .iter()
+                .map(|t| {
+                    text(&t.name, copy)
+                        .saturating_add(text(&t.description, copy))
+                        .saturating_add(crate::storage::value_bytes(&t.parameters, copy))
+                })
+                .sum::<usize>(),
+        )
+}
+fn request_items(r: &ConversationRequest) -> usize {
+    1 + r.items.len() + r.tools.len()
+}
+fn request_bytes(r: &ConversationRequest, copy: bool) -> usize {
+    allocation_bytes()
+        .saturating_add(
+            (if copy {
+                r.items.len()
+            } else {
+                r.items.capacity()
+            })
+            .saturating_mul(size_of::<ConversationItem>()),
+        )
+        .saturating_add(
+            r.items
+                .iter()
+                .map(|i| crate::item_heap_bytes(i, copy))
+                .sum::<usize>(),
+        )
+        .saturating_add(tools_bytes(
+            &r.tools,
+            if copy {
+                r.tools.len()
+            } else {
+                r.tools.capacity()
+            },
+            copy,
+        ))
+        .saturating_add(text(&r.model, copy))
+        .saturating_add(scope_bytes(&r.provider_scope, copy))
+        .saturating_add(r.prompt_cache_key.as_ref().map_or(0, |s| text(s, copy)))
+        .saturating_add(r.image_root.as_ref().map_or(0, |p| {
+            if copy {
+                p.as_os_str().len()
+            } else {
+                p.capacity()
+            }
+        }))
+        .saturating_add(reasoning_bytes(&r.reasoning, copy))
+}
+
+impl std::fmt::Debug for RequestAllocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.request.fmt(f)
+    }
+}
+
+impl PartialEq for RequestPayload {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.request == other.0.request
+    }
+}
+impl Eq for RequestPayload {}
+
+impl serde::Serialize for RequestPayload {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&self.0.request, serializer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_request_checked_filter_retires_actual_removed_image_storage() {
+        let budget = ContentBudget::new(256, 1024 * 1024);
+        let mut user = ConversationItem::user("body");
+        if let ConversationItem::User(u) = &mut user {
+            u.images.push(crate::ImageRef::Url {
+                url: "https://example.com/".to_owned() + &"a".repeat(32768),
+            });
+        }
+        let mut builder = RequestBuilder::adopt(
+            ConversationRequest::new(
+                ProviderScope::new(crate::ApiBackend::ChatCompletions, "aa", "m"),
+                vec![user],
+                vec![],
+            ),
+            Some(&budget),
+        )
+        .unwrap();
+        let before = budget.snapshot();
+        assert!(builder.filter_images(false).unwrap());
+        assert!(budget.snapshot().bytes+32768<before.bytes,"removed actual image allocation must retire only after replacement: before={before:?} after={:?}",budget.snapshot());
+        let current = budget.snapshot();
+        builder
+            .set_route(&ProviderScope::new(
+                crate::ApiBackend::ChatCompletions,
+                "bb",
+                "n",
+            ))
+            .unwrap();
+        assert_eq!(
+            budget.snapshot(),
+            current,
+            "equal-capacity route replacement must not accumulate retired request strings"
+        );
+        drop(builder);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+}

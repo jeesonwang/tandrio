@@ -370,7 +370,7 @@ fn overflow_ladder() -> Vec<ScriptedResponse> {
     vec![overflow_response(), overflow_response()]
 }
 
-fn compact_requests(probe: &ScriptedProbe) -> Vec<ConversationRequest> {
+fn compact_requests(probe: &ScriptedProbe) -> Vec<protocol::RequestPayload> {
     probe
         .captured_requests()
         .into_iter()

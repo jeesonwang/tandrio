@@ -601,12 +601,29 @@ impl ChatStateHandle {
         provider_scope: ProviderScope,
         extension_context: String,
     ) -> ChatResult<ChatRequest> {
+        self.build_request_with_extension_context_budget(tools, provider_scope, extension_context, None).await
+    }
+
+    /// Bind a late reliable caller before the actor's first independent request
+    /// copy. Earlier legacy history/input production is not retroactive admission.
+    pub async fn build_request_with_extension_context_budget(
+        &self,
+        tools: Vec<ToolSpec>,
+        provider_scope: ProviderScope,
+        extension_context: String,
+        budget: Option<Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<ChatRequest> {
+        if let Some(budget) = budget.as_ref() {
+            self.bind_native_budget(budget)?;
+        }
+        let budget = self.budget.lock().expect("history budget").clone();
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::BuildRequest {
                 tools,
                 provider_scope,
                 extension_context,
+                budget,
                 reply,
             })
             .map_err(|_| ChatError::ActorClosed)?;

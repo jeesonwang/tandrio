@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use protocol::{ApiBackend, AuthScheme, ConversationRequest, ProviderScope};
+use protocol::{ApiBackend, AuthScheme, ConversationRequest, RequestPayload, ProviderScope};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::access::{
@@ -77,7 +77,7 @@ impl EndpointUpdate {
 pub(crate) enum SamplerCommand {
     Submit {
         request_id: String,
-        request: ConversationRequest,
+        request: RequestPayload,
         token_estimate: RequestTokenEstimate,
         permit: Option<Arc<PermitSnapshot>>,
     },
@@ -89,7 +89,7 @@ pub(crate) enum SamplerCommand {
     },
     GuardedReady {
         request_id: String,
-        request: ConversationRequest,
+        request: RequestPayload,
         token_estimate: RequestTokenEstimate,
         config: SamplerConfig,
         permit: Arc<PermitSnapshot>,
@@ -355,12 +355,21 @@ impl SamplerHandle {
         access.begin(&scope)
     }
 
+    fn validate_request_owner(&self, request: &RequestPayload) -> Result<(), SamplingAccessError> {
+        if self.sink.budget().as_ref().is_some_and(|budget| !request.belongs_to(budget)) {
+            return Err(SamplingAccessError::ContentBudgetExceeded);
+        }
+        Ok(())
+    }
+
     pub fn submit_with_permit(
         &self,
         request_id: String,
-        request: ConversationRequest,
+        request: impl Into<RequestPayload>,
         permit: &SamplingPermit,
     ) -> Result<(), SamplingAccessError> {
+        let request = request.into();
+        self.validate_request_owner(&request)?;
         let access = self
             .access
             .as_ref()
@@ -384,15 +393,18 @@ impl SamplerHandle {
     pub fn submit_for_turn(
         &self,
         request_id: String,
-        request: ConversationRequest,
+        request: impl Into<RequestPayload>,
         token_estimate: Option<RequestTokenEstimate>,
         permit: Option<&SamplingPermit>,
     ) -> Result<(), SamplingAccessError> {
+        let request = request.into();
+        self.validate_request_owner(&request)?;
         let token_estimate =
             token_estimate.unwrap_or_else(|| estimate_request_token_budget(&request));
         if self.access.is_none() {
-            self.submit_with_token_estimate(request_id, request, token_estimate);
-            return Ok(());
+            return self.cmd_tx.send(SamplerCommand::Submit {
+                request_id, request, token_estimate, permit: None,
+            }).map_err(|_| SamplingAccessError::Unavailable);
         }
         let Some(permit) = permit else {
             return Err(SamplingAccessError::AuthRequired);
@@ -402,6 +414,7 @@ impl SamplerHandle {
 
     /// Queues a new sampling request for the sampler.
     pub fn submit(&self, request_id: String, request: ConversationRequest) {
+        let request = request.into();
         let token_estimate = estimate_request_token_budget(&request);
         self.submit_with_token_estimate(request_id, request, token_estimate);
     }
@@ -411,9 +424,14 @@ impl SamplerHandle {
     pub fn submit_with_token_estimate(
         &self,
         request_id: String,
-        request: ConversationRequest,
+        request: impl Into<RequestPayload>,
         token_estimate: RequestTokenEstimate,
     ) {
+        let request = request.into();
+        if self.validate_request_owner(&request).is_err() {
+            let _ = self.sink.send(SamplingEvent::Error { request_id, error: crate::SamplingError::BudgetExceeded { bytes: 0 } });
+            return;
+        }
         if self.access.is_some() {
             let _ = self.sink.send(SamplingEvent::Error {
                 request_id,

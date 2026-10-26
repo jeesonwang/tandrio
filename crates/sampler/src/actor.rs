@@ -6,7 +6,7 @@ use futures::StreamExt;
 use protocol::conversation::chat_completions::encode_chat_completions_with_options;
 use protocol::conversation::messages::encode_messages_with_options;
 use protocol::conversation::responses::encode_responses_with_options;
-use protocol::{ApiBackend, ConversationRequest, ConversationResponse, ProviderScope, StopReason};
+use protocol::{ApiBackend, ConversationRequest, RequestPayload, ConversationResponse, ProviderScope, StopReason};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -281,7 +281,7 @@ fn spawn_guarded_resolution(
     endpoint_generation: u64,
     client: &reqwest::Client,
     request_id: String,
-    request: ConversationRequest,
+    request: RequestPayload,
     token_estimate: RequestTokenEstimate,
     tokens: &mut HashMap<String, CancellationToken>,
     pending_cancels: &mut HashSet<String>,
@@ -412,7 +412,7 @@ fn maybe_spawn_rediscovery(
 fn flush_pending(
     config: &SamplerConfig,
     client: &reqwest::Client,
-    pending_requests: &mut VecDeque<(String, ConversationRequest, RequestTokenEstimate)>,
+    pending_requests: &mut VecDeque<(String, RequestPayload, RequestTokenEstimate)>,
     tokens: &mut HashMap<String, CancellationToken>,
     pending_cancels: &mut HashSet<String>,
     cmd_tx: &mpsc::UnboundedSender<SamplerCommand>,
@@ -445,7 +445,7 @@ fn spawn_request(
     config: &SamplerConfig,
     client: &reqwest::Client,
     request_id: String,
-    request: ConversationRequest,
+    request: RequestPayload,
     token_estimate: RequestTokenEstimate,
     tokens: &mut HashMap<String, CancellationToken>,
     pending_cancels: &mut HashSet<String>,
@@ -626,14 +626,14 @@ fn parse_sse_data(data: &str) -> Result<serde_json::Value, SamplingError> {
 
 fn encode_body(
     backend: ApiBackend,
-    request: &ConversationRequest,
+    request: &RequestPayload,
     max_completion_tokens: u32,
     include_stream_options: bool,
     budget: Option<std::sync::Arc<protocol::ContentBudget>>,
 ) -> Result<(serde_json::Value, Vec<protocol::ContentReservation>), SamplingError> {
     protocol::enter_encode_budget(budget);
     let encoded = (|| {
-        let prepared = crate::image_prepare::prepare_images(request).map_err(|message| {
+        let prepared = crate::image_prepare::prepare_images_owned(request).map_err(|message| {
             if message == "content budget exceeded" {
                 SamplingError::BudgetExceeded { bytes: 0 }
             } else {
@@ -662,7 +662,7 @@ fn encode_body(
 async fn encode_body_off_runtime(
     cancel: &CancellationToken,
     backend: ApiBackend,
-    request: ConversationRequest,
+    request: RequestPayload,
     max_completion_tokens: u32,
     include_stream_options: bool,
     budget: Option<std::sync::Arc<protocol::ContentBudget>>,
@@ -758,15 +758,21 @@ async fn run_request(
     config: SamplerConfig,
     client: reqwest::Client,
     request_id: String,
-    mut request: ConversationRequest,
+    mut request: RequestPayload,
     cancel: CancellationToken,
     event_tx: crate::delivery::SamplingSink,
 ) {
-    if request.provider_scope.provider_id.trim().is_empty() {
-        request.provider_scope = config.provider_scope.clone();
-        request.model = config.provider_scope.model.clone();
-    } else if request.model.is_empty() {
-        request.model = request.provider_scope.model.clone();
+    if request.provider_scope.provider_id.trim().is_empty() || request.model.is_empty() {
+        let scope = if request.provider_scope.provider_id.trim().is_empty() { &config.provider_scope } else { &request.provider_scope };
+        let routed = (|| {
+            let mut builder = request.try_to_builder()?;
+            builder.set_route(scope)?;
+            Ok::<_, protocol::BudgetExceeded>(builder.freeze())
+        })();
+        match routed { Ok(routed) => request = routed, Err(_) => {
+            let _ = event_tx.send(SamplingEvent::Error { request_id, error: SamplingError::BudgetExceeded { bytes: 0 } });
+            return;
+        }}
     }
     tracing::debug!(
         request_id = %request_id,
@@ -837,7 +843,7 @@ async fn do_attempt(
     config: &SamplerConfig,
     client: &reqwest::Client,
     request_id: &str,
-    request: &ConversationRequest,
+    request: &RequestPayload,
     cancel: &CancellationToken,
     event_tx: &crate::delivery::SamplingSink,
 ) -> AttemptOutcome {
@@ -1213,7 +1219,7 @@ mod tests {
     };
     use crate::SamplingError;
 
-    fn scoped(url: &str, generation: u64, context_window: u64) -> SamplerConfig {
+    pub(super) fn scoped(url: &str, generation: u64, context_window: u64) -> SamplerConfig {
         let model = "shared-model";
         SamplerConfig {
             base_url: url.into(),
@@ -1339,3 +1345,7 @@ mod tests {
             .expect("blocking prepare must finish after release");
     }
 }
+
+#[cfg(test)]
+#[path = "native_request_tests.rs"]
+mod native_request_tests;

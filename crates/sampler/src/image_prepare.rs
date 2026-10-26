@@ -2,45 +2,50 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use base64::Engine as _;
-use protocol::{ConversationItem, ConversationRequest, FittedImage, ImageRef, MAX_RAW_IMAGE_BYTES};
+use protocol::{ConversationItem, ConversationRequest, RequestPayload, FittedImage, ImageRef, MAX_RAW_IMAGE_BYTES};
 
 const MAX_IMAGE_PARTS: usize = 20;
 const MAX_FITTED_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IMAGE_REQUEST_JSON_BYTES: usize = 24 * 1024 * 1024;
 const IMAGE_REQUEST_TOO_LARGE: &str = "image request is too large";
 
-pub(crate) fn prepare_images(request: &ConversationRequest) -> Result<ConversationRequest, String> {
-    let mut prepared = request.clone();
+#[cfg(test)]
+fn prepare_images(request: &ConversationRequest) -> Result<RequestPayload, String> {
+    prepare_images_owned(&RequestPayload::from(request.clone()))
+}
+
+pub(crate) fn prepare_images_owned(request: &RequestPayload) -> Result<RequestPayload, String> {
+    if !request_has_images(request) { return Ok(request.clone()); }
+    let mut prepared: Option<protocol::RequestBuilder> = None;
     let root = request.image_root.as_deref();
     let mut parts = 0usize;
     let mut fitted_bytes = 0usize;
-    for item in &mut prepared.items {
-        let images: &mut Vec<ImageRef> = match item {
-            ConversationItem::User(user) => &mut user.images,
-            ConversationItem::ToolResult(tool) => &mut tool.images,
+    for (item_index, item) in request.items.iter().enumerate() {
+        let images = match item {
+            ConversationItem::User(user) => &user.images,
+            ConversationItem::ToolResult(tool) => &tool.images,
             _ => continue,
         };
-        for image in images.iter_mut() {
-            if parts >= MAX_IMAGE_PARTS {
-                return Err(IMAGE_REQUEST_TOO_LARGE.to_string());
+        for (image_index, image) in images.iter().enumerate() {
+            if parts >= MAX_IMAGE_PARTS { return Err(IMAGE_REQUEST_TOO_LARGE.to_string()); }
+            // The independent DTO copy is prepaid before image decoding starts.
+            // Pure remote references and no-image requests share their actual data.
+            let remote = matches!(image, ImageRef::Url {url} if url.starts_with("https:") || url.starts_with("http:"));
+            if !remote && prepared.is_none() {
+                prepared=Some(request.try_to_builder().map_err(|_| "content budget exceeded".to_string())?);
             }
             let loaded = load_image(image, root)?;
-            let added = match &loaded {
-                LoadedImage::Remote => 0,
-                LoadedImage::Fitted(fitted) => fitted.bytes.len(),
-            };
-            let next_bytes = fitted_bytes.saturating_add(added);
-            if next_bytes > MAX_FITTED_REQUEST_BYTES {
-                return Err(IMAGE_REQUEST_TOO_LARGE.to_string());
+            if let LoadedImage::Fitted(fitted) = loaded {
+                let next_bytes=fitted_bytes.saturating_add(fitted.bytes.len());
+                if next_bytes > MAX_FITTED_REQUEST_BYTES {return Err(IMAGE_REQUEST_TOO_LARGE.to_string());}
+                prepared.as_mut().expect("local image builder").set_fitted_image(item_index,image_index,&fitted)
+                    .map_err(|_| "content budget exceeded".to_string())?;
+                fitted_bytes=next_bytes;
             }
-            let next = image_ref_from_loaded(&loaded, image);
-            *image = next;
-            parts += 1;
-            fitted_bytes = next_bytes;
+            parts+=1;
         }
     }
-    Ok(prepared)
+    Ok(prepared.map_or_else(||request.clone(),protocol::RequestBuilder::freeze))
 }
 
 pub(crate) fn request_has_images(request: &ConversationRequest) -> bool {
@@ -93,19 +98,6 @@ fn load_path(root: Option<&Path>, path: &str) -> Result<LoadedImage, String> {
     Ok(LoadedImage::Fitted(fitted))
 }
 
-fn image_ref_from_loaded(loaded: &LoadedImage, original: &ImageRef) -> ImageRef {
-    match loaded {
-        LoadedImage::Remote => original.clone(),
-        LoadedImage::Fitted(fitted) => data_image_ref(fitted),
-    }
-}
-
-fn data_image_ref(fitted: &FittedImage) -> ImageRef {
-    let data = base64::engine::general_purpose::STANDARD.encode(&fitted.bytes);
-    ImageRef::Url {
-        url: format!("data:{};base64,{data}", fitted.mime),
-    }
-}
 
 fn read_image_bytes(root: Option<&Path>, path: &Path) -> std::io::Result<Vec<u8>> {
     let mut file = open_image(root, path)?;
@@ -294,10 +286,10 @@ fn open_snapshot(root: &Path, leaf: &std::ffi::OsStr) -> std::io::Result<File> {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
     use std::time::Duration;
 
-    use base64::Engine as _;
-    use protocol::{
+        use protocol::{
         ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ImageRef, ProviderScope,
     };
     use tokio::time::timeout;

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use protocol::{
-    ClientMessageMeta, ConversationItem, ConversationRequest, ProviderScope, RouteItem,
+    ClientMessageMeta, ConversationItem, RequestPayload, ProviderScope, RouteItem,
     SubagentNoticeDraft, SubagentNoticeReceipt, TokenUsage, ToolSpec, UserItem,
 };
 use tokio::sync::oneshot;
@@ -13,7 +13,7 @@ use crate::{ChatResult, CommittedCompaction, CompactCommitBudget, CompactSnapsho
 
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
-    pub request: ConversationRequest,
+    pub request: RequestPayload,
     pub ledger: TokenLedger,
     pub anchor: RequestAnchor,
 }
@@ -76,6 +76,7 @@ pub(crate) enum ChatCommand {
         tools: Vec<ToolSpec>,
         provider_scope: ProviderScope,
         extension_context: String,
+        budget: Option<std::sync::Arc<protocol::ContentBudget>>,
         reply: oneshot::Sender<ChatResult<ChatRequest>>,
     },
     Items {

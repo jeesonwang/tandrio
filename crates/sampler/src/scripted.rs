@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use protocol::ConversationRequest;
+use protocol::RequestPayload;
 use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -33,13 +33,13 @@ pub struct ScriptedProbe {
     pub submits: Arc<AtomicU32>,
     pub subscriptions: Arc<AtomicU32>,
     pub active_requests: Arc<AtomicU32>,
-    pub requests: Arc<Mutex<Vec<ConversationRequest>>>,
+    pub requests: Arc<Mutex<Vec<RequestPayload>>>,
     /// When set, `UpdateEndpoint` acks `sampler channel closed` and does not apply.
     pub reject_endpoint_updates: Arc<AtomicBool>,
 }
 
 impl ScriptedProbe {
-    pub fn captured_requests(&self) -> Vec<ConversationRequest> {
+    pub fn captured_requests(&self) -> Vec<RequestPayload> {
         self.requests.lock().expect("scripted requests").clone()
     }
 }
@@ -242,7 +242,7 @@ async fn scripted_actor(
 async fn run_script(
     script: Option<ScriptedResponse>,
     request_id: String,
-    _request: ConversationRequest,
+    _request: RequestPayload,
     cancel: CancellationToken,
     event_tx: crate::delivery::SamplingSink,
 ) {

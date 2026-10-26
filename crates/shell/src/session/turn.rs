@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use chat::{rewind::CheckpointTaint, ChatError, CONTINUATION_PREFIX};
 use protocol::{
     repair_assistant_tool_arguments, validate_provider_state_limits, ApiBackend, ConversationItem,
-    ConversationRequest, ConversationResponse, ImageRef, InvocationOutcome, InvocationPhase,
+    ConversationResponse, ImageRef, InvocationOutcome, InvocationPhase,
     ReasoningRequest, SkillInvocationDisplay, StopReason, ThinkingLevel, UsageCompleteness,
     UserItem,
 };
@@ -540,63 +540,33 @@ pub(crate) fn persistence_outcome(events: &SessionEventSender, error: ChatError)
     TurnOutcome::Error { message }
 }
 
-pub(crate) fn stamp_reasoning(request: &mut ConversationRequest, ctx: &TurnCtx) {
-    request.reasoning = reasoning_request(ctx);
-}
-
-fn reasoning_request(ctx: &TurnCtx) -> ReasoningRequest {
+pub(crate) fn stamp_reasoning(
+    request: &mut protocol::RequestBuilder,
+    ctx: &TurnCtx,
+) -> Result<(), protocol::BudgetExceeded> {
     if !ctx.reasoning {
-        return ReasoningRequest::Omit;
+        return request.set_reasoning(&ReasoningRequest::Omit);
     }
-    let level = *ctx
-        .thinking_level
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let level = match level {
-        Some(level) => level,
-        None => return ReasoningRequest::Omit,
+    let level = *ctx.thinking_level.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(level) = level else {
+        return request.set_reasoning(&ReasoningRequest::Omit);
     };
-    let effort = match ctx.thinking_map.get(&level) {
-        Some(effort) => effort.clone(),
-        None => return ReasoningRequest::Omit,
+    let Some(effort) = ctx.thinking_map.get(&level) else {
+        return request.set_reasoning(&ReasoningRequest::Omit);
     };
-    match ctx.provider_scope.backend {
-        ApiBackend::Messages => {
-            if level == ThinkingLevel::Off {
-                ReasoningRequest::MessagesDisabled
-            } else {
-                ReasoningRequest::MessagesAdaptive { effort }
-            }
-        }
-        ApiBackend::ChatCompletions | ApiBackend::Responses => ReasoningRequest::Effort(effort),
+    if ctx.provider_scope.backend == ApiBackend::Messages && level == ThinkingLevel::Off {
+        request.set_reasoning(&ReasoningRequest::MessagesDisabled)
+    } else {
+        request.set_reasoning_effort(effort, ctx.provider_scope.backend == ApiBackend::Messages)
     }
 }
 
 fn budget_filtered_request(
-    req: &mut protocol::ConversationRequest,
+    req: &mut protocol::RequestBuilder,
     accepts_images: bool,
-) -> (sampler::RequestTokenEstimate, bool) {
-    let filtered = protocol::filter_images_for_model(&req.items, accepts_images);
-    let omitted = filtered.omitted;
-    req.items = filtered.items;
-    (estimate_request_token_budget(req), omitted)
-}
-
-fn apply_current_user_attachments(
-    items: &mut [ConversationItem],
-    prompt_index: u64,
-    blocks: &[String],
-) {
-    if blocks.is_empty() {
-        return;
-    }
-    let Some(ConversationItem::User(user)) = items.iter_mut().find(|item| {
-        matches!(item, ConversationItem::User(user) if user.prompt_index == Some(prompt_index))
-    }) else {
-        return;
-    };
-    user.content.push_str("\n\n");
-    user.content.push_str(&blocks.join("\n\n"));
+) -> Result<(sampler::RequestTokenEstimate, bool), protocol::BudgetExceeded> {
+    let omitted = req.filter_images(accepts_images)?;
+    Ok((estimate_request_token_budget(req), omitted))
 }
 
 fn request_has_compaction_continuation(items: &[ConversationItem]) -> bool {
@@ -766,10 +736,11 @@ pub(crate) async fn process_conversation_turn(
         let tools = exec.tools.definitions();
         let chat_request = match ctx
             .chat
-            .build_request_with_extension_context(
+            .build_request_with_extension_context_budget(
                 tools,
                 ctx.provider_scope.clone(),
                 exec.extension_context.clone(),
+                ctx.events.budget(),
             )
             .await
         {
@@ -777,10 +748,14 @@ pub(crate) async fn process_conversation_turn(
             Err(error) => return persistence_outcome(&ctx.events, error),
         };
         let sample_anchor = chat_request.anchor.clone();
-        let mut req = chat_request.request;
-        apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
+        let mut req = match chat_request.request.into_builder() {
+                Ok(req) => req, Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+            };
+        if req.append_user_attachments(prompt_index, &attached.blocks).is_err() { return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded); }
         let (token_estimate, images_omitted) =
-            budget_filtered_request(&mut req, ctx.accepts_images);
+            match budget_filtered_request(&mut req, ctx.accepts_images) {
+                Ok(estimate) => estimate, Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+            };
         let estimated_input_tokens = super::compact::compact_decision_tokens(
             ctx.accepts_images,
             chat_request
@@ -869,24 +844,13 @@ pub(crate) async fn process_conversation_turn(
         if images_omitted && !images_omitted_emitted.swap(true, Ordering::Relaxed) {
             let _ = ctx.events.send(SessionEvent::ImagesOmitted);
         }
-        stamp_reasoning(&mut req, &ctx);
+        if stamp_reasoning(&mut req, &ctx).is_err() { return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded); }
         if let Some(permit) = sampling.as_ref() {
-            req.provider_scope = permit.scope().clone();
-            req.model = permit.scope().model.clone();
+            if req.set_route(permit.scope()).is_err() { return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded); }
         }
-        if ctx
-            .sampler
-            .submit_for_turn(
-                request_id.clone(),
-                req,
-                Some(token_estimate),
-                sampling.as_ref(),
-            )
-            .is_err()
-        {
-            return TurnOutcome::Error {
-                message: "authentication required".into(),
-            };
+        if let Err(error)=ctx.sampler.submit_for_turn(request_id.clone(),req.freeze(),Some(token_estimate),sampling.as_ref()) {
+            if error==sampler::SamplingAccessError::ContentBudgetExceeded {fail_content_budget(&ctx,&cancel);}
+            return TurnOutcome::Error {message:error.to_string()};
         }
         let mut response = match drain_sample(
             ctx.sampler.clone(),
@@ -1018,20 +982,25 @@ pub(crate) async fn process_conversation_turn(
         if tool_calls.is_empty() {
             let chat_request = match ctx
                 .chat
-                .build_request_with_extension_context(
+                .build_request_with_extension_context_budget(
                     exec.tools.definitions(),
                     ctx.provider_scope.clone(),
                     exec.extension_context.clone(),
+                    ctx.events.budget(),
                 )
                 .await
             {
                 Ok(chat_request) => chat_request,
                 Err(error) => return persistence_outcome(&ctx.events, error),
             };
-            let mut req = chat_request.request;
-            apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
+            let mut req = match chat_request.request.into_builder() {
+                Ok(req) => req, Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+            };
+            if req.append_user_attachments(prompt_index, &attached.blocks).is_err() { return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded); }
             let (token_estimate, _images_omitted) =
-                budget_filtered_request(&mut req, ctx.accepts_images);
+                match budget_filtered_request(&mut req, ctx.accepts_images) {
+                Ok(estimate) => estimate, Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+            };
             let ledger_effective = chat_request
                 .ledger
                 .effective_input_tokens(token_estimate.input_tokens());

@@ -443,16 +443,15 @@ async fn estimated_context_tokens(
 ) -> Result<u64, ChatError> {
     let chat_request = ctx
         .chat
-        .build_request_with_extension_context(
+        .build_request_with_extension_context_budget(
             tools.definitions(),
             ctx.provider_scope.clone(),
             extension_context.to_string(),
+            ctx.events.budget(),
         )
         .await?;
-    let filtered =
-        protocol::filter_images_for_model(&chat_request.request.items, ctx.accepts_images);
-    let mut request = chat_request.request;
-    request.items = filtered.items;
+    let mut request = chat_request.request.into_builder().map_err(|_| ChatError::ContentBudgetExceeded)?;
+    request.filter_images(ctx.accepts_images).map_err(|_| ChatError::ContentBudgetExceeded)?;
     let estimate = estimate_request_token_budget(&request);
     Ok(compact_decision_tokens(
         ctx.accepts_images,
@@ -690,6 +689,13 @@ async fn compact_full_replace(
                 continue;
             }
 
+            // Stage producers above remain a separate preallocation boundary.
+            // Adoption owns this actual request through all retries and queues.
+            let budget = ctx.events.budget();
+            let mut request = protocol::RequestBuilder::adopt(request, budget.as_ref()).map_err(|_| ChatError::ContentBudgetExceeded)?;
+            super::turn::stamp_reasoning(&mut request, ctx).map_err(|_| ChatError::ContentBudgetExceeded)?;
+            if let Some(permit) = permit { request.set_route(permit.scope()).map_err(|_| ChatError::ContentBudgetExceeded)?; }
+            let request = request.freeze();
             let mut attempt = 0;
             while attempt < MAX_SUMMARY_ATTEMPTS {
                 attempt += 1;
@@ -702,20 +708,9 @@ async fn compact_full_replace(
                 if summary_omitted {
                     emit_images_omitted_once(&ctx.events, images_omitted_emitted);
                 }
-                super::turn::stamp_reasoning(&mut request, ctx);
-                if let Some(permit) = permit {
-                    request.provider_scope = permit.scope().clone();
-                    request.model = permit.scope().model.clone();
-                }
-                if ctx
-                    .sampler
-                    .submit_for_turn(request_id.clone(), request.clone(), None, permit)
-                    .is_err()
-                {
-                    return Ok(CompactOutcome::Failed {
-                        message: "authentication required".into(),
-                        kind: CompactFailKind::Transient,
-                    });
+                if let Err(error)=ctx.sampler.submit_for_turn(request_id.clone(),request.clone(),None,permit) {
+                    if error==sampler::SamplingAccessError::ContentBudgetExceeded {fail_content_budget(ctx,cancel);}
+                    return Ok(CompactOutcome::Failed {message:error.to_string(),kind:CompactFailKind::Transient});
                 }
                 let sampled = drain_sample(
                     ctx.sampler.clone(),
@@ -2308,7 +2303,7 @@ mod tests {
         let chat = ChatStateHandle::spawn(dir.path().join("s.jsonl"), "sys".into())
             .await
             .unwrap();
-        let (sampler, _) = scripted_handle((0..9).map(|_| completed_text("ok")).collect());
+        let (sampler, probe) = scripted_handle((0..9).map(|_| completed_text("ok")).collect());
         let handle = crate::AgentHost::new_session_with_handles(
             dir.path().to_path_buf(),
             AgentDefinition::builtin(),
@@ -2340,6 +2335,13 @@ mod tests {
             result.is_err(),
             "degenerate summaries must fail closed: {result:?}"
         );
+        let requests=probe.captured_requests();
+        assert_eq!(requests.len(),9,"all three actual stages retry three times");
+        for stage in requests.chunks_exact(3) {
+            assert!(stage[0].items.len()>1,"real nonempty stage storage, not an empty Vec sentinel");
+            assert!(std::ptr::eq(stage[0].items.as_ptr(),stage[1].items.as_ptr()));
+            assert!(std::ptr::eq(stage[0].items.as_ptr(),stage[2].items.as_ptr()),"actual compact retries must share frozen stage storage");
+        }
         assert_eq!(chat.items().await.unwrap(), before);
         assert!(!before.iter().any(|item| matches!(
             item,
