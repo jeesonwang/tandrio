@@ -34,6 +34,11 @@ impl ModelContextBoundary {
         self.prompts.insert(prompt_id.to_string(), prompt_index);
     }
 
+    /// Resolve the actor's existing execution ID association without copying it.
+    pub(crate) fn associated_prompt_index(&self, prompt_id: &str) -> Option<u64> {
+        self.prompts.get(prompt_id).copied()
+    }
+
     pub fn exclude(&mut self, prompt_id: &str, items: &[ConversationItem], history_epoch: u64) {
         if self.history_epoch != history_epoch {
             self.rebind(items, history_epoch);

@@ -91,6 +91,71 @@ fn concurrent_receiver_drop_and_reliable_send_return_all_reservations() {
 }
 const STATIONARITY_PROMPT: &str = "stationarity-prompt-keep";
 
+// Use the real product ledger for request admission; constrain only the
+// original event boundary after the real producer has started.
+fn request_budget() -> Arc<ContentBudget> {
+    ContentBudget::new(usize::MAX / 4, protocol::CONNECTION_CONTENT_BYTES)
+}
+
+fn event_pressure(
+    budget: &Arc<ContentBudget>,
+    items: usize,
+    bytes: usize,
+) -> protocol::ContentReservation {
+    let baseline = budget.snapshot();
+    let pressure = budget
+        .try_reserve(
+            baseline
+                .max_items
+                .checked_sub(baseline.items + items)
+                .unwrap(),
+            baseline
+                .max_bytes
+                .checked_sub(baseline.bytes + bytes)
+                .unwrap(),
+        )
+        .expect("admitted request baseline plus original event allowance");
+    let held = budget.snapshot();
+    assert_eq!(
+        held.max_items - held.items,
+        items,
+        "original event item headroom"
+    );
+    assert_eq!(
+        held.max_bytes - held.bytes,
+        bytes,
+        "original event byte headroom"
+    );
+    eprintln!("event allowance case={} baseline={baseline:?} remaining_items={items} remaining_bytes={bytes}", std::thread::current().name().unwrap_or("unnamed"));
+    pressure
+}
+
+fn request_gate(
+    response: ScriptedResponse,
+) -> (
+    ScriptedResponse,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+) {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    (
+        ScriptedResponse::AtRequestStart {
+            started: started.clone(),
+            release: release.clone(),
+            response: Box::new(response),
+        },
+        started,
+        release,
+    )
+}
+
+async fn producer_idle(probe: &ScriptedProbe) {
+    timeout(Duration::from_secs(2), probe.wait_until_idle())
+        .await
+        .expect("actual scripted producers finished and dropped their requests");
+}
+
 fn test_wiring(budget: Arc<ContentBudget>) -> SessionWiring {
     SessionWiring::new(ProviderScope::new(
         ApiBackend::ChatCompletions,
@@ -207,10 +272,61 @@ fn provider_tool_ids(request: &ConversationRequest) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn reliable_text_deltas_preserve_every_chunk() {
+    // Removing a real repeated UTF-8 chunk, or reordering distinct chunks, loses
+    // provider output. TextDelta carries no identity that permits deduplication.
+    for (chunks, expected) in [
+        (vec!["你好", "你好"], "你好你好"),
+        (vec!["你", "好"], "你好"),
+    ] {
+        let budget = request_budget();
+        let mut response_events: Vec<_> = chunks
+            .into_iter()
+            .map(|text| SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: text.into(),
+            })
+            .collect();
+        response_events.push(SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(expected, vec![]),
+        });
+        let (handle, _, _) =
+            spawn_reliable(budget, vec![ScriptedResponse::Events(response_events)]).await;
+        let mut events = handle.subscribe().unwrap();
+        let prompt = send_prompt(&handle, "p-chunks", "stream both chunks");
+        let text = timeout(Duration::from_secs(3), async {
+            let mut text = String::new();
+            while let Some(event) = events.recv().await {
+                let stopped = matches!(&event, SessionEvent::Stopped { prompt_id, .. } if prompt_id == "p-chunks");
+                if let SessionEvent::TextDelta { text: delta } = event { text.push_str(&delta); }
+                events.finish_write();
+                if stopped { return text; }
+            }
+            panic!("missing actual stop");
+        }).await.unwrap();
+        let outcome = prompt.await.unwrap();
+        handle.shutdown().await.unwrap();
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed {
+                final_text: expected.into()
+            }
+        );
+        assert_eq!(text, expected);
+    }
+}
+
+#[tokio::test]
 async fn reliable_events_preserve_identity_and_stop() {
-    let budget = ContentBudget::new(128, 32 * 1024);
+    let budget = request_budget();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
+    let (oversize, oversize_started, oversize_release) =
+        request_gate(ScriptedResponse::Events(vec![SamplingEvent::TextDelta {
+            request_id: String::new(),
+            text: "x".repeat(200_000),
+        }]));
     let scripts = vec![
         ScriptedResponse::Gated {
             started: started.clone(),
@@ -246,10 +362,7 @@ async fn reliable_events_preserve_identity_and_stop() {
             r#"{"target_file":"README"}"#,
         )]),
         completed_text("done-b"),
-        ScriptedResponse::Events(vec![SamplingEvent::TextDelta {
-            request_id: String::new(),
-            text: "x".repeat(200_000),
-        }]),
+        oversize,
         completed_text("recovered"),
         ScriptedResponse::Events(vec![SamplingEvent::Error {
             request_id: String::new(),
@@ -311,6 +424,11 @@ async fn reliable_events_preserve_identity_and_stop() {
     release_turn(&handle, "p-next");
 
     let saturated = send_prompt(&handle, "p-sat", "overflow the budget");
+    timeout(Duration::from_secs(2), oversize_started.notified())
+        .await
+        .expect("oversize actual request admitted");
+    let pressure = event_pressure(&budget, 128, 32 * 1024);
+    oversize_release.notify_one();
     let saturated_outcome = timeout(Duration::from_secs(5), saturated)
         .await
         .expect("saturated turn")
@@ -320,6 +438,7 @@ async fn reliable_events_preserve_identity_and_stop() {
         "budget failure is a resource error, got {saturated_outcome:?}"
     );
     assert_ne!(saturated_outcome, TurnOutcome::Cancelled);
+    drop(pressure);
     release_turn(&handle, "p-sat");
 
     let recovered = send_prompt(&handle, "p-recover", "after truncation");
@@ -390,8 +509,8 @@ async fn reliable_events_preserve_identity_and_stop() {
     .await
     .expect("probe stop event");
     let seen = seen_events.lock().expect("events").clone();
-    handle.send(SessionCommand::Shutdown);
     collector.abort();
+    let _ = collector.await;
 
     let collected_text: String = seen
         .iter()
@@ -427,7 +546,10 @@ async fn reliable_events_preserve_identity_and_stop() {
     assert_ne!(same_turn_first_tool_id, "prov-same");
 
     let requests = probe.captured_requests();
-    let persisted_provider_ids: Vec<String> = requests.iter().flat_map(|request| provider_tool_ids(request)).collect();
+    let persisted_provider_ids: Vec<String> = requests
+        .iter()
+        .flat_map(|request| provider_tool_ids(request))
+        .collect();
     assert!(
         persisted_provider_ids.iter().any(|id| id == "prov-same"),
         "provider payload keeps the original call id, got {persisted_provider_ids:?}"
@@ -479,13 +601,19 @@ async fn reliable_events_preserve_identity_and_stop() {
         "display id is durable before use, journal={projection}"
     );
 
+    drop((requests, items));
+    producer_idle(&probe).await;
+    probe.requests.lock().unwrap().clear();
+    handle.shutdown().await.unwrap();
+    handle.shutdown_history().await.unwrap();
+    drop(handle);
     let pending_bytes_after_cleanup = budget.snapshot().bytes;
     assert_eq!(pending_bytes_after_cleanup, 0);
 }
 
 #[tokio::test]
 async fn holding_release_blocks_idle_queue_send_now() {
-    let budget = ContentBudget::new(64, 32 * 1024);
+    let budget = request_budget();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let scripts = vec![
@@ -499,7 +627,7 @@ async fn holding_release_blocks_idle_queue_send_now() {
         },
         completed_text("second"),
     ];
-    let (handle, probe, _) = spawn_reliable(budget, scripts).await;
+    let (handle, probe, _) = spawn_reliable(budget.clone(), scripts).await;
     let mut events = handle.subscribe().unwrap();
     let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
     let first = send_prompt(&handle, "p-hold", "first prompt");
@@ -512,7 +640,11 @@ async fn holding_release_blocks_idle_queue_send_now() {
         .await
         .expect("first turn")
         .unwrap();
-    assert!(matches!(first_outcome, TurnOutcome::Completed { .. }));
+    assert!(
+        matches!(first_outcome, TurnOutcome::Completed { .. }),
+        "{first_outcome:?}"
+    );
+    let pressure = event_pressure(&budget, 64, 32 * 1024);
     let submits = probe.submits.load(Ordering::SeqCst);
     handle.queue_send_now("p-queued".into());
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -521,6 +653,7 @@ async fn holding_release_blocks_idle_queue_send_now() {
         submits,
         "queue_send_now must not start the next turn while release is held"
     );
+    drop(pressure);
     release_turn(&handle, "p-hold");
     let second_outcome = timeout(Duration::from_secs(5), second)
         .await
@@ -539,31 +672,39 @@ async fn holding_release_blocks_idle_queue_send_now() {
 
 #[tokio::test]
 async fn merged_text_keeps_content_reservation_until_flushed() {
-    let budget = ContentBudget::new(32, 4096);
+    let budget = request_budget();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let scripts = vec![ScriptedResponse::PreludeGate(PreludeGate {
-        started: started.clone(),
-        release: release.clone(),
-        prelude: vec![SamplingEvent::TextDelta {
-            request_id: String::new(),
-            text: "aa".into(),
-        }],
-        events: vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant("aa", vec![]),
-        }],
-    })];
-    let (handle, _, _) = spawn_reliable(budget.clone(), scripts).await;
+    let (script, request_started, request_release) =
+        request_gate(ScriptedResponse::PreludeGate(PreludeGate {
+            started: started.clone(),
+            release: release.clone(),
+            prelude: vec![SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "aa".into(),
+            }],
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("aa", vec![]),
+            }],
+        }));
+    let scripts = vec![script];
+    let (handle, probe, _) = spawn_reliable(budget.clone(), scripts).await;
     let _events = handle.subscribe().unwrap();
     let prompt = send_prompt(&handle, "p-pend", "hi");
+    timeout(Duration::from_secs(2), request_started.notified())
+        .await
+        .expect("actual request before prelude");
+    let pressure = event_pressure(&budget, 32, 4096);
+    let before_prelude = budget.snapshot();
+    request_release.notify_one();
     timeout(Duration::from_secs(2), started.notified())
         .await
         .expect("prelude sent");
     let mut saw_zero = false;
     let mut saw_positive = false;
     for _ in 0..20 {
-        let bytes = budget.snapshot().bytes;
+        let bytes = budget.snapshot().bytes - before_prelude.bytes;
         if bytes == 0 {
             saw_zero = true;
         }
@@ -582,37 +723,45 @@ async fn merged_text_keeps_content_reservation_until_flushed() {
     );
     release.notify_one();
     let _ = timeout(Duration::from_secs(5), prompt).await;
+    producer_idle(&probe).await;
+    drop(pressure);
     release_turn(&handle, "p-pend");
     handle.send(SessionCommand::Shutdown);
 }
 
 #[tokio::test]
 async fn lagged_sampler_events_release_skipped_reservations() {
-    let budget = ContentBudget::new(16, 100);
+    let budget = request_budget();
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
         .await
         .unwrap();
-    let scripts = vec![ScriptedResponse::Events(
+    let (script, started, release) = request_gate(ScriptedResponse::Events(
         (0..5)
             .map(|_| SamplingEvent::TextDelta {
                 request_id: String::new(),
                 text: "abcd".into(),
             })
             .collect(),
-    )];
-    let (sampler, _) = scripted_handle_with_event_capacity(scripts, 1);
+    ));
+    let scripts = vec![script];
+    let (sampler, probe) = scripted_handle_with_event_capacity(scripts, 1);
     let handle = AgentHost::new_session_with_handles(
         cwd,
         AgentDefinition::builtin(),
         sampler,
-        chat,
+        chat.clone(),
         Arc::new(AtomicPermission::allow_all()),
         test_wiring(budget.clone()),
     );
-    let _events = handle.subscribe().unwrap();
+    let mut events = handle.subscribe().unwrap();
     let prompt = send_prompt(&handle, "p-lag", "lag");
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("actual lag request admitted");
+    let pressure = event_pressure(&budget, 16, 100);
+    release.notify_one();
     let outcome = timeout(Duration::from_secs(5), prompt)
         .await
         .expect("lagged turn")
@@ -622,6 +771,50 @@ async fn lagged_sampler_events_release_skipped_reservations() {
         "lag is an error, got {outcome:?}"
     );
     assert_ne!(outcome, TurnOutcome::Cancelled);
+    // Settle the actual diagnostic and completion writes by their own tokens.
+    // Keep the actual prompt body and its lease, plus the unread sampler tail.
+    let mut retained_prompt = None;
+    let mut stopped_seen = false;
+    let mut ended_seen = false;
+    timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            stopped_seen |=
+                matches!(&event, SessionEvent::Stopped { prompt_id, .. } if prompt_id == "p-lag");
+            ended_seen |=
+                matches!(&event, SessionEvent::TurnEnded { prompt_id, .. } if prompt_id == "p-lag");
+            if matches!(&event, SessionEvent::PromptStarted { .. }) {
+                retained_prompt = Some(event);
+            } else if let Some(token) = events.last_write_token() {
+                events.finish_write_token(token);
+            }
+            if stopped_seen && ended_seen {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("actual lag diagnostic/completion writes");
+    assert!(
+        matches!(&retained_prompt, Some(SessionEvent::PromptStarted { text, .. }) if text == "lag")
+    );
+    producer_idle(&probe).await;
+    drop(pressure);
+    chat.shutdown_history().await.unwrap();
+    let mut captured = probe.requests.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    let actual_request = captured.pop().unwrap();
+    assert!(actual_request.belongs_to(&budget));
+    assert!(context_text(&actual_request).contains("lag"));
+    drop(captured);
+    let retained = budget.snapshot();
+    drop(actual_request);
+    let retired = budget.snapshot();
+    assert!(
+        retained.bytes > retired.bytes,
+        "dropping actual last request releases its independent claim: {retained:?} -> {retired:?}"
+    );
+    assert!(retained.items > retired.items);
+    eprintln!("lag actual request retirement {retained:?} -> {retired:?}");
     assert_eq!(
         budget.snapshot().bytes,
         4 + "lag".len(),
@@ -634,7 +827,7 @@ async fn lagged_sampler_events_release_skipped_reservations() {
 
 #[tokio::test]
 async fn reliable_tool_output_budget_is_resource_error_not_cancel() {
-    let budget = ContentBudget::new(32, 64);
+    let budget = request_budget();
     let scripts = vec![
         completed_with_calls(vec![tool_call(
             "bash-1",
@@ -643,9 +836,33 @@ async fn reliable_tool_output_budget_is_resource_error_not_cancel() {
         )]),
         completed_text("after-tool"),
     ];
-    let (handle, probe, _) = spawn_reliable(budget, scripts).await;
+    let mut scripts = scripts;
+    let (first, started, release) = request_gate(scripts.remove(0));
+    scripts.insert(0, first);
+    let (handle, probe, _) = spawn_reliable(budget.clone(), scripts).await;
     let mut events = handle.subscribe().unwrap();
+    let lock = handle.file_op_lock().unwrap();
+    let tool_gate = lock.wait_for_exclusive().await;
     let outcome_rx = send_prompt(&handle, "p-budget", "run it");
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("actual tool request admitted");
+    release.notify_one();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let event = events.recv().await.expect("real tool preparation");
+            let prepared =
+                matches!(&event, SessionEvent::ToolCallPrepared { name, .. } if name == "bash");
+            events.finish_write();
+            if prepared {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("native response committed; real bash blocked on file lock");
+    let pressure = event_pressure(&budget, 32, 64);
+    drop(tool_gate);
     let outcome = timeout(Duration::from_secs(5), outcome_rx)
         .await
         .expect("budget turn")
@@ -661,6 +878,7 @@ async fn reliable_tool_output_budget_is_resource_error_not_cancel() {
         "budget failure must cancel the turn before the next sample"
     );
     let mut cause = None;
+    let mut saw_tool_started = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < deadline {
         match timeout(Duration::from_millis(100), events.recv()).await {
@@ -671,11 +889,19 @@ async fn reliable_tool_output_budget_is_resource_error_not_cancel() {
                 cause = Some(stop);
                 break;
             }
+            Ok(Some(SessionEvent::ToolStarted { name, .. })) if name == "bash" => {
+                saw_tool_started = true
+            }
             Ok(Some(_)) => {}
             _ => break,
         }
     }
+    assert!(
+        saw_tool_started,
+        "actual bash must start before its 4000-byte output is rejected"
+    );
     assert_eq!(cause, Some(StopCause::Error));
+    drop(pressure);
     release_turn(&handle, "p-budget");
     handle.send(SessionCommand::Shutdown);
 }
@@ -698,8 +924,8 @@ async fn restored_epoch_binds_display_source_and_rewind_keeps_old_projection() {
         .await
         .unwrap();
     assert_eq!(chat.history_epoch().await.unwrap(), 4);
-    let budget = ContentBudget::new(64, 32 * 1024);
-    let (sampler, _) = scripted_handle(vec![
+    let budget = request_budget();
+    let scripts = vec![
         ScriptedResponse::Events(vec![
             SamplingEvent::TextDelta {
                 request_id: String::new(),
@@ -720,17 +946,43 @@ async fn restored_epoch_binds_display_source_and_rewind_keeps_old_projection() {
                 response: ConversationResponse::assistant("next", vec![]),
             },
         ]),
-    ]);
+    ];
+    let mut gated = Vec::new();
+    let mut gates = Vec::new();
+    for script in scripts {
+        let ScriptedResponse::Events(mut response_events) = script else {
+            unreachable!()
+        };
+        let completion = response_events.pop().unwrap();
+        response_events.push(SamplingEvent::StreamStarted {
+            request_id: String::new(),
+        });
+        let complete = Arc::new(tokio::sync::Notify::new());
+        let (script, started, release) = request_gate(ScriptedResponse::PreludeGate(PreludeGate {
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: complete.clone(),
+            prelude: response_events,
+            events: vec![completion],
+        }));
+        gated.push(script);
+        gates.push((started, release, complete));
+    }
+    let (sampler, _) = scripted_handle(gated);
     let handle = AgentHost::new_session_with_handles(
         cwd.clone(),
         AgentDefinition::builtin(),
         sampler,
         chat.clone(),
         Arc::new(AtomicPermission::allow_all()),
-        test_wiring(budget),
+        test_wiring(budget.clone()),
     );
     let mut events = handle.subscribe().unwrap();
     let first = send_prompt(&handle, "p-epoch", "hello");
+    timeout(Duration::from_secs(2), gates[0].0.notified())
+        .await
+        .expect("restored actual request admitted");
+    let first_pressure = event_pressure(&budget, 64, 32 * 1024);
+    gates[0].1.notify_one();
     let first_epoch = timeout(Duration::from_secs(5), async {
         loop {
             match events.recv().await {
@@ -746,6 +998,8 @@ async fn restored_epoch_binds_display_source_and_rewind_keeps_old_projection() {
         first_epoch, 4,
         "restored history epoch must bind the live source"
     );
+    drop(first_pressure);
+    gates[0].2.notify_one();
     let first_outcome = timeout(Duration::from_secs(5), first)
         .await
         .expect("first turn")
@@ -769,6 +1023,11 @@ async fn restored_epoch_binds_display_source_and_rewind_keeps_old_projection() {
         .unwrap();
     assert_eq!(report.message, "rewound", "{report:?}");
     let second = send_prompt(&handle, "p-after", "again");
+    timeout(Duration::from_secs(2), gates[1].0.notified())
+        .await
+        .expect("rewound actual request admitted");
+    let second_pressure = event_pressure(&budget, 64, 32 * 1024);
+    gates[1].1.notify_one();
     let second_epoch = timeout(Duration::from_secs(5), async {
         loop {
             match events.recv().await {
@@ -782,6 +1041,8 @@ async fn restored_epoch_binds_display_source_and_rewind_keeps_old_projection() {
     .expect("second display source");
     assert_eq!(second_epoch, chat.history_epoch().await.unwrap());
     assert!(second_epoch > first_epoch);
+    drop(second_pressure);
+    gates[1].2.notify_one();
     let _ = timeout(Duration::from_secs(5), second).await;
     release_turn(&handle, "p-after");
     let projection_after = std::fs::read_to_string(&projection_path).unwrap_or_default();
@@ -794,8 +1055,9 @@ async fn restored_epoch_binds_display_source_and_rewind_keeps_old_projection() {
 
 #[tokio::test]
 async fn compaction_omits_refused_text_and_rewind_drops_stale_exclusion() {
-    let budget = ContentBudget::new(128, 64 * 1024);
+    let budget = request_budget();
     let summary = format!("<summary>\nkept going\n{}\n</summary>", "y".repeat(500));
+    let (summarizer, started, release) = request_gate(completed_text(&summary));
     let scripts = vec![
         completed_text("ok-a"),
         ScriptedResponse::Events(vec![SamplingEvent::Error {
@@ -805,9 +1067,9 @@ async fn compaction_omits_refused_text_and_rewind_drops_stale_exclusion() {
             },
         }]),
         completed_text("ok-b"),
-        completed_text(&summary),
+        summarizer,
     ];
-    let (handle, probe, _cwd) = spawn_reliable(budget, scripts).await;
+    let (handle, probe, _cwd) = spawn_reliable(budget.clone(), scripts).await;
     let mut events = handle.subscribe().unwrap();
     let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
     let kept = send_prompt(&handle, "p-kept", "kept-user-turn");
@@ -834,6 +1096,27 @@ async fn compaction_omits_refused_text_and_rewind_drops_stale_exclusion() {
         focus: None,
         respond_to: tx,
     });
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("actual summarizer request admitted after refusal setup");
+    let pressure = event_pressure(&budget, 128, 64 * 1024);
+    // The original boundary checks the actual compact input and exclusion.
+    // Inspect it while its real producer is blocked and original headroom held;
+    // native result/history commit is a later required-admission phase.
+    let requests = probe.captured_requests();
+    let summarizer = requests
+        .iter()
+        .find(|request| context_text(request).contains("Primary Request and Intent"))
+        .expect("actual summarizer request");
+    let summarized = context_text(summarizer);
+    assert!(
+        !summarized.contains(REFUSED_PROMPT),
+        "refused turn entered the summary input: {summarized}"
+    );
+    assert!(summarized.contains("kept-user-turn"));
+    drop(requests);
+    drop(pressure);
+    release.notify_one();
     let compact = timeout(Duration::from_secs(5), rx)
         .await
         .expect("compact")
@@ -1056,9 +1339,26 @@ async fn prompt_and_transcript_bodies_use_real_content_bytes() {
     );
 }
 
-#[tokio::test]
+// The real todo tool uses a synchronous state mutex. A separate owner holds it
+// until ToolStarted is observed; Drop always unblocks it, including on panic.
+struct TodoStoreGate {
+    unlock: Option<std::sync::mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for TodoStoreGate {
+    fn drop(&mut self) {
+        if let Some(unlock) = self.unlock.take() {
+            let _ = unlock.send(());
+        }
+        if let Some(holder) = self.holder.take() {
+            holder.join().unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reliable_tool_lifecycle_budget_is_resource_error_not_cancel() {
-    let budget = ContentBudget::new(32, 200);
+    let budget = request_budget();
     let todo = "t".repeat(800);
     let arguments = serde_json::json!({
         "todos": [{"id": "a", "content": todo, "status": "pending"}]
@@ -1068,9 +1368,45 @@ async fn reliable_tool_lifecycle_budget_is_resource_error_not_cancel() {
         completed_with_calls(vec![tool_call("todo-1", "todo_write", &arguments)]),
         completed_text("after-tool"),
     ];
-    let (handle, probe, _) = spawn_reliable(budget, scripts).await;
+    let mut scripts = scripts;
+    let (first, started, release) = request_gate(scripts.remove(0));
+    scripts.insert(0, first);
+    let (handle, probe, _) = spawn_reliable(budget.clone(), scripts).await;
     let mut events = handle.subscribe().unwrap();
+    let bridge = handle.tool_bridge().unwrap();
+    let todos = bridge.todos.clone();
+    let (locked_tx, locked_rx) = oneshot::channel();
+    let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _actual_todo_store = todos.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = unlock_rx.recv();
+    });
+    locked_rx.await.unwrap();
+    let tool_gate = TodoStoreGate {
+        unlock: Some(unlock_tx),
+        holder: Some(holder),
+    };
     let outcome_rx = send_prompt(&handle, "p-todo", "write todos");
+    timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("actual tool request admitted");
+    release.notify_one();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let event = events.recv().await.expect("actual todo lifecycle");
+            let started =
+                matches!(&event, SessionEvent::ToolStarted { name, .. } if name == "todo_write");
+            events.finish_write();
+            if started {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("actual todo tool blocked on real state mutex");
+    let pressure = event_pressure(&budget, 32, 200);
+    drop(tool_gate);
     let outcome = timeout(Duration::from_secs(5), outcome_rx)
         .await
         .expect("todo budget turn")
@@ -1100,14 +1436,20 @@ async fn reliable_tool_lifecycle_budget_is_resource_error_not_cancel() {
             _ => break,
         }
     }
+    assert_eq!(
+        bridge.todo_items().first().unwrap().content.len(),
+        800,
+        "actual todo result exists; its oversized lifecycle snapshot failed delivery"
+    );
     assert_eq!(cause, Some(StopCause::Error));
+    drop(pressure);
     release_turn(&handle, "p-todo");
     handle.send(SessionCommand::Shutdown);
 }
 
 #[tokio::test]
 async fn subagent_transcript_body_budget_ends_turn_with_error() {
-    let budget = ContentBudget::new(16, 200);
+    let budget = request_budget();
     let parent_started = Arc::new(tokio::sync::Notify::new());
     let parent_release = Arc::new(tokio::sync::Notify::new());
     let (parent_sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
@@ -1129,31 +1471,39 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
         parent_sampler,
         chat,
         Arc::new(AtomicPermission::allow_all()),
-        test_wiring(budget).with_file_op_lock(FileOpLock::new()),
+        test_wiring(budget.clone()).with_file_op_lock(FileOpLock::new()),
     );
     let parent = SubagentParent::from_session(&handle, Arc::new(UnusedResolver)).unwrap();
     let store = SubagentStore::open(handle.session_path()).unwrap();
     let body = "t".repeat(2_000);
     let child_release = Arc::new(tokio::sync::Notify::new());
     let child_release_for_factory = child_release.clone();
+    let child_started = Arc::new(tokio::sync::Notify::new());
+    let child_go = Arc::new(tokio::sync::Notify::new());
+    let child_started_for_factory = child_started.clone();
+    let child_go_for_factory = child_go.clone();
     let factory = ChildSessionFactory::new(
         handle.permission(),
         handle.file_op_lock().unwrap(),
         store.directory().to_path_buf(),
     )
     .with_sampler_factory(move |_| {
-        let (sampler, _) = scripted_handle(vec![ScriptedResponse::PreludeGate(PreludeGate {
-            started: Arc::new(tokio::sync::Notify::new()),
-            release: child_release_for_factory.clone(),
-            prelude: vec![SamplingEvent::TextDelta {
-                request_id: String::new(),
-                text: body.clone(),
-            }],
-            events: vec![SamplingEvent::Completed {
-                request_id: String::new(),
-                response: ConversationResponse::assistant("child-done", vec![]),
-            }],
-        })]);
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::AtRequestStart {
+            started: child_started_for_factory.clone(),
+            release: child_go_for_factory.clone(),
+            response: Box::new(ScriptedResponse::PreludeGate(PreludeGate {
+                started: Arc::new(tokio::sync::Notify::new()),
+                release: child_release_for_factory.clone(),
+                prelude: vec![SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: body.clone(),
+                }],
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("child-done", vec![]),
+                }],
+            })),
+        }]);
         sampler
     });
     let manager = SubagentManager::new(parent, factory, SubagentBoot::empty(store));
@@ -1170,6 +1520,11 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
     .expect("spawn")
     .expect("child");
 
+    timeout(Duration::from_secs(2), child_started.notified())
+        .await
+        .expect("actual child request before transcript prelude");
+    let pressure = event_pressure(&budget, 16, 200);
+    child_go.notify_one();
     let mut saw_body = false;
     let mut saw_error = false;
     let mut saw_cancel = false;
@@ -1194,6 +1549,7 @@ async fn subagent_transcript_body_budget_ends_turn_with_error() {
             _ => {}
         }
     }
+    drop(pressure);
     let _ = timeout(Duration::from_secs(3), manager.shutdown()).await;
     parent_release.notify_one();
     child_release.notify_one();
@@ -1265,7 +1621,7 @@ async fn prompt_started_budget_ends_before_worker() {
 
 #[tokio::test]
 async fn prompt_queue_budget_is_not_a_successful_send() {
-    let budget = ContentBudget::new(32, 200);
+    let budget = request_budget();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let scripts = vec![ScriptedResponse::Gated {
@@ -1276,12 +1632,13 @@ async fn prompt_queue_budget_is_not_a_successful_send() {
             response: ConversationResponse::assistant("held", vec![]),
         }],
     }];
-    let (handle, probe, _) = spawn_reliable(budget, scripts).await;
+    let (handle, probe, _) = spawn_reliable(budget.clone(), scripts).await;
     let mut events = handle.subscribe().unwrap();
     let parent = send_prompt(&handle, "p-hold", "hold");
     timeout(Duration::from_secs(5), started.notified())
         .await
         .expect("parent sample started");
+    let pressure = event_pressure(&budget, 32, 200);
     let queued_text = "q".repeat(2_000);
     let queued = send_prompt(&handle, "p-queued", &queued_text);
     let queued_outcome = timeout(Duration::from_secs(2), queued).await;
@@ -1312,6 +1669,7 @@ async fn prompt_queue_budget_is_not_a_successful_send() {
             _ => break,
         }
     }
+    drop(pressure);
     handle.send(SessionCommand::Shutdown);
     assert!(
         matches!(queued_outcome, Ok(Ok(TurnOutcome::Error { .. }))),
@@ -1339,7 +1697,7 @@ async fn prompt_queue_budget_is_not_a_successful_send() {
 async fn prompt_steered_budget_is_not_a_successful_send() {
     // Early queue state is released. The lease republish stays charged, so a
     // second copy of the steered text does not fit.
-    let budget = ContentBudget::new(64, 500);
+    let budget = request_budget();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let scripts = vec![
@@ -1353,7 +1711,19 @@ async fn prompt_steered_budget_is_not_a_successful_send() {
         },
         completed_text("after-steer"),
     ];
-    let (handle, _, _) = spawn_reliable(budget.clone(), scripts).await;
+    let (handle, probe, _) = spawn_reliable(budget.clone(), scripts).await;
+    let after_persist = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    handle.set_inject_test_pause(Some(shell::InjectTestPause {
+        after_lease: None,
+        after_persist: Some(after_persist.clone()),
+        after_empty_lease: None,
+        after_usage: None,
+        resume: resume.clone(),
+    }));
+    let resolving = Arc::new(tokio::sync::Notify::new());
+    let resolve = Arc::new(tokio::sync::Notify::new());
+    handle.set_steer_resolve_test_hold(resolving.clone(), resolve.clone());
     let mut events = handle.subscribe().unwrap();
     let parent = send_prompt(&handle, "p-run", "run");
     timeout(Duration::from_secs(5), started.notified())
@@ -1379,6 +1749,7 @@ async fn prompt_steered_budget_is_not_a_successful_send() {
         }
     }
     let running_key = running_key.expect("running turn key");
+    let setup_pressure = event_pressure(&budget, 64, 500);
     // Both independent setup owners coexist in the actor's synchronous batch:
     // PromptQueued preview 80 + queue text 320 + queue preview 80 = 480 <= 500.
     // The original 400 setup was already 560 > 500 before reaching the
@@ -1418,7 +1789,44 @@ async fn prompt_steered_budget_is_not_a_successful_send() {
         saw_queue_body,
         "the steer must be queued inside the budget before PromptSteered is sent"
     );
+    drop(setup_pressure);
     release.notify_one();
+    timeout(Duration::from_secs(2), after_persist.notified())
+        .await
+        .expect("real steer lease and native interjection persisted");
+    // Only this actual lease republish remains unacknowledged: 320 body + 80
+    // preview = 400 bytes of the original 500-byte event allowance.
+    let mut retained_lease_queue = None;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let event = events.recv().await.expect("actual lease queue republish");
+            let leased = matches!(&event, SessionEvent::PromptQueueState { queued, .. }
+                if queued.iter().any(|row| row.text == steer_text && row.leased));
+            if leased {
+                retained_lease_queue = Some(event);
+                break;
+            }
+            if let Some(token) = events.last_write_token() {
+                events.finish_write_token(token);
+            }
+        }
+    })
+    .await
+    .expect("actual leased queue body before successful receipt");
+    resume.notify_one();
+    timeout(Duration::from_secs(2), resolving.notified())
+        .await
+        .expect("actual receipt producer holds resolved lease");
+    let before_resolution = budget.snapshot();
+    let pressure = event_pressure(&budget, 64 - 1, 500 - (320 + 80));
+    assert_eq!(
+        budget.snapshot().max_bytes - budget.snapshot().bytes + 320 + 80,
+        500
+    );
+    eprintln!(
+        "steer held lease 1 item/400 bytes original total=64/500 baseline={before_resolution:?}"
+    );
+    resolve.notify_one();
     let mut saw_steered_event = false;
     let steer_outcome = timeout(Duration::from_secs(5), async {
         loop {
@@ -1459,7 +1867,11 @@ async fn prompt_steered_budget_is_not_a_successful_send() {
         "PromptSteered budget failure was treated as TurnOutcome::Steered, got {steer_outcome:?}"
     );
     assert!(!matches!(steer_outcome, TurnOutcome::Steered { .. }));
-    drop((events, handle));
+    producer_idle(&probe).await;
+    probe.requests.lock().unwrap().clear();
+    drop(pressure);
+    handle.shutdown_history().await.unwrap();
+    drop((retained_lease_queue, events, handle));
     assert_eq!(budget.snapshot().bytes, 0);
     assert_eq!(budget.snapshot().items, 0);
 }
@@ -1472,7 +1884,7 @@ async fn subagent_updated_budget_ends_child_with_error() {
     // activity name and task line, so it does not fit once ToolStarted is held.
     // Slack covers a short ToolFinished preview after ToolStarted is released.
     let summary = format!("{description}\n$ {command}");
-    let budget = ContentBudget::new(64, summary.len() + 80);
+    let budget = request_budget();
     let summary_len = summary.len();
     let parent_started = Arc::new(tokio::sync::Notify::new());
     let parent_release = Arc::new(tokio::sync::Notify::new());
@@ -1569,11 +1981,10 @@ async fn subagent_updated_budget_ends_child_with_error() {
         saw_prepared,
         "child tool preparation must be visible before the status snapshot"
     );
-    assert_eq!(
-        budget.snapshot().bytes,
-        0,
-        "earlier reservations must be released before ToolStarted so only SubagentUpdated overflows"
-    );
+    // The parent/child actual requests remain paid. Retire all earlier event
+    // writes above, then restore exactly the original 64/270 event allowance
+    // while the real tool is still blocked by its exclusive file-op lock.
+    let pressure = event_pressure(&budget, 64, summary.len() + 80);
     drop(guard);
 
     let mut saw_update = false;
@@ -1616,6 +2027,7 @@ async fn subagent_updated_budget_ends_child_with_error() {
             _ => {}
         }
     }
+    drop(pressure);
     let _ = timeout(Duration::from_secs(3), manager.shutdown()).await;
     parent_release.notify_one();
     let _ = timeout(Duration::from_secs(2), parent_turn).await;
@@ -1638,7 +2050,7 @@ async fn subagent_updated_budget_ends_child_with_error() {
 
 #[tokio::test]
 async fn refused_turn_usage_does_not_restore_excluded_text() {
-    let budget = ContentBudget::new(64, 32 * 1024);
+    let budget = request_budget();
     let refused = "r".repeat(400);
     let mut first = ConversationResponse::assistant("ok", vec![]);
     first.usage = Some(TokenUsage {
@@ -1658,15 +2070,33 @@ async fn refused_turn_usage_does_not_restore_excluded_text() {
             },
         }]),
     ];
-    let (handle, _, _) = spawn_reliable(budget, scripts).await;
+    let mut gated = Vec::new();
+    let mut gates = Vec::new();
+    for script in scripts {
+        let (script, started, release) = request_gate(script);
+        gated.push(script);
+        gates.push((started, release));
+    }
+    let (handle, _, _) = spawn_reliable(budget.clone(), gated).await;
     let mut events = handle.subscribe().unwrap();
     let kept = send_prompt(&handle, "p-kept", "kept");
+    timeout(Duration::from_secs(2), gates[0].0.notified())
+        .await
+        .expect("usage actual request admitted");
+    let first_pressure = event_pressure(&budget, 64, 32 * 1024);
+    gates[0].1.notify_one();
     timeout(Duration::from_secs(5), kept)
         .await
         .expect("kept turn")
         .unwrap();
+    drop(first_pressure);
     release_turn(&handle, "p-kept");
     let refused_turn = send_prompt(&handle, "p-refused", &refused);
+    timeout(Duration::from_secs(2), gates[1].0.notified())
+        .await
+        .expect("refused actual request admitted");
+    let refused_pressure = event_pressure(&budget, 64, 32 * 1024);
+    gates[1].1.notify_one();
     timeout(Duration::from_secs(5), refused_turn)
         .await
         .expect("refused turn")
@@ -1690,6 +2120,7 @@ async fn refused_turn_usage_does_not_restore_excluded_text() {
             _ => break,
         }
     }
+    drop(refused_pressure);
     release_turn(&handle, "p-refused");
     handle.send(SessionCommand::Shutdown);
     assert_eq!(cause, Some(StopCause::ProviderRefusal));
@@ -1746,8 +2177,45 @@ fn user_contains(items: &[ConversationItem], needle: &str) -> bool {
 }
 
 #[tokio::test]
+async fn native_client_sample_keeps_execution_turn_separate_from_message_id() {
+    for (turn_id, message_id) in [("same", "same"), ("internal-turn", "wire-message")] {
+        let budget = request_budget();
+        let (handle, _, _) = spawn_reliable(budget, vec![completed_text("identity done")]).await;
+        let mut events = handle.subscribe().unwrap();
+        let drain = tokio::spawn(async move {
+            while events.recv().await.is_some() {
+                events.finish_write();
+            }
+        });
+        let submission =
+            stage_client_submission(&handle.session_path(), message_id, "client body").await;
+        let (accepted, completion) = handle
+            .prompt_client(turn_id.into(), "client body".into(), submission)
+            .unwrap();
+        assert_eq!(accepted.await.unwrap().unwrap().prompt_id, turn_id);
+        let outcome = timeout(Duration::from_secs(3), completion)
+            .await
+            .unwrap()
+            .unwrap();
+        let items = handle.items().await.unwrap();
+        assert!(items.iter().any(|item| matches!(item, ConversationItem::User(user) if user.client_message.as_ref().is_some_and(|meta| meta.message_id == message_id))));
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+        drain.abort();
+        let _ = drain.await;
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed {
+                final_text: "identity done".into()
+            }
+        );
+        assert!(items.iter().any(|item| matches!(item, ConversationItem::Assistant(assistant) if assistant.display.as_ref().is_some_and(|display| display.source.owner.turn_id.as_deref() == Some(turn_id)))));
+    }
+}
+
+#[tokio::test]
 async fn holding_release_queues_prompt_skill_and_subagent() {
-    let budget = ContentBudget::new(128, 64 * 1024);
+    let budget = request_budget();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let scripts = vec![
@@ -1783,9 +2251,16 @@ async fn holding_release_queues_prompt_skill_and_subagent() {
     );
     std::mem::forget(dir);
     let mut events = handle.subscribe().unwrap();
+    let first_written = Arc::new(tokio::sync::Notify::new());
+    let written = first_written.clone();
     let drain = tokio::spawn(async move {
-        while events.recv().await.is_some() {
+        while let Some(event) = events.recv().await {
+            let first_stopped =
+                matches!(&event, SessionEvent::Stopped { prompt_id, .. } if prompt_id == "p-hold");
             events.finish_write();
+            if first_stopped {
+                written.notify_one();
+            }
         }
     });
 
@@ -1799,15 +2274,18 @@ async fn holding_release_queues_prompt_skill_and_subagent() {
         .expect("first turn")
         .unwrap();
     assert!(matches!(first_outcome, TurnOutcome::Completed { .. }));
-    let quiet = tokio::time::Instant::now() + Duration::from_secs(2);
-    while budget.snapshot().bytes != 0 && tokio::time::Instant::now() < quiet {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    timeout(Duration::from_secs(2), first_written.notified())
+        .await
+        .expect("actual first stop write settled");
+    producer_idle(&probe).await;
+    probe.requests.lock().unwrap().clear();
     assert_eq!(
-        budget.snapshot().bytes,
+        handle.pending_event_content_bytes(),
         0,
-        "first turn reservations must be released before the barrier check"
+        "first turn event reservations must retire before the held barrier"
     );
+    // The live native history remains paid; ledger zero belongs after shutdown.
+    let pressure = event_pressure(&budget, 128, 64 * 1024);
     let submits = probe.submits.load(Ordering::SeqCst);
 
     let mut prompt = send_prompt(&handle, "p-prompt", "ordinary-held");
@@ -1893,6 +2371,8 @@ async fn holding_release_queues_prompt_skill_and_subagent() {
         "client submission must not insert before ReleaseTurn"
     );
 
+    drop(pressure);
+    drop(items);
     release_turn(&handle, "p-hold");
     let prompt_outcome = timeout(Duration::from_secs(5), &mut prompt)
         .await
@@ -1946,8 +2426,70 @@ async fn holding_release_queues_prompt_skill_and_subagent() {
     let items = handle.items().await.expect("items after release");
     assert!(user_contains(&items, "subagent-held"));
     release_turn(&handle, "p-sub");
-    handle.send(SessionCommand::Shutdown);
+    drop(items);
+    handle.shutdown().await.unwrap();
     drain.abort();
+    let _ = drain.await;
+    producer_idle(&probe).await;
+    probe.requests.lock().unwrap().clear();
+    handle.shutdown_history().await.unwrap();
+    drop(handle);
+    assert_eq!(
+        budget.snapshot().bytes,
+        0,
+        "all original event and actual native owners retire after shutdown"
+    );
+    assert_eq!(budget.snapshot().items, 0);
+}
+
+#[test]
+fn native_dequeue_clears_previous_identity_without_releasing_pending_write() {
+    let budget = ContentBudget::new(32, 4096);
+    let (tx, mut rx) = session_event_channel();
+    tx.bind_identity(
+        "session",
+        "executor",
+        std::path::Path::new("session.jsonl"),
+        0,
+    );
+    let tx = tx.with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
+    tx.set_turn_generation("reliable", 1);
+    tx.send(SessionEvent::TextDelta {
+        text: "root".into(),
+    })
+    .unwrap();
+    let root_body = rx.try_recv().unwrap();
+    let root = rx.last_write_token().unwrap();
+    let root_source = rx.last_source().unwrap();
+    assert_eq!(
+        root_source.display_source().owner.turn_id.as_deref(),
+        Some("reliable")
+    );
+    assert_eq!(budget.snapshot().bytes, 4);
+
+    let tx = tx.with_policy(EventDeliveryPolicy::Native);
+    tx.send(SessionEvent::TextDelta {
+        text: "native".into(),
+    })
+    .unwrap();
+    let native_body = rx.try_recv().unwrap();
+    assert_eq!(
+        rx.last_write_token(),
+        None,
+        "a dequeue with no actual inflight has no write token"
+    );
+    assert!(
+        rx.last_source().is_none(),
+        "native dequeue must not inherit the preceding reliable source"
+    );
+    assert_eq!(
+        budget.snapshot().bytes,
+        4,
+        "clearing last identity must preserve the earlier actual pending owner"
+    );
+    rx.finish_write_token(root);
+    assert_eq!(budget.snapshot().bytes, 0);
+    drop((root_body, native_body, root_source));
 }
 
 #[tokio::test]

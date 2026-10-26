@@ -1843,8 +1843,6 @@ impl SessionEventReceiver {
     }
 
     fn detach_content(&mut self, event: &SessionEvent) {
-        let token = EventWriteToken(NEXT_EVENT_WRITE_TOKEN.fetch_add(1, Ordering::Relaxed));
-        self.last_write_token = Some(token);
         let _delivery = self
             .shared
             .closed
@@ -1858,8 +1856,14 @@ impl SessionEventReceiver {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pop_front()
         else {
+            // This dequeue has no delivery lease. Earlier pending writes still
+            // own their own tokens/source; do not attach either to this event.
+            self.last_write_token = None;
+            self.last_source = None;
             return;
         };
+        let token = EventWriteToken(NEXT_EVENT_WRITE_TOKEN.fetch_add(1, Ordering::Relaxed));
+        self.last_write_token = Some(token);
         let mut outbox = self
             .shared
             .outbox

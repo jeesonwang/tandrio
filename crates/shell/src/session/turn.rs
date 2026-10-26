@@ -1248,11 +1248,6 @@ fn append_pending_text(
         text: String::new(),
         reservations: Vec::new(),
     });
-    // An identical replay of the chunk already held is one body, not a second copy.
-    if !text.is_empty() && held.text == text {
-        drop(reservation);
-        return None;
-    }
     if let Some(reservation) = reservation {
         held.reservations.push(reservation);
     } else if let Err(()) = events.reserve_content(1, text.len()).map(|reservation| {

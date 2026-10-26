@@ -1177,6 +1177,16 @@ impl SessionActor {
         let Some(mut lease) = self.active_leases.remove(&lease_id) else {
             return false;
         };
+        let hold = self
+            .hub
+            .steer_resolve_hold
+            .lock()
+            .expect("steer resolve hold")
+            .take();
+        if let Some((started, release)) = hold {
+            started.notify_one();
+            release.notified().await;
+        }
         let target = &lease.target;
         let persisted: std::collections::HashSet<String> =
             persisted_prompt_ids.into_iter().collect();

@@ -20,6 +20,12 @@ pub enum ScriptedResponse {
         reason: String,
     },
     PreludeGate(PreludeGate),
+    /// Test-only real producer barrier before any response (including prelude).
+    AtRequestStart {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        response: Box<ScriptedResponse>,
+    },
     /// Test-only: notify `started` (keeping the permit), then wait for `release` or cancel.
     Gated {
         started: Arc<Notify>,
@@ -33,12 +39,24 @@ pub struct ScriptedProbe {
     pub submits: Arc<AtomicU32>,
     pub subscriptions: Arc<AtomicU32>,
     pub active_requests: Arc<AtomicU32>,
+    request_finished: Arc<Notify>,
     pub requests: Arc<Mutex<Vec<RequestPayload>>>,
     /// When set, `UpdateEndpoint` acks `sampler channel closed` and does not apply.
     pub reject_endpoint_updates: Arc<AtomicBool>,
 }
 
 impl ScriptedProbe {
+    /// Completes only after the actual run_script future and its request owner drop.
+    pub async fn wait_until_idle(&self) {
+        loop {
+            let finished = self.request_finished.notified();
+            if self.active_requests.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            finished.await;
+        }
+    }
+
     pub fn captured_requests(&self) -> Vec<RequestPayload> {
         self.requests.lock().expect("scripted requests").clone()
     }
@@ -99,6 +117,7 @@ fn scripted_handle_inner(
         submits: submits.clone(),
         subscriptions: subscriptions.clone(),
         active_requests: active_requests.clone(),
+        request_finished: Arc::new(Notify::new()),
         requests: requests.clone(),
         reject_endpoint_updates: reject_endpoint_updates.clone(),
     };
@@ -160,6 +179,7 @@ async fn scripted_actor(
     let ScriptedProbe {
         submits,
         active_requests,
+        request_finished,
         requests,
         reject_endpoint_updates,
         ..
@@ -192,9 +212,11 @@ async fn scripted_actor(
                 let cmd_tx = cmd_tx.clone();
                 let active_requests = active_requests.clone();
                 let finished_id = request_id.clone();
+                let request_finished = request_finished.clone();
                 tokio::spawn(async move {
                     run_script(script, request_id, request, cancel, event_tx).await;
                     active_requests.fetch_sub(1, Ordering::SeqCst);
+                    request_finished.notify_waiters();
                     let _ = cmd_tx.send(SamplerCommand::RequestFinished {
                         request_id: finished_id,
                     });
@@ -240,7 +262,7 @@ async fn scripted_actor(
 }
 
 async fn run_script(
-    script: Option<ScriptedResponse>,
+    mut script: Option<ScriptedResponse>,
     request_id: String,
     _request: RequestPayload,
     cancel: CancellationToken,
@@ -254,7 +276,27 @@ async fn run_script(
         return;
     }
 
+    // Unwrap only after the actual paid request reached its producer task.
+    while let Some(ScriptedResponse::AtRequestStart {
+        started,
+        release,
+        response,
+    }) = script
+    {
+        started.notify_one();
+        tokio::select! {
+            _ = release.notified() => script = Some(*response),
+            _ = cancel.cancelled() => {
+                let _ = event_tx.send(SamplingEvent::Error {
+                    request_id,
+                    error: SamplingError::Cancelled,
+                });
+                return;
+            }
+        }
+    }
     match script {
+        Some(ScriptedResponse::AtRequestStart { .. }) => unreachable!("request gates unwrapped"),
         Some(ScriptedResponse::Events(events)) => {
             for ev in events {
                 if cancel.is_cancelled() {

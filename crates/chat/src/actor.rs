@@ -1957,6 +1957,45 @@ fn uncovered_notice_tokens(items: &[ConversationItem], covered_seq: u64) -> u64 
     total
 }
 
+fn valid_native_sample_display(
+    item: &ConversationItem,
+    path: &std::path::Path,
+    epoch: u64,
+    sampled_items: &[ConversationItem],
+    boundary: &crate::model_context::ModelContextBoundary,
+) -> bool {
+    let ConversationItem::Assistant(assistant) = item else {
+        return true;
+    };
+    let Some(display) = &assistant.display else {
+        return true;
+    };
+    if display.id.is_empty()
+        || display.source.history_epoch != epoch
+        || path.file_stem().and_then(|stem| stem.to_str())
+            != Some(display.source.owner.session_id.as_str())
+    {
+        return false;
+    }
+    let execution_index = sampled_items.iter().rev().find_map(|item| match item {
+        ConversationItem::User(user) if !user.interjection => user.prompt_index,
+        _ => None,
+    });
+    let Some(execution_index) = execution_index else {
+        // Compaction/legacy histories can have no indexed execution User.
+        // Preserve their existing scope + full anchor transaction checks; this
+        // compatibility branch does not provide an independent turn proof.
+        return true;
+    };
+    display
+        .source
+        .owner
+        .turn_id
+        .as_deref()
+        .and_then(|turn| boundary.associated_prompt_index(turn))
+        == Some(execution_index)
+}
+
 pub(crate) fn valid_native_display(item: &ConversationItem, path: &std::path::Path, epoch: u64, items: &[ConversationItem]) -> bool {
     let ConversationItem::Assistant(a) = item else { return true; };
     let Some(d) = &a.display else { return true; };
@@ -2158,7 +2197,14 @@ async fn commit_sample(
         return Err(ChatError::ConcurrentMutation);
     }
     if let Some(path) = persistence.session_path() {
-        if response_items.iter().any(|item| !valid_native_display(item, path, history_epoch, items)) { return Err(ChatError::ConcurrentMutation); }
+        // The anchor was checked above. Appended receipted native occurrences
+        // cannot replace the execution User that this actual sample observed.
+        let sampled_items = &items[..usize::try_from(anchor.item_count).expect("checked sample anchor")];
+        if response_items.iter().any(|item| {
+            !valid_native_sample_display(item, path, history_epoch, sampled_items, boundary)
+        }) {
+            return Err(ChatError::ConcurrentMutation);
+        }
     }
     let turn_start = items.iter().rposition(|item| matches!(item, ConversationItem::User(_))).map_or(0, |i| i + 1);
     let next_ordinal = items[turn_start..].iter().chain(response_items.iter()).filter(|item| matches!(item, ConversationItem::Assistant(_))).count() as u64;

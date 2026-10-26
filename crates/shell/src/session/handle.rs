@@ -301,6 +301,20 @@ impl SessionHandle {
         self
     }
 
+    /// One-shot integration fixture barrier at the actual receipt producer.
+    #[doc(hidden)]
+    pub fn set_steer_resolve_test_hold(
+        &self,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) {
+        *self
+            .hub
+            .steer_resolve_hold
+            .lock()
+            .expect("steer resolve hold") = Some((started, release));
+    }
+
     pub fn set_inject_test_pause(&self, pause: Option<InjectTestPause>) {
         *self.inject_pause.lock().expect("inject pause") = pause;
     }

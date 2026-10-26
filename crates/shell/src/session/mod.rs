@@ -354,6 +354,7 @@ impl AdmissionMirror {
 }
 
 type PromptStartedHook = Arc<dyn Fn(&str) + Send + Sync>;
+type SteerResolveTestHold = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 pub type DisabledProviderReader = dyn Fn(&mut dyn FnMut(&BTreeSet<String>)) + Send + Sync;
 
@@ -364,6 +365,7 @@ pub(crate) struct SessionHub {
     pub notices: Arc<NoticeBoard>,
     pub notice_hold: Arc<Mutex<Option<NoticePublishHold>>>,
     pub announce_hold: Arc<Mutex<Option<NoticeAnnounceHold>>>,
+    pub steer_resolve_hold: Arc<Mutex<Option<SteerResolveTestHold>>>,
     pub last_accepted: Arc<Mutex<Option<String>>>,
     pub admission: Arc<AdmissionMirror>,
     pub queue_preview: Arc<Mutex<Arc<QueuePreviews>>>,
@@ -383,6 +385,7 @@ impl SessionHub {
             notices: Arc::new(NoticeBoard::new()),
             notice_hold: Arc::new(Mutex::new(None)),
             announce_hold: Arc::new(Mutex::new(None)),
+            steer_resolve_hold: Arc::new(Mutex::new(None)),
             last_accepted: Arc::new(Mutex::new(None)),
             admission: Arc::new(AdmissionMirror::new()),
             queue_preview: Arc::new(Mutex::new(Arc::new(QueuePreviews { rows: Vec::new(), _funding: None }))),
