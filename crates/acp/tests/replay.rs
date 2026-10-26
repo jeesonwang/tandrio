@@ -623,7 +623,8 @@ async fn partial_multi_history(remove_third: bool, remove_second: bool) {
     assert!(closed.get("result").is_some());
     let path = chat::projection_path(&handle.session_path());
     let rows = std::fs::read_to_string(&path).unwrap();
-    let mut assistant_ids = Vec::new();
+    let assistant_ids = std::fs::read_to_string(handle.session_path()).unwrap().lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|row| row["type"] == "assistant" && row["display"]["id"].is_string()).map(|row| row["display"]["id"].as_str().expect("actual committed native identity").to_string()).collect::<Vec<_>>();
     let mut tool_ids = Vec::new();
     let mut output = Vec::new();
     let parsed = rows
@@ -632,14 +633,6 @@ async fn partial_multi_history(remove_third: bool, remove_second: bool) {
         .collect::<Vec<_>>();
     for row in &parsed {
         let payload = &row["payload"];
-        if payload["nativeProjection"]["kind"] == "assistant" {
-            assistant_ids.push(
-                payload["nativeProjection"]["displayId"]
-                    .as_str()
-                    .unwrap()
-                    .to_string(),
-            );
-        }
         if payload["nativeProjection"]["kind"] == "tool" {
             tool_ids.push(
                 payload["nativeProjection"]["displayId"]
@@ -957,12 +950,8 @@ async fn missing_final_body_keeps_public_thought_and_plan_predecessors_in_order(
             assert!(closed.get("result").is_some(), "{closed}");
         }
         if !multiple {
-            let native = persisted
-                .iter()
-                .find(|row| row["payload"]["nativeProjection"]["kind"] == "assistant")
-                .unwrap();
-            let source: protocol::DisplaySource =
-                serde_json::from_value(native["source"].clone()).unwrap();
+            let native = std::fs::read_to_string(handles.lock().unwrap()[0].session_path()).unwrap().lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).find(|row| row["type"] == "assistant" && row["display"]["source"].is_object()).unwrap();
+            let source: protocol::DisplaySource = serde_json::from_value(native["display"]["source"].clone()).unwrap();
             chat::ProjectionJournal::open(&handles.lock().unwrap()[0].session_path()).unwrap().append_public(protocol::DisplayKind::Plan,source,json!({"acpPublic":1,"flavor":1,"displayId":null,"beforeAssistantOrdinal":1,"update":{"sessionUpdate":"plan","entries":[{"content":"public background plan after final native","priority":"medium","status":"pending"}]}})).unwrap();
             let before = rig.trace().frames.len();
             let loaded = rig

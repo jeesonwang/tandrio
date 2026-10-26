@@ -157,7 +157,8 @@ pub(crate) enum ChatCommand {
         response_items: Vec<ConversationItem>,
         usage: TokenUsage,
         extension_context: String,
-        reply: oneshot::Sender<ChatResult<()>>,
+        display_content: Option<protocol::ContentReservation>,
+        reply: oneshot::Sender<ChatResult<u64>>,
     },
     AppendClientUser {
         item: UserItem,

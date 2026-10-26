@@ -927,6 +927,7 @@ async fn seed_user_turns(chat: &ChatStateHandle, n: usize) {
             content: format!("a{i}"),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();
@@ -1009,6 +1010,7 @@ async fn seed_user_turns_with(chat: &ChatStateHandle, n: usize, assistant_conten
             content: assistant_content.to_string(),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();
@@ -2053,6 +2055,7 @@ async fn manual_compact_one_user_with_tools_replaces_history() {
         content: String::new(),
         tool_calls: vec![tool_call("c1", "bash", "{}")],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -2097,6 +2100,7 @@ async fn fit_shrinks_working_tail_when_assembled_exceeds_window() {
         content: String::new(),
         tool_calls: vec![tool_call("c1", "bash", "{}")],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -2175,6 +2179,7 @@ async fn compact_skips_verbatim_sample_when_estimate_exceeds_window() {
         content: String::new(),
         tool_calls: vec![tool_call("c1", "bash", "{}")],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -2221,6 +2226,7 @@ async fn compact_overflow_steps_verbatim_to_fitted() {
         content: String::new(),
         tool_calls: vec![tool_call("c-old", "bash", "{}")],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -2232,6 +2238,7 @@ async fn compact_overflow_steps_verbatim_to_fitted() {
         content: String::new(),
         tool_calls: vec![tool_call("c-keep", "bash", "{}")],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -2300,6 +2307,7 @@ async fn compact_response_with_tool_calls_is_not_executed() {
         content: String::new(),
         tool_calls: vec![tool_call("c1", "bash", "{}")],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();

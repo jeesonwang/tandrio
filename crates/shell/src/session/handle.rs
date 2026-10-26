@@ -935,6 +935,10 @@ impl SessionHandle {
         self.chat.as_ref().ok_or(chat::ChatError::ActorClosed)?.prepare_native_assistant(text, budget)
     }
 
+    pub fn prepare_native_assistant_display(&self, text: &str, display: &protocol::NativeAssistantDisplay, budget: &Arc<protocol::ContentBudget>) -> chat::ChatResult<chat::NativeAppendRequest> {
+        self.chat.as_ref().ok_or(chat::ChatError::ActorClosed)?.prepare_native_assistant_display(text, display, budget)
+    }
+
     pub async fn push_item(&self, item: ConversationItem) -> Result<(), String> {
         let chat = self
             .chat

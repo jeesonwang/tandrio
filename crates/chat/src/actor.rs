@@ -916,11 +916,12 @@ pub(crate) async fn run(
                 response_items,
                 usage,
                 extension_context: context,
+                display_content,
                 reply,
             } => {
                 extension_context = context.clone();
-                let _ = reply.send(
-                    commit_sample(
+                let display_bytes = crate::native_append::NativeHistoryOwner::display_storage_bytes(&response_items);
+                let result = commit_sample(
                         &mut persistence,
                         &mut items,
                         &mut ledger,
@@ -935,9 +936,15 @@ pub(crate) async fn run(
                         response_items,
                         usage,
                         &context,
-                    )
-                    .await,
-                );
+                        &native_history_owners,
+                    ).await;
+                // A failed meta/rollback may leave an uncertain committed row.
+                // Conservatively retain its prepaid metadata until close too.
+                if let Some(mut content) = display_content {
+                    let retained = if result.is_ok() { content.split(0, display_bytes).expect("native display storage was prepaid") } else { content };
+                    native_history_owners.push(crate::native_append::NativeHistoryOwner::display(retained));
+                }
+                let _ = reply.send(result);
             }
         }
     }
@@ -1901,7 +1908,15 @@ fn uncovered_notice_tokens(items: &[ConversationItem], covered_seq: u64) -> u64 
     total
 }
 
-fn anchor_matches(items: &[ConversationItem], anchor: &RequestAnchor, history_epoch: u64) -> bool {
+pub(crate) fn valid_native_display(item: &ConversationItem, path: &std::path::Path, epoch: u64, items: &[ConversationItem]) -> bool {
+    let ConversationItem::Assistant(a) = item else { return true; };
+    let Some(d) = &a.display else { return true; };
+    if d.id.is_empty() || d.source.history_epoch != epoch || path.file_stem().and_then(|s| s.to_str()) != Some(d.source.owner.session_id.as_str()) { return false; }
+    let turn = items.iter().rev().find_map(|item| if let ConversationItem::User(u) = item { Some(u.client_message.as_ref().map(|m| m.message_id.as_str())) } else { None }).flatten();
+    turn.is_none_or(|turn| d.source.owner.turn_id.as_deref() == Some(turn))
+}
+
+fn anchor_matches(items: &[ConversationItem], anchor: &RequestAnchor, history_epoch: u64, native_owners: &[crate::native_append::NativeHistoryOwner]) -> bool {
     if anchor.history_epoch != history_epoch {
         return false;
     }
@@ -1911,8 +1926,8 @@ fn anchor_matches(items: &[ConversationItem], anchor: &RequestAnchor, history_ep
     if count > items.len() {
         return false;
     }
-    items[count..].iter().all(|item| {
-        matches!(
+    items[count..].iter().enumerate().all(|(offset, item)| {
+        native_owners.iter().any(|owner| owner.proves(history_epoch, count + offset, item)) || matches!(
             item,
             ConversationItem::SubagentNotice(_)
                 | ConversationItem::Route(_)
@@ -2086,12 +2101,18 @@ async fn commit_sample(
     response_items: Vec<ConversationItem>,
     usage: TokenUsage,
     extension_context: &str,
-) -> ChatResult<()> {
+    native_owners: &[crate::native_append::NativeHistoryOwner],
+) -> ChatResult<u64> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    if !anchor_matches(items, &anchor, history_epoch) {
+    if !anchor_matches(items, &anchor, history_epoch, native_owners) {
         return Err(ChatError::ConcurrentMutation);
     }
+    if let Some(path) = persistence.session_path() {
+        if response_items.iter().any(|item| !valid_native_display(item, path, history_epoch, items)) { return Err(ChatError::ConcurrentMutation); }
+    }
+    let turn_start = items.iter().rposition(|item| matches!(item, ConversationItem::User(_))).map_or(0, |i| i + 1);
+    let next_ordinal = items[turn_start..].iter().chain(response_items.iter()).filter(|item| matches!(item, ConversationItem::Assistant(_))).count() as u64;
     let previous_items = items.clone();
     let previous_ledger = ledger.clone();
     if !response_items.is_empty() {
@@ -2173,7 +2194,7 @@ async fn commit_sample(
             return Err(ChatError::PersistenceFailed(error.to_string()));
         }
     }
-    Ok(())
+    Ok(next_ordinal)
 }
 
 fn compaction_receipt(epoch: u64, items: Vec<ConversationItem>) -> CommittedCompaction {

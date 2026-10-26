@@ -163,4 +163,4 @@ pub use session_transactions::{
     ForkNativeIdentity, ForkedSession, SessionTransactions,
 };
 
-pub use native_append::{native_assistant_append_bound, NativeAppendError, NativeAppendPhase, NativeAppendReceipt, NativeAppendRequest, NativeAppendResult};
+pub use native_append::{native_fallback_display_id, native_fallback_identity_bound, NATIVE_FALLBACK_DISPLAY_ID_BYTES,native_assistant_display_bound, native_display_bytes,native_assistant_append_bound, NativeAppendError, NativeAppendPhase, NativeAppendReceipt, NativeAppendRequest, NativeAppendResult};

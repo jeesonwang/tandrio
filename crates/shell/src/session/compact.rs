@@ -2295,6 +2295,7 @@ mod tests {
                 content: assistant_content.to_string(),
                 tool_calls: vec![],
                 created_at: None,
+                display: None,
             })
             .await
             .unwrap();
@@ -2321,6 +2322,7 @@ mod tests {
             content: "a1".into(),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();
@@ -2375,6 +2377,7 @@ mod tests {
             content: "a1".into(),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();
@@ -2534,6 +2537,7 @@ mod tests {
             content: "a1".into(),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();
@@ -2549,6 +2553,7 @@ mod tests {
             content: "a2".into(),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();
@@ -2643,6 +2648,7 @@ mod tests {
             content: "a1".into(),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();
@@ -2749,6 +2755,7 @@ mod tests {
             content: "a1".into(),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();
@@ -2763,6 +2770,7 @@ mod tests {
             content: "a2".into(),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();
@@ -2854,6 +2862,7 @@ mod tests {
             content: "a1".into(),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();

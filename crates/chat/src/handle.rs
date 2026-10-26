@@ -411,7 +411,12 @@ impl ChatStateHandle {
 
     pub fn prepare_native_assistant(&self, text: &str, budget: &Arc<protocol::ContentBudget>) -> ChatResult<crate::NativeAppendRequest> {
         if self.persistent_path.is_none() { return Err(ChatError::AtomicBatchUnsupported); }
-        crate::NativeAppendRequest::prepare(self.cmd_tx.clone(), text, budget)
+        crate::NativeAppendRequest::prepare(self.cmd_tx.clone(), text, budget, None)
+    }
+
+    pub fn prepare_native_assistant_display(&self, text: &str, display: &protocol::NativeAssistantDisplay, budget: &Arc<protocol::ContentBudget>) -> ChatResult<crate::NativeAppendRequest> {
+        if self.persistent_path.is_none() { return Err(ChatError::AtomicBatchUnsupported); }
+        crate::NativeAppendRequest::prepare(self.cmd_tx.clone(), text, budget, Some(display))
     }
 
     pub async fn push_item(&self, item: ConversationItem) -> ChatResult<()> {
@@ -682,9 +687,15 @@ impl ChatStateHandle {
         usage: TokenUsage,
         extension_context: &str,
     ) -> ChatResult<()> {
+        self.commit_sample_display(anchor, response_items, usage, extension_context, None).await.map(|_| ())
+    }
+
+    pub async fn commit_sample_display(&self, anchor: RequestAnchor, response_items: Vec<ConversationItem>, usage: TokenUsage,
+        extension_context: &str, display_content: Option<protocol::ContentReservation>) -> ChatResult<u64> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::CommitSample {
+                display_content,
                 anchor,
                 response_items,
                 usage,
@@ -1364,6 +1375,7 @@ mod tests {
             content: "unrecorded".into(),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();

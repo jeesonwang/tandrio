@@ -13,6 +13,24 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use crate::{commands::ChatCommand, persist, ChatError, ChatResult};
 
 const SCAN_BYTES: usize = 8192;
+pub const NATIVE_FALLBACK_DISPLAY_ID_BYTES: usize = "fallback-".len() + 36;
+pub fn native_fallback_display_id() -> String {
+    use std::fmt::Write;
+    let mut id = String::with_capacity(NATIVE_FALLBACK_DISPLAY_ID_BYTES);
+    write!(&mut id, "fallback-{}", uuid::Uuid::now_v7()).expect("String write");
+    id
+}
+/// Original native metadata/encoding plus the ACP temporary display/source
+/// copy. Pending entry ID storage is separately included in its root slot.
+pub fn native_fallback_identity_bound(source_bytes: usize) -> usize {
+    source_bytes
+        .saturating_add(NATIVE_FALLBACK_DISPLAY_ID_BYTES)
+        .saturating_mul(8)
+        .saturating_add(1024)
+        .saturating_add(source_bytes)
+        .saturating_add(NATIVE_FALLBACK_DISPLAY_ID_BYTES)
+        .saturating_add(std::mem::size_of::<protocol::NativeAssistantDisplay>())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -77,9 +95,60 @@ pub(crate) struct NativeAppendState {
 /// separate history-container migration; no fingerprint or retry map is used.
 pub(crate) struct NativeHistoryOwner {
     _content: ContentReservation,
+    occurrence: Option<(NativeAppendReceipt, [u8; 32])>,
+}
+impl NativeHistoryOwner {
+    pub(crate) fn display(content: ContentReservation) -> Self {
+        Self {
+            _content: content,
+            occurrence: None,
+        }
+    }
+    pub(crate) fn display_storage_bytes(items: &[ConversationItem]) -> usize {
+        items
+            .iter()
+            .filter_map(|item| {
+                if let ConversationItem::Assistant(a) = item {
+                    a.display.as_ref()
+                } else {
+                    None
+                }
+            })
+            .fold(0usize, |sum, d| {
+                sum.saturating_add(native_display_bytes(d))
+                    .saturating_add(std::mem::size_of::<protocol::NativeAssistantDisplay>())
+            })
+            .saturating_add(4 * std::mem::size_of::<Self>())
+    }
+    pub(crate) fn proves(&self, epoch: u64, index: usize, item: &ConversationItem) -> bool {
+        self.occurrence.is_some_and(|(r, digest)| {
+            r.history_epoch == epoch && r.item_index == index && native_item_digest(item) == digest
+        })
+    }
 }
 
-fn assistant_digest(item: &protocol::AssistantItem) -> [u8; 32] {
+pub fn native_display_bytes(display: &protocol::NativeAssistantDisplay) -> usize {
+    display
+        .id
+        .len()
+        .saturating_add(display.source.owner.session_id.len())
+        .saturating_add(
+            display
+                .source
+                .owner
+                .executor_id
+                .as_ref()
+                .map_or(0, String::len),
+        )
+        .saturating_add(display.source.owner.turn_id.as_ref().map_or(0, String::len))
+}
+pub fn native_assistant_display_bound(display: &protocol::NativeAssistantDisplay) -> usize {
+    native_display_bytes(display)
+        .saturating_mul(8)
+        .saturating_add(1024)
+}
+
+pub(crate) fn assistant_digest(item: &protocol::AssistantItem) -> [u8; 32] {
     struct HashWriter(Sha256);
     impl Write for HashWriter {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -93,6 +162,22 @@ fn assistant_digest(item: &protocol::AssistantItem) -> [u8; 32] {
     let mut writer = HashWriter(Sha256::new());
     serde_json::to_writer(&mut writer, &(&item.content, &item.tool_calls))
         .expect("assistant projection is serializable");
+    writer.0.finalize().into()
+}
+
+fn native_item_digest(item: &ConversationItem) -> [u8; 32] {
+    struct HashWriter(Sha256);
+    impl Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, item).expect("assistant projection is serializable");
     writer.0.finalize().into()
 }
 
@@ -158,14 +243,23 @@ impl NativeAppendRequest {
         sender: mpsc::UnboundedSender<ChatCommand>,
         text: &str,
         budget: &Arc<ContentBudget>,
+        display: Option<&protocol::NativeAssistantDisplay>,
     ) -> ChatResult<Self> {
         let content = budget
-            .try_reserve(1, native_assistant_append_bound(text.len()))
+            .try_reserve(
+                1,
+                native_assistant_append_bound(text.len())
+                    .saturating_add(display.map_or(0, native_assistant_display_bound)),
+            )
             .map_err(|_| ChatError::ContentBudgetExceeded)?;
         let phase = Arc::new(AtomicU8::new(NativeAppendPhase::Prepared as u8));
+        let mut item = ConversationItem::assistant(text.to_owned(), vec![]);
+        if let ConversationItem::Assistant(a) = &mut item {
+            a.display = display.cloned();
+        }
         Ok(Self {
             state: Arc::new(Mutex::new(NativeAppendState {
-                item: Some(ConversationItem::assistant(text.to_owned(), vec![])),
+                item: Some(item),
                 row: Vec::new(),
                 boundary: None,
                 receipt: None,
@@ -285,6 +379,14 @@ impl NativeAppendState {
             return Err(AttemptError::Foreign);
         }
         if self.boundary.is_none() {
+            if !super::actor::valid_native_display(
+                self.item.as_ref().expect("uncommitted item"),
+                path,
+                history_epoch,
+                items,
+            ) {
+                return Err(AttemptError::Foreign);
+            }
             let item = self.item.as_mut().expect("uncommitted item");
             super::actor::stamp_created_at(item);
             let mut count = CountBytes(0);
@@ -412,7 +514,12 @@ impl NativeAppendState {
             .saturating_add(assistant.created_at.as_ref().map_or(0, String::capacity))
             .saturating_add(std::mem::size_of::<ConversationItem>())
             .saturating_add(4 * std::mem::size_of::<NativeHistoryOwner>());
+        let bytes = bytes.saturating_add(assistant.display.as_ref().map_or(0, |d| {
+            native_display_bytes(d)
+                .saturating_add(std::mem::size_of::<protocol::NativeAssistantDisplay>())
+        }));
         let owner = NativeHistoryOwner {
+            occurrence: Some((receipt, native_item_digest(&item))),
             _content: self
                 ._content
                 .split(1, bytes)

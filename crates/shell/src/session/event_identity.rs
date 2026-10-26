@@ -34,7 +34,6 @@ pub struct EventIdentity {
     next_ordinal: BTreeMap<String, u64>,
     active_turn: String,
     pub(crate) presentation_source: Option<std::sync::Arc<super::processing::PresentationSource>>,
-    native_assistants: BTreeMap<(u64, String), u64>,
     native_tools: BTreeMap<(u64, String), u64>,
     claimed_assistants: std::collections::BTreeSet<String>,
 }
@@ -54,7 +53,6 @@ impl EventIdentity {
             next_ordinal: BTreeMap::new(),
             active_turn: String::new(),
             presentation_source: None,
-            native_assistants: BTreeMap::new(),
             native_tools: BTreeMap::new(),
             claimed_assistants: Default::default(),
         }
@@ -260,7 +258,7 @@ impl EventIdentity {
         Ok(display_id)
     }
 
-    pub fn bind_native_assistant(&mut self, item: &protocol::AssistantItem) -> Result<u64, String> {
+    pub fn claim_native_assistant(&mut self) -> Result<protocol::NativeAssistantDisplay, String> {
         let key = (self.active_turn().to_owned(), "assistant".to_string());
         let seen = self.fresh_counts.get(&key).copied().unwrap_or(0);
         let latest = if seen > 1 {
@@ -276,16 +274,7 @@ impl EventIdentity {
             _ => self.display_id(DisplayKind::Assistant)?,
         };
         self.claimed_assistants.insert(id.clone());
-        let ordinal = self
-            .native_assistants
-            .entry((self.history_epoch, self.active_turn().to_owned()))
-            .or_default();
-        let index = *ordinal;
-        *ordinal += 1;
-        if let Some(path) = &self.path {
-            ProjectionJournal::open(&session_path_from_identity(path)).and_then(|journal|journal.append_public(DisplayKind::Assistant,self.source(),serde_json::json!({"nativeProjection":{"kind":"assistant","ordinal":index,"displayId":id,"digest":chat::assistant_projection_digest(item)}}))).map_err(|error|error.to_string())?;
-        }
-        Ok(index + 1)
+        Ok(protocol::NativeAssistantDisplay { id, source: self.source() })
     }
 
     fn persist_line(&self, value: &serde_json::Value) -> Result<(), String> {
@@ -348,39 +337,20 @@ fn session_path_from_identity(path: &Path) -> PathBuf {
 mod native_projection_tests {
     use super::*;
     #[tokio::test]
-    async fn native_ordinals_restart_per_epoch_without_reusing_display_ids() {
+    async fn native_claims_preserve_source_without_persisting_speculative_ordinal_bindings() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("history.jsonl");
         let mut identity = EventIdentity::new("session", "session");
         identity.bind_session(&path, 0);
         identity.set_turn("reused-turn");
-        let old = identity.alloc_tool_display_id("provider-reused").unwrap();
-        let protocol::ConversationItem::Assistant(assistant) =
-            protocol::ConversationItem::assistant("same", vec![])
-        else {
-            unreachable!()
-        };
-        assert_eq!(identity.bind_native_assistant(&assistant).unwrap(), 1);
-        assert_eq!(identity.bind_native_assistant(&assistant).unwrap(), 2);
+        let first = identity.claim_native_assistant().unwrap();
+        let second = identity.claim_native_assistant().unwrap();
+        assert_ne!(first.id, second.id);
         identity.set_history_epoch(1);
-        identity.set_turn("reused-turn");
-        let fresh = identity.alloc_tool_display_id("provider-reused").unwrap();
-        assert_eq!(identity.bind_native_assistant(&assistant).unwrap(), 1);
-        assert_ne!(old, fresh);
-        let rows = ProjectionJournal::open(&path)
-            .unwrap()
-            .snapshot()
-            .await
-            .unwrap();
-        let current = rows
-            .iter()
-            .filter(|row| {
-                row.source.history_epoch == 1 && row.payload.get("nativeProjection").is_some()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(current.len(), 2);
-        assert!(current
-            .iter()
-            .all(|row| row.payload["nativeProjection"]["ordinal"] == 0));
+        let third = identity.claim_native_assistant().unwrap();
+        assert_ne!(first.id, third.id);
+        assert_eq!(third.source.history_epoch, 1);
+        let rows = ProjectionJournal::open(&path).unwrap().snapshot().await.unwrap();
+        assert!(rows.iter().all(|row| row.payload.get("nativeProjection").is_none()), "an uncommitted native claim may reserve an ID, never bind an occurrence");
     }
 }

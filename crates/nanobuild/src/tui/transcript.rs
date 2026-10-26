@@ -6388,6 +6388,7 @@ mod tests {
                 content: "hello".into(),
                 tool_calls: Vec::new(),
                 created_at: Some(raw),
+                display: None,
             }),
         ]);
         let clock = match &with_clock.entries()[0] {

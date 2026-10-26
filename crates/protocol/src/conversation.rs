@@ -126,6 +126,13 @@ pub struct UserItem {
     pub client_message: Option<ClientMessageMeta>,
 }
 
+/// Durable presentation identity of this exact native row. Never model input.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeAssistantDisplay {
+    pub id: String,
+    pub source: crate::DisplaySource,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AssistantItem {
     pub content: String,
@@ -133,6 +140,8 @@ pub struct AssistantItem {
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<NativeAssistantDisplay>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -417,9 +426,12 @@ pub struct ConversationRequest {
 impl ConversationRequest {
     pub fn new(
         provider_scope: ProviderScope,
-        items: Vec<ConversationItem>,
+        mut items: Vec<ConversationItem>,
         tools: Vec<ToolSpec>,
     ) -> Self {
+        for item in &mut items {
+            if let ConversationItem::Assistant(a) = item { a.display = None; }
+        }
         debug_assert!(
             !provider_scope.provider_id.trim().is_empty(),
             "provider_id must not be empty"
@@ -909,6 +921,7 @@ impl ConversationItem {
             content: content.into(),
             tool_calls,
             created_at: None,
+            display: None,
         })
     }
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
@@ -1119,6 +1132,29 @@ mod tests {
     }
 
     #[test]
+    fn native_identity_metadata_roundtrips_but_all_provider_encoders_omit_it() {
+        let mut item = ConversationItem::assistant("public body", vec![]);
+        if let ConversationItem::Assistant(a) = &mut item {
+            a.display = Some(NativeAssistantDisplay { id: "private-native-display-sentinel".into(), source: crate::DisplaySource {
+                owner: crate::ExecutionOwner { session_id: "private-session-sentinel".into(), executor_id: Some("private-executor-sentinel".into()), turn_id: Some("private-turn-sentinel".into()) }, history_epoch: 19,
+            } });
+        }
+        let encoded = serde_json::to_string(&item).unwrap();
+        assert!(encoded.contains("private-native-display-sentinel"));
+        assert_eq!(serde_json::from_str::<ConversationItem>(&encoded).unwrap(), item);
+        let legacy: ConversationItem = serde_json::from_str(r#"{"type":"assistant","content":"legacy"}"#).unwrap();
+        assert!(matches!(legacy, ConversationItem::Assistant(AssistantItem { display: None, .. })));
+        for backend in [crate::ApiBackend::ChatCompletions, crate::ApiBackend::Messages, crate::ApiBackend::Responses] {
+            let mut request = ConversationRequest::new(ProviderScope::new(backend, "test", "model"), vec![ConversationItem::user("question"), item.clone()], vec![]);
+            assert!(!serde_json::to_string(&request).unwrap().contains("sentinel"), "sampler requests must not retain native presentation metadata");
+            request.items[1] = item.clone(); // Independently verify each actual provider conversion too.
+            let body = match backend { crate::ApiBackend::ChatCompletions => chat_completions::encode_chat_completions(&request), crate::ApiBackend::Messages => messages::encode_messages(&request), crate::ApiBackend::Responses => responses::encode_responses(&request) }.unwrap().to_string();
+            assert!(body.contains("public body"));
+            assert!(!body.contains("sentinel") && !body.contains("history_epoch"), "{body}");
+        }
+    }
+
+    #[test]
     fn jsonl_tagged_roundtrip() {
         let items = [
             ConversationItem::System(SystemItem {
@@ -1133,6 +1169,7 @@ mod tests {
                     arguments: r#"{"target_file":"a.rs"}"#.into(),
                 }],
                 created_at: None,
+                display: None,
             }),
             ConversationItem::ToolResult(ToolResultItem {
                 ok: None,

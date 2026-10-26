@@ -270,12 +270,19 @@ impl EventProcessingAdmission {
             .expect("retained owner")
             .saturating_add(current);
     }
+    #[cfg(test)]
     pub(crate) fn prepare(
         self: &Arc<Self>,
         event: &SessionEvent,
         presentation: Option<Arc<EventPresentation>>,
     ) -> Result<Option<ProcessingClaim>, BudgetExceeded> {
         self.prepare_fanout(event, presentation, 0)
+    }
+    pub(crate) fn prepare_source(self: &Arc<Self>, event: &SessionEvent, presentation: Option<Arc<EventPresentation>>, source: Option<&PresentationSource>) -> Result<Option<ProcessingClaim>, BudgetExceeded> {
+        let extra = if matches!(event, SessionEvent::ImagesOmitted | SessionEvent::Notice { .. } | SessionEvent::Error { .. } | SessionEvent::CompactionFinished { .. }) {
+            source.map_or(0, |source| chat::native_fallback_identity_bound(PresentationSource::bytes(&source.source)))
+        } else { 0 };
+        self.prepare_fanout(event, presentation, extra)
     }
     fn prepare_fanout(self: &Arc<Self>, event: &SessionEvent, presentation: Option<Arc<EventPresentation>>, fanout_bytes: usize) -> Result<Option<ProcessingClaim>, BudgetExceeded> {
         let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());

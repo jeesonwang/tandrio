@@ -20,23 +20,21 @@ async fn fixture_for(
     tokio::task::JoinHandle<crate::AcpResult<()>>,
     tokio::io::BufReader<tokio::io::DuplexStream>,
 ) {
+    let mut response = protocol::ConversationResponse::assistant("done", vec![]);
+    response.stop_reason = Some(protocol::StopReason::Stop);
+    let (sampler, _) = sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed { request_id: String::new(), response }])]);
+    fixture_for_sampler(version, sampler).await
+}
+
+async fn fixture_for_sampler(version: u64, sampler: sampler::SamplerHandle) -> (
+    tempfile::TempDir, crate::Gateway, SessionCell,
+    tokio::task::JoinHandle<crate::AcpResult<()>>, tokio::io::BufReader<tokio::io::DuplexStream>,
+) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
     let home = tempfile::tempdir().unwrap();
-    let storage = crate::SessionStorageLayout {
-        root: home.path().into(),
-    };
-    let factory = crate::ShellSessionFactory::new(storage.clone()).with_sampler_factory(|| {
-        let mut response = protocol::ConversationResponse::assistant("done", vec![]);
-        response.stop_reason = Some(protocol::StopReason::Stop);
-        sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
-            sampler::SamplingEvent::Completed {
-                request_id: String::new(),
-                response,
-            },
-        ])])
-        .0
-    });
+    let storage = crate::SessionStorageLayout { root: home.path().into() };
+    let factory = crate::ShellSessionFactory::new(storage.clone()).with_sampler_factory(move || sampler.clone());
     let gateway = crate::Gateway::new(
         Arc::new(factory),
         crate::AcpServerOptions {
@@ -265,11 +263,11 @@ async fn task3b_public_prepare_budget_and_rejected_notify_reclaim_hold() {
                 emit_v2(&cell.inner, &cell.native_id(), serde_json::from_value(serde_json::json!({"sessionUpdate":"agent_message","messageId":"prepared-budget","content":[{"type":"text","text":"PREPARED_BUDGET"}]})).unwrap())
             }
         };
-        let budget = &cell.inner.links.content_budget;
+        let budget = Arc::clone(&cell.inner.links.content_budget);
         // Borrow the real existing scanner without preparing or warming any
         // candidate row. Its capacity and reservation survive rejected rows.
         let scanner = chat::ProjectionJournal::open(&cell.handle().session_path()).unwrap()
-            .prepare_append_workspace(budget).unwrap();
+            .prepare_append_workspace(&budget).unwrap();
         let initial_scanner = scanner.lock().unwrap().reserved_bytes();
         let initial_capacity = scanner.lock().unwrap().line_capacity();
         let snapshot = budget.snapshot();
@@ -324,8 +322,18 @@ async fn task3b_public_prepare_budget_and_rejected_notify_reclaim_hold() {
         gateway.outbox().written(ticket).await.unwrap();
         assert!(flush_pending_journal(&cell.inner));
         gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+        let handle = Arc::clone(&cell.inner.handle);
+        let previews = handle.queued_previews();
+        assert!(previews.is_empty());
+        let before_drop = budget.snapshot();
+        drop(cell);
+        assert_eq!(budget.snapshot(), before_drop, "external handle and preview reader retain the actual closed cache");
+        drop(handle);
+        assert_eq!(budget.snapshot(), before_drop, "external preview reader still owns its actual cache allocation");
+        drop(previews);
+        assert_eq!(before_drop.bytes - budget.snapshot().bytes, std::mem::size_of::<shell::QueuePreviews>() + 2 * std::mem::size_of::<usize>(), "the independently isolated preview cache accounts for the residual");
         assert_eq!(budget.snapshot().bytes, scanner.lock().unwrap().reserved_bytes(),
-            "after actual close only this explicit scanner owner remains");
+            "after dropping actual cache readers only this explicit scanner owner remains");
         drop(scanner);
         assert_eq!(budget.snapshot().bytes, 0, "last actual scanner owner releases its buffer");
         driver.abort();
@@ -1443,4 +1451,206 @@ async fn root_actual_duplicate_compaction_finish_cannot_repeat_journal_or_fallba
         drop((scoped, sender, receiver));
         gateway.lifecycle().close(&cell.native_id()).await.unwrap(); driver.abort();
     }
+}
+
+#[tokio::test]
+async fn native_identity_fallback_live_replay_and_independent_equal_occurrences() {
+    for version in [1, 2] {
+        let (_home, gateway, cell, driver, _client) = fixture_for(1).await;
+        let path = cell.handle().session_path();
+        let source = protocol::DisplaySource { owner: protocol::ExecutionOwner { session_id: cell.native_id(), executor_id: Some(cell.native_id()), turn_id: Some(String::new()) }, history_epoch: 0 };
+        let item = protocol::ConversationItem::assistant("Images omitted for this model.", vec![]);
+        let protocol::ConversationItem::Assistant(assistant) = item else { unreachable!() };
+        chat::ProjectionJournal::open(&path).unwrap().append_public(protocol::DisplayKind::Assistant, source, serde_json::json!({"nativeProjection":{"kind":"assistant","ordinal":0,"displayId":"orphan-equal-body","digest":chat::assistant_projection_digest(&assistant)}})).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            queue_notice_fallback(&cell.inner, &SessionEvent::ImagesOmitted).unwrap();
+            ids.push(cell.inner.pending_fallback.lock().unwrap().front().unwrap().id.clone());
+            let mut tickets = Vec::new();
+            commit_pending_fallbacks(&cell.inner, &mut tickets).await.unwrap();
+            gateway.outbox().barrier(&tickets).await.unwrap();
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(fallback_history_count(&path), 2);
+        let flavor = if version == 1 { crate::ProtocolFlavor::V1 } else { crate::ProtocolFlavor::V2 };
+        let (snapshot, cap) = crate::history::HistoryProjector::reserve_snapshot(cell.handle(), &cell.inner.links.content_budget).await.unwrap();
+        let (updates, _holds) = crate::history::HistoryProjector::project(cell.handle(), flavor, &cell.inner.links.content_budget, cap).await.unwrap();
+        let replay: Vec<_> = updates.iter().filter(|row| matches!(row["sessionUpdate"].as_str(), Some("agent_message" | "agent_message_chunk")))
+            .map(|row| row["messageId"].clone()).collect();
+        assert_eq!(replay, ids.iter().map(|id| serde_json::json!(id)).collect::<Vec<_>>(), "replay must retain each original live fallback ID");
+        drop(snapshot);
+        gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+        driver.abort();
+    }
+}
+
+async fn identity_frames_until(client: &mut tokio::io::BufReader<tokio::io::DuplexStream>, id: &str) -> Vec<Value> {
+    use tokio::io::AsyncBufReadExt;
+    let mut frames = Vec::new();
+    loop {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut line)).await.unwrap().unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        let done = frame["id"] == id;
+        if done { assert!(frame.get("result").is_some(), "{frame}"); }
+        frames.push(frame);
+        if done { return frames; }
+    }
+}
+
+async fn identity_rpc(client: &mut tokio::io::BufReader<tokio::io::DuplexStream>, id: &str, method: &str, params: Value) -> Vec<Value> {
+    use tokio::io::AsyncWriteExt;
+    let row = serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+    client.get_mut().write_all(format!("{row}\n").as_bytes()).await.unwrap();
+    identity_frames_until(client, id).await
+}
+
+#[tokio::test]
+async fn native_identity_actual_provider_interleaving_preserves_wire_native_and_replay_ids() {
+    use tokio::io::AsyncWriteExt;
+    for version in [1, 2] {
+        let started = [Arc::new(Notify::new()), Arc::new(Notify::new())];
+        let release = [Arc::new(Notify::new()), Arc::new(Notify::new())];
+        let body = "Images omitted for this model.";
+        let scripts = (0..2).map(|n| {
+            let calls = if n == 0 { vec![protocol::ToolCall { id: "provider-call".into(), name: "todo_write".into(), arguments: r#"{"merge":false,"todos":[{"id":"1","content":"identity","status":"pending"}]}"#.into() }] } else { vec![] };
+            let mut response = protocol::ConversationResponse::assistant(body, calls);
+            if n == 1 { response.stop_reason = Some(protocol::StopReason::Stop); }
+            sampler::ScriptedResponse::Gated { started: started[n].clone(), release: release[n].clone(), events: vec![
+                sampler::SamplingEvent::ReasoningDelta { request_id: String::new(), text: format!("public-thought-{n}") },
+                sampler::SamplingEvent::TextDelta { request_id: String::new(), text: body.into() },
+                sampler::SamplingEvent::Completed { request_id: String::new(), response },
+            ] }
+        }).collect();
+        let (sampler, probe) = sampler::scripted_handle(scripts);
+        let (home, gateway, cell, driver, mut client) = fixture_for_sampler(version, sampler).await;
+        let prompt = serde_json::json!({"jsonrpc":"2.0","id":"identity-prompt","method":"session/prompt","params":{"sessionId":cell.native_id(),"prompt":[{"type":"text","text":"identity interleaving"}]}});
+        client.get_mut().write_all(format!("{prompt}\n").as_bytes()).await.unwrap();
+        let mut fallback_ids = Vec::new();
+        for n in 0..2 {
+            tokio::time::timeout(Duration::from_secs(5), started[n].notified()).await.unwrap();
+            let source = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(source) = cell.inner.root_cursor.lock().unwrap().current.clone() {
+                        if source.display_source().owner.turn_id.as_deref().is_some_and(|s| !s.is_empty()) { break source; }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            let binding = RootBinding { token: None, source: Some(source) };
+            let bytes = body.len() + root_buffer_slot();
+            let owner = root_buffer_owner(&cell.inner, bytes).unwrap();
+            queue_fallback_bound(&cell.inner, root_buffer(body.to_owned(), owner, bytes), &binding).unwrap();
+            fallback_ids.push(cell.inner.pending_fallback.lock().unwrap().front().unwrap().id.clone());
+            let mut tickets = Vec::new();
+            commit_root_fallbacks(&cell.inner, &binding, &mut tickets).await.unwrap();
+            gateway.outbox().barrier(&tickets).await.unwrap();
+            release[n].notify_one();
+        }
+        let mut frames = identity_frames_until(&mut client, "identity-prompt").await;
+        if version == 2 {
+            use tokio::io::AsyncBufReadExt;
+            loop {
+                let mut line = String::new();
+                tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut line)).await.unwrap().unwrap();
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                let idle = frame["params"]["update"]["sessionUpdate"] == "state_update" && frame["params"]["update"]["state"] == "idle";
+                frames.push(frame);
+                if idle { break; }
+            }
+        }
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 2, "both ordinary scripted samples really ran");
+        let live: Vec<_> = frames.iter().map(|frame| &frame["params"]["update"])
+            .filter(|u| matches!(u["sessionUpdate"].as_str(), Some("agent_message_chunk" | "agent_message")))
+            .map(|u| u["messageId"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(live.len(), 4, "{frames:?}");
+        assert_eq!([&live[0], &live[2]], [&fallback_ids[0], &fallback_ids[1]]);
+        assert_ne!(live[1], live[3]);
+        let path = cell.handle().session_path();
+        let native: Vec<Value> = std::fs::read_to_string(&path).unwrap().lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).filter(|row| row["type"] == "assistant").collect();
+        assert_eq!(native.iter().map(|row| row["display"]["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), live);
+        let turn = native[0]["display"]["source"]["owner"]["turn_id"].clone();
+        assert!(native.iter().all(|row| row["display"]["source"]["owner"]["turn_id"] == turn));
+        assert_eq!(cell.inner.history_before_assistant.load(Ordering::SeqCst), 4, "actual actor ordinal includes the two fallbacks");
+        for flavor in [crate::ProtocolFlavor::V1, crate::ProtocolFlavor::V2] {
+            let (_snapshot, cap) = crate::history::HistoryProjector::reserve_snapshot(cell.handle(), &cell.inner.links.content_budget).await.unwrap();
+            let (updates, _holds) = crate::history::HistoryProjector::project(cell.handle(), flavor, &cell.inner.links.content_budget, cap).await.unwrap();
+            let replay: Vec<_> = updates.iter().filter(|u| matches!(u["sessionUpdate"].as_str(), Some("agent_message" | "agent_message_chunk"))).map(|u| u["messageId"].as_str().unwrap().to_owned()).collect();
+            assert_eq!(replay, live);
+            let order = |rows: Vec<&Value>| rows.into_iter().filter_map(|u| {
+                let kind = u["sessionUpdate"].as_str()?;
+                matches!(kind, "agent_message" | "agent_message_chunk" | "agent_thought" | "agent_thought_chunk").then(|| (kind.contains("thought"), u["messageId"].clone()))
+            }).collect::<Vec<_>>();
+            assert_eq!(order(updates.iter().collect()), order(frames.iter().map(|f| &f["params"]["update"]).collect()), "public thoughts must keep their actual position after each native fallback");
+        }
+        let forked = identity_rpc(&mut client, "identity-fork", "session/fork", serde_json::json!({"sessionId":cell.native_id(),"cwd":home.path(),"mcpServers":[]})).await;
+        let fork_id = forked.last().unwrap()["result"]["sessionId"].as_str().unwrap();
+        let fork = gateway.lifecycle().session(fork_id).unwrap();
+        let manifest = chat::SessionTransactions::read_fork_identities(&fork.handle().session_path(), Some(cell.inner.links.content_budget.clone())).unwrap().unwrap();
+        let mapped: Vec<_> = live.iter().map(|id| manifest.identity_map.iter().find(|(key, _)| key.session == cell.native_id() && key.executor.as_deref() == Some(cell.native_id().as_str()) && key.epoch == 0 && key.turn.as_deref() == turn.as_str() && key.kind == chat::ForkIdentityKind::Display && key.display_kind.as_deref() == Some("assistant") && &key.id == id).unwrap().1.clone()).collect();
+        let branch_native: Vec<Value> = std::fs::read_to_string(fork.handle().session_path()).unwrap().lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).filter(|row| row["type"] == "assistant").collect();
+        assert_eq!(branch_native.iter().map(|row| row["display"]["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), mapped, "native={branch_native:?}; manifest={:?}", manifest.identity_map.iter().filter(|(key, _)| live.contains(&key.id)).collect::<Vec<_>>());
+        assert!(branch_native.iter().all(|row| row["display"]["source"]["owner"]["session_id"] == fork_id && row["display"]["source"]["owner"]["turn_id"] != turn));
+        let (_snapshot, cap) = crate::history::HistoryProjector::reserve_snapshot(fork.handle(), &cell.inner.links.content_budget).await.unwrap();
+        let (updates, _holds) = crate::history::HistoryProjector::project(fork.handle(), crate::ProtocolFlavor::V2, &cell.inner.links.content_budget, cap).await.unwrap();
+        let replay: Vec<_> = updates.iter().filter(|u| matches!(u["sessionUpdate"].as_str(), Some("agent_message" | "agent_message_chunk"))).map(|u| u["messageId"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(replay, mapped);
+        gateway.lifecycle().close(fork_id).await.unwrap();
+        gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+        driver.abort();
+    }
+}
+
+#[tokio::test]
+async fn native_identity_durability_failure_then_real_load_resume_retains_id_and_allocates_new_id() {
+    let (home, gateway, cell, driver, mut client) = fixture_for(1).await;
+    queue_notice_fallback(&cell.inner, &SessionEvent::ImagesOmitted).unwrap();
+    let id = cell.inner.pending_fallback.lock().unwrap().front().unwrap().id.clone();
+    let path = cell.handle().session_path();
+    let mut tickets = Vec::new();
+    for _ in 0..2 {
+        chat::persist_fault::fail_parent_sync_for(path.clone());
+        assert!(commit_pending_fallbacks(&cell.inner, &mut tickets).await.is_err());
+        assert!(tickets.is_empty(), "a complete but unconfirmed durable identity cannot become visible");
+        assert_eq!(cell.inner.pending_fallback.lock().unwrap().front().unwrap().id, id);
+        let rows: Vec<Value> = std::fs::read_to_string(&path).unwrap().lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).filter(|row| row["type"] == "assistant").collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["display"]["id"], id, "identity is part of this exact unconfirmed native occurrence");
+    }
+    let gate = chat::arm_writer_pause_for_test(&path, chat::WriterPause::NativeAppend);
+    let mut pending = Box::pin(commit_pending_fallbacks(&cell.inner, &mut tickets));
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    gate.wait_entered().await;
+    drop(pending);
+    gate.release();
+    commit_pending_fallbacks(&cell.inner, &mut tickets).await.unwrap();
+    gateway.outbox().barrier(&tickets).await.unwrap();
+    {
+        use tokio::io::AsyncBufReadExt;
+        loop {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), client.read_line(&mut line)).await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk" {
+                assert_eq!(frame["params"]["update"]["messageId"], id);
+                break;
+            }
+        }
+    }
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    let loaded = identity_rpc(&mut client, "identity-load", "session/load", serde_json::json!({"sessionId":cell.native_id(),"cwd":home.path(),"mcpServers":[]})).await;
+    let replay: Vec<_> = loaded.iter().map(|f| &f["params"]["update"]).filter(|u| u["sessionUpdate"] == "agent_message_chunk").map(|u| u["messageId"].clone()).collect();
+    assert_eq!(replay, [serde_json::json!(id)], "the real load must replay exactly the original visible occurrence ID");
+    let resumed = identity_rpc(&mut client, "identity-resume", "session/resume", serde_json::json!({"sessionId":cell.native_id(),"cwd":home.path(),"mcpServers":[]})).await;
+    assert!(resumed.iter().all(|f| f["params"]["update"]["sessionUpdate"] != "agent_message_chunk"));
+    let restored = gateway.lifecycle().session(&cell.native_id()).unwrap();
+    queue_notice_fallback(&restored.inner, &SessionEvent::ImagesOmitted).unwrap();
+    let next = restored.inner.pending_fallback.lock().unwrap().front().unwrap().id.clone();
+    assert_ne!(id, next, "reload must not restart fallback identity from user sequence");
+    let mut tickets = Vec::new();
+    commit_pending_fallbacks(&restored.inner, &mut tickets).await.unwrap();
+    gateway.outbox().barrier(&tickets).await.unwrap();
+    assert_eq!(fallback_history_count(&path), 2);
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
 }

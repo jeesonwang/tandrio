@@ -115,25 +115,21 @@ impl Drop for CurrentRequestGuard {
 async fn persist_sample_response(
     ctx: &TurnCtx,
     anchor: chat::RequestAnchor,
-    response: ConversationResponse,
+    mut response: ConversationResponse,
 ) -> Result<(), ChatError> {
     chat::validate_jsonl_items(&response.items)?;
-    for item in &response.items {
-        if let ConversationItem::Assistant(assistant) = item {
-            ctx.events
-                .bind_native_assistant(assistant)
-                .map_err(ChatError::PersistenceFailed)?;
-        }
-    }
+    let display_content = ctx.events.prepare_native_assistants(&mut response.items).map_err(ChatError::PersistenceFailed)?;
     let extension = crate::skill_extension_context(&ctx.extensions.skills());
-    ctx.chat
-        .commit_sample(
+    let next = ctx.chat
+        .commit_sample_display(
             anchor,
             response.items,
             response.usage.unwrap_or_default(),
             &extension,
+            display_content,
         )
-        .await
+        .await?;
+    ctx.events.native_history_position(next).map_err(ChatError::PersistenceFailed)
 }
 
 enum HardCompactAction {
@@ -1727,9 +1723,50 @@ mod tests {
                 content: assistant_content.to_string(),
                 tool_calls: vec![],
                 created_at: None,
+                display: None,
             })
             .await
             .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn native_identity_pending_sampler_accepts_actual_fallback_but_not_arbitrary_assistant() {
+        for native in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into()).await.unwrap();
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+                started: started.clone(), release: release.clone(),
+                events: vec![SamplingEvent::Completed { request_id: String::new(), response: ConversationResponse::assistant("ordinary provider", vec![]) }],
+            }]);
+            let handle = AgentHost::new_session_with_handles(dir.path().to_path_buf(), AgentDefinition::builtin(), sampler,
+                chat.clone(), Arc::new(AtomicPermission::deny_by_default()), test_wiring());
+            let _events = handle.subscribe().unwrap();
+            let (tx, rx) = oneshot::channel();
+            handle.send(SessionCommand::Prompt { accepted_to: None, client_submission: None,
+                prompt_id: "identity-interleaved".into(), text: "hi".into(), route: FollowUpRoute::Queue,
+                respond_to: tx, image_spans: Vec::new() });
+            timeout(Duration::from_secs(3), started.notified()).await.unwrap();
+            let budget = protocol::ContentBudget::new(256, 1024 * 1024);
+            let mut request = if native { Some(chat.prepare_native_assistant("actual fallback", &budget).unwrap()) } else { None };
+            if let Some(request) = &mut request { request.resume().await.unwrap(); }
+            else {
+                let mut forged = ConversationItem::assistant("arbitrary assistant", vec![]);
+                if let ConversationItem::Assistant(a) = &mut forged { a.display = Some(protocol::NativeAssistantDisplay { id: "forged-display".into(), source: protocol::DisplaySource {
+                    owner: protocol::ExecutionOwner { session_id: "session".into(), executor_id: Some("session".into()), turn_id: Some("identity-interleaved".into()) }, history_epoch: 0,
+                } }); }
+                chat.push_item(forged).await.unwrap();
+            }
+            release.notify_one();
+            let outcome = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
+            if native {
+                assert_eq!(outcome, TurnOutcome::Completed { final_text: "ordinary provider".into() }, "an actual original native fallback must coexist with the pending sample");
+                let items = chat.items().await.unwrap();
+                let bodies: Vec<_> = items.iter().filter_map(|item| if let ConversationItem::Assistant(a) = item { Some(a.content.as_str()) } else { None }).collect();
+                assert_eq!(bodies, ["actual fallback", "ordinary provider"]);
+            } else { assert!(matches!(outcome, TurnOutcome::Error { .. }), "arbitrary Assistant must still invalidate the request anchor"); }
         }
     }
 

@@ -121,6 +121,7 @@ pub(crate) struct PublicRowContext<'a> {
     pub turn_id: &'a str,
     pub display_id: Option<&'a str>,
     pub before_assistant: Option<u64>,
+    pub source: Option<&'a protocol::DisplaySource>,
 }
 
 pub(crate) struct JournalQueue {
@@ -241,6 +242,7 @@ impl JournalQueue {
             turn_id,
             display_id,
             before_assistant,
+            source: frozen_source,
         } = context;
         let kind = update["sessionUpdate"].as_str().unwrap_or("");
         if matches!(
@@ -255,7 +257,7 @@ impl JournalQueue {
         ) {
             return Ok(None);
         }
-        let hold = self.reserve(&(update, turn_id, display_id))?;
+        let hold = self.reserve(&(update, turn_id, display_id, frozen_source))?;
         let display_kind = match kind {
             "user_message" | "user_message_chunk" => protocol::DisplayKind::User,
             "agent_message" | "agent_message_chunk" | "agent_message_chunk_update" => {
@@ -266,13 +268,11 @@ impl JournalQueue {
             "compaction_update" | "compaction_summary_chunk" => protocol::DisplayKind::Compaction,
             _ => protocol::DisplayKind::Tool,
         };
-        let mut owner = crate::factory::execution_owner(
-            session
-                .file_stem()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default(),
-        );
-        owner.turn_id = (!turn_id.is_empty()).then(|| turn_id.to_string());
+        let source = frozen_source.cloned().unwrap_or_else(|| {
+            let mut owner = crate::factory::execution_owner(session.file_stem().and_then(|n| n.to_str()).unwrap_or_default());
+            owner.turn_id = (!turn_id.is_empty()).then(|| turn_id.to_string());
+            protocol::DisplaySource { owner, history_epoch: epoch }
+        });
         let mut public_update = update.clone();
         if kind == "user_message" {
             public_update["content"] = json!([]);
@@ -280,10 +280,6 @@ impl JournalQueue {
             public_update["content"] = text("");
         }
         let id = chat::ProjectionJournal::public_append_id();
-        let source = protocol::DisplaySource {
-            owner,
-            history_epoch: epoch,
-        };
         let payload = json!({"acpPublic":1,"flavor":flavor.version(),"displayId":display_id,"beforeAssistantOrdinal":before_assistant,"update":public_update});
         let workspace = self.prepare_workspace(session, &id, display_kind, &source, &payload)?;
         Ok(Some(PreparedRow {
@@ -964,7 +960,7 @@ pub(crate) fn message(
     blocks: Vec<Value>,
 ) -> Vec<Value> {
     match flavor {
-        ProtocolFlavor::V1 => blocks.into_iter().map(|content| json!({"sessionUpdate":match kind {"user"=>"user_message_chunk","thought"=>"agent_thought_chunk",_=>"agent_message_chunk"},"content":content})).collect(),
+        ProtocolFlavor::V1 => blocks.into_iter().map(|content| json!({"sessionUpdate":match kind {"user"=>"user_message_chunk","thought"=>"agent_thought_chunk",_=>"agent_message_chunk"},"content":content,"messageId":id})).collect(),
         ProtocolFlavor::V2 => vec![json!({"sessionUpdate":match kind {"user"=>"user_message","thought"=>"agent_thought",_=>"agent_message"},"messageId":id,"content":blocks})],
     }
 }

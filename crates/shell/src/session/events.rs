@@ -1053,24 +1053,35 @@ impl SessionEventSender {
         Ok(DisplayAllocation { id, source, reservation, sender })
     }
 
-    pub(crate) fn bind_native_assistant(
-        &self,
-        item: &protocol::AssistantItem,
-    ) -> Result<(), String> {
-        if self.is_reliable() {
-            let next = self
-                .shared
-                .identity
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .bind_native_assistant(item)?;
-            self.send(SessionEvent::HistoryPosition {
-                before_assistant_ordinal: next,
-            })
-            .map_err(|_| "history boundary delivery failed".to_string())
-        } else {
-            Ok(())
+    /// Claim existing streamed display IDs, but bind only inside the actual
+    /// native sample commit. No producer-local ordinal is persisted here.
+    pub(crate) fn prepare_native_assistants(&self, items: &mut [protocol::ConversationItem]) -> Result<Option<protocol::ContentReservation>, String> {
+        if !self.is_reliable() { return Ok(None); }
+        let count = items.iter().filter(|item| matches!(item, protocol::ConversationItem::Assistant(_))).count();
+        if count == 0 { return Ok(None); }
+        let mut identity = self.shared.identity.lock().unwrap_or_else(|e| e.into_inner());
+        if self.invalid_scope || self.source.as_ref().is_some_and(|source| source.source.owner.session_id != identity.session_id()
+            || source.source.owner.executor_id.as_deref() != Some(identity.executor_id())
+            || source.source.owner.turn_id.as_deref() != Some(identity.active_turn())
+            || source.generation != self.shared.generation.load(Ordering::SeqCst)
+            || source.source.history_epoch > identity.history_epoch()) { return Err("stale native display source".into()); }
+        // Simultaneous response/next history copies and encoded metadata are
+        // funded before claim allocates source/id copies. General history body
+        // snapshot funding remains with its separate container ownership slice.
+        let bytes = count.saturating_mul(identity.source_bytes().saturating_mul(2).saturating_add(128)
+            .saturating_mul(20).saturating_add(4 * std::mem::size_of::<protocol::NativeAssistantDisplay>()));
+        let hold = self.budget().map(|budget| budget.try_reserve(0, bytes).map_err(|_| "content budget exceeded".to_string())).transpose()?;
+        for item in items {
+            if let protocol::ConversationItem::Assistant(a) = item { a.display = Some(identity.claim_native_assistant()?); }
         }
+        Ok(hold)
+    }
+
+    pub(crate) fn native_history_position(&self, next: u64) -> Result<(), String> {
+        if self.is_reliable() {
+            self.send(SessionEvent::HistoryPosition { before_assistant_ordinal: next }).map_err(|_| "history boundary delivery failed".to_string())?;
+        }
+        Ok(())
     }
 
     pub fn note_budget_failure(&self) {
@@ -1463,7 +1474,7 @@ impl SessionEventSender {
             let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner());
             match &*policy {
                 EventDeliveryPolicy::ReliablePrepared(_, admission) => {
-                    match admission.prepare(&event, presentation) {
+                    match admission.prepare_source(&event, presentation, source.as_deref()) {
                         Ok(claim) => claim,
                         Err(_) => return Err(SessionSendError::Budget(event)),
                     }

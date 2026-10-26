@@ -711,6 +711,7 @@ async fn fork_copies_full_rewind_archive_and_keeps_native_ordinal_bindings() {
                 content: format!("answer {text}"),
                 tool_calls: vec![],
                 created_at: None,
+                display: None,
             })
             .await
             .unwrap();
@@ -872,6 +873,7 @@ async fn fork_does_not_turn_an_uncommitted_native_binding_into_verified_history(
             content: "actual committed answer".into(),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();
@@ -1100,4 +1102,44 @@ async fn plan_entity_normalization_preserves_source_executor_epoch_and_kind_doma
         5,
         "child/source/epoch/kind must not share the root entity mapping"
     );
+}
+
+#[tokio::test]
+async fn native_identity_fork_maps_exact_native_occurrences_and_preserves_unknown_journals() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let (layout, workspace, id, path) = history(home.path()).await;
+    let unknown_native = b"{\"type\":\"future_native_identity\",\"opaque\":\" keep raw order \"}\n";
+    std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(unknown_native).unwrap();
+    let unknown_identity = b"{\"kind\":\"future_identity\", \"opaque\": [ 3, 1 ]}\n";
+    std::fs::write(artifact(&path, ".identity"), unknown_identity).unwrap();
+    let writer = ChatStateHandle::load(path.clone(), "sys".into()).await.unwrap();
+    let budget = protocol::ContentBudget::new(256, 1024 * 1024);
+    let source = protocol::DisplaySource { owner: protocol::ExecutionOwner { session_id: id.clone(), executor_id: Some(id.clone()), turn_id: None }, history_epoch: 0 };
+    let mut originals = Vec::new();
+    for n in 0..2 {
+        let display = protocol::NativeAssistantDisplay { id: format!("native-original-{n}"), source: source.clone() };
+        let mut request = writer.prepare_native_assistant_display("equal independent body", &display, &budget).unwrap();
+        originals.push((display, request.resume().await.unwrap()));
+    }
+    assert_ne!(originals[0].1.item_index, originals[1].1.item_index);
+    let fork = writer.fork_session(SessionTransactions::new(layout), target(workspace)).await.unwrap();
+    let fork_writer = ChatStateHandle::load(fork.path.clone(), "sys".into()).await.unwrap();
+    let rows = fork_writer.items().await.unwrap();
+    let displays: Vec<_> = rows.iter().filter_map(|item| match item { protocol::ConversationItem::Assistant(a) => a.display.as_ref(), _ => None }).collect();
+    assert_eq!(displays.len(), 2);
+    assert_ne!(displays[0].id, displays[1].id);
+    for (display, (original, _)) in displays.iter().zip(&originals) {
+        let key = chat::ForkIdentityKey { history_path: path.clone(), session: id.clone(), executor: Some(id.clone()), epoch: 0, turn: None,
+            kind: chat::ForkIdentityKind::Display, display_kind: Some("assistant".into()), id: original.id.clone() };
+        assert_eq!(&display.id, fork.identity_map.get(&key).unwrap());
+        assert_ne!(display.id, original.id);
+        assert_eq!(display.source.owner.session_id, fork.id);
+        assert_eq!(display.source.owner.executor_id.as_deref(), Some(fork.id.as_str()));
+    }
+    assert!(std::fs::read(&path).unwrap().windows(unknown_native.len()).any(|row| row == unknown_native));
+    assert!(std::fs::read(&fork.path).unwrap().windows(unknown_native.len()).any(|row| row == unknown_native));
+    assert_eq!(std::fs::read(artifact(&fork.path, ".identity")).unwrap(), unknown_identity);
+    fork_writer.shutdown_history().await.unwrap();
+    writer.shutdown_history().await.unwrap();
 }

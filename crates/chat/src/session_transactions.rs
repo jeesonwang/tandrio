@@ -1954,6 +1954,21 @@ fn fork_journal(
     }
     for item in items.iter_mut() {
         match item {
+            ConversationItem::Assistant(assistant) => {
+                if let Some(display) = &mut assistant.display {
+                    let old_source = display.source.clone();
+                    display.id = allocate(plan, source_path, &mut map, &old_source, ForkIdentityKind::Display, &display.id, "assistant");
+                    if let Some(turn) = &mut display.source.owner.turn_id {
+                        *turn = allocate(plan, source_path, &mut map, &old_source, ForkIdentityKind::Turn, turn, "");
+                    }
+                    if let Some(executor) = &mut display.source.owner.executor_id {
+                        *executor = if let Some(native) = plan.executor(source_path, executor)? { native } else {
+                            allocate(plan, source_path, &mut map, &root_source, ForkIdentityKind::Child, executor, "")
+                        };
+                    }
+                    display.source.owner.session_id = target_id.into();
+                }
+            }
             ConversationItem::User(user) => {
                 if let Some(meta) = &mut user.client_message {
                     meta.message_id = allocate(

@@ -95,6 +95,7 @@ async fn appends_one_json_object_per_item_and_flushes() {
         content: "ok".into(),
         tool_calls: vec![],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -249,6 +250,7 @@ async fn build_request_repairs_dangling_tool_calls_and_persists() {
             arguments: "{}".into(),
         }],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -294,6 +296,7 @@ async fn push_user_repairs_dangling_tool_calls_before_build_request() {
             arguments: "{}".into(),
         }],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -336,6 +339,7 @@ async fn environment_context_user_does_not_repair_dangling_tool_calls() {
             arguments: "{}".into(),
         }],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -383,6 +387,7 @@ async fn build_request_order_is_system_then_history() {
             arguments: "{}".into(),
         }],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();

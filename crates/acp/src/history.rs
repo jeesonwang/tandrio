@@ -316,7 +316,10 @@ impl HistoryProjector {
                     bound_tool = 0;
                 }
                 ConversationItem::Assistant(assistant) => {
-                    if let Some(binding) = native_bindings
+                    if let Some(display) = &assistant.display {
+                        native_positions.insert(display.id.clone(), index);
+                        verified_assistants.insert((bound_turn.clone(), bound_assistant), index);
+                    } else if let Some(binding) = native_bindings
                         .get(&(bound_turn.clone(), "assistant".into(), bound_assistant))
                         .filter(|binding| {
                             binding["digest"] == chat::assistant_projection_digest(assistant)
@@ -470,7 +473,7 @@ impl HistoryProjector {
                             binding["digest"] == chat::assistant_projection_digest(assistant)
                         });
                     assistant_ordinal += 1;
-                    let display = binding.and_then(|binding| binding["displayId"].as_str());
+                    let display = assistant.display.as_ref().map(|d| d.id.as_str()).or_else(|| binding.and_then(|binding| binding["displayId"].as_str()));
                     let prefix = display
                         .and_then(|id| public_text.get(id))
                         .map(String::as_str)

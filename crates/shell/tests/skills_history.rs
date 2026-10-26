@@ -358,6 +358,7 @@ async fn compact_dropping_old_body_can_load_again() {
             arguments: r#"{"name":"review"}"#.into(),
         }],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -369,6 +370,7 @@ async fn compact_dropping_old_body_can_load_again() {
         content: "a2".into(),
         tool_calls: vec![],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -379,6 +381,7 @@ async fn compact_dropping_old_body_can_load_again() {
         content: "a3".into(),
         tool_calls: vec![],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -443,6 +446,7 @@ async fn rewind_does_not_load_skill_files() {
             arguments: r#"{"name":"review"}"#.into(),
         }],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();
@@ -522,6 +526,7 @@ async fn skill_invocation_outcome_display_round_trip_and_provider_omits_ui() {
             arguments: r#"{"name":"review","args":"src"}"#.into(),
         }],
         created_at: None,
+        display: None,
     })
     .await
     .unwrap();

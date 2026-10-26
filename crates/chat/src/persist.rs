@@ -1044,6 +1044,7 @@ mod tests {
             content: "ok".into(),
             tool_calls: vec![],
             created_at: None,
+            display: None,
         })
         .await
         .unwrap();

@@ -160,6 +160,7 @@ fn json_storage(value: &serde_json::Value) -> usize {
 pub(crate) fn root_buffer_slot() -> usize {
     // One map key and up to two Vec/HashMap slots during geometric growth.
     2 * (std::mem::size_of::<PaidBuffer<serde_json::Value>>() + std::mem::size_of::<PendingNeutral>() + 128)
+        + chat::NATIVE_FALLBACK_DISPLAY_ID_BYTES
 }
 
 #[derive(Default)]
@@ -2037,8 +2038,21 @@ impl SessionCell {
     fn emit(
         &self,
         session_id: &v1::SessionId,
-        update: v1::SessionUpdate,
+        mut update: v1::SessionUpdate,
     ) -> AcpResult<Option<WriteTicket>> {
+        let mut _identity_copy = None;
+        {
+            let displays = self.inner.history_displays.lock().expect("history displays");
+            let pair = match &mut update {
+                v1::SessionUpdate::AgentMessageChunk(chunk) if chunk.message_id.as_ref().is_some_and(|id| id.0.as_ref() == "agent") => Some((chunk, displays.0.as_ref())),
+                v1::SessionUpdate::AgentThoughtChunk(chunk) if chunk.message_id.as_ref().is_some_and(|id| id.0.as_ref() == "thought") => Some((chunk, displays.1.as_ref())),
+                _ => None,
+            };
+            if let Some((chunk, Some(id))) = pair {
+                _identity_copy = Some(root_buffer_owner(&self.inner, id.len().saturating_mul(8).saturating_add(128))?);
+                chunk.message_id = Some(v1::MessageId::new(id.value.clone()));
+            }
+        }
         let note = v1::SessionNotification::new(session_id.clone(), update);
         let params = serde_json::to_value(&note)
             .map_err(|error| ProtocolError::internal(error.to_string()))?;
@@ -3413,8 +3427,12 @@ async fn admit_root_envelope(inner: &Arc<SessionInner>, packet: &mut DequeuedEve
             } else if matches!(&packet.event, SessionEvent::CompactionFinished { .. }) {
                 inner.usage.lock().expect("usage").retained_bytes()
             } else { 0 };
+            let display_bytes = if !v2 {
+                let displays = inner.history_displays.lock().expect("history displays");
+                match &packet.event { SessionEvent::TextDelta { .. } => displays.0.as_ref(), SessionEvent::ReasoningDelta { .. } => displays.1.as_ref(), _ => None }.map_or(0, |id| id.len())
+            } else { 0 };
             let bound = crate::subagents::event_allocation_bound(&packet.event, inner.links.content_budget.snapshot().max_bytes)
-                .saturating_mul(8).saturating_add(retained.saturating_mul(4)).saturating_add(8192);
+                .saturating_mul(8).saturating_add(retained.saturating_mul(4)).saturating_add(8192).saturating_add(display_bytes.saturating_mul(8));
             // SDK DTOs, serialization and the retained JSON coexist at peak.
             let owner = root_buffer_owner(inner, bound)?;
             let translated = if v2 {
@@ -3437,7 +3455,14 @@ async fn admit_root_envelope(inner: &Arc<SessionInner>, packet: &mut DequeuedEve
                 Err(error) => { packet.root_translation_error = Some(error.clone()); return Err(error); }
             };
             let mut rows = VecDeque::new();
-            for params in updates {
+            for mut params in updates {
+                if !v2 {
+                    let displays = inner.history_displays.lock().expect("history displays");
+                    let id = match params["update"]["sessionUpdate"].as_str() { Some("agent_message_chunk") => displays.0.as_ref(), Some("agent_thought_chunk") => displays.1.as_ref(), _ => None };
+                    if let Some(id) = id {
+                        if params["update"]["messageId"].as_str().is_none_or(|id| matches!(id, "agent" | "thought")) { params["update"]["messageId"] = serde_json::json!(id.value); }
+                    }
+                }
                 if !forward_update(inner, &params["update"]) { continue; }
                 packet.root_idle |= v2 && params["update"]["sessionUpdate"] == "state_update" && params["update"]["state"] == "idle";
                 rows.push_back(RootUpdate { params, journal: None });
@@ -3680,6 +3705,7 @@ fn prepare_public_journal_source(
                 turn_id: source.map_or_else(|| turn_id.as_ref().map_or("", |id| id.value.as_str()),
                     |source| source.display_source().owner.turn_id.as_deref().unwrap_or_default()),
                 display_id,
+                source: source.map(shell::PresentationSource::display_source),
                 before_assistant: Some(before_assistant.unwrap_or_else(|| inner.history_before_assistant.load(Ordering::SeqCst))),
             },
             update,
@@ -3960,10 +3986,20 @@ fn queue_notice_fallback_bound(inner: &SessionInner, event: &SessionEvent, bindi
 fn queue_fallback_bound(inner: &SessionInner, text: PaidBuffer<String>, binding: &RootBinding) -> AcpResult<()> {
     // Prepare and fund the native copy/encoded row/scanner before this entry
     // accepts the fallback responsibility. Ownership moves into the same actor.
-    let request = inner.handle.prepare_native_assistant(&text, &inner.links.content_budget)
+    let turn = inner.history_turn.lock().expect("history turn");
+    let source_bytes = binding.source.as_ref().map_or_else(|| inner.handle.session_id().len().saturating_mul(2).saturating_add(turn.as_ref().map_or(0, |t| t.len())),
+        |s| { let s = s.display_source(); s.owner.session_id.len().saturating_add(s.owner.executor_id.as_ref().map_or(0, String::len)).saturating_add(s.owner.turn_id.as_ref().map_or(0, String::len)) });
+    let _metadata = root_buffer_owner(inner, source_bytes.saturating_add(chat::NATIVE_FALLBACK_DISPLAY_ID_BYTES).saturating_add(std::mem::size_of::<protocol::NativeAssistantDisplay>()))?;
+    let id = chat::native_fallback_display_id();
+    let source = binding.source.as_ref().map_or_else(|| protocol::DisplaySource {
+        owner: protocol::ExecutionOwner { session_id: inner.handle.session_id(), executor_id: Some(inner.handle.session_id()),
+            turn_id: turn.as_ref().map(|t| t.value.clone()) },
+        history_epoch: inner.history_epoch.load(Ordering::SeqCst),
+    }, |s| s.display_source().clone());
+    drop(turn);
+    let display = protocol::NativeAssistantDisplay { id: id.clone(), source };
+    let request = inner.handle.prepare_native_assistant_display(&text, &display, &inner.links.content_budget)
         .map_err(|_| ProtocolError::internal("native fallback preparation failed"))?;
-    // Its fixed-size identifier and entry slots are included in root_buffer_slot.
-    let id = format!("fallback-{}", inner.messages.fetch_add(1, Ordering::SeqCst) + 1);
     inner.pending_fallback.lock().expect("fallback").push_back(PendingFallback {
         binding: binding.clone(), text, id, history: FallbackHistory::Pending(request),
     });
@@ -3989,7 +4025,20 @@ async fn commit_root_fallbacks(
                 match request.poll_resume(cx) {
                     std::task::Poll::Pending => return std::task::Poll::Pending,
                     std::task::Poll::Ready(Err(_)) => return std::task::Poll::Ready(Err(ProtocolError::internal("compaction fallback commit failed"))),
-                    std::task::Poll::Ready(Ok(receipt)) => entry.history = FallbackHistory::Complete(receipt),
+                    std::task::Poll::Ready(Ok(receipt)) => {
+                        // This actual actor-selected occurrence also advances
+                        // later public predecessor markers in its original turn.
+                        let current = inner.root_cursor.lock().expect("root source cursor");
+                        let same_source = entry.binding.source.as_ref().map_or_else(
+                            || inner.history_turn.lock().expect("history turn").is_none(),
+                            |source| current.current.as_ref().is_some_and(|live| same_root_operation(source, live))
+                                && source.display_source().history_epoch == receipt.history_epoch,
+                        );
+                        if same_source && inner.history_epoch.load(Ordering::SeqCst) == receipt.history_epoch {
+                            inner.history_before_assistant.fetch_max(receipt.assistant_ordinal as u64 + 1, Ordering::SeqCst);
+                        }
+                        entry.history = FallbackHistory::Complete(receipt);
+                    },
                 }
             }
             let FallbackHistory::Complete(_receipt) = &entry.history else { unreachable!() };

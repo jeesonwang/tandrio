@@ -69,7 +69,7 @@ pub(crate) fn estimate(
 
     // Open IDs, old generic text and the terminal snapshot may all come from
     // earlier sources. `retained` includes already accepted, unconsumed growth.
-    let existing_output = if generic_text || terminal_snapshot || matches!(leaf, SessionEvent::CompactionFinished { .. }) { retained_json_bound(retained) } else { retained };
+    let existing_output = if generic_text || terminal_snapshot || (!child && matches!(leaf, SessionEvent::TextDelta { .. } | SessionEvent::ReasoningDelta { .. })) || matches!(leaf, SessionEvent::CompactionFinished { .. }) { retained_json_bound(retained) } else { retained };
     let mut identities = 0usize;
     let mut first_metadata = 0usize;
     let mut wire_identities = 0usize;
