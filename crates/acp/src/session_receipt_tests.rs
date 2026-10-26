@@ -471,14 +471,22 @@ async fn root_history_identity_keeps_actual_reader_owner_after_replacement() {
         id: "a".repeat(128 * 1024), kind: protocol::DisplayKind::Assistant, source: source.clone(),
     };
     let mut tickets = Vec::new();
-    assert!(admit_held_root(&cell, &cell.inner, &first, None, None, &mut tickets).await);
+    let mut first = DequeuedEvent::new(first, None, None, None, None);
+    assert!(admit_held_root(&cell, &cell.inner, &mut first).await);
+    tickets.extend(std::mem::take(&mut first.writes));
+    let first_event = std::mem::replace(&mut first.event, SessionEvent::StreamStarted);
+    drop(first);
+    let first = first_event;
     assert!(budget.snapshot().bytes >= before.bytes + 128 * 1024,
         "history_displays is an independent live copy after the envelope retires");
     let reader = cell.inner.history_displays.lock().unwrap().0.clone().unwrap();
     let second = SessionEvent::DisplayStarted {
         id: "b".repeat(64 * 1024), kind: protocol::DisplayKind::Assistant, source,
     };
-    assert!(admit_held_root(&cell, &cell.inner, &second, None, None, &mut tickets).await);
+    let mut second = DequeuedEvent::new(second, None, None, None, None);
+    assert!(admit_held_root(&cell, &cell.inner, &mut second).await);
+    tickets.extend(std::mem::take(&mut second.writes));
+    drop(second);
     assert!(budget.snapshot().bytes >= before.bytes + 192 * 1024,
         "replacement cannot retire the actual previous reader");
     drop(reader);
@@ -523,5 +531,196 @@ async fn root_history_identity_keeps_actual_reader_owner_after_replacement() {
     drop(current);
     assert_eq!(budget.snapshot().bytes, 0);
     assert_eq!(budget.snapshot().items, 0);
+    driver.abort();
+}
+
+
+#[tokio::test]
+async fn root_read_future_drop_returns_exact_dequeued_envelope() {
+    let budget = protocol::ContentBudget::new(16, 64 * 1024);
+    let (sender, mut source_rx) = shell::session_event_channel();
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(budget.clone()));
+    sender.send(SessionEvent::TextDelta { text: "READ_BUT_UNFINISHED".into() }).unwrap();
+    let event = source_rx.recv().await.unwrap();
+    let token = source_rx.last_write_token();
+    assert!(token.is_some());
+    let packet = DequeuedEvent::new(event, token, source_rx.processing_workspace(token),
+        source_rx.processing_presentation(token), source_rx.processing_source(token));
+    let (tx, rx) = mpsc::unbounded_channel();
+    tx.send(packet).unwrap();
+    let slot = Mutex::new(Some(tx));
+    let (pump, mut commands) = mpsc::unbounded_channel();
+    let mut hold = EventHold { slot: &slot, rx: Some(rx), pump,
+        reads: Vec::new(), packets: Vec::new(), workspace: None, source: None, failed: None };
+    assert!(matches!(recv_event(&mut hold).await, Some(DequeuedEvent { event: SessionEvent::TextDelta { .. }, .. })));
+    let charged = budget.snapshot().bytes;
+    assert!(charged > 0);
+    drop(hold);
+    let returned = commands.try_recv().expect("Drop must return the read, unfinished envelope");
+    let packets = match returned {
+        V1PumpCommand::Returned(packets) | V1PumpCommand::Unconfirmed { pending: packets, .. } => packets,
+        V1PumpCommand::Finished(_) => panic!("FutureDrop is not Written"),
+    };
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].token, token);
+    assert!(matches!(&packets[0].event, SessionEvent::TextDelta { text } if text == "READ_BUT_UNFINISHED"));
+    assert_eq!(budget.snapshot().bytes, charged, "the actual source remains charged");
+    drop(packets);
+    drop(source_rx);
+    assert_eq!(budget.snapshot().bytes, 0);
+}
+
+#[tokio::test]
+async fn root_held_v2_preserves_stateful_update_suffix() {
+    let (_home, gateway, cell, driver, mut client) = fixture_for(2).await;
+    let event = SessionEvent::PromptStarted {
+        prompt_id: "held-v2-start".into(), text: "ROOT_HELD_V2".into(), skill_name: None,
+    };
+    let mut reserved = Vec::new();
+    while let Ok(ticket) = gateway.outbox().enqueue(crate::OutboundAction::notification(
+        "session/update", serde_json::json!({"update":{"sessionUpdate":"agent_message_chunk"}}),
+    )) { reserved.push(ticket); }
+    gateway.outbox().release_unsent(reserved.pop().unwrap());
+    let mut packet = DequeuedEvent::new(event, None, None, None, None);
+    assert!(!admit_held_root(&cell, &cell.inner, &mut packet).await,
+        "one admitted update cannot complete the two-update start envelope");
+    assert_eq!(packet.writes.len(), 1);
+    for ticket in reserved { gateway.outbox().release_unsent(ticket); }
+    assert!(admit_held_root(&cell, &cell.inner, &mut packet).await);
+    let tickets = &packet.writes;
+    assert_eq!(tickets.len(), 2, "resume only the original running-state suffix");
+    gateway.outbox().barrier(&tickets).await.unwrap();
+    use tokio::io::AsyncBufReadExt;
+    let mut updates = Vec::new();
+    while updates.len() < 2 {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_line(&mut line)).await.unwrap().unwrap();
+        let update = serde_json::from_str::<Value>(&line).unwrap()["params"]["update"].clone();
+        if update["sessionUpdate"] == "user_message" || update["state"] == "running" { updates.push(update); }
+    }
+    assert_eq!(updates[0]["messageId"], "held-v2-start");
+    assert_eq!(updates[0]["sessionUpdate"], "user_message");
+    assert_eq!(updates[1]["sessionUpdate"], "state_update");
+    assert_eq!(updates[1]["state"], "running");
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    driver.abort();
+}
+
+#[tokio::test]
+async fn root_read_drop_native_await_and_close_resume_same_packet_once() {
+    let (_home, gateway, cell, driver, mut client) = fixture_for(1).await;
+    // Transfer consumer ownership deterministically before installing the
+    // exact returned packet; an unrelated startup pump must not replace it.
+    cell.stop_event_pump().await;
+    let budget = cell.inner.links.content_budget.clone();
+    let (sender, mut source_rx) = shell::session_event_channel();
+    let sender = sender.with_policy(shell::EventDeliveryPolicy::Reliable(budget.clone()));
+    sender.send(SessionEvent::ImagesOmitted).unwrap();
+    let event = source_rx.recv().await.unwrap();
+    let token = source_rx.last_write_token();
+    let packet = DequeuedEvent::new(event, token, source_rx.processing_workspace(token),
+        source_rx.processing_presentation(token), source_rx.processing_source(token));
+    let (tx, rx) = mpsc::unbounded_channel();
+    tx.send(packet).unwrap();
+    let slot = Mutex::new(Some(tx));
+    let (pump, mut commands) = mpsc::unbounded_channel();
+    let mut hold = EventHold { slot: &slot, rx: Some(rx), pump,
+        reads: Vec::new(), packets: Vec::new(), workspace: None, source: None, failed: None };
+    {
+        let packet = recv_event(&mut hold).await.unwrap();
+        let mut operation = Box::pin(admit_root_envelope(&cell.inner, packet));
+        assert!(futures::poll!(operation.as_mut()).is_pending(), "the real native request awaits its actor");
+    }
+    drop(hold);
+    let V1PumpCommand::Returned(packets) = commands.try_recv().unwrap() else { panic!("Drop cannot finish an unwritten token") };
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].token, token);
+    assert!(packets[0].root_prepared);
+    cell.handle().history_epoch().await.unwrap();
+    let path = cell.handle().session_path();
+    assert_eq!(fallback_history_count(&path), 1);
+    let stable_id = cell.inner.pending_fallback.lock().unwrap().front().unwrap().id.clone();
+    let mut reserved = Vec::new();
+    while let Ok(ticket) = gateway.outbox().enqueue(crate::OutboundAction::notification(
+        "session/update", serde_json::json!({"update":{"sessionUpdate":"agent_message_chunk"}}),
+    )) { reserved.push(ticket); }
+    *cell.inner.failed_consumer.lock().await = Some((source_rx, Vec::new(), Some(packets.into())));
+    cell.inner.consumer_transport_pending.store(true, Ordering::SeqCst);
+    assert!(cell.close().await.is_err(), "a wire rejection cannot retire the original source");
+    let pending = budget.snapshot();
+    for _ in 0..4 {
+        assert!(cell.close().await.is_err());
+        assert_eq!(fallback_history_count(&path), 1);
+        assert_eq!(cell.inner.pending_fallback.lock().unwrap().front().unwrap().id, stable_id);
+        assert_eq!(budget.snapshot(), pending, "persistent failure keeps the same paid suffix without new owners");
+        let failed = cell.inner.failed_consumer.lock().await;
+        let held = failed.as_ref().unwrap().2.as_ref().unwrap();
+        assert_eq!(held.front().unwrap().token, token);
+        assert!(held.front().unwrap().root_prepared);
+    }
+    for ticket in reserved { gateway.outbox().release_unsent(ticket); }
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    assert_eq!(fallback_history_count(&path), 1);
+    use tokio::io::AsyncBufReadExt;
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(3), client.read_line(&mut line)).await.unwrap().unwrap();
+    let frame: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(frame["params"]["update"]["messageId"], stable_id);
+    assert_eq!(frame["params"]["update"]["content"]["text"], "Images omitted for this model.");
+    assert!(cell.inner.failed_consumer.lock().await.is_none());
+    assert!(cell.inner.pending_fallback.lock().unwrap().is_empty());
+    assert_eq!(budget.snapshot().bytes, 0, "all actual root/cache/source owners retire through close while Cell remains alive");
+    assert_eq!(budget.snapshot().items, 0);
+    driver.abort();
+}
+
+
+#[tokio::test]
+async fn root_pure_control_does_not_contend_for_global_content_budget() {
+    for version in [1, 2] {
+        let (_home, gateway, cell, driver, _client) = fixture_for(version).await;
+        cell.stop_event_pump().await;
+        let budget = cell.inner.links.content_budget.clone();
+        let mut packet = DequeuedEvent::new(SessionEvent::HistoryPosition {
+            before_assistant_ordinal: 19,
+        }, None, None, None, None);
+        let snapshot = budget.snapshot();
+        let pressure = budget.try_reserve(snapshot.max_items - snapshot.items, snapshot.max_bytes - snapshot.bytes).unwrap();
+        assert!(admit_root_envelope(&cell.inner, &mut packet).await.is_ok(),
+            "a scalar no-output control needs no new global content credit");
+        assert!(packet.writes.is_empty());
+        assert_eq!(cell.inner.history_before_assistant.load(Ordering::SeqCst), 19);
+        drop(pressure);
+        gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+        driver.abort();
+    }
+}
+
+
+#[tokio::test]
+async fn root_v2_cache_pays_retained_display_identity_before_copy() {
+    let (_home, gateway, cell, driver, mut client) = fixture_for(2).await;
+    let id = "large-root-display-".repeat(4096);
+    let source = protocol::DisplaySource { owner: crate::factory::execution_owner(&cell.native_id()), history_epoch: 0 };
+    let mut display = DequeuedEvent::new(SessionEvent::DisplayStarted {
+        id: id.clone(), kind: protocol::DisplayKind::Assistant, source,
+    }, None, None, None, None);
+    admit_root_envelope(&cell.inner, &mut display).await.unwrap();
+    let mut text = DequeuedEvent::new(SessionEvent::TextDelta { text: "RETAINED_ROOT_ID".into() }, None, None, None, None);
+    admit_root_envelope(&cell.inner, &mut text).await.unwrap();
+    gateway.outbox().barrier(&text.writes).await.unwrap();
+    use tokio::io::AsyncBufReadExt;
+    loop {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(3), client.read_line(&mut line)).await.unwrap().unwrap();
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        if frame["params"]["update"]["messageId"] == id {
+            assert_eq!(frame["params"]["update"]["sessionUpdate"], "agent_message");
+            assert_eq!(frame["params"]["update"]["content"][0]["text"], "RETAINED_ROOT_ID");
+            break;
+        }
+    }
+    drop((display, text));
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
     driver.abort();
 }

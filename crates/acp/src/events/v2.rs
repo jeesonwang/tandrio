@@ -230,6 +230,10 @@ impl V2Events {
     /// turn or a tool never repeats the terminal log.
     pub(crate) fn retained_output_bound(&self, event: &SessionEvent) -> usize {
         match event {
+            SessionEvent::TextDelta { .. } => self.assistant.as_ref().map_or(0,
+                |open| crate::processing::retained_json_bound(open.id.len())),
+            SessionEvent::ReasoningDelta { .. } => self.thought.as_ref().map_or(0,
+                |open| crate::processing::retained_json_bound(open.id.len())),
             SessionEvent::ToolOutputDelta { call_id, .. } => self.logs.get(call_id)
                 .map_or(0, |log| crate::processing::retained_json_bound(log.snapshot_bytes().len())),
             SessionEvent::CompactionFinished { .. } => crate::processing::retained_json_bound(self.compaction.retained_bytes()),

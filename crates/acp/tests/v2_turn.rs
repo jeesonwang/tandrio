@@ -430,7 +430,9 @@ async fn v2_rejected_idle_does_not_start_the_queued_turn() {
         .await;
     timeout(Duration::from_secs(5), started.notified())
         .await
-        .expect("held turn did not reach the sampler");
+        .unwrap_or_else(|error| panic!("held turn did not reach the sampler: {error:?}; consumer={:?}; frames={:?}; outbox={}",
+            gateway.gateway().lifecycle().session(&session).and_then(|cell| cell.consumer_failure()),
+            gateway.trace().frames, gateway.outbox_queued_bytes()));
     gateway
         .begin_call_id(
             "queued-prompt",

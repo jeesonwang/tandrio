@@ -228,6 +228,7 @@ struct SessionInner {
     replies_v2: Mutex<HashMap<u64, PendingV2>>,
     cancels_v2: Mutex<HashMap<u64, RequestCancellation>>,
     usage: Mutex<V1Events>,
+    usage_v2: Mutex<V2Events>,
     config_delivered: Mutex<(u64, Vec<WriteTicket>)>,
     /// Revision plus the next unsent config update. A partial notify resumes here.
     config_emit_at: Mutex<(u64, u16)>,
@@ -706,6 +707,7 @@ impl SessionCell {
         }
         *self.inner.history_displays.lock().expect("history displays") = (None, None);
         self.inner.history_turn.lock().expect("history turn").take();
+        *self.inner.usage_v2.lock().expect("v2 usage") = V2Events::default();
         Ok(crate::CleanupReport {
             confirmed: 1,
             ..Default::default()
@@ -894,6 +896,8 @@ impl SessionCell {
         ));
         let mut usage = V1Events::default();
         usage.bind_processing(handle.processing_admission());
+        let usage_v2 = V2Events::default();
+
         Self {
             inner: Arc::new(SessionInner {
                 subagents: Mutex::new(None),
@@ -928,6 +932,7 @@ impl SessionCell {
                 replies_v2: Mutex::new(HashMap::new()),
                 cancels_v2: Mutex::new(HashMap::new()),
                 usage: Mutex::new(usage),
+                usage_v2: Mutex::new(usage_v2),
                 config_delivered: Mutex::new((0, Vec::new())),
                 config_emit_at: Mutex::new((0, 0)),
                 failed_config_tickets: Mutex::new(Vec::new()),
@@ -1476,227 +1481,79 @@ impl SessionCell {
                 if event.is_some() {
                     idle_pump.idle.store(false, Ordering::SeqCst);
                 }
-                let Some(DequeuedEvent {
-                    mut event, token, source: _source, ..
-                }) = event
-                else {
-                    continue;
-                };
-                let stop =
-                    protocol::with_content_workspace(rx.processing_workspace(token), async {
-                        'event: {
-                            if let SessionEvent::ForkBarrier { done } = &event {
-                                if let Some(done) = done.lock().expect("fork barrier").take() {
-                                    let _ = done.send(());
-                                }
-                                finish_token(&mut rx, token);
-                                break 'event false;
+                let Some(mut packet) = event else { continue; };
+                let token = packet.token;
+                let stop = protocol::with_content_workspace(packet.workspace.clone(), async {
+                    if let SessionEvent::ForkBarrier { done } = &packet.event {
+                        if let Some(done) = done.lock().expect("fork barrier").take() { let _ = done.send(()); }
+                        finish_token(&mut rx, token);
+                        return false;
+                    }
+                    match cell.project_child(&packet.event, token, packet.presentation.as_deref()).await {
+                        Ok(Some((tickets, emitted))) => {
+                            packet.writes = tickets;
+                            if !flush_pending_journal(&inner) {
+                                consumer_fault(&inner, ProtocolError::internal("child journal append not confirmed"));
+                                merge_tickets(&mut unconfirmed, packet.writes.clone());
+                                returned.push_back(packet);
+                                return true;
                             }
-                            match cell.project_child(&event, token, rx.processing_presentation(token).as_deref()).await {
-                                Ok(Some((tickets, emitted))) => {
-                                    if !flush_pending_journal(&inner) {
-                                        consumer_fault(
-                                            &inner,
-                                            ProtocolError::internal(
-                                                "child journal append not confirmed",
-                                            ),
-                                        );
-                                        returned.push_back(DequeuedEvent::new(
-                                            event,
-                                            token,
-                                            rx.processing_workspace(token),
-                                        rx.processing_presentation(token), rx.processing_source(token),
-                                        ));
-                                        merge_tickets(&mut unconfirmed, tickets);
-                                        break 'event true;
-                                    }
-                                    match inner.links.outbox.barrier(&tickets).await {
-                                        Ok(()) => {
-                                            let projection = inner
-                                                .subagents
-                                                .lock()
-                                                .expect("subagent projection")
-                                                .clone();
-                                            if let Some(p) = projection {
-                                                p.confirm_receipt(token).await;
-                                            }
-                                            confirm_child_write(event, emitted);
-                                            finish_token(&mut rx, token)
-                                        }
-                                        Err(error) => {
-                                            consumer_fault(&inner, error);
-                                            merge_tickets(&mut unconfirmed, tickets);
-                                            break 'event true;
-                                        }
-                                    }
-                                    break 'event false;
-                                }
-                                Err(error) => {
-                                    consumer_fault(&inner, error);
-                                    let pending = cell.take_child_writes();
-                                    if let Err(error) = inner.links.outbox.barrier(&pending).await {
-                                        consumer_fault(&inner, error);
-                                    }
-                                    // Same as an inline emit failure: keep the envelope until
-                                    // the suffix has a ticket. Do not Discard or finish early.
-                                    returned.push_back(DequeuedEvent::new(
-                                        event,
-                                        token,
-                                        rx.processing_workspace(token),
-                                        rx.processing_presentation(token), rx.processing_source(token),
-                                    ));
-                                    merge_tickets(&mut unconfirmed, pending);
-                                    break 'event true;
-                                }
-                                Ok(None) => {}
-                            }
-                            let active = inner.v1_active.lock().expect("v1 active").clone();
-                            if let Some(active) = active {
-                                match active.send(DequeuedEvent::new(
-                                    event,
-                                    token,
-                                    rx.processing_workspace(token),
-                                        rx.processing_presentation(token), rx.processing_source(token),
-                                )) {
-                                    Ok(()) => break 'event false,
-                                    Err(error) => event = error.0.event,
-                                }
-                            }
-                            if let Err(error) = prepare_root_event(&inner, &event) {
+                            if let Err(error) = inner.links.outbox.barrier(&packet.writes).await {
                                 consumer_fault(&inner, error);
-                                returned.push_back(DequeuedEvent::new(
-                                    event,
-                                    token,
-                                    rx.processing_workspace(token),
-                                        rx.processing_presentation(token), rx.processing_source(token),
-                                ));
-                                break 'event true;
+                                merge_tickets(&mut unconfirmed, packet.writes.clone());
+                                returned.push_back(packet);
+                                return true;
                             }
-                            let mut tickets = Vec::new();
-                            let translated =
-                                if let SessionEvent::ConfigCommitted { config } = &event {
-                                    emit_config_once(&inner, config, crate::ProtocolFlavor::V1).map(
-                                        |writes| {
-                                            tickets.extend(writes);
-                                            Vec::new()
-                                        },
-                                    )
-                                } else {
-                                    inner.usage.lock().expect("usage").translate(&event)
-                                };
-                            let mut failure = None;
-                            match translated {
-                                Ok(updates) => {
-                                    for update in updates {
-                                        match cell.emit(
-                                            &v1::SessionId::new(inner.handle.session_id()),
-                                            update,
-                                        ) {
-                                            Ok(Some(ticket)) => tickets.push(ticket),
-                                            Ok(None) => {}
-                                            Err(error) => {
-                                                failure = Some(error);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(error) => {
-                                    tickets.extend(std::mem::take(
-                                        &mut *inner
-                                            .failed_config_tickets
-                                            .lock()
-                                            .expect("failed config tickets"),
-                                    ));
-                                    failure = Some(error);
-                                }
-                            }
-                            if let Err(error) = commit_pending_fallbacks(&inner, &mut tickets).await
-                            {
-                                consumer_fault(&inner, error.clone());
-                                failure = Some(error);
-                            }
-                            let emit_failed = failure.is_some();
-                            if let Some(error) = failure.as_ref() {
-                                consumer_fault(&inner, error.clone());
-                            }
-                            if !emit_failed && !flush_pending_journal(&inner) {
-                                consumer_fault(
-                                    &inner,
-                                    ProtocolError::internal(
-                                        "history projection persistence failed",
-                                    ),
-                                );
-                                if unconfirmed.is_none() {
-                                    unconfirmed = Some(std::mem::take(&mut tickets));
-                                }
-                                break 'event true;
-                            }
-                            if let Err(error) = inner.links.outbox.barrier(&tickets).await {
-                                consumer_fault(&inner, error.clone());
-                                failure = Some(error);
-                                merge_tickets(&mut unconfirmed, std::mem::take(&mut tickets));
-                            }
-                            if emit_failed {
-                                let rejected =
-                                    matches!(event, SessionEvent::ConfigCommitted { .. })
-                                        && failure.as_ref().is_some_and(|error| {
-                                            error
-                                                .message
-                                                .contains("injected config notification rejection")
-                                        });
-                                if rejected {
-                                    // The one-shot fault is already consumed. Re-admit would
-                                    // deliver the mode update and leave the connection open.
-                                    (inner.links.close_connection)();
-                                    if unconfirmed.is_none() {
-                                        unconfirmed = Some(std::mem::take(&mut tickets));
-                                    }
-                                    break 'event true;
-                                }
-                                // Keep this envelope, including updates that have no ticket
-                                // yet, for the failure-exit admit. Do not finish the token
-                                // and do not close the writer that still has to flush.
-                                returned.push_back(DequeuedEvent::new(
-                                    event,
-                                    token,
-                                    rx.processing_workspace(token),
-                                        rx.processing_presentation(token), rx.processing_source(token),
-                                ));
-                                if unconfirmed.is_none() {
-                                    unconfirmed = Some(std::mem::take(&mut tickets));
-                                }
-                                break 'event true;
-                            }
-                            if failure.is_some() {
-                                break 'event true;
-                            }
-                            if unconfirmed.is_none() {
-                                finish_token(&mut rx, token);
-                            }
-                            if let SessionEvent::TurnEnded { prompt_id, .. } = &event {
-                                if let Some(waiter) = take_waiter(&inner, prompt_id) {
-                                    let (ack_tx, ack_rx) = oneshot::channel();
-                                    let done = TurnDone::Finished(TurnTickets {
-                                        tickets: tickets.clone(),
-                                        ack: ack_tx,
-                                    });
-                                    if waiter.send(done).is_ok() {
-                                        let _ = ack_rx.await;
-                                    }
-                                } else if inner.v1_active.lock().expect("v1 active").is_none() {
-                                    inner.handle.send(SessionCommand::ReleaseTurn {
-                                        prompt_id: prompt_id.clone(),
-                                    });
-                                }
-                            }
-                            false
+                            let projection = inner.subagents.lock().expect("subagent projection").clone();
+                            if let Some(p) = projection { p.confirm_receipt(token).await; }
+                            confirm_child_write(packet.event, emitted);
+                            finish_token(&mut rx, token);
+                            return false;
                         }
-                    })
-                    .await;
-                if stop {
-                    break;
-                }
+                        Err(error) => {
+                            consumer_fault(&inner, error);
+                            packet.writes.extend(cell.take_child_writes());
+                            merge_tickets(&mut unconfirmed, packet.writes.clone());
+                            returned.push_back(packet);
+                            return true;
+                        }
+                        Ok(None) => {}
+                    }
+                    let active = inner.v1_active.lock().expect("v1 active").clone();
+                    if let Some(active) = active {
+                        match active.send(packet) {
+                            Ok(()) => return false,
+                            Err(error) => packet = error.0,
+                        }
+                    }
+                    if let Err(error) = admit_root_envelope(&inner, &mut packet).await {
+                        let rejected = matches!(packet.event, SessionEvent::ConfigCommitted { .. })
+                            && error.message.contains("injected config notification rejection");
+                        consumer_fault(&inner, error);
+                        merge_tickets(&mut unconfirmed, packet.writes.clone());
+                        returned.push_back(packet);
+                        if rejected { (inner.links.close_connection)(); }
+                        return true;
+                    }
+                    if let Err(error) = inner.links.outbox.barrier(&packet.writes).await {
+                        consumer_fault(&inner, error);
+                        merge_tickets(&mut unconfirmed, packet.writes.clone());
+                        returned.push_back(packet);
+                        return true;
+                    }
+                    finish_token(&mut rx, token);
+                    if let SessionEvent::TurnEnded { prompt_id, .. } = &packet.event {
+                        if let Some(waiter) = take_waiter(&inner, prompt_id) {
+                            let (ack_tx, ack_rx) = oneshot::channel();
+                            let done = TurnDone::Finished(TurnTickets { tickets: packet.writes.clone(), ack: ack_tx });
+                            if waiter.send(done).is_ok() { let _ = ack_rx.await; }
+                        } else if inner.v1_active.lock().expect("v1 active").is_none() {
+                            inner.handle.send(SessionCommand::ReleaseTurn { prompt_id: prompt_id.clone() });
+                        }
+                    }
+                    false
+                }).await;
+                if stop { break; }
             }
             let consumer_gone = inner.v1_active.lock().expect("v1 active").is_none();
             if unconfirmed.is_some() || consumer_gone {
@@ -1751,6 +1608,11 @@ impl SessionCell {
                 notified.await;
             }
         }
+        {
+            let mut translator = self.inner.usage_v2.lock().expect("v2 usage");
+            translator.set_cwd(self.inner.handle.cwd());
+            translator.bind_processing(self.inner.handle.processing_admission());
+        }
         let inner = Arc::clone(&self.inner);
         let ready = Arc::clone(&pump);
         tokio::spawn(async move {
@@ -1779,16 +1641,12 @@ impl SessionCell {
                 }
                 tokio::select! {_ = ready=>{},_ = inner.pump_stop.cancelled()=>{drop(rx);inner.pump_finished.store(true,Ordering::SeqCst);inner.pump_done.notify_waiters();return;}}
             }
-            let mut translator = V2Events::default();
-            translator.set_cwd(inner.handle.cwd());
-            translator.bind_processing(inner.handle.processing_admission());
             let mut tickets = Vec::new();
             let mut reads = Vec::new();
             let mut after_idle = false;
             let mut projection_failed = false;
             let mut child_unconfirmed = None;
             let mut child_held = VecDeque::new();
-            let session_id = inner.handle.session_id();
             loop {
                 let Some(event) = (tokio::select! {
                     biased;
@@ -1798,9 +1656,10 @@ impl SessionCell {
                     break;
                 };
                 let token = rx.last_write_token();
-                let _source = rx.processing_source(token);
+                let mut packet = DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token), rx.processing_source(token));
                 let stop = protocol::with_content_workspace(rx.processing_workspace(token), async {
                     'event: {
+                let event = &packet.event;
                 if let SessionEvent::ForkBarrier { done } = &event {
                     if let Some(done) = done.lock().expect("fork barrier").take() {
                         let _ = done.send(());
@@ -1820,7 +1679,7 @@ impl SessionCell {
                                 &inner,
                                 ProtocolError::internal("child journal append not confirmed"),
                             );
-                            child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token), rx.processing_source(token)));
+                            child_held.push_back(packet);
                             merge_tickets(&mut child_unconfirmed, child_tickets);
                             break 'event true;
                         }
@@ -1834,7 +1693,7 @@ impl SessionCell {
                         if let Some(p) = projection {
                             p.confirm_receipt(token).await;
                         }
-                        confirm_child_write(event, emitted);
+                        confirm_child_write(packet.event, emitted);
                         finish_token(&mut rx, token);
                         break 'event false;
                     }
@@ -1849,7 +1708,7 @@ impl SessionCell {
                         }
                         // Same as the v1 Err arm: keep the envelope until the
                         // suffix has a ticket. Do not Discard or finish early.
-                        child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token), rx.processing_source(token)));
+                        child_held.push_back(packet);
                         merge_tickets(&mut child_unconfirmed, pending);
                         break 'event true;
                     }
@@ -1862,100 +1721,24 @@ impl SessionCell {
                 if let Some(token) = token {
                     reads.push(token);
                 }
-                let ended = matches!(event, SessionEvent::TurnEnded { .. });
-                let prompt_id = match &event {
+                let ended = matches!(&packet.event, SessionEvent::TurnEnded { .. });
+                let prompt_id = match &packet.event {
                     SessionEvent::TurnEnded { prompt_id, .. } => Some(prompt_id.clone()),
                     _ => None,
                 };
-                let mut idle_required = false;
-                let mut idle_sent = false;
-                if let Err(error) = prepare_root_event(&inner, &event) {
-                    projection_failed = true;
-                    consumer_fault(&inner, error);
-                }
                 let prior_tickets = tickets.len();
-                let translated = match &event {
-                    SessionEvent::ConfigCommitted { config } => {
-                        match emit_config_once(&inner, config, crate::ProtocolFlavor::V2) {
-                            Ok(config_tickets) => {
-                                tickets.extend(config_tickets);
-                                Ok(Vec::new())
-                            }
-                            Err(error) => Err(error),
-                        }
-                    }
-                    _ => translator.translate(&event),
-                };
-                match translated {
-                    Ok(updates) => {
-                        for update in updates {
-                            let idle = is_idle_update(&update);
-                            if idle {
-                                idle_required = true;
-                            }
-                            match emit_v2(&inner, &session_id, update) {
-                                Ok(Some(ticket)) => {
-                                    if idle {
-                                        idle_sent = true;
-                                    }
-                                    tickets.push(ticket);
-                                }
-                                Ok(None) => {}
-                                Err(error) => {
-                                    projection_failed = true;
-                                    if matches!(event, SessionEvent::CommandsChanged { .. }) {
-                                        consumer_fault(&inner, error);
-                                        child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token), rx.processing_source(token)));
-                                        child_unconfirmed = Some(std::mem::take(&mut tickets));
-                                        break 'event true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(error) if matches!(&event, SessionEvent::ConfigCommitted { .. }) => {
-                        // Preserve any admitted prefix; a projection error is
-                        // not permission to refund another root event's source.
-                        consumer_fault(&inner, error);
-                        tickets.extend(std::mem::take(
-                            &mut *inner
-                                .failed_config_tickets
-                                .lock()
-                                .expect("failed config tickets"),
-                        ));
-                        if let Some(pump) = inner.pump.lock().expect("event pump").as_ref() {
-                            for (_, waiter) in pump.waiters.lock().expect("pump waiters").drain() {
-                                let _ = waiter.send(TurnDone::TerminalUnsent);
-                            }
-                        }
-                        child_unconfirmed = Some(std::mem::take(&mut tickets));
-                        // The committed update is already durable. A rejected
-                        // notification must drop the transport; leaving it open
-                        // lets the client treat the missing update as idle.
-                        (inner.links.close_connection)();
-                        break 'event true;
-                    }
-                    Err(error) if matches!(event, SessionEvent::CommandsChanged { .. }) => {
-                        consumer_fault(&inner, error);
-                        child_held.push_back(DequeuedEvent::new(event, token, rx.processing_workspace(token), rx.processing_presentation(token), rx.processing_source(token)));
-                        child_unconfirmed = Some(std::mem::take(&mut tickets));
-                        break 'event true;
-                    }
-                    Err(_) if ended => idle_required = true,
-                    Err(_) => {}
-                }
-                if let Err(error) = commit_pending_fallbacks(&inner, &mut tickets).await {
-                    projection_failed = true;
+                if let Err(error) = admit_root_envelope(&inner, &mut packet).await {
                     consumer_fault(&inner, error);
-                }
-                if !flush_pending_journal(&inner) {
-                    consumer_fault(
-                        &inner,
-                        ProtocolError::internal("history projection persistence failed"),
-                    );
+                    for ticket in &packet.writes { if !tickets.contains(ticket) { tickets.push(*ticket); } }
+                    if matches!(&packet.event, SessionEvent::ConfigCommitted { .. }) { (inner.links.close_connection)(); }
+                    child_held.push_back(packet);
                     child_unconfirmed = Some(std::mem::take(&mut tickets));
                     break 'event true;
                 }
+                for ticket in &packet.writes { if !tickets.contains(ticket) { tickets.push(*ticket); } }
+                let event = &packet.event;
+                let idle_required = packet.root_idle;
+                let idle_sent = packet.root_idle;
                 if matches!(event, SessionEvent::CommandsChanged { .. }) {
                     if let Err(error) = release_written(&inner, &mut rx, &mut tickets, &mut reads).await {
                         consumer_fault(&inner, error);
@@ -2027,7 +1810,6 @@ impl SessionCell {
                 } else if after_idle && tickets.len() == prior_tickets {
                     // A no-output queue/control event cannot flush or refund the
                     // retained Native root prefix. Discard only this payload.
-                    drop(event);
                     if token.is_some() {
                         reads.pop();
                     }
@@ -2154,7 +1936,7 @@ impl SessionCell {
     async fn drive_turn(
         &self,
         rpc: RpcToken,
-        session_id: &v1::SessionId,
+        _session_id: &v1::SessionId,
         prompt_id: &str,
         turn_cancel: CancellationToken,
         outcome_rx: oneshot::Receiver<TurnOutcome>,
@@ -2187,7 +1969,7 @@ impl SessionCell {
                     }
                 }
                 event = recv_event(events) => {
-                    let Some(event) = event else {
+                    let Some(packet) = event else {
                         return self.finish(
                             rpc,
                             Err(ProtocolError::internal("session actor closed")),
@@ -2196,60 +1978,18 @@ impl SessionCell {
                         ).await;
                     };
 
-                    let result = protocol::with_content_workspace(events.workspace.clone(), async {
-                    match &event {
-                        SessionEvent::Stopped { prompt_id: id, cause: stopped }
-                            if id == prompt_id =>
-                        {
-                            cause = Some(stopped.clone());
+                    let result = protocol::with_content_workspace(packet.workspace.clone(), async {
+                        match &packet.event {
+                            SessionEvent::Stopped { prompt_id: id, cause: stopped } if id == prompt_id => cause = Some(stopped.clone()),
+                            SessionEvent::TurnEnded { prompt_id: id, outcome: turn } if id == prompt_id => ended = Some(turn.clone()),
+                            _ => {}
                         }
-                        SessionEvent::TurnEnded { prompt_id: id, outcome: turn }
-                            if id == prompt_id =>
-                        {
-                            ended = Some(turn.clone());
-                        }
-                        _ => {}
-                    }
-                    let updates = match {
-                        if let SessionEvent::ConfigCommitted { config } = &event {
-                            match emit_config_once(&self.inner, config, crate::ProtocolFlavor::V1) {
-                                Ok(config_tickets) => { tickets.extend(config_tickets); Ok(Vec::new()) },
-                                Err(error) => Err(error),
-                            }
-                        } else {
-                            let mut usage = self.inner.usage.lock().expect("usage");
-                            usage.translate(&event)
-                        }
-                    } {
-                        Ok(updates) => updates,
-                        Err(error) => {
-                            tickets.extend(std::mem::take(&mut *self.inner.failed_config_tickets.lock().expect("failed config tickets")));
-                            return Err(error);
-                        }
-                    };
-                    if let Err(error) = prepare_root_event(&self.inner, &event) {
-                        return Err(error);
-                    }
-                    for update in updates {
-                        match self.emit(session_id, update) {
-                            Ok(Some(ticket)) => tickets.push(ticket),
-                            Ok(None) => {}
-                            Err(error) => {
-                                return Err(error);
-                            }
-                        }
-                    }
-                    if !flush_pending_journal(&self.inner) {
-                        let error = ProtocolError::internal("history projection persistence failed");
-                        consumer_fault(&self.inner, error.clone());
-                        return Err(error);
-                    }
-                    if let Err(error) = commit_pending_fallbacks(&self.inner, &mut tickets).await {
-                        return Err(error);
-                    }
-                        Ok(())
+                        let result = admit_root_envelope(&self.inner, packet).await;
+                        for ticket in &packet.writes { if !tickets.contains(ticket) { tickets.push(*ticket); } }
+                        result
                     }).await;
                     if let Err(error) = result {
+                        consumer_fault(&self.inner, error.clone());
                         return self.finish(rpc, Err(error), Some(events), tickets).await;
                     }
 
@@ -2813,7 +2553,7 @@ impl SessionCell {
     async fn drive_local_v1(
         &self,
         rpc: RpcToken,
-        session_id: &v1::SessionId,
+        _session_id: &v1::SessionId,
         prompt_id: String,
         prepared: crate::content::PreparedPrompt,
         intake: Intake,
@@ -2860,48 +2600,12 @@ impl SessionCell {
         let _ = finished.await;
         let mut tickets = Vec::new();
         loop {
-            let Some(event) = recv_event(&mut events).await else {
-                break;
-            };
-            let stop = protocol::with_content_workspace(events.workspace.clone(), async {
-                'event: {
-            let ended = matches!(event, SessionEvent::TurnEnded { prompt_id: ref id, .. } if id == &prompt_id);
-            if let Err(error) = prepare_root_event(&self.inner, &event) {
-                if failed.is_none() {
-                    failed = Some(error);
-                }
-            }
-            let updates = self
-                .inner
-                .usage
-                .lock()
-                .expect("usage")
-                .translate(&event)
-                .unwrap_or_default();
-            for update in updates {
-                if let Ok(Some(ticket)) = self.emit(session_id, update) {
-                    tickets.push(ticket);
-                }
-            }
-            if let Err(error) = commit_pending_fallbacks(&self.inner, &mut tickets).await {
-                if failed.is_none() {
-                    failed = Some(error);
-                }
-            }
-            if !flush_pending_journal(&self.inner) {
-                let error = ProtocolError::internal("history projection persistence failed");
-                consumer_fault(&self.inner, error.clone());
-                failed = Some(error);
-                break 'event true;
-            }
-            if ended {
-                break 'event true;
-            }                    false
-                }
-            }).await;
-            if stop {
-                break;
-            }
+            let Some(packet) = recv_event(&mut events).await else { break; };
+            let ended = matches!(&packet.event, SessionEvent::TurnEnded { prompt_id: id, .. } if id == &prompt_id);
+            let result = protocol::with_content_workspace(packet.workspace.clone(), admit_root_envelope(&self.inner, packet)).await;
+            for ticket in &packet.writes { if !tickets.contains(ticket) { tickets.push(*ticket); } }
+            if let Err(error) = result { consumer_fault(&self.inner, error.clone()); failed = Some(error); break; }
+            if ended { break; }
         }
         let undelivered_terminal = failed.as_ref().is_some_and(compaction_terminal_undelivered);
         let response = self
@@ -3147,6 +2851,10 @@ struct DequeuedEvent {
     /// Exact admitted prefix, owned here across cancellation of close.
     writes: Vec<WriteTicket>,
     admitted: bool,
+    root_prepared: bool,
+    root_updates: Option<PaidBuffer<VecDeque<RootUpdate>>>,
+    root_translation_error: Option<ProtocolError>,
+    root_idle: bool,
 }
 impl DequeuedEvent {
     fn new(
@@ -3164,6 +2872,10 @@ impl DequeuedEvent {
             source,
             writes: Vec::new(),
             admitted: false,
+            root_prepared: false,
+            root_updates: None,
+            root_translation_error: None,
+            root_idle: false,
         }
     }
 }
@@ -3173,6 +2885,7 @@ struct EventHold<'a> {
     rx: Option<mpsc::UnboundedReceiver<DequeuedEvent>>,
     pump: mpsc::UnboundedSender<V1PumpCommand>,
     reads: Vec<EventWriteToken>,
+    packets: Vec<DequeuedEvent>,
     workspace: Option<Arc<protocol::ContentWorkspace>>,
     source: Option<Arc<shell::PresentationSource>>,
     failed: Option<Vec<WriteTicket>>,
@@ -3211,6 +2924,7 @@ impl<'a> EventHold<'a> {
             rx: Some(rx),
             pump,
             reads: Vec::new(),
+            packets: Vec::new(),
             workspace: None,
             source: None,
             failed: None,
@@ -3218,6 +2932,7 @@ impl<'a> EventHold<'a> {
     }
 
     fn finish_all(&mut self) {
+        self.packets.clear();
         let _ = self
             .pump
             .send(V1PumpCommand::Finished(std::mem::take(&mut self.reads)));
@@ -3237,7 +2952,7 @@ impl Drop for EventHold<'_> {
         // Dropping a turn consumer is not an ACK. Read tokens stay with the
         // receiver; unread envelopes return with their original token intact.
         self.slot.lock().expect("v1 active").take();
-        let mut pending = Vec::new();
+        let mut pending = std::mem::take(&mut self.packets);
         if let Some(mut rx) = self.rx.take() {
             while let Ok(event) = rx.try_recv() {
                 pending.push(event);
@@ -3347,12 +3062,6 @@ fn cancelled_error() -> ProtocolError {
     ProtocolError::new(ProtocolError::REQUEST_CANCELLED, "cancelled")
 }
 
-fn is_idle_update(update: &v2::SessionUpdate) -> bool {
-    matches!(
-        update,
-        v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(_))
-    )
-}
 
 fn take_waiter(inner: &SessionInner, prompt_id: &str) -> Option<oneshot::Sender<TurnDone>> {
     inner
@@ -3394,7 +3103,7 @@ async fn drain_v1_commands(
 /// Only Written plus journal confirmation permits pop/drop/finish_token.
 async fn admit_held_batch(
     cell: &SessionCell,
-    inner: &SessionInner,
+    inner: &Arc<SessionInner>,
     rx: &mut SessionEventReceiver,
     tickets: &mut Vec<WriteTicket>,
     held: &mut VecDeque<DequeuedEvent>,
@@ -3405,7 +3114,7 @@ async fn admit_held_batch(
         if !item.admitted {
             item.admitted = protocol::with_content_workspace(
                 item.workspace.clone(),
-                admit_held_root(cell, inner, &item.event, token, item.presentation.as_deref(), &mut item.writes),
+                admit_held_root(cell, inner, item),
             )
             .await;
         }
@@ -3447,84 +3156,158 @@ async fn admit_held_batch(
 /// the saved ticket set's barrier succeeds.
 async fn admit_held_root(
     cell: &SessionCell,
-    inner: &SessionInner,
-    event: &SessionEvent,
-    token: Option<EventWriteToken>,
-    presentation: Option<&shell::EventPresentation>,
-    tickets: &mut Vec<WriteTicket>,
+    inner: &Arc<SessionInner>,
+    packet: &mut DequeuedEvent,
 ) -> bool {
-    if let SessionEvent::ForkBarrier { done } = &event {
-        if let Some(done) = done.lock().expect("fork barrier").take() {
-            let _ = done.send(());
-        }
+    if packet.admitted { return true; }
+    if let SessionEvent::ForkBarrier { done } = &packet.event {
+        if let Some(done) = done.lock().expect("fork barrier").take() { let _ = done.send(()); }
         return true;
     }
-    match cell.project_child(&event, token, presentation).await {
+    match cell.project_child(&packet.event, packet.token, packet.presentation.as_deref()).await {
         Ok(Some((writes, _emitted))) => {
-            *tickets = writes;
+            packet.writes = writes;
             if !flush_pending_journal(inner) {
-                consumer_fault(
-                    inner,
-                    ProtocolError::internal("child journal append not confirmed"),
-                );
+                consumer_fault(inner, ProtocolError::internal("child journal append not confirmed"));
                 return false;
             }
             return true;
         }
         Err(error) => {
             consumer_fault(inner, error);
-            tickets.extend(cell.take_child_writes());
+            packet.writes.extend(cell.take_child_writes());
             return false;
         }
-        Ok(None) => {
-            // v2 root events are not v1 updates. Dropping one here only
-            // releases it with the receiver, which is what close already did.
-            if inner.protocol_v2.load(Ordering::SeqCst) {
-                return true;
+        Ok(None) => {}
+    }
+    match admit_root_envelope(inner, packet).await {
+        Ok(()) => true,
+        Err(error) => { consumer_fault(inner, error); false }
+    }
+}
+
+struct RootUpdate {
+    params: serde_json::Value,
+    journal: Option<PublicJournalAdmission>,
+}
+
+/// A stateful translator runs once for this exact dequeued packet. Every
+/// admitted prefix and the original prepared suffix travel with that packet.
+async fn admit_root_envelope(inner: &Arc<SessionInner>, packet: &mut DequeuedEvent) -> AcpResult<()> {
+    if packet.admitted { return Ok(()); }
+    if !packet.root_prepared {
+        prepare_root_event(inner, &packet.event)?;
+        packet.root_prepared = true;
+    }
+    if matches!(&packet.event,
+        SessionEvent::Stopped { .. } | SessionEvent::HistoryPosition { .. }
+        | SessionEvent::StreamStarted | SessionEvent::ToolCallWriting { .. }
+        | SessionEvent::PromptQueued { .. } | SessionEvent::PromptQueueState { .. }
+        | SessionEvent::PromptSteered { .. } | SessionEvent::PromptCompletedBeforeStart { .. }
+        | SessionEvent::TurnPreparing { .. } | SessionEvent::OperationStarted { .. }
+        | SessionEvent::OperationFinished { .. } | SessionEvent::CompactionCompleted { .. }
+        | SessionEvent::ExtensionOperationUpdated { .. } | SessionEvent::McpServersUpdated { .. }
+    ) {
+        // These translator arms only update scalar state or return no updates.
+        // They cannot drain a different packet's pending fallback or compete
+        // with output for fresh global content credit.
+        if inner.protocol_v2.load(Ordering::SeqCst) {
+            let updates = inner.usage_v2.lock().expect("v2 usage").translate(&packet.event)?;
+            debug_assert!(updates.is_empty());
+        } else {
+            let updates = inner.usage.lock().expect("usage").translate(&packet.event)?;
+            debug_assert!(updates.is_empty());
+        }
+        packet.admitted = true;
+        return Ok(());
+    }
+    if let SessionEvent::ConfigCommitted { config } = &packet.event {
+        match emit_config_once(inner, config, if inner.protocol_v2.load(Ordering::SeqCst) {
+            crate::ProtocolFlavor::V2
+        } else { crate::ProtocolFlavor::V1 }) {
+            Ok(writes) => packet.writes.extend(writes),
+            Err(error) => {
+                packet.writes.extend(std::mem::take(&mut *inner.failed_config_tickets.lock().expect("failed config tickets")));
+                return Err(error);
             }
         }
-    }
-    if let Err(error) = prepare_root_event(inner, &event) {
-        consumer_fault(inner, error);
-        return false;
-    }
-    let translated = if let SessionEvent::ConfigCommitted { config } = &event {
-        emit_config_once(inner, config, crate::ProtocolFlavor::V1).map(|writes| {
-            tickets.extend(writes);
-            Vec::new()
-        })
     } else {
-        inner.usage.lock().expect("usage").translate(&event)
-    };
-    match translated {
-        Ok(updates) => {
-            for update in updates {
-                match cell.emit(&v1::SessionId::new(inner.handle.session_id()), update) {
-                    Ok(Some(ticket)) => tickets.push(ticket),
-                    Ok(None) => {}
-                    Err(error) => {
-                        consumer_fault(inner, error);
-                        return false;
-                    }
-                }
+        if let Some(error) = &packet.root_translation_error { return Err(error.clone()); }
+        if packet.root_updates.is_none() {
+            let v2 = inner.protocol_v2.load(Ordering::SeqCst);
+            let retained = if v2 {
+                inner.usage_v2.lock().expect("v2 usage").retained_output_bound(&packet.event)
+            } else if matches!(&packet.event, SessionEvent::CompactionFinished { .. }) {
+                inner.usage.lock().expect("usage").retained_bytes()
+            } else { 0 };
+            let bound = crate::subagents::event_allocation_bound(&packet.event, inner.links.content_budget.snapshot().max_bytes)
+                .saturating_mul(8).saturating_add(retained.saturating_mul(4)).saturating_add(8192);
+            // SDK DTOs, serialization and the retained JSON coexist at peak.
+            let owner = root_buffer_owner(inner, bound)?;
+            let translated = if v2 {
+                inner.usage_v2.lock().expect("v2 usage").translate(&packet.event).and_then(|updates| {
+                    updates.into_iter().map(|update| serde_json::to_value(v2::UpdateSessionNotification::new(inner.handle.session_id(), update))
+                        .map_err(|error| ProtocolError::internal(error.to_string()))).collect::<AcpResult<Vec<_>>>()
+                })
+            } else {
+                inner.usage.lock().expect("usage").translate(&packet.event).and_then(|updates| {
+                    updates.into_iter().map(|update| serde_json::to_value(v1::SessionNotification::new(v1::SessionId::new(inner.handle.session_id()), update))
+                        .map_err(|error| ProtocolError::internal(error.to_string()))).collect::<AcpResult<Vec<_>>>()
+                })
+            };
+            let updates = match translated {
+                Ok(updates) => updates,
+                Err(error) => { packet.root_translation_error = Some(error.clone()); return Err(error); }
+            };
+            let mut rows = VecDeque::new();
+            for params in updates {
+                if !forward_update(inner, &params["update"]) { continue; }
+                packet.root_idle |= v2 && params["update"]["sessionUpdate"] == "state_update" && params["update"]["state"] == "idle";
+                rows.push_back(RootUpdate { params, journal: None });
             }
+            let bytes = rows.capacity().saturating_mul(std::mem::size_of::<RootUpdate>())
+                .saturating_add(rows.iter().map(|row| json_storage(&row.params)).sum::<usize>());
+            packet.root_updates = Some(root_buffer(rows, owner, bytes));
         }
-        Err(error) => {
-            tickets.extend(std::mem::take(
-                &mut *inner
-                    .failed_config_tickets
-                    .lock()
-                    .expect("failed config tickets"),
-            ));
-            consumer_fault(inner, error);
-            return false;
+        let updates = packet.root_updates.as_mut().expect("prepared root updates");
+        while let Some(update) = updates.value.front_mut() {
+            if update.journal.is_none() {
+                let v2 = inner.protocol_v2.load(Ordering::SeqCst);
+                if v2 && update.params["update"]["sessionUpdate"] == "plan_update" {
+                    update.params["update"]["plan"]["planId"] = serde_json::json!(crate::projection::plan_identity(
+                        &inner.handle.session_path(), inner.history_epoch.load(Ordering::SeqCst))?);
+                }
+                let plan = if !v2 && update.params["update"]["sessionUpdate"] == "plan" {
+                    Some(crate::projection::plan_identity(&inner.handle.session_path(), inner.history_epoch.load(Ordering::SeqCst))?)
+                } else { None };
+                let displays = inner.history_displays.lock().expect("history displays");
+                let display = if v2 { update.params["update"]["messageId"].as_str() } else {
+                    plan.as_deref().or_else(|| match update.params["update"]["sessionUpdate"].as_str() {
+                        Some("agent_message_chunk") => displays.0.as_ref().map(|id| id.value.as_str()),
+                        Some("agent_thought_chunk") => displays.1.as_ref().map(|id| id.value.as_str()),
+                        _ => None,
+                    })
+                };
+                update.journal = Some(prepare_public_journal(inner,
+                    if v2 { crate::ProtocolFlavor::V2 } else { crate::ProtocolFlavor::V1 }, display, &update.params["update"])?);
+            }
+            // The outgoing value is independent of the immutable retry body.
+            let _copy = root_buffer_owner(inner, json_storage(&update.params))?;
+            let ticket = (inner.links.notify)("session/update", update.params.clone())?;
+            packet.writes.push(ticket);
+            update.journal.take().expect("prepared root journal").commit(inner);
+            updates.value.pop_front();
+            let bytes = updates.value.capacity().saturating_mul(std::mem::size_of::<RootUpdate>())
+                .saturating_add(updates.value.iter().map(|row| json_storage(&row.params)).sum::<usize>());
+            updates._owner.retained.replace(bytes);
         }
     }
-    if let Err(error) = commit_pending_fallbacks(&cell.inner, tickets).await {
-        consumer_fault(inner, error);
-        return false;
+    commit_pending_fallbacks(inner, &mut packet.writes).await?;
+    if !flush_pending_journal(inner) {
+        return Err(ProtocolError::internal("history projection persistence failed"));
     }
-    true
+    packet.admitted = true;
+    Ok(())
 }
 
 fn finish_token(rx: &mut SessionEventReceiver, token: Option<EventWriteToken>) {
@@ -3636,25 +3419,13 @@ impl OwnedResource for SessionCell {
     }
 }
 
-async fn recv_event(events: &mut EventHold<'_>) -> Option<SessionEvent> {
-    match events.rx.as_mut() {
-        Some(rx) => {
-            let DequeuedEvent {
-                event,
-                token,
-                workspace,
-                source,
-                ..
-            } = rx.recv().await?;
-            events.workspace = workspace;
-            events.source = source;
-            if let Some(token) = token {
-                events.reads.push(token);
-            }
-            Some(event)
-        }
-        None => None,
-    }
+async fn recv_event<'a>(events: &'a mut EventHold<'_>) -> Option<&'a mut DequeuedEvent> {
+    let packet = events.rx.as_mut()?.recv().await?;
+    events.workspace = packet.workspace.clone();
+    events.source = packet.source.clone();
+    if let Some(token) = packet.token { events.reads.push(token); }
+    events.packets.push(packet);
+    events.packets.last_mut()
 }
 
 async fn sleep_deadline(deadline: Option<tokio::time::Instant>) {
