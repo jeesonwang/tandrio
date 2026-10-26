@@ -123,7 +123,7 @@ async fn accepted_only_after_durable_user() {
         .contains("not-a-system-instruction"));
     let encoded = protocol::encode_chat_completions(&ConversationRequest::new(
         ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
-        items.clone(),
+        items.to_vec(),
         Vec::new(),
     ))
     .unwrap();

@@ -35,10 +35,10 @@ async fn native_storage_removing_one_equal_occurrence_releases_only_that_actual_
     chat.push_items_batch(vec![item.clone(), item])
         .await
         .unwrap();
-    let mut next = chat.items().await.unwrap();
+    let mut next = chat.items().await.unwrap().try_to_mutable().unwrap();
     assert_eq!(next.len(), 3);
     assert_eq!(next[1], next[2]);
-    next.pop();
+    next.truncate(next.len() - 1);
     let before = budget.snapshot();
     chat.replace_items(next).await.unwrap();
     let after = budget.snapshot();
@@ -290,5 +290,348 @@ async fn native_storage_independent_item_and_byte_pressure_rejects_owned_copy_an
         assert_eq!(chat.items_owned().await.unwrap().len(), 2);
         chat.shutdown_history().await.unwrap();
         assert_eq!(budget.snapshot().bytes, 0);
+    }
+}
+
+#[tokio::test]
+async fn native_snapshots_actual_legacy_readers_keep_allocation_after_close() {
+    for reader in ["items", "model_context", "rewind"] {
+        let (_dir, chat, budget) = fixture().await;
+        let body = "actual reader allocation".repeat(256);
+        append(&chat, &budget, &body).await;
+        let snapshot = match reader {
+            "items" => chat.items().await.unwrap(),
+            "model_context" => chat.model_context_items().await.unwrap(),
+            _ => chat.rewind_history().await.unwrap(),
+        };
+        chat.replace_items(vec![]).await.unwrap();
+        chat.shutdown_history().await.unwrap();
+        drop(chat);
+        assert!(matches!(&snapshot[1], ConversationItem::Assistant(a) if a.content == body));
+        assert!(
+            budget.snapshot().bytes >= body.len(),
+            "{reader} escaped without actual owner: {:?}",
+            budget.snapshot()
+        );
+        drop(snapshot);
+        assert_eq!(budget.snapshot().bytes, 0, "{reader}");
+        assert_eq!(budget.snapshot().items, 0, "{reader}");
+    }
+}
+
+#[tokio::test]
+async fn native_snapshots_actual_legacy_readers_reject_full_quota_before_copy() {
+    for reader in ["items", "model_context", "rewind"] {
+        for mode in ["bytes", "items", "both"] {
+            let (_dir, chat, budget) = fixture().await;
+            append(&chat, &budget, "funded history").await;
+            let disk = std::fs::read(chat.path()).unwrap();
+            let state = budget.snapshot();
+            let pressure = budget
+                .try_reserve(
+                    if mode != "bytes" {
+                        state.max_items - state.items
+                    } else {
+                        0
+                    },
+                    if mode != "items" {
+                        state.max_bytes - state.bytes
+                    } else {
+                        0
+                    },
+                )
+                .unwrap();
+            let result = match reader {
+                "items" => chat.items().await,
+                "model_context" => chat.model_context_items().await,
+                _ => chat.rewind_history().await,
+            };
+            assert!(
+                matches!(result, Err(ChatError::ContentBudgetExceeded)),
+                "{reader}/{mode} copied without admission: {result:?}"
+            );
+            assert_eq!(std::fs::read(chat.path()).unwrap(), disk);
+            drop(pressure);
+            chat.shutdown_history().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_snapshots_mutable_waiting_question_moves_paid_payload_at_full_quota() {
+    let (_dir, chat, budget) = fixture().await;
+    let mut question = ConversationItem::tool_result("call-id", "question body");
+    if let ConversationItem::ToolResult(result) = &mut question {
+        result.control = Some(protocol::WaitingUserControl {
+            version: 1,
+            question_id: "question-id".into(),
+            call_id: "call-id".into(),
+            message: "question?".into(),
+            consumed: false,
+        });
+    }
+    chat.push_item(question).await.unwrap();
+    let snapshot = chat.items().await.unwrap();
+    let mut mutable = snapshot.try_to_mutable().unwrap();
+    let paid = budget.snapshot();
+    assert!(mutable.consume_waiting_questions());
+    assert!(!mutable.consume_waiting_questions());
+    assert_eq!(budget.snapshot(), paid, "boolean edits allocate nothing");
+    drop(snapshot);
+    let state = budget.snapshot();
+    let pressure = budget
+        .try_reserve(state.max_items - state.items, state.max_bytes - state.bytes)
+        .unwrap();
+    chat.replace_items(mutable).await.unwrap();
+    drop(pressure);
+    let stored = chat.items().await.unwrap();
+    assert!(
+        matches!(&stored[1], ConversationItem::ToolResult(result) if result.tool_call_id == "call-id" && result.content == "question body" && result.control.as_ref().is_some_and(|c| c.version == 1 && c.question_id == "question-id" && c.call_id == "call-id" && c.message == "question?" && c.consumed))
+    );
+    chat.shutdown_history().await.unwrap();
+    assert_eq!(
+        budget.snapshot().items,
+        2,
+        "external reader remains the actual owner"
+    );
+    drop(stored);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn native_snapshots_rollback_future_drop_retains_actual_mailbox_payload_until_rewrite() {
+    let (_dir, chat, budget) = fixture().await;
+    append(&chat, &budget, &"rollback payload".repeat(256)).await;
+    let previous = chat.items().await.unwrap();
+    let previous_ledger = chat.usage_snapshot().await.unwrap();
+    let index = chat.reserve_prompt_index().await.unwrap();
+    chat.push_indexed_user_message("unaccepted".into(), index)
+        .await
+        .unwrap();
+    let gate = chat::arm_writer_pause_for_test(&chat.path(), chat::WriterPause::Rewrite);
+    let sender = chat.clone();
+    let rollback = tokio::spawn(async move {
+        sender
+            .discard_unaccepted_prompt(index, previous, previous_ledger)
+            .await
+    });
+    gate.wait_entered().await;
+    // Writer's 3 slots + moved mutable previous 2; prefix validation allocates nothing.
+    assert_eq!(budget.snapshot().items, 5);
+    rollback.abort();
+    assert!(rollback.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        budget.snapshot().items,
+        5,
+        "sender cancellation cannot retire actor-owned payload"
+    );
+    gate.release();
+    chat.history_epoch().await.unwrap(); // actual mailbox barrier after replacement
+    assert_eq!(budget.snapshot().items, 2);
+    let restored = chat.items().await.unwrap();
+    assert_eq!(restored.len(), 2);
+    assert!(
+        matches!(&restored[1], ConversationItem::Assistant(a) if a.content == "rollback payload".repeat(256))
+    );
+    drop(restored);
+    chat.shutdown_history().await.unwrap();
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn native_snapshots_rewind_archive_and_live_preserve_selected_order_and_last_reader() {
+    let (_dir, chat, budget) = fixture().await;
+    chat.push_item(ConversationItem::indexed_user("archived user", 1))
+        .await
+        .unwrap();
+    chat.push_item(ConversationItem::assistant("archived answer", vec![]))
+        .await
+        .unwrap();
+    let live = chat.items().await.unwrap();
+    chat.capture_rewind_history(&live).await.unwrap();
+    drop(live);
+    chat.replace_items(vec![
+        ConversationItem::system("current system"),
+        ConversationItem::indexed_user("live user", 2),
+        ConversationItem::assistant("live answer", vec![]),
+    ])
+    .await
+    .unwrap();
+    let rewind = chat.rewind_history().await.unwrap();
+    assert_eq!(rewind.len(), 5);
+    assert!(matches!(&rewind[0], ConversationItem::System(s) if s.content == "current system"));
+    assert!(
+        matches!(&rewind[1], ConversationItem::User(u) if u.content == "archived user" && u.prompt_index == Some(1))
+    );
+    assert!(matches!(&rewind[2], ConversationItem::Assistant(a) if a.content == "archived answer"));
+    assert!(
+        matches!(&rewind[3], ConversationItem::User(u) if u.content == "live user" && u.prompt_index == Some(2))
+    );
+    assert!(matches!(&rewind[4], ConversationItem::Assistant(a) if a.content == "live answer"));
+    let clone = rewind.clone();
+    assert!(std::ptr::eq(&rewind[1], &clone[1]));
+    chat.replace_items(vec![]).await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    drop(rewind);
+    assert_eq!(
+        budget.snapshot().items,
+        5,
+        "merged actual allocation survives archive and live closure"
+    );
+    drop(clone);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn native_snapshots_compact_reader_keeps_actual_allocation_after_close() {
+    let (_dir, chat, budget) = fixture().await;
+    let body = "compact snapshot".repeat(512);
+    append(&chat, &budget, &body).await;
+    let snapshot = chat.snapshot_for_compact().await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    assert!(matches!(&snapshot.items[1], ConversationItem::Assistant(a) if a.content == body));
+    assert!(
+        budget.snapshot().bytes >= body.len(),
+        "compact reader lost actual owner"
+    );
+    drop(snapshot);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn native_snapshots_compact_reader_rejects_full_quota_before_copy() {
+    let (_dir, chat, budget) = fixture().await;
+    append(&chat, &budget, "compact body").await;
+    let state = budget.snapshot();
+    let pressure = budget
+        .try_reserve(state.max_items - state.items, state.max_bytes - state.bytes)
+        .unwrap();
+    let result = chat.snapshot_for_compact().await;
+    assert!(
+        matches!(result, Err(ChatError::ContentBudgetExceeded)),
+        "compact snapshot must admit actual copy: {result:?}"
+    );
+    drop(pressure);
+    chat.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_snapshots_compact_commit_result_keeps_actual_allocation_after_close() {
+    let (_dir, chat, budget) = fixture().await;
+    append(&chat, &budget, "before compaction").await;
+    let snapshot = chat.snapshot_for_compact().await.unwrap();
+    let committed = chat
+        .commit_compact(
+            snapshot,
+            vec![
+                ConversationItem::system("system"),
+                ConversationItem::system_reminder("retained compact body"),
+            ],
+            chat::CompactCommitBudget {
+                context_window: u64::MAX,
+                estimate: std::sync::Arc::new(|_| 1),
+            },
+        )
+        .await
+        .unwrap();
+    chat.shutdown_history().await.unwrap();
+    assert!(
+        matches!(&committed.items[1], ConversationItem::SystemReminder(r) if r.content == "retained compact body")
+    );
+    assert!(
+        budget.snapshot().bytes >= "retained compact body".len(),
+        "compact result lost actual owner"
+    );
+    drop(committed);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn native_snapshots_prepaid_rollback_needs_no_quota_after_failed_accept() {
+    let (_dir, chat, budget) = fixture().await;
+    append(&chat, &budget, "prior native allocation").await;
+    let previous = chat.items().await.unwrap().try_to_mutable().unwrap();
+    let previous_ledger = chat.usage_snapshot().await.unwrap();
+    let index = chat.reserve_prompt_index().await.unwrap();
+    chat.push_indexed_user_message("unaccepted".into(), index)
+        .await
+        .unwrap();
+    let state = budget.snapshot();
+    let pressure = budget
+        .try_reserve(state.max_items - state.items, state.max_bytes - state.bytes)
+        .unwrap();
+    let gate = chat::arm_writer_pause_for_test(&chat.path(), chat::WriterPause::Rewrite);
+    let sender = chat.clone();
+    let mut rollback = tokio::spawn(async move {
+        sender
+            .discard_unaccepted_prompt(index, previous, previous_ledger)
+            .await
+    });
+    tokio::select! {
+        _ = gate.wait_entered() => {},
+        result = &mut rollback => panic!("already prepaid rollback must reach actual rewrite under full quota: {result:?}"),
+    }
+    rollback.abort();
+    assert!(rollback.await.unwrap_err().is_cancelled());
+    drop(pressure);
+    assert_eq!(
+        budget.snapshot().items,
+        5,
+        "writer 3 plus actual moved rollback 2 survive caller cancellation"
+    );
+    gate.release();
+    chat.history_epoch().await.unwrap();
+    assert_eq!(budget.snapshot().items, 2);
+    chat.shutdown_history().await.unwrap();
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn native_snapshots_compact_result_admission_precedes_rewrite_in_each_quota_mode() {
+    for mode in ["bytes", "items", "both"] {
+        let (_dir, chat, budget) = fixture().await;
+        append(&chat, &budget, "actual next allocation").await;
+        let snapshot = chat.snapshot_for_compact().await.unwrap();
+        let state = budget.snapshot();
+        let mutable = snapshot.items.try_to_mutable().unwrap();
+        let next_bytes = budget.snapshot().bytes - state.bytes;
+        let next_items = budget.snapshot().items - state.items;
+        drop(mutable);
+        let candidate = snapshot.items.to_vec(); // Raw compact producer remains a separate boundary.
+        let disk = std::fs::read(chat.path()).unwrap();
+        let epoch = chat.history_epoch().await.unwrap();
+        let pressure = budget
+            .try_reserve(
+                if mode != "bytes" {
+                    state.max_items - state.items - next_items
+                } else {
+                    0
+                },
+                if mode != "items" {
+                    state.max_bytes - state.bytes - next_bytes
+                } else {
+                    0
+                },
+            )
+            .unwrap();
+        let result = chat
+            .commit_compact(
+                snapshot,
+                candidate,
+                chat::CompactCommitBudget {
+                    context_window: u64::MAX,
+                    estimate: std::sync::Arc::new(|_| 1),
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(ChatError::ContentBudgetExceeded)),
+            "{mode}: actual next fits, but result copy must reject before rewrite: {result:?}"
+        );
+        assert_eq!(std::fs::read(chat.path()).unwrap(), disk, "{mode}");
+        assert_eq!(chat.history_epoch().await.unwrap(), epoch, "{mode}");
+        drop(pressure);
+        chat.shutdown_history().await.unwrap();
+        assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
     }
 }

@@ -72,7 +72,7 @@ impl Drop for UninstalledHandleGuard {
 pub(crate) struct PreparedSession {
     pub(crate) guard: UninstalledHandleGuard,
     pub(crate) events: SessionEventReceiver,
-    pub(crate) items: Vec<ConversationItem>,
+    pub(crate) items: chat::HistorySnapshot,
 }
 
 impl PreparedSession {

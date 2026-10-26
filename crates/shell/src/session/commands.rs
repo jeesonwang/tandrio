@@ -282,11 +282,8 @@ pub enum SessionCommand {
         target: Option<u64>,
         respond_to: oneshot::Sender<RewindReport>,
     },
-    GetItemsOwned {
-        respond_to: oneshot::Sender<Result<chat::HistorySnapshot, String>>,
-    },
     GetItems {
-        respond_to: oneshot::Sender<Result<Vec<protocol::ConversationItem>, String>>,
+        respond_to: oneshot::Sender<Result<chat::HistorySnapshot, String>>,
     },
     Delete {
         respond_to: oneshot::Sender<Result<(), String>>,

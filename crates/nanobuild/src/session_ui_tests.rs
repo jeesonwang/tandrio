@@ -541,7 +541,7 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::ForkBarrier { .. } => {
                     panic!("fork transaction is unsupported by this UI test actor");
@@ -741,7 +741,7 @@ fn spawn_latched_handle_at(
                     });
                 }
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::Delete { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -2176,7 +2176,7 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                 SessionCommand::ReleaseTurn { .. } => {}
                 SessionCommand::Shutdown => break,
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::Prompt { respond_to, .. }
                 | SessionCommand::SkillPrompt { respond_to, .. } => {
@@ -2330,7 +2330,7 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
                 SessionCommand::ReleaseTurn { .. } => {}
                 SessionCommand::Shutdown => break,
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::Prompt { respond_to, .. }
                 | SessionCommand::SkillPrompt { respond_to, .. } => {
@@ -2511,7 +2511,7 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
                 SessionCommand::ReleaseTurn { .. } => {}
                 SessionCommand::Shutdown => break,
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::SkillPrompt { respond_to, .. } => {
                     let _ = respond_to.send(TurnOutcome::Cancelled);
@@ -4530,7 +4530,7 @@ fn spawn_latched_compact_handle(
                     });
                 }
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::Delete { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -4883,7 +4883,7 @@ fn spawn_latched_rewind_handle_at(
                 }
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to
-                        .send(Ok(vec![ConversationItem::indexed_user("latest prompt", 1)]));
+                        .send(Ok(test_history_snapshot(vec![ConversationItem::indexed_user("latest prompt", 1)]).await));
                 }
                 SessionCommand::Delete { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -5714,7 +5714,7 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     });
                 }
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::ForkBarrier { .. } => {
                     panic!("fork transaction is unsupported by this UI test actor");
@@ -5890,7 +5890,7 @@ fn spawn_latched_counted_handle(
                     });
                 }
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::Delete { respond_to } => {
                     delete_count.fetch_add(1, Ordering::SeqCst);
@@ -6028,7 +6028,7 @@ fn spawn_gated_delete_handle(
                     });
                 }
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::Delete { respond_to } => {
                     delete_count.fetch_add(1, Ordering::SeqCst);
@@ -6122,7 +6122,7 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::ForkBarrier { .. } => {
                     panic!("fork transaction is unsupported by this UI test actor");
@@ -6251,7 +6251,7 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::ForkBarrier { .. } => {
                     panic!("fork transaction is unsupported by this UI test actor");
@@ -6702,7 +6702,7 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     });
                 }
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::ForkBarrier { .. } => {
                     panic!("fork transaction is unsupported by this UI test actor");
@@ -6928,7 +6928,7 @@ fn spawn_hanging_reconnect_handle() -> (
                     });
                 }
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::ForkBarrier { .. } => {
                     panic!("fork transaction is unsupported by this UI test actor");
@@ -7364,7 +7364,7 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     });
                 }
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to.send(Ok(Vec::new()));
+                    let _ = respond_to.send(Ok(chat::HistorySnapshot::default()));
                 }
                 SessionCommand::ForkBarrier { .. } => {
                     panic!("fork transaction is unsupported by this UI test actor");
@@ -8425,4 +8425,17 @@ async fn no_ledger_changes_subscription_stays_pending() {
     assert!(timeout(Duration::from_millis(40), other.recv())
         .await
         .is_err());
+}
+
+
+async fn test_history_snapshot(items: Vec<ConversationItem>) -> chat::HistorySnapshot {
+    let dir = tempfile::tempdir().unwrap();
+    let chat =
+        chat::ChatStateHandle::spawn(dir.path().join("ui-history-fixture.jsonl"), "sys".into())
+            .await
+            .unwrap();
+    chat.replace_items(items).await.unwrap();
+    let snapshot = chat.items().await.unwrap();
+    chat.shutdown_history().await.unwrap();
+    snapshot
 }

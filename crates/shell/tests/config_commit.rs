@@ -131,9 +131,9 @@ async fn route_rows(handle: &SessionHandle) -> Vec<RouteItem> {
         .items()
         .await
         .unwrap()
-        .into_iter()
+        .iter()
         .filter_map(|item| match item {
-            ConversationItem::Route(route) => Some(route),
+            ConversationItem::Route(route) => Some(route.clone()),
             _ => None,
         })
         .collect()

@@ -636,9 +636,12 @@ pub(crate) async fn run(
             }
             ChatCommand::ModelContextItems { reply } => {
                 let indexes = boundary.applicable_indexes(&items, history_epoch);
-                let _ = reply.send(snapshot(&failed, || {
-                    crate::model_context::omit_excluded_turns(&items, &indexes)
-                }));
+                let result = snapshot(&failed, || ()).and_then(|()| {
+                    items
+                        .filtered_prepaid(&indexes, items.prepare_readonly_clone()?)?
+                        .into_snapshot()
+                });
+                let _ = reply.send(result);
             }
             ChatCommand::ExcludedPromptIndexes { reply } => {
                 let _ = reply.send(snapshot(&failed, || {
@@ -646,18 +649,12 @@ pub(crate) async fn run(
                 }));
             }
             ChatCommand::Items { reply } => {
-                let _ = reply.send(snapshot(&failed, || items.to_vec()));
-            }
-            ChatCommand::ItemsOwned { reply } => {
-                let _ = reply.send(snapshot(&failed, || ()) .and_then(|()| items.snapshot()));
+                let _ = reply.send(snapshot(&failed, || ()).and_then(|()| items.snapshot()));
             }
             ChatCommand::RewindHistory { reply } => {
-                let _ = reply.send(snapshot(&failed, || {
-                    crate::compact::overlay_live_envelope(
-                        merge_rewind_history(&rewind_history, &items),
-                        &items,
-                    )
-                }));
+                let result = snapshot(&failed, || ())
+                    .and_then(|()| rewind_history.merged_snapshot(&items));
+                let _ = reply.send(result);
             }
             ChatCommand::CaptureRewindHistory { live, reply } => {
                 let history_path = persistence.session_path().map(persist::rewind_history_path);
@@ -689,7 +686,13 @@ pub(crate) async fn run(
                 reply,
             } => {
                 let next = if keep_last_route {
-                    install_last_recorded_route(next, &items)
+                    match install_last_recorded_route(next, &items) {
+                        Ok(next) => next,
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                    }
                 } else {
                     next
                 };
@@ -717,12 +720,9 @@ pub(crate) async fn run(
                 previous_ledger,
                 reply,
             } => {
-                let mut expected_prefix = previous_items.clone();
-                persist::fill_missing_tool_results(&mut expected_prefix);
                 let is_tail = matches!(items.last(), Some(ConversationItem::User(user))
                     if user.prompt_index == Some(prompt_index))
-                    && items.len() == expected_prefix.len() + 1
-                    && items[..expected_prefix.len()] == expected_prefix;
+                    && previous_items.matches_repaired_prefix(&items[..items.len().saturating_sub(1)]);
                 let result = if is_tail {
                     let result = replace(
                         &mut persistence,
@@ -1151,18 +1151,22 @@ async fn append_route(
 }
 
 fn install_last_recorded_route(
-    mut next: Vec<ConversationItem>,
-    current: &[ConversationItem],
-) -> Vec<ConversationItem> {
-    let route = current.iter().rev().find_map(|item| match item {
-        ConversationItem::Route(_) => Some(item.clone()),
-        _ => None,
-    });
-    next.retain(|item| !matches!(item, ConversationItem::Route(_)));
+    mut next: HistoryItems,
+    current: &HistoryItems,
+) -> ChatResult<HistoryItems> {
+    // Reserve and clone before touching next; the prepared item carries its claim.
+    let route = current
+        .iter()
+        .rev()
+        .find(|item| matches!(item, ConversationItem::Route(_)));
     if let Some(route) = route {
-        next.push(route);
+        let mut paid = HistoryItems::copy_slice(std::slice::from_ref(route), next.budget())?;
+        next.retain(|item| !matches!(item, ConversationItem::Route(_)));
+        next.try_append_owned(&mut paid)?;
+    } else {
+        next.retain(|item| !matches!(item, ConversationItem::Route(_)));
     }
-    next
+    Ok(next)
 }
 
 async fn short_append(writer: &mut tokio::fs::File, item: &ConversationItem) -> ChatResult<()> {
@@ -1359,11 +1363,10 @@ async fn replace(
     history_epoch: &mut u64,
     notices: &NoticeBook,
     next_prompt_index: u64,
-    next: Vec<ConversationItem>,
+    next: HistoryItems,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    let next = HistoryItems::adopt(next, items.budget())?;
     let rewrite = persistence.rewrite(&next).await;
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
@@ -2035,7 +2038,7 @@ fn merge_compact_candidate(
 }
 
 fn snapshot_for_compact(
-    items: &[ConversationItem],
+    items: &HistoryItems,
     failed: &Option<String>,
     rewind_pause: &Option<RewindPause>,
     history_epoch: u64,
@@ -2044,11 +2047,12 @@ fn snapshot_for_compact(
 ) -> ChatResult<CompactSnapshot> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
+    let snapshot_items = items.snapshot()?;
     *compact_revision = compact_revision.saturating_add(1);
     Ok(CompactSnapshot {
         revision: *compact_revision,
         history_epoch,
-        items: items.to_vec(),
+        items: snapshot_items,
         notice_seq,
     })
 }
@@ -2215,7 +2219,7 @@ async fn commit_sample(
     Ok(next_ordinal)
 }
 
-fn compaction_receipt(epoch: u64, items: Vec<ConversationItem>) -> CommittedCompaction {
+fn compaction_receipt(epoch: u64, items: crate::HistorySnapshot) -> CommittedCompaction {
     let retained_summary = retained_compaction_summary(&items);
     CommittedCompaction {
         epoch,
@@ -2252,6 +2256,10 @@ async fn commit_compact(
         return Err(ChatError::SizeExceeded);
     }
     let next = HistoryItems::copy_slice(&merged, items.budget())?;
+    // Both possible return allocations and their claims are admitted before
+    // the first rewrite. The confirmed branch only moves its prepared result.
+    let committed_receipt = compaction_receipt(history_epoch.saturating_add(1), next.snapshot()?);
+    let unchanged_receipt = compaction_receipt(*history_epoch, items.snapshot()?);
     let rewrite = persistence.rewrite(&merged).await;
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
@@ -2271,9 +2279,9 @@ async fn commit_compact(
                 *history_epoch,
                 notices,
             );
-            Ok(compaction_receipt(*history_epoch, merged))
+            Ok(committed_receipt)
         }
-        Ok(false) => Ok(compaction_receipt(*history_epoch, items.to_vec())),
+        Ok(false) => Ok(unchanged_receipt),
         Err(err) => Err(err),
     }
 }

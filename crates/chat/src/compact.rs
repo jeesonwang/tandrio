@@ -522,73 +522,193 @@ pub fn merge_rewind_history(
     archive: &[ConversationItem],
     live: &[ConversationItem],
 ) -> Vec<ConversationItem> {
-    if archive.is_empty() {
-        return live.to_vec();
-    }
-    let Some(last) = archive.iter().rev().find_map(rewind_user_index) else {
-        return live.to_vec();
-    };
-    let Some(archive_user_pos) = archive
-        .iter()
-        .rposition(|item| rewind_user_index(item) == Some(last))
-    else {
-        return live.to_vec();
-    };
-    let archive_tail = filtered_rewind_tail(&archive[archive_user_pos + 1..]);
-    let Some(live_user_pos) = live
-        .iter()
-        .rposition(|item| rewind_user_index(item) == Some(last))
-    else {
-        let Some(start) = live
-            .iter()
-            .position(|item| rewind_user_index(item).is_some_and(|index| index > last))
-        else {
-            return archive.to_vec();
-        };
-        let mut out = archive[..=archive_user_pos].to_vec();
-        out.extend(archive_tail);
-        out.extend(filtered_rewind_tail(&live[start..]));
-        return out;
-    };
-    let live_tail = filtered_rewind_tail(&live[live_user_pos + 1..]);
-    let mut out = archive[..=archive_user_pos].to_vec();
-    out.extend(merge_rewind_tails(&archive_tail, &live_tail));
-    out
-}
-
-fn filtered_rewind_tail(items: &[ConversationItem]) -> Vec<ConversationItem> {
-    items
-        .iter()
-        .filter(|item| !skip_rewind_history_item(item))
-        .cloned()
+    rewind_positions(archive, live, false)
+        .into_iter()
+        .map(|p| {
+            if p.live {
+                live[p.index].clone()
+            } else {
+                archive[p.index].clone()
+            }
+        })
         .collect()
 }
 
-fn merge_rewind_tails(
-    archive_tail: &[ConversationItem],
-    live_tail: &[ConversationItem],
-) -> Vec<ConversationItem> {
-    if live_tail.is_empty() {
-        return archive_tail.to_vec();
+#[derive(Clone, Copy)]
+pub(crate) struct HistoryPosition {
+    pub(crate) live: bool,
+    pub(crate) index: usize,
+    pub(crate) environment: bool,
+}
+
+pub(crate) fn rewind_positions(
+    archive: &[ConversationItem],
+    live: &[ConversationItem],
+    overlay: bool,
+) -> Vec<HistoryPosition> {
+    let at = |p: HistoryPosition| {
+        if p.live {
+            &live[p.index]
+        } else {
+            &archive[p.index]
+        }
+    };
+    let positions = |from_live: bool, start: usize, end: usize, filter: bool| {
+        let mut out = Vec::with_capacity(end - start);
+        for index in start..end {
+            let p = HistoryPosition {
+                live: from_live,
+                index,
+                environment: false,
+            };
+            if !filter || !skip_rewind_history_item(at(p)) {
+                out.push(p);
+            }
+        }
+        out
+    };
+    let mut out = Vec::with_capacity(archive.len() + live.len() + 2);
+    let last = archive.iter().rev().find_map(rewind_user_index);
+    if let Some((last, a)) = last.and_then(|last| {
+        archive
+            .iter()
+            .rposition(|item| rewind_user_index(item) == Some(last))
+            .map(|a| (last, a))
+    }) {
+        let archive_tail = positions(false, a + 1, archive.len(), true);
+        if let Some(l) = live
+            .iter()
+            .rposition(|item| rewind_user_index(item) == Some(last))
+        {
+            let live_tail = positions(true, l + 1, live.len(), true);
+            out.extend((0..=a).map(|index| HistoryPosition {
+                live: false,
+                index,
+                environment: false,
+            }));
+            let equal = |a: &[HistoryPosition], b: &[HistoryPosition]| {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| at(*a) == at(*b))
+            };
+            if archive_tail.is_empty()
+                || live_tail.len() >= archive_tail.len()
+                    && equal(&archive_tail, &live_tail[..archive_tail.len()])
+            {
+                out.extend(live_tail);
+            } else if live_tail.is_empty()
+                || archive_tail.len() >= live_tail.len()
+                    && (equal(&archive_tail[..live_tail.len()], &live_tail)
+                        || equal(
+                            &archive_tail[archive_tail.len() - live_tail.len()..],
+                            &live_tail,
+                        ))
+            {
+                out.extend(archive_tail);
+            } else {
+                let overlap = (1..=archive_tail.len().min(live_tail.len()))
+                    .rev()
+                    .find(|&n| equal(&archive_tail[archive_tail.len() - n..], &live_tail[..n]))
+                    .unwrap_or(0);
+                out.extend(archive_tail);
+                out.extend(live_tail.into_iter().skip(overlap));
+            }
+        } else if let Some(start) = live
+            .iter()
+            .position(|item| rewind_user_index(item).is_some_and(|i| i > last))
+        {
+            out.extend((0..=a).map(|index| HistoryPosition {
+                live: false,
+                index,
+                environment: false,
+            }));
+            out.extend(archive_tail);
+            // No temporary third tail buffer: push directly into the fixed output.
+            for index in start..live.len() {
+                if !skip_rewind_history_item(&live[index]) {
+                    out.push(HistoryPosition {
+                        live: true,
+                        index,
+                        environment: false,
+                    });
+                }
+            }
+        } else {
+            out.extend((0..archive.len()).map(|index| HistoryPosition {
+                live: false,
+                index,
+                environment: false,
+            }));
+        }
+    } else {
+        out.extend((0..live.len()).map(|index| HistoryPosition {
+            live: true,
+            index,
+            environment: false,
+        }));
     }
-    if archive_tail.is_empty() || live_tail.starts_with(archive_tail) {
-        return live_tail.to_vec();
-    }
-    // Working tail is a budgeted suffix, so live may overlap the archive tail
-    // rather than extend it as a prefix.
-    if archive_tail.starts_with(live_tail) || archive_tail.ends_with(live_tail) {
-        return archive_tail.to_vec();
-    }
-    let max = archive_tail.len().min(live_tail.len());
-    for overlap in (1..=max).rev() {
-        if archive_tail[archive_tail.len() - overlap..] == live_tail[..overlap] {
-            let mut out = archive_tail.to_vec();
-            out.extend(live_tail[overlap..].iter().cloned());
-            return out;
+    if overlay {
+        if let Some(index) = live
+            .iter()
+            .position(|item| matches!(item, ConversationItem::System(_)))
+        {
+            let p = HistoryPosition {
+                live: true,
+                index,
+                environment: false,
+            };
+            if out
+                .first()
+                .is_some_and(|p| matches!(at(*p), ConversationItem::System(_)))
+            {
+                out[0] = p;
+            } else {
+                out.insert(0, p);
+            }
+        }
+        out.retain(|p| {
+            !at(*p).is_environment_context() && !matches!(at(*p), ConversationItem::SessionMeta(_))
+        });
+        let mut insert = if out
+            .first()
+            .is_some_and(|p| matches!(at(*p), ConversationItem::System(_)))
+        {
+            1
+        } else {
+            0
+        };
+        if let Some(index) = live
+            .iter()
+            .position(ConversationItem::is_environment_context)
+        {
+            // apply_environment_context inserts after the first System anywhere.
+            insert = out
+                .iter()
+                .position(|p| matches!(at(*p), ConversationItem::System(_)))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            out.insert(
+                insert,
+                HistoryPosition {
+                    live: true,
+                    index,
+                    environment: true,
+                },
+            );
+            insert += 1;
+        }
+        for (index, item) in live.iter().enumerate() {
+            if matches!(item, ConversationItem::SessionMeta(_)) {
+                out.insert(
+                    insert,
+                    HistoryPosition {
+                        live: true,
+                        index,
+                        environment: false,
+                    },
+                );
+                insert += 1;
+            }
         }
     }
-    let mut out = archive_tail.to_vec();
-    out.extend(live_tail.iter().cloned());
     out
 }
 

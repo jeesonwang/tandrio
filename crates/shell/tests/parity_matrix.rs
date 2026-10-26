@@ -320,7 +320,7 @@ async fn foreign_provider_scope_is_not_replayed() {
     ] {
         let body = encode_messages(&ConversationRequest::new(
             switched.clone(),
-            items.clone(),
+            items.to_vec(),
             vec![],
         ))
         .unwrap();

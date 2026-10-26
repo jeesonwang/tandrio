@@ -361,13 +361,13 @@ async fn persisted_results(
     chat.items()
         .await
         .unwrap()
-        .into_iter()
+        .iter()
         .filter_map(|item| match item {
             ConversationItem::ToolResult(result) => Some((
-                result.tool_call_id,
+                result.tool_call_id.clone(),
                 result.ok.unwrap_or(false),
                 result.outcome,
-                result.content,
+                result.content.clone(),
             )),
             _ => None,
         })

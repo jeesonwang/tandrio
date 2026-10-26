@@ -1706,3 +1706,29 @@ async fn native_storage_actual_root_fallback_grows_at_full_byte_item_and_combine
         driver.abort();
     }
 }
+
+
+#[tokio::test]
+async fn native_snapshots_actual_shell_get_items_reader_survives_close() {
+    let (_home, gateway, cell, driver, _client) = fixture_for(1).await;
+    cell.stop_event_pump().await;
+    let budget = cell.inner.links.content_budget.clone();
+    let body = "external shell reader".repeat(512);
+    cell.handle()
+        .push_item(protocol::ConversationItem::system_reminder(&body))
+        .await
+        .unwrap();
+    let snapshot = cell.handle().items().await.unwrap();
+    gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    assert!(
+        matches!(snapshot.last(), Some(protocol::ConversationItem::SystemReminder(r)) if r.content == body)
+    );
+    assert!(
+        budget.snapshot().bytes >= body.len(),
+        "real GetItems reader escaped its actual claims: {:?}",
+        budget.snapshot()
+    );
+    drop(snapshot);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+    driver.abort();
+}

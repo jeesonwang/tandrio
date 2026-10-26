@@ -592,7 +592,7 @@ fn compact_summarizer_request(
 
 struct CompactHistory {
     snapshot: CompactSnapshot,
-    items: Vec<ConversationItem>,
+    items: chat::HistorySnapshot,
     before_tokens: u64,
 }
 

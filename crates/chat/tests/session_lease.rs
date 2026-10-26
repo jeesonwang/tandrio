@@ -232,7 +232,7 @@ async fn second_process_blocked_during_rewind() {
         let chat = chat.clone();
         let items = items.clone();
         async move {
-            chat.prepare_rewind(items, chat::TokenLedger::default(), "txn-lease".into())
+            chat.prepare_rewind(items.to_vec(), chat::TokenLedger::default(), "txn-lease".into())
                 .await
         }
     });

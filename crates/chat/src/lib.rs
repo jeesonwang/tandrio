@@ -7,7 +7,7 @@ mod commands;
 mod compact;
 mod handle;
 mod history_items;
-pub use history_items::{HistorySnapshot, native_history_growth_bytes};
+pub use history_items::{native_history_growth_bytes, HistoryReplacement, HistorySnapshot, OwnedHistory};
 mod images;
 mod lease;
 mod model_context;
@@ -85,7 +85,7 @@ pub struct RequestAnchor {
 pub struct CompactSnapshot {
     pub revision: u64,
     pub history_epoch: u64,
-    pub items: Vec<ConversationItem>,
+    pub items: HistorySnapshot,
     pub notice_seq: u64,
 }
 
@@ -102,7 +102,7 @@ pub struct CompactCommitBudget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedCompaction {
     pub epoch: u64,
-    pub items: Vec<ConversationItem>,
+    pub items: HistorySnapshot,
     pub retained_summary: Option<String>,
 }
 

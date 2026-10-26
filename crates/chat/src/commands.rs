@@ -79,13 +79,10 @@ pub(crate) enum ChatCommand {
         reply: oneshot::Sender<ChatResult<ChatRequest>>,
     },
     Items {
-        reply: oneshot::Sender<ChatResult<Vec<ConversationItem>>>,
-    },
-    ItemsOwned {
         reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
     },
     RewindHistory {
-        reply: oneshot::Sender<ChatResult<Vec<ConversationItem>>>,
+        reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
     },
     CaptureRewindHistory {
         live: Vec<ConversationItem>,
@@ -95,7 +92,7 @@ pub(crate) enum ChatCommand {
         reply: oneshot::Sender<ChatResult<()>>,
     },
     Replace {
-        items: Vec<ConversationItem>,
+        items: crate::history_items::HistoryItems,
         /// Compact installs the last route still on the actor, including ones
         /// appended while the summary was running.
         keep_last_route: bool,
@@ -103,7 +100,7 @@ pub(crate) enum ChatCommand {
     },
     DiscardUnacceptedPrompt {
         prompt_index: u64,
-        previous_items: Vec<ConversationItem>,
+        previous_items: crate::history_items::HistoryItems,
         previous_ledger: TokenLedger,
         reply: oneshot::Sender<ChatResult<()>>,
     },
@@ -185,7 +182,7 @@ pub(crate) enum ChatCommand {
         reply: oneshot::Sender<ChatResult<u64>>,
     },
     ModelContextItems {
-        reply: oneshot::Sender<ChatResult<Vec<ConversationItem>>>,
+        reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
     },
     ExcludedPromptIndexes {
         reply: oneshot::Sender<ChatResult<BTreeSet<u64>>>,

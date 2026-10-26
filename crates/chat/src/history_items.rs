@@ -1,5 +1,5 @@
 //! Actual in-process history allocations. Claims follow positions and moves,
-//! never payload equality. Bare legacy snapshots are a separate migration.
+//! never payload equality. Public readers retain these actual allocations.
 use crate::native_append::{NativeHistoryOwner, NativeOccurrenceProof};
 use crate::{ChatError, ChatResult};
 use protocol::{ContentBudget, ContentReservation, ConversationItem, ImageRef};
@@ -368,6 +368,27 @@ impl HistoryItems {
             budget: self.budget.clone(),
         })
     }
+    pub(crate) fn try_append_owned(&mut self, source: &mut Self) -> ChatResult<()> {
+        if let Some(budget) = source.budget() {
+            self.attach_native_budget(budget)?;
+        }
+        // Prepare destination capacity while source buffers remain live.
+        // Payloads and position owners then move together; source capacity
+        // retires only when its actual buffers are dropped.
+        let extra = if self.legacy_capacity {
+            0
+        } else {
+            source.len().saturating_mul(native_history_growth_bytes())
+        };
+        if let Some(credit) = reserve(self.budget(), 0, extra)? {
+            self.supply_growth(credit)?;
+        }
+        self.prepare_capacity(source.len())?;
+        self.items.append(&mut source.items);
+        self.owners.append(&mut source.owners);
+        self.trim_growth();
+        Ok(())
+    }
     pub(crate) fn try_extend(&mut self, source: &Self) -> ChatResult<()> {
         if let Some(budget) = source.budget() {
             self.attach_native_budget(budget)?;
@@ -449,6 +470,120 @@ impl HistoryItems {
             _allocation: allocation,
         })))
     }
+    pub(crate) fn into_snapshot(self) -> ChatResult<HistorySnapshot> {
+        let allocation = reserve(
+            self.budget(),
+            0,
+            size_of::<SnapshotAllocation>() + 2 * size_of::<usize>(),
+        )?;
+        let origin_capacity = (self.items.capacity(), self.owners.capacity());
+        Ok(HistorySnapshot(Arc::new(SnapshotAllocation {
+            items: self,
+            origin_capacity,
+            _allocation: allocation,
+        })))
+    }
+    pub(crate) fn merged_snapshot(&self, live: &Self) -> ChatResult<HistorySnapshot> {
+        self.merged(live, true)?.into_snapshot()
+    }
+    pub(crate) fn merged(&self, live: &Self, overlay: bool) -> ChatResult<Self> {
+        let budget = live.budget().or(self.budget());
+        if let (Some(a), Some(b)) = (self.budget(), live.budget()) {
+            if !Arc::ptr_eq(a, b) {
+                return Err(ChatError::ContentBudgetExceeded);
+            }
+        }
+        // The selector owns at most three fixed-capacity position buffers:
+        // archive tail A, live tail L and output A+L+2. No item payload copies.
+        let _scratch = reserve(
+            budget,
+            0,
+            (2 * (self.len() + live.len()) + 2)
+                .saturating_mul(size_of::<crate::compact::HistoryPosition>()),
+        )?;
+        let positions = crate::compact::rewind_positions(self, live, overlay);
+        let n = positions.len();
+        let bytes = positions.iter().fold(
+            n.saturating_mul(native_history_growth_bytes()),
+            |sum, position| {
+                let item = if position.live {
+                    &live[position.index]
+                } else {
+                    &self[position.index]
+                };
+                sum.saturating_add(if position.environment {
+                    match item {
+                        ConversationItem::User(u) => u.content.len(),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    heap_bytes(item, true)
+                })
+            },
+        );
+        let mut content = reserve(budget, n, bytes)?;
+        let capacity = split(&mut content, 0, n.saturating_mul(slot_bytes()))?;
+        let growth = split(&mut content, 0, n.saturating_mul(2 * slot_bytes()))?;
+        let mut items = Vec::with_capacity(n);
+        let mut owners = Vec::with_capacity(n);
+        for position in positions {
+            let source = if position.live { live } else { self };
+            let item = &source[position.index];
+            let (copy, paid, proof) = if position.environment {
+                let ConversationItem::User(user) = item else {
+                    unreachable!()
+                };
+                let paid = split(&mut content, 1, user.content.len())?;
+                (ConversationItem::user(user.content.clone()), paid, None)
+            } else {
+                let paid = split(&mut content, 1, heap_bytes(item, true))?;
+                (item.clone(), paid, source.owners[position.index].proof)
+            };
+            items.push(copy);
+            owners.push(SlotOwner {
+                _content: paid,
+                proof,
+            });
+        }
+        Ok(Self {
+            items,
+            owners,
+            capacity,
+            growth,
+            legacy_capacity: budget.is_none(),
+            budget: budget.cloned(),
+        })
+    }
+    pub(crate) fn matches_repaired_prefix(&self, prefix: &[ConversationItem]) -> bool {
+        let mut repairs = missing_tool_results(self).peekable();
+        let mut cursor = 0;
+        for index in 0..=self.len() {
+            while repairs.peek().is_some_and(|(at, _)| *at == index) {
+                let (_, id) = repairs.next().expect("peeked repair");
+                let Some(ConversationItem::ToolResult(result)) = prefix.get(cursor) else {
+                    return false;
+                };
+                if result.tool_call_id != id
+                    || result.content != "interrupted"
+                    || !result.images.is_empty()
+                    || result.ok.is_some()
+                    || result.display.is_some()
+                    || result.outcome.is_some()
+                    || result.control.is_some()
+                {
+                    return false;
+                }
+                cursor += 1;
+            }
+            if index < self.len() {
+                if prefix.get(cursor) != Some(&self[index]) {
+                    return false;
+                }
+                cursor += 1;
+            }
+        }
+        cursor == prefix.len()
+    }
     pub(crate) fn repair(&mut self, spare: usize) -> ChatResult<usize> {
         let count = self
             .iter()
@@ -466,43 +601,23 @@ impl HistoryItems {
             count.saturating_mul(size_of::<(usize, PreparedItem)>()),
         )?;
         let mut repairs = Vec::with_capacity(count);
-        for (index, item) in self.items.iter().enumerate() {
-            let ConversationItem::Assistant(a) = item else {
-                continue;
-            };
-            let mut end = index + 1;
-            while self.items.get(end).is_some_and(|item| {
-                matches!(
+        for (end, id) in missing_tool_results(self) {
+            let content = reserve(
+                self.budget(),
+                1,
+                id.len().saturating_add("interrupted".len()),
+            )?;
+            let item = ConversationItem::tool_result(id.to_string(), "interrupted");
+            repairs.push((
+                end,
+                PreparedItem {
                     item,
-                    ConversationItem::Reasoning(_)
-                        | ConversationItem::BackendToolCall(_)
-                        | ConversationItem::SessionMeta(_)
-                        | ConversationItem::Route(_)
-                        | ConversationItem::SubagentNotice(_)
-                        | ConversationItem::ToolResult(_)
-                )
-            }) {
-                end += 1;
-            }
-            for call in &a.tool_calls {
-                if self.items[index+1..end].iter().any(|item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id == call.id)) { continue; }
-                let content = reserve(
-                    self.budget(),
-                    1,
-                    call.id.len().saturating_add("interrupted".len()),
-                )?;
-                let item = ConversationItem::tool_result(call.id.clone(), "interrupted");
-                repairs.push((
-                    end,
-                    PreparedItem {
-                        item,
-                        owner: SlotOwner {
-                            _content: content,
-                            proof: None,
-                        },
+                    owner: SlotOwner {
+                        _content: content,
+                        proof: None,
                     },
-                ));
-            }
+                },
+            ));
         }
         let extra = if self.legacy_capacity {
             0
@@ -525,6 +640,39 @@ impl HistoryItems {
     }
 }
 
+// Shared repair selection for both mutation and rollback prefix validation.
+// References carry the exact source call; iteration itself allocates nothing.
+fn missing_tool_results(items: &[ConversationItem]) -> impl Iterator<Item = (usize, &str)> {
+    items.iter().enumerate().flat_map(move |(index, item)| {
+        let calls = match item {
+            ConversationItem::Assistant(a) => a.tool_calls.as_slice(),
+            _ => &[],
+        };
+        let mut end = index + 1;
+        while !calls.is_empty()
+            && items.get(end).is_some_and(|item| {
+                matches!(
+                    item,
+                    ConversationItem::Reasoning(_)
+                        | ConversationItem::BackendToolCall(_)
+                        | ConversationItem::SessionMeta(_)
+                        | ConversationItem::Route(_)
+                        | ConversationItem::SubagentNotice(_)
+                        | ConversationItem::ToolResult(_)
+                )
+            })
+        {
+            end += 1;
+        }
+        calls.iter().filter_map(move |call| {
+            (!items[index + 1..end].iter().any(
+                |item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id == call.id),
+            ))
+            .then_some((end, call.id.as_str()))
+        })
+    })
+}
+
 struct SnapshotAllocation {
     items: HistoryItems,
     origin_capacity: (usize, usize),
@@ -539,6 +687,109 @@ impl HistorySnapshot {
     /// at this snapshot boundary. This statistic grants no storage credit.
     pub fn origin_capacity(&self) -> (usize, usize) {
         self.0.origin_capacity
+    }
+}
+/// Mutable payload whose claims travel with its actual items through commands.
+/// Deliberately non-Clone and without DerefMut: allocating edits need admission.
+pub struct OwnedHistory(pub(crate) HistoryItems);
+impl OwnedHistory {
+    pub fn consume_waiting_questions(&mut self) -> bool {
+        let mut changed = false;
+        for item in &mut self.0.items {
+            if let ConversationItem::ToolResult(result) = item {
+                if let Some(control) = result.control.as_mut() {
+                    if !control.consumed {
+                        control.consumed = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+    pub fn truncate(&mut self, len: usize) {
+        while self.0.items.len() > len {
+            drop(self.0.items.pop());
+            drop(self.0.owners.pop());
+        }
+        self.0.trim_growth();
+    }
+}
+impl Deref for OwnedHistory {
+    type Target = [ConversationItem];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::fmt::Debug for OwnedHistory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.deref().fmt(f)
+    }
+}
+impl HistorySnapshot {
+    pub fn try_to_mutable(&self) -> ChatResult<OwnedHistory> {
+        Ok(OwnedHistory(self.0.items.try_clone()?))
+    }
+}
+impl PartialEq for HistorySnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.deref() == other.deref()
+    }
+}
+impl Eq for HistorySnapshot {}
+impl PartialEq<Vec<ConversationItem>> for HistorySnapshot {
+    fn eq(&self, other: &Vec<ConversationItem>) -> bool {
+        self.deref() == other.as_slice()
+    }
+}
+impl PartialEq<HistorySnapshot> for Vec<ConversationItem> {
+    fn eq(&self, other: &HistorySnapshot) -> bool {
+        self.as_slice() == other.deref()
+    }
+}
+impl<'a> IntoIterator for &'a HistorySnapshot {
+    type Item = &'a ConversationItem;
+    type IntoIter = std::slice::Iter<'a, ConversationItem>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+/// Compatibility ingress. Raw DTO construction precedes admission at the handle;
+/// checked mutable snapshots already carry the actual allocation and claims.
+pub enum HistoryReplacement {
+    Raw(Vec<ConversationItem>),
+    Owned(OwnedHistory),
+    Snapshot(HistorySnapshot),
+}
+impl From<Vec<ConversationItem>> for HistoryReplacement {
+    fn from(items: Vec<ConversationItem>) -> Self {
+        Self::Raw(items)
+    }
+}
+impl From<OwnedHistory> for HistoryReplacement {
+    fn from(items: OwnedHistory) -> Self {
+        Self::Owned(items)
+    }
+}
+impl From<HistorySnapshot> for HistoryReplacement {
+    fn from(items: HistorySnapshot) -> Self {
+        Self::Snapshot(items)
+    }
+}
+impl HistoryReplacement {
+    pub(crate) fn admit(self, budget: Option<&Arc<ContentBudget>>) -> ChatResult<HistoryItems> {
+        let items = match self {
+            Self::Raw(items) => HistoryItems::adopt(items, budget)?,
+            Self::Owned(items) => items.0,
+            Self::Snapshot(snapshot) => snapshot.try_to_mutable()?.0,
+        };
+        if let Some(budget) = budget {
+            match items.budget() {
+                Some(owner) if Arc::ptr_eq(owner, budget) => {}
+                _ => return Err(ChatError::ContentBudgetExceeded),
+            }
+        }
+        Ok(items)
     }
 }
 impl Deref for HistorySnapshot {

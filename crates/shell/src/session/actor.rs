@@ -2679,7 +2679,7 @@ impl SessionActor {
             && start_if_idle
         {
             let registration = async {
-                let previous_items = self.turn_ctx.chat.items().await?;
+                let previous_items = self.turn_ctx.chat.items().await?.try_to_mutable()?;
                 let previous_ledger = self.turn_ctx.chat.usage_snapshot().await?;
                 let index = self.turn_ctx.chat.reserve_prompt_index().await?;
                 let TurnRequest::Prompt { text, image_spans } = &request else {
@@ -2982,9 +2982,6 @@ impl SessionActor {
             }
             SessionCommand::ConfirmShutdown { respond_to } => {
                 self.shutdown_replies.push(respond_to);
-            }
-            SessionCommand::GetItemsOwned { respond_to } => {
-                let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::GetItems { respond_to } => {
                 let _ = respond_to.send(Err("session shut down".into()));
@@ -4475,10 +4472,6 @@ impl SessionActor {
                     Some(SessionCommand::Rewind { respond_to, .. }) => {
                         let _ = respond_to.send(RewindReport::error("rewind is already running"));
                     }
-                    Some(SessionCommand::GetItemsOwned { respond_to }) => {
-                        let result = self.turn_ctx.chat.items_owned().await.map_err(|err| err.to_string());
-                        let _ = respond_to.send(result);
-                    }
                     Some(SessionCommand::GetItems { respond_to }) => {
                         let result = self.turn_ctx.chat.items().await.map_err(|err| err.to_string());
                         let _ = respond_to.send(result);
@@ -4791,10 +4784,6 @@ impl SessionActor {
                     }
                     Some(SessionCommand::Rewind { respond_to, .. }) => {
                         let _ = respond_to.send(RewindReport::error("compact is already running"));
-                    }
-                    Some(SessionCommand::GetItemsOwned { respond_to }) => {
-                        let result = self.turn_ctx.chat.items_owned().await.map_err(|err| err.to_string());
-                        let _ = respond_to.send(result);
                     }
                     Some(SessionCommand::GetItems { respond_to }) => {
                         let result = self.turn_ctx.chat.items().await.map_err(|err| err.to_string());
@@ -5121,10 +5110,6 @@ impl SessionActor {
                     if stop_after {
                         stop = true;
                     }
-                }
-                Some(SessionCommand::GetItemsOwned { respond_to }) => {
-                    let result = self.turn_ctx.chat.items_owned().await.map_err(|err| err.to_string());
-                    let _ = respond_to.send(result);
                 }
                 Some(SessionCommand::GetItems { respond_to }) => {
                     let result = self
@@ -5465,20 +5450,14 @@ fn history_has_unconsumed_question(jsonl: &str) -> bool {
 
 impl SessionActor {
     async fn consume_waiting_question(&mut self) -> bool {
-        let Ok(mut items) = self.turn_ctx.chat.items().await else {
+        let Ok(snapshot) = self.turn_ctx.chat.items().await else {
             return false;
         };
-        let mut changed = false;
-        for item in &mut items {
-            if let protocol::ConversationItem::ToolResult(result) = item {
-                if let Some(control) = result.control.as_mut() {
-                    if !control.consumed {
-                        control.consumed = true;
-                        changed = true;
-                    }
-                }
-            }
-        }
+        let Ok(mut items) = snapshot.try_to_mutable() else {
+            return false;
+        };
+        let changed = items.consume_waiting_questions();
+        drop(snapshot);
         if changed && self.turn_ctx.chat.replace_items(items).await.is_err() {
             return false;
         }

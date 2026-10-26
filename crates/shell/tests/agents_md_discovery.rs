@@ -376,7 +376,7 @@ async fn multi_tool_batch_keeps_tool_results_contiguous_before_agents_md_reminde
 
     let encoded = encode_chat_completions(&ConversationRequest::new(
         ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
-        items,
+        items.to_vec(),
         vec![],
     ))
     .unwrap();

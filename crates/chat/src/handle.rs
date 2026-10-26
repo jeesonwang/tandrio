@@ -103,6 +103,7 @@ pub struct ChatStateHandle {
     path: PathBuf,
     persistent_path: Option<PathBuf>,
     image_slot: Arc<Mutex<Option<Arc<SessionImageStore>>>>,
+    budget: Arc<Mutex<Option<Arc<protocol::ContentBudget>>>>,
     /// Last drop joins the writer thread, then releases the history lease.
     supervisor: Option<Arc<actor::WriterSupervisor>>,
 }
@@ -422,6 +423,7 @@ impl ChatStateHandle {
             path,
             persistent_path,
             image_slot: Arc::new(Mutex::new(None)),
+            budget: Arc::new(Mutex::new(budget)),
             supervisor,
         })
     }
@@ -438,13 +440,27 @@ impl ChatStateHandle {
         self.push(ConversationItem::system_reminder(text)).await
     }
 
+    fn bind_native_budget(&self, budget: &Arc<protocol::ContentBudget>) -> ChatResult<()> {
+        let mut current = self.budget.lock().expect("history budget");
+        if let Some(current) = current.as_ref() {
+            if !Arc::ptr_eq(current, budget) {
+                return Err(ChatError::ContentBudgetExceeded);
+            }
+        } else {
+            *current = Some(budget.clone());
+        }
+        Ok(())
+    }
+
     pub fn prepare_native_assistant(&self, text: &str, budget: &Arc<protocol::ContentBudget>) -> ChatResult<crate::NativeAppendRequest> {
         if self.persistent_path.is_none() { return Err(ChatError::AtomicBatchUnsupported); }
+        self.bind_native_budget(budget)?;
         crate::NativeAppendRequest::prepare(self.cmd_tx.clone(), text, budget, None)
     }
 
     pub fn prepare_native_assistant_display(&self, text: &str, display: &protocol::NativeAssistantDisplay, budget: &Arc<protocol::ContentBudget>) -> ChatResult<crate::NativeAppendRequest> {
         if self.persistent_path.is_none() { return Err(ChatError::AtomicBatchUnsupported); }
+        self.bind_native_budget(budget)?;
         crate::NativeAppendRequest::prepare(self.cmd_tx.clone(), text, budget, Some(display))
     }
 
@@ -553,7 +569,7 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
-    pub async fn model_context_items(&self) -> ChatResult<Vec<ConversationItem>> {
+    pub async fn model_context_items(&self) -> ChatResult<crate::HistorySnapshot> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::ModelContextItems { reply })
@@ -597,7 +613,7 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
-    pub async fn items(&self) -> ChatResult<Vec<ConversationItem>> {
+    pub async fn items(&self) -> ChatResult<crate::HistorySnapshot> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::Items { reply })
@@ -607,12 +623,10 @@ impl ChatStateHandle {
 
     /// Paid immutable snapshot; Clone shares its actual allocation.
     pub async fn items_owned(&self) -> ChatResult<crate::HistorySnapshot> {
-        let (reply, rx) = oneshot::channel();
-        self.cmd_tx.send(ChatCommand::ItemsOwned { reply }).map_err(|_| ChatError::ActorClosed)?;
-        rx.await.map_err(|_| ChatError::ActorClosed)?
+        self.items().await
     }
 
-    pub async fn rewind_history(&self) -> ChatResult<Vec<ConversationItem>> {
+    pub async fn rewind_history(&self) -> ChatResult<crate::HistorySnapshot> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::RewindHistory { reply })
@@ -639,7 +653,7 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
-    pub async fn replace_items(&self, items: Vec<ConversationItem>) -> ChatResult<()> {
+    pub async fn replace_items(&self, items: impl Into<crate::HistoryReplacement>) -> ChatResult<()> {
         self.replace_items_inner(items, false).await
     }
 
@@ -647,16 +661,18 @@ impl ChatStateHandle {
     /// Compaction uses this so an `/effort` during the summary is not dropped.
     pub async fn replace_items_keeping_last_route(
         &self,
-        items: Vec<ConversationItem>,
+        items: impl Into<crate::HistoryReplacement>,
     ) -> ChatResult<()> {
         self.replace_items_inner(items, true).await
     }
 
     async fn replace_items_inner(
         &self,
-        items: Vec<ConversationItem>,
+        items: impl Into<crate::HistoryReplacement>,
         keep_last_route: bool,
     ) -> ChatResult<()> {
+        let budget = self.budget.lock().expect("history budget").clone();
+        let items = items.into().admit(budget.as_ref())?;
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::Replace {
@@ -747,9 +763,11 @@ impl ChatStateHandle {
     pub async fn discard_unaccepted_prompt(
         &self,
         prompt_index: u64,
-        previous_items: Vec<ConversationItem>,
+        previous_items: impl Into<crate::HistoryReplacement>,
         previous_ledger: TokenLedger,
     ) -> ChatResult<()> {
+        let budget = self.budget.lock().expect("history budget").clone();
+        let previous_items = previous_items.into().admit(budget.as_ref())?;
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::DiscardUnacceptedPrompt {

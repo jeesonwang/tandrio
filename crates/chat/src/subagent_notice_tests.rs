@@ -494,7 +494,7 @@ async fn subagent_notice_survives_commit_rules() {
         .append_subagent_notice(draft("agent", "tail", "tail-notice"))
         .await
         .unwrap();
-    let prepared = prepare_compact_history(snapshot.items.clone());
+    let prepared = prepare_compact_history(snapshot.items.to_vec());
     assert!(notices(&prepared)
         .iter()
         .any(|notice| notice.message == "early-notice"));

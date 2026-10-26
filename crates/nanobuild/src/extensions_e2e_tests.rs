@@ -472,7 +472,7 @@ async fn model_load_skill_then_mcp_allow_matches_replay() {
     let replay_text = rendered(&replay, 80);
     assert!(replay_text.contains("Skill  review"), "{replay_text}");
     assert!(replay_text.contains("MCP · docs"), "{replay_text}");
-    assert!(serde_json::to_string(&items)
+    assert!(serde_json::to_string(&*items)
         .unwrap()
         .contains("JOINT_SKILL_BODY_UNIQUE"));
 }

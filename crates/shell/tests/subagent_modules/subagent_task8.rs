@@ -469,9 +469,9 @@ async fn notices(handle: &SessionHandle) -> Vec<SubagentNoticeItem> {
         .items()
         .await
         .expect("parent items")
-        .into_iter()
+        .iter()
         .filter_map(|item| match item {
-            ConversationItem::SubagentNotice(notice) => Some(notice),
+            ConversationItem::SubagentNotice(notice) => Some(notice.clone()),
             _ => None,
         })
         .collect()

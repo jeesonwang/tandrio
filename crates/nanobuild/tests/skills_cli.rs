@@ -589,7 +589,7 @@ disabled = ["deploy"]
         "{outcome:?}"
     );
     let items = handle.items().await.unwrap();
-    let encoded = serde_json::to_string(&items).unwrap();
+    let encoded = serde_json::to_string(&*items).unwrap();
     assert!(!encoded.contains("SECRET_DEPLOY_BODY"), "{encoded}");
     handle.send(SessionCommand::Shutdown);
 }
@@ -711,7 +711,7 @@ async fn model_and_user_eligibility_are_independent() {
         "{outcome:?}"
     );
     let items = handle.items().await.unwrap();
-    let encoded = serde_json::to_string(&items).unwrap();
+    let encoded = serde_json::to_string(&*items).unwrap();
     assert!(encoded.contains("USER_BODY"), "{encoded}");
     assert!(!encoded.contains("MODEL_BODY"), "{encoded}");
     handle.send(SessionCommand::Shutdown);

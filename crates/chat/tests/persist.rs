@@ -604,7 +604,7 @@ async fn different_provider_scope_skips_opaque_but_keeps_history() {
     let switched = ProviderScope::new(ApiBackend::Messages, "other-provider", "claude-test");
     let items = chat.items().await.unwrap();
     assert_eq!(items.get(2), Some(&reasoning));
-    let req = ConversationRequest::new(switched, items, vec![]);
+    let req = ConversationRequest::new(switched, items.to_vec(), vec![]);
     let body = encode_messages(&req).unwrap();
     let rendered = body.to_string();
     assert!(!rendered.contains("secret-thought"));
@@ -613,7 +613,7 @@ async fn different_provider_scope_skips_opaque_but_keeps_history() {
     assert!(rendered.contains("done"));
 }
 
-async fn load_unindexed_user_jsonl(header: Option<u32>) -> Vec<ConversationItem> {
+async fn load_unindexed_user_jsonl(header: Option<u32>) -> chat::HistorySnapshot {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s.jsonl");
     let reminder = ConversationItem::system_reminder(

@@ -1224,7 +1224,7 @@ async fn restore_agents_md_history(ctx: &TurnCtx) {
     match ctx.chat.items().await {
         Ok(items) => {
             let mut paths = Vec::new();
-            for item in items {
+            for item in &items {
                 let ConversationItem::SystemReminder(reminder) = item else {
                     continue;
                 };
@@ -2032,11 +2032,9 @@ mod tests {
             .unwrap();
         assert_eq!(failed.ok, Some(false));
         assert!(failed.display.is_none());
-        let result = loaded
-            .items()
-            .await
-            .unwrap()
-            .into_iter()
+        let result_items = loaded.items().await.unwrap();
+        let result = result_items
+            .iter()
             .find(|item| matches!(item, ConversationItem::ToolResult(_)))
             .expect("persisted tool result");
         let encoded = serde_json::to_value(result).unwrap();

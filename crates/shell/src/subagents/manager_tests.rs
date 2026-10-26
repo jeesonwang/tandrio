@@ -2758,3 +2758,80 @@ async fn manager_snapshot_is_paid_before_presentation_preparation() {
     drop((events, sender, admission));
     assert_eq!(budget.snapshot().bytes, 0);
 }
+
+
+#[tokio::test]
+async fn native_snapshots_actual_inherited_child_reader_survives_mutation_and_close() {
+    let fixture = Fixture::new().await;
+    let budget = protocol::ContentBudget::new(256, 8 * 1024 * 1024);
+    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+        crate::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: 1024,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    let workspace = protocol::WorkspaceIdentity::new(
+        "child-snapshot".into(),
+        fixture._dir.path().to_owned(),
+        vec![],
+    )
+    .unwrap();
+    let files = Arc::new(tools::NativeFileBackend::new(
+        workspace.clone(),
+        tools::SessionPolicy::default(),
+        fixture.handle.file_op_lock().unwrap(),
+    ));
+    let inherited = crate::SessionInheritance {
+        workspace,
+        backends: crate::ToolBackends {
+            files: files.clone(),
+            discovery_files: files,
+            commands: Arc::new(tools::NativeCommandBackend::new()),
+        },
+        budget: Some(budget.clone()),
+        discovery: None,
+        interaction: None,
+    };
+    let factory = ChildSessionFactory::new(
+        fixture.handle.permission(),
+        fixture.handle.file_op_lock().unwrap(),
+        fixture.manager.shared.store.directory().to_owned(),
+    )
+    .with_delivery(crate::EventDeliveryPolicy::ReliablePrepared(
+        budget.clone(),
+        admission.clone(),
+    ))
+    .with_inherited(inherited)
+    .with_sampler_factory(|_| scripted_handle(Vec::new()).0);
+    let config = fixture.manager.shared.parent.snapshot().await.unwrap();
+    let child = factory.create(config).await.unwrap();
+    let body = "actual child reader".repeat(512);
+    child
+        .push_item(protocol::ConversationItem::system_reminder(&body))
+        .await
+        .unwrap();
+    let snapshot = child.items().await.unwrap();
+    let last = snapshot.clone();
+    assert!(std::ptr::eq(snapshot.last().unwrap(), last.last().unwrap()));
+    child
+        .push_item(protocol::ConversationItem::system_reminder(
+            "later mutation",
+        ))
+        .await
+        .unwrap();
+    child.shutdown().await.unwrap();
+    drop((child, factory, admission, snapshot));
+    fixture.stop().await;
+    assert!(
+        matches!(last.last(), Some(protocol::ConversationItem::SystemReminder(r)) if r.content == body)
+    );
+    assert_eq!(
+        budget.snapshot().items,
+        last.len(),
+        "only the actual external child reader remains"
+    );
+    drop(last);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
