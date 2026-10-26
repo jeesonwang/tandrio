@@ -497,7 +497,27 @@ async fn root_history_identity_keeps_actual_reader_owner_after_replacement() {
         drop(pressure);
     }
     gateway.lifecycle().close(&cell.native_id()).await.unwrap();
+    // Isolate the actual owners rather than attributing a residual balance
+    // merely because dropping the enclosing SessionCell happens to refund it.
+    let handle = Arc::clone(&cell.inner.handle);
+    let translator = std::mem::take(&mut *cell.inner.usage.lock().unwrap());
+    let previews = handle.queued_previews();
+    assert!(previews.is_empty());
+    let preview_bytes = std::mem::size_of::<shell::QueuePreviews>()
+        + 2 * std::mem::size_of::<usize>();
+    let with_owners = budget.snapshot();
     drop(cell);
+    assert_eq!(budget.snapshot(), with_owners,
+        "the separately retained handle, translator and identity reader keep their actual owners");
+    drop(translator);
+    assert_eq!(budget.snapshot(), with_owners,
+        "the unused v1 translator owns no independently charged storage");
+    drop(handle);
+    assert_eq!(budget.snapshot(), with_owners,
+        "the external preview reader retains the closed handle's cached snapshot");
+    drop(previews);
+    assert_eq!(with_owners.bytes - budget.snapshot().bytes, preview_bytes,
+        "the isolated empty preview snapshot retires its actual Arc allocation");
     assert_eq!(budget.snapshot().items, 1, "only the actual external identity reader remains");
     assert!(budget.snapshot().bytes >= 64 * 1024);
     drop(current);
