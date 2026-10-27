@@ -31,6 +31,7 @@ async fn reload_keeps_refused_user_text_out_of_the_usage_estimate() {
         .await
         .unwrap();
     let full_len = chat.items().await.unwrap().len() as u64;
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
@@ -75,6 +76,8 @@ async fn reload_keeps_refused_user_text_out_of_the_usage_estimate() {
     assert_eq!(recorded.usage_anchor_item_count, full_len);
     assert_eq!(recorded.estimate_at_last_response, filtered_estimate);
     assert_eq!(recorded.estimated_since_model, 0);
+
+    loaded.shutdown_history().await.unwrap();
 
     drop(loaded);
 }
@@ -171,6 +174,8 @@ async fn commit_sample_and_reload_keep_pre_exclusion_total() {
         excluded.estimated_since_model, tail_tokens,
         "estimated_since_model must count only the tail outside the exclusion set, not the refused user text ({refused_tokens})"
     );
+
+    chat.shutdown_history().await.unwrap();
 
     drop(chat);
     let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();

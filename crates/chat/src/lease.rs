@@ -95,6 +95,12 @@ pub enum WriterPause {
     RecoveryRepair,
     Rewind,
     Rewrite,
+    HistoryWrite,
+    HistoryStreamWrite,
+    HistoryTempFlush,
+    HistoryBootstrap,
+    HistoryClose,
+    HistoryJoin,
 }
 
 #[derive(Clone)]
@@ -144,6 +150,20 @@ pub(crate) async fn pause_if_armed(session: &Path, point: WriterPause) {
     shared.entered.store(true, Ordering::SeqCst);
     while !shared.release.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A real direct writer can block here without involving the caller runtime.
+pub(crate) fn pause_if_armed_blocking(session: &Path, point: WriterPause) {
+    let shared = gates()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&(session.to_path_buf(), point));
+    if let Some(shared) = shared {
+        shared.entered.store(true, Ordering::SeqCst);
+        while !shared.release.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

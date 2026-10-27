@@ -188,6 +188,7 @@ async fn new_session_writes_private_manifest() {
     let chat = ChatStateHandle::spawn_with_environment(spawned.clone(), "sys".into(), Some(env))
         .await
         .unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let spawned_manifest = session_manifest_path(&spawned);
     let spawned_mode = fs::metadata(&spawned_manifest)

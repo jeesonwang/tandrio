@@ -144,8 +144,9 @@ async fn writer_keeps_lease_until_supervisor_confirms_stop() {
         .unwrap();
     let second_writer = SessionWriteLease::acquire(&path);
     assert!(second_writer.is_err());
-    drop(chat);
+    chat.shutdown_history().await.unwrap();
     assert!(SessionWriteLease::acquire(&path).is_ok());
+    drop(chat);
 }
 
 #[tokio::test]
@@ -162,12 +163,15 @@ async fn frontends_contend_for_the_same_history() {
     assert!(second_writer.is_err());
     assert_eq!(fs::read(&path).unwrap(), before);
 
+    chat.shutdown_history().await.unwrap();
+
     drop(chat);
     let reloaded = ChatStateHandle::load(path.clone(), "sys".into())
         .await
         .unwrap();
     let spawned = foreign_probe(&path, "spawn");
     assert!(spawned.is_err());
+    reloaded.shutdown_history().await.unwrap();
     drop(reloaded);
 }
 
@@ -213,6 +217,7 @@ async fn second_process_blocked_during_recovery_repair() {
     assert!(second_writer.is_err());
     gate.release();
     let chat = loading.await.unwrap().unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     assert!(!journal.exists());
 }
@@ -245,6 +250,7 @@ async fn second_process_blocked_during_rewind() {
     gate.release();
     let guard = rewinding.await.unwrap().unwrap();
     guard.abort().await.unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 }
 
@@ -255,6 +261,7 @@ async fn lease_anchor_survives_jsonl_rename_and_rewrite() {
     let chat = ChatStateHandle::spawn(path.clone(), "old-sys".into())
         .await
         .unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let anchor = session_write_lock_path(&path);
     let before = fs::metadata(&anchor).unwrap();
@@ -290,6 +297,7 @@ async fn lease_anchor_survives_jsonl_rename_and_rewrite() {
     let chat = loading.await.unwrap().unwrap();
     let after = fs::metadata(&anchor).unwrap();
     assert_eq!((after.dev(), after.ino()), before_id);
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 }
 

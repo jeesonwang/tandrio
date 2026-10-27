@@ -99,6 +99,7 @@ async fn accepted_only_after_durable_user() {
     pause.release();
     let accepted = append.await.unwrap().unwrap();
     assert_eq!(accepted.message_id, "msg-durable");
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let reloaded = reload(&path).await;
     let items = reloaded.items().await.unwrap();
@@ -158,12 +159,14 @@ async fn uncertain_commit_never_reports_not_inserted() {
         assert_ne!(uncertain_error, chat::PromptInsertError::NotInserted);
         assert!(content_path.exists(), "uncertain commit keeps the sidecar");
         assert!(chat.items().await.is_err(), "session is failed closed");
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         let reloaded = reload(&path).await;
         assert_eq!(
             user_message_id(&reloaded.items().await.unwrap()).as_deref(),
             Some(message_id)
         );
+        reloaded.shutdown_history().await.unwrap();
         drop(reloaded);
     }
 }
@@ -199,6 +202,7 @@ async fn damaged_sidecar_is_not_empty_content() {
     chat.append_client_user(user_item("keep-me"), prepared, meta)
         .await
         .unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     std::fs::write(&content_path, b"not-json").unwrap();
     let error = match ChatStateHandle::load(path.clone(), "sys".into()).await {
@@ -240,6 +244,7 @@ async fn orphan_sidecar_is_swept_without_dangling_reference() {
     let reference = prepared.content_ref().clone();
     drop(prepared);
     assert!(content_path.exists());
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let reloaded = reload(&path).await;
     let items = reloaded.items().await.unwrap();
@@ -368,6 +373,7 @@ async fn failed_session_reclaims_unwritten_client_user() {
         "unwritten sidecar must be reclaimed"
     );
     assert!(chat.items().await.is_err(), "session stays failed");
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let reloaded = reload(&path).await;
     let items = reloaded.items().await.unwrap();
@@ -387,6 +393,7 @@ async fn malformed_terminated_line_does_not_sweep_sidecar() {
     let content_path = store.resolve(prepared.content_ref()).unwrap();
     let name = prepared.content_ref().relative_path.clone();
     drop(prepared);
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let mut raw = std::fs::read(&path).unwrap();
@@ -419,6 +426,7 @@ async fn sweep_does_not_follow_symlinked_client_dir() {
     let client_dir = content_path.parent().unwrap().to_path_buf();
     let file_name = content_path.file_name().unwrap().to_os_string();
     drop(prepared);
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let outside = dir.path().join("outside-client");
@@ -528,6 +536,7 @@ async fn uncommitted_tool_repair_does_not_append_client_user() {
         "proved-uncommitted repair must reclaim the unreferenced sidecar"
     );
     assert!(chat.items().await.is_err(), "session stays failed");
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(
@@ -577,6 +586,7 @@ async fn reopen_after_rewrite_failure_reports_unwritten_client_user() {
         "unreferenced sidecar must be reclaimed when reopen fails after a committed repair"
     );
     assert!(chat.items().await.is_err(), "session stays failed");
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(!raw.contains("reopen-unwritten"), "{raw}");
@@ -596,6 +606,7 @@ async fn load_rewrite_keeps_unparsed_terminated_line() {
     let content_path = store.resolve(prepared.content_ref()).unwrap();
     let name = prepared.content_ref().relative_path.clone();
     drop(prepared);
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let mut raw = std::fs::read(&path).unwrap();
@@ -636,6 +647,7 @@ async fn load_rewrite_keeps_unparsed_terminated_line() {
 async fn sample_commit_keeps_unparsed_terminated_line() {
     let (dir, path, chat) = spawn().await;
     chat.push_user_message("ask".into()).await.unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let store = ClientContentStore::open(&path).unwrap();
@@ -687,6 +699,7 @@ async fn sample_commit_keeps_unparsed_terminated_line() {
         )
         .await
         .unwrap();
+    loaded.shutdown_history().await.unwrap();
     drop(loaded);
 
     let load_error = ChatStateHandle::load(path.clone(), "sys".into())

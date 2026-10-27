@@ -27,6 +27,99 @@ use crate::{
     CompactSnapshot, RequestAnchor,
 };
 
+struct ReapHistoryWriter {
+    join: std::thread::JoinHandle<()>,
+    finished: Arc<std::sync::atomic::AtomicBool>,
+    lease: Option<Arc<SessionWriteLease>>,
+}
+
+// Initialized successfully before any writer is started. The process-owned
+// worker never shuts down and never waits for IO while holding the queue lock.
+// Drop only transfers ownership; explicit shutdown remains the stop receipt.
+struct WriterReaper {
+    queue: Mutex<std::collections::VecDeque<ReapHistoryWriter>>,
+    ready: std::sync::Condvar,
+}
+
+impl WriterReaper {
+    fn shared() -> ChatResult<Arc<Self>> {
+        // Cache only successful startup. A transient OS thread-creation error
+        // leaves the slot empty, so the next real writer can retry safely.
+        static REAPER: Mutex<Option<Arc<WriterReaper>>> = Mutex::new(None);
+        let mut existing = REAPER.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(reaper) = existing.as_ref() {
+            return Ok(Arc::clone(reaper));
+        }
+        if persist::fault::take_fail_history_reaper_start() {
+            return Err(ChatError::PersistenceFailed(
+                "injected history reaper thread creation failure".into(),
+            ));
+        }
+        let reaper = Arc::new(Self {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            ready: std::sync::Condvar::new(),
+        });
+        let worker = Arc::clone(&reaper);
+        std::thread::Builder::new()
+            .name("chat-history-reaper".into())
+            .spawn(move || loop {
+                let job = {
+                    let mut queue = worker
+                        .queue
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    loop {
+                        if let Some(index) = queue
+                            .iter()
+                            .position(|job| job.finished.load(std::sync::atomic::Ordering::Acquire))
+                        {
+                            break queue.remove(index).expect("existing writer job");
+                        }
+                        queue = worker
+                            .ready
+                            .wait(queue)
+                            .unwrap_or_else(|error| error.into_inner());
+                    }
+                };
+                // Join has completed before either the panic payload or lease
+                // can be dropped. A hostile panic payload cannot kill reaping.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(job.join.join())
+                }));
+                drop(job.lease);
+            })
+            .map_err(|error| ChatError::PersistenceFailed(error.to_string()))?;
+        *existing = Some(Arc::clone(&reaper));
+        Ok(reaper)
+    }
+    fn enqueue(&self, job: ReapHistoryWriter) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push_back(job);
+        self.ready.notify_one();
+    }
+}
+
+// This signal makes a job eligible for join; it is never a stop receipt.
+// It is dropped after the owned runtime and IO state, including on unwind.
+struct WriterFinished {
+    reaper: Arc<WriterReaper>,
+    finished: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for WriterFinished {
+    fn drop(&mut self) {
+        let _queue = self
+            .reaper
+            .queue
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.finished
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.reaper.ready.notify_one();
+    }
+}
+
 /// Joins the history writer, then drops the last lease clone.
 ///
 /// The writer thread drops the transcript file before its lease clone. This
@@ -37,24 +130,40 @@ pub(crate) struct WriterSupervisor {
     close_receipt: Mutex<Option<Result<(), String>>>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     lease: Mutex<Option<Arc<SessionWriteLease>>>,
+    reaper: Arc<WriterReaper>,
+    finished: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WriterSupervisor {
     pub(crate) fn join_and_release(&self) -> ChatResult<()> {
-        if let Some(result) = self
+        // A cancelled shutdown waiter releases close_gate while its blocking
+        // join still runs. Serialize the actual join and its cached result.
+        let mut receipt = self
             .close_receipt
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-        {
-            return result.map_err(ChatError::PersistenceFailed);
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(result) = receipt.as_ref() {
+            return result.clone().map_err(ChatError::PersistenceFailed);
         }
-        let joined = self
+        let join = self
             .join
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .take()
-            .map(|join| join.join());
+            .take();
+        if join.is_some() {
+            if let Some(lease) = self
+                .lease
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+            {
+                crate::lease::pause_if_armed_blocking(
+                    lease.session_path(),
+                    crate::lease::WriterPause::HistoryJoin,
+                );
+            }
+        }
+        let joined = join.map(|join| join.join());
         self.lease
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -64,28 +173,30 @@ impl WriterSupervisor {
         } else {
             Ok(())
         };
-        *self
-            .close_receipt
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(result.clone());
+        *receipt = Some(result.clone());
         result.map_err(ChatError::PersistenceFailed)
     }
 }
 
 impl Drop for WriterSupervisor {
     fn drop(&mut self) {
-        if let Some(handle) = self
+        let join = self
             .join
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            let _ = handle.join();
-        }
-        self.lease
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|error| error.into_inner())
             .take();
+        let lease = self
+            .lease
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(join) = join {
+            self.reaper.enqueue(ReapHistoryWriter {
+                join,
+                lease,
+                finished: Arc::clone(&self.finished),
+            });
+        }
     }
 }
 
@@ -93,7 +204,7 @@ impl Drop for WriterSupervisor {
 /// caller and is not acquired again here.
 pub(crate) async fn spawn_supervised(
     lease: SessionWriteLease,
-    persistence: ChatPersistence,
+    mut persistence: ChatPersistence,
     items: HistoryItems,
     rewind_history: HistoryItems,
     ledger: TokenLedger,
@@ -102,49 +213,45 @@ pub(crate) async fn spawn_supervised(
     notices: NoticeBook,
     cmd_rx: mpsc::UnboundedReceiver<ChatCommand>,
 ) -> ChatResult<Arc<WriterSupervisor>> {
-    let ChatPersistence::File {
-        path,
-        mut writer,
-        format,
-        skipped_raw_lines,
-    } = persistence
-    else {
-        return Err(ChatError::PersistenceFailed(
-            "supervised history writer requires a file".into(),
-        ));
-    };
-    {
+    // Preserve durable bootstrap and append semantics on the original fd.
+    // The read-only identity probe cannot write into a replaced path.
+    if let ChatPersistence::File { path, writer, .. } = &mut persistence {
         use tokio::io::AsyncWriteExt;
         writer.flush().await?;
         writer.sync_data().await?;
+        if persist::fault::take_fail_history_sync(path) {
+            return Err(std::io::Error::other("injected history bootstrap sync failure").into());
+        }
+        writer.prepare_history_append(path)?;
+    } else {
+        return Err(ChatError::PersistenceFailed(
+            "supervised history writer requires a file".into(),
+        ));
     }
-    drop(writer);
+    let reaper = WriterReaper::shared()?;
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_budget = match &persistence {
+        ChatPersistence::File { writer, .. } => writer
+            .history_budget()
+            .expect("supervised direct history writer"),
+        ChatPersistence::Injected(_) => unreachable!("validated file writer"),
+    };
+    let thread_finished = WriterFinished {
+        reaper: Arc::clone(&reaper),
+        finished: Arc::clone(&finished),
+    };
     let lease = Arc::new(lease);
     let thread_lease = Arc::clone(&lease);
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let join = std::thread::Builder::new()
         .name("chat-history-writer".into())
         .spawn(move || {
-            runtime.block_on(async move {
-                let opened = persist::open_private_append(&path).await;
-                let persistence = match opened {
-                    Ok(writer) => ChatPersistence::File {
-                        path,
-                        writer,
-                        format,
-                        skipped_raw_lines,
-                    },
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(ChatError::from(error)));
-                        return;
-                    }
-                };
-                let _ = ready_tx.send(Ok(()));
-                drop(ready_tx);
-                run(
+            let _finished = thread_finished;
+            let runtime = runtime;
+            persist::on_history_io_lane(thread_budget, || {
+                runtime.block_on(run(
                     Some(thread_lease),
                     persistence,
                     items,
@@ -154,39 +261,24 @@ pub(crate) async fn spawn_supervised(
                     history_epoch,
                     notices,
                     cmd_rx,
-                )
-                .await;
+                ))
             });
         })
         .map_err(ChatError::from)?;
-    let ready = tokio::task::spawn_blocking(move || ready_rx.recv())
-        .await
-        .map_err(|error| ChatError::PersistenceFailed(error.to_string()))?;
-    match ready {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            let _ = join.join();
-            return Err(error);
-        }
-        Err(_) => {
-            let _ = join.join();
-            return Err(ChatError::PersistenceFailed(
-                "history writer stopped before it was ready".into(),
-            ));
-        }
-    }
     Ok(Arc::new(WriterSupervisor {
         close_gate: tokio::sync::Mutex::new(()),
         close_receipt: Mutex::new(None),
         join: Mutex::new(Some(join)),
         lease: Mutex::new(Some(lease)),
+        reaper,
+        finished,
     }))
 }
 
 pub(crate) enum ChatPersistence {
     File {
         path: PathBuf,
-        writer: tokio::fs::File,
+        writer: persist::PrivateFile,
         format: persist::PersistenceFormat,
         /// Newline-terminated lines `read_jsonl` could not parse. Not items.
         skipped_raw_lines: Vec<Vec<u8>>,
@@ -228,6 +320,7 @@ impl ChatPersistence {
                     return Err(ChatError::Io(std::io::Error::other("injected short write")));
                 }
                 writer.write_all(&encoded.line).await?;
+                crate::lease::pause_if_armed_blocking(path, crate::lease::WriterPause::HistoryWrite);
                 writer.flush().await?;
             }
             Self::Injected(writer) => {
@@ -242,9 +335,9 @@ impl ChatPersistence {
         match self {
             Self::File { path, writer, .. } => {
                 if persist::fault::take_short_append(path) {
-                    return short_append(writer, item).await;
+                    return persist::write_file_short_item(writer, item).await;
                 }
-                persist::write_item(writer, item).await
+                persist::write_file_item(path, writer, item).await
             }
             Self::Injected(writer) => persist::write_item(writer.as_mut(), item).await,
         }
@@ -460,6 +553,11 @@ pub(crate) async fn run(
                     Err(ChatError::PersistenceFailed("original native append awaiting recovery".into()))
                 } else { persistence.flush_sync().await };
                 let stop = result.is_ok();
+                if stop {
+                    if let Some(path) = persistence.session_path() {
+                        crate::lease::pause_if_armed_blocking(path, crate::lease::WriterPause::HistoryClose);
+                    }
+                }
                 let _ = reply.send(result);
                 if stop {
                     break;
@@ -1204,17 +1302,7 @@ fn install_last_recorded_route(
     Ok(next)
 }
 
-async fn short_append(writer: &mut tokio::fs::File, item: &ConversationItem) -> ChatResult<()> {
-    use tokio::io::AsyncWriteExt;
-    let bytes = serde_json::to_vec(item)?;
-    let n = bytes.len().min(4);
-    if n == 0 {
-        return Err(ChatError::PersistenceFailed("injected short write".into()));
-    }
-    writer.write_all(&bytes[..n]).await?;
-    writer.flush().await?;
-    Err(std::io::Error::other("injected short write").into())
-}
+
 
 #[allow(clippy::too_many_arguments)]
 async fn append_client_user(

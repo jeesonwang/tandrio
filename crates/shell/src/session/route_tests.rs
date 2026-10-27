@@ -795,6 +795,7 @@ async fn session_route_resume_and_rewind_publish_live_slot() {
         .await
         .unwrap();
     let missing_path = missing.path();
+    missing.shutdown_history().await.unwrap();
     drop(missing);
     let resumed = AgentHost::new_session_with_max_turns(
         cwd.clone(),

@@ -254,9 +254,17 @@ pub fn snapshot_root_for(cwd: &Path, extra_roots: &[PathBuf], path: &Path) -> Op
         .cloned()
 }
 
+fn history_open_io(error: crate::ChatError) -> std::io::Error {
+    match error {
+        crate::ChatError::Io(error) => error,
+        crate::ChatError::ContentBudgetExceeded => std::io::Error::new(std::io::ErrorKind::OutOfMemory, "history content budget exceeded"),
+        error => std::io::Error::other(error),
+    }
+}
+
 pub async fn append_point(path: &Path, point: &RewindPoint) -> std::io::Result<()> {
     validate_and_repair_append_tail(path, point.prompt_index).await?;
-    let mut file = crate::persist::open_private_append(path).await?;
+    let mut file = crate::persist::open_private_append(path).await.map_err(history_open_io)?;
     let mut line = serde_json::to_vec(point).map_err(std::io::Error::other)?;
     line.push(b'\n');
     file.write_all(&line).await?;
@@ -266,7 +274,7 @@ pub async fn append_point(path: &Path, point: &RewindPoint) -> std::io::Result<(
 
 pub async fn write_points_file(path: &Path, points: &[RewindPoint]) -> std::io::Result<()> {
     validate_strictly_increasing(points)?;
-    let mut file = crate::persist::open_private_create(path).await?;
+    let mut file = crate::persist::open_private_create(path).await.map_err(history_open_io)?;
     for point in points {
         let mut line = serde_json::to_vec(point).map_err(std::io::Error::other)?;
         line.push(b'\n');
@@ -1108,6 +1116,7 @@ mod tests {
         chat.push_indexed_user_message("two".into(), 2)
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         let plans = vec![
             RewindFilePlan {
@@ -1175,6 +1184,7 @@ mod tests {
         assert_eq!(std::fs::read(&b).unwrap(), b_before);
         assert_eq!(std::fs::read(&session).unwrap(), jsonl_before);
         assert_eq!(std::fs::read(&meta_path).ok(), meta_before);
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         crate::rewind_txn::txn_fault::fail_conversation_rename();
@@ -1422,6 +1432,7 @@ mod tests {
         );
         assert_eq!(after_journal.phase, before_journal.phase);
         let _ = guard.abort().await;
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         drop(txn);
         let _keep = dir;
@@ -1441,6 +1452,7 @@ mod tests {
         );
 
         guard.release_without_abort();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         drop(txn);
         let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
@@ -1466,6 +1478,7 @@ mod tests {
             !txn.journal.conversation_applied,
             "journal in memory must still be unmarked"
         );
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         drop(txn);
         let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
@@ -1490,6 +1503,7 @@ mod tests {
             Err(err) => err,
         };
         assert_error_hides_payloads(&err);
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         drop(txn);
         let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
@@ -1548,6 +1562,7 @@ mod tests {
             jsonl_has_content(&session, "after-rollback"),
             "push after live rollback must land in the named JSONL"
         );
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
             .await
@@ -1616,6 +1631,7 @@ mod tests {
             jsonl_has_content(&session, "after-rollback"),
             "push after apply-files rollback must land in the named JSONL"
         );
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
             .await
@@ -1655,6 +1671,7 @@ mod tests {
             "points must be restored after post-rename journal failure"
         );
         assert_matches_pre_rewind(&session, &a, &b, &before);
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         let _keep = dir;
     }
@@ -1679,6 +1696,7 @@ mod tests {
             "mark_conversation_applied must not rewrite meta_applied=false over the actor journal"
         );
         assert!(after.conversation_applied);
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         let _keep = dir;
     }
@@ -1695,6 +1713,7 @@ mod tests {
             Err(err) => err,
         };
         assert_error_hides_payloads(&err);
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         drop(txn);
 
@@ -1729,6 +1748,7 @@ mod tests {
             assert_error_hides_payloads(rollback_err);
         }
         rollback.unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
             .await
@@ -1755,6 +1775,7 @@ mod tests {
             Err(err) => err,
         };
         assert_error_hides_payloads(&err);
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         drop(txn);
 
@@ -1830,6 +1851,7 @@ mod tests {
             err.to_string().contains("injected history rename failure"),
             "{err}"
         );
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         drop(txn);
 
@@ -1888,6 +1910,7 @@ mod tests {
         txn.journal.file_backups[0].phase = FileOpPhase::Applying;
         txn.persist_journal().unwrap();
         apply_one_file_for_test(&txn.journal.write_root, &mut txn.journal.file_backups[0]).await;
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let loaded = crate::handle::ChatStateHandle::load(session.clone(), "sys".into())
@@ -1929,6 +1952,7 @@ mod tests {
         let root = &op.write_root;
         tools::rename_nofollow(root, op.backup_path.as_ref().unwrap(), &op.path).unwrap();
         guard.release_without_abort();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         drop(txn);
 
@@ -1937,6 +1961,7 @@ mod tests {
             .unwrap();
         assert_matches_pre_rewind(&session, &a, &b, &before);
         assert!(!rewind_txn_path(&session).exists());
+        loaded.shutdown_history().await.unwrap();
         drop(loaded);
         let _keep = dir;
     }

@@ -3679,6 +3679,7 @@ mod tests {
             );
         }
         handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
         drop(handle);
         let resumed = open_resume(
             &cwd,

@@ -2018,6 +2018,7 @@ mod tests {
         assert!(matches!(batch, ToolBatch::Continue), "{batch:?}");
 
         drop(ctx);
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         let loaded = ChatStateHandle::load(dir.path().join("session.jsonl"), "sys".into())
             .await

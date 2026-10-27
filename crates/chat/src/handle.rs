@@ -104,7 +104,9 @@ pub struct ChatStateHandle {
     persistent_path: Option<PathBuf>,
     image_slot: Arc<Mutex<Option<Arc<SessionImageStore>>>>,
     budget: Arc<Mutex<Option<Arc<protocol::ContentBudget>>>>,
-    /// Last drop joins the writer thread, then releases the history lease.
+    io_funding: Option<Arc<persist::HistoryIoFunding>>,
+    /// Last drop transfers writer + lease to the join reaper. Only successful
+    /// shutdown_history confirms the thread has stopped and releases the lease.
     supervisor: Option<Arc<actor::WriterSupervisor>>,
 }
 
@@ -227,39 +229,68 @@ impl ChatStateHandle {
         environment: Option<String>,
         budget: Option<Arc<protocol::ContentBudget>>,
     ) -> ChatResult<Self> {
-        let lease = SessionWriteLease::acquire(&path)?;
-        crate::session_transactions::check_session_admission(&path)?;
-        let mut file = persist::open_private_create(&path).await?;
-        persist::write_header(&mut file, persist::ROUTE_FREE_SCHEMA_VERSION).await?;
-        let system = ConversationItem::system(initial_system);
-        persist::write_item(&mut file, &system).await?;
-        let mut items = vec![system];
-        if let Some(environment) = environment {
-            protocol::apply_environment_context(&mut items, environment.clone());
-            persist::write_item(&mut file, &items[1]).await?;
-            crate::catalog::backfill_manifest_on_open(&path, Some(&environment), &items)?;
-        }
-        let persistence = actor::ChatPersistence::File {
-            path: path.clone(),
-            writer: file,
-            format: persist::PersistenceFormat::from_schema_version(
-                persist::ROUTE_FREE_SCHEMA_VERSION,
-            ),
-            skipped_raw_lines: Vec::new(),
-        };
-        Self::start(
-            path.clone(),
-            Some(path),
-            persistence,
-            items,
-            TokenLedger::default(),
-            1,
-            0,
-            NoticeBook::default(),
-            Some(lease),
-            budget,
-        )
+        let io_budget = persist::HistoryIoFunding::new(budget.clone());
+        let bootstrap_workspace = budget
+            .as_ref()
+            .and_then(protocol::capture_content_workspace);
+        // Cancellation drops only the waiter. The blocking owner retains the
+        // inputs, file and lease through handoff, or drops the returned handle
+        // on this IO lane when its receiver is gone.
+        tokio::task::spawn_blocking(move || {
+            protocol::with_content_workspace_sync(bootstrap_workspace.as_ref(), || {
+                persist::on_history_io_lane(io_budget, || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    runtime.block_on(async move {
+                        let lease = SessionWriteLease::acquire(&path)?;
+                        crate::session_transactions::check_session_admission(&path)?;
+                        let mut file = persist::open_private_create(&path).await?;
+                        persist::write_file_header(&mut file, persist::ROUTE_FREE_SCHEMA_VERSION)
+                            .await?;
+                        let system = ConversationItem::system(initial_system);
+                        persist::write_file_item(&path, &mut file, &system).await?;
+                        let mut items = vec![system];
+                        if let Some(environment) = environment {
+                            protocol::apply_environment_context(&mut items, environment.clone());
+                            persist::write_file_item(&path, &mut file, &items[1]).await?;
+                            crate::catalog::backfill_manifest_on_open(
+                                &path,
+                                Some(&environment),
+                                &items,
+                            )?;
+                        }
+                        crate::lease::pause_if_armed_blocking(
+                            &path,
+                            crate::lease::WriterPause::HistoryBootstrap,
+                        );
+                        let persistence = actor::ChatPersistence::File {
+                            path: path.clone(),
+                            writer: file,
+                            format: persist::PersistenceFormat::from_schema_version(
+                                persist::ROUTE_FREE_SCHEMA_VERSION,
+                            ),
+                            skipped_raw_lines: Vec::new(),
+                        };
+                        Self::start(
+                            path.clone(),
+                            Some(path),
+                            persistence,
+                            items,
+                            TokenLedger::default(),
+                            1,
+                            0,
+                            NoticeBook::default(),
+                            Some(lease),
+                            budget,
+                        )
+                        .await
+                    })
+                })
+            })
+        })
         .await
+        .map_err(|error| ChatError::PersistenceFailed(error.to_string()))?
     }
 
     pub async fn load(path: PathBuf, current_system: String) -> ChatResult<Self> {
@@ -280,67 +311,109 @@ impl ChatStateHandle {
         environment: Option<String>,
         budget: Option<Arc<protocol::ContentBudget>>,
     ) -> ChatResult<Self> {
-        let lease = SessionWriteLease::acquire(&path)?;
-        crate::session_transactions::check_session_admission(&path)?;
-        crate::rewind::recover_incomplete_rewind(&path).await?;
-        let transcript = persist::read_jsonl_transcript(&path)?;
-        let mut items = transcript.items;
-        let version = transcript.version;
-        crate::client_content::verify_and_sweep(&path, &items, transcript.skipped_terminated_line)?;
-        let system_changed = persist::apply_current_system(&mut items, current_system);
-        let env_changed = match environment {
-            Some(environment) => protocol::apply_environment_context(&mut items, environment),
-            None => false,
-        };
-        let repaired = persist::fill_missing_tool_results(&mut items);
-        // A skipped terminated line may be the only copy of a content reference.
-        // Keep those raw bytes across a repair rewrite; without them, do not rewrite.
-        let keep_skipped = transcript.skipped_terminated_line;
-        let rewrite_items = (system_changed || env_changed || repaired > 0)
-            && (!keep_skipped || !transcript.skipped_raw_lines.is_empty());
-        let (file, format) = if rewrite_items {
-            let rewritten = if keep_skipped {
-                persist::rewrite_jsonl_keeping_raw(&path, &items, &transcript.skipped_raw_lines)
-                    .await?
-            } else {
-                persist::rewrite_jsonl(&path, &items).await?
-            };
-            (
-                rewritten,
-                persist::PersistenceFormat::from_schema_version(persist::jsonl_header_for_items(
-                    &items,
-                )),
-            )
-        } else {
-            (
-                persist::open_private_append(&path).await?,
-                persist::PersistenceFormat::from_schema_version(version),
-            )
-        };
-        let (ledger, meta_next, history_epoch, notices) = load_validated_ledger(&path, &items);
-        let next_prompt_index =
-            reconcile_prompt_index(&path, &items, &ledger, meta_next, history_epoch, &notices)
-                .await?;
-        crate::catalog::backfill_manifest_on_open(&path, None, &items)?;
-        let persistence = actor::ChatPersistence::File {
-            path: path.clone(),
-            writer: file,
-            format,
-            skipped_raw_lines: transcript.skipped_raw_lines,
-        };
-        Self::start(
-            path.clone(),
-            Some(path),
-            persistence,
-            items,
-            ledger,
-            next_prompt_index,
-            history_epoch,
-            notices,
-            Some(lease),
-            budget,
-        )
+        let io_budget = persist::HistoryIoFunding::new(budget.clone());
+        let bootstrap_workspace = budget
+            .as_ref()
+            .and_then(protocol::capture_content_workspace);
+        // Cancellation drops only the waiter. The blocking owner retains the
+        // inputs, file and lease through handoff, or drops the returned handle
+        // on this IO lane when its receiver is gone.
+        tokio::task::spawn_blocking(move || {
+            protocol::with_content_workspace_sync(bootstrap_workspace.as_ref(), || {
+                persist::on_history_io_lane(io_budget, || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    runtime.block_on(async move {
+                        let lease = SessionWriteLease::acquire(&path)?;
+                        crate::session_transactions::check_session_admission(&path)?;
+                        crate::rewind::recover_incomplete_rewind(&path).await?;
+                        let transcript = persist::read_jsonl_transcript(&path)?;
+                        let mut items = transcript.items;
+                        let version = transcript.version;
+                        crate::client_content::verify_and_sweep(
+                            &path,
+                            &items,
+                            transcript.skipped_terminated_line,
+                        )?;
+                        let system_changed =
+                            persist::apply_current_system(&mut items, current_system);
+                        let env_changed = match environment {
+                            Some(environment) => {
+                                protocol::apply_environment_context(&mut items, environment)
+                            }
+                            None => false,
+                        };
+                        let repaired = persist::fill_missing_tool_results(&mut items);
+                        // A skipped terminated line may be the only copy of a content reference.
+                        // Keep those raw bytes across a repair rewrite; without them, do not rewrite.
+                        let keep_skipped = transcript.skipped_terminated_line;
+                        let rewrite_items = (system_changed || env_changed || repaired > 0)
+                            && (!keep_skipped || !transcript.skipped_raw_lines.is_empty());
+                        let (file, format) = if rewrite_items {
+                            let rewritten = if keep_skipped {
+                                persist::rewrite_jsonl_keeping_raw(
+                                    &path,
+                                    &items,
+                                    &transcript.skipped_raw_lines,
+                                )
+                                .await?
+                            } else {
+                                persist::rewrite_jsonl(&path, &items).await?
+                            };
+                            (
+                                rewritten,
+                                persist::PersistenceFormat::from_schema_version(
+                                    persist::jsonl_header_for_items(&items),
+                                ),
+                            )
+                        } else {
+                            (
+                                persist::open_private_append(&path).await?,
+                                persist::PersistenceFormat::from_schema_version(version),
+                            )
+                        };
+                        let (ledger, meta_next, history_epoch, notices) =
+                            load_validated_ledger(&path, &items);
+                        let next_prompt_index = reconcile_prompt_index(
+                            &path,
+                            &items,
+                            &ledger,
+                            meta_next,
+                            history_epoch,
+                            &notices,
+                        )
+                        .await?;
+                        crate::catalog::backfill_manifest_on_open(&path, None, &items)?;
+                        crate::lease::pause_if_armed_blocking(
+                            &path,
+                            crate::lease::WriterPause::HistoryBootstrap,
+                        );
+                        let persistence = actor::ChatPersistence::File {
+                            path: path.clone(),
+                            writer: file,
+                            format,
+                            skipped_raw_lines: transcript.skipped_raw_lines,
+                        };
+                        Self::start(
+                            path.clone(),
+                            Some(path),
+                            persistence,
+                            items,
+                            ledger,
+                            next_prompt_index,
+                            history_epoch,
+                            notices,
+                            Some(lease),
+                            budget,
+                        )
+                        .await
+                    })
+                })
+            })
+        })
         .await
+        .map_err(|error| ChatError::PersistenceFailed(error.to_string()))?
     }
 
     /// Inject a custom writer (tests: fail-after-N / in-memory). Production uses [`Self::spawn`].
@@ -382,6 +455,15 @@ impl ChatStateHandle {
         lease: Option<SessionWriteLease>,
         budget: Option<Arc<protocol::ContentBudget>>,
     ) -> ChatResult<Self> {
+        // Reuse the handle's actual ledger slot in every descriptor and temp
+        // writer. Late binding updates this same owner, not a startup snapshot.
+        let io_funding = match &persistence {
+            actor::ChatPersistence::File { writer, .. } => writer.history_budget()
+                .map(Some).ok_or_else(|| ChatError::PersistenceFailed("file writer missing its owned IO lane".into()))?,
+            actor::ChatPersistence::Injected(_) => None,
+        };
+        let budget_slot = io_funding.as_ref().map(|funding| Arc::clone(&funding.budget))
+            .unwrap_or_else(|| Arc::new(Mutex::new(budget.clone())));
         // Initial DTO and sidecar decode allocations precede this admission;
         // decoder preflight remains a separate explicitly tracked boundary.
         let items = crate::history_items::HistoryItems::adopt(items, budget.as_ref())?;
@@ -423,7 +505,8 @@ impl ChatStateHandle {
             path,
             persistent_path,
             image_slot: Arc::new(Mutex::new(None)),
-            budget: Arc::new(Mutex::new(budget)),
+            budget: budget_slot,
+            io_funding,
             supervisor,
         })
     }
@@ -441,6 +524,7 @@ impl ChatStateHandle {
     }
 
     fn bind_native_budget(&self, budget: &Arc<protocol::ContentBudget>) -> ChatResult<()> {
+        if let Some(funding) = &self.io_funding { return funding.bind(budget); }
         let mut current = self.budget.lock().expect("history budget");
         if let Some(current) = current.as_ref() {
             if !Arc::ptr_eq(current, budget) {
@@ -723,7 +807,10 @@ impl ChatStateHandle {
         &self,
         notice: protocol::SubagentNoticePayload,
     ) -> ChatResult<SubagentNoticeReceipt> {
-        if let Some(content) = &notice.content { self.bind_native_budget(content.budget())?; }
+        if let Some(content) = &notice.content {
+            if let Some(funding) = &self.io_funding { funding.bind_from(content.budget(), notice.workspace.as_ref())?; }
+            else { self.bind_native_budget(content.budget())?; }
+        }
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::AppendSubagentNotice { notice, reply })
@@ -769,6 +856,7 @@ impl ChatStateHandle {
 
     pub async fn commit_sample_display(&self, anchor: RequestAnchor, response_items: Vec<ConversationItem>, usage: TokenUsage,
         extension_context: &str, display_content: Option<protocol::ContentReservation>) -> ChatResult<u64> {
+        if let Some(content) = &display_content { self.bind_native_budget(content.budget())?; }
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::CommitSample {
@@ -1162,6 +1250,8 @@ mod tests {
             vec![1, 2, 3]
         );
 
+        chat.shutdown_history().await.unwrap();
+
         drop(chat);
         let reloaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
         assert_eq!(
@@ -1403,6 +1493,7 @@ mod tests {
         chat.record_usage(Some(complete_usage(4_200)))
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
@@ -1432,6 +1523,7 @@ mod tests {
         })
         .await
         .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
@@ -1458,6 +1550,7 @@ mod tests {
         })
         .await
         .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
@@ -1474,6 +1567,7 @@ mod tests {
             .await
             .unwrap();
         chat.push_user_message("hi".into()).await.unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let mut usage = TokenLedger::default();
@@ -1501,6 +1595,7 @@ mod tests {
         chat.record_usage(Some(complete_usage(1_000)))
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let meta_path = usage::meta_path_for(&path);
@@ -1518,6 +1613,7 @@ mod tests {
         let mut future = SessionMeta::new(0, 1, usage);
         future.schema_version = persist::META_SCHEMA_VERSION + 1;
         usage::write_meta_atomic(&meta_path, &future).unwrap();
+        loaded.shutdown_history().await.unwrap();
         drop(loaded);
         let loaded = ChatStateHandle::load(path.clone(), "sys".into())
             .await
@@ -1528,6 +1624,7 @@ mod tests {
         );
 
         std::fs::remove_file(&meta_path).unwrap();
+        loaded.shutdown_history().await.unwrap();
         drop(loaded);
         let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
         let ledger = loaded.usage_snapshot().await.unwrap();
@@ -1545,6 +1642,7 @@ mod tests {
             .unwrap();
         let first = chat.reserve_prompt_index().await.unwrap();
         assert_eq!(first, 1);
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
@@ -1591,6 +1689,7 @@ mod tests {
         chat.push_indexed_user_message("three".into(), 3)
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let rewind_path = crate::rewind::rewind_points_path(&path);
@@ -1633,6 +1732,7 @@ mod tests {
         chat.push_indexed_user_message("keep".into(), 1)
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let rewind_path = crate::rewind::rewind_points_path(&path);
@@ -1949,6 +2049,7 @@ mod tests {
         let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         let loaded = ChatStateHandle::load(path.clone(), "sys".into())
             .await

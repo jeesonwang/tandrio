@@ -118,6 +118,7 @@ async fn subagent_notice_preserves_tool_pairing() {
         built.request.items
     );
     let path = chat.path();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let reloaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let reloaded_items = reloaded.items().await.unwrap();
@@ -145,6 +146,7 @@ async fn subagent_notice_preserves_tool_pairing() {
         .unwrap();
     broken.push_user_message("real-user".into()).await.unwrap();
     let path = broken.path();
+    broken.shutdown_history().await.unwrap();
     drop(broken);
     let repaired = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let items = repaired.items().await.unwrap();
@@ -191,6 +193,7 @@ async fn subagent_notice_preserves_inflight_usage() {
         chat.items().await.unwrap().len() as u64
     );
     let path = chat.path();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let reloaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let restored = reloaded.usage_snapshot().await.unwrap();
@@ -306,6 +309,7 @@ async fn incomplete_usage_drops_stale_authoritative_total() {
     assert_ne!(full, 1000);
     assert_eq!(ledger.effective_input_tokens(full), full);
     let path = chat.path();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let reloaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     let restored = reloaded.usage_snapshot().await.unwrap();
@@ -452,6 +456,7 @@ async fn subagent_notice_commit_sample_is_atomic() {
         Some(90)
     );
     let path = chat.path();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let reloaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     assert_eq!(reloaded.items().await.unwrap().len(), stored.len());
@@ -756,4 +761,234 @@ async fn owned_notice_failure_encoding_requires_its_own_credit_before_writing() 
     chat.shutdown_history().await.unwrap();
     drop((chat, workspace));
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn owned_notice_real_file_full_quota_and_dropped_waiter_retains_source_until_commit() {
+    use crate::{arm_writer_pause_for_test, SessionWriteLease, WriterPause};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("full-quota.jsonl");
+    let budget = protocol::ContentBudget::new(32, 512 * 1024 * 1024);
+    let chat = ChatStateHandle::spawn_with_environment_budget(
+        path.clone(),
+        "sys".into(),
+        None,
+        Some(budget.clone()),
+    )
+    .await
+    .unwrap();
+    let repetitions = 350_000;
+    let body_bytes = 4 * repetitions;
+    let workspace = protocol::ContentWorkspace::reserve_with_items(
+        &budget,
+        1,
+        body_bytes + 10 * repetitions + 4096 + crate::native_history_growth_bytes(),
+    )
+    .unwrap();
+    let content = workspace.take(1, body_bytes + 8).unwrap();
+    let payload = protocol::SubagentNoticePayload {
+        draft: draft("agent", "seg", "\0é\\".repeat(repetitions)),
+        content: Some(content),
+        workspace: Some(workspace.clone()),
+    };
+    let snapshot = budget.snapshot();
+    let pressure = budget
+        .try_reserve(
+            snapshot.max_items - snapshot.items,
+            snapshot.max_bytes - snapshot.bytes,
+        )
+        .unwrap();
+    let gate = arm_writer_pause_for_test(&path, WriterPause::HistoryWrite);
+    let waiting = tokio::spawn({
+        let chat = chat.clone();
+        async move { chat.append_subagent_notice_owned(payload).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait_entered())
+        .await
+        .unwrap();
+    // This seam follows the real OS write and precedes flush/receipt. The full
+    // source and its independent encoded line still belong to the actor.
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.len() > 2 * 1024 * 1024 && bytes.ends_with(b"\n"));
+    assert!(!waiting.is_finished());
+    assert!(SessionWriteLease::acquire(&path).is_err());
+    waiting.abort();
+    let _ = waiting.await;
+    drop(workspace);
+    let held = budget.snapshot();
+    assert_eq!((held.items, held.bytes), (held.max_items, held.max_bytes));
+    // A blocked writer cannot stall the current-thread caller runtime.
+    let heartbeat = tokio::spawn(async { 7 });
+    assert_eq!(heartbeat.await.unwrap(), 7);
+    gate.release();
+    drop(pressure);
+    let stored = chat.items().await.unwrap();
+    assert_eq!(notices(&stored).len(), 1);
+    assert_eq!(notices(&stored)[0].message.len(), body_bytes);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bytes,
+        "caller cancellation must not append the original row twice"
+    );
+    chat.shutdown_history().await.unwrap();
+    assert!(SessionWriteLease::acquire(&path).is_ok());
+    drop(chat);
+    assert!(
+        budget.snapshot().bytes > 0,
+        "the independent snapshot remains an actual owner"
+    );
+    drop(stored);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn legacy_late_bound_stream_buffer_uses_the_same_newly_attached_ledger() {
+    use crate::{arm_writer_pause_for_test, WriterPause};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("late-stream.jsonl");
+    let budget = protocol::ContentBudget::new(32, 512 * 1024 * 1024);
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    drop(
+        chat.build_request_with_extension_context_budget(
+            Vec::new(),
+            scope(),
+            String::new(),
+            Some(budget.clone()),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        budget.snapshot().bytes,
+        8192,
+        "binding success funds the already-live actual scratch before any new write"
+    );
+    let gate = arm_writer_pause_for_test(&path, WriterPause::HistoryStreamWrite);
+    let writing = tokio::spawn({
+        let chat = chat.clone();
+        async move {
+            chat.push_item(ConversationItem::system_reminder("\0é\\".repeat(300_000)))
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait_entered())
+        .await
+        .unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > 8192);
+    let held = budget.snapshot();
+    gate.release();
+    writing.await.unwrap().unwrap();
+    let after = budget.snapshot();
+    chat.shutdown_history().await.unwrap();
+    drop(chat);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+    assert_eq!(
+        held.bytes, after.bytes,
+        "flush must retain the actual live file buffer charge on this exact newly bound ledger"
+    );
+}
+
+#[tokio::test]
+async fn legacy_late_binding_atomically_funds_both_real_old_and_temp_scratch_owners() {
+    use crate::{arm_writer_pause_for_test, WriterPause};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two-scratches.jsonl");
+    let temp = path.with_file_name("two-scratches.jsonl.tmp");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let gate = arm_writer_pause_for_test(&temp, WriterPause::HistoryTempFlush);
+    let writing = tokio::spawn({
+        let chat = chat.clone();
+        async move {
+            chat.push_items_batch(vec![ConversationItem::system_reminder(
+                "real temp bytes".repeat(1000),
+            )])
+            .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait_entered())
+        .await
+        .unwrap();
+    assert!(
+        std::fs::metadata(&path).unwrap().len() > 0
+            && std::fs::metadata(&temp).unwrap().len() > 8192
+    );
+    let original = std::fs::read(&path).unwrap();
+    let insufficient = protocol::ContentBudget::new(32, 8191);
+    assert!(matches!(
+        chat.prepare_native_assistant("probe", &insufficient),
+        Err(ChatError::ContentBudgetExceeded)
+    ));
+    assert_eq!(
+        insufficient.snapshot().bytes,
+        0,
+        "failed binding cannot half-fund or publish a ledger"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let budget = protocol::ContentBudget::new(32, 512 * 1024 * 1024);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            drop(chat.prepare_native_assistant("first", &budget).unwrap());
+        });
+        let second = scope.spawn(|| {
+            drop(chat.prepare_native_assistant("second", &budget).unwrap());
+        });
+        first.join().unwrap();
+        second.join().unwrap();
+    });
+    assert_eq!(
+        budget.snapshot().bytes,
+        8192,
+        "both real file owners borrow the same actual fixed-layout buffer and bind it exactly once"
+    );
+    assert_eq!(budget.snapshot().items, 0);
+    let snapshot = budget.snapshot();
+    let pressure = budget
+        .try_reserve(
+            snapshot.max_items - snapshot.items,
+            snapshot.max_bytes - snapshot.bytes,
+        )
+        .unwrap();
+    gate.release();
+    writing.await.unwrap().unwrap();
+    assert_eq!(budget.snapshot().bytes, snapshot.max_bytes, "closing the old and temp descriptors cannot refund the one actual block still owned by the reopened file");
+    drop(pressure);
+    chat.shutdown_history().await.unwrap();
+    assert_eq!(budget.snapshot().bytes, 0);
+}
+
+#[tokio::test]
+async fn owned_notice_rejects_foreign_workspace_even_when_real_scratch_is_already_funded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("foreign-owned-notice.jsonl");
+    let first = protocol::ContentBudget::new(32, 512 * 1024 * 1024);
+    let second = protocol::ContentBudget::new(32, 512 * 1024 * 1024);
+    let chat = ChatStateHandle::spawn_with_environment_budget(
+        path.clone(),
+        "sys".into(),
+        None,
+        Some(first.clone()),
+    )
+    .await
+    .unwrap();
+    let actual = protocol::ContentWorkspace::reserve_with_items(&first, 1, 32 * 1024).unwrap();
+    let foreign = protocol::ContentWorkspace::reserve_with_items(&second, 1, 32 * 1024).unwrap();
+    let content = actual.take(1, 12).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let result = chat
+        .append_subagent_notice_owned(protocol::SubagentNoticePayload {
+            draft: draft("agent", "seg", "body"),
+            content: Some(content),
+            workspace: Some(foreign.clone()),
+        })
+        .await;
+    assert!(matches!(result, Err(ChatError::ContentBudgetExceeded)));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    chat.shutdown_history().await.unwrap();
+    drop((chat, actual, foreign));
+    assert_eq!((first.snapshot().items, first.snapshot().bytes), (0, 0));
+    assert_eq!((second.snapshot().items, second.snapshot().bytes), (0, 0));
 }

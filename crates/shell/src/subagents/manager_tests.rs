@@ -74,6 +74,7 @@ impl Fixture {
 
     async fn stop(self) {
         self.handle.shutdown().await.unwrap();
+        self.handle.shutdown_history().await.unwrap();
     }
 }
 

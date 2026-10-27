@@ -48,8 +48,8 @@ pub use lease::{
 };
 pub use persist::fault as persist_fault;
 pub use persist::{
-    append_route_item, ensure_private_session_dir, remove_session_artifacts, rewind_history_path,
-    session_artifact_paths, validate_jsonl_items,
+    append_route_item, ensure_private_session_dir, history_writer_scratch_bytes,
+    remove_session_artifacts, rewind_history_path, session_artifact_paths, validate_jsonl_items,
 };
 pub use projection::{projection_path, projection_replay_bound, ProjectionJournal};
 pub use protocol::UsageCompleteness;

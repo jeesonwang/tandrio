@@ -254,26 +254,303 @@ async fn remove_image_dir(path: &Path) -> io::Result<()> {
     }
 }
 
+// Direct writes are used only on the owned history IO lane. Standalone async
+// persistence callers retain their existing Tokio implementation.
+const HISTORY_SCRATCH_BYTES: usize = 8192;
+pub fn history_writer_scratch_bytes() -> usize {
+    HISTORY_SCRATCH_BYTES
+}
+pub(crate) type HistoryIoBudget =
+    std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<protocol::ContentBudget>>>>;
+
+pub(crate) struct HistoryScratch {
+    // Field drop order is the actual buffer before its independent claim.
+    buffer: std::sync::Mutex<Box<[u8; HISTORY_SCRATCH_BYTES]>>,
+    content: std::sync::Mutex<Option<protocol::ContentReservation>>,
+}
+
+pub(crate) struct HistoryIoFunding {
+    pub(crate) budget: HistoryIoBudget,
+    scratches: std::sync::Mutex<Vec<std::sync::Weak<HistoryScratch>>>,
+}
+impl HistoryIoFunding {
+    pub(crate) fn new(
+        budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            budget: std::sync::Arc::new(std::sync::Mutex::new(budget)),
+            scratches: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+    pub(crate) fn bind(&self, budget: &std::sync::Arc<protocol::ContentBudget>) -> ChatResult<()> {
+        self.bind_from(budget, None)
+    }
+    pub(crate) fn bind_from(
+        &self,
+        budget: &std::sync::Arc<protocol::ContentBudget>,
+        workspace: Option<&std::sync::Arc<protocol::ContentWorkspace>>,
+    ) -> ChatResult<()> {
+        if workspace.is_some_and(|workspace| !workspace.belongs_to(budget)) {
+            return Err(ChatError::ContentBudgetExceeded);
+        }
+        // New/closing writers and concurrent binders coordinate at this same
+        // slot. Every live real buffer is funded before publishing Some.
+        let mut current = self
+            .budget
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = &*current {
+            return if std::sync::Arc::ptr_eq(existing, budget) {
+                Ok(())
+            } else {
+                Err(ChatError::ContentBudgetExceeded)
+            };
+        }
+        let scratches = self
+            .scratches
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let count = scratches
+            .iter()
+            .filter(|scratch| scratch.strong_count() != 0)
+            .count();
+        let bytes = count
+            .checked_mul(HISTORY_SCRATCH_BYTES)
+            .ok_or(ChatError::ContentBudgetExceeded)?;
+        let mut credit = match workspace {
+            Some(workspace) if workspace.belongs_to(budget) => workspace.take(0, bytes),
+            Some(_) => return Err(ChatError::ContentBudgetExceeded),
+            None => budget.try_reserve(0, bytes),
+        }
+        .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        for scratch in scratches.iter().filter_map(std::sync::Weak::upgrade) {
+            let paid = credit
+                .split(0, HISTORY_SCRATCH_BYTES)
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+            *scratch
+                .content
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(paid);
+        }
+        *current = Some(std::sync::Arc::clone(budget));
+        Ok(())
+    }
+    fn scratch(&self) -> ChatResult<std::sync::Arc<HistoryScratch>> {
+        let current = self
+            .budget
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut scratches = self
+            .scratches
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // All descriptors on this serial IO lane borrow the one actual block.
+        // An old fd, a temp fd and the reopened fd never allocate independent
+        // copies. Its last real File reference keeps the exact same claim.
+        if let Some(scratch) = scratches.iter().find_map(std::sync::Weak::upgrade) {
+            return Ok(scratch);
+        }
+        let content = current
+            .as_ref()
+            .map(|budget| {
+                budget
+                    .try_reserve(0, HISTORY_SCRATCH_BYTES)
+                    .map_err(|_| ChatError::ContentBudgetExceeded)
+            })
+            .transpose()?;
+        let scratch = std::sync::Arc::new(HistoryScratch {
+            buffer: std::sync::Mutex::new(Box::new([0; HISTORY_SCRATCH_BYTES])),
+            content: std::sync::Mutex::new(content),
+        });
+        scratches.clear();
+        scratches.push(std::sync::Arc::downgrade(&scratch));
+        Ok(scratch)
+    }
+}
+
+thread_local! {
+    static HISTORY_IO_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HISTORY_IO_BUDGET: std::cell::RefCell<Option<std::sync::Arc<HistoryIoFunding>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn on_history_io_lane<T>(
+    budget: std::sync::Arc<HistoryIoFunding>,
+    work: impl FnOnce() -> T,
+) -> T {
+    struct Reset(bool, Option<std::sync::Arc<HistoryIoFunding>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HISTORY_IO_LANE.set(self.0);
+            HISTORY_IO_BUDGET.with(|slot| *slot.borrow_mut() = self.1.take());
+        }
+    }
+    let _reset = Reset(
+        HISTORY_IO_LANE.replace(true),
+        HISTORY_IO_BUDGET.with(|slot| slot.replace(Some(budget))),
+    );
+    work()
+}
+
+pub(crate) enum PrivateFile {
+    Direct {
+        file: std::fs::File,
+        scratch: std::sync::Arc<HistoryScratch>,
+        budget: std::sync::Arc<HistoryIoFunding>,
+    },
+    Async(tokio::fs::File),
+}
+
+impl PrivateFile {
+    pub(crate) fn history_budget(&self) -> Option<std::sync::Arc<HistoryIoFunding>> {
+        match self {
+            Self::Direct { budget, .. } => Some(std::sync::Arc::clone(budget)),
+            Self::Async(_) => None,
+        }
+    }
+    pub(crate) fn prepare_history_append(&mut self, path: &Path) -> io::Result<()> {
+        let Self::Direct { file, .. } = self else {
+            return Err(io::Error::other(
+                "history handoff requires its direct IO lane",
+            ));
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::{
+                fs::{MetadataExt, OpenOptionsExt},
+                io::AsRawFd,
+            };
+            // Validate by a read-only NOFOLLOW descriptor. Never reopen an
+            // attacker-replaced path for writing during ownership handoff.
+            let check = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            let expected = file.metadata()?;
+            let observed = check.metadata()?;
+            if !observed.is_file()
+                || (expected.dev(), expected.ino()) != (observed.dev(), observed.ino())
+            {
+                return Err(io::Error::other(
+                    "history path replaced during writer handoff",
+                ));
+            }
+            let descriptor = file.as_raw_fd();
+            let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
+            if flags == -1
+                || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_APPEND) } == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // Preserve the existing platform behavior; Unix is the supported
+            // persistence target and keeps the original descriptor above.
+            *file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+        }
+        Ok(())
+    }
+    pub(crate) async fn sync_data(&self) -> io::Result<()> {
+        match self {
+            Self::Direct { file, .. } => file.sync_data(),
+            Self::Async(file) => file.sync_data().await,
+        }
+    }
+    pub(crate) async fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        match self {
+            Self::Direct { file, .. } => file.metadata(),
+            Self::Async(file) => file.metadata().await,
+        }
+    }
+}
+
+impl AsyncWrite for PrivateFile {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        match &mut *self {
+            Self::Direct { file, .. } => {
+                assert!(
+                    HISTORY_IO_LANE.get(),
+                    "direct history IO requires its owned lane"
+                );
+                std::task::Poll::Ready(std::io::Write::write(file, bytes))
+            }
+            Self::Async(file) => std::pin::Pin::new(file).poll_write(cx, bytes),
+        }
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match &mut *self {
+            Self::Direct { file, .. } => std::task::Poll::Ready(std::io::Write::flush(file)),
+            Self::Async(file) => std::pin::Pin::new(file).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
 /// Create/truncate a session artifact at `0600` (Unix). Windows: platform ACL.
-pub(crate) async fn open_private_create(path: &Path) -> io::Result<tokio::fs::File> {
+pub(crate) async fn open_private_create(path: &Path) -> ChatResult<PrivateFile> {
+    if HISTORY_IO_LANE.get() {
+        let budget = HISTORY_IO_BUDGET
+            .with(|slot| slot.borrow().clone().expect("owned history IO budget slot"));
+        let scratch = budget.scratch()?;
+        let file = open_private_create_sync(path)?;
+        return Ok(PrivateFile::Direct {
+            file,
+            scratch,
+            budget,
+        });
+    }
     let mut opts = tokio::fs::OpenOptions::new();
     opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
     opts.mode(UNIX_FILE_MODE);
     let file = opts.open(path).await?;
     tighten_file_mode(path)?;
-    Ok(file)
+    Ok(PrivateFile::Async(file))
 }
 
 /// Append a session artifact, creating it at `0600` if needed (Unix).
-pub(crate) async fn open_private_append(path: &Path) -> io::Result<tokio::fs::File> {
+pub(crate) async fn open_private_append(path: &Path) -> ChatResult<PrivateFile> {
+    if HISTORY_IO_LANE.get() {
+        let budget = HISTORY_IO_BUDGET
+            .with(|slot| slot.borrow().clone().expect("owned history IO budget slot"));
+        let scratch = budget.scratch()?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(UNIX_FILE_MODE);
+        }
+        let file = opts.open(path)?;
+        tighten_file_mode(path)?;
+        return Ok(PrivateFile::Direct {
+            file,
+            scratch,
+            budget,
+        });
+    }
     let mut opts = tokio::fs::OpenOptions::new();
     opts.create(true).write(true).append(true);
     #[cfg(unix)]
     opts.mode(UNIX_FILE_MODE);
     let file = opts.open(path).await?;
     tighten_file_mode(path)?;
-    Ok(file)
+    Ok(PrivateFile::Async(file))
 }
 
 pub(crate) fn open_private_create_sync(path: &Path) -> io::Result<std::fs::File> {
@@ -578,6 +855,181 @@ pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> us
     repaired
 }
 
+// Count first so the original 16 MiB encoded-line error occurs before any
+// file write. On the owned IO lane, serde then borrows the actual std fd:
+// no independent heap JSON line or Tokio content buffer is constructed.
+fn jsonl_item_bytes(item: &ConversationItem) -> ChatResult<usize> {
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| io::Error::other("JSONL length overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, item)?;
+    if count.0 > MAX_JSONL_LINE_BYTES {
+        return Err(ChatError::OversizedJsonlItem {
+            bytes: count.0,
+            max: MAX_JSONL_LINE_BYTES,
+        });
+    }
+    Ok(count.0)
+}
+
+pub(crate) async fn write_file_header(writer: &mut PrivateFile, version: u32) -> ChatResult<()> {
+    if let PrivateFile::Direct { file, .. } = writer {
+        use io::Write;
+        serde_json::to_writer(
+            &mut *file,
+            &SchemaHeader {
+                schema_version: version,
+            },
+        )
+        .map_err(stream_json_error)?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+        Ok(())
+    } else {
+        write_header(writer, version).await
+    }
+}
+
+fn stream_json_error(error: serde_json::Error) -> ChatError {
+    if error.is_io() {
+        ChatError::Io(error.into())
+    } else {
+        ChatError::Json(error)
+    }
+}
+
+pub(crate) async fn write_file_item(
+    path: &Path,
+    writer: &mut PrivateFile,
+    item: &ConversationItem,
+) -> ChatResult<()> {
+    if let PrivateFile::Direct { file, scratch, .. } = writer {
+        use io::Write;
+        jsonl_item_bytes(item)?;
+        // The actual fixed-layout heap block belongs to this File, including
+        // after flush. No capacity/growth assumption or Drop write is needed.
+        struct Stream<'a> {
+            file: &'a mut std::fs::File,
+            buffer: &'a mut [u8; HISTORY_SCRATCH_BYTES],
+            len: usize,
+            path: &'a Path,
+        }
+        impl Write for Stream<'_> {
+            fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
+                let original = bytes.len();
+                while !bytes.is_empty() {
+                    let n = bytes.len().min(self.buffer.len() - self.len);
+                    self.buffer[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+                    self.len += n;
+                    bytes = &bytes[n..];
+                    if self.len == self.buffer.len() {
+                        self.flush()?;
+                    }
+                }
+                Ok(original)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.len != 0 {
+                    fault::HISTORY_STREAM_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(failure) = fault::take_stream_failure(self.path) {
+                        match failure {
+                            fault::StreamFailure::Partial | fault::StreamFailure::Panic => {
+                                self.file.write_all(&self.buffer[..(self.len / 2).max(1)])?;
+                                crate::lease::pause_if_armed_blocking(
+                                    self.path,
+                                    crate::lease::WriterPause::HistoryStreamWrite,
+                                );
+                                if matches!(failure, fault::StreamFailure::Panic) {
+                                    panic!("injected history IO panic");
+                                }
+                                return Err(io::Error::other("injected stream partial write"));
+                            }
+                            fault::StreamFailure::Flush => {
+                                self.file.write_all(&self.buffer[..self.len])?;
+                                self.file.flush()?;
+                                return Err(io::Error::other("injected stream flush failure"));
+                            }
+                        }
+                    }
+                    self.file.write_all(&self.buffer[..self.len])?;
+                    crate::lease::pause_if_armed_blocking(
+                        self.path,
+                        crate::lease::WriterPause::HistoryStreamWrite,
+                    );
+                    self.len = 0;
+                }
+                self.file.flush()
+            }
+        }
+        let mut buffer = scratch
+            .buffer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut stream = Stream {
+            file,
+            buffer: &mut buffer,
+            len: 0,
+            path,
+        };
+        serde_json::to_writer(&mut stream, item).map_err(stream_json_error)?;
+        stream.write_all(b"\n")?;
+        stream.flush()?;
+        // No Drop retry. The scratch allocation and claim remain on the real
+        // File owner until its actual close, including errors/caller Drop.
+        Ok(())
+    } else {
+        write_item(writer, item).await
+    }
+}
+
+pub(crate) async fn write_file_short_item(
+    writer: &mut PrivateFile,
+    item: &ConversationItem,
+) -> ChatResult<()> {
+    if let PrivateFile::Direct { file, .. } = writer {
+        use io::Write;
+        struct Prefix<'a> {
+            file: &'a mut std::fs::File,
+            remaining: usize,
+        }
+        impl Write for Prefix<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let n = self.remaining.min(bytes.len());
+                self.file.write_all(&bytes[..n])?;
+                self.remaining -= n;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.file.flush()
+            }
+        }
+        let bytes = jsonl_item_bytes(item)?;
+        let mut prefix = Prefix {
+            file,
+            remaining: ((bytes + 1) / 2).max(1),
+        };
+        serde_json::to_writer(&mut prefix, item).map_err(stream_json_error)?;
+        prefix.flush()?;
+    } else {
+        let mut bytes = serialize_jsonl_item(item)?;
+        bytes.push(b'\n');
+        writer.write_all(&bytes[..(bytes.len() / 2).max(1)]).await?;
+        writer.flush().await?;
+    }
+    Err(io::Error::other("injected short write").into())
+}
+
 pub(crate) async fn write_item<W: AsyncWrite + Unpin + ?Sized>(
     writer: &mut W,
     item: &ConversationItem,
@@ -590,34 +1042,37 @@ pub(crate) async fn write_item<W: AsyncWrite + Unpin + ?Sized>(
 }
 
 pub(crate) struct OwnedJsonlLine {
-    pub(crate) line: Vec<u8>,
+    pub(crate) line: Box<[u8]>,
     _content: protocol::ContentReservation,
 }
 
-pub(crate) fn serialize_jsonl_item_owned(item: &ConversationItem,
-    workspace: &std::sync::Arc<protocol::ContentWorkspace>) -> ChatResult<OwnedJsonlLine> {
-    struct Count(usize);
-    impl io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self.0.checked_add(bytes.len()).ok_or_else(|| io::Error::other("JSONL length overflow"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> { Ok(()) }
-    }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, item)?;
-    if count.0 > MAX_JSONL_LINE_BYTES {
-        return Err(ChatError::OversizedJsonlItem { bytes: count.0, max: MAX_JSONL_LINE_BYTES });
-    }
+pub(crate) fn serialize_jsonl_item_owned(
+    item: &ConversationItem,
+    workspace: &std::sync::Arc<protocol::ContentWorkspace>,
+) -> ChatResult<OwnedJsonlLine> {
+    let bytes = jsonl_item_bytes(item)?;
     // The original line limit excludes its newline; the actual allocation pays
     // that additional byte, before creating the Vec and before either await.
-    let capacity = count.0.checked_add(1).ok_or(ChatError::ContentBudgetExceeded)?;
-    let content = workspace.take(0, capacity).map_err(|_| ChatError::ContentBudgetExceeded)?;
-    let mut line = Vec::with_capacity(capacity);
-    serde_json::to_writer(&mut line, item)?;
-    line.push(b'\n');
-    assert_eq!(line.capacity(), capacity);
-    Ok(OwnedJsonlLine { line, _content: content })
+    let capacity = bytes
+        .checked_add(1)
+        .ok_or(ChatError::ContentBudgetExceeded)?;
+    let content = workspace
+        .take(0, capacity)
+        .map_err(|_| ChatError::ContentBudgetExceeded)?;
+    // A fixed-layout slice allocation has no Vec growth/capacity assumption.
+    let mut allocation = Box::<[u8]>::new_uninit_slice(capacity);
+    for byte in allocation.iter_mut() {
+        byte.write(0);
+    }
+    // Every byte was initialized above; Cursor borrows the actual allocation.
+    let mut line = unsafe { allocation.assume_init() };
+    let mut cursor = io::Cursor::new(&mut *line);
+    serde_json::to_writer(&mut cursor, item)?;
+    io::Write::write_all(&mut cursor, b"\n")?;
+    Ok(OwnedJsonlLine {
+        line,
+        _content: content,
+    })
 }
 
 fn serialize_jsonl_item(item: &ConversationItem) -> ChatResult<Vec<u8>> {
@@ -633,7 +1088,7 @@ fn serialize_jsonl_item(item: &ConversationItem) -> ChatResult<Vec<u8>> {
 
 pub fn validate_jsonl_items(items: &[ConversationItem]) -> ChatResult<()> {
     for item in items {
-        serialize_jsonl_item(item)?;
+        jsonl_item_bytes(item)?;
     }
     Ok(())
 }
@@ -641,7 +1096,7 @@ pub fn validate_jsonl_items(items: &[ConversationItem]) -> ChatResult<()> {
 pub(crate) async fn rewrite_jsonl(
     path: &Path,
     items: &[ConversationItem],
-) -> ChatResult<tokio::fs::File> {
+) -> ChatResult<PrivateFile> {
     rewrite_jsonl_keeping_raw(path, items, &[]).await
 }
 
@@ -650,7 +1105,7 @@ pub(crate) async fn rewrite_jsonl_keeping_raw(
     path: &Path,
     items: &[ConversationItem],
     raw_lines: &[Vec<u8>],
-) -> ChatResult<tokio::fs::File> {
+) -> ChatResult<PrivateFile> {
     write_jsonl_file_atomic_keeping_raw(path, items, raw_lines).await?;
     Ok(open_private_append(path).await?)
 }
@@ -722,9 +1177,9 @@ pub(crate) async fn write_jsonl_file_keeping_raw(
     raw_lines: &[Vec<u8>],
 ) -> ChatResult<()> {
     let mut file = open_private_create(path).await?;
-    write_header(&mut file, jsonl_header_for_items(items)).await?;
+    write_file_header(&mut file, jsonl_header_for_items(items)).await?;
     for item in items {
-        write_item(&mut file, item).await?;
+        write_file_item(path, &mut file, item).await?;
     }
     for line in raw_lines {
         file.write_all(line).await?;
@@ -733,6 +1188,7 @@ pub(crate) async fn write_jsonl_file_keeping_raw(
         }
     }
     file.flush().await?;
+    crate::lease::pause_if_armed_blocking(path, crate::lease::WriterPause::HistoryTempFlush);
     file.sync_data().await?;
     tighten_file_mode(path)?;
     Ok(())
@@ -800,7 +1256,50 @@ pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
 pub mod fault {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
+    static FAIL_REAPER_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub fn fail_next_history_reaper_start_for_test() { FAIL_REAPER_START.store(true, std::sync::atomic::Ordering::SeqCst); }
+    pub(crate) fn take_fail_history_reaper_start() -> bool { FAIL_REAPER_START.swap(false, std::sync::atomic::Ordering::SeqCst) }
 
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum StreamFailure {
+        Partial,
+        Flush,
+        Panic,
+    }
+    static STREAM_FAILURE: Mutex<Vec<(PathBuf, StreamFailure)>> = Mutex::new(Vec::new());
+    pub fn fail_stream_partial_write_for(path: PathBuf) {
+        STREAM_FAILURE
+            .lock()
+            .expect("persist fault")
+            .push((path, StreamFailure::Partial));
+    }
+    pub fn fail_stream_flush_for(path: PathBuf) {
+        STREAM_FAILURE
+            .lock()
+            .expect("persist fault")
+            .push((path, StreamFailure::Flush));
+    }
+    pub fn panic_stream_write_for(path: PathBuf) {
+        STREAM_FAILURE
+            .lock()
+            .expect("persist fault")
+            .push((path, StreamFailure::Panic));
+    }
+    pub(crate) fn take_stream_failure(path: &Path) -> Option<StreamFailure> {
+        let mut failures = STREAM_FAILURE.lock().expect("persist fault");
+        let index = failures
+            .iter()
+            .position(|(candidate, _)| candidate == path)?;
+        Some(failures.remove(index).1)
+    }
+
+    pub(crate) static HISTORY_STREAM_WRITES: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    pub fn history_stream_write_calls_for_test() -> usize {
+        HISTORY_STREAM_WRITES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    static FAIL_HISTORY_SYNC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static FAIL_ATOMIC_REPLACE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
     static FAIL_ROUTE_SAVE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
     static FAIL_REOPEN_AFTER_REWRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -808,6 +1307,18 @@ pub mod fault {
     static FAIL_REMOVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static FAIL_PARENT_SYNC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+    pub fn fail_history_sync_for(path: PathBuf) {
+        FAIL_HISTORY_SYNC.lock().expect("persist fault").push(path);
+    }
+    pub(crate) fn take_fail_history_sync(path: &Path) -> bool {
+        let mut pending = FAIL_HISTORY_SYNC.lock().expect("persist fault");
+        if let Some(index) = pending.iter().position(|candidate| candidate == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
+        }
+    }
     pub fn fail_parent_sync_for(path: PathBuf) {
         FAIL_PARENT_SYNC.lock().expect("persist fault").push(path);
     }
@@ -970,6 +1481,7 @@ mod tests {
         let chat = crate::handle::ChatStateHandle::spawn(path.clone(), "sys".into())
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         let first = std::fs::read_to_string(&path)
             .unwrap()
@@ -1006,6 +1518,7 @@ mod tests {
         let chat = crate::handle::ChatStateHandle::load(path.clone(), "sys".into())
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
@@ -1056,6 +1569,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
@@ -1091,6 +1605,7 @@ mod tests {
         ])
         .await
         .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let first = std::fs::read_to_string(&path)
@@ -1115,6 +1630,7 @@ mod tests {
         ])
         .await
         .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let first = std::fs::read_to_string(&path)
@@ -1211,6 +1727,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, ChatError::OversizedJsonlItem { .. }));
         chat.push_user_message("still-usable".into()).await.unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let loaded = crate::handle::ChatStateHandle::load(path, "sys".into())
@@ -1240,6 +1757,7 @@ mod tests {
         }))
         .await
         .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let meta = crate::usage::read_meta(&crate::usage::meta_path_for(&path))
@@ -1283,6 +1801,7 @@ mod tests {
         chat.replace_items(vec![ConversationItem::system("sys")])
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let jsonl_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -1633,6 +2152,7 @@ mod tests {
         let chat = ChatStateHandle::load(path.clone(), "sys".into())
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
@@ -1649,6 +2169,7 @@ mod tests {
         let chat = ChatStateHandle::load(path.clone(), "new-sys".into())
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1680,6 +2201,7 @@ mod tests {
         let chat = ChatStateHandle::load(path.clone(), "sys".into())
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1700,6 +2222,7 @@ mod tests {
         let chat = ChatStateHandle::spawn_with_environment(path.clone(), "sys".into(), Some(env))
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1723,6 +2246,7 @@ mod tests {
         ])
         .await
         .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1773,6 +2297,7 @@ mod tests {
             .unwrap();
         let ledger = loaded.usage_snapshot().await.unwrap();
         assert_eq!(ledger.authoritative_total, Some(4_200));
+        loaded.shutdown_history().await.unwrap();
         drop(loaded);
         assert_eq!(
             std::fs::read_to_string(&path)
@@ -1815,6 +2340,7 @@ mod tests {
             )),
             "{items:?}"
         );
+        chat.shutdown_history().await.unwrap();
         drop(chat);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
@@ -1835,6 +2361,7 @@ mod tests {
         let chat = ChatStateHandle::load(path.clone(), "new-sys".into())
             .await
             .unwrap();
+        chat.shutdown_history().await.unwrap();
         drop(chat);
 
         let text = std::fs::read_to_string(&path).unwrap();
