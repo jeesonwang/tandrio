@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sampler::SamplerHandle;
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use tools::{FileOpLock, PermissionHandle};
 
@@ -14,6 +14,12 @@ use super::ChildSessionConfig;
 pub enum SpawnPause {
     BeforeTaint,
     BeforeFactoryReturn,
+    /// Cancellation observed while the real factory operation has not handed off.
+    CancelledFactoryBeforeHandoff,
+    /// A parent stop captured its runtime IDs before late factory handoff.
+    AfterStopRuntimeSnapshot,
+    BeforeStopReplyConsume,
+    AfterStopReplySent,
     AfterActorCreated,
     BeforeInitialSubmit,
     AfterAcceptBeforeCommit,
@@ -287,15 +293,32 @@ impl ChildSessionFactory {
         slot: Arc<Mutex<Option<SessionHandle>>>,
         agent_id: Option<String>,
     ) -> Result<(), HostError> {
+        self.create_tracked_with_handoff(config, slot, agent_id, None, None)
+            .await
+    }
+
+    pub(crate) async fn create_tracked_with_handoff(
+        &self,
+        config: ChildSessionConfig,
+        slot: Arc<Mutex<Option<SessionHandle>>>,
+        agent_id: Option<String>,
+        bootstrap_started: Option<Arc<AtomicBool>>,
+        handed_off: Option<oneshot::Sender<()>>,
+    ) -> Result<(), HostError> {
         self.hooks.create_count.fetch_add(1, Ordering::SeqCst);
         if self.take_injected_failure() {
             return Err(HostError::Resume("injected child create failure".into()));
         }
         chat::ensure_private_session_dir(&self.sessions_dir)?;
         let (_id, path) = chat::create_session_file(&self.sessions_dir)?;
-        let handle = self.start(config, path, false, agent_id).await?;
+        let handle = self
+            .start_with_bootstrap(config, path, false, agent_id, bootstrap_started)
+            .await?;
         {
             *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+        }
+        if let Some(handed_off) = handed_off {
+            let _ = handed_off.send(());
         }
         self.pause_before_return().await;
         if self.hooks.shutdown_before_return.load(Ordering::SeqCst) {
@@ -330,6 +353,29 @@ impl ChildSessionFactory {
         agent_id: Option<String>,
     ) -> Result<SessionHandle, HostError> {
         self.start(config, session_path, true, agent_id).await
+    }
+
+    pub(crate) async fn reload_tracked_with_handoff(
+        &self,
+        config: ChildSessionConfig,
+        session_path: PathBuf,
+        slot: Arc<Mutex<Option<SessionHandle>>>,
+        agent_id: Option<String>,
+        bootstrap_started: Arc<AtomicBool>,
+        handed_off: oneshot::Sender<()>,
+    ) -> Result<(), HostError> {
+        let handle = self
+            .start_with_bootstrap(
+                config,
+                session_path,
+                true,
+                agent_id,
+                Some(bootstrap_started),
+            )
+            .await?;
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        let _ = handed_off.send(());
+        Ok(())
     }
 
     fn take_injected_failure(&self) -> bool {
@@ -373,6 +419,18 @@ impl ChildSessionFactory {
         session_path: PathBuf,
         reload: bool,
         agent_id: Option<String>,
+    ) -> Result<SessionHandle, HostError> {
+        self.start_with_bootstrap(config, session_path, reload, agent_id, None)
+            .await
+    }
+
+    async fn start_with_bootstrap(
+        &self,
+        config: ChildSessionConfig,
+        session_path: PathBuf,
+        reload: bool,
+        agent_id: Option<String>,
+        bootstrap_started: Option<Arc<AtomicBool>>,
     ) -> Result<SessionHandle, HostError> {
         let resident = self
             .resident_budget
@@ -452,41 +510,48 @@ impl ChildSessionFactory {
         } else {
             None
         };
-        // Cancel drops this future at the load await. The sampler is created on the
-        // synchronous path below, so that drop cannot leave its actor running.
+        // Validate the fallible sampler configuration before starting history.
+        // The sampler actor itself is created only after the protected real
+        // bootstrap handoff; discovery awaits above remain cancellable.
+        let sampler_factory = self
+            .hooks
+            .sampler_factory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let sampler_config = if sampler_factory.is_none() {
+            let mut built = crate::session::sampler_config_from_route(
+                &config.route,
+                config.auto_compact_threshold_percent,
+            )
+            .map_err(HostError::Resume)?;
+            if !config.route.route_name.is_empty() {
+                built.provider_scope = protocol::ProviderScope::new(
+                    built.api_backend,
+                    config.route.route_name.clone(),
+                    config.route.model_id.clone(),
+                );
+            }
+            Some(built)
+        } else {
+            None
+        };
         let loaded = load_child_chat(
             &config,
             session_path,
             self.file_op_lock.clone(),
             reload,
             self.inherited.clone(),
+            bootstrap_started.as_deref(),
         )
         .await?;
-        let sampler = match self
-            .hooks
-            .sampler_factory
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        {
+        let sampler = match sampler_factory {
             Some(factory) => factory(&config),
             None => {
-                let mut built = crate::session::sampler_config_from_route(
-                    &config.route,
-                    config.auto_compact_threshold_percent,
-                )
-                .map_err(HostError::Resume)?;
-                if !config.route.route_name.is_empty() {
-                    built.provider_scope = protocol::ProviderScope::new(
-                        built.api_backend,
-                        config.route.route_name.clone(),
-                        config.route.model_id.clone(),
-                    );
-                }
-                if let Some(access) = &self.sampling_access {
-                    SamplerHandle::spawn_with_access(built, access.clone())
-                } else {
-                    SamplerHandle::spawn(built)
+                let built = sampler_config.expect("validated sampler configuration");
+                match &self.sampling_access {
+                    Some(access) => SamplerHandle::spawn_with_access(built, access.clone()),
+                    None => SamplerHandle::spawn(built),
                 }
             }
         };

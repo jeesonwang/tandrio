@@ -554,6 +554,7 @@ pub(crate) async fn load_child_chat(
     file_op_lock: FileOpLock,
     reload: bool,
     inherited: Option<SessionInheritance>,
+    bootstrap_started: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<LoadedChildChat, HostError> {
     let bridge = match &inherited {
         Some(inherited) => ToolBridge::mvp_with(
@@ -586,6 +587,11 @@ pub(crate) async fn load_child_chat(
     let bridge = Arc::clone(&agent.tools);
     if let Some(interaction) = inherited.as_ref().and_then(|item| item.interaction.clone()) {
         bridge.set_interaction(interaction);
+    }
+    // No await separates this witness from launching the non-cancellable
+    // history bootstrap below. Discovery awaits above remain cancellable.
+    if let Some(started) = bootstrap_started {
+        started.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let chat = if reload {
         ChatStateHandle::load_with_environment_budget(

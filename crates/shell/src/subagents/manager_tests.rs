@@ -277,7 +277,9 @@ async fn install_resident(fixture: &Fixture, id: &str, submission: &str) {
             cmd,
             view: Arc::clone(&fixture.view),
             stop_rx: None,
+            stop_tx: None,
             stop_failed: None,
+            discard_record: false,
         },
     );
     state.stopping.insert(id.to_string());
@@ -451,6 +453,7 @@ async fn cancelled_reload_retries_a_rejected_notice_before_the_tombstone() {
     let shared = Arc::clone(&fixture.manager.shared);
     let task = tokio::spawn(async move {
         let attempt = Attempt {
+            reply: None,
             shared,
             guard: None,
             agent_id: Some("aa".into()),
@@ -718,6 +721,7 @@ async fn pending_cache_protection_survives_pressure_and_cleanup_releases_the_slo
     let fixture = Fixture::new().await;
     let config = fixture.manager.shared.parent.snapshot().await.unwrap();
     let mut attempt = Attempt {
+        reply: None,
         shared: Arc::clone(&fixture.manager.shared),
         guard: None,
         agent_id: None,
@@ -838,7 +842,9 @@ async fn install_live_resident(
             cmd,
             view: Arc::clone(&fixture.view),
             stop_rx: None,
+            stop_tx: None,
             stop_failed: None,
+            discard_record: false,
         },
     );
     rx
@@ -1606,7 +1612,9 @@ async fn manager_stop_confirms_child_writer_even_with_external_history_clone() {
                 cmd,
                 view,
                 stop_rx: None,
+                stop_tx: None,
                 stop_failed: None,
+                discard_record: false,
             },
         );
     let (_, ticket) = begin_stop(&fixture.manager.shared, id).await;
@@ -2072,7 +2080,9 @@ async fn fork_resident_child_uses_its_writer_and_unique_consumer_until_guard_dro
                 cmd,
                 view,
                 stop_rx: None,
+                stop_tx: None,
                 stop_failed: None,
+                discard_record: false,
             },
         );
     }
@@ -3293,7 +3303,7 @@ async fn supervisor_notice_callback_keeps_summary_after_publisher_drop() {
         assert_eq!(observed.load(Ordering::SeqCst), 8192, "real prompt_started replaces the two old ID allocations, not the retained summary");
         let before_clear = budget.snapshot();
         let mut attempt = Attempt {
-            shared: fixture.manager.shared.clone(), guard: None, agent_id: Some("aa".into()), handle: None,
+            reply: None, shared: fixture.manager.shared.clone(), guard: None, agent_id: Some("aa".into()), handle: None,
             slot: None, drain: None, events_stop: None, commit_gate: None, child_view: Some(fixture.view.clone()),
             child_cmd: None, pinned: false, checkpoint_id: None, accepted: false, accepted_submission: None, reload_notice_workspace: None,
             config: None, preserve_record: true, committed: true, reload_path: None,
@@ -3342,7 +3352,7 @@ async fn supervisor_notice_reload_callback_owns_its_whole_paid_id() {
     let workspace = admission.notice_workspace("aa", "seg").unwrap();
     let shared = fixture.manager.shared.clone();
     let task = tokio::spawn(async move {
-        let attempt = Attempt { shared, guard: None, agent_id: Some("aa".into()), handle: None, slot: None,
+        let attempt = Attempt { reply: None, shared, guard: None, agent_id: Some("aa".into()), handle: None, slot: None,
             drain: None, events_stop: None, commit_gate: None, child_view: None, child_cmd: None,
             pinned: false, checkpoint_id: None, accepted: true, accepted_submission: Some("seg".into()), reload_notice_workspace: Some(workspace),
             config: None, preserve_record: true, committed: false, reload_path: None };
@@ -3413,18 +3423,23 @@ async fn accepted_reload_pressure_case(items_full: bool, bytes_full: bool, exit:
     let inherited = crate::SessionInheritance { workspace, backends: crate::ToolBackends {
         files: files.clone(), discovery_files: files, commands: Arc::new(tools::NativeCommandBackend::new()) },
         budget: Some(budget.clone()), discovery: None, interaction: None };
+    let resident_budget = protocol::ContentBudget::new(16, 0);
+    let child_histories = Arc::new(Mutex::new(Vec::new()));
+    let capture_history = child_histories.clone();
     let children = Arc::new(Mutex::new(Vec::new()));
     let capture = children.clone();
     let child_accept = Arc::new(Mutex::new(None)); let install_accept = child_accept.clone();
     let factory = ChildSessionFactory::new(fixture.handle.permission(), fixture.handle.file_op_lock().unwrap(),
         fixture.manager.shared.store.directory().to_owned())
         .with_delivery(delivery)
+        .with_resident_budget(Some(resident_budget.clone()))
         .with_inherited(inherited)
         .with_sampler_factory(|_| scripted_handle(vec![sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
             request_id: String::new(), response: protocol::ConversationResponse::assistant("first done", vec![]) }])]).0)
         .on_created(move |handle| {
             handle.set_subagent_accept_send_hold(install_accept.lock().unwrap().clone());
             capture.lock().unwrap().push(handle.event_sender().unwrap());
+            capture_history.lock().unwrap().push((handle.fork_handle().unwrap().chat, handle.actor_exit_probe()));
         });
     let manager = SubagentManager::new(SubagentParent::from_session(&fixture.handle, Arc::new(UnusedResolver)).unwrap(),
         factory.clone(), SubagentBoot::empty(fixture.manager.shared.store.clone()));
@@ -3436,7 +3451,7 @@ async fn accepted_reload_pressure_case(items_full: bool, bytes_full: bool, exit:
     supervisor_storage_barrier(&parent).await;
     assert_eq!(fixture.handle.hub().notices.claim().0.len(), 1, "real first receipt");
     children.lock().unwrap().clear();
-    let _ = factory.clone().with_sampler_factory(|_| scripted_handle(vec![sampler::ScriptedResponse::HangUntilCancel]).0);
+    assert_eq!(resident_budget.snapshot().items, 0); child_histories.lock().unwrap().clear();
     let child_accepted = Arc::new(Notify::new()); let child_start_release = Arc::new(Notify::new());
     let accept_hold = crate::SubagentAcceptSendHold { reached: Arc::new(Notify::new()), release: Arc::new(Notify::new()), sent: Arc::new(Notify::new()),
         after_sent: Some(crate::session::SubagentTaintTestHold { started: child_accepted.clone(), release: child_start_release.clone() }) };
@@ -3464,6 +3479,7 @@ async fn accepted_reload_pressure_case(items_full: bool, bytes_full: bool, exit:
         assert!(fixture.handle.hub().notices.claim().0.is_empty());
         assert_eq!(manager.shared.live.load(Ordering::SeqCst), 0);
         drop(pressure); manager.set_spawn_test_gate(None); manager.shutdown().await.unwrap();
+        assert_eq!(resident_budget.snapshot().items, 0); child_histories.lock().unwrap().clear();
         children.lock().unwrap().clear(); parent_release.notify_one();
         tokio::time::timeout(Duration::from_secs(3), open.completion).await.unwrap().unwrap();
         drop((manager, factory, parent)); fixture.stop().await;
@@ -3499,7 +3515,7 @@ async fn accepted_reload_pressure_case(items_full: bool, bytes_full: bool, exit:
         assert!(after.items < after.max_items);
         assert!(fixture.handle.hub().notices.claim().0.is_empty(), "no uncommitted cancellation notice on commit");
         drop(pressure); child_start_release.notify_one(); manager.close_all().await.unwrap();
-        manager.shutdown().await.unwrap(); children.lock().unwrap().clear();
+        manager.shutdown().await.unwrap(); assert_eq!(resident_budget.snapshot().items, 0); child_histories.lock().unwrap().clear(); children.lock().unwrap().clear();
         parent_release.notify_one(); tokio::time::timeout(Duration::from_secs(3), open.completion).await.unwrap().unwrap();
         drop((manager, factory, parent)); fixture.stop().await;
         let _ = tokio::time::timeout(Duration::from_secs(3), pump).await.unwrap().unwrap();
@@ -3525,6 +3541,18 @@ async fn accepted_reload_pressure_case(items_full: bool, bytes_full: bool, exit:
     } else { cancel.cancel(); }
     child_start_release.notify_one();
     tokio::time::timeout(Duration::from_secs(3), stopped.entered.notified()).await.expect("actual reload child stopped before original cleanup notice");
+    assert_eq!(resident_budget.snapshot().items, 0, "original cleanup confirms actual child and writer before native terminal publication");
+    {
+        let readers = child_histories.lock().unwrap();
+        let (reader, actor) = readers.last().unwrap();
+        assert!(actor.exited());
+        assert!(
+            chat::SessionWriteLease::acquire(&reader.path()).is_ok(),
+            "independent chat observer cannot retain an unjoined writer"
+        );
+    }
+    let reader = child_histories.lock().unwrap().last().unwrap().0.clone();
+    assert!(reader.items().await.is_err()); drop(reader);
     let submission = manager.lookup(&first.agent_id).unwrap().submission_id.unwrap();
     assert_ne!(submission, first.submission_id);
     if exit == ReloadPressureExit::MetadataFailure {
@@ -3578,6 +3606,7 @@ async fn accepted_reload_pressure_case(items_full: bool, bytes_full: bool, exit:
     assert_eq!(history.iter().filter(|item| matches!(item, ConversationItem::SubagentNotice(n) if n.agent_id == first.agent_id && n.submission_id == submission && n.status == SubagentNoticeStatus::Cancelled && n.message == CANCELLED_BODY)).count(), 1);
     assert_eq!(receipts[0].seq, history.iter().filter_map(|item| if let ConversationItem::SubagentNotice(n) = item { (n.submission_id == submission).then_some(n.notice_seq) } else { None }).next().unwrap());
     manager.set_spawn_test_gate(None); manager.shutdown().await.unwrap();
+    assert_eq!(resident_budget.snapshot().items, 0); child_histories.lock().unwrap().clear();
     children.lock().unwrap().clear();
     parent_release.notify_one();
     tokio::time::timeout(Duration::from_secs(3), open.completion).await.unwrap().unwrap();
@@ -3661,4 +3690,1435 @@ async fn accepted_reload_preaccept_unaccepted_releases_workspace() {
     for (items, bytes) in [(true, false), (false, true), (true, true)] {
         accepted_reload_pressure_case(items, bytes, ReloadPressureExit::Unaccepted, ReloadPressurePolicy::Prepared).await;
     }
+}
+
+async fn uncommitted_writer_case(
+    close_failure: bool,
+    drop_close_waiter: bool,
+    accepted_running: bool,
+    drop_caller: bool,
+    late_return: bool,
+) {
+    let parent_started = Arc::new(Notify::new());
+    let parent_release = Arc::new(Notify::new());
+    let fixture = Fixture::with_script_and_subagents(
+        vec![sampler::ScriptedResponse::Gated {
+            started: parent_started.clone(),
+            release: parent_release.clone(),
+            events: vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("parent done", vec![]),
+            }],
+        }],
+        true,
+    )
+    .await;
+    let _release_parent = NoticeTestReleases(vec![parent_release.clone()]);
+    let resident = protocol::ContentBudget::new(16, 0);
+    let observed = Arc::new(Mutex::new(None));
+    let capture = observed.clone();
+    let sampling_started = Arc::new(Notify::new());
+    let sampling_release = Arc::new(Notify::new());
+    let child_started = sampling_started.clone();
+    let child_release = sampling_release.clone();
+    let _release_sampling = NoticeTestReleases(vec![sampling_release]);
+    let factory = ChildSessionFactory::new(
+        fixture.handle.permission(),
+        fixture.handle.file_op_lock().unwrap(),
+        fixture.manager.shared.store.directory().to_owned(),
+    )
+    .with_resident_budget(Some(resident.clone()))
+    .with_sampler_factory(move |_| {
+        scripted_handle(vec![sampler::ScriptedResponse::Gated {
+            started: child_started.clone(),
+            release: child_release.clone(),
+            events: Vec::new(),
+        }])
+        .0
+    })
+    .on_created(move |handle| {
+        *capture.lock().unwrap() = Some((
+            handle.fork_handle().unwrap().chat,
+            handle.actor_exit_probe(),
+            handle.session_path().to_owned(),
+        ))
+    });
+    let boot = if close_failure && accepted_running {
+        // A real, closed, readonly historical input is loaded through the
+        // actual boot path; it does not represent a synthetic running actor.
+        let history_path = fixture
+            .manager
+            .shared
+            .store
+            .directory()
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jsonl");
+        let history = ChatStateHandle::spawn(history_path.clone(), "historical system".into())
+            .await
+            .unwrap();
+        history.shutdown_history().await.unwrap();
+        let now = utc_now();
+        let record = SubagentRecord {
+            history_only: true,
+            version: 1,
+            parent_session_id: fixture.handle.session_id(),
+            depth: 1,
+            created_at: now.clone(),
+            updated_at: now,
+            resident: false,
+            reloadable: false,
+            creation_config: fixture
+                .manager
+                .shared
+                .parent
+                .snapshot()
+                .await
+                .unwrap()
+                .reload_spec,
+            reload_failure: None,
+            snapshot: SubagentSnapshot {
+                agent_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                submission_id: None,
+                status: SubagentStatus::Completed,
+                resident: false,
+                reloadable: false,
+                message: None,
+                result_truncated: false,
+                session_path: Some(history_path.to_string_lossy().into_owned()),
+                reload_failure: None,
+                task_line: Some("historical only".into()),
+                activity_name: None,
+                activity_summary: None,
+                segment_started_at: None,
+                follow_up: None,
+            },
+        };
+        fixture.manager.shared.store.write_record(&record).unwrap();
+        SubagentBoot::load(fixture.handle.session_path(), &UnusedResolver)
+            .await
+            .unwrap()
+    } else {
+        SubagentBoot::empty(fixture.manager.shared.store.clone())
+    };
+    let manager = SubagentManager::new(
+        SubagentParent::from_session(&fixture.handle, Arc::new(UnusedResolver)).unwrap(),
+        factory,
+        boot,
+    );
+    let open = fixture
+        .handle
+        .submit_prompt("hold parent checkpoint".into())
+        .unwrap();
+    open.accepted.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), parent_started.notified())
+        .await
+        .unwrap();
+    let gate = SpawnTestGate::new(if accepted_running {
+        SpawnPause::AfterAcceptBeforeCommit
+    } else if late_return {
+        SpawnPause::BeforeFactoryReturn
+    } else {
+        SpawnPause::AfterActorCreated
+    });
+    manager.set_spawn_test_gate(Some(gate.clone()));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let mut task = tokio::spawn(async move {
+        task_manager
+            .spawn("actual child attempt".into(), &task_cancel)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
+        .await
+        .unwrap();
+    if accepted_running {
+        tokio::time::timeout(Duration::from_secs(3), sampling_started.notified())
+            .await
+            .expect("actual child sampler is running and gated");
+    }
+    let (observer, actor, path) = observed.lock().unwrap().take().unwrap();
+    let writer = chat::arm_writer_pause_for_test(&path, chat::WriterPause::HistoryClose);
+    struct ReleaseWriter(chat::WriterPauseGate);
+    impl Drop for ReleaseWriter {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let writer = ReleaseWriter(writer);
+    assert_eq!(resident.snapshot().items, 1);
+    assert!(chat::SessionWriteLease::acquire(&path).is_err());
+    if close_failure {
+        chat::persist_fault::fail_history_close_for(path.clone());
+    }
+    if drop_caller {
+        task.abort();
+        assert!(tokio::time::timeout(Duration::from_secs(3), &mut task)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is_cancelled());
+    } else {
+        cancel.cancel();
+    }
+    let early_factory_cancel = late_return && !drop_caller;
+    if early_factory_cancel {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), &mut task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err(),
+            SubagentError::Cancelled
+        );
+    }
+    let mut close = None;
+    let mut old_receipt = None;
+    let hold_report = if close_failure && !drop_close_waiter {
+        Some(SpawnTestGate::new(SpawnPause::BeforeStopReplyConsume))
+    } else {
+        None
+    };
+    let _release_report = NoticeTestReleases(
+        hold_report
+            .iter()
+            .map(|gate| gate.release.clone())
+            .collect(),
+    );
+    if close_failure {
+        let error = tokio::time::timeout(Duration::from_secs(3), &mut task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, SubagentError::Runtime(ref error) if error.contains("injected history close sync failure")),
+            "original cleanup error must reach its caller: {error:?}"
+        );
+        assert_eq!(resident.snapshot().items, 1);
+        assert_eq!(manager.live_supervisors(), 1);
+        {
+            let state = manager.shared.state.lock().unwrap();
+            assert_eq!(state.reserved, 1);
+            assert_eq!(state.runtimes.len(), 1);
+            let pending = state.runtimes.values().next().unwrap();
+            assert!(pending.handle.is_some() && pending.stop_failed.is_some());
+            old_receipt = pending.stop_rx.clone();
+        }
+        assert!(observer.items().await.is_ok());
+        assert!(chat::SessionWriteLease::acquire(&path).is_err());
+        if let Some(gate) = &hold_report {
+            manager.set_spawn_test_gate(Some(gate.clone()));
+        }
+        let manager = manager.clone();
+        close = Some(tokio::spawn(async move { manager.close_all().await }));
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            _ = writer.0.wait_entered() => {},
+            result = &mut task, if !close_failure && !drop_caller && !early_factory_cancel => panic!("uncommitted cleanup returned before actual writer close: {result:?}, actor_stopped={}, resident={:?}, writer_still_live={}", actor.exited(), resident.snapshot(), observer.items().await.is_ok()),
+        }
+    }).await.expect("original cleanup reaches real writer close");
+    assert!(actor.exited());
+    assert_eq!(resident.snapshot().items, 1);
+    assert!(chat::SessionWriteLease::acquire(&path).is_err());
+    assert_eq!(manager.live_supervisors(), 1);
+    assert_eq!(manager.shared.state.lock().unwrap().reserved, 1);
+    if drop_close_waiter {
+        let task = close.as_mut().unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+    writer.0.release();
+    if !close_failure && !drop_caller && !early_factory_cancel {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err(),
+            SubagentError::Cancelled
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while manager.live_supervisors() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    if close_failure && accepted_running {
+        let associations = manager.associations(None).await.unwrap();
+        let stopped = associations
+            .entries
+            .iter()
+            .find(|entry| entry.history_path.as_deref() == Some(path.as_path()))
+            .unwrap();
+        assert_eq!(
+            stopped.snapshot.status,
+            SubagentStatus::Cancelled,
+            "closed diagnostic owner cannot overlay a stale Running view"
+        );
+        assert!(!stopped.snapshot.resident && !stopped.cancellable);
+        assert!(stopped.active_turn_id.is_none());
+        let history = tokio::time::timeout(
+            Duration::from_secs(3),
+            manager.wait(10_000, &CancellationToken::new()),
+        )
+        .await
+        .expect("only closed diagnostic runtimes cannot block the real historical-only fast path")
+        .unwrap();
+        assert!(!history.timed_out && !history.interrupted);
+        assert!(history
+            .updated
+            .iter()
+            .any(|update| update.agent_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    }
+    if let Some(gate) = &hold_report {
+        gate.release.notify_one();
+    }
+    if !drop_close_waiter {
+        if let Some(close) = close {
+            let error = tokio::time::timeout(Duration::from_secs(3), close)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(error, SubagentError::Runtime(ref error) if error.contains("injected history close sync failure")),
+                "explicit retry reports original cleanup diagnostic: {error:?}"
+            );
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while manager.live_supervisors() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    if let Some(receipt) = old_receipt {
+        assert!(
+            matches!(receipt.borrow().result, Some(Ok(()))),
+            "original watcher observes confirmed later retry"
+        );
+        assert!(
+            original_stop_failure(&receipt).is_some(),
+            "original failure survives actual retry"
+        );
+    }
+    assert_eq!(resident.snapshot().items, 0);
+    assert_eq!(manager.live_supervisors(), 0);
+    assert_eq!(manager.shared.state.lock().unwrap().reserved, 0);
+    let lease = chat::SessionWriteLease::acquire(&path)
+        .expect("actual join releases same history lease despite independent observer clone");
+    assert!(observer.items().await.is_err());
+    drop(lease);
+    manager.set_spawn_test_gate(None);
+    if drop_close_waiter {
+        let error = manager.shutdown().await.unwrap_err();
+        assert!(
+            matches!(error, SubagentError::Runtime(ref error) if error.contains("injected history close sync failure")),
+            "unconsumed close diagnostics replay to the next actual parent consumer: {error:?}"
+        );
+    }
+    manager.shutdown().await.unwrap();
+    parent_release.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(3), open.completion)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn uncommitted_child_cleanup_waits_for_actual_writer_and_residency() {
+    uncommitted_writer_case(false, false, false, false, false).await;
+}
+#[tokio::test]
+async fn uncommitted_child_cleanup_retains_failed_writer_for_real_retry() {
+    uncommitted_writer_case(true, false, false, false, false).await;
+}
+#[tokio::test]
+async fn uncommitted_child_cleanup_retry_survives_close_waiter_drop() {
+    uncommitted_writer_case(true, true, false, false, false).await;
+}
+
+#[tokio::test]
+async fn accepted_running_child_cleanup_confirms_actual_writer_and_resident() {
+    uncommitted_writer_case(false, false, true, false, false).await;
+}
+#[tokio::test]
+async fn dropped_running_child_cleanup_confirms_actual_writer_and_resident() {
+    uncommitted_writer_case(false, false, true, true, false).await;
+}
+#[tokio::test]
+async fn cancelled_late_factory_return_confirms_actual_writer_and_resident() {
+    uncommitted_writer_case(false, false, false, false, true).await;
+}
+#[tokio::test]
+async fn dropped_late_factory_return_confirms_actual_writer_and_resident() {
+    uncommitted_writer_case(false, false, false, true, true).await;
+}
+
+#[tokio::test]
+async fn accepted_running_failure_preserves_closed_association_and_history_wait() {
+    uncommitted_writer_case(true, false, true, false, false).await;
+}
+
+async fn bootstrap_cancel_case(
+    reload: bool,
+    drop_caller: bool,
+    drop_manager: bool,
+    late_failure: bool,
+    fail_last_close: bool,
+    keep_running_peer: bool,
+) {
+    let parent_started = Arc::new(Notify::new());
+    let parent_release = Arc::new(Notify::new());
+    let fixture = Fixture::with_script_and_subagents(
+        vec![sampler::ScriptedResponse::Gated {
+            started: parent_started.clone(),
+            release: parent_release.clone(),
+            events: vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("parent done", vec![]),
+            }],
+        }],
+        true,
+    )
+    .await;
+    let _release_parent = NoticeTestReleases(vec![parent_release.clone()]);
+    let resident = protocol::ContentBudget::new(16, 0);
+    let base_resident = usize::from(keep_running_peer);
+    let peer_started = Arc::new(Notify::new());
+    let peer_release = Arc::new(Notify::new());
+    let _release_peer = NoticeTestReleases(vec![peer_release.clone()]);
+    let start_peer = peer_started.clone();
+    let release_peer = peer_release.clone();
+    let sampler_count = AtomicUsize::new(0);
+    let exclude_path = Arc::new(Mutex::new(None::<PathBuf>));
+    let excluded = exclude_path.clone();
+    let directory = fixture.manager.shared.store.directory().to_owned();
+    let find_directory = directory.clone();
+    let bootstrap = Arc::new(Mutex::new(None));
+    let capture = bootstrap.clone();
+    let arm = Arc::new(AtomicBool::new(!reload && !keep_running_peer));
+    let should_arm = arm.clone();
+    let child_observer = Arc::new(Mutex::new(None));
+    let capture_observer = child_observer.clone();
+    let armed = Arc::new(Notify::new());
+    let notify_armed = armed.clone();
+    let factory = ChildSessionFactory::new(
+        fixture.handle.permission(),
+        fixture.handle.file_op_lock().unwrap(),
+        directory,
+    )
+    .with_resident_budget(Some(resident.clone()))
+    .with_sampler_factory(move |_| {
+        if keep_running_peer && sampler_count.fetch_add(1, Ordering::SeqCst) == 0 {
+            return scripted_handle(vec![sampler::ScriptedResponse::Gated {
+                started: start_peer.clone(),
+                release: release_peer.clone(),
+                events: vec![],
+            }])
+            .0;
+        }
+        scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+            sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("seed done", vec![]),
+            },
+        ])])
+        .0
+    })
+    .on_created(move |handle| {
+        *capture_observer.lock().unwrap() = Some(handle.fork_handle().unwrap().chat)
+    })
+    .with_turn_admission(move |_| {
+        if !should_arm.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let path = std::fs::read_dir(&find_directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension().is_some_and(|ext| ext == "jsonl")
+                    && excluded.lock().unwrap().as_ref() != Some(path)
+            })
+            .unwrap();
+        let gate = chat::arm_writer_pause_for_test(&path, chat::WriterPause::HistoryBootstrap);
+        *capture.lock().unwrap() = Some((path, gate));
+        notify_armed.notify_one();
+        Ok(())
+    });
+    let manager = SubagentManager::new(
+        SubagentParent::from_session(&fixture.handle, Arc::new(UnusedResolver)).unwrap(),
+        factory,
+        SubagentBoot::empty(fixture.manager.shared.store.clone()),
+    );
+    let mut events = fixture.handle.subscribe().unwrap();
+    let pump = tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let SessionEvent::SubagentTranscript { written, .. } = event {
+                events.finish_write();
+                if let Some(written) = written {
+                    written.confirm(crate::SubagentWriteStatus::Written);
+                }
+            } else {
+                events.finish_write();
+            }
+        }
+    });
+    let open = fixture
+        .handle
+        .submit_prompt("hold parent checkpoint".into())
+        .unwrap();
+    open.accepted.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), parent_started.notified())
+        .await
+        .unwrap();
+    let peer = if keep_running_peer {
+        let peer = manager
+            .spawn("real running peer".into(), &CancellationToken::new())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), peer_started.notified())
+            .await
+            .unwrap();
+        let path = PathBuf::from(
+            manager
+                .lookup(&peer.agent_id)
+                .unwrap()
+                .session_path
+                .unwrap(),
+        );
+        *exclude_path.lock().unwrap() = Some(path.clone());
+        let observer = child_observer.lock().unwrap().take().unwrap();
+        arm.store(true, Ordering::SeqCst);
+        Some((peer.agent_id, path, observer))
+    } else {
+        None
+    };
+    let target = if reload {
+        let first = manager
+            .spawn("real reload seed".into(), &CancellationToken::new())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while manager.lookup(&first.agent_id).unwrap().status != SubagentStatus::Completed {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        manager.close_all().await.unwrap();
+        assert_eq!(resident.snapshot().items, base_resident);
+        child_observer.lock().unwrap().take();
+        arm.store(true, Ordering::SeqCst);
+        Some(first.agent_id)
+    } else {
+        None
+    };
+    let original_taints = fixture.handle.open_checkpoint_taints().unwrap();
+    let state = manager.shared.state.clone();
+    let live = manager.shared.live.clone();
+    let weak = Arc::downgrade(&manager.shared);
+    let cancelled = SpawnTestGate::new(SpawnPause::CancelledFactoryBeforeHandoff);
+    manager.set_spawn_test_gate(Some(cancelled.clone()));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let mut task = tokio::spawn(async move {
+        match target {
+            Some(id) => task_manager
+                .send_message(
+                    &id,
+                    "bootstrap cancel".into(),
+                    SubagentDelivery::Queue,
+                    &task_cancel,
+                )
+                .await
+                .map(|_| ()),
+            None => task_manager
+                .spawn("bootstrap cancel".into(), &task_cancel)
+                .await
+                .map(|_| ()),
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), armed.notified())
+        .await
+        .unwrap();
+    let (path, bootstrap) = bootstrap.lock().unwrap().take().unwrap();
+    struct ReleaseBootstrap(chat::WriterPauseGate);
+    impl Drop for ReleaseBootstrap {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let bootstrap = ReleaseBootstrap(bootstrap);
+    let _release_cancel = NoticeTestReleases(vec![cancelled.release.clone()]);
+    tokio::time::timeout(Duration::from_secs(3), bootstrap.0.wait_entered())
+        .await
+        .unwrap();
+    assert_eq!(resident.snapshot().items, 1 + base_resident);
+    assert!(chat::SessionWriteLease::acquire(&path).is_err());
+    if drop_caller {
+        task.abort();
+        assert!(tokio::time::timeout(Duration::from_secs(3), &mut task)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is_cancelled());
+    } else {
+        cancel.cancel();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), &mut task)
+                .await
+                .expect("known pre-submit cancel responds while real bootstrap stays blocked")
+                .unwrap(),
+            Err(SubagentError::Cancelled)
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(3), cancelled.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        resident.snapshot().items,
+        1 + base_resident,
+        "actual blocking bootstrap fd/lease still exists after cancellation is observed"
+    );
+    assert_eq!(manager.shared.state.lock().unwrap().reserved, 1);
+    assert_eq!(manager.live_supervisors(), 1);
+    assert!(chat::SessionWriteLease::acquire(&path).is_err());
+    assert!(
+        weak.upgrade().is_some(),
+        "the actual detached worker still owns cleanup"
+    );
+    assert_eq!(
+        fixture.handle.open_checkpoint_taints().unwrap(),
+        original_taints,
+        "pre-submit cancellation rolls back only its taint before the reply, while the actual bootstrap/slot remain owned"
+    );
+    if late_failure {
+        let snapshot = SpawnTestGate::new(SpawnPause::AfterStopRuntimeSnapshot);
+        manager.set_spawn_test_gate(Some(snapshot.clone()));
+        let _release_snapshot = NoticeTestReleases(vec![snapshot.release.clone()]);
+        let stop_manager = manager.clone();
+        let stop = tokio::spawn(async move { stop_manager.shutdown().await });
+        tokio::time::timeout(Duration::from_secs(3), snapshot.entered.notified())
+            .await
+            .unwrap();
+        assert!(
+            state.lock().unwrap().runtimes.is_empty(),
+            "parent snapshot precedes real factory handoff"
+        );
+        chat::persist_fault::fail_history_close_for(path.clone());
+        let closing = chat::arm_writer_pause_for_test(&path, chat::WriterPause::HistoryClose);
+        struct ReleaseClose(chat::WriterPauseGate);
+        impl Drop for ReleaseClose {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let closing = ReleaseClose(closing);
+        cancelled.release.notify_one();
+        bootstrap.0.release();
+        tokio::time::timeout(Duration::from_secs(3), closing.0.wait_entered())
+            .await
+            .expect("late child retries actual first close failure");
+        assert_eq!(resident.snapshot().items, 1 + base_resident);
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        assert!(chat::SessionWriteLease::acquire(&path).is_err());
+        closing.0.release();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while live.load(Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(resident.snapshot().items, base_resident);
+        assert_eq!(state.lock().unwrap().reserved, 0);
+        snapshot.release.notify_one();
+        let error = tokio::time::timeout(Duration::from_secs(3), stop).await.unwrap().unwrap().expect_err("parent must report late first close failure even after actual successful retry/join");
+        assert!(
+            matches!(error, SubagentError::Runtime(ref error) if error.contains("injected history close sync failure")),
+            "actual original diagnostic: {error:?}"
+        );
+        let observer = child_observer.lock().unwrap().take().unwrap();
+        assert!(observer.items().await.is_err());
+        assert!(chat::SessionWriteLease::acquire(&path).is_ok());
+        manager.set_spawn_test_gate(None);
+        manager.shutdown().await.unwrap();
+        parent_release.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(3), open.completion)
+            .await
+            .unwrap()
+            .unwrap();
+        fixture.stop().await;
+        tokio::time::timeout(Duration::from_secs(3), pump)
+            .await
+            .unwrap()
+            .unwrap();
+        return;
+    }
+    if fail_last_close {
+        chat::persist_fault::fail_history_close_for(path.clone());
+    }
+    let manager = if drop_manager {
+        drop(manager);
+        None
+    } else {
+        Some(manager)
+    };
+    cancelled.release.notify_one();
+    bootstrap.0.release();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while live.load(Ordering::SeqCst) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("original background owner confirms final actor/writer stop");
+    assert_eq!(
+        fixture.handle.open_checkpoint_taints().unwrap(),
+        original_taints
+    );
+    assert_eq!(resident.snapshot().items, base_resident);
+    assert_eq!(state.lock().unwrap().reserved, 0);
+    let observer = child_observer.lock().unwrap().take().unwrap();
+    let lease = chat::SessionWriteLease::acquire(&path)
+        .expect("same history lease after actual join with observer retained");
+    assert!(observer.items().await.is_err());
+    drop(lease);
+    if let Some(manager) = manager {
+        manager.set_spawn_test_gate(None);
+        if let Some((id, path, observer)) = &peer {
+            let live = manager.lookup(id).unwrap();
+            assert_eq!(live.status, SubagentStatus::Running);
+            assert!(live.resident);
+            assert!(chat::SessionWriteLease::acquire(path).is_err());
+            assert!(observer.items().await.is_ok());
+        }
+        manager.shutdown().await.unwrap();
+        assert_eq!(resident.snapshot().items, 0);
+        if let Some((_, path, observer)) = &peer {
+            assert!(observer.items().await.is_err());
+            assert!(chat::SessionWriteLease::acquire(path).is_ok());
+        }
+    }
+    parent_release.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(3), open.completion)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.stop().await;
+    tokio::time::timeout(Duration::from_secs(3), pump)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_child_bootstrap_keeps_actual_resident_and_attempt_slot() {
+    bootstrap_cancel_case(false, false, false, false, false, false).await;
+}
+#[tokio::test]
+async fn dropped_child_bootstrap_keeps_actual_resident_and_attempt_slot() {
+    bootstrap_cancel_case(false, true, false, false, false, false).await;
+}
+#[tokio::test]
+async fn cancelled_reload_bootstrap_keeps_actual_resident_and_attempt_slot() {
+    bootstrap_cancel_case(true, false, false, false, false, false).await;
+}
+#[tokio::test]
+async fn dropped_reload_bootstrap_keeps_actual_resident_and_attempt_slot() {
+    bootstrap_cancel_case(true, true, false, false, false, false).await;
+}
+#[tokio::test]
+async fn dropped_last_manager_keeps_original_bootstrap_cleanup_owned() {
+    bootstrap_cancel_case(false, true, true, false, false, false).await;
+}
+
+#[tokio::test]
+async fn late_bootstrap_shutdown_preserves_actual_close_failure_after_join() {
+    bootstrap_cancel_case(false, false, false, true, false, false).await;
+}
+
+#[tokio::test]
+async fn bootstrap_cancel_preserves_real_running_peer_taint_and_owners() {
+    bootstrap_cancel_case(false, false, false, false, false, true).await;
+}
+
+async fn two_blocked_bootstrap_cancellations_case(next_checkpoint: bool) {
+    let parent_started = Arc::new(Notify::new());
+    let parent_release = Arc::new(Notify::new());
+    let script = || sampler::ScriptedResponse::Gated {
+        started: parent_started.clone(),
+        release: parent_release.clone(),
+        events: vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("parent done", vec![]),
+        }],
+    };
+    let fixture = Fixture::with_script_and_subagents(vec![script(), script()], true).await;
+    let _release_parent = NoticeTestReleases(vec![parent_release.clone()]);
+    let resident = protocol::ContentBudget::new(16, 0);
+    let directory = fixture.manager.shared.store.directory().to_owned();
+    let find_directory = directory.clone();
+    let bootstraps = Arc::new(Mutex::new(Vec::<(PathBuf, chat::WriterPauseGate)>::new()));
+    let capture_bootstraps = bootstraps.clone();
+    let observers = Arc::new(Mutex::new(Vec::new()));
+    let capture_observers = observers.clone();
+    let factory = ChildSessionFactory::new(
+        fixture.handle.permission(),
+        fixture.handle.file_op_lock().unwrap(),
+        directory,
+    )
+    .with_resident_budget(Some(resident.clone()))
+    .with_sampler_factory(|_| scripted_handle(Vec::new()).0)
+    .with_turn_admission(move |_| {
+        let mut held = capture_bootstraps.lock().unwrap();
+        let path = std::fs::read_dir(&find_directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension().is_some_and(|ext| ext == "jsonl")
+                    && !held.iter().any(|(old, _)| old == path)
+            })
+            .unwrap();
+        let gate = chat::arm_writer_pause_for_test(&path, chat::WriterPause::HistoryBootstrap);
+        held.push((path, gate));
+        Ok(())
+    })
+    .on_created(move |handle| {
+        capture_observers
+            .lock()
+            .unwrap()
+            .push(handle.fork_handle().unwrap().chat)
+    });
+    let manager = SubagentManager::new(
+        SubagentParent::from_session(&fixture.handle, Arc::new(UnusedResolver)).unwrap(),
+        factory,
+        SubagentBoot::empty(fixture.manager.shared.store.clone()),
+    );
+    let mut events = fixture.handle.subscribe().unwrap();
+    let pump = tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            events.finish_write();
+            if let SessionEvent::SubagentTranscript {
+                written: Some(written),
+                ..
+            } = event
+            {
+                written.confirm(crate::SubagentWriteStatus::Written);
+            }
+        }
+    });
+    let mut open = fixture
+        .handle
+        .submit_prompt("original checkpoint".into())
+        .unwrap();
+    open.accepted.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), parent_started.notified())
+        .await
+        .unwrap();
+    let cancelled = SpawnTestGate::new(SpawnPause::CancelledFactoryBeforeHandoff);
+    manager.set_spawn_test_gate(Some(cancelled.clone()));
+    let _release_cancel = NoticeTestReleases(vec![cancelled.release.clone()]);
+    let mut tasks = Vec::new();
+    let mut cancels = Vec::new();
+    for index in 0..2 {
+        let cancel = CancellationToken::new();
+        cancels.push(cancel.clone());
+        let manager = manager.clone();
+        tasks.push(tokio::spawn(async move {
+            manager.spawn(format!("blocked-{index}"), &cancel).await
+        }));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while bootstraps.lock().unwrap().len() != index + 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    struct ReleaseBootstraps(Vec<(PathBuf, chat::WriterPauseGate)>);
+    impl Drop for ReleaseBootstraps {
+        fn drop(&mut self) {
+            for (_, gate) in &self.0 {
+                gate.release();
+            }
+        }
+    }
+    let bootstraps = ReleaseBootstraps(std::mem::take(&mut *bootstraps.lock().unwrap()));
+    for (path, gate) in &bootstraps.0 {
+        tokio::time::timeout(Duration::from_secs(3), gate.wait_entered())
+            .await
+            .unwrap();
+        assert!(chat::SessionWriteLease::acquire(path).is_err());
+    }
+    for (index, (cancel, task)) in cancels.into_iter().zip(tasks).enumerate() {
+        cancel.cancel();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(SubagentError::Cancelled)
+        ));
+        assert_eq!(resident.snapshot().items, 2);
+        {
+            let state = manager.shared.state.lock().unwrap();
+            assert_eq!(state.reserved, 2);
+            assert_eq!(state.cancelled_before_submit, index + 1);
+        }
+        assert_eq!(manager.live_supervisors(), 2);
+        if index == 0 {
+            assert!(
+                !fixture.handle.open_checkpoint_taints().unwrap().is_empty(),
+                "the other original Attempt can still submit"
+            );
+            if next_checkpoint {
+                parent_release.notify_one();
+                open.completion.await.unwrap();
+                open = fixture
+                    .handle
+                    .submit_prompt("next checkpoint".into())
+                    .unwrap();
+                open.accepted.await.unwrap().unwrap();
+                tokio::time::timeout(Duration::from_secs(3), parent_started.notified())
+                    .await
+                    .unwrap();
+                assert!(!fixture.handle.open_checkpoint_taints().unwrap().is_empty());
+            }
+        } else {
+            assert!(fixture.handle.open_checkpoint_taints().unwrap().is_empty(), "both original Attempts are known unable to submit, while both actual bootstraps remain owned");
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while cancelled.entered_count.load(Ordering::SeqCst) != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    cancelled.release.notify_waiters();
+    for (_, gate) in &bootstraps.0 {
+        gate.release();
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while manager.live_supervisors() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(resident.snapshot().items, 0);
+    {
+        let state = manager.shared.state.lock().unwrap();
+        assert_eq!(state.reserved, 0);
+        assert_eq!(state.cancelled_before_submit, 0);
+    }
+    assert!(fixture.handle.open_checkpoint_taints().unwrap().is_empty());
+    let observers = std::mem::take(&mut *observers.lock().unwrap());
+    assert_eq!(observers.len(), 2);
+    for observer in &observers {
+        assert!(observer.items().await.is_err());
+    }
+    for (path, _) in &bootstraps.0 {
+        assert!(chat::SessionWriteLease::acquire(path).is_ok());
+    }
+    manager.set_spawn_test_gate(None);
+    manager.shutdown().await.unwrap();
+    parent_release.notify_one();
+    open.completion.await.unwrap();
+    fixture.stop().await;
+    tokio::time::timeout(Duration::from_secs(3), pump)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn two_blocked_bootstrap_cancellations_release_only_their_taint() {
+    two_blocked_bootstrap_cancellations_case(false).await;
+}
+#[tokio::test]
+async fn two_blocked_bootstrap_cancellations_preserve_checkpoint_identity() {
+    two_blocked_bootstrap_cancellations_case(true).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseReportMode {
+    Direct,
+    Concurrent,
+    DropUnconsumed,
+}
+
+async fn two_uncommitted_failure_case(mode: CloseReportMode) {
+    let parent_started = Arc::new(Notify::new());
+    let parent_release = Arc::new(Notify::new());
+    let fixture = Fixture::with_script_and_subagents(
+        vec![sampler::ScriptedResponse::Gated {
+            started: parent_started.clone(),
+            release: parent_release.clone(),
+            events: vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("parent done", vec![]),
+            }],
+        }],
+        true,
+    )
+    .await;
+    let _parent_release = NoticeTestReleases(vec![parent_release.clone()]);
+    let resident = protocol::ContentBudget::new(16, 0);
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let capture = observed.clone();
+    let factory = ChildSessionFactory::new(
+        fixture.handle.permission(),
+        fixture.handle.file_op_lock().unwrap(),
+        fixture.manager.shared.store.directory().to_owned(),
+    )
+    .with_resident_budget(Some(resident.clone()))
+    .with_sampler_factory(|_| scripted_handle(Vec::new()).0)
+    .on_created(move |handle| {
+        capture.lock().unwrap().push((
+            handle.session_path().to_owned(),
+            handle.fork_handle().unwrap().chat,
+        ))
+    });
+    let manager = SubagentManager::new(
+        SubagentParent::from_session(&fixture.handle, Arc::new(UnusedResolver)).unwrap(),
+        factory,
+        SubagentBoot::empty(fixture.manager.shared.store.clone()),
+    );
+    let open = fixture
+        .handle
+        .submit_prompt("hold parent checkpoint".into())
+        .unwrap();
+    open.accepted.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), parent_started.notified())
+        .await
+        .unwrap();
+    let gate = SpawnTestGate::new(SpawnPause::AfterActorCreated);
+    manager.set_spawn_test_gate(Some(gate.clone()));
+    let mut tasks = Vec::new();
+    let mut cancels = Vec::new();
+    for index in 0..2 {
+        let manager = manager.clone();
+        let cancel = CancellationToken::new();
+        cancels.push(cancel.clone());
+        tasks.push(tokio::spawn(async move {
+            manager.spawn(format!("owned-{index}"), &cancel).await
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while gate.entered_count.load(Ordering::SeqCst) != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut children = observed.lock().unwrap().drain(..).collect::<Vec<_>>();
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    for ((path, _), message) in children.iter().zip([
+        "distinct child A close failure",
+        "distinct child B close failure",
+    ]) {
+        chat::persist_fault::fail_history_close_with_message_for(path.clone(), message);
+    }
+    for cancel in cancels {
+        cancel.cancel();
+    }
+    for task in tasks {
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(SubagentError::Runtime(_))
+        ));
+    }
+    let (watchers, ids) = {
+        let state = manager.shared.state.lock().unwrap();
+        (
+            state
+                .runtimes
+                .values()
+                .map(|r| r.stop_rx.clone().unwrap())
+                .collect::<Vec<_>>(),
+            state.runtimes.keys().cloned().collect::<Vec<_>>(),
+        )
+    };
+    // The actual old receivers stay deliberately unpolled until both retries
+    // and physical joins complete; a latest-value watch alone loses their Err.
+    let mut reports = Vec::new();
+    if mode == CloseReportMode::Direct {
+        reports.push(manager.close_all().await);
+    } else {
+        struct ReleaseWriters(Vec<chat::WriterPauseGate>);
+        impl Drop for ReleaseWriters {
+            fn drop(&mut self) {
+                for gate in &self.0 {
+                    gate.release();
+                }
+            }
+        }
+        let writers = ReleaseWriters(
+            children
+                .iter()
+                .map(|(path, _)| {
+                    chat::arm_writer_pause_for_test(path, chat::WriterPause::HistoryClose)
+                })
+                .collect(),
+        );
+        let consume = SpawnTestGate::new(SpawnPause::BeforeStopReplyConsume);
+        let sent = SpawnTestGate::new(SpawnPause::AfterStopReplySent);
+        let _release_reports =
+            NoticeTestReleases(vec![consume.release.clone(), sent.release.clone()]);
+        manager.set_spawn_test_gate(Some(consume.clone()));
+        let count = if mode == CloseReportMode::Concurrent {
+            2
+        } else {
+            1
+        };
+        let mut closes = Vec::new();
+        for _ in 0..count {
+            let manager = manager.clone();
+            closes.push(tokio::spawn(async move { manager.close_all().await }));
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while consume.entered_count.load(Ordering::SeqCst) != count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for writer in &writers.0 {
+            tokio::time::timeout(Duration::from_secs(3), writer.wait_entered())
+                .await
+                .unwrap();
+        }
+        assert_eq!(resident.snapshot().items, 2);
+        assert_eq!(manager.live_supervisors(), 2);
+        manager.set_spawn_test_gate(Some(sent.clone()));
+        for writer in &writers.0 {
+            writer.release();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while sent.entered_count.load(Ordering::SeqCst) != count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("actual stop replies sent into unconsumed original oneshots");
+        assert_eq!(resident.snapshot().items, 0);
+        assert_eq!(manager.live_supervisors(), 0);
+        {
+            let state = manager.shared.state.lock().unwrap();
+            assert_eq!(state.reserved, 0);
+            assert_eq!(state.runtimes.len(), 2);
+            assert!(state
+                .runtimes
+                .values()
+                .all(|r| r.physically_stopped() && r.pending_diagnostics()));
+        }
+        if mode == CloseReportMode::DropUnconsumed {
+            let close = closes.pop().unwrap();
+            close.abort();
+            assert!(close.await.unwrap_err().is_cancelled());
+            assert!(manager
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .runtimes
+                .values()
+                .all(Resident::pending_diagnostics));
+        } else {
+            consume.release.notify_waiters();
+            for close in closes {
+                reports.push(
+                    tokio::time::timeout(Duration::from_secs(3), close)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+        }
+        sent.release.notify_waiters();
+        manager.set_spawn_test_gate(None);
+        if mode == CloseReportMode::DropUnconsumed {
+            reports.push(manager.close_all().await);
+        }
+    }
+    for report in reports {
+        let error = match report.unwrap_err() {
+            SubagentError::Runtime(error) => error,
+            error => panic!("original cleanup diagnostic variant: {error:?}"),
+        };
+        for id in &ids {
+            assert!(error.contains(id));
+        }
+        assert!(
+            error.contains("distinct child A close failure")
+                && error.contains("distinct child B close failure")
+        );
+    }
+
+    assert_eq!(resident.snapshot().items, 0);
+    assert_eq!(manager.live_supervisors(), 0);
+    assert_eq!(manager.shared.state.lock().unwrap().reserved, 0);
+    for (path, observer) in &children {
+        assert!(chat::SessionWriteLease::acquire(path).is_ok());
+        assert!(observer.items().await.is_err());
+    }
+    for watcher in watchers {
+        assert!(original_stop_failure(&watcher).is_some(), "a slow original watcher must retain its own first actual error after later successful join");
+    }
+    manager.close_all().await.unwrap();
+    if mode == CloseReportMode::Direct {
+        for index in 0..17 {
+            let pause = SpawnTestGate::new(SpawnPause::AfterActorCreated);
+            manager.set_spawn_test_gate(Some(pause.clone()));
+            let cancel = CancellationToken::new();
+            let task_cancel = cancel.clone();
+            let task_manager = manager.clone();
+            let task = tokio::spawn(async move {
+                task_manager
+                    .spawn(format!("repeat-{index}"), &task_cancel)
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), pause.entered.notified())
+                .await
+                .unwrap();
+            let (path, observer) = observed.lock().unwrap().pop().unwrap();
+            cancel.cancel();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err(),
+                SubagentError::Cancelled
+            );
+            assert_eq!(
+                resident.snapshot().items,
+                0,
+                "repeated operations cannot exhaust the same real 16-slot budget"
+            );
+            assert_eq!(manager.live_supervisors(), 0);
+            assert_eq!(manager.shared.state.lock().unwrap().reserved, 0);
+            assert!(chat::SessionWriteLease::acquire(&path).is_ok());
+            assert!(observer.items().await.is_err());
+        }
+    }
+    manager.set_spawn_test_gate(None);
+    manager.shutdown().await.unwrap();
+    parent_release.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(3), open.completion)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn two_uncommitted_failures_survive_slow_watchers_and_parent_close() {
+    two_uncommitted_failure_case(CloseReportMode::Direct).await;
+}
+#[tokio::test]
+async fn two_uncommitted_failures_survive_concurrent_parent_closes() {
+    two_uncommitted_failure_case(CloseReportMode::Concurrent).await;
+}
+#[tokio::test]
+async fn two_uncommitted_failures_survive_sent_unconsumed_reply_drop() {
+    two_uncommitted_failure_case(CloseReportMode::DropUnconsumed).await;
+}
+
+#[tokio::test]
+async fn dropped_last_manager_recovers_actual_once_failed_history_close() {
+    bootstrap_cancel_case(false, true, true, false, true, false).await;
+}
+
+struct PendingDiscoveryRead {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    active: Arc<AtomicUsize>,
+}
+#[async_trait]
+impl tools::FileBackend for PendingDiscoveryRead {
+    fn authority(&self) -> String {
+        "controlled-discovery-authority".into()
+    }
+    async fn resolve(
+        &self,
+        _path: &Path,
+        _intent: tools::FileIntent,
+        op: &tools::BackendOperationContext,
+    ) -> Result<tools::PathIdentity, tools::BackendError> {
+        struct Active(Arc<AtomicUsize>);
+        impl Drop for Active {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let _active = Active(self.active.clone());
+        self.entered.notify_one();
+        tokio::select! { _ = self.release.notified() => {}, _ = op.cancel.cancelled() => {} }
+        Err(tools::BackendError::cancelled())
+    }
+    async fn read_text(
+        &self,
+        _: &tools::PathIdentity,
+        _: &tools::BackendOperationContext,
+    ) -> Result<tools::TextSnapshot, tools::BackendError> {
+        Err(tools::BackendError::io(
+            "unexpected resolved discovery read",
+        ))
+    }
+    async fn write_text(
+        &self,
+        _: &tools::PathIdentity,
+        _: &str,
+        _: tools::WritePrecondition,
+        _: &tools::BackendOperationContext,
+    ) -> Result<tools::WriteReceipt, tools::BackendError> {
+        Err(tools::BackendError::io("discovery is read only"))
+    }
+    async fn read_binary(
+        &self,
+        _: &tools::PathIdentity,
+        _: &tools::BackendOperationContext,
+    ) -> Result<Vec<u8>, tools::BackendError> {
+        Err(tools::BackendError::io("unexpected discovery binary read"))
+    }
+    async fn list_dir(
+        &self,
+        _: &tools::PathIdentity,
+        _: &tools::BackendOperationContext,
+    ) -> Result<Vec<tools::DirectoryEntry>, tools::BackendError> {
+        Err(tools::BackendError::io(
+            "unexpected resolved discovery directory",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn cancellable_discovery_does_not_wait_for_unstarted_bootstrap() {
+    let parent_started = Arc::new(Notify::new());
+    let parent_release = Arc::new(Notify::new());
+    let fixture = Fixture::with_script_and_subagents(
+        vec![sampler::ScriptedResponse::Gated {
+            started: parent_started.clone(),
+            release: parent_release.clone(),
+            events: vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("parent done", vec![]),
+            }],
+        }],
+        true,
+    )
+    .await;
+    let _parent_release = NoticeTestReleases(vec![parent_release.clone()]);
+    let resident = protocol::ContentBudget::new(16, 0);
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let active = Arc::new(AtomicUsize::new(0));
+    let files = Arc::new(PendingDiscoveryRead {
+        entered: entered.clone(),
+        release: release.clone(),
+        active: active.clone(),
+    });
+    let workspace = protocol::WorkspaceIdentity::new(
+        "prebootstrap-discovery".into(),
+        fixture._dir.path().to_owned(),
+        vec![],
+    )
+    .unwrap();
+    let inherited = crate::SessionInheritance {
+        workspace,
+        backends: crate::ToolBackends {
+            files: files.clone(),
+            discovery_files: files,
+            commands: Arc::new(tools::NativeCommandBackend::new()),
+        },
+        budget: None,
+        discovery: None,
+        interaction: None,
+    };
+    let created = Arc::new(AtomicUsize::new(0));
+    let count = created.clone();
+    let factory = ChildSessionFactory::new(
+        fixture.handle.permission(),
+        fixture.handle.file_op_lock().unwrap(),
+        fixture.manager.shared.store.directory().to_owned(),
+    )
+    .with_resident_budget(Some(resident.clone()))
+    .with_inherited(inherited)
+    .with_sampler_factory(|_| scripted_handle(Vec::new()).0)
+    .on_created(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let manager = SubagentManager::new(
+        SubagentParent::from_session(&fixture.handle, Arc::new(UnusedResolver)).unwrap(),
+        factory,
+        SubagentBoot::empty(fixture.manager.shared.store.clone()),
+    );
+    let open = fixture
+        .handle
+        .submit_prompt("hold parent checkpoint".into())
+        .unwrap();
+    open.accepted.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), parent_started.notified())
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .spawn("cancel during remote discovery".into(), &task_cancel)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(active.load(Ordering::SeqCst), 1);
+    assert_eq!(resident.snapshot().items, 1);
+    cancel.cancel();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("no background bootstrap means original discovery is still cancellable")
+            .unwrap()
+            .unwrap_err(),
+        SubagentError::Cancelled
+    );
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    assert_eq!(created.load(Ordering::SeqCst), 0);
+    assert_eq!(resident.snapshot().items, 0);
+    assert_eq!(manager.live_supervisors(), 0);
+    assert_eq!(manager.shared.state.lock().unwrap().reserved, 0);
+    for entry in std::fs::read_dir(manager.shared.store.directory())
+        .unwrap()
+        .filter_map(Result::ok)
+    {
+        if entry.path().extension().is_some_and(|ext| ext == "jsonl") {
+            assert_eq!(std::fs::metadata(entry.path()).unwrap().len(), 0);
+            assert!(chat::SessionWriteLease::acquire(&entry.path()).is_ok());
+        }
+    }
+    manager.shutdown().await.unwrap();
+    release.notify_one();
+    parent_release.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(3), open.completion)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.stop().await;
 }

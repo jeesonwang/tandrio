@@ -1299,6 +1299,23 @@ pub mod fault {
     pub fn history_stream_write_calls_for_test() -> usize {
         HISTORY_STREAM_WRITES.load(std::sync::atomic::Ordering::Relaxed)
     }
+    static FAIL_HISTORY_CLOSE: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
+    pub fn fail_history_close_for(path: PathBuf) {
+        fail_history_close_with_message_for(path, "injected history close sync failure");
+    }
+    pub fn fail_history_close_with_message_for(path: PathBuf, message: &'static str) {
+        FAIL_HISTORY_CLOSE
+            .lock()
+            .expect("persist fault")
+            .push((path, message));
+    }
+    pub(crate) fn take_fail_history_close(path: &Path) -> Option<&'static str> {
+        let mut pending = FAIL_HISTORY_CLOSE.lock().expect("persist fault");
+        let index = pending
+            .iter()
+            .position(|(candidate, _)| candidate == path)?;
+        Some(pending.remove(index).1)
+    }
     static FAIL_HISTORY_SYNC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static FAIL_ATOMIC_REPLACE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
     static FAIL_ROUTE_SAVE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());

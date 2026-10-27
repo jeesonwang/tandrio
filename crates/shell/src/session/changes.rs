@@ -3155,6 +3155,7 @@ mod tests {
         assert_eq!(first.totals(), Some((2, 0)));
         let path = handle.session_path();
         handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
         drop(handle);
 
         let resumed = open_resume(
@@ -3210,6 +3211,7 @@ mod tests {
             "{snap:?}"
         );
         handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
         drop(handle);
 
         let bytes = chat::read_changes_bytes(&cwd.join("parent.jsonl"))

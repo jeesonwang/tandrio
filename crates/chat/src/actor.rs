@@ -551,7 +551,18 @@ pub(crate) async fn run(
             ChatCommand::CloseWriter { reply } => {
                 let result = if pending_native.is_some() {
                     Err(ChatError::PersistenceFailed("original native append awaiting recovery".into()))
-                } else { persistence.flush_sync().await };
+                } else {
+                    persistence.flush_sync().await.and_then(|()| {
+                        if let Some(message) = persistence
+                            .session_path()
+                            .and_then(persist::fault::take_fail_history_close)
+                        {
+                            Err(std::io::Error::other(message).into())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                };
                 let stop = result.is_ok();
                 if stop {
                     if let Some(path) = persistence.session_path() {
