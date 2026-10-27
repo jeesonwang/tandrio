@@ -32,6 +32,10 @@ impl Fixture {
     async fn new() -> Self { Self::with_script(Vec::new()).await }
 
     async fn with_script(responses: Vec<sampler::ScriptedResponse>) -> Self {
+        Self::with_script_and_subagents(responses, false).await
+    }
+
+    async fn with_script_and_subagents(responses: Vec<sampler::ScriptedResponse>, subagents: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let chat = ChatStateHandle::spawn(dir.path().join("parent.jsonl"), "sys".into())
             .await
@@ -49,7 +53,7 @@ impl Fixture {
                 "test",
             ))
             .with_file_op_lock(FileOpLock::new())
-            .with_subagents(false),
+            .with_subagents(subagents),
         );
         let parent = SubagentParent::from_session(&handle, Arc::new(UnusedResolver)).unwrap();
         let store = SubagentStore::open(handle.session_path()).unwrap();
@@ -459,7 +463,7 @@ async fn cancelled_reload_retries_a_rejected_notice_before_the_tombstone() {
             pinned: false,
             checkpoint_id: None,
             accepted: true,
-            accepted_submission: Some("seg".into()),
+            accepted_submission: Some("seg".into()), reload_notice_workspace: None,
             config: None,
             preserve_record: true,
             committed: false,
@@ -726,7 +730,7 @@ async fn pending_cache_protection_survives_pressure_and_cleanup_releases_the_slo
         pinned: false,
         checkpoint_id: None,
         accepted: false,
-        accepted_submission: None,
+        accepted_submission: None, reload_notice_workspace: None,
         config: Some(config.clone()),
         preserve_record: false,
         committed: false,
@@ -3290,7 +3294,7 @@ async fn supervisor_notice_callback_keeps_summary_after_publisher_drop() {
         let mut attempt = Attempt {
             shared: fixture.manager.shared.clone(), guard: None, agent_id: Some("aa".into()), handle: None,
             slot: None, drain: None, events_stop: None, commit_gate: None, child_view: Some(fixture.view.clone()),
-            child_cmd: None, pinned: false, checkpoint_id: None, accepted: false, accepted_submission: None,
+            child_cmd: None, pinned: false, checkpoint_id: None, accepted: false, accepted_submission: None, reload_notice_workspace: None,
             config: None, preserve_record: true, committed: true, reload_path: None,
         };
         attempt.record_accept(next_id, Some("actual next submission".into()), None).unwrap();
@@ -3334,11 +3338,12 @@ async fn supervisor_notice_reload_callback_owns_its_whole_paid_id() {
     *fixture.handle.hub().announce_hold.lock().unwrap() = Some(announced.clone());
     let _cleanup = NoticeTestReleases(vec![hold.release.clone(), announced.release.clone()]);
     fixture.manager.shared.parent.set_notice_publish_hold(Some(hold.clone()));
+    let workspace = admission.notice_workspace("aa", "seg").unwrap();
     let shared = fixture.manager.shared.clone();
     let task = tokio::spawn(async move {
         let attempt = Attempt { shared, guard: None, agent_id: Some("aa".into()), handle: None, slot: None,
             drain: None, events_stop: None, commit_gate: None, child_view: None, child_cmd: None,
-            pinned: false, checkpoint_id: None, accepted: true, accepted_submission: Some("seg".into()),
+            pinned: false, checkpoint_id: None, accepted: true, accepted_submission: Some("seg".into()), reload_notice_workspace: Some(workspace),
             config: None, preserve_record: true, committed: false, reload_path: None };
         attempt.record_cancelled_reload().await;
     });
@@ -3359,4 +3364,300 @@ async fn supervisor_notice_reload_callback_owns_its_whole_paid_id() {
     assert!(budget.snapshot().bytes > 0, "actual native history reader outlives callback");
     drop(history);
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadPressureExit { Cancel, CallerDrop, AcceptRace, MetadataFailure, Commit, Unaccepted }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadPressurePolicy { Prepared, Reliable, ReceiverDrop }
+
+async fn accepted_reload_pressure_case(items_full: bool, bytes_full: bool, exit: ReloadPressureExit, policy: ReloadPressurePolicy) {
+    let parent_started = Arc::new(Notify::new()); let parent_release = Arc::new(Notify::new());
+    let fixture = Fixture::with_script_and_subagents(vec![sampler::ScriptedResponse::Gated {
+        started: parent_started.clone(), release: parent_release.clone(),
+        events: vec![sampler::SamplingEvent::Completed { request_id: String::new(), response: protocol::ConversationResponse::assistant("parent done", vec![]) }],
+    }], true).await;
+    let _parent_release_on_failure = NoticeTestReleases(vec![parent_release.clone()]);
+    let budget = protocol::ContentBudget::new(usize::MAX / 4, 512 * 1024 * 1024);
+    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+        crate::EventProcessingEstimate { workspace_items: 0, workspace_bytes: 1024, retained_growth: 0 }
+    }).unwrap();
+    let mut events = fixture.handle.subscribe().unwrap();
+    let drop_events = CancellationToken::new(); let receiver_stop = drop_events.clone();
+    let mut pump = tokio::spawn(async move {
+        let mut terminals = 0;
+        while let Some(event) = tokio::select! { _ = receiver_stop.cancelled() => None, event = events.recv() => event } {
+            if let SessionEvent::SubagentTranscript { event, written, .. } = event {
+                if matches!(*event, SessionEvent::TurnEnded { .. }) { terminals += 1; }
+                events.finish_write();
+                if let Some(written) = written { written.confirm(crate::SubagentWriteStatus::Written); }
+            } else if let SessionEvent::ForkBarrier { done } = event {
+                events.finish_write();
+                if let Some(done) = done.lock().unwrap().take() { let _ = done.send(()); }
+            } else { events.finish_write(); }
+        }
+        terminals
+    });
+    let open = fixture.handle.submit_prompt("hold the real parent checkpoint".into()).unwrap();
+    open.accepted.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), parent_started.notified()).await.unwrap();
+    let delivery = if policy == ReloadPressurePolicy::Reliable { crate::EventDeliveryPolicy::Reliable(budget.clone()) }
+        else { crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()) };
+    let parent = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap().with_policy(delivery.clone());
+    parent.bind_identity(&fixture.handle.session_id(), &fixture.handle.session_id(), &fixture._dir.path().join("parent.jsonl"), 0);
+    let workspace = protocol::WorkspaceIdentity::new("reload-preaccept".into(), fixture._dir.path().to_owned(), vec![]).unwrap();
+    let files = Arc::new(tools::NativeFileBackend::new(workspace.clone(), tools::SessionPolicy::default(), fixture.handle.file_op_lock().unwrap()));
+    let inherited = crate::SessionInheritance { workspace, backends: crate::ToolBackends {
+        files: files.clone(), discovery_files: files, commands: Arc::new(tools::NativeCommandBackend::new()) },
+        budget: Some(budget.clone()), discovery: None, interaction: None };
+    let children = Arc::new(Mutex::new(Vec::new()));
+    let capture = children.clone();
+    let child_accept = Arc::new(Mutex::new(None)); let install_accept = child_accept.clone();
+    let factory = ChildSessionFactory::new(fixture.handle.permission(), fixture.handle.file_op_lock().unwrap(),
+        fixture.manager.shared.store.directory().to_owned())
+        .with_delivery(delivery)
+        .with_inherited(inherited)
+        .with_sampler_factory(|_| scripted_handle(vec![sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(), response: protocol::ConversationResponse::assistant("first done", vec![]) }])]).0)
+        .on_created(move |handle| {
+            handle.set_subagent_accept_send_hold(install_accept.lock().unwrap().clone());
+            capture.lock().unwrap().push(handle.event_sender().unwrap());
+        });
+    let manager = SubagentManager::new(SubagentParent::from_session(&fixture.handle, Arc::new(UnusedResolver)).unwrap(),
+        factory.clone(), SubagentBoot::empty(fixture.manager.shared.store.clone()));
+    let first = manager.spawn("first".into(), &CancellationToken::new()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while manager.lookup(&first.agent_id).unwrap().status != SubagentStatus::Completed { tokio::task::yield_now().await; }
+    }).await.unwrap_or_else(|e| panic!("initial child status: {:?}, ledger: {:?}, error: {e}", manager.lookup(&first.agent_id), budget.snapshot()));
+    manager.close_all().await.unwrap();
+    supervisor_storage_barrier(&parent).await;
+    assert_eq!(fixture.handle.hub().notices.claim().0.len(), 1, "real first receipt");
+    children.lock().unwrap().clear();
+    let _ = factory.clone().with_sampler_factory(|_| scripted_handle(vec![sampler::ScriptedResponse::HangUntilCancel]).0);
+    let child_accepted = Arc::new(Notify::new()); let child_start_release = Arc::new(Notify::new());
+    let accept_hold = crate::SubagentAcceptSendHold { reached: Arc::new(Notify::new()), release: Arc::new(Notify::new()), sent: Arc::new(Notify::new()),
+        after_sent: Some(crate::session::SubagentTaintTestHold { started: child_accepted.clone(), release: child_start_release.clone() }) };
+    *child_accept.lock().unwrap() = Some(accept_hold.clone());
+    let _child_release = NoticeTestReleases(vec![accept_hold.release.clone(), child_start_release.clone()]);
+    let gate = SpawnTestGate::new(if exit == ReloadPressureExit::Unaccepted { SpawnPause::BeforeInitialSubmit }
+        else if matches!(exit, ReloadPressureExit::AcceptRace | ReloadPressureExit::MetadataFailure) { SpawnPause::BeforeAcceptObserve }
+        else { SpawnPause::AfterAcceptBeforeCommit });
+    manager.set_spawn_test_gate(Some(gate.clone()));
+    let cancel = CancellationToken::new();
+    let task_manager = manager.clone(); let task_id = first.agent_id.clone(); let task_cancel = cancel.clone();
+    let mut task = tokio::spawn(async move { task_manager.send_message(&task_id, "accepted-reload".into(), SubagentDelivery::Queue, &task_cancel).await });
+    if exit == ReloadPressureExit::Unaccepted {
+        tokio::time::timeout(Duration::from_secs(3), gate.entered.notified()).await.expect("real reload before submit");
+        let usage = budget.snapshot();
+        let pressure = budget.try_reserve(if items_full { usage.max_items - usage.items } else { 0 },
+            if bytes_full { usage.max_bytes - usage.bytes } else { 0 }).unwrap();
+        gate.release.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+        assert_eq!(result, Err(SubagentError::Runtime("content budget exceeded".into())), "prepay rejects before actual Cmd send");
+        let row = manager.lookup(&first.agent_id).unwrap();
+        assert_eq!(row.submission_id.as_deref(), Some(first.submission_id.as_str()));
+        assert_eq!(row.status, SubagentStatus::Completed); assert!(!row.resident && row.reloadable);
+        assert!(!std::fs::read_to_string(row.session_path.unwrap()).unwrap().contains("accepted-reload"));
+        assert!(fixture.handle.hub().notices.claim().0.is_empty());
+        assert_eq!(manager.shared.live.load(Ordering::SeqCst), 0);
+        drop(pressure); manager.set_spawn_test_gate(None); manager.shutdown().await.unwrap();
+        children.lock().unwrap().clear(); parent_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), open.completion).await.unwrap().unwrap();
+        drop((manager, factory, parent)); fixture.stop().await;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(3), pump).await.unwrap().unwrap(), 1);
+        drop(admission); assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(3), accept_hold.reached.notified()).await.expect("real child before acceptance");
+    accept_hold.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), child_accepted.notified()).await.expect("real child accepted before start");
+    tokio::time::timeout(Duration::from_secs(3), gate.entered.notified()).await.expect("reload observation gate");
+    let accepted = manager.lookup(&first.agent_id).unwrap();
+    assert!(std::fs::read_to_string(accepted.session_path.unwrap()).unwrap().contains("accepted-reload"));
+    let pump_result = if policy == ReloadPressurePolicy::ReceiverDrop {
+        drop_events.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(3), &mut pump).await.unwrap().unwrap();
+        assert!(manager.shared.parent.events.processing_admission().is_none());
+        assert!(Arc::ptr_eq(&manager.shared.parent.events.budget().unwrap(), &budget));
+        Some(result)
+    } else { None };
+    let usage = budget.snapshot();
+    let pressure = budget.try_reserve(if items_full { usage.max_items - usage.items } else { 0 },
+        if bytes_full { usage.max_bytes - usage.bytes } else { 0 }).unwrap();
+    if items_full { assert!(budget.try_reserve(1, 0).is_err()); }
+    if bytes_full { assert!(budget.try_reserve(0, 1).is_err()); }
+    if exit == ReloadPressureExit::Commit {
+        manager.set_spawn_test_gate(None); gate.release.notify_one();
+        let submission = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap().expect("actual resident commit");
+        let row = manager.lookup(&first.agent_id).unwrap();
+        assert!(row.resident && row.reloadable); assert_eq!(row.submission_id.as_deref(), Some(submission.as_str()));
+        let after = budget.snapshot();
+        assert!(after.max_bytes - after.bytes >= notice_workspace_bound(first.agent_id.len(), submission.len(), 0), "successful resident commit releases the separate reload cancellation workspace");
+        assert!(after.items < after.max_items);
+        assert!(fixture.handle.hub().notices.claim().0.is_empty(), "no uncommitted cancellation notice on commit");
+        drop(pressure); child_start_release.notify_one(); manager.close_all().await.unwrap();
+        manager.shutdown().await.unwrap(); children.lock().unwrap().clear();
+        parent_release.notify_one(); tokio::time::timeout(Duration::from_secs(3), open.completion).await.unwrap().unwrap();
+        drop((manager, factory, parent)); fixture.stop().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), pump).await.unwrap().unwrap();
+        drop(admission); assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+        return;
+    }
+    let hold = NoticePublishHold { persisted: Arc::new(Notify::new()), release: Arc::new(Notify::new()) };
+    let persisted = hold.persisted.notified();
+    let _release = NoticeTestReleases(vec![hold.release.clone(), gate.release.clone()]);
+    manager.set_notice_publish_hold(Some(hold.clone()));
+    fixture.handle.hub().notice_failures.store(1, Ordering::SeqCst);
+    let stopped = SpawnTestGate::new(SpawnPause::ReloadStoppedBeforeCancelledNotice);
+    manager.set_spawn_test_gate(Some(stopped.clone()));
+    let _stopped_release = NoticeTestReleases(vec![stopped.release.clone()]);
+    let metadata_path = manager.shared.store.directory().join(format!("{}.meta.json", first.agent_id));
+    let metadata_backup = metadata_path.with_extension("reload-test-backup");
+    if exit == ReloadPressureExit::MetadataFailure {
+        std::fs::rename(&metadata_path, &metadata_backup).unwrap();
+        std::fs::create_dir(&metadata_path).unwrap();
+        gate.release.notify_one();
+    } else if exit == ReloadPressureExit::CallerDrop {
+        task.abort(); assert!(tokio::time::timeout(Duration::from_secs(3), &mut task).await.unwrap().unwrap_err().is_cancelled());
+    } else { cancel.cancel(); }
+    child_start_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), stopped.entered.notified()).await.expect("actual reload child stopped before original cleanup notice");
+    let submission = manager.lookup(&first.agent_id).unwrap().submission_id.unwrap();
+    assert_ne!(submission, first.submission_id);
+    if exit == ReloadPressureExit::MetadataFailure {
+        std::fs::remove_dir(&metadata_path).unwrap(); std::fs::rename(&metadata_backup, &metadata_path).unwrap();
+    }
+    assert_eq!(manager.shared.live.load(Ordering::SeqCst), 1, "the original detached owner is still cleaning up");
+    let stopped_usage = budget.snapshot();
+    let competing_pressure = budget.try_reserve(if items_full { stopped_usage.max_items - stopped_usage.items } else { 0 },
+        if bytes_full { stopped_usage.max_bytes - stopped_usage.bytes } else { 0 }).unwrap();
+    if items_full { assert!(budget.try_reserve(1, 0).is_err()); }
+    if bytes_full { assert!(budget.try_reserve(0, 1).is_err()); }
+    stopped.release.notify_one();
+    eprintln!("accepted reload exit={exit:?} pressure items={items_full} bytes={bytes_full} accepted={usage:?} stopped={stopped_usage:?}");
+    if exit == ReloadPressureExit::CallerDrop {
+        tokio::time::timeout(Duration::from_secs(3), persisted).await.expect("detached reload must persist original Cancelled notice at full pressure");
+    } else {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                _ = persisted => {},
+                result = &mut task => panic!("accepted reload finished before its actual Cancelled notice persisted: {result:?}, row={:?}", manager.lookup(&first.agent_id)),
+            }
+        }).await.expect("accepted reload must reach actual notice persistence within the original deadline");
+    }
+    assert_eq!(fixture.handle.hub().notice_failures.load(Ordering::SeqCst), 0, "real rejected first notice was retried");
+    if policy != ReloadPressurePolicy::Prepared {
+        // At the native publish hold, the retry draft and callback remain
+        // independent real allocations. Inspect original workspace credit
+        // through actual admission's retained observation is unavailable after
+        // receiver EOF; exact field-owner accounting is checked separately.
+        assert!(manager.shared.parent.events.processing_admission().is_none());
+    }
+    assert_ne!(manager.lookup(&first.agent_id).unwrap().status, SubagentStatus::Cancelled, "receipt has not announced yet");
+    assert!(fixture.handle.hub().notices.claim().0.is_empty());
+    assert_eq!(manager.shared.live.load(Ordering::SeqCst), 1, "native persistence/hold is not detached operation completion");
+    hold.release.notify_one();
+    if exit != ReloadPressureExit::CallerDrop {
+        let result = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+        if exit == ReloadPressureExit::MetadataFailure { assert!(matches!(result, Err(SubagentError::Persistence(_))), "original metadata failure: {result:?}"); }
+        else { assert_eq!(result, Err(SubagentError::Cancelled)); }
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while manager.shared.live.load(Ordering::SeqCst) != 0 { tokio::task::yield_now().await; }
+    }).await.expect("original detached operation retired after native receipt");
+    let row = manager.lookup(&first.agent_id).unwrap();
+    assert_eq!(row.status, SubagentStatus::Cancelled); assert!(!row.resident && !row.reloadable);
+    let receipts = fixture.handle.hub().notices.claim().0;
+    assert_eq!(receipts.len(), 1); assert_eq!(receipts[0].agent_id, first.agent_id);
+    assert!(fixture.handle.hub().notices.claim().0.is_empty());
+    drop((pressure, competing_pressure));
+    let history = fixture.handle.items().await.unwrap();
+    assert_eq!(history.iter().filter(|item| matches!(item, ConversationItem::SubagentNotice(n) if n.agent_id == first.agent_id && n.submission_id == submission && n.status == SubagentNoticeStatus::Cancelled && n.message == CANCELLED_BODY)).count(), 1);
+    assert_eq!(receipts[0].seq, history.iter().filter_map(|item| if let ConversationItem::SubagentNotice(n) = item { (n.submission_id == submission).then_some(n.notice_seq) } else { None }).next().unwrap());
+    manager.set_spawn_test_gate(None); manager.shutdown().await.unwrap();
+    children.lock().unwrap().clear();
+    parent_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), open.completion).await.unwrap().unwrap();
+    drop((manager, factory, parent)); fixture.stop().await;
+    let terminals = match pump_result { Some(result) => result, None => tokio::time::timeout(Duration::from_secs(3), pump).await.unwrap().unwrap() };
+    assert_eq!(terminals, 1, "first committed child mirrored once; uncommitted reload uses its native cancellation receipt");
+    drop(admission); assert!(budget.snapshot().bytes > 0, "actual history snapshot retains its copies");
+    drop(history); assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn accepted_reload_preaccept_items_pressure() {
+    for exit in [ReloadPressureExit::Cancel, ReloadPressureExit::CallerDrop, ReloadPressureExit::AcceptRace, ReloadPressureExit::MetadataFailure] {
+        accepted_reload_pressure_case(true, false, exit, ReloadPressurePolicy::Prepared).await;
+    }
+}
+#[tokio::test]
+async fn accepted_reload_preaccept_bytes_pressure() {
+    for exit in [ReloadPressureExit::Cancel, ReloadPressureExit::CallerDrop, ReloadPressureExit::AcceptRace, ReloadPressureExit::MetadataFailure] {
+        accepted_reload_pressure_case(false, true, exit, ReloadPressurePolicy::Prepared).await;
+    }
+}
+#[tokio::test]
+async fn accepted_reload_preaccept_combined_pressure() {
+    for exit in [ReloadPressureExit::Cancel, ReloadPressureExit::CallerDrop, ReloadPressureExit::AcceptRace, ReloadPressureExit::MetadataFailure] {
+        accepted_reload_pressure_case(true, true, exit, ReloadPressurePolicy::Prepared).await;
+    }
+}
+
+#[tokio::test]
+async fn accepted_reload_preaccept_bare_reliable() {
+    accepted_reload_pressure_case(true, true, ReloadPressureExit::Cancel, ReloadPressurePolicy::Reliable).await;
+}
+#[tokio::test]
+async fn accepted_reload_preaccept_receiver_drop() {
+    accepted_reload_pressure_case(true, true, ReloadPressureExit::CallerDrop, ReloadPressurePolicy::ReceiverDrop).await;
+}
+
+
+#[tokio::test]
+async fn reload_notice_text_pays_after_actual_receiver_drop() {
+    let fixture = Fixture::new().await;
+    let budget = protocol::ContentBudget::new(32, 512 * 1024);
+    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+        crate::EventProcessingEstimate { workspace_items: 0, workspace_bytes: 1024, retained_growth: 0 }
+    }).unwrap();
+    let parent = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
+        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+    let events = fixture.handle.subscribe().unwrap();
+    let bound = notice_workspace_bound(2, 3, 0);
+    let workspace = admission.notice_workspace("aa", "seg").unwrap();
+    drop(events); // Real receiver Drop downgrades Prepared to Reliable.
+    assert!(parent.downgrade().processing_admission().is_none());
+    assert!(Arc::ptr_eq(&parent.budget().unwrap(), &budget));
+    let mut paid = PaidNoticeText::copy("aa", parent.downgrade().processing_admission(), Some(&workspace)).unwrap();
+    assert_eq!(paid.as_str(), "aa");
+    let foreign_budget = protocol::ContentBudget::new(32, 4096);
+    let foreign = protocol::ContentWorkspace::reserve(&foreign_budget, 32).unwrap();
+    let original_bytes = budget.snapshot().bytes; let foreign_bytes = foreign_budget.snapshot().bytes;
+    assert!(paid.owner.prepare_storage_from(1, Some(&foreign)).is_err(), "a sufficient old allocation cannot bypass ledger identity");
+    assert_eq!(budget.snapshot().bytes, original_bytes); assert_eq!(foreign_budget.snapshot().bytes, foreign_bytes);
+    drop(foreign); assert_eq!(foreign_budget.snapshot().bytes, 0);
+    let available = workspace.take(0, bound - paid.text.capacity()).unwrap();
+    assert!(workspace.take(0, 1).is_err(), "actual callback String must retain its own workspace claim after receiver EOF");
+    drop(available); drop(paid);
+    let restored = workspace.take(0, bound).expect("actual String Drop returns exactly its claim");
+    drop(restored);
+    let last = PaidNoticeText::copy("seg", parent.downgrade().processing_admission(), Some(&workspace)).unwrap();
+    drop((parent, workspace, admission)); fixture.stop().await;
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, last.text.capacity()), "only the actual final String allocation remains after receiver, estimator, workspace and actor release");
+    drop(last);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+}
+
+#[tokio::test]
+async fn accepted_reload_preaccept_resident_commit_releases_workspace() {
+    accepted_reload_pressure_case(true, true, ReloadPressureExit::Commit, ReloadPressurePolicy::Prepared).await;
+}
+#[tokio::test]
+async fn accepted_reload_preaccept_unaccepted_releases_workspace() {
+    for (items, bytes) in [(true, false), (false, true), (true, true)] {
+        accepted_reload_pressure_case(items, bytes, ReloadPressureExit::Unaccepted, ReloadPressurePolicy::Prepared).await;
+    }
 }

@@ -262,6 +262,7 @@ impl EventProcessingAdmission {
         ContentWorkspace::reserve_with_items(&self.budget, 1,
             processing.saturating_add(source_bytes))
     }
+    #[cfg(test)]
     pub(crate) fn notice_workspace(&self, agent: &str, prompt: &str) -> Result<Arc<ContentWorkspace>, BudgetExceeded> {
         ContentWorkspace::reserve_with_items(&self.budget, 1,
             crate::subagents::manager::notice_workspace_bound(agent.len(), prompt.len(), 0))
@@ -527,19 +528,27 @@ impl EventRetainedOwner {
         self.prepare_storage_from(bound, None)
     }
     pub(crate) fn prepare_storage_from(&mut self, bound: usize, workspace: Option<&Arc<ContentWorkspace>>) -> Result<(), BudgetExceeded> {
-        let Some(admission) = self.admission.upgrade() else { return Ok(()); };
-        if self.storage.as_ref().is_some_and(|hold| hold.bytes() >= bound) { return Ok(()); }
-        // Keep the old state paid while its replacement is prepared. The new
-        // guard is retained here even when translation subsequently fails.
-        self.prepared_storage = Some(match workspace {
-            Some(workspace) if workspace.belongs_to(&admission.budget) => workspace.take(0, bound)?,
-            Some(_) => {
-                let state = admission.budget.snapshot();
+        let admission = self.admission.upgrade();
+        let budget = admission.as_ref().map(|admission| admission.budget.clone())
+            .or_else(|| self.storage.as_ref().map(|hold| hold.budget().clone()))
+            .or_else(|| self.prepared_storage.as_ref().map(|hold| hold.budget().clone()));
+        if let Some(budget) = &budget {
+            if workspace.is_some_and(|workspace| !workspace.belongs_to(budget))
+                || self.storage.as_ref().is_some_and(|hold| !hold.belongs_to(budget))
+                || self.prepared_storage.as_ref().is_some_and(|hold| !hold.belongs_to(budget)) {
+                let state = budget.snapshot();
                 return Err(BudgetExceeded { requested_items: 0, requested_bytes: bound,
                     items: state.items, bytes: state.bytes, max_items: state.max_items, max_bytes: state.max_bytes });
             }
-            None => admission.budget.try_reserve(0, bound)?,
-        });
+        }
+        if self.storage.as_ref().is_some_and(|hold| hold.bytes() >= bound) { return Ok(()); }
+        // A real source workspace still pays after receiver EOF drops its
+        // processing admission. Only the unbudgeted None/None path is legacy.
+        // Keep old and replacement storage paid until the actual swap.
+        self.prepared_storage = match workspace {
+            Some(workspace) => Some(workspace.take(0, bound)?),
+            None => budget.map(|budget| budget.try_reserve(0, bound)).transpose()?,
+        };
         Ok(())
     }
     pub fn replace(&mut self, bytes: usize) {

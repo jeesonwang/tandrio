@@ -17,6 +17,8 @@ pub enum SpawnPause {
     AfterActorCreated,
     BeforeInitialSubmit,
     AfterAcceptBeforeCommit,
+    /// Reload child shutdown has completed; its uncommitted cancellation notice is next.
+    ReloadStoppedBeforeCancelledNotice,
     /// Mark command is queued and its receipt has not been observed.
     AfterTaintQueued,
     /// Initial submit is queued and its accept receipt has not been observed.

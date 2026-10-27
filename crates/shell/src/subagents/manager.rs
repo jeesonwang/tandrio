@@ -582,7 +582,9 @@ struct Shared {
     lifetime: CancellationToken,
     taint_lock: tokio::sync::Mutex<()>,
     stop_lock: tokio::sync::Mutex<()>,
-    /// Per-agent mutexes. Lock this before `taint_lock`, `stop_lock`, or `state`.
+    /// Await per-agent mutexes before `taint_lock`, `stop_lock`, or `state`.
+    /// Eviction only uses nonblocking try_lock while holding stop_lock/state;
+    /// it releases those outer locks before async stop and retains its guard.
     agent_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     admission: Mutex<AdmissionGate>,
     wait_hooks: Mutex<Option<WaitTestHooks>>,
@@ -2241,6 +2243,9 @@ struct Attempt {
     accepted: bool,
     /// Submission id from accept. Kept when the metadata write fails.
     accepted_submission: Option<String>,
+    /// The same reload's cancellation notice, funded before its Cmd can be sent.
+    /// The detached Attempt keeps it through actual acceptance and shutdown.
+    reload_notice_workspace: Option<Arc<protocol::ContentWorkspace>>,
     config: Option<ChildSessionConfig>,
     preserve_record: bool,
     committed: bool,
@@ -2268,6 +2273,7 @@ async fn run_spawn(
         checkpoint_id: None,
         accepted: false,
         accepted_submission: None,
+        reload_notice_workspace: None,
         config: None,
         preserve_record: false,
         committed: false,
@@ -2304,6 +2310,7 @@ async fn run_reload(
         checkpoint_id: None,
         accepted: false,
         accepted_submission: None,
+        reload_notice_workspace: None,
         config: None,
         preserve_record: true,
         committed: false,
@@ -2772,8 +2779,16 @@ impl Attempt {
         } else {
             message.clone()
         };
+        let prompt_id = uuid::Uuid::now_v7().to_string();
+        if self.preserve_record {
+            let id = self.agent_id.as_deref().ok_or(SubagentError::NotFound)?;
+            self.reload_notice_workspace = self.shared.parent.events.budget()
+                .map(|budget| protocol::ContentWorkspace::reserve_with_items(&budget, 1,
+                    notice_workspace_bound(id.len(), prompt_id.len(), 0))).transpose()
+                .map_err(|_| SubagentError::Runtime("content budget exceeded".into()))?;
+        }
         let submitted = handle
-            .submit_prompt(prompt_text)
+            .submit_prompt_with_id(prompt_id, prompt_text)
             .map_err(SubagentError::Runtime)?;
         let mut accepted = submitted.accepted;
         if let Err(err) = self
@@ -3012,6 +3027,8 @@ impl Attempt {
             trim_record_cache(&mut state);
             self.committed = true;
         }
+        // Resident supervision now owns terminal publication for this segment.
+        self.reload_notice_workspace.take();
         if let Some(gate) = commit_gate {
             gate.open();
         }
@@ -3063,6 +3080,7 @@ impl Attempt {
         // Accept already wrote the prompt into the child log. Dropping the
         // uncommitted runtime must not leave the previous Completed row.
         if self.preserve_record && self.accepted && !self.committed {
+            self.park_spawn_gate(SpawnPause::ReloadStoppedBeforeCancelledNotice).await;
             self.record_cancelled_reload().await;
         }
         if let Some(id) = self.agent_id.clone() {
@@ -3102,16 +3120,12 @@ impl Attempt {
     async fn record_cancelled_reload(&self) {
         let Some(id) = self.agent_id.as_deref() else { return; };
         let shared = Arc::clone(&self.shared);
-        let admission = shared.parent.events.processing_admission();
+        let workspace = self.reload_notice_workspace.clone();
         let prepared = {
             let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let submission = state.records.get(id).and_then(|record| record.snapshot.submission_id.as_deref())
-                .or(self.accepted_submission.as_deref());
+            let submission = self.accepted_submission.as_deref()
+                .or_else(|| state.records.get(id).and_then(|record| record.snapshot.submission_id.as_deref()));
             let Some(submission) = submission else { return; };
-            let workspace = match admission.as_ref().map(|admission| admission.notice_workspace(id, submission)).transpose() {
-                Ok(workspace) => workspace,
-                Err(_) => { drop(state); fail_child_content_budget(&shared, id); return; }
-            };
             RetryNoticeDraft::prepare(id, submission, CANCELLED_BODY, SubagentNoticeStatus::Cancelled, workspace.as_ref())
                 .map(|draft| (workspace, draft))
         };
@@ -4675,10 +4689,10 @@ async fn acquire_slot(
                 Err(err) => return Err(err),
             }
         };
-        let Some(id) = candidate else {
+        let Some((id, guard)) = candidate else {
             return Err(SubagentError::CapacityExceeded);
         };
-        if !unload_if_still_idle(shared, &id, call, caller).await? {
+        if !unload_if_still_idle(shared, &id, guard, call, caller).await? {
             continue;
         }
     }
@@ -4696,12 +4710,12 @@ fn attempt_cancelled(
     }
 }
 
-fn oldest_idle(shared: &Shared) -> Option<String> {
+fn oldest_idle(shared: &Shared) -> Option<(String, tokio::sync::OwnedMutexGuard<()>)> {
     let state = shared
         .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut best: Option<(String, String)> = None;
+    let mut best: Option<((String, String), tokio::sync::OwnedMutexGuard<()>)> = None;
     for id in state.records.keys() {
         if !is_idle_unload_candidate(&state, id) {
             continue;
@@ -4714,13 +4728,18 @@ fn oldest_idle(shared: &Shared) -> Option<String> {
         let key = (created, id.clone());
         let replace = match &best {
             None => true,
-            Some(current) => key.0 < current.0 || (key.0 == current.0 && key.1 < current.1),
+            Some((current, _)) => key < *current,
         };
         if replace {
-            best = Some(key);
+            // An in-flight accept owns this same mutex even before actor
+            // admission changes. Skip it without waiting and keep the chosen
+            // peer's guard through the final idle check and stop initiation.
+            if let Ok(guard) = agent_mutex(shared, id).try_lock_owned() {
+                best = Some((key, guard));
+            }
         }
     }
-    best.map(|(_, id)| id)
+    best.map(|((_, id), guard)| (id, guard))
 }
 
 fn is_idle_unload_candidate(state: &ManagerState, id: &str) -> bool {
@@ -4749,17 +4768,13 @@ fn is_idle_unload_candidate(state: &ManagerState, id: &str) -> bool {
 async fn unload_if_still_idle(
     shared: &Arc<Shared>,
     id: &str,
+    guard: tokio::sync::OwnedMutexGuard<()>,
     call: &CancellationToken,
     caller: &CancellationToken,
 ) -> Result<bool, SubagentError> {
-    let mutex = agent_mutex(shared, id);
-    let guard = tokio::select! {
-        biased;
-        _ = call.cancelled() => return Err(SubagentError::Cancelled),
-        _ = caller.cancelled() => return Err(SubagentError::Cancelled),
-        _ = shared.lifetime.cancelled() => return Err(SubagentError::Cancelled),
-        guard = mutex.lock_owned() => guard,
-    };
+    if let Some(err) = attempt_cancelled(call, caller, &shared.lifetime) {
+        return Err(err);
+    }
     let still_idle = {
         let state = shared
             .state

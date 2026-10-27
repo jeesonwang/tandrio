@@ -644,7 +644,12 @@ impl SessionHandle {
     }
 
     pub fn submit_prompt(&self, text: String) -> Result<SubmittedPrompt, String> {
-        let prompt_id = uuid::Uuid::now_v7().to_string();
+        self.submit_prompt_with_id(uuid::Uuid::now_v7().to_string(), text)
+    }
+
+    /// Internal submit boundary for callers that must fund ID-specific cleanup
+    /// before a child actor can accept the command.
+    pub(crate) fn submit_prompt_with_id(&self, prompt_id: String, text: String) -> Result<SubmittedPrompt, String> {
         let (accept_tx, accepted) = oneshot::channel();
         let (done_tx, completion) = oneshot::channel();
         self.cmd_tx
