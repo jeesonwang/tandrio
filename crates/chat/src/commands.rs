@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use protocol::{
     ClientMessageMeta, ConversationItem, RequestPayload, ProviderScope, RouteItem,
-    SubagentNoticeDraft, SubagentNoticeReceipt, TokenUsage, ToolSpec, UserItem,
+    SubagentNoticeReceipt, TokenUsage, ToolSpec, UserItem,
 };
 use tokio::sync::oneshot;
 
@@ -141,7 +141,7 @@ pub(crate) enum ChatCommand {
         reply: oneshot::Sender<ChatResult<()>>,
     },
     AppendSubagentNotice {
-        notice: SubagentNoticeDraft,
+        notice: protocol::SubagentNoticePayload,
         reply: oneshot::Sender<ChatResult<SubagentNoticeReceipt>>,
     },
     SnapshotForCompact {

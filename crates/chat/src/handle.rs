@@ -716,6 +716,14 @@ impl ChatStateHandle {
         &self,
         notice: SubagentNoticeDraft,
     ) -> ChatResult<SubagentNoticeReceipt> {
+        self.append_subagent_notice_owned(notice.into()).await
+    }
+
+    pub async fn append_subagent_notice_owned(
+        &self,
+        notice: protocol::SubagentNoticePayload,
+    ) -> ChatResult<SubagentNoticeReceipt> {
+        if let Some(content) = &notice.content { self.bind_native_budget(content.budget())?; }
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::AppendSubagentNotice { notice, reply })

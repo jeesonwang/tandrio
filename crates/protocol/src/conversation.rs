@@ -52,6 +52,20 @@ pub struct SubagentNoticeItem {
     pub result_truncated: bool,
 }
 
+/// An actual notice allocation in transit. It is moved, never cloned. The
+/// content claim follows its strings into native history; the workspace is
+/// only additional prepaid processing space on that same ledger.
+pub struct SubagentNoticePayload {
+    pub draft: SubagentNoticeDraft,
+    pub content: Option<crate::ContentReservation>,
+    pub workspace: Option<std::sync::Arc<crate::ContentWorkspace>>,
+}
+impl From<SubagentNoticeDraft> for SubagentNoticePayload {
+    fn from(draft: SubagentNoticeDraft) -> Self {
+        Self { draft, content: None, workspace: None }
+    }
+}
+
 /// Notice fields before the parent chat actor assigns `notice_seq`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SubagentNoticeDraft {

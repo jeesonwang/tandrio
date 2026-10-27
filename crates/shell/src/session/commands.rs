@@ -382,8 +382,8 @@ pub enum SessionCommand {
     ///
     /// `before_announce` runs after the notice is durable and before waiters wake.
     AppendSubagentNotice {
-        notice: protocol::SubagentNoticeDraft,
-        before_announce: Option<Box<dyn FnOnce() + Send + Sync>>,
+        notice: protocol::SubagentNoticePayload,
+        before_announce: Option<NoticeCallback>,
         respond_to: oneshot::Sender<Result<protocol::SubagentNoticeReceipt, String>>,
     },
     /// Waits until cleanup finishes. [`SessionCommand::Shutdown`] stays fire-and-forget.
@@ -485,4 +485,23 @@ pub enum TurnOutcome {
         code: i32,
         message: String,
     },
+}
+
+/// Exact callback allocation owner; the Box is freed before its claim.
+pub struct NoticeCallback {
+    callback: Box<dyn FnOnce() + Send + Sync>,
+    _allocation: Option<protocol::ContentReservation>,
+}
+impl NoticeCallback {
+    pub(crate) fn prepare<F>(callback: F, workspace: Option<&std::sync::Arc<protocol::ContentWorkspace>>)
+        -> Result<Self, protocol::BudgetExceeded>
+    where F: FnOnce() + Send + Sync + 'static {
+        let allocation = workspace.map(|space| space.take(0, std::mem::size_of::<F>())).transpose()?;
+        Ok(Self { callback: Box::new(callback), _allocation: allocation })
+    }
+    pub(crate) fn run(self) {
+        let Self { callback, _allocation } = self;
+        callback();
+        drop(_allocation);
+    }
 }

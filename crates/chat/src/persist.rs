@@ -589,6 +589,37 @@ pub(crate) async fn write_item<W: AsyncWrite + Unpin + ?Sized>(
     Ok(())
 }
 
+pub(crate) struct OwnedJsonlLine {
+    pub(crate) line: Vec<u8>,
+    _content: protocol::ContentReservation,
+}
+
+pub(crate) fn serialize_jsonl_item_owned(item: &ConversationItem,
+    workspace: &std::sync::Arc<protocol::ContentWorkspace>) -> ChatResult<OwnedJsonlLine> {
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.checked_add(bytes.len()).ok_or_else(|| io::Error::other("JSONL length overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, item)?;
+    if count.0 > MAX_JSONL_LINE_BYTES {
+        return Err(ChatError::OversizedJsonlItem { bytes: count.0, max: MAX_JSONL_LINE_BYTES });
+    }
+    // The original line limit excludes its newline; the actual allocation pays
+    // that additional byte, before creating the Vec and before either await.
+    let capacity = count.0.checked_add(1).ok_or(ChatError::ContentBudgetExceeded)?;
+    let content = workspace.take(0, capacity).map_err(|_| ChatError::ContentBudgetExceeded)?;
+    let mut line = Vec::with_capacity(capacity);
+    serde_json::to_writer(&mut line, item)?;
+    line.push(b'\n');
+    assert_eq!(line.capacity(), capacity);
+    Ok(OwnedJsonlLine { line, _content: content })
+}
+
 fn serialize_jsonl_item(item: &ConversationItem) -> ChatResult<Vec<u8>> {
     let line = serde_json::to_vec(item)?;
     if line.len() > MAX_JSONL_LINE_BYTES {

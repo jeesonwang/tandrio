@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use protocol::{
-    ClientMessageMeta, ConversationItem, RouteItem, SubagentNoticeDraft, SubagentNoticeItem,
+    ClientMessageMeta, ConversationItem, RouteItem, SubagentNoticeItem,
     SubagentNoticeReceipt, TokenUsage, UserItem,
 };
 use sha2::{Digest, Sha256};
@@ -214,6 +214,28 @@ impl ChatPersistence {
             }
             Self::Injected(_) => Ok(()),
         }
+    }
+
+    async fn append_owned(&mut self, item: &ConversationItem,
+        workspace: &Arc<protocol::ContentWorkspace>) -> ChatResult<()> {
+        use tokio::io::AsyncWriteExt;
+        let encoded = persist::serialize_jsonl_item_owned(item, workspace)?;
+        match self {
+            Self::File { path, writer, .. } => {
+                if persist::fault::take_short_append(path) {
+                    writer.write_all(&encoded.line[..encoded.line.len() / 2]).await?;
+                    writer.flush().await?;
+                    return Err(ChatError::Io(std::io::Error::other("injected short write")));
+                }
+                writer.write_all(&encoded.line).await?;
+                writer.flush().await?;
+            }
+            Self::Injected(writer) => {
+                writer.write_all(&encoded.line).await?;
+                writer.flush().await?;
+            }
+        }
+        Ok(())
     }
 
     async fn append(&mut self, item: &ConversationItem) -> ChatResult<()> {
@@ -1347,7 +1369,22 @@ async fn push(
             }
         }
     }
-    match persistence.append(prepared_item.item()).await {
+    append_prepared_item(persistence, items, ledger, failed, prepared_item, None).await
+}
+
+async fn append_prepared_item(
+    persistence: &mut ChatPersistence,
+    items: &mut HistoryItems,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    prepared_item: crate::history_items::PreparedItem,
+    workspace: Option<&Arc<protocol::ContentWorkspace>>,
+) -> ChatResult<()> {
+    let result = match workspace {
+        Some(workspace) => persistence.append_owned(prepared_item.item(), workspace).await,
+        None => persistence.append(prepared_item.item()).await,
+    };
+    match result {
         Ok(()) => {
             if !is_provider_output_item(prepared_item.item()) {
                 ledger.estimated_since_model = ledger
@@ -1357,7 +1394,7 @@ async fn push(
             items.push_prepared(prepared_item);
             Ok(())
         }
-        Err(err @ ChatError::OversizedJsonlItem { .. }) => Err(err),
+        Err(err @ (ChatError::OversizedJsonlItem { .. } | ChatError::ContentBudgetExceeded)) => Err(err),
         Err(err) => {
             *failed = Some(err.to_string());
             Err(err)
@@ -2134,8 +2171,9 @@ async fn append_subagent_notice(
     notices: &mut NoticeBook,
     next_prompt_index: u64,
     history_epoch: u64,
-    draft: SubagentNoticeDraft,
+    payload: protocol::SubagentNoticePayload,
 ) -> ChatResult<SubagentNoticeReceipt> {
+    let protocol::SubagentNoticePayload { draft, content, workspace } = payload;
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     let key = notice_key(&draft.agent_id, &draft.submission_id);
@@ -2143,7 +2181,7 @@ async fn append_subagent_notice(
         return Ok(SubagentNoticeReceipt { notice_seq });
     }
     let notice_seq = notices.high_water.saturating_add(1);
-    let submission_id = draft.submission_id.clone();
+    let submission_id = draft.submission_id;
     let item = ConversationItem::SubagentNotice(SubagentNoticeItem {
         notice_seq,
         agent_id: draft.agent_id,
@@ -2152,7 +2190,13 @@ async fn append_subagent_notice(
         message: draft.message,
         result_truncated: draft.result_truncated,
     });
-    push(persistence, items, ledger, failed, rewind_pause, item).await?;
+    if let Some(content) = content {
+        let workspace = workspace.as_ref().ok_or(ChatError::ContentBudgetExceeded)?;
+        let prepared = items.prepare_owned_item(item, content, workspace)?;
+        append_prepared_item(persistence, items, ledger, failed, prepared, Some(workspace)).await?;
+    } else {
+        push(persistence, items, ledger, failed, rewind_pause, item).await?;
+    }
     notices.high_water = notice_seq;
     notices.receipts.insert(key, notice_seq);
     persist_meta(

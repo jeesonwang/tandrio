@@ -2514,16 +2514,23 @@ impl SessionActor {
 
     async fn append_subagent_notice(
         &self,
-        notice: protocol::SubagentNoticeDraft,
-        before_announce: Option<Box<dyn FnOnce() + Send + Sync>>,
+        notice: protocol::SubagentNoticePayload,
+        before_announce: Option<super::commands::NoticeCallback>,
         respond_to: oneshot::Sender<Result<protocol::SubagentNoticeReceipt, String>>,
     ) {
         if self.hub.take_injected_notice_failure() {
             let _ = respond_to.send(Err("injected notice failure".into()));
             return;
         }
-        let agent_id = notice.agent_id.clone();
-        match self.turn_ctx.chat.append_subagent_notice(notice).await {
+        // Borrow the callback's announcement key through the native request.
+        // This independent copy is prepaid before allocation.
+        let agent_owner = notice.workspace.as_ref().map(|space| space.take(0, notice.draft.agent_id.len())).transpose();
+        let Ok(agent_owner) = agent_owner else {
+            let _ = respond_to.send(Err("content budget exceeded".into()));
+            return;
+        };
+        let agent_id = notice.draft.agent_id.clone();
+        match self.turn_ctx.chat.append_subagent_notice_owned(notice).await {
             Ok(receipt) => {
                 let hold = self
                     .hub
@@ -2543,7 +2550,7 @@ impl SessionActor {
                     .notices
                     .announce_after(receipt.notice_seq, &agent_id, move || {
                         if let Some(publish) = publish {
-                            publish();
+                            publish.run();
                         }
                     });
                 let announced = self
@@ -2562,6 +2569,8 @@ impl SessionActor {
                 let _ = respond_to.send(Err(error.to_string()));
             }
         }
+        drop(agent_id);
+        drop(agent_owner);
     }
 
     async fn deliver_subagent_accept(

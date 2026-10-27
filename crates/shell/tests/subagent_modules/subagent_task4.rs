@@ -133,7 +133,7 @@ async fn append_notice(
 ) -> Result<protocol::SubagentNoticeReceipt, String> {
     let (tx, rx) = oneshot::channel();
     handle.send(SessionCommand::AppendSubagentNotice {
-        notice,
+        notice: notice.into(),
         before_announce: None,
         respond_to: tx,
     });
@@ -2328,7 +2328,7 @@ async fn subagent_wait_does_not_restart_its_deadline() {
             status: SubagentNoticeStatus::Completed,
             message: "done".into(),
             result_truncated: false,
-        },
+        }.into(),
         before_announce: None,
         respond_to: tx,
     });

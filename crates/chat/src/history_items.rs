@@ -28,6 +28,9 @@ pub(crate) struct ClonePermit {
 pub(crate) struct PreparedItem {
     item: ConversationItem,
     owner: SlotOwner,
+    // Still unconsumed source credit. Failure returns it to this exact source;
+    // only successful installation merges it into actual history escrow.
+    growth: Option<ContentReservation>,
 }
 impl PreparedItem {
     pub(crate) fn item(&self) -> &ConversationItem {
@@ -256,25 +259,65 @@ impl HistoryItems {
                 _content: content,
                 proof: None,
             },
+            growth: None,
         })
     }
+    pub(crate) fn prepare_owned_item(
+        &mut self,
+        item: ConversationItem,
+        mut content: ContentReservation,
+        workspace: &Arc<protocol::ContentWorkspace>,
+    ) -> ChatResult<PreparedItem> {
+        self.attach_native_budget(content.budget())?;
+        if !workspace.belongs_to(content.budget()) || content.bytes() < heap_bytes(&item, false) {
+            return Err(ChatError::ContentBudgetExceeded);
+        }
+        let required = (self.len() + 1).saturating_mul(native_history_growth_bytes());
+        let existing = self.capacity_bytes().saturating_add(self.growth.as_ref().map_or(0, ContentReservation::bytes));
+        let needed = self.len() + 1;
+        if self.legacy_capacity && (needed > self.items.capacity() || needed > self.owners.capacity()) {
+            // Late binding does not retroactively fund old rows. Any new
+            // buffers allocated by this owned producer are nevertheless paid
+            // in full before construction, or this attempt is rejected.
+            let next = self.items.capacity().max(self.owners.capacity()).saturating_mul(2).max(1).max(needed);
+            let capacity = workspace.take(0, next.saturating_mul(slot_bytes())).map_err(|_| ChatError::ContentBudgetExceeded)?;
+            let mut items = Vec::with_capacity(next);
+            let mut owners = Vec::with_capacity(next);
+            items.append(&mut self.items); owners.append(&mut self.owners);
+            let old_items = std::mem::replace(&mut self.items, items);
+            let old_owners = std::mem::replace(&mut self.owners, owners);
+            drop((old_items, old_owners));
+            self.capacity = Some(capacity);
+        }
+        let mut pending = if self.legacy_capacity { None } else {
+            Some(workspace.take(0, required.saturating_sub(existing)).map_err(|_| ChatError::ContentBudgetExceeded)?)
+        };
+        if !self.legacy_capacity && (needed > self.items.capacity() || needed > self.owners.capacity()) {
+            let next = self.items.capacity().max(self.owners.capacity()).saturating_mul(2).max(1).max(needed);
+            let allocation = next.saturating_mul(slot_bytes());
+            let missing = allocation.saturating_sub(self.growth.as_ref().map_or(0, ContentReservation::bytes));
+            if missing != 0 {
+                let actual = pending.as_mut().ok_or(ChatError::ContentBudgetExceeded)?.split(0, missing)
+                    .map_err(|_| ChatError::ContentBudgetExceeded)?;
+                self.supply_growth(actual)?;
+            }
+        }
+        self.prepare_capacity(1)?;
+        let actual = content.split(1, heap_bytes(&item, false))
+            .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        Ok(PreparedItem { item, owner: SlotOwner { _content: Some(actual), proof: None }, growth: pending })
+    }
     pub(crate) fn push_prepared(&mut self, prepared: PreparedItem) {
-        assert!(
-            self.items.len() < self.items.capacity() && self.owners.len() < self.owners.capacity()
-        );
-        self.items.push(prepared.item);
-        self.owners.push(prepared.owner);
+        assert!(self.items.len() < self.items.capacity() && self.owners.len() < self.owners.capacity());
+        let PreparedItem { item, owner, growth } = prepared;
+        if let Some(growth) = growth { self.supply_growth(growth).expect("preflight validated same-ledger history growth"); }
+        self.items.push(item);
+        self.owners.push(owner);
         self.trim_growth();
     }
     pub(crate) fn push_native(&mut self, item: ConversationItem, owner: NativeHistoryOwner) {
         let (content, proof) = owner.into_slot();
-        self.push_prepared(PreparedItem {
-            item,
-            owner: SlotOwner {
-                _content: Some(content),
-                proof,
-            },
-        });
+        self.push_prepared(PreparedItem { item, owner: SlotOwner { _content: Some(content), proof }, growth: None });
     }
     pub(crate) fn try_push(&mut self, item: ConversationItem) -> ChatResult<()> {
         let prepared = self.prepare_item(item, false)?;
@@ -611,6 +654,7 @@ impl HistoryItems {
             repairs.push((
                 end,
                 PreparedItem {
+                    growth: None,
                     item,
                     owner: SlotOwner {
                         _content: content,

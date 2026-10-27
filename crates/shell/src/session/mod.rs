@@ -31,6 +31,7 @@ pub mod turn;
 pub use changes::{ChangesError, ChangesLedger};
 pub use client_prompt::ClientSubmission;
 pub use commands::{
+    NoticeCallback,
     merge_pending_transition, ExtensionOperationKind, FollowUpRoute, LiveRouteConfig,
     PendingTurnTransition, RestoredQueueItem, RewindReport, RouteCatalogOrigins,
     RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot, SessionCommand, SteerLease,

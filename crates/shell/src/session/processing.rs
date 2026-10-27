@@ -262,6 +262,10 @@ impl EventProcessingAdmission {
         ContentWorkspace::reserve_with_items(&self.budget, 1,
             processing.saturating_add(source_bytes))
     }
+    pub(crate) fn notice_workspace(&self, agent: &str, prompt: &str) -> Result<Arc<ContentWorkspace>, BudgetExceeded> {
+        ContentWorkspace::reserve_with_items(&self.budget, 1,
+            crate::subagents::manager::notice_workspace_bound(agent.len(), prompt.len(), 0))
+    }
     /// Publish actual state replacement before retiring its source token. Each
     /// consumer supplies its own previous value; there is no keyed side table.
     pub fn replace_retained(&self, previous: usize, current: usize) {
@@ -428,7 +432,8 @@ impl ChildCompletionAdmission {
         if !crate::subagents::manager::mirrored_child_event(event) { return Ok(None); }
         let (sample, presentation, fanout, _guards) = self.sample(event, source)?;
         let storage = crate::subagents::manager::supervisor_storage_bound(event);
-        self.processing.prepare_fanout(&sample, presentation, fanout.saturating_add(storage), storage).map_err(|_| ())
+        self.processing.prepare_fanout(&sample, presentation, fanout.saturating_add(storage)
+            .saturating_add(crate::subagents::manager::supervisor_notice_bound(event, &self.agent_id)), storage).map_err(|_| ())
     }
     fn wrap_chain(&self, mut event: SessionEvent, presentation: &EventPresentation) -> SessionEvent {
         let mut current = Some(self);
@@ -472,10 +477,11 @@ impl ChildCompletionAdmission {
             (self.processing.estimate)(&self.wrap_chain(event, &presentation), 0, Some(&presentation)).workspace_bytes
         });
         let storage = crate::subagents::manager::supervisor_storage_bound(&event);
+        let notice = crate::subagents::manager::supervisor_notice_bound(&event, &self.agent_id);
         drop((event, source_guard, guards));
-        let workspace = ContentWorkspace::reserve_with_items(&self.processing.budget, self.depth().saturating_add(1),
+        let workspace = ContentWorkspace::reserve_with_items(&self.processing.budget, self.depth().saturating_add(2),
             processing.saturating_add(source_bytes).saturating_add(fanout)
-                .saturating_add(storage)).map_err(|_| ())?;
+                .saturating_add(storage).saturating_add(notice)).map_err(|_| ())?;
         Ok((workspace, Some(presentation)))
     }
     pub(crate) fn terminal_bytes(&self, event: &SessionEvent,
@@ -488,7 +494,8 @@ impl ChildCompletionAdmission {
         let processing = (self.processing.estimate)(&sample, 0, Some(presentation)).workspace_bytes;
         drop((sample, sample_guard));
         Ok(processing.saturating_add(self.fanout_bytes(source_bytes, presentation))
-            .saturating_add(crate::subagents::manager::supervisor_storage_bound(event)))
+            .saturating_add(crate::subagents::manager::supervisor_storage_bound(event))
+            .saturating_add(crate::subagents::manager::supervisor_notice_bound(event, &self.agent_id)))
     }
 
 }
@@ -1019,7 +1026,7 @@ mod completion_tests {
     #[test]
     fn paid_source_prepared_terminal_cannot_publish_or_mutate_a_started_slot() {
         let dir = tempfile::tempdir().unwrap();
-        let budget = ContentBudget::new(16, 128 * 1024);
+        let budget = ContentBudget::new(16, 512 * 1024 * 1024);
         let admission = EventProcessingAdmission::new(budget.clone(), |_, _| EventProcessingEstimate { workspace_items: 0,
             workspace_bytes: 1024, retained_growth: 0,
         }).unwrap();
@@ -1031,7 +1038,10 @@ mod completion_tests {
         assert!(tx.set_turn_generation("running", 11));
         let running = tx.scoped_turn("running", 11);
         tx.prepare_completion("queued").unwrap().commit();
+        let accepted = budget.snapshot();
+        let pressure = budget.try_reserve(accepted.max_items - accepted.items, accepted.max_bytes - accepted.bytes).unwrap();
         let before = budget.snapshot();
+        assert_eq!((before.items, before.bytes), (before.max_items, before.max_bytes));
         let prepared = tx.prepare_event(SessionEvent::PromptCompletedBeforeStart {
             prompt_id: "queued".into(), outcome: TurnOutcome::Cancelled,
         }).unwrap();
@@ -1041,7 +1051,7 @@ mod completion_tests {
         assert_eq!(budget.snapshot(), before, "failed enqueue rollback restores the same ownership without a ghost");
         assert!(tx.set_turn_generation("queued", 12), "rollback restores unique presentation and unpublished slot");
         assert!(running.send_turn_ended("running", &TurnOutcome::Cancelled).is_ok(), "attempted starts cannot change old worker identity");
-        drop((running, tx, rx, admission));
+        drop((running, tx, rx, admission, pressure));
         assert_eq!(budget.snapshot().bytes, 0);
     }
 
